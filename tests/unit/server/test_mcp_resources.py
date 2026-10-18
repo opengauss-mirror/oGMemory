@@ -427,6 +427,21 @@ def test_pattern_collection_lists_user_and_legacy_agent_patterns():
     assert "ctx://" not in str(payload)
 
 
+def test_pattern_collection_reports_truncated_when_user_page_fills_limit():
+    service = _SummaryService(
+        OgMemConfig(mcp_collection_limit=1),
+        [
+            _node("ctx://acct-1/users/alice/memories/patterns/debugging", category="pattern"),
+            _node("ctx://acct-1/agents/bot/memories/patterns/review", category="pattern"),
+        ],
+    )
+
+    payload = render_resource(service, "ogmemory://memories/pattern", _ctx())
+
+    assert [row["id"] for row in payload["memories"]] == ["debugging"]
+    assert payload["truncated"] is True, "a full user page must still probe the agent side"
+
+
 def test_pattern_collection_disambiguates_same_id_user_and_legacy_agent_patterns():
     service = _FakeService(
         OgMemConfig(),
