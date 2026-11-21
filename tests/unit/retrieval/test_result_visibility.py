@@ -314,6 +314,92 @@ def test_current_facts_determine_agfs_top_k(ctx, threshold, version, mode):
             pipeline.fts.close(5)
 
 
+@pytest.mark.parametrize("fill", [0, 1])
+def test_dreaming_reuses_one_snapshot_to_return_current_evidence(ctx, fill):
+    nodes = [_node(0), _node(1)]
+    nodes[0].metadata = {
+        "version": 2,
+        "dreaming_review": {
+            "version": 2,
+            "facts": {
+                "previous": {"abstract": "Old address", "content": "Suzhou", "valid_to": "2020-01-01"},
+                "current": {"abstract": "Current address", "content": "Hangzhou"},
+            },
+        },
+    }
+    fs = _VisibilityFS(nodes)
+    fs.dreaming_enabled = True
+    fs.read_nodes = lambda uris, current: {uri: fs.read_node(uri, current) for uri in uris}
+
+    blocks = ResultRanker().assemble(TypedQuery("address", "MEMORY", [], top_k=2), _leaves(nodes),
+        None, ctx, fill_content_for_top_k=fill, context_reader=ContextReader(fs))
+
+    assert fs.reads == [node.uri for node in nodes]
+    assert [block.abstract for block in blocks] == ["Current address", nodes[1].abstract]
+    assert [block.content_excerpt for block in blocks] == ["Hangzhou" if fill else None, None]
+
+
+@pytest.mark.parametrize("mode", ["vector", "graph", "scene"])
+@pytest.mark.parametrize("fill", [0, 1])
+@pytest.mark.parametrize("batch", [False, True])
+def test_dreaming_returns_current_memory_through_a_merged_alias(ctx, mode, fill, batch):
+    from commit.outbox_store import OutboxStore
+    from fs.agfs_adapter.agfs_context_fs import AGFSContextFS
+    from tests.unit.fs.test_agfs_context_fs import _AtomicMemoryAGFSClient, _dreaming_job
+
+    client = _AtomicMemoryAGFSClient()
+    client.api_base = f"memory://recall-alias-{mode}-{fill}-{batch}"
+    fs = AGFSContextFS(client, dreaming_enabled=True)
+    nodes = [_node(index) for index in range(2)]
+    for node in nodes:
+        node.abstract, node.overview, node.content = "Current beverages", "Tea", "# Preferences\n\n- Tea without sugar."
+        node.metadata = {"_expected_version": 0, "routing_key": "beverages"}
+        fs.write_node(node, ctx)
+    canonical, source = [fs.read_node(node.uri, ctx) for node in nodes]
+    hit = _leaves([source])[0]
+    if mode == "graph":
+        hit.metadata["retrieval_origin"] = "graph_neighbor"
+    if mode == "scene":
+        hit.metadata["scene_expanded"] = True
+    outbox = OutboxStore(client, fs)
+    with _dreaming_job(outbox, ctx, "recall-alias", source.uri) as event:
+        assert fs.merge_dreaming_duplicate(canonical, source, ctx, event=event, outbox=outbox)
+    if not batch:
+        fs.read_nodes = None
+
+    result = ResultRanker().assemble(TypedQuery("beverages", "MEMORY", [], top_k=1), [hit], None,
+        ctx, fill_content_for_top_k=fill, context_reader=ContextReader(fs),
+        direct_evidence_reserve=.5 if mode == "scene" else None)
+
+    assert len(result) == 1
+    assert result[0].abstract == canonical.abstract
+    assert result[0].metadata["version"] == 2
+    assert result[0].content_excerpt == (canonical.content if fill else None)
+
+
+@pytest.mark.parametrize("fill", [0, 2])
+def test_dreaming_reads_one_node_snapshot_for_two_agent_units(ctx, fill):
+    node = _node(0, "tool")
+    units = [{"key": key, "title": key.title(), "content": "Use " + key, "grounding": []}
+             for key in ("cursor", "limit")]
+    node.metadata = {"version": 1, "agent_memory_version": 1,
+                     "structured_fields": {"tool_name": "Search", "units": units}}
+    fs = _VisibilityFS([node])
+    fs.dreaming_enabled = True
+    fs.read_nodes = lambda uris, current: {uri: fs.read_node(uri, current) for uri in uris}
+    hits = [LeafHit(node.uri + "/content.md", 1, 2, category="tool", metadata={"unit_key": unit["key"]})
+            for unit in units]
+
+    result = ResultRanker().assemble(TypedQuery("search", "MEMORY", [], top_k=2), hits, None, ctx,
+        fill_content_for_top_k=fill, context_reader=ContextReader(fs))
+
+    assert fs.reads == [node.uri]
+    assert [block.abstract for block in result] == [unit["title"] for unit in units]
+    assert [block.metadata["unit_key"] for block in result] == [unit["key"] for unit in units]
+    excerpts = ["Search\n\nCursor\n\nUse cursor", "Search\n\nLimit\n\nUse limit"] if fill else [None, None]
+    assert [block.content_excerpt for block in result] == excerpts
+
+
 @pytest.mark.parametrize("reader", [None, ContextReader(), SimpleNamespace()])
 def test_ranker_supports_index_only_readers(ctx, reader):
     leaves = _leaves([_node(0)])

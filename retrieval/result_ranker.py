@@ -28,6 +28,7 @@ from retrieval.temporal import ISO_DATE as _ISO_DATE, date_tokens as _date_token
 from scene.retrieval import select_scene_evidence
 
 logger = logging.getLogger(__name__)
+_UNAVAILABLE_ERRORS = (AccessDeniedError, PermissionError, NodeNotFoundError, NodeBrokenError, FileNotFoundError)
 
 
 _TEMPORAL_KEYWORDS = re.compile(
@@ -231,39 +232,33 @@ class ResultRanker:
         vector_hits = [h for h in l2_only if h.metadata.get("retrieval_origin") != "graph_neighbor"]
         ranked = self._ranker.rank(typed_query, vector_hits)
         dreaming = isinstance(context_reader, ContextReader) and context_reader.uses_dreaming
-        filled = {} if dreaming else None
+        filled = None
         is_visible = getattr(context_reader, "is_visible", None)
-
-        def visible_hit(hit):
-            if not dreaming:
-                return is_visible(hit.uri, ctx)
-            key = (hit.uri, memory_unit_key(hit.metadata) or None)
-            try:
-                filled[key] = context_reader.read_authorized(
-                    hit.uri, ctx, **({"unit_key": key[1]} if key[1] else {}))
-            except (AccessDeniedError, PermissionError, NodeNotFoundError, NodeBrokenError, FileNotFoundError):
-                return False
-            except ValueError:
-                if key[1] is None:
-                    raise
-                return False
-            return True
-
-        if ctx is not None and callable(is_visible):
+        if ctx is not None and dreaming:
+            limit = typed_query.top_k
+            if direct_evidence_reserve is not None or limit < 0:
+                limit = len(ranked)
+            ranked, filled = self._read_visible_prefix(ranked, limit, limit, context_reader, ctx)
+            if graph_hits:
+                graph_keys = [(hit.uri, memory_unit_key(hit.metadata) or None) for hit in graph_hits]
+                graph_bodies = context_reader.read_many(graph_keys, ctx)
+                graph_hits = [hit for hit, key in zip(graph_hits, graph_keys, strict=True)
+                              if self._has_snapshot(graph_bodies[key], strict=True, unit_key=key[1])]
+                filled.update(graph_bodies)
+        elif ctx is not None and callable(is_visible):
             if (direct_evidence_reserve is None and not graph_hits
                     and not self.cfg.expand_hierarchy and not self.cfg.enable_graph_expansion
-                    and typed_query.top_k > 0 and (dreaming or fill_content_for_top_k > 0)
+                    and typed_query.top_k > 0 and fill_content_for_top_k > 0
                     and isinstance(context_reader, ContextReader) and context_reader.uses_native_agfs):
                 ranked, filled = self._read_visible_prefix(
-                    ranked, typed_query.top_k, typed_query.top_k if dreaming else fill_content_for_top_k,
-                    context_reader, ctx,
+                    ranked, typed_query.top_k, fill_content_for_top_k, context_reader, ctx,
                 )
             else:
-                visible = (item for item in ranked if visible_hit(item.hit))
+                visible = (item for item in ranked if is_visible(item.hit.uri, ctx))
                 ranked = list(islice(visible, typed_query.top_k)) if (
                     direct_evidence_reserve is None and typed_query.top_k >= 0
                 ) else list(visible)
-            graph_hits = [hit for hit in graph_hits if visible_hit(hit)]
+            graph_hits = [hit for hit in graph_hits if is_visible(hit.uri, ctx)]
         top = select_scene_evidence(
             ranked, typed_query.top_k, direct_evidence_reserve,
             lambda item: bool(item.hit.metadata.get("scene_expanded")),
@@ -331,7 +326,7 @@ class ResultRanker:
                         block.overview = content_block.overview
                     if not dreaming and content_block.content_excerpt:
                         block.content_excerpt = content_block.content_excerpt
-                except (AccessDeniedError, PermissionError, NodeNotFoundError, NodeBrokenError, FileNotFoundError):
+                except _UNAVAILABLE_ERRORS:
                     unavailable.add(i)
                 except Exception as exc:
                     logger.debug("content fill failed for %s: %s", block.uri, exc)
@@ -350,12 +345,21 @@ class ResultRanker:
         return blocks
 
     @staticmethod
+    def _has_snapshot(block, *, strict=False, unit_key=None):
+        if strict and isinstance(block, Exception):
+            if isinstance(block, _UNAVAILABLE_ERRORS) or (unit_key is not None and isinstance(block, ValueError)):
+                return False
+            raise block
+        return isinstance(block, RetrievedBlock) and block.content_excerpt is not None
+
+    @staticmethod
     def _read_visible_prefix(ranked, top_k, fill_count, reader, ctx):
         """Use committed body reads to select the hydrated prefix in rank order."""
         visible = []
         filled = {}
         cursor = 0
         fill_count = min(fill_count, top_k)
+        dreaming = reader.uses_dreaming
         while cursor < len(ranked) and len(visible) < fill_count:
             batch = ranked[cursor:cursor + fill_count - len(visible)]
             cursor += len(batch)
@@ -363,12 +367,13 @@ class ResultRanker:
             bodies = reader.read_many(keys, ctx)
             for item, key in zip(batch, keys, strict=True):
                 block = bodies[key]
-                if ((isinstance(block, RetrievedBlock) and block.content_excerpt is not None)
-                        or (not reader.uses_dreaming and reader.is_visible(item.hit.uri, ctx))):
+                if (ResultRanker._has_snapshot(block, strict=dreaming, unit_key=key[1])
+                        or (not dreaming and reader.is_visible(item.hit.uri, ctx))):
                     visible.append(item)
                     filled[key] = block
-        remaining = (item for item in ranked[cursor:] if reader.is_visible(item.hit.uri, ctx))
-        visible.extend(islice(remaining, top_k - len(visible)))
+        if not dreaming:
+            remaining = (item for item in ranked[cursor:] if reader.is_visible(item.hit.uri, ctx))
+            visible.extend(islice(remaining, top_k - len(visible)))
         return visible, filled
 
 
