@@ -42,7 +42,8 @@ class ArchiveBuilder:
     - Building relations
     """
 
-    def __init__(self, llm: LLM, schema_registry=None, *, card_format_enabled=False, allow_model_merge=True):
+    def __init__(self, llm: LLM, schema_registry=None, *, card_format_enabled=False, allow_model_merge=True,
+                 dreaming_enabled=False):
         """Initialize ArchiveBuilder.
 
         Args:
@@ -53,6 +54,7 @@ class ArchiveBuilder:
         self._schema_registry = schema_registry
         self._card_format_enabled = card_format_enabled
         self._allow_model_merge = allow_model_merge
+        self._dreaming_enabled = dreaming_enabled
 
     @staticmethod
     def needs_model(candidate: CandidateMemory, plan: WritePlan) -> bool:
@@ -217,6 +219,14 @@ class ArchiveBuilder:
             metadata[EVIDENCE_KEY] = evidence
         else:
             metadata.pop(EVIDENCE_KEY, None)
+        if self._dreaming_enabled and candidate.provenance_ids:
+            quote = " ".join((candidate.evidence_quote or "").split())
+            verified = (any(quote in " ".join(source.split()) for source in candidate.source_contexts)
+                        if candidate.source_contexts else candidate.metadata.get("dreaming_evidence_verified") is True)
+            if quote and verified:
+                metadata["evidence_quote"] = candidate.evidence_quote
+                metadata["attributed_speaker"] = candidate.attributed_speaker
+                metadata["attribution_basis"] = candidate.attribution_basis
 
         # Apply the validated incoming descriptor AFTER existing identity
         # metadata; otherwise an update silently restores the old descriptor.

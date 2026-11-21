@@ -4,12 +4,15 @@ from __future__ import annotations
 
 import logging
 from dataclasses import replace
+from datetime import UTC, datetime
 
+from core.dreaming_access import ACCESS_KEY
 from core.errors import AccessDeniedError, NodeBrokenError, NodeNotFoundError, ValidationError
 from core.interfaces import ContextFS
 from core.models import RequestContext, RetrievedBlock
-from retrieval.identity import canonical_uri
 from core.uri_parser import strip_l2_suffix
+from retrieval.identity import canonical_uri
+from retrieval.temporal import project_when
 
 logger = logging.getLogger(__name__)
 _READ_ERRORS = (AccessDeniedError, PermissionError, NodeNotFoundError, NodeBrokenError, FileNotFoundError)
@@ -33,7 +36,15 @@ def project_memory_unit(node, unit_key: str):
     from extraction.agent_memory import memory_units, node_memory_fields, render_agent_memory
 
     if node.metadata.get("agent_memory_version") != 1:
-        raise ValueError("unit_key requires an Agent memory unit")
+        review = node.metadata.get("dreaming_review", {})
+        fact = review.get("facts", {}).get(unit_key)
+        if not fact or review.get("version") != node.metadata.get("version"):
+            raise ValueError("Memory unit was not found")
+        return replace(node, abstract=fact["abstract"], overview="", content=fact["content"],
+                       metadata={**node.metadata, "unit_key": unit_key,
+                                 "unit_revision": review["version"],
+                                 "grounding": fact["evidence"],
+                                 "provenance_ids": fact["provenance_ids"]})
     fields = node_memory_fields(node)
     unit = next((item for item in memory_units(node.category, fields)
                  if item["key"] == unit_key), None)
@@ -51,6 +62,48 @@ def project_memory_unit(node, unit_key: str):
     )
 
 
+def project_active_memory(node, fs, ctx: RequestContext, *, unit_key: str | None = None):
+    from service.evidence_lifecycle import ensure_sources_active
+
+    node = ensure_sources_active(node, fs, ctx)
+    metadata = node.metadata
+    if metadata.get("dreaming_promotion"):
+        from commit.dreaming_promotion import promotion_is_supported
+
+        if not promotion_is_supported(fs, node, ctx):
+            raise NodeNotFoundError(node.uri)
+    review = metadata.get("dreaming_review", {})
+    if review and review.get("version") == metadata.get("version"):
+        from commit.dreaming import recall_eligible
+        from commit.dreaming_facts import visible_facts
+
+        now = datetime.now(UTC)
+        if not recall_eligible(metadata, now):
+            raise NodeNotFoundError(node.uri)
+        facts = review.get("facts", {})
+        active = visible_facts(node, now) if facts else {}
+        if facts and len(active) < len(facts):
+            if not active or (unit_key is not None and unit_key not in active):
+                raise NodeNotFoundError(node.uri)
+            selected = active.values() if unit_key is None else [active[unit_key]]
+            content = "\n\n".join(fact["content"] for fact in selected)
+            node = replace(node, metadata={**metadata, "when": project_when(metadata.get("when"), content)})
+            if unit_key is None:
+                return replace(node, abstract=next(iter(active.values()))["abstract"], overview="",
+                               content=content)
+    return project_memory_unit(node, unit_key) if unit_key is not None else canonical_agent_node(node)
+
+
+def memory_result_metadata(node):
+    metadata = dict(node.metadata or {})
+    metadata.pop(ACCESS_KEY, None)
+    review = metadata.get("dreaming_review")
+    if review:
+        metadata["dreaming_review"] = {key: value for key, value in review.items()
+                                       if key not in {"facts", "units"}}
+    return metadata
+
+
 class ContextReader:
     def __init__(self, fs: ContextFS | None = None, *, storage_backend: str = "agfs") -> None:
         self._fs = fs
@@ -64,11 +117,18 @@ class ContextReader:
         return (self._storage_backend == "agfs" and isinstance(self._fs, AGFSContextFS)
                 and isinstance(self._fs._client, NativeAGFSClient))
 
+    @property
+    def uses_dreaming(self) -> bool:
+        return getattr(self._fs, "dreaming_enabled", False) is True
+
     def is_visible(self, uri: str, ctx: RequestContext) -> bool:
         """Validate an index hit against the current node status and access scope."""
         uri = canonical_uri(uri)
         try:
             self._check_acl(uri, ctx)
+            if self.uses_dreaming:
+                self.read_authorized(uri, ctx)
+                return True
             exists = getattr(self._fs, "exists", None)
             return bool(exists(uri, ctx)) if callable(exists) else True
         except (AccessDeniedError, PermissionError, NodeNotFoundError, NodeBrokenError, FileNotFoundError):
@@ -99,8 +159,7 @@ class ContextReader:
             logger.warning("[ContextReader] read_node failed for %s: %s", uri, exc, exc_info=True)
             return block
 
-        from service.evidence_lifecycle import ensure_sources_active
-        return self._project(uri, ensure_sources_active(node, self._fs, ctx), unit_key)
+        return self._project(uri, node, unit_key, ctx)
 
     def read_many(
         self, requests: list[tuple[str, str | None]], ctx: RequestContext,
@@ -132,9 +191,7 @@ class ContextReader:
                             logger.warning("[ContextReader] read_node failed for %s: %s", uri, node)
                             results[uri, unit_key] = RetrievedBlock(uri=uri, level_hit="L2")
                         else:
-                            from service.evidence_lifecycle import ensure_sources_active
-                            results[uri, unit_key] = self._project(
-                                uri, ensure_sources_active(node, self._fs, ctx), unit_key)
+                            results[uri, unit_key] = self._project(uri, node, unit_key, ctx)
                     except Exception as exc:
                         results[uri, unit_key] = exc
                 return results
@@ -146,8 +203,15 @@ class ContextReader:
                 results[uri, unit_key] = exc
         return results
 
-    def _project(self, uri, node, unit_key):
-        node = project_memory_unit(node, unit_key) if unit_key is not None else canonical_agent_node(node)
+    def _project(self, uri, node, unit_key, ctx, *, strict=False):
+        if strict or self.uses_dreaming:
+            if node is None:
+                raise NodeNotFoundError(uri)
+            metadata = node.metadata or {}
+            state = metadata.get("status") or metadata.get("lifecycle_status") or metadata.get("visibility") or ""
+            if str(state).lower() in {"archived", "deleted", "broken", "retired", "inactive"}:
+                raise NodeNotFoundError(uri)
+        node = project_active_memory(node, self._fs, ctx, unit_key=unit_key)
         return self._hydrate(uri, node)
 
     @staticmethod
@@ -156,15 +220,24 @@ class ContextReader:
         return RetrievedBlock(uri=uri, level_hit="L2", category=node.category,
             context_type=getattr(node, "context_type", ""),
             owner_space=node.owner_space, abstract=node.abstract, overview=node.overview,
-            content_excerpt=node.content, metadata=dict(node.metadata or {}),
+            content_excerpt=node.content, metadata=memory_result_metadata(node),
             has_overview=bool(node.overview), has_content=bool(node.content))
 
-    def read_authorized(self, uri: str, ctx: RequestContext) -> RetrievedBlock:
+    def read_authorized(self, uri: str, ctx: RequestContext, *, unit_key: str | None = None) -> RetrievedBlock:
         """Strict graph hydration: failed/unauthorized reads never yield evidence.
 
         Reuse dev's canonical ContextFS authorization and Agent body rendering;
         unavailable nodes must fail closed before traversal or injection.
         """
+        uri, node = self._authorized_node(uri, ctx)
+        return self._project(uri, node, unit_key, ctx, strict=True)
+
+    def ranking_projection(self, uri: str, ctx: RequestContext) -> tuple[RetrievedBlock, bool]:
+        uri, node = self._authorized_node(uri, ctx)
+        current = self._project(uri, node, None, ctx, strict=True)
+        return current, current.content_excerpt != node.content
+
+    def _authorized_node(self, uri, ctx):
         self._check_acl(uri, ctx)
         if self._fs is None:
             raise NodeNotFoundError(uri)
@@ -181,8 +254,7 @@ class ContextReader:
         state = metadata.get("status") or metadata.get("lifecycle_status") or metadata.get("visibility") or ""
         if str(state).lower() in {"archived", "deleted", "broken", "retired", "inactive"}:
             raise NodeNotFoundError(uri)
-        from service.evidence_lifecycle import ensure_sources_active
-        return self._hydrate(uri, canonical_agent_node(ensure_sources_active(node, self._fs, ctx)))
+        return uri, node
 
     def _check_acl(self, uri: str, ctx: RequestContext) -> None:
         # SECURITY: RequestContext is mandatory for all read operations

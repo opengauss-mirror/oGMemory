@@ -18,6 +18,34 @@ from session.models import ArchiveEntry
 from tests.unit.commit.test_memory_identity import MemoryFS
 
 
+@pytest.mark.parametrize("mode", ["eager", "fast", "default-writer"])
+def test_write_components_preserve_verified_quote_metadata(mode):
+    from commit.context_writer import ContextWriter
+    from providers.llm.mock_llm import MockLLM
+
+    fs = MemoryFS()
+    fs.dreaming_enabled = True
+    llm = MockLLM()
+    api = MemoryWriteAPI(fs, llm, extraction_mode="fast" if mode == "fast" else "eager",
+                         directory_summary_enabled=False)
+    writer = (ContextWriter(fs, llm, policy_router=api._writer._policy_router,
+                            identity_resolver=api._writer._identity_resolver)
+              if mode == "default-writer" else api._session_writer)
+    quote = "I prefer morning reviews."
+    candidate = CandidateMemory("preference", "user", "morning", "Morning reviews", "Morning reviews",
+                                "Morning reviews", .9, who="alice", evidence_quote=quote,
+                                attributed_speaker="alice", attribution_basis="self_first_person",
+                                source_contexts=[quote], provenance_ids=["archive-one"])
+    ctx = RequestContext("account", "alice", "agent", "session", "trace")
+
+    result = writer.write_candidate(candidate, ctx)
+    node = fs.read_node(result.target_uri, ctx)
+
+    assert {key: node.metadata[key] for key in ("evidence_quote", "attributed_speaker", "attribution_basis")} == {
+        "evidence_quote": quote, "attributed_speaker": "alice", "attribution_basis": "self_first_person",
+    }
+
+
 def _extract(registry, archive, claim, ctx, *, evidence=True):
     quote = archive.messages[0]["content"]
     llm = Mock()

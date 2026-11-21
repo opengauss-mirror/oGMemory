@@ -24,6 +24,7 @@ from core.models import (
 )
 from retrieval.context_reader import ContextReader
 from retrieval.identity import memory_identity, memory_unit_key
+from retrieval.temporal import ISO_DATE as _ISO_DATE, date_tokens as _date_tokens
 from scene.retrieval import select_scene_evidence
 
 logger = logging.getLogger(__name__)
@@ -36,16 +37,11 @@ _TEMPORAL_KEYWORDS = re.compile(
     r")\b",
     re.IGNORECASE,
 )
-_ISO_DATE = re.compile(r"\b\d{4}-\d{2}-\d{2}\b")
 
 
 def is_temporal_query(query: str | None) -> bool:
     text = query or ""
     return bool(_TEMPORAL_KEYWORDS.search(text) or _ISO_DATE.search(text))
-
-
-def _date_tokens(text: str | None) -> set[str]:
-    return set(_ISO_DATE.findall(text or ""))
 
 
 def _temporal_bonus(hit: LeafHit, query_dates: set[str]) -> float:
@@ -234,22 +230,40 @@ class ResultRanker:
         graph_hits = [h for h in l2_only if h.metadata.get("retrieval_origin") == "graph_neighbor"]
         vector_hits = [h for h in l2_only if h.metadata.get("retrieval_origin") != "graph_neighbor"]
         ranked = self._ranker.rank(typed_query, vector_hits)
-        filled = None
+        dreaming = isinstance(context_reader, ContextReader) and context_reader.uses_dreaming
+        filled = {} if dreaming else None
         is_visible = getattr(context_reader, "is_visible", None)
+
+        def visible_hit(hit):
+            if not dreaming:
+                return is_visible(hit.uri, ctx)
+            key = (hit.uri, memory_unit_key(hit.metadata) or None)
+            try:
+                filled[key] = context_reader.read_authorized(
+                    hit.uri, ctx, **({"unit_key": key[1]} if key[1] else {}))
+            except (AccessDeniedError, PermissionError, NodeNotFoundError, NodeBrokenError, FileNotFoundError):
+                return False
+            except ValueError:
+                if key[1] is None:
+                    raise
+                return False
+            return True
+
         if ctx is not None and callable(is_visible):
             if (direct_evidence_reserve is None and not graph_hits
                     and not self.cfg.expand_hierarchy and not self.cfg.enable_graph_expansion
-                    and typed_query.top_k > 0 and fill_content_for_top_k > 0
+                    and typed_query.top_k > 0 and (dreaming or fill_content_for_top_k > 0)
                     and isinstance(context_reader, ContextReader) and context_reader.uses_native_agfs):
                 ranked, filled = self._read_visible_prefix(
-                    ranked, typed_query.top_k, fill_content_for_top_k, context_reader, ctx,
+                    ranked, typed_query.top_k, typed_query.top_k if dreaming else fill_content_for_top_k,
+                    context_reader, ctx,
                 )
             else:
-                visible = (item for item in ranked if is_visible(item.hit.uri, ctx))
+                visible = (item for item in ranked if visible_hit(item.hit))
                 ranked = list(islice(visible, typed_query.top_k)) if (
                     direct_evidence_reserve is None and typed_query.top_k >= 0
                 ) else list(visible)
-            graph_hits = [hit for hit in graph_hits if is_visible(hit.uri, ctx)]
+            graph_hits = [hit for hit in graph_hits if visible_hit(hit)]
         top = select_scene_evidence(
             ranked, typed_query.top_k, direct_evidence_reserve,
             lambda item: bool(item.hit.metadata.get("scene_expanded")),
@@ -283,8 +297,8 @@ class ResultRanker:
 
         # Fill content_excerpt for top-K results (read full content from AGFS)
         unavailable = set()
-        if fill_content_for_top_k > 0 and context_reader and ctx:
-            top_k_to_fill = min(fill_content_for_top_k, len(blocks))
+        if (dreaming or fill_content_for_top_k > 0) and context_reader and ctx:
+            top_k_to_fill = len(blocks) if dreaming else min(fill_content_for_top_k, len(blocks))
             read_many = getattr(context_reader, "read_many", None)
             if filled is None and callable(read_many):
                 requests = [(block.uri, memory_unit_key(block.metadata) or None)
@@ -306,9 +320,16 @@ class ResultRanker:
                             raise content_block
                     block.metadata.update(content_block.metadata or {})
                     block.context_type = content_block.context_type
-                    if content_block.overview:
+                    if dreaming:
+                        block.abstract = content_block.abstract
                         block.overview = content_block.overview
-                    if content_block.content_excerpt:
+                        block.has_overview = content_block.has_overview
+                        block.has_content = content_block.has_content
+                        if i < fill_content_for_top_k or block.content_excerpt is not None:
+                            block.content_excerpt = content_block.content_excerpt
+                    elif content_block.overview:
+                        block.overview = content_block.overview
+                    if not dreaming and content_block.content_excerpt:
                         block.content_excerpt = content_block.content_excerpt
                 except (AccessDeniedError, PermissionError, NodeNotFoundError, NodeBrokenError, FileNotFoundError):
                     unavailable.add(i)
@@ -343,7 +364,7 @@ class ResultRanker:
             for item, key in zip(batch, keys, strict=True):
                 block = bodies[key]
                 if ((isinstance(block, RetrievedBlock) and block.content_excerpt is not None)
-                        or reader.is_visible(item.hit.uri, ctx)):
+                        or (not reader.uses_dreaming and reader.is_visible(item.hit.uri, ctx))):
                     visible.append(item)
                     filled[key] = block
         remaining = (item for item in ranked[cursor:] if reader.is_visible(item.hit.uri, ctx))

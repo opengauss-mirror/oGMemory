@@ -147,13 +147,15 @@ internal_tool_usage_tracker: Optional tracker for oGMem internal tool calls
         policy_router = PolicyRouter(fs, registry=schema_registry, uri_resolver=write_uris)
         from commit.archive_builder import ArchiveBuilder
 
+        dreaming_enabled = getattr(fs, "dreaming_enabled", False) is True
         self._writer = ContextWriter(
             fs,
             llm=self._llm,
             outbox_store=outbox_store,
             policy_router=policy_router,
             archive_builder=ArchiveBuilder(self._llm, schema_registry=schema_registry,
-                                          card_format_enabled=card_format_enabled),
+                                          card_format_enabled=card_format_enabled,
+                                          dreaming_enabled=dreaming_enabled),
             directory_summary_enabled=directory_summary_enabled,
             identity_resolver=MemoryIdentityResolver(
                 fs, write_uris, schema_registry=schema_registry, policy_router=policy_router,
@@ -165,6 +167,7 @@ internal_tool_usage_tracker: Optional tracker for oGMem internal tool calls
             self._fast_writer._archive_builder = ArchiveBuilder(
                 self._llm, schema_registry=schema_registry, card_format_enabled=card_format_enabled,
                 allow_model_merge=False,
+                dreaming_enabled=dreaming_enabled,
             )
             self._fast_writer._directory_summary_enabled = False
         self._pipeline = CandidatePipeline(allow_session_summary=self._fast_extraction)

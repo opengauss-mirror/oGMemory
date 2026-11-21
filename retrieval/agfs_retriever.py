@@ -33,7 +33,12 @@ from core.operation_deadline import check_deadline, operation_deadline
 from extraction.agent_memory import memory_units, node_memory_fields
 from fs.agfs_adapter.node_scanner import published_agfs_uri, safe_agfs_uri
 from retrieval.agfs_fts import AGFSFullTextIndex
-from retrieval.context_reader import canonical_agent_node, project_memory_unit
+from retrieval.context_reader import (
+    canonical_agent_node,
+    memory_result_metadata,
+    project_active_memory,
+    project_memory_unit,
+)
 from retrieval.identity import canonical_uri, memory_unit_key
 from retrieval.owner_scope import canonical_owner_space, expand_owner_space_aliases
 from retrieval.query_planner import QueryPlanner, sanitize_query
@@ -160,7 +165,7 @@ def _roots(ctx: RequestContext, context_type: str) -> list[str]:
 class AGFSRetrieval:
     def __init__(self, fs, config: RetrievalConfig, llm=None, *, fts_enabled: bool = True,
                  fts_ranker: str = "literal", lexical_index: LexicalIndex | None = None,
-                 lexical_backfill=None) -> None:
+                 lexical_backfill=None, access_tracker=None) -> None:
         self._fs = fs
         self._config = config
         self._quick_planner = QueryPlanner(config)
@@ -168,6 +173,7 @@ class AGFSRetrieval:
         self._fts_bm25 = fts_ranker == "sqlite_bm25"
         self._lexical_index = lexical_index
         self._lexical_backfill = lexical_backfill
+        self._access_tracker = access_tracker
         self.fts = (
             AGFSFullTextIndex(self._index_documents, bm25=self._fts_bm25)
             if fts_enabled and lexical_index is None else None
@@ -359,6 +365,8 @@ class AGFSRetrieval:
         native_bounds: dict[str, float] = {}
         native_scores: dict[tuple[str, str], float] = {}
         native_cutoff = 0.0
+        dreaming = getattr(self._fs, "dreaming_enabled", False) is True
+        projected_content = False
         with TraceTimer("agfs_scan") as stage:
             try:
                 with operation_deadline(10.0 if mode == RetrieverMode.THINKING else 5.0):
@@ -392,7 +400,7 @@ class AGFSRetrieval:
                     if candidates is None:
                         candidates = self._candidates(roots, ctx, directories, stage)
                     for uri in candidates:
-                        if native is not None and native_cutoff > native_bounds[uri]:
+                        if native is not None and not dreaming and native_cutoff > native_bounds[uri]:
                             break
                         check_deadline()
                         directory = memory_directory(uri)
@@ -418,18 +426,29 @@ class AGFSRetrieval:
                         stored_uri = self._published_uri(node, uri)
                         if stored_uri is None:
                             continue
+                        projection_changed = False
+                        if dreaming:
+                            try:
+                                current = project_active_memory(node, self._fs, ctx)
+                            except NodeNotFoundError:
+                                continue
+                            projection_changed = current.content != node.content
+                            node = current
                         scoped_plans = native[uri] if native is not None else literal_plans
                         for candidate in self._units(node):
                             for typed, literal, hit in scoped_plans:
                                 if not self._matches_scope(candidate, typed, directory):
                                     continue
                                 if hit is not None:
+                                    if projection_changed and literal.score(candidate) <= 0:
+                                        continue
                                     score = self._score_native_hit(candidate, literal, hit, stage)
                                 else:
                                     score = 1.0 if target == uri else literal.score(candidate)
-                                if score > 0 and score >= threshold:
+                                if score > 0 and (native is not None and dreaming or score >= threshold):
                                     matches.append((score, stored_uri, candidate, literal))
-                                    if native is not None:
+                                    projected_content |= projection_changed
+                                    if native is not None and not dreaming:
                                         identity = (stored_uri, memory_unit_key(candidate.metadata))
                                         native_scores[identity] = max(score, native_scores.get(identity, 0.0))
                         if native is not None and 0 < limit <= len(native_scores):
@@ -441,15 +460,20 @@ class AGFSRetrieval:
             stage.metrics["text_bytes"] = _MAX_TEXT_BYTES - remaining
         trace.add_stage(stage)
 
+        if native is not None and projected_content:
+            matches = [(literal.score(node), uri, node, literal) for _, uri, node, literal in matches]
         hits = []
         identities = set()
         reason = "openGauss BM25 match" if native is not None else "AGFS literal match"
-        index_order = {uri: order for order, uri in enumerate(indexed or ())} if self._fts_bm25 else {}
+        index_order = ({uri: order for order, uri in enumerate(indexed or ())}
+                       if self._fts_bm25 and not projected_content else {})
         for score, uri, node, literal in sorted(
             matches,
             key=lambda match: (index_order.get(match[1], len(index_order)), -match[0], match[1],
                                memory_unit_key(match[2].metadata)),
         ):
+            if score <= 0 or score < threshold:
+                continue
             identity = (uri, memory_unit_key(node.metadata))
             if identity in identities:
                 continue
@@ -461,8 +485,10 @@ class AGFSRetrieval:
                 owner_space=node.owner_space, score=score, abstract=node.abstract,
                 overview=node.overview, has_overview=bool(node.overview), has_content=bool(node.content),
                 content_excerpt=literal.excerpt(node.content) if len(hits) < fill_content_for_top_k else None,
-                match_reason=reason, metadata=dict(node.metadata),
+                match_reason=reason, metadata=memory_result_metadata(node),
             ))
+        if self._access_tracker is not None:
+            self._access_tracker.record_hits((hit.uri for hit in hits), ctx)
         trace.total_ms = (time.monotonic() - started) * 1_000
         return SearchMemoryResult(
             request_id=trace.request_id, query=sanitize_query(query), typed_queries=typed_queries,

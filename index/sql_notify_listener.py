@@ -6,6 +6,7 @@ import logging
 import select
 import threading
 import time
+from collections.abc import Callable
 
 
 logger = logging.getLogger(__name__)
@@ -26,12 +27,15 @@ class SQLNotifyListener:
         worker_id: str = "sql-listener",
         idle_sweep_seconds: float = 30.0,
         reconnect_delay_seconds: float = 1.0,
+        maintenance: Callable[[], None] | None = None,
     ) -> None:
         self._outbox_store = outbox_store
         self._worker = worker
         self._worker_id = worker_id
         self._idle_sweep_seconds = idle_sweep_seconds
         self._reconnect_delay_seconds = reconnect_delay_seconds
+        self._maintenance = maintenance
+        self._next_maintenance_at = 0.0
         self._stop_event = threading.Event()
         self._listener_conn = None
 
@@ -64,6 +68,12 @@ class SQLNotifyListener:
         totals = self._empty_stats()
 
         while not self._stop_event.is_set():
+            if self._maintenance is not None and (now := time.monotonic()) >= self._next_maintenance_at:
+                self._next_maintenance_at = now + self._idle_sweep_seconds
+                try:
+                    self._maintenance()
+                except Exception:
+                    logger.warning("SQL outbox maintenance failed", exc_info=True)
             stats = self._worker.run_once(
                 outbox_store=self._outbox_store,
                 account_ids=[],

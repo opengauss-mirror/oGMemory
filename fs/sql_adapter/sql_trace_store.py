@@ -481,6 +481,23 @@ class SQLTraceEventStore(PoolAdapterMixin):
             for row in rows
         ]
 
+    def dreaming_trace_is_visible(self, evidence_uri, ctx):
+        conn = self._get_connection()
+        try:
+            self.bind_tenant(conn, ctx.account_id)
+            with conn.cursor() as cur:
+                cur.execute(
+                    "SELECT owner_space, agent_id FROM trace_sessions "
+                    "WHERE account_id=%s AND uri=%s AND status='finalized'",
+                    (ctx.account_id, evidence_uri),
+                )
+                row = cur.fetchone()
+                return bool(row and row[1] == ctx.agent_id
+                            and (not ctx.user_id or row[0] == ctx.user_space_name()))
+        finally:
+            conn.rollback()
+            self._return_connection(conn)
+
     def read_skill_trace_event_page(
         self,
         *,

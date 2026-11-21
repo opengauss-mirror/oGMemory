@@ -938,10 +938,13 @@ class OutboxWorker:
         account_id = match.group("account")
         owner_type = match.group("owner_type")
         owner_id = match.group("owner_id")
+        user_id = owner_id if owner_type == "users" else "outbox-worker"
+        if owner_type == "agents" and event.event_type == "DREAM_MEMORY":
+            user_id = ""
 
         return RequestContext(
             account_id=account_id,
-            user_id=owner_id if owner_type == "users" else "outbox-worker",
+            user_id=user_id,
             agent_id=owner_id if owner_type == "agents" else "outbox-worker",
             session_id=f"outbox:{event.event_id}",
             trace_id=f"outbox:{event.event_id}",

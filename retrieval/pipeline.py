@@ -14,11 +14,13 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import sqlite3
 import time
 from concurrent.futures import ThreadPoolExecutor, wait
 from contextvars import copy_context
+from dataclasses import replace
 
-from core.errors import AccessDeniedError, NodeNotFoundError
+from core.errors import AccessDeniedError, EmbeddingError, NodeBrokenError, NodeNotFoundError
 from core.errors import RetrievalError
 from core.models import (
     LeafHit,
@@ -32,7 +34,10 @@ from core.models import (
     TypedQuery,
 )
 from core.uri_parser import strip_l2_suffix
+from core.vector_math import cosine_similarity
 from retrieval.candidate_pool import candidate_top_k
+from retrieval.context_reader import ContextReader
+from retrieval.current_fact_ranking import lexical_ranking
 from retrieval.edge_retrieval_contract import (
     GraphExpansionOutcome,
     RetrievalOrigin,
@@ -42,7 +47,7 @@ from retrieval.edge_retrieval_contract import (
 from retrieval.graph_retriever import GraphRetrievalReport, OneHopRetriever
 from retrieval.hierarchical_searcher import HierarchicalSearcher
 from retrieval.hotness import blend_hotness
-from retrieval.identity import memory_identity
+from retrieval.identity import memory_identity, memory_unit_key
 from retrieval.query_planner import QueryPlanner, sanitize_query
 from retrieval.result_ranker import ResultRanker, _vec_to_leaf
 from retrieval.scene_stage import SceneRetrievalStage
@@ -139,13 +144,17 @@ class RetrievalPipeline:
         # Stage 3
         all_leaf_hits: list[LeafHit] = []
         query_results = []
+        dreaming = isinstance(self._context_reader, ContextReader) and self._context_reader.uses_dreaming
         scene_stage = (self._scene_stage.bind(ctx, typed_queries, trace)
                        if scene_enabled and self._scene_stage else None)
         for tq, sr in zip(typed_queries, all_seed_results):
             reserve = None
+            limit = candidate_top_k(self.cfg, tq.top_k, fallback_top_k=tq.top_k)
+            if getattr(self._context_reader, "uses_dreaming", False) is True:
+                limit = max(limit, self.cfg.global_search_topk)
             leaves = self._run_expand(
                 tq, sr, ctx, trace,
-                limit=candidate_top_k(self.cfg, tq.top_k, fallback_top_k=tq.top_k), mode=mode,
+                limit=limit, mode=mode,
                 score_threshold=score_threshold,
             )
             if scene_stage is not None:
@@ -154,7 +163,8 @@ class RetrievalPipeline:
                     leaves = [hit for hit in leaves if is_visible(hit.uri, ctx)]
                 candidates = scene_stage.apply(leaves, tq, sr.query_vector, ctx, trace)
                 leaves, reserve = candidates.hits, candidates.direct_evidence_reserve
-            query_results.append((tq, leaves, sr if self.cfg.expand_hierarchy else None, reserve))
+            seed = sr if self.cfg.expand_hierarchy and not dreaming else None
+            query_results.append((tq, leaves, seed, reserve))
             all_leaf_hits.extend(leaves)
 
         if self.cfg.enable_graph_expansion and categories != ["session_summary"]:
@@ -188,7 +198,7 @@ class RetrievalPipeline:
 
         # Stage 4
         # Direct mode must not reintroduce candidates rejected by its threshold.
-        merged_seed = self._merge_seeds(all_seed_results) if self.cfg.expand_hierarchy else None
+        merged_seed = self._merge_seeds(all_seed_results) if self.cfg.expand_hierarchy and not dreaming else None
         blocks = self._run_assembly(
             typed_queries, all_leaf_hits, merged_seed, trace, ctx,
             fill_content_for_top_k=fill_content_for_top_k,
@@ -223,7 +233,7 @@ class RetrievalPipeline:
         # Track access hits
         if self._access_tracker is not None:
             hit_uris = [b.uri for b in blocks if hasattr(b, 'uri')]
-            self._access_tracker.record_hits(hit_uris)
+            self._access_tracker.record_hits(hit_uris, ctx)
 
         return SearchMemoryResult(
             request_id=trace.request_id,
@@ -567,10 +577,10 @@ class RetrievalPipeline:
         return result
 
     def _run_expand(self, tq, sr, ctx, trace, *, limit, mode, score_threshold) -> list[LeafHit]:
+        threshold = self.cfg.default_score_threshold if score_threshold is None else score_threshold
         if not self.cfg.expand_hierarchy:
             with TraceTimer("direct_retrieval") as st:
                 st.input_count = len(sr.initial_candidates)
-                threshold = self.cfg.default_score_threshold if score_threshold is None else score_threshold
                 hits = [hit for hit in self._fallback_l2_from_seed(sr) if hit.score > threshold]
                 # Use the existing candidate pool before local semantic heat.
                 hits.sort(key=lambda hit: hit.score, reverse=True)
@@ -579,6 +589,8 @@ class RetrievalPipeline:
                     for hit in hits:
                         hit.score = blend_hotness(hit.score, hit.active_count, hit.updated_at, self.cfg)
                     hits.sort(key=lambda hit: hit.score, reverse=True)
+                hits = self._refresh_projection_scores(hits, sr.query_vector, ctx, threshold,
+                                                       query=tq.text, blend=bool(sr.query_vector))
                 st.output_count = len(hits)
             trace.add_stage(st)
             return hits
@@ -604,6 +616,7 @@ class RetrievalPipeline:
                         tq, sr, ctx,
                         limit=limit, mode=mode, score_threshold=score_threshold,
                     )
+                    leaves = self._refresh_projection_scores(leaves, sr.query_vector, ctx, threshold, query=tq.text, blend=True)
                 except Exception as exc:
                     logger.error("[hierarchical] expand failed: %s", exc, exc_info=True)
                     raise
@@ -611,7 +624,73 @@ class RetrievalPipeline:
             trace.add_stage(st)
             return leaves
 
-        return self._fallback_l2_from_seed(sr)
+        return self._refresh_projection_scores(self._fallback_l2_from_seed(sr), sr.query_vector, ctx, threshold, query=tq.text)
+
+    def _refresh_projection_scores(self, hits, query_vector, ctx, threshold, *, query, blend=False):
+        """Score current fact projections with the query's existing vector."""
+        reader = self._context_reader
+        hybrid = self.cfg.hybrid_enabled
+        if ((not query_vector and not hybrid) or ctx is None
+                or not isinstance(reader, ContextReader) or not reader.uses_dreaming):
+            return hits
+        projected, unavailable, bodies = [], set(), {}
+        ordered = sorted(hits, key=lambda hit: bool(memory_unit_key(hit.metadata))) if hybrid else hits
+        for hit in ordered:
+            unit_key = memory_unit_key(hit.metadata)
+            if (str(hit.metadata.get("context_type", "MEMORY")).upper() != "MEMORY"
+                    or (unit_key and (not hybrid or not projected))):
+                continue
+            try:
+                if unit_key:
+                    current, changed = reader.read_authorized(hit.uri, ctx, unit_key=unit_key), False
+                else:
+                    current, changed = reader.ranking_projection(hit.uri, ctx)
+            except (AccessDeniedError, PermissionError, NodeNotFoundError, NodeBrokenError, FileNotFoundError):
+                unavailable.add(id(hit))
+                continue
+            except ValueError:
+                if not unit_key:
+                    raise
+                unavailable.add(id(hit))
+                continue
+            hit.abstract, hit.overview = current.abstract, current.overview
+            hit.metadata.update(current.metadata)
+            bodies[id(hit)] = current
+            if changed:
+                projected.append((hit, current))
+        visible = [hit for hit in hits if id(hit) not in unavailable]
+        if projected:
+            pool = [hit for hit in visible if id(hit) in bodies] if hybrid else [hit for hit, _ in projected]
+            try:
+                scored = []
+                if query_vector and (not hybrid or self.cfg.semantic_weight > 0):
+                    vectors = self.seed_retriever.embedder.embed_texts([bodies[id(hit)].content_excerpt for hit in pool])
+                    scored = [(hit, cosine_similarity(query_vector, vector, strict_dimensions=True))
+                              for hit, vector in zip(pool, vectors, strict=True)]
+                if hybrid:
+                    semantic = [replace(hit, score=score) for hit, score in sorted(
+                        scored, key=lambda pair: pair[1], reverse=True) if score > 0]
+                    lexical = lexical_ranking(query, pool, bodies) if self.cfg.lexical_weight > 0 else []
+                    fused = self.seed_retriever._weighted_rrf(semantic, lexical,
+                        semantic_weight=self.cfg.semantic_weight, lexical_weight=self.cfg.lexical_weight,
+                        rrf_k=self.cfg.rrf_k)
+                    visible = [hit for hit in visible if id(hit) not in bodies]
+                    for seed in fused:
+                        if seed.score > threshold:
+                            seed.score = blend_hotness(seed.score, seed.active_count, seed.updated_at, self.cfg) if blend else seed.score
+                            visible.append(_vec_to_leaf(seed))
+                else:
+                    for hit, score in scored:
+                        if score <= threshold:
+                            visible.remove(hit)
+                        else:
+                            hit.score = blend_hotness(score, hit.active_count, hit.updated_at, self.cfg) if blend else score
+            except (EmbeddingError, TimeoutError, ConnectionError, sqlite3.Error) as exc:
+                logger.warning("Current-content ranking unavailable (%s)", type(exc).__name__)
+                pending = {id(hit) for hit, _ in projected}
+                visible = [hit for hit in visible if id(hit) not in pending]
+        visible.sort(key=lambda hit: hit.score, reverse=True)
+        return visible
 
     def _run_assembly(
         self, typed_queries, leaf_hits, merged_seed, trace, ctx=None,
