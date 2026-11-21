@@ -16,6 +16,7 @@ from jsonschema import Draft202012Validator
 
 from core.dreaming_evidence import EVIDENCE_KEY, evidence_metadata
 from core.errors import (
+    ConcurrentModificationError,
     ExtractionIncompleteError,
     LLMOutputTruncatedError,
     MemoryCardFormatError,
@@ -353,10 +354,17 @@ def render_sections(category, sections):
 
 
 class NodeProcessor:
-    def __init__(self, resolver, llm, prefetcher=None):
+    def __init__(self, resolver, llm, prefetcher=None, *, defer_existing=None):
         self.resolver, self.llm, self.prefetcher = resolver, llm, prefetcher
+        self.defer_existing = defer_existing
 
     def _recall(self, drafts, ctx, staged, cache=None):
+        if (self.defer_existing is not None and any(not draft.target_uri for draft in drafts)
+                and all(draft.target_uri or self.defer_existing(draft) for draft in drafts)):
+            explicit = {draft.target_uri for draft in drafts if draft.target_uri}
+            return [*staged.values(), *(
+                self.resolver.fs.read_node(uri, ctx) for uri in sorted(explicit - staged.keys())
+            )]
         cache = cache if cache is not None else {"catalogs": {}, "reads": {}}
         categories = {c.category for c in drafts}
         if any((c.scope_ref or c.category == "entity" and c.object_name)
@@ -626,6 +634,12 @@ class NodeProcessor:
         chains = []
         for drafts in groups.values():
             recalled = self._recall(drafts, ctx, {}, recall_cache)
+            if self.defer_existing is not None:
+                versions = {node.uri: node.metadata.get("version", 0) for node in recalled}
+                for draft in drafts:
+                    version = versions.get(draft.target_uri)
+                    if version is not None and version != draft.expected_version:
+                        raise ConcurrentModificationError(draft.target_uri, draft.expected_version, version)
             targets = {n.uri for n in recalled}
             matches = [chain for chain in chains if chain[1] & targets]
             batches = [(drafts, recalled)]

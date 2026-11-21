@@ -128,6 +128,10 @@ internal_tool_usage_tracker: Optional tracker for oGMem internal tool calls
         self._dual_pass_enabled = dual_pass_enabled and not self._fast_extraction
         self._node_processing_enabled = node_processing_enabled and not self._fast_extraction
         self._graph_enabled = graph_enabled
+        self._defer_semantic = (
+            not graph_enabled and getattr(fs, "dreaming_enabled", False) is True
+            and callable(getattr(type(fs), "dreaming_candidates", None))
+        )
         self._relation_store = relation_store
         self._relation_candidate_service = relation_candidate_service
         if graph_enabled and relation_store is None:
@@ -208,6 +212,7 @@ internal_tool_usage_tracker: Optional tracker for oGMem internal tool calls
                 decision_client=self._decision_client,
                 read_probability_threshold=self._read_probability_threshold,
                 source_occurrence_reconciliation_enabled=self._source_occurrence_reconciliation_enabled,
+                defer_semantic=self._defer_semantic,
                 dual_pass_enabled=self._dual_pass_enabled,
                 node_processing_enabled=self._node_processing_enabled,
                 schema_registry=self._schema_registry,
@@ -230,6 +235,7 @@ internal_tool_usage_tracker: Optional tracker for oGMem internal tool calls
                 decision_client=self._decision_client,
                 read_probability_threshold=self._read_probability_threshold,
                 source_occurrence_reconciliation_enabled=self._source_occurrence_reconciliation_enabled,
+                defer_semantic=self._defer_semantic,
                 dual_pass_enabled=self._dual_pass_enabled,
                 node_processing_enabled=self._node_processing_enabled,
                 schema_registry=self._schema_registry,
@@ -409,6 +415,11 @@ internal_tool_usage_tracker: Optional tracker for oGMem internal tool calls
             check_deadline()
             filtered = self._pipeline.filter_by_confidence(candidates, confidence_threshold)
             extracted_count, filtered_count = len(candidates), len(candidates) - len(filtered)
+            if not self._fast_extraction and (self._defer_semantic or not self._node_processing_enabled):
+                from commit.topic_aliases import reconcile_topic_aliases
+
+                filtered = reconcile_topic_aliases(
+                    filtered, messages, ctx, self._writer._identity_resolver, self._llm)
             if self._node_processing_enabled:
                 def reconcile():
                     nonlocal extracted_count, filtered_count
@@ -439,7 +450,8 @@ internal_tool_usage_tracker: Optional tracker for oGMem internal tool calls
                             raise
                         filtered, partial_error = exc.candidates, exc
                     else:
-                        prepared = sorted(exc.candidates, key=lambda candidate: not bool(candidate.target_uri))
+                        prepared = sorted(self._deferred_candidates(exc.candidates),
+                                          key=lambda candidate: not bool(candidate.target_uri))
                         if publication_scope is None:
                             preflight(prepared)
                         if before_write is not None:
@@ -454,14 +466,11 @@ internal_tool_usage_tracker: Optional tracker for oGMem internal tool calls
                                                             refresh_profile=refresh_profile,
                                                             publication_scope=publication_scope)
                         raise
-            elif not self._fast_extraction:
-                from commit.topic_aliases import reconcile_topic_aliases
-                filtered = reconcile_topic_aliases(
-                    filtered, messages, ctx, self._writer._identity_resolver, self._llm)
             # Read-bound snapshots must consume their observed versions before
             # unbound source facts can merge into those nodes. Freeze this order
             # with the new checkpoint; accepted batches retain their exact order.
-            filtered = sorted(filtered, key=lambda candidate: not bool(candidate.target_uri))
+            filtered = sorted(self._deferred_candidates(filtered),
+                              key=lambda candidate: not bool(candidate.target_uri))
             if self._card_format_enabled:
                 from extraction.card_format import validate_memory_card
                 for candidate in filtered:
@@ -606,13 +615,28 @@ internal_tool_usage_tracker: Optional tracker for oGMem internal tool calls
         return {"native_relation_accepted": len(edges), "native_relation_rejections": rejected,
                 **self._store_relations(edges, ctx, checkpoint)}
 
+    def _can_defer(self, candidate):
+        return (
+            self._defer_semantic and not candidate.target_uri and bool(candidate.provenance_ids)
+            and candidate.category in {"entity", "preference", "pattern", "event", "case"}
+            and self._writer._identity_resolver.handles(candidate)
+        )
+
+    def _deferred_candidates(self, candidates):
+        return [
+            replace(candidate, metadata={**candidate.metadata, "dreaming_deferred": True})
+            if self._can_defer(candidate) else candidate
+            for candidate in candidates
+        ]
+
     def _node_processor(self):
         from extraction.prefetch import MemoryPrefetcher
         resolver = self._writer._identity_resolver
         prefetcher = (MemoryPrefetcher(self._fs, self._vector_index, self._embedder,
                                      self._schema_registry, resolver.uris)
                       if self._vector_index is not None and self._embedder is not None else None)
-        return NodeProcessor(resolver, self._llm, prefetcher)
+        return NodeProcessor(resolver, self._llm, prefetcher,
+                             defer_existing=self._can_defer if self._defer_semantic else None)
 
     def _write_checkpointed_candidates(self, candidates, ctx, checkpoint, *, refresh_profile=None,
                                        source_only=False, publication_scope=None):
