@@ -134,3 +134,42 @@ func (p *dynamicProvider) Ping(c context.Context) error {
 	return nativeError(C.native_ping(p.native))
 }
 func (p *dynamicProvider) Close() error { return nativeError(C.native_close(p.native)) }
+
+func (p *dynamicProvider) ExecuteProgram(ctx context.Context, program Program) ([]byte, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	var allocations []unsafe.Pointer
+	defer func() {
+		for _, ptr := range allocations {
+			C.free(ptr)
+		}
+	}()
+	slice := func(value string) C.OvCacheByteSliceV1 {
+		ptr := C.CBytes([]byte(value))
+		allocations = append(allocations, ptr)
+		return C.OvCacheByteSliceV1{data: (*C.uint8_t)(ptr), len: C.size_t(len(value))}
+	}
+	id, source := slice(program.ID), slice(program.Source)
+	keys := make([]C.OvCacheByteSliceV1, len(program.Keys))
+	args := make([]C.OvCacheByteSliceV1, len(program.Args))
+	for i, value := range program.Keys {
+		keys[i] = slice(value)
+	}
+	for i, value := range program.Args {
+		args[i] = slice(value)
+	}
+	var kp, ap *C.OvCacheByteSliceV1
+	if len(keys) > 0 {
+		kp = &keys[0]
+	}
+	if len(args) > 0 {
+		ap = &args[0]
+	}
+	result := C.native_program(p.native, id, source, kp, C.size_t(len(keys)), ap, C.size_t(len(args)))
+	defer C.native_release(result.value)
+	if err := nativeError(result.status); err != nil {
+		return nil, err
+	}
+	return C.GoBytes(unsafe.Pointer(result.value.data), C.int(result.value.len)), nil
+}

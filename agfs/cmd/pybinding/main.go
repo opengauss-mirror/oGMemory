@@ -13,6 +13,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"github.com/c4pt0r/agfs/agfs-server/pkg/config"
+	"github.com/ogmemory/cache-runtime/pathlock"
 	"path"
 	"regexp"
 	"sync"
@@ -887,6 +888,12 @@ func AGFS_ConfigureCache(configJSON *C.char) *C.char {
 	}
 	globalFSMu.Lock()
 	defer globalFSMu.Unlock()
+	if err := cfg.CacheFS.Validate(); err != nil {
+		return C.CString(err.Error())
+	}
+	if err := globalFS.ConfigurePathLock(cfg.PathLock, cfg.Cache); err != nil {
+		return C.CString(err.Error())
+	}
 	if err := globalFS.ConfigureCache(cfg.CacheFS, cfg.Cache); err != nil {
 		return C.CString(err.Error())
 	}
@@ -910,5 +917,19 @@ func AGFS_CacheStats() *C.char {
 	globalFSMu.RLock()
 	defer globalFSMu.RUnlock()
 	data, _ := json.Marshal(globalFS.CacheStats())
+	return C.CString(string(data))
+}
+
+//export AGFS_PathLock
+func AGFS_PathLock(clientID C.int64_t, requestJSON *C.char) *C.char {
+	var request pathlock.Request
+	if err := json.Unmarshal([]byte(C.GoString(requestJSON)), &request); err != nil {
+		return C.CString(`{"error":"invalid pathlock request"}`)
+	}
+	result, err := globalFS.PathLock(context.Background(), request)
+	if err != nil {
+		return C.CString(`{"error":"pathlock failed; ownership is not confirmed"}`)
+	}
+	data, _ := json.Marshal(result)
 	return C.CString(string(data))
 }

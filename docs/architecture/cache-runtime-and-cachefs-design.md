@@ -661,3 +661,18 @@ P7 至少覆盖：
 性能与格式选择：采用 6.3 的 magic + JSON envelope 和 7.3 的本地 generation 表；尚无批量目录预取。Runtime MGet 当前通过有界调用预算内顺序 Get 实现，不承诺原子快照或单次网络往返。CacheFS 对每个 mount 使用一把读写操作锁保证失效顺序，写操作会等待同挂载的在途回源；正式性能验收需包含这一代价。DynamicProvider v1 的列表、集合、原子程序等可选扩展尚未开放，只有 KV 基础能力可用。
 
 使用与验证步骤见 [CacheFS 使用与验证](cachefs-usage.md)。真实 S3/MySQL、第三方 SDK adapter、Redis Cluster/Sentinel 及 Linux amd64 发布物仍需各自环境验收，不能由 fixture 和 SQLite 测试替代。
+
+## 14. 可选业务路径锁实现补充
+
+P6 首版新增 `pathlock.backend` 选择，只有 `cache` 启用 CacheRuntime，缺省及其他值保留原文件锁。接入 AGFS 资源变更锁及其复用者；update-lock、workspace mutex、SQL advisory lock 不自动迁移。当前按 exact 路径实现，采用版本化原子程序、pending→清理旧发布源→active、按 owner 续租/释放及失败关闭。过期记录保留 retired owner，以支持恢复者再次崩溃后的接续清理。
+
+HTTP 模式由 AGFS 端执行协调，不要求 Python 公共 KV native consumer；native 模式复用现有 libagfsbinding，两个 consumer 在 AGFS 装配中共用 Runtime 和连接池。本次仍不实现 Python 公共 KV API，也不引入独立 Go 宿主库。Redis 首版限定可靠持久化的 standalone/noeviction/AOF always；Dynamic 通过现有脚本槽位执行同一程序，不新增第三方专属 Provider。具体配置、切换边界及验收入口见 [PathLock 缓存后端](pathlock-cache-backend.md)。第 13 节“P6 未实施”描述的是首版文件缓存交付时的历史状态。
+
+
+### 14.1 PathLock 修复与续租优化
+
+零超时保留立即尝试一次的非阻塞获取语义，兼容 Outbox processing 和 agent worker claim。pending 阶段即开始按 owner 续租，续租不激活租约、不丢弃 retired 恢复链；清理完成后仍须 activate 和所有权检查。最终清理/释放异常只记录日志，不覆盖原业务异常或改写已完成的提交结果；清理失败保留协调记录用于后续恢复，提交前与退出时的所有权失败仍报错。
+
+Python 每个进程按 AGFS authority 共享续租线程，再按 account 和租期合并；独立 authority 不互相阻塞，租约清空后退出线程，fork 后重建调度器。新增 `ogmemory.pathlock.refresh_batch.v1`，每批最多 64 个同 account 的独立 owner，并按 JSON 请求大小拆批；输入先完整校验，结果逐项报告，不复活过期租约。该能力仅优化续租，不开放批量获取或 Tree API。
+
+Redis 使用 EVALSHA 和 NOSCRIPT 后的 EVAL 回退复用脚本缓存，仅在确定脚本未执行时回退。超时、结果未知及普通脚本错误不重试。回归覆盖非阻塞业务 claim、慢恢复与恢复者崩溃、最终释放失败、批量续租隔离及脚本缓存清空/响应丢失。

@@ -228,6 +228,9 @@ func main() {
 
 	// Create mountable file system
 	mfs := mountablefs.NewMountableFS(poolConfig)
+	if err := mfs.ConfigurePathLock(cfg.PathLock, cfg.Cache); err != nil {
+		log.Fatalf("PathLock configuration failed: %v", err)
+	}
 	if err := mfs.ConfigureCache(cfg.CacheFS, cfg.Cache); err != nil {
 		log.Fatalf("Cache configuration failed: %v", err)
 	}

@@ -2,6 +2,7 @@ package mountablefs
 
 import (
 	"fmt"
+	"github.com/ogmemory/cache-runtime/pathlock"
 	"io"
 	"strings"
 	"sync"
@@ -39,6 +40,8 @@ type PluginFactory func() plugin.ServicePlugin
 // MountableFS is a FileSystem that supports mounting service plugins at specific paths
 type MountableFS struct {
 	cacheConfig         cachefs.Config
+	pathLocks           *pathlock.Engine
+	runtimeConfig       string
 	cacheRuntime        cache.Runtime
 	ownsCache           bool
 	localCacheAmbiguous bool // protected by mu, sticky until the filesystem is recreated
@@ -578,7 +581,7 @@ func (mfs *MountableFS) readDir(path string, fresh bool) ([]filesystem.FileInfo,
 		// Also check for any nested mounts directly under this path
 		// e.g. mounted at /mnt, and we have /mnt/foo mounted
 		tree := mfs.mountTree.Load().(*iradix.Tree)
-		
+
 		// We want to find all mounts that are strictly children of `path`
 		// e.g. path="/mnt", mount="/mnt/foo" -> prefix match "/mnt/"
 		prefix := path
@@ -592,7 +595,7 @@ func (mfs *MountableFS) readDir(path string, fresh bool) ([]filesystem.FileInfo,
 			// Only show direct children
 			// e.g. prefix="/mnt/", mountPath="/mnt/foo" -> OK
 			// mountPath="/mnt/foo/bar" -> SKIP (will be shown when listing /mnt/foo)
-			
+
 			rel := strings.TrimPrefix(mountPath, prefix)
 			if !strings.Contains(rel, "/") && rel != "" {
 				// Avoid duplicates if the plugin already reported it
@@ -635,7 +638,7 @@ func (mfs *MountableFS) readDir(path string, fresh bool) ([]filesystem.FileInfo,
 	// Walk all keys that have this prefix
 	tree.Root().WalkPrefix([]byte(prefix), func(k []byte, v interface{}) bool {
 		mountPath := string(k)
-		
+
 		// Extract the next directory component
 		rel := strings.TrimPrefix(mountPath, prefix)
 		if rel == "" {
@@ -659,7 +662,7 @@ func (mfs *MountableFS) readDir(path string, fresh bool) ([]filesystem.FileInfo,
 				},
 			})
 		}
-		return false 
+		return false
 	})
 
 	if len(infos) > 0 {
@@ -716,7 +719,7 @@ func (mfs *MountableFS) Stat(path string) (*filesystem.FileInfo, error) {
 	if !strings.HasSuffix(prefix, "/") {
 		prefix += "/"
 	}
-	
+
 	isParent := false
 	tree.Root().WalkPrefix([]byte(prefix), func(k []byte, v interface{}) bool {
 		isParent = true

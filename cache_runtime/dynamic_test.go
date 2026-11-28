@@ -114,3 +114,27 @@ func TestDynamicAliasedOutputAndBatchDelete(t *testing.T) {
 		t.Fatalf("batch delete: count=%d err=%v", count, err)
 	}
 }
+
+func TestDynamicProgramByteContract(t *testing.T) {
+	for _, mode := range []string{"", "badoutput", "aliasoutput"} {
+		t.Run(mode, func(t *testing.T) {
+			r, err := New(Config{Provider: "dynamic", CommandTimeoutMS: 500, Params: map[string]interface{}{"library": compileFixture(t, false), "mode": mode}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer r.Close(context.Background())
+			result, err := ExecuteProgram(context.Background(), r, Program{ID: "fixture.echo.v1", Source: "fixture", Args: []string{"binary\x00value"}})
+			if mode == "" {
+				if err != nil || string(result) != "binary\x00value" {
+					t.Fatal(result, err)
+				}
+			} else if !errors.Is(err, ErrInvalidData) {
+				t.Fatal(err)
+			}
+			_, err = ExecuteProgram(context.Background(), r, Program{ID: "ogmemory.pathlock.exact.v1", Source: "probe", Args: []string{"probe"}})
+			if !errors.Is(err, ErrUnsupported) {
+				t.Fatal("callback must not imply pathlock support", err)
+			}
+		})
+	}
+}

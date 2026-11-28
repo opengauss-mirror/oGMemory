@@ -4276,6 +4276,8 @@ internal_tool_usage_tracker=self._internal_tool_usage,
 
     def _get_agfs_client(self):
         if self._cfg.agfs_transport == "http":
+            if self._cfg.pathlock_backend == "cache":
+                return create_agfs_client(self._cfg, http_client_class=AGFSClient)
             return AGFSClient(api_base_url=self._agfs_base_url)
         with self._init_lock:
             if self._native_agfs_client is None:

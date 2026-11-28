@@ -180,3 +180,53 @@ int native_close(NativeCache *n) {
   free(n);
   return s;
 }
+
+// Release well-formed optional script trees even when this consumer rejects
+// their type. Inspect only tracked allocations, and retire parents before
+// following children so aliases and cycles cannot cause repeated frees.
+static size_t tracked_size(void *ptr) {
+  size_t size = 0;
+  pthread_mutex_lock(&alloc_mu);
+  for (struct allocation *a = allocations; a; a = a->next)
+    if (a->ptr == ptr) { size = a->len; break; }
+  pthread_mutex_unlock(&alloc_mu);
+  return size;
+}
+static void release_script(OvCacheScriptValueV1 value, unsigned depth) {
+  native_release(value.bytes);
+  size_t size = tracked_size(value.items);
+  if (!size) return;
+  OvCacheScriptValueV1 *copy = NULL;
+  if (depth < 16 && value.items_len <= 4096 &&
+      value.items_len <= size / sizeof(*value.items) && value.items_len) {
+    copy = malloc(value.items_len * sizeof(*copy));
+    if (copy) memcpy(copy, value.items, value.items_len * sizeof(*copy));
+  }
+  host_free((uint8_t *)value.items, 0, 0);
+  if (copy) {
+    for (size_t i = 0; i < value.items_len; i++) release_script(copy[i], depth + 1);
+    free(copy);
+  }
+}
+
+// Versioned coordination programs return a bounded byte schema. Other script
+// result types are outside this optional consumer contract.
+NativeResult native_program(NativeCache *n, OvCacheByteSliceV1 id,
+    OvCacheByteSliceV1 source, const OvCacheByteSliceV1 *keys, size_t keys_len,
+    const OvCacheByteSliceV1 *args, size_t args_len) {
+  NativeResult r = {0};
+  if (!n->api->execute_script) { r.status = OV_CACHE_STATUS_UNSUPPORTED_OPERATION; return r; }
+  OvCacheScriptValueV1 output = {0};
+  OvCacheOwnedBufferV1 error = {0};
+  int status = n->api->execute_script(n->provider, id, source, keys, keys_len,
+      args, args_len, &output, &error);
+  int good = output.kind == OV_CACHE_SCRIPT_BYTES && valid(output.bytes)
+      && output.bytes.len <= 8192 && !output.items && !output.items_len
+      && !output.integer && !output.boolean;
+  if (output.bytes.data == error.data && error.data) good = 0;
+  r.status = finish(status, error);
+  if (!r.status && !good) r.status = OV_CACHE_STATUS_INVALID_DATA;
+  if (!r.status) r.value = output.bytes;
+  else release_script(output, 0);
+  return r;
+}

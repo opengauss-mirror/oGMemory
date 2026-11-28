@@ -657,6 +657,7 @@ class OgMemConfig:
     skill_sync_target: str | None = None
 
     # -- AGFS (used when storage_backend=agfs) ---------------------------------
+    pathlock_backend: str = "filesystem"
     agfs_transport: str = "http"
     agfs_native_library: str = "/opt/agfs/libagfsbinding.so"
     agfs_native_config: str = "/opt/agfs/config.yaml"
@@ -2191,6 +2192,7 @@ class OgMemConfig:
             skill_sync_target=_resolve(
                 sedimentation.get("sync_target"), "OGMEM_SKILL_SYNC_TARGET", None,
             ),
+            pathlock_backend=_resolve((raw.get("pathlock") or {}).get("backend"), "OGMEM_PATHLOCK_BACKEND", "filesystem"),
             # AGFS
             agfs_base_url=agfs_url or "http://127.0.0.1:1833",
             agfs_transport=_resolve(agfs.get("transport"), "AGFS_TRANSPORT", agfs_default_transport),

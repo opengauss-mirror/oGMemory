@@ -107,3 +107,28 @@ func (r *redisProvider) Delete(c context.Context, keys []string) (uint64, error)
 }
 func (r *redisProvider) Ping(c context.Context) error { return r.client.Ping(c).Err() }
 func (r *redisProvider) Close() error                 { return r.client.Close() }
+
+// ExecuteProgram uses the Redis script cache. Only an explicit NOSCRIPT permits
+// fallback to EVAL; timeouts and unknown mutation results are never retried.
+func (r *redisProvider) ExecuteProgram(ctx context.Context, p Program) ([]byte, error) {
+	args := make([]interface{}, len(p.Args))
+	for i, value := range p.Args {
+		args[i] = value
+	}
+	value, err := redis.NewScript(p.Source).Run(ctx, r.client, p.Keys, args...).Text()
+	return []byte(value), err
+}
+
+// Coordination records must never disappear through capacity eviction.
+func (r *redisProvider) CheckCoordination(ctx context.Context) error {
+	for name, wanted := range map[string]string{"maxmemory-policy": "noeviction", "appendonly": "yes", "appendfsync": "always"} {
+		settings, err := r.client.ConfigGet(ctx, name).Result()
+		if err != nil {
+			return err
+		}
+		if settings[name] != wanted {
+			return fmt.Errorf("%w: pathlock requires Redis %s=%s", ErrInvalidArgument, name, wanted)
+		}
+	}
+	return nil
+}

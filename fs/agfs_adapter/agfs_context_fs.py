@@ -84,6 +84,7 @@ class _ResourceMutationLease:
         lock_path: str,
         owner_token: str,
         lost: Event,
+        ownership_check=None,
     ) -> None:
         self._fs = fs
         self.uri = uri
@@ -91,13 +92,14 @@ class _ResourceMutationLease:
         self.lock_path = lock_path
         self.owner_token = owner_token
         self._lost = lost
+        self._ownership_check = ownership_check
 
     def ensure_owned(self) -> None:
         """Fail closed once the lease or canonical lock ownership is lost."""
 
-        if self._lost.is_set() or not self._fs._owns_resource_mutation_lock(
-            self.lock_path,
-            self.owner_token,
+        if self._lost.is_set() or not (
+            self._ownership_check() if self._ownership_check is not None else
+            self._fs._owns_resource_mutation_lock(self.lock_path, self.owner_token)
         ):
             raise RuntimeError(
                 f"lost AGFS code-resource mutation lock for {self.uri}"
@@ -1287,6 +1289,11 @@ class AGFSContextFS:
         """Serialize code-resource writes and deletes across AGFS processes."""
 
         self._ensure_accessible(uri, ctx)
+        backend = vars(self._client).get("_pathlock_backend")
+        if backend is not None:
+            with backend.acquire(self, uri, ctx, timeout_seconds) as lease:
+                yield lease
+            return
         node_path = self._uri_to_agfs_path(uri)
         final_path = PurePosixPath(node_path.rstrip("/"))
         parent_path = str(final_path.parent) + "/"

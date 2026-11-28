@@ -2,6 +2,7 @@ package config
 
 import (
 	"fmt"
+	"github.com/ogmemory/cache-runtime/pathlock"
 	"os"
 
 	"github.com/c4pt0r/agfs/agfs-server/pkg/cachefs"
@@ -12,6 +13,7 @@ import (
 // Config represents the entire configuration file
 type Config struct {
 	Cache           cache.Config            `yaml:"cache" json:"cache"`
+	PathLock        pathlock.Config         `yaml:"pathlock" json:"pathlock"`
 	CacheFS         cachefs.Config          `yaml:"cachefs" json:"cachefs"`
 	Server          ServerConfig            `yaml:"server"`
 	Plugins         map[string]PluginConfig `yaml:"plugins"`
@@ -26,28 +28,28 @@ type ServerConfig struct {
 
 // ExternalPluginsConfig contains configuration for external plugins
 type ExternalPluginsConfig struct {
-	Enabled       bool              `yaml:"enabled"`
-	PluginDir     string            `yaml:"plugin_dir"`
-	AutoLoad      bool              `yaml:"auto_load"`
-	PluginPaths   []string          `yaml:"plugin_paths"`
-	WASIMountPath string            `yaml:"wasi_mount_path"` // Directory to mount for WASI filesystem access
-	WASM          WASMPluginConfig  `yaml:"wasm"`            // WASM plugin specific configuration
+	Enabled       bool             `yaml:"enabled"`
+	PluginDir     string           `yaml:"plugin_dir"`
+	AutoLoad      bool             `yaml:"auto_load"`
+	PluginPaths   []string         `yaml:"plugin_paths"`
+	WASIMountPath string           `yaml:"wasi_mount_path"` // Directory to mount for WASI filesystem access
+	WASM          WASMPluginConfig `yaml:"wasm"`            // WASM plugin specific configuration
 }
 
 // WASMPluginConfig contains configuration for WASM plugins
 type WASMPluginConfig struct {
-	InstancePoolSize     int `yaml:"instance_pool_size"`      // Maximum concurrent instances per plugin (default: 10)
-	InstanceMaxLifetime  int `yaml:"instance_max_lifetime"`   // Maximum instance lifetime in seconds (0 = unlimited)
-	InstanceMaxRequests  int `yaml:"instance_max_requests"`   // Maximum requests per instance (0 = unlimited)
-	HealthCheckInterval  int `yaml:"health_check_interval"`   // Health check interval in seconds (0 = disabled)
+	InstancePoolSize     int  `yaml:"instance_pool_size"`     // Maximum concurrent instances per plugin (default: 10)
+	InstanceMaxLifetime  int  `yaml:"instance_max_lifetime"`  // Maximum instance lifetime in seconds (0 = unlimited)
+	InstanceMaxRequests  int  `yaml:"instance_max_requests"`  // Maximum requests per instance (0 = unlimited)
+	HealthCheckInterval  int  `yaml:"health_check_interval"`  // Health check interval in seconds (0 = disabled)
 	EnablePoolStatistics bool `yaml:"enable_pool_statistics"` // Enable pool statistics collection
 }
 
 // PluginConfig can be either a single plugin or an array of plugin instances
 type PluginConfig struct {
 	// For single instance plugins
-	Enabled bool   `yaml:"enabled"`
-	Path    string `yaml:"path"`
+	Enabled bool                   `yaml:"enabled"`
+	Path    string                 `yaml:"path"`
 	Config  map[string]interface{} `yaml:"config"`
 
 	// For multi-instance plugins (array format)
@@ -92,7 +94,10 @@ func LoadConfig(path string) (*Config, error) {
 	if err := cfg.CacheFS.Validate(); err != nil {
 		return nil, err
 	}
-	if cfg.CacheFS.Enabled {
+	if err := cfg.PathLock.Validate(); err != nil {
+		return nil, err
+	}
+	if cfg.CacheFS.Enabled || cfg.PathLock.Backend == "cache" {
 		if err := cfg.Cache.Validate(); err != nil {
 			return nil, err
 		}

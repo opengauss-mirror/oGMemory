@@ -1,0 +1,226 @@
+"""Cache lock selection and fail-closed behavior without a native dependency."""
+
+from types import SimpleNamespace
+from unittest.mock import Mock
+
+import pytest
+
+from fs.agfs_adapter.pathlock import CachePathLocks, configure_pathlock
+
+
+@pytest.mark.parametrize("backend", [None, "filesystem", "other", ""])
+def test_non_cache_never_probes_or_loads_library(backend):
+    client = Mock()
+    assert configure_pathlock(client, SimpleNamespace(pathlock_backend=backend)) is client
+    assert not client.mock_calls
+    assert "_pathlock_backend" not in vars(client)
+
+
+def test_cache_requires_live_server_capability():
+    client = Mock()
+    client.api_base, client.timeout = "http://agfs/api/v1", 3
+    client.session.post.side_effect = OSError("unavailable")
+    with pytest.raises(OSError):
+        configure_pathlock(client, SimpleNamespace(pathlock_backend="cache"))
+    assert "_pathlock_backend" not in vars(client)
+
+
+def test_ownership_error_never_becomes_conflict_or_success():
+    client = Mock()
+    client.api_base, client.timeout = "http://agfs/api/v1", 3
+    client.session.post.return_value.json.return_value = {
+        "status": "ready",
+        "lease_ms": 1000,
+        "contract": "ogmemory.pathlock.exact.v1",
+    }
+    backend = CachePathLocks(client)
+    client.session.post.side_effect = TimeoutError("unknown outcome")
+    with pytest.raises(TimeoutError):
+        backend.execute("acquire", "acme", "/local/accounts/acme/a", "a" * 32)
+
+
+def test_inherited_client_rejected(monkeypatch):
+    client = Mock()
+    client.api_base, client.timeout = "http://agfs/api/v1", 3
+    client.session.post.return_value.json.return_value = {
+        "status": "ready",
+        "lease_ms": 1000,
+        "contract": "ogmemory.pathlock.exact.v1",
+    }
+    backend = CachePathLocks(client)
+    monkeypatch.setattr("fs.agfs_adapter.pathlock.os.getpid", lambda: backend.pid + 1)
+    with pytest.raises(RuntimeError, match="fork"):
+        backend.execute("probe")
+
+
+def test_recovery_cleanup_failure_never_activates_new_owner():
+    from pyagfs.exceptions import AGFSClientError
+
+    backend = CachePathLocks.__new__(CachePathLocks)
+    backend.lease_ms = 1000
+    backend.client = SimpleNamespace(api_base="test://cleanup")
+    old = "a" * 32
+    backend.execute = Mock(return_value={"status": "pending", "retired": [old]})
+
+    def remove(path, **kwargs):
+        if path == "old-publication":
+            raise AGFSClientError("permission denied")
+
+    fs = SimpleNamespace(
+        _uri_to_agfs_path=lambda _: "/local/accounts/acme/node/",
+        _resource_mutation_lock_path=lambda _: "/local/accounts/acme/.node.resource-mutation-lock",
+        _resource_mutation_publish_paths=lambda *_: ("old-publication",),
+        _client=SimpleNamespace(rm=remove),
+        _is_not_found_error=lambda error: "not found" in str(error),
+    )
+    with pytest.raises(AGFSClientError, match="permission denied"):
+        with backend.acquire(fs, "uri", SimpleNamespace(account_id="acme"), 1):
+            pytest.fail("must not enter business code")
+    assert [call.args[0] for call in backend.execute.call_args_list] == ["acquire"]
+
+
+@pytest.fixture
+def lease_stack():
+    backend = CachePathLocks.__new__(CachePathLocks)
+    backend.lease_ms = 60000
+    backend.client = SimpleNamespace(api_base="test://leases")
+    backend.refresh_many = lambda scope, leases: [
+        backend.execute("refresh", scope, lease["path"], lease["owner"])["status"] for lease in leases
+    ]
+    statuses = {"acquire": "pending", "activate": "acquired", "owned": "acquired",
+                "refresh": "acquired", "release": "released"}
+    backend.execute = Mock(side_effect=lambda op, *args: {"status": statuses[op]})
+    fs = SimpleNamespace(
+        _uri_to_agfs_path=lambda _: "/local/accounts/acme/node/",
+        _resource_mutation_lock_path=lambda _: "/local/accounts/acme/.node.resource-mutation-lock",
+        _resource_mutation_publish_paths=lambda *_: (),
+        _mkdir_p=Mock(), _client=SimpleNamespace(rm=Mock()),
+        _is_not_found_error=lambda error: "not found" in str(error),
+    )
+    return backend, fs, SimpleNamespace(account_id="acme")
+
+
+def test_zero_timeout_attempts_once_and_succeeds(lease_stack):
+    backend, fs, ctx = lease_stack
+    with backend.acquire(fs, "uri", ctx, 0) as lease:
+        lease.ensure_owned()
+    assert sum(call.args[0] == "acquire" for call in backend.execute.call_args_list) == 1
+
+
+def test_zero_timeout_conflict_is_timeout_not_validation_error(lease_stack):
+    backend, fs, ctx = lease_stack
+    backend.execute = Mock(return_value={"status": "conflict"})
+    with pytest.raises(TimeoutError):
+        with backend.acquire(fs, "uri", ctx, 0):
+            pytest.fail("conflicting owner cannot enter")
+    backend.execute.assert_called_once()
+
+
+@pytest.mark.parametrize("timeout", [-1, float("nan"), float("inf")])
+def test_invalid_timeouts_never_reach_authority(lease_stack, timeout):
+    backend, fs, ctx = lease_stack
+    with pytest.raises(ValueError):
+        with backend.acquire(fs, "uri", ctx, timeout):
+            pass
+    backend.execute.assert_not_called()
+
+
+def test_pending_lease_renews_before_recovery_finishes(lease_stack):
+    from threading import Event
+
+    backend, fs, ctx = lease_stack
+    backend.lease_ms = 30
+    renewed = Event()
+    execute = backend.execute.side_effect
+
+    def operation(op, *args):
+        if op == "refresh":
+            renewed.set()
+            return {"status": "pending"}
+        return execute(op, *args)
+
+    backend.execute.side_effect = operation
+    fs._mkdir_p.side_effect = lambda _: renewed.wait(2) or pytest.fail("pending never renewed")
+    with backend.acquire(fs, "uri", ctx, 0):
+        pass
+    operations = [call.args[0] for call in backend.execute.call_args_list]
+    assert operations.index("refresh") < operations.index("activate")
+
+
+def test_recovery_renewal_failure_never_activates(lease_stack):
+    from threading import Event
+
+    backend, fs, ctx = lease_stack
+    backend.lease_ms = 30
+    failed = Event()
+    execute = backend.execute.side_effect
+
+    def operation(op, *args):
+        if op == "refresh":
+            failed.set()
+            raise OSError("unknown renewal outcome")
+        return execute(op, *args)
+
+    backend.execute.side_effect = operation
+    def wait_for_lost(_):
+        from fs.agfs_adapter.pathlock_renewal import renewals
+
+        with renewals.condition:
+            lost = next(item.lost for item in renewals.entries.values() if item.backend is backend)
+        assert failed.wait(2) and lost.wait(2)
+
+    fs._mkdir_p.side_effect = wait_for_lost
+    with pytest.raises(RuntimeError, match="lost"):
+        with backend.acquire(fs, "uri", ctx, 0):
+            pytest.fail("recovery with failed renewal cannot enter")
+    assert "activate" not in [call.args[0] for call in backend.execute.call_args_list]
+
+
+@pytest.mark.parametrize("business_error", [False, True])
+def test_finalization_failure_preserves_business_outcome(lease_stack, business_error, caplog):
+    backend, fs, ctx = lease_stack
+    execute = backend.execute.side_effect
+
+    def operation(op, *args):
+        if op == "release":
+            raise OSError("release unavailable")
+        return execute(op, *args)
+
+    backend.execute.side_effect = operation
+    committed = []
+
+    def business():
+        with backend.acquire(fs, "uri", ctx, 0):
+            if business_error:
+                raise LookupError("original business failure")
+            committed.append(True)
+
+    if business_error:
+        with pytest.raises(LookupError, match="original business failure"):
+            business()
+    else:
+        business()
+        assert committed == [True]
+    assert "Failed to finalize" in caplog.text
+
+
+def test_staging_cleanup_failure_retains_authority_record(lease_stack):
+    backend, fs, ctx = lease_stack
+    fs._client.rm.side_effect = OSError("cleanup unavailable")
+    with backend.acquire(fs, "uri", ctx, 0):
+        pass
+    assert "release" not in [call.args[0] for call in backend.execute.call_args_list]
+
+
+def test_lost_owner_at_exit_is_still_an_error(lease_stack):
+    backend, fs, ctx = lease_stack
+    execute = backend.execute.side_effect
+    lost = False
+
+    def operation(op, *args):
+        return {"status": "lost"} if op == "owned" and lost else execute(op, *args)
+
+    backend.execute.side_effect = operation
+    with pytest.raises(RuntimeError, match="lost"):
+        with backend.acquire(fs, "uri", ctx, 0):
+            lost = True

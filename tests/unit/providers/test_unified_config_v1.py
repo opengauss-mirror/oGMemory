@@ -1446,3 +1446,13 @@ def test_vector_db_env_vars_renamed_with_legacy_alias(monkeypatch):
     # Untouched legacy value still applies for fields without a new-name
     # counterpart set.
     assert cfg.opengauss_dimension == 768
+
+
+@pytest.mark.parametrize("backend", ["cache", "filesystem", "other"])
+def test_pathlock_backend_configuration_is_explicit(tmp_path, monkeypatch, backend):
+    monkeypatch.setenv("OGMEM_PATHLOCK_BACKEND", "cache")
+    config = tmp_path / "ogmem.yaml"
+    config.write_text(f"pathlock:\n  backend: {backend}\n", encoding="utf-8")
+    assert OgMemConfig.load(str(config)).pathlock_backend == backend
+    monkeypatch.delenv("OGMEM_PATHLOCK_BACKEND")
+    assert OgMemConfig().pathlock_backend == "filesystem"

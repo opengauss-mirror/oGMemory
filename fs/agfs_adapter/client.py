@@ -16,6 +16,7 @@ from pyagfs.exceptions import AGFSClientError, AGFSHTTPError
 # The C library shares one mount table among all clients in a process.
 _mount_lock = threading.Lock()
 _mounts = {}
+_consumer_configs = {}
 _registration = ContextVar("agfs_registration", default=None)
 _REGISTRATION_HEADER = "X-AGFS-Registration"
 
@@ -171,6 +172,24 @@ class NativeAGFSClient:
         settings = yaml.safe_load(Path(config_path).read_text(encoding="utf-8"))
         volumes = {}
         with _mount_lock:
+            if (settings.get("pathlock") or {}).get("backend") == "cache":
+                identity = json.dumps({key: settings.get(key) for key in ("cache", "cachefs", "pathlock")}, sort_keys=True)
+                key = (os.getpid(), library_path)
+                if key in _consumer_configs:
+                    if _consumer_configs[key] != identity:
+                        raise AGFSClientError("Conflicting native cache consumer configuration")
+                else:
+                    if not hasattr(self.lib, "AGFS_ConfigureCache"):
+                        raise AGFSClientError("native AGFS lacks cache pathlock support")
+                    configure = self.lib.AGFS_ConfigureCache
+                    configure.argtypes, configure.restype = [c.c_char_p], c.c_void_p
+                    error = configure(identity.encode())
+                    if error:
+                        raise AGFSClientError(self._string(error))
+                    _consumer_configs[key] = identity
+                self.lib.AGFS_PathLock.argtypes = [c.c_int64, c.c_char_p]
+                self.lib.AGFS_PathLock.restype = c.c_void_p
+
             mounted = _mounts.setdefault((os.getpid(), library_path), {})
             for kind, entries in settings["plugins"].items():
                 for entry in entries if isinstance(entries, list) else [entries]:
@@ -284,13 +303,24 @@ class NativeAGFSClient:
     def rm(self, path, recursive=False):
         return self._json("Rm", path.encode(), int(recursive))
 
+    def pathlock_execute(self, request):
+        if not hasattr(self.lib, "AGFS_PathLock"):
+            raise AGFSClientError("native AGFS lacks cache pathlock support")
+        result = self._json("PathLock", json.dumps(request).encode())
+        if "error" in result:
+            raise AGFSClientError(result["error"])
+        return result
+
     def close(self):
         self.lib.AGFS_FreeClient(self.id)
 
 
 def create_agfs_client(config, *, http_client_class=AGFSClient):
+    from .pathlock import configure_pathlock
     if config.agfs_transport == "native":
-        return NativeAGFSClient(config.agfs_native_library, config.agfs_native_config)
-    if config.agfs_transport == "http":
-        return http_client_class(api_base_url=config.agfs_base_url)
-    raise ValueError("agfs.transport must be http or native")
+        client = NativeAGFSClient(config.agfs_native_library, config.agfs_native_config)
+    elif config.agfs_transport == "http":
+        client = http_client_class(api_base_url=config.agfs_base_url)
+    else:
+        raise ValueError("agfs.transport must be http or native")
+    return configure_pathlock(client, config)
