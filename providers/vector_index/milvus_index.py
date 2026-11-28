@@ -62,6 +62,8 @@ class MilvusVectorIndex(VectorIndex):
         self._dimension = dimension
         self._timeout = timeout
         self._collection_name = collection_name
+        self._migration_database = db_name
+        self._migration_endpoint = uri
         self._client = MilvusClient(uri=uri, token=token or "", db_name=db_name, timeout=timeout)
         try:
             if not self._rpc("has_collection", collection_name=collection_name):
@@ -618,6 +620,21 @@ class MilvusVectorIndex(VectorIndex):
             if heads.get(key) == row["id"]:
                 yield row
 
+    def migration_identity(self) -> dict:
+        from urllib.parse import urlsplit
+
+        endpoint = urlsplit(self._migration_endpoint)
+        if endpoint.scheme not in {"http", "https"} or not endpoint.hostname:
+            raise ValueError("migration requires an identified Milvus server")
+        description = self._rpc("describe_collection", collection_name=self._collection_name)
+        collection_id = description.get("collection_id")
+        if collection_id is None:
+            raise ValueError("Milvus did not report its collection identity")
+        return {"backend": "milvus", "scheme": endpoint.scheme, "server": endpoint.hostname,
+                "port": endpoint.port or (443 if endpoint.scheme == "https" else 80),
+                "database": self._migration_database, "collection": self._collection_name,
+                "collection_id": str(collection_id), "dimension": self._dimension}
+
     def check_migration_target(self) -> None:
         from pymilvus import DataType
 
@@ -644,7 +661,16 @@ class MilvusVectorIndex(VectorIndex):
                 break
             if time.monotonic() >= deadline:
                 raise TimeoutError("Milvus record changed throughout the lookup")
-        row = rows[0]
+        return self._row_to_record(rows[0], record_id)
+
+    def iter_records(self, batch_size: int = 256):
+        """Read only visible logical records; caller must validate the revision."""
+        if type(batch_size) is not int or not 1 <= batch_size <= 16384:
+            raise ValueError("batch_size must be between 1 and 16384")
+        for row in self._visible_rows({}, ["*"], page_size=batch_size):
+            yield self._row_to_record(row, row.get("logical_id") or row["id"])
+
+    def _row_to_record(self, row, record_id):
         scope = {key: row.get(key, "") for key in _SCOPE_FIELDS}
         return IndexRecord(
             id=record_id,

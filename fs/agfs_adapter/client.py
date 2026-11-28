@@ -2,6 +2,7 @@
 
 import ctypes as c
 import json
+import math
 import os
 import posixpath
 import threading
@@ -13,11 +14,32 @@ import yaml
 from pyagfs import AGFSClient
 from pyagfs.exceptions import AGFSClientError, AGFSHTTPError
 
+DEFAULT_WRITE_CHUNK_SIZE = 1024 * 1024
+
 # The C library shares one mount table among all clients in a process.
 _mount_lock = threading.Lock()
 _mounts = {}
 _registration = ContextVar("agfs_registration", default=None)
 _REGISTRATION_HEADER = "X-AGFS-Registration"
+
+
+def write_recovery_file(client, path, data):
+    """Write one recovery file without retrying a consumed HTTP stream."""
+    write_stream = getattr(client, "write_stream", None)
+    if callable(write_stream):
+        from io import BytesIO
+        write_stream(path, BytesIO(data) if isinstance(data, bytes) else data)
+        return
+    timeout = float(client.timeout)
+    if not math.isfinite(timeout) or timeout <= 0:
+        raise AGFSClientError("AGFS recovery requires a finite RPC timeout")
+    response = client.session.put(
+        f"{client.api_base}/files", params={"path": path}, data=data, timeout=timeout,
+    )
+    try:
+        response.raise_for_status()
+    finally:
+        response.close()
 
 
 def enable_registration_fence(client):
@@ -265,6 +287,29 @@ class NativeAGFSClient:
 
     def write(self, path, data):
         return self._file_op("Write", path, data, len(data))["message"]
+
+    def write_stream(self, path, stream):
+        """Restore a file through the C ABI with bounded transfer buffers."""
+        write = getattr(self.lib, "AGFS_WriteChunk", None)
+        if write is None:
+            raise AGFSClientError("native AGFS library requires WriteChunk for migration recovery")
+        write.argtypes = [c.c_int64, c.c_char_p, c.c_void_p, c.c_int64, c.c_int64, c.c_int]
+        write.restype = c.c_void_p
+        max_chunk = DEFAULT_WRITE_CHUNK_SIZE
+        get_limit = getattr(self.lib, "AGFS_MaxWriteChunkSize", None)
+        if get_limit is not None:
+            get_limit.restype = c.c_int64
+            max_chunk = int(get_limit())
+        with self._volume_lock(path, shared=False):
+            offset = 0
+            while True:
+                chunk = stream.read(max_chunk)
+                value = self._json("WriteChunk", path.encode(), chunk, len(chunk), offset, int(offset == 0))
+                if value.get('bytes_written') != len(chunk):
+                    raise AGFSClientError('incomplete AGFS recovery write')
+                offset += len(chunk)
+                if not chunk:
+                    break
 
     def create(self, path):
         return self._json("Create", path.encode())

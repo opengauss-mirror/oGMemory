@@ -617,6 +617,16 @@ class OpenGaussVectorIndex(PoolAdapterMixin, VectorIndex):
         # Reject inconsistent source_end_sec and invalid legacy provenance too.
         return [record for record in records if contains_time(record.metadata, timestamp)]
 
+    def migration_identity(self) -> dict:
+        from fs.sql_adapter.resource_identity import sql_resource_identity
+
+        conn = self._get_connection()
+        try:
+            return {"backend": self._sql_dialect, "dimension": self._dimension,
+                    **sql_resource_identity(conn, [self._table_name])}
+        finally:
+            self._return_connection(conn)
+
     def check_migration_target(self) -> None:
         if self.count():
             raise ValueError("target vector index is not empty")
@@ -655,7 +665,7 @@ class OpenGaussVectorIndex(PoolAdapterMixin, VectorIndex):
             with conn.cursor(cursor_factory=RealDictCursor) as cur:
                 cur.execute(
                     f"""
-                    SELECT id, uri, level, text, filters, metadata, embedding
+                    SELECT id, uri, level, text, filters, metadata, embedding, node_id
                     FROM   {self._table_name}
                     WHERE  id = %(rid)s
                     """,
@@ -676,7 +686,7 @@ class OpenGaussVectorIndex(PoolAdapterMixin, VectorIndex):
         conn = self._get_connection()
         try:
             with conn.cursor(cursor_factory=RealDictCursor) as cur:
-                cur.execute(f"SELECT id,uri,level,text,filters,metadata,embedding FROM {self._table_name} WHERE id=ANY(%s)",
+                cur.execute(f"SELECT id,uri,level,text,filters,metadata,embedding,node_id FROM {self._table_name} WHERE id=ANY(%s)",
                             (record_ids,))
                 rows = cur.fetchall()
         finally:
@@ -685,9 +695,37 @@ class OpenGaussVectorIndex(PoolAdapterMixin, VectorIndex):
         records = {str(row["id"]):self._row_to_record(row) for row in rows}
         return [records.get(record_id) for record_id in record_ids]
 
+    def iter_records(self, batch_size: int = 256):
+        """Bounded keyset scan of records while the caller holds maintenance."""
+        if type(batch_size) is not int or batch_size < 1:
+            raise ValueError("batch_size must be a positive integer")
+        conn = self._get_connection()
+        try:
+            last = None
+            while True:
+                with conn.cursor(cursor_factory=RealDictCursor) as cur:
+                    clause = "WHERE id > %s" if last is not None else ""
+                    params = (last, batch_size) if last is not None else (batch_size,)
+                    cur.execute(
+                        f"SELECT id,uri,level,text,filters,metadata,embedding,node_id "
+                        f"FROM {self._table_name} {clause} ORDER BY id LIMIT %s", params,
+                    )
+                    rows = cur.fetchall()
+                if not rows:
+                    return
+                for row in rows:
+                    yield self._row_to_record(row, include_node_id=True)
+                last = rows[-1]["id"]
+        finally:
+            conn.rollback()
+            self._return_connection(conn)
+
     @staticmethod
-    def _row_to_record(row):
+    def _row_to_record(row, *, include_node_id=False):
         meta = _ensure_dict(row.get("metadata"))
+        if include_node_id and row.get("node_id") is not None:
+            # Recovery preserves legacy SQL-only identity without changing get_record().
+            meta["node_id"] = str(row["node_id"])
         filt = _ensure_dict(row.get("filters"))
         embedding = row.get("embedding")
         # ``embedding`` comes back as a pgvector string like

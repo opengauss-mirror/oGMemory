@@ -36,6 +36,7 @@ class MaintenanceStore:
                 raise MaintenanceError("workspace belongs to another instance")
             db.execute("CREATE TABLE IF NOT EXISTS operations (token TEXT PRIMARY KEY, writing INTEGER NOT NULL, content INTEGER NOT NULL, participant TEXT NOT NULL)")
             db.execute("CREATE TABLE IF NOT EXISTS tasks (id TEXT PRIMARY KEY, mode TEXT NOT NULL, phase TEXT NOT NULL)")
+            db.execute("CREATE TABLE IF NOT EXISTS backup_digests (task TEXT PRIMARY KEY, digest TEXT NOT NULL)")
             db.execute("CREATE TABLE IF NOT EXISTS gate (id INTEGER PRIMARY KEY CHECK(id=1), task TEXT)")
             db.execute("INSERT OR IGNORE INTO gate(id,task) VALUES(1,NULL)")
             db.execute("CREATE TABLE IF NOT EXISTS participants (id TEXT PRIMARY KEY, task TEXT, stage TEXT, error TEXT)")
@@ -152,7 +153,24 @@ class MaintenanceStore:
                 raise MaintenanceError("target has not finished refreshing")
             db.execute("UPDATE participants SET task=NULL,stage=NULL,error=NULL WHERE task=?", (task_id,))
             db.execute("UPDATE gate SET task=NULL WHERE id=1")
+            db.execute("DELETE FROM backup_digests WHERE task=?", (task_id,))
             db.execute("DELETE FROM tasks WHERE id=?", (task_id,))
+
+    def record_backup_digest(self, task_id, digest):
+        with self._transaction() as db:
+            task = self._owned(db, task_id)
+            if task["mode"] != "import" or task["phase"] != "drain":
+                raise MaintenanceError("backup requires active target maintenance")
+            if not db.execute(
+                "INSERT OR IGNORE INTO backup_digests(task,digest) VALUES(?,?)", (task_id, digest),
+            ).rowcount:
+                raise MaintenanceError("task already has a backup")
+
+    def backup_digest(self, task_id):
+        with self._transaction() as db:
+            self._owned(db, task_id)
+            row = db.execute("SELECT digest FROM backup_digests WHERE task=?", (task_id,)).fetchone()
+            return row["digest"] if row else None
 
     def participant_path(self, participant):
         return self.path.with_name(f"{self.path.stem}.participant-{participant}.lock")

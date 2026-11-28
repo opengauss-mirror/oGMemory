@@ -426,6 +426,15 @@ class ChromaVectorIndex(VectorIndex):
             result = self._collection.get(where=self._build_where(filters), include=[])
             return len(result.get("ids") or [])
 
+    def migration_identity(self) -> dict:
+        # Resolve by name again, rather than trusting the cached collection ID.
+        # Deleting/recreating the same named collection must invalidate recovery.
+        with self._locked():
+            collection = self._client.get_collection(self._collection.name)
+            return {"backend": "chroma", "directory": str(Path(self._persist_directory).resolve()),
+                    "collection": collection.name, "collection_id": str(collection.id),
+                    "dimension": self._dimension}
+
     def check_migration_target(self) -> None:
         with self._locked():
             if self._collection.count():
@@ -456,15 +465,41 @@ class ChromaVectorIndex(VectorIndex):
         if not record_id:
             return None
         result = self._collection.get(
-            ids=[record_id], include=["documents", "metadatas", "embeddings"]
+            ids=[record_id],
+            include=["documents", "metadatas", "embeddings"],
         )
         ids = (result or {}).get("ids") or []
         if not ids:
             return None
-        meta = ((result.get("metadatas") or [{}])[0]) or {}
-        doc = ((result.get("documents") or [""])[0]) or ""
+        return self._result_record(result, 0)
+
+    def iter_records(self, batch_size: int = 256):
+        """Read stored records and embeddings for internal recovery.
+
+        The caller must hold a maintenance barrier for the entire scan.
+        """
+        if type(batch_size) is not int or batch_size < 1:
+            raise ValueError("batch_size must be a positive integer")
+        offset = 0
+        while True:
+            result = self._collection.get(
+                limit=batch_size, offset=offset,
+                include=["documents", "metadatas", "embeddings"],
+            )
+            ids = result.get("ids") or []
+            if not ids:
+                return
+            for position in range(len(ids)):
+                yield self._result_record(result, position)
+            offset += len(ids)
+
+    @staticmethod
+    def _result_record(result, position):
+        metadatas, documents = result.get("metadatas"), result.get("documents")
+        meta = (metadatas[position] if metadatas else None) or {}
+        doc = (documents[position] if documents else None) or ""
         embeddings = result.get("embeddings")
-        emb = embeddings[0] if embeddings is not None and len(embeddings) else []
+        emb = embeddings[position] if embeddings is not None and len(embeddings) else []
         # Restore the same filter contract used by record builders and migration
         # verification, including optional resource scope when present.
         filters = {
@@ -478,7 +513,7 @@ class ChromaVectorIndex(VectorIndex):
         if len(emb) and "_embedding" not in metadata:
             metadata["_embedding"] = [float(x) for x in emb]
         return IndexRecord(
-            id=str(ids[0]),
+            id=str(result["ids"][position]),
             uri=str(meta.get("uri", "")),
             level=int(meta.get("level", 2)),
             text=doc,
