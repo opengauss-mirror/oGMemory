@@ -15,7 +15,7 @@ def sql_resource_identity(conn, tables):
             if isinstance(table, tuple):
                 namespace_name, table_name = table
             else:
-                namespace_name, table_name = schema, table
+                namespace_name, table_name = schema, table.lower()
             cur.execute("SELECT n.nspname,c.relname,c.oid FROM pg_class c "
                         "JOIN pg_namespace n ON n.oid=c.relnamespace "
                         "WHERE n.nspname=%s AND c.relname=%s", (namespace_name, table_name))

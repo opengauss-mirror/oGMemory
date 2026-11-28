@@ -179,14 +179,24 @@ class AGFSTreeBackup:
                     db.execute("INSERT INTO files VALUES(?,?,?,?,?)", (root, relative, int(directory), blob, digest.hexdigest()))
             db.commit()
         sync_directory_and_parent(destination)
-        manifest = {"resource": resource, "roots": list(self.roots), "sha256": file_digest(destination / "inventory.sqlite"), "bytes": total}
+        root_modes = []
+        for root in self.roots:
+            mode = self.client.stat(root).get("mode")
+            if type(mode) is not int:
+                raise PackageError("AGFS recovery requires a readable root mode")
+            root_modes.append(mode & 0o777)
+        manifest = {"resource": resource, "roots": list(self.roots),
+                    "root_modes": root_modes,
+                    "sha256": file_digest(destination / "inventory.sqlite"), "bytes": total}
         self.verify_live(destination, manifest)
         return manifest
 
     def validate(self, destination, manifest):
         self._checked_root_parents()
         destination = Path(destination)
-        if self._resource_identity() != manifest["resource"] or list(self.roots) != manifest["roots"]:
+        if (self._resource_identity() != manifest["resource"]
+                or list(self.roots) != manifest["roots"]
+                or len(manifest.get("root_modes", [])) != len(self.roots)):
             raise PackageError("AGFS recovery target differs from backup")
         if file_digest(destination / "inventory.sqlite") != manifest["sha256"]:
             raise PackageError("AGFS backup inventory checksum mismatch")
@@ -220,7 +230,11 @@ class AGFSTreeBackup:
             for root, relative, directory, blob, _ in db.execute("SELECT root, path, directory, blob, digest FROM files ORDER BY root,length(path),path"):
                 path = root + ("/" + relative if relative else "")
                 if directory:
-                    self.client.mkdir(path)
+                    mode = manifest["root_modes"][self.roots.index(root)] if not relative else None
+                    try:
+                        self.client.mkdir(path, mode=f"{mode:o}" if mode is not None else "755")
+                    except TypeError:
+                        self.client.mkdir(path)
                 else:
                     with (destination / blob).open("rb") as stream:
                         write_recovery_file(self.client, path, stream)
