@@ -75,7 +75,7 @@ class LocalTreeBackup:
         manifest = {'resource': resource, 'inventory_sha256': file_digest(destination / 'inventory.sqlite'),
                     'entries': count, 'bytes': size,
                     'root_mode': stat.S_IMODE(self.root.stat().st_mode) & 0o777}
-        self.verify_live(destination, manifest)
+        self._verify_live(destination, manifest)
         return manifest
 
     def _inventory(self, destination):
@@ -120,10 +120,9 @@ class LocalTreeBackup:
 
     def restore(self, destination, manifest):
         self.validate(destination, manifest)
-        return self.restore_prevalidated(destination, manifest)
+        return self._restore_prevalidated(destination, manifest)
 
-    def restore_prevalidated(self, destination, manifest):
-        self.validate(destination, manifest)
+    def _restore_prevalidated(self, destination, manifest):
         root_mode = manifest.get('root_mode')
         if type(root_mode) is not int or not 0 <= root_mode <= 0o777:
             raise PackageError('invalid attachment root mode')
@@ -158,18 +157,25 @@ class LocalTreeBackup:
                     os.chmod(path, mode)
                     sync_directory_and_parent(path)
             sync_directory_and_parent(self.root)
-            self.verify_live(destination, manifest)
         finally:
             os.chmod(self.root, root_mode)
+        self._verify_live(destination, manifest)
 
     def verify_live(self, destination, manifest):
         self.validate(destination, manifest)
+        self._verify_live(destination, manifest)
+
+    def _verify_live(self, destination, manifest):
+        if self.root.stat().st_mode & 0o777 != manifest["root_mode"]:
+            raise PackageError("restored attachment root permissions differ")
         count = 0
         with self._inventory(destination) as db:
             for relative, directory in self._walk():
-                row = db.execute('SELECT directory,digest FROM files WHERE path=?', (relative,)).fetchone()
+                row = db.execute('SELECT directory,digest,mode FROM files WHERE path=?', (relative,)).fetchone()
                 if row is None or bool(row[0]) != directory:
                     raise PackageError('restored attachment entries differ')
+                if (self.root / relative).stat().st_mode & 0o777 != row[2]:
+                    raise PackageError("restored attachment permissions differ")
                 if not directory and file_digest(self.root / relative) != row[1]:
                     raise PackageError('restored attachment bytes differ')
                 count += 1

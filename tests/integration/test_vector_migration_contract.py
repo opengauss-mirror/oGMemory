@@ -157,7 +157,8 @@ def test_vector_backup_restores_original_records_and_embeddings(vector_target, t
         finally:
             index._return_connection(conn)
         assert index.migrate_legacy_rows()
-        assert "node_id" not in index.get_record(original.id).metadata
+        assert index.get_record(original.id).metadata["node_id"] == legacy_node_id
+        assert index.get_records([original.id])[0].metadata["node_id"] == legacy_node_id
         hits = index.search_by_vector([1.0, 0.0, 0.0], original.filters, 10)
         assert hits[0].metadata["node_id"] == legacy_node_id
     backup = VectorBackup(index)
@@ -171,5 +172,4 @@ def test_vector_backup_restores_original_records_and_embeddings(vector_target, t
     if legacy_node_id is not None:
         hits = index.search_by_vector([1.0, 0.0, 0.0], original.filters, 10)
         assert hits[0].metadata["node_id"] == legacy_node_id
-        stored.metadata["node_id"] = legacy_node_id
     assert index.get_record(original.id) == stored

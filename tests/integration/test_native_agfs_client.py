@@ -91,6 +91,30 @@ def test_native_stream_writes_binary_empty_and_truncates(native):
     assert {entry["name"] for entry in client.ls(root)} == {"binary", "empty"}
 
 
+def test_native_recovery_preserves_directory_modes_and_retries_missing_root(native, tmp_path):
+    from service.migration.tree_backup import AGFSTreeBackup
+
+    client, mount, _ = native
+    root = mount + "/owned"
+    child = root + "/private"
+    client.mkdir(root, mode="700")
+    client.mkdir(child, mode="700")
+    client.write(child + "/body", b"saved")
+    client.chmod(child, 0o500)
+    backup = AGFSTreeBackup(client, [root], lambda: {})
+    destination = tmp_path / "recovery"
+    manifest = backup.capture(destination)
+
+    client.chmod(child, 0o700)
+    client.rm(root, recursive=True)
+    backup.restore(destination, manifest)
+    backup.restore(destination, manifest)
+    assert client.read(child + "/body") == b"saved"
+    assert client.stat(root)["mode"] & 0o777 == 0o700
+    assert client.stat(child)["mode"] & 0o777 == 0o500
+    client.chmod(child, 0o700)
+
+
 @pytest.mark.parametrize("ancestor", [False, True])
 def test_recovery_rejects_symbolic_root_paths(native, tmp_path, ancestor):
     from service.migration.package import PackageError

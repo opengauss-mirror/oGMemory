@@ -36,6 +36,9 @@ class MaintenanceStore:
                 raise MaintenanceError("workspace belongs to another instance")
             db.execute("CREATE TABLE IF NOT EXISTS operations (token TEXT PRIMARY KEY, writing INTEGER NOT NULL, content INTEGER NOT NULL, participant TEXT NOT NULL)")
             db.execute("CREATE TABLE IF NOT EXISTS tasks (id TEXT PRIMARY KEY, mode TEXT NOT NULL, phase TEXT NOT NULL)")
+            if "generation" not in {column["name"] for column in db.execute("PRAGMA table_info(tasks)")}:
+                db.execute("ALTER TABLE tasks ADD COLUMN generation TEXT")
+            db.execute("UPDATE tasks SET generation=? WHERE generation IS NULL", (uuid.uuid4().hex,))
             db.execute("CREATE TABLE IF NOT EXISTS backup_digests (task TEXT PRIMARY KEY, digest TEXT NOT NULL)")
             db.execute("CREATE TABLE IF NOT EXISTS gate (id INTEGER PRIMARY KEY CHECK(id=1), task TEXT)")
             db.execute("INSERT OR IGNORE INTO gate(id,task) VALUES(1,NULL)")
@@ -101,7 +104,10 @@ class MaintenanceStore:
         with self._transaction() as db:
             if self._active(db) is not None:
                 raise MaintenanceError("another migration owns maintenance")
-            db.execute("INSERT INTO tasks(id,mode,phase) VALUES(?,?,?)", (task_id, mode, "drain"))
+            db.execute(
+                "INSERT INTO tasks(id,mode,phase,generation) VALUES(?,?,?,?)",
+                (task_id, mode, "drain", uuid.uuid4().hex),
+            )
             db.execute("UPDATE gate SET task=? WHERE id=1", (task_id,))
             if mode == "import":
                 db.execute("UPDATE participants SET task=?,stage=NULL,error=NULL", (task_id,))

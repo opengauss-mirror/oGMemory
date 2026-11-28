@@ -714,16 +714,16 @@ class OpenGaussVectorIndex(PoolAdapterMixin, VectorIndex):
                 if not rows:
                     return
                 for row in rows:
-                    yield self._row_to_record(row, include_node_id=True)
+                    yield self._row_to_record(row)
                 last = rows[-1]["id"]
         finally:
             conn.rollback()
             self._return_connection(conn)
 
     @staticmethod
-    def _row_to_record(row, *, include_node_id=False):
+    def _row_to_record(row):
         meta = _ensure_dict(row.get("metadata"))
-        if include_node_id and row.get("node_id") is not None:
+        if row.get("node_id") is not None:
             # Recovery preserves legacy SQL-only identity without changing get_record().
             meta["node_id"] = str(row["node_id"])
         filt = _ensure_dict(row.get("filters"))

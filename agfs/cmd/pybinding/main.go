@@ -431,9 +431,11 @@ func AGFS_Mv(clientID int64, oldPath *C.char, newPath *C.char) *C.char {
 func AGFS_Chmod(clientID int64, path *C.char, mode C.uint) *C.char {
 	p := C.GoString(path)
 
-	globalFSMu.RLock()
-	fs := globalFS
-	globalFSMu.RUnlock()
+	fs, done, sessionErr := clientFilesystem(clientID)
+	if sessionErr != nil {
+		return C.CString(fmt.Sprintf(`{"error_id":%d}`, storeError(sessionErr)))
+	}
+	defer done()
 
 	err := fs.Chmod(p, uint32(mode))
 	if err != nil {

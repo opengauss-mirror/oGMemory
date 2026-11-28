@@ -5,6 +5,33 @@ import uuid
 import pytest
 
 from service.migration.package import PackageError
+
+
+@pytest.mark.integration
+def test_sql_recovery_identity_resolves_visible_table_across_search_path():
+    from psycopg2 import sql
+    from fs.sql_adapter.resource_identity import sql_resource_identity
+
+    dsn = os.environ.get("MIGRATION_TEST_ADMIN_DSN")
+    if not dsn:
+        pytest.skip("MIGRATION_TEST_ADMIN_DSN is required")
+    import psycopg2
+
+    first, second = ("scope_" + uuid.uuid4().hex for _ in range(2))
+    conn = psycopg2.connect(dsn)
+    try:
+        with conn.cursor() as cur:
+            for schema in (first, second):
+                cur.execute(sql.SQL("CREATE SCHEMA {}").format(sql.Identifier(schema)))
+            cur.execute(sql.SQL("CREATE TABLE {}.vectors (id integer)").format(sql.Identifier(second)))
+            cur.execute(sql.SQL("SET search_path TO {}, {}").format(sql.Identifier(first), sql.Identifier(second)))
+        implicit = sql_resource_identity(conn, ["Vectors"])["tables"]
+        explicit = sql_resource_identity(conn, [(second, "vectors")])["tables"]
+        assert implicit == explicit
+        assert implicit[0]["schema"] == second
+    finally:
+        conn.rollback()
+        conn.close()
 from service.migration.sql_backup import SQLBackup
 
 pytestmark = pytest.mark.integration

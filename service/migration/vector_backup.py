@@ -83,9 +83,9 @@ class VectorBackup:
 
     def restore(self, path, manifest):
         self.validate(path, manifest)
-        return self.restore_prevalidated(path, manifest)
+        return self._restore_prevalidated(path, manifest)
 
-    def restore_prevalidated(self, path, manifest):
+    def _restore_prevalidated(self, path, manifest):
         # The collection-level preflight has already validated this point.
 
         # Snapshot IDs before deleting: offset-based scans would otherwise skip rows.
@@ -100,11 +100,13 @@ class VectorBackup:
             cursor = db.execute("SELECT body FROM records ORDER BY id")
             while batch := cursor.fetchmany(64):
                 self.index.upsert([IndexRecord(**json.loads(row[0])) for row in batch])
-        self.verify_live(path, manifest, validated=True)
+        self._verify_live(path, manifest)
 
-    def verify_live(self, path, manifest, *, validated=False):
-        if not validated:
-            self.validate(path, manifest)
+    def verify_live(self, path, manifest):
+        self.validate(path, manifest)
+        self._verify_live(path, manifest)
+
+    def _verify_live(self, path, manifest):
         with open_readonly_backup_db(path) as db:
             count = 0
             for record in self.index.iter_records():

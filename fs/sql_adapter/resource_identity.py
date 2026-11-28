@@ -14,11 +14,14 @@ def sql_resource_identity(conn, tables):
         for table in sorted(tables):
             if isinstance(table, tuple):
                 namespace_name, table_name = table
+                where = "n.nspname=%s AND c.relname=%s"
+                parameters = (namespace_name, table_name)
             else:
-                namespace_name, table_name = schema, table.lower()
+                where = "c.relname=%s AND pg_catalog.pg_table_is_visible(c.oid)"
+                parameters = (table.lower(),)
             cur.execute("SELECT n.nspname,c.relname,c.oid FROM pg_class c "
                         "JOIN pg_namespace n ON n.oid=c.relnamespace "
-                        "WHERE n.nspname=%s AND c.relname=%s", (namespace_name, table_name))
+                        "WHERE " + where, parameters)
             row = cur.fetchone()
             if row is None:
                 raise ValueError('recovery table is missing')

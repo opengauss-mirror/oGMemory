@@ -172,6 +172,12 @@ class SQLBackup:
         return manifest
 
     def validate(self, destination, manifest):
+        try:
+            self._validate(destination, manifest)
+        finally:
+            self.conn.rollback()
+
+    def _validate(self, destination, manifest):
         if manifest.get("copy_format") != _COPY_FORMAT:
             raise PackageError("unsupported SQL backup COPY format")
         if self._client_encoding() != manifest.get("client_encoding"):
@@ -227,11 +233,10 @@ class SQLBackup:
 
     def restore(self, destination, manifest):
         self.validate(destination, manifest)
-        return self.restore_prevalidated(destination, manifest)
+        return self._restore_prevalidated(destination, manifest)
 
-    def restore_prevalidated(self, destination, manifest):
+    def _restore_prevalidated(self, destination, manifest):
         try:
-            self.validate(destination, manifest)
             columns = _columns_by_table(manifest["layout"])
             triggers = [
                 (self._table(table["table"]), sql.Identifier(trigger))
@@ -253,14 +258,17 @@ class SQLBackup:
                 for table, trigger in triggers:
                     cur.execute(sql.SQL('ALTER TABLE {} ENABLE TRIGGER {}').format(table, trigger))
             self.conn.commit()
-            self.verify_live(destination, manifest)
+            self._verify_live(manifest)
         except BaseException:
             self.conn.rollback()
             raise
 
     def verify_live(self, destination, manifest):
+        self.validate(destination, manifest)
+        self._verify_live(manifest)
+
+    def _verify_live(self, manifest):
         try:
-            self.validate(destination, manifest)
             columns = _columns_by_table(manifest["layout"])
             for name in manifest["order"]:
                 with tempfile.TemporaryFile() as stream:

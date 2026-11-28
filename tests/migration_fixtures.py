@@ -21,7 +21,13 @@ class LocalClient:
 
     def stat(self, path):
         value = self._path(path).stat()
-        return {"isDir": self._path(path).is_dir(), "size": value.st_size, "mode": value.st_mode}
+        mode = value.st_mode & 0o777
+        if self._path(path).is_dir():
+            mode |= 0x80000000
+        return {"isDir": self._path(path).is_dir(), "size": value.st_size, "mode": mode,
+                "meta": {"Name": "localfs", "Type": "local",
+                         "Content": {"local_path": str(self._path(path)),
+                                     "file_identity": f"{value.st_dev}:{value.st_ino}"}}}
 
     def ls(self, path):
         return [{"name": p.name, "isDir": p.is_dir(), "isLink": p.is_symlink()}
@@ -35,8 +41,11 @@ class LocalClient:
     def write(self, path, data, max_retries=1):
         self._path(path).write_bytes(data)
 
-    def mkdir(self, path):
-        self._path(path).mkdir()
+    def mkdir(self, path, mode="755"):
+        self._path(path).mkdir(mode=int(mode, 8))
+
+    def chmod(self, path, mode):
+        self._path(path).chmod(mode)
 
     def rm(self, path, recursive=False):
         import shutil

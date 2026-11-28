@@ -184,6 +184,9 @@ class NativeAGFSClient:
         if hasattr(self.lib, "AGFS_LsFresh"):
             self.lib.AGFS_LsFresh.argtypes = signatures["Ls"][0]
             self.lib.AGFS_LsFresh.restype = c.c_void_p
+        if hasattr(self.lib, "AGFS_Chmod"):
+            self.lib.AGFS_Chmod.argtypes = signatures["Mkdir"][0]
+            self.lib.AGFS_Chmod.restype = c.c_void_p
         if hasattr(self.lib, "AGFS_LockRegistration"):
             self.lib.AGFS_LockRegistration.argtypes = signatures["Ls"][0]
             self.lib.AGFS_LockRegistration.restype = c.c_void_p
@@ -316,6 +319,9 @@ class NativeAGFSClient:
 
     def mkdir(self, path, mode="755"):
         return self._json("Mkdir", path.encode(), int(mode, 8))
+
+    def chmod(self, path, mode):
+        return self._json("Chmod", path.encode(), mode)
 
     def ls(self, path="/"):
         return self._file_op("Ls", path)["files"]

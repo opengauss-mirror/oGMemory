@@ -15,6 +15,8 @@ def test_raw_tree_restore_preserves_runtime_and_binary_files(tmp_path):
     (root / "a/.outbox/pending.json").write_bytes(b'{"status":"PENDING"}')
     (root / "a/binary").write_bytes(b"\x00\xff" * 600000)
     (root / "empty").mkdir()
+    (root / "a").chmod(0o500)
+    (root / "a/binary").chmod(0o600)
     neighbor = client.path("/local/control")
     neighbor.write_bytes(b"credential")
     backup = AGFSTreeBackup(client, ["/local/accounts"], lambda: {"instance": "a"})
@@ -26,8 +28,32 @@ def test_raw_tree_restore_preserves_runtime_and_binary_files(tmp_path):
     assert (root / "a/binary").read_bytes() == b"\x00\xff" * 600000
     assert not (root / "added").exists()
     assert (root / "empty").is_dir()
+    assert (root / "a").stat().st_mode & 0o777 == 0o500
+    assert (root / "a/binary").stat().st_mode & 0o777 == 0o600
     assert neighbor.read_bytes() == b"credential"
     backup.restore(destination, manifest)
+
+
+def test_retry_after_root_removal_and_reject_changed_backing_directory(tmp_path):
+    client = LocalClient(tmp_path / "remote")
+    root = client.path("/local/accounts")
+    root.mkdir(parents=True)
+    (root / "data").write_bytes(b"original")
+    backup = AGFSTreeBackup(client, ["/local/accounts"], lambda: {})
+    destination = tmp_path / "backup"
+    manifest = backup.capture(destination)
+    client.rm("/local/accounts", recursive=True)
+    backup.restore(destination, manifest)
+    assert (root / "data").read_bytes() == b"original"
+
+    swapped = LocalClient(tmp_path / "different-remote")
+    current = swapped.path("/local/accounts")
+    current.mkdir(parents=True)
+    (current / "data").write_bytes(b"current")
+    backup = AGFSTreeBackup(swapped, ["/local/accounts"], lambda: {})
+    with pytest.raises(PackageError, match="target differs"):
+        backup.restore(destination, manifest)
+    assert (current / "data").read_bytes() == b"current"
 
 
 def test_corrupt_file_rejected_before_clearing_root(tmp_path):
