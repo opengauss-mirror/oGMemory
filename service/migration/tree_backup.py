@@ -49,21 +49,8 @@ class AGFSTreeBackup:
         endpoint = getattr(self.client, "api_base", None)
         if not isinstance(endpoint, str) or not endpoint:
             raise PackageError("AGFS recovery requires an identified endpoint")
-        mounts = []
-        for root in self.roots:
-            try:
-                stat = self.client.stat(root)
-            except Exception as exc:
-                raise PackageError("AGFS recovery requires a readable mount identity") from exc
-            # Size and timestamps change while a snapshot is prepared. Retain
-            # only stable type and mount identifiers when the backend exposes them.
-            stable = {
-                key: stat[key] for key in ("mount_id", "device", "inode", "isDir", "mode")
-                if key in stat
-            }
-            mounts.append(stable)
         return {"endpoint": endpoint, "roots": list(self.roots),
-                "mounts": mounts, "resource": self.identity()}
+                "resource": self.identity()}
 
     def _walk(self, root):
         from fs.agfs_adapter.agfs_context_fs import _is_not_found_error
@@ -160,7 +147,7 @@ class AGFSTreeBackup:
         total = 0
         with closing(sqlite3.connect(destination / "inventory.sqlite")) as db:
             db.execute("PRAGMA synchronous=FULL")
-            db.execute("CREATE TABLE files (root TEXT, path TEXT, directory INTEGER, blob TEXT, digest TEXT, PRIMARY KEY(root,path))")
+            db.execute("CREATE TABLE files (root TEXT, path TEXT, directory INTEGER, blob TEXT, digest TEXT, mode INTEGER, PRIMARY KEY(root,path))")
             for root in self.roots:
                 for relative, directory in self._walk(root):
                     blob = hashlib.sha256((root + "/" + relative).encode()).hexdigest()
@@ -176,7 +163,11 @@ class AGFSTreeBackup:
                                 digest.update(chunk)
                             stream.flush()
                             os.fsync(stream.fileno())
-                    db.execute("INSERT INTO files VALUES(?,?,?,?,?)", (root, relative, int(directory), blob, digest.hexdigest()))
+                    mode = self.client.stat(root + ("/" + relative if relative else "")).get("mode")
+                    if type(mode) is not int:
+                        raise PackageError("AGFS recovery requires readable entry permissions")
+                    db.execute("INSERT INTO files VALUES(?,?,?,?,?,?)",
+                               (root, relative, int(directory), blob, digest.hexdigest(), mode & 0o777))
             db.commit()
         sync_directory_and_parent(destination)
         root_modes = []
@@ -201,7 +192,7 @@ class AGFSTreeBackup:
         if file_digest(destination / "inventory.sqlite") != manifest["sha256"]:
             raise PackageError("AGFS backup inventory checksum mismatch")
         with open_readonly_backup_db(destination / "inventory.sqlite") as db:
-            for root, relative, directory, blob, digest in db.execute("SELECT root, path, directory, blob, digest FROM files"):
+            for root, relative, directory, blob, digest, mode in db.execute("SELECT root, path, directory, blob, digest, mode FROM files"):
                 expected = hashlib.sha256((root + "/" + relative).encode()).hexdigest()
                 if root not in self.roots or blob != expected or relative.startswith("/") or ".." in relative.split("/"):
                     raise PackageError("AGFS backup path differs from owned roots")
@@ -227,14 +218,23 @@ class AGFSTreeBackup:
                 if not _is_not_found_error(exc):
                     raise
         with open_readonly_backup_db(destination / "inventory.sqlite") as db:
-            for root, relative, directory, blob, _ in db.execute("SELECT root, path, directory, blob, digest FROM files ORDER BY root,length(path),path"):
+            for root, relative, directory, blob, _, mode in db.execute("SELECT root, path, directory, blob, digest, mode FROM files ORDER BY root,length(path),path"):
                 path = root + ("/" + relative if relative else "")
                 if directory:
-                    mode = manifest["root_modes"][self.roots.index(root)] if not relative else None
+                    mode = manifest["root_modes"][self.roots.index(root)] if not relative else mode
+                    # Create writable while backfilling, then restore the saved mode.
+                    create_mode = 0o700
                     try:
-                        self.client.mkdir(path, mode=f"{mode:o}" if mode is not None else "755")
+                        self.client.mkdir(path, mode=f"{create_mode:o}")
                     except TypeError:
                         self.client.mkdir(path)
+                    finally:
+                        chmod = getattr(self.client, "chmod", None)
+                        if not callable(chmod):
+                            if mode != 0o755:
+                                raise PackageError("AGFS backend cannot restore directory permissions")
+                        else:
+                            chmod(path, mode)
                 else:
                     with (destination / blob).open("rb") as stream:
                         write_recovery_file(self.client, path, stream)
