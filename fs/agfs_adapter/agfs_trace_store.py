@@ -1141,6 +1141,16 @@ class AGFSTraceEventStore:
                 )
             return claimed
 
+    def dreaming_trace_is_visible(self, evidence_uri, ctx):
+        with self._lock:
+            state = self._read_state(
+                ctx.account_id, collections=("turns",),
+                session_id=self._trace_session(evidence_uri),
+            )
+            turn = state["turns"].get(evidence_uri)
+            return bool(turn and turn.get("agent_id") == ctx.agent_id
+                        and (not ctx.user_id or turn.get("owner_space") == ctx.user_space_name()))
+
     def read_skill_trace_event_page(
         self, *, account_id: str, evidence_uri: str, after_ordinal: int, limit: int
     ) -> dict:

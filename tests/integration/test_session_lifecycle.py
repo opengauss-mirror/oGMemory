@@ -11,6 +11,7 @@ import pytest
 from core.models import RequestContext
 from server.memory_service import MemoryService, extract_content_text
 from session.session_manager import SessionManager
+from tests.fast_summary_llm import FastSummaryLLM
 
 
 @pytest.fixture
@@ -142,10 +143,14 @@ class TestMemoryServiceSessionIntegration:
         from providers.unified_config import OgMemConfig
         cfg = OgMemConfig(
             account_id=f"session-test-{uuid.uuid4().hex}",
+            provider="mock", embedding_provider="mock", vector_db_type="memory",
             agfs_base_url="http://localhost:1833",
             agfs_mount_prefix="/local/plugin",
         )
-        return MemoryService(config=cfg)
+        service = MemoryService(config=cfg)
+        service._llm = FastSummaryLLM()
+        yield service
+        service.shutdown()
 
     def test_after_turn_accumulates(self, service):
         """after_turn adds messages to buffer without committing under threshold."""

@@ -80,12 +80,14 @@ def test_main_stack_reuses_opt_in_cv_definition():
     )
     cv = config["services"]["cv"]
     standalone = _config("docker-compose.cv.yml")["services"]["cv"]
-    assert cv["profiles"] == ["with-cv"]
+    assert cv["profiles"] == ["with-cv", "with-m3runner"]
     assert set(cv["networks"]) == {"ant-trail-net"}
     assert set(config["networks"]) == {"ant-trail-net"}
     assert config["networks"]["ant-trail-net"]["name"] == "yuanjian_anttrail_ant-trail-net"
     assert "cv-models" in config["volumes"]
     for key in ("build", "image", "ports", "healthcheck", "cap_drop", "security_opt", "volumes"):
         assert cv[key] == standalone[key]
+    runner = _config("docker-compose.yml", "--profile", "with-m3runner", env=dummy)
+    assert {"cv", "m3runner"} <= runner["services"].keys()
     default = _config("docker-compose.yml", env=dummy)
     assert "cv" not in default["services"]

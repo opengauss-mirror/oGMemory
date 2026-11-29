@@ -788,6 +788,15 @@ class SQLContextFS(PoolAdapterMixin):
             lock_relation_endpoints(cur, account_id, endpoints)
         if node.category == "state":
             self.sql_dialect.ensure_extraction_work_account(cur, account_id)
+        if getattr(self, "dreaming_enabled", False):
+            from core.dreaming_access import ACCESS_KEY
+
+            cur.execute("SELECT metadata->%s FROM context_nodes WHERE account_id=%s AND uri=%s FOR UPDATE",
+                        (ACCESS_KEY, account_id, node.uri))
+            row = cur.fetchone()
+            extra_meta.pop(ACCESS_KEY, None)
+            if row and row[0] is not None:
+                extra_meta[ACCESS_KEY] = row[0]
         if expected_version is not None and not create_only:
             cur.execute(
                 """
@@ -886,6 +895,36 @@ class SQLContextFS(PoolAdapterMixin):
             }),
         )
 
+    def iter_dreaming_nodes(self, account_id: str):
+        from commit.dreaming import MANAGED_CATEGORIES
+
+        after_uri = ""
+        page_size = 32
+        categories = sorted(MANAGED_CATEGORIES)
+        while True:
+            conn = self._get_connection()
+            try:
+                self.bind_tenant(conn, account_id)
+                with conn.cursor() as cur:
+                    cur.execute(
+                        _READ_NODE_SQL + " AND status='ACTIVE' AND category=ANY(%s) "
+                        "AND (owner_space LIKE 'user:%%' OR owner_space LIKE 'agent:%%') "
+                        "AND uri>%s ORDER BY uri LIMIT %s",
+                        (account_id, categories, after_uri, page_size),
+                    )
+                    rows = cur.fetchall()
+            finally:
+                conn.rollback()
+                self._return_connection(conn)
+            for row in rows:
+                node = self._decode_node(row[0], row)
+                scope, _, owner = node.owner_space.partition(":")
+                user, agent = (owner, "") if scope == "user" else ("", owner)
+                yield node, RequestContext(account_id, user, agent, "", "dreaming-sweep")
+            if len(rows) < page_size:
+                return
+            after_uri = rows[-1][0]
+
     def dreaming_duplicates(self, node, ctx):
         self._ensure_accessible(node.uri, ctx)
         conn = self._get_connection()
@@ -904,6 +943,14 @@ class SQLContextFS(PoolAdapterMixin):
             self._return_connection(conn)
 
     def record_dreaming_review(self, node, ctx, review):
+        self._record_dreaming_metadata(node, ctx, "dreaming_review", review)
+
+    def record_dreaming_access(self, node, ctx, access):
+        from core.dreaming_access import ACCESS_KEY
+
+        self._record_dreaming_metadata(node, ctx, ACCESS_KEY, access)
+
+    def _record_dreaming_metadata(self, node, ctx, field, value):
         self._ensure_accessible(node.uri, ctx)
         version = node.metadata["version"]
         conn = self._get_connection()
@@ -911,12 +958,12 @@ class SQLContextFS(PoolAdapterMixin):
             self.bind_tenant(conn, ctx.account_id)
             with conn.cursor() as cur:
                 cur.execute(
-                    "UPDATE context_nodes SET metadata=jsonb_set(metadata, '{dreaming_review}', %s::jsonb, true) WHERE account_id=%s AND uri=%s "
+                    "UPDATE context_nodes SET metadata=jsonb_set(metadata, %s::text[], %s::jsonb, true) WHERE account_id=%s AND uri=%s "
                     "AND status='ACTIVE' AND version=%s AND created_at=%s "
-                    "AND COALESCE(metadata->'dreaming_review', 'null'::jsonb) = %s::jsonb",
-                    (Json(review),
+                    "AND COALESCE(metadata->%s, 'null'::jsonb) = %s::jsonb",
+                    ([field], Json(value),
                      ctx.account_id, node.uri, version, node_created_at(node.metadata),
-                     Json(node.metadata.get("dreaming_review"))),
+                     field, Json(node.metadata.get(field))),
                 )
                 if cur.rowcount != 1:
                     raise ConcurrentModificationError(node.uri, version, version)

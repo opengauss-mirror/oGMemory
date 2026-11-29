@@ -2395,7 +2395,7 @@ class AGFSContextFS:
             expected_created_at = (node_created_at(node.metadata) if update_metadata is not None
                                    else node.metadata.get("_expected_created_at"))
             metadata = None
-            if update_metadata is not None or expected_created_at:
+            if update_metadata is not None or expected_created_at or self.dreaming_enabled:
                 try:
                     metadata = json.loads(self._read_file(final_node_path + self.FILE_META))
                 except NodeNotFoundError:
@@ -2409,6 +2409,14 @@ class AGFSContextFS:
                 )
 
             if update_metadata is None:
+                if self.dreaming_enabled:
+                    from core.dreaming_access import ACCESS_KEY
+
+                    preserved = dict(node.metadata)
+                    preserved.pop(ACCESS_KEY, None)
+                    if metadata and ACCESS_KEY in metadata:
+                        preserved[ACCESS_KEY] = metadata[ACCESS_KEY]
+                    node = replace(node, metadata=preserved)
                 if metadata is not None and metadata.get("status") != NodeStatus.ACTIVE.value:
                     raise ConcurrentModificationError(node.uri, expected_version, actual_version)
                 self._write_node_files(
@@ -3184,14 +3192,22 @@ class AGFSContextFS:
         return [peer for peer in self.dreaming_candidates(node, ctx) if peer.content == node.content]
 
     def record_dreaming_review(self, node: ContextNode, ctx: RequestContext, review: dict) -> None:
+        self._record_dreaming_metadata(node, ctx, "dreaming_review", review)
+
+    def record_dreaming_access(self, node, ctx, access):
+        from core.dreaming_access import ACCESS_KEY
+
+        self._record_dreaming_metadata(node, ctx, ACCESS_KEY, access)
+
+    def _record_dreaming_metadata(self, node, ctx, field, value):
         self._ensure_accessible(node.uri, ctx)
         version = node.metadata["version"]
-        previous = node.metadata.get("dreaming_review")
+        previous = node.metadata.get(field)
 
         def update(metadata):
-            if metadata.get("dreaming_review") != previous:
+            if metadata.get(field) != previous:
                 raise ConcurrentModificationError(node.uri, version, metadata["version"])
-            metadata["dreaming_review"] = review
+            metadata[field] = value
 
         self._replace_node(
             self._uri_to_agfs_path(node.uri), node, version, update_metadata=update,

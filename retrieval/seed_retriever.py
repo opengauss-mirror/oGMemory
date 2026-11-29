@@ -485,7 +485,7 @@ class SeedRetriever:
                 score=raw_score / max_score if max_score > 0 else 0.0,
                 level=hit.level,
                 parent_uri=hit.parent_uri,
-                context_type=hit.context_type,
+                context_type=getattr(hit, "context_type", metadata.get("context_type", "")),
                 category=hit.category,
                 owner_space=hit.owner_space,
                 abstract=hit.abstract,

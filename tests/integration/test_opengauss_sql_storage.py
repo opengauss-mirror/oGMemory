@@ -315,6 +315,21 @@ def dreaming_storage(opengauss_sql_dsn):
             pool.close_all()
 
 
+def test_dreaming_scan_pages_through_owner_memories(dreaming_storage):
+    _, fs, _, ctx, template = dreaming_storage
+    expected = set()
+    for index in range(35):
+        node = replace(template, uri=template.uri + str(index), metadata=dict(template.metadata))
+        fs.write_node(node, ctx)
+        expected.add(node.uri)
+
+    scanned = list(fs.iter_dreaming_nodes(ctx.account_id))
+
+    assert {node.uri for node, _ in scanned} == expected
+    assert all((owner.account_id, owner.user_id, owner.agent_id) == (ctx.account_id, "alice", "")
+               for _, owner in scanned)
+
+
 def test_dreaming_merge_projects_the_committed_revision(dreaming_storage):
     from index.index_record_builder import build_index_records
 

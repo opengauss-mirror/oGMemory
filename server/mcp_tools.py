@@ -15,7 +15,6 @@ from core.models import RetrievedBlock
 from core.resource_identity import ResourceIdentityError, normalize_posix_relative_path
 from core.validation import validate_identity_segment
 from providers.token_tracker import request_usage_scope
-from retrieval.context_reader import project_memory_unit
 from retrieval.identity import memory_unit_key
 from retrieval.result_ranker import is_temporal_query
 from server.mcp_resources import (
@@ -29,6 +28,7 @@ from server.mcp_resources import (
     parse_ogmemory_uri,
     public_type_from_internal,
     read_case_node,
+    read_projected_node,
     render_resource,
     visible_memory_nodes,
 )
@@ -1377,10 +1377,8 @@ def read_memory(
     if (owner_agent_id is not None or owner_scope is not None) and (parsed.kind != "item" or parsed.memory_type != "case"):
         raise ValueError("Case owner selectors require a case memory URI")
 
-    if unit_key is not None and (parsed.kind != "item" or parsed.memory_type not in {
-        "tool_memory", "tool_evidence", "experience"
-    }):
-        raise ValueError("unit_key requires a Tool or Experience memory URI")
+    if unit_key is not None and (parsed.kind != "item" or parsed.memory_type == "skill"):
+        raise ValueError("unit_key requires a memory item URI")
 
     if parsed.kind != "item":
         payload = render_resource(service, uri, ctx)
@@ -1415,18 +1413,13 @@ def read_memory(
                 return context_fs.read_node(candidate, read_ctx)
 
             node = read_case_node(uri, ctx, context_fs, read_fields, owner_agent_id=owner_agent_id,
-                                  owner_scope=owner_scope)
+                                  owner_scope=owner_scope, unit_key=unit_key)
         else:
             node, last_exc = _read_memory_node(uri, ctx, context_fs, parsed.memory_type, level, unit_key)
         if node is None:
             if last_exc is not None:
                 raise last_exc
             raise ValueError(f"URI does not reference a single memory: {uri}")
-        if unit_key is not None:
-            node = project_memory_unit(node, unit_key)
-        else:
-            from retrieval.context_reader import canonical_agent_node
-            node = canonical_agent_node(node)
         canonical_uri = internal_to_external_uri(node.uri, category=node.category)
         canonical_parsed = parse_ogmemory_uri(canonical_uri)
         payload = {
@@ -1532,15 +1525,17 @@ def delete_memory(
 
 def _read_memory_node(uri, ctx, context_fs, memory_type, level, unit_key):
     last_exc = None
-    needs_full_node = unit_key is not None or (
+    dreaming = getattr(context_fs, "dreaming_enabled", False) is True
+    needs_full_node = dreaming or unit_key is not None or (
         level == "overview" and memory_type in {"tool_memory", "tool_evidence", "experience"})
+    def read_fields(candidate, read_ctx):
+        if hasattr(context_fs, "read_node_fields") and not needs_full_node:
+            return context_fs.read_node_fields(candidate, read_ctx, level)
+        return context_fs.read_node(candidate, read_ctx)
+
     for candidate in iter_internal_uri_candidates(uri, ctx, context_fs):
         try:
-            if hasattr(context_fs, "read_node_fields") and not needs_full_node:
-                node = context_fs.read_node_fields(candidate, ctx, level)
-            else:
-                node = context_fs.read_node(candidate, ctx)
-            return ensure_sources_active(node, context_fs, ctx), None
+            return read_projected_node(context_fs, read_fields, candidate, ctx, unit_key=unit_key), None
         except Exception as exc:
             if not is_not_found_or_not_visible_error(exc):
                 raise

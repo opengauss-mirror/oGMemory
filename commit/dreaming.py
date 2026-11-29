@@ -1,6 +1,7 @@
 """Background maintenance of committed memory nodes."""
 
 import json
+from contextlib import nullcontext
 from dataclasses import asdict, replace
 from datetime import UTC, date, datetime
 from hashlib import sha256
@@ -261,6 +262,11 @@ def projection_hidden(metadata, when):
 
 
 def review(node, now, *, restore=False, read_source=None, access=None, active_correction_created_at=None):
+    assessment = assess_facts(node, read_source=read_source, active_correction_created_at=active_correction_created_at)
+    return _review_assessment(node, now, assessment, restore=restore, access=access)
+
+
+def _review_assessment(node, now, assessment, *, restore=False, access=None):
     meta = node.metadata
     previous_review = meta.get("dreaming_review", {})
     created_at = node_created_at(meta)
@@ -275,7 +281,6 @@ def review(node, now, *, restore=False, read_source=None, access=None, active_co
         last_heat_day=date.fromisoformat(previous["last_heat_day"]) if previous.get("last_heat_day") else None,
         low_windows=previous.get("low_windows", 0),
     )
-    assessment = assess_facts(node, read_source=read_source, active_correction_created_at=active_correction_created_at)
     access = access or {}
     last_access = max(filter(None, (timestamp(access.get("last_accessed_at")),
                                     timestamp(meta.get("last_accessed_at")))), default=None)
@@ -300,7 +305,7 @@ def review(node, now, *, restore=False, read_source=None, access=None, active_co
 
 class Dreaming:
     def __init__(self, fs, *, enqueue_after_projection=False, llm=None, outbox=None, allow_merge=True,
-                 read_source=None, access_stats=None):
+                 read_source=None, access_stats=None, access_guard=None):
         self._fs = fs
         self._enqueue_after_projection = enqueue_after_projection
         self._llm = llm
@@ -308,10 +313,11 @@ class Dreaming:
         self._allow_merge = allow_merge
         self._read_source = read_source
         self._access_stats = access_stats
+        self._access_guard = access_guard
         self._swept = {}
 
     def sweep(self, accounts):
-        if not self._enqueue_after_projection:
+        if self._outbox is None:
             return
         today = datetime.now(UTC).date()
         for account in accounts:
@@ -414,19 +420,24 @@ class Dreaming:
             else:
                 merged = merge_duplicate(canonical, source, ctx)
         if not merged:
-            now = datetime.now(UTC)
-            assessment = review(
-                node, now, restore=event.payload.get("restore") is True, read_source=read_evidence,
-                access=self._access_stats(node.uri) if self._access_stats is not None else None,
+            facts = assess_facts(
+                node, read_source=read_evidence,
                 active_correction_created_at=lambda uri: self._active_correction_created_at(uri, ctx),
             )
-            reopened = promote = False
-            if self._enqueue_after_projection:
-                from commit.dreaming_promotion import plan_promotion
+            guard = self._access_guard(node.uri, ctx) if self._access_guard is not None else nullcontext()
+            with guard:
+                now = datetime.now(UTC)
+                assessment = _review_assessment(
+                    node, now, facts, restore=event.payload.get("restore") is True,
+                    access=self._access_stats(node.uri, ctx) if self._access_stats is not None else None,
+                )
+                reopened = promote = False
+                if self._enqueue_after_projection:
+                    from commit.dreaming_promotion import plan_promotion
 
-                reopened = self._plan_visibility(node, assessment, event)
-                promote = plan_promotion(self._fs, self._outbox, node, ctx, assessment, now, event)
-            self._fs.record_dreaming_review(node, ctx, assessment)
+                    reopened = self._plan_visibility(node, assessment, event)
+                    promote = plan_promotion(self._fs, self._outbox, node, ctx, assessment, now, event)
+                self._fs.record_dreaming_review(node, ctx, assessment)
             if self._enqueue_after_projection:
                 self._apply_review(node, ctx, assessment, read_evidence, event, reopened=reopened, promote=promote)
         logger.info("DREAMING event=%s merged=%s elapsed_ms=%.3f",
