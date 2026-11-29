@@ -85,3 +85,10 @@ def test_chroma_rejects_missing_document_before_capture(vector, tmp_path):
     vector._collection.upsert(ids=["embedding-only"], embeddings=[[1., 0., 0.]])
     with pytest.raises(ValueError, match="requires a stored document"):
         VectorBackup(vector).capture(tmp_path / "point.sqlite")
+
+
+def test_chroma_rejects_physical_uri_during_capture(vector, tmp_path):
+    vector._collection.upsert(ids=["with-uri"], embeddings=[[1., 0., 0.]],
+                              documents=["body"], uris=["file:///old"])
+    with pytest.raises(ValueError, match="stored URI"):
+        VectorBackup(vector).capture(tmp_path / "point.sqlite")

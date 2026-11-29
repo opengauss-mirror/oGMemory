@@ -489,11 +489,14 @@ class ChromaVectorIndex(VectorIndex):
         """
         if type(batch_size) is not int or batch_size < 1:
             raise ValueError("batch_size must be a positive integer")
+        fields = ["documents", "metadatas", "embeddings"]
+        if for_backup:
+            fields.append("uris")
         offset = 0
         while True:
             result = self._collection.get(
                 limit=batch_size, offset=offset,
-                include=["documents", "metadatas", "embeddings"],
+                include=fields,
             )
             ids = result.get("ids") or []
             if not ids:
@@ -501,7 +504,10 @@ class ChromaVectorIndex(VectorIndex):
             for position in range(len(ids)):
                 if for_backup:
                     documents = result.get("documents")
-                    metadata = (result.get("metadatas") or [{}] * len(ids))[position] or {}
+                    metadatas = result.get("metadatas")
+                    metadata = (metadatas[position] or {}) if metadatas else {}
+                    if result["uris"][position] is not None:
+                        raise ValueError("Chroma recovery cannot reproduce a stored URI")
                     if documents is None or documents[position] is None:
                         raise ValueError("Chroma recovery requires a stored document")
                     if "_embedding" in metadata or "grounding" in metadata:
