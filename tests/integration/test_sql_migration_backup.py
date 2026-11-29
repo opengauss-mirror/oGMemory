@@ -348,8 +348,16 @@ def test_parent_backup_leaves_unselected_inheritance_child_alone(tmp_path):
         backup = SQLBackup(conn, schema, ["parent"])
         manifest = backup.capture(tmp_path / "sql")
         with conn.cursor() as cur:
+            cur.execute("UPDATE ONLY parent SET id=4")
             cur.execute("UPDATE child SET id=3")
         conn.commit()
+        with pytest.raises(PackageError, match="COPY format"):
+            backup.restore(tmp_path / "sql", dict(manifest, copy_format=2))
+        with conn.cursor() as cur:
+            cur.execute("SELECT id FROM ONLY parent")
+            assert cur.fetchall() == [(4,)]
+            cur.execute("SELECT id FROM child")
+            assert cur.fetchall() == [(3,)]
         backup.restore(tmp_path / "sql", manifest)
         with conn.cursor() as cur:
             cur.execute("SELECT id FROM ONLY parent")

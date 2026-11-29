@@ -69,6 +69,7 @@ def agfs_target():
 
 
 @pytest.mark.integration
+@pytest.mark.skipif(os.name == "nt", reason="requires durable directory publication")
 def test_real_sql_and_agfs_recovery_preserves_target_gate(tmp_path, recovery_targets, monkeypatch):
 
     client, live, conn, schema = recovery_targets

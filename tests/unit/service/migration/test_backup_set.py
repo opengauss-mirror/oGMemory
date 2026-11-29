@@ -1,3 +1,5 @@
+import os
+
 import pytest
 
 from service.migration.backup_set import BackupSet
@@ -23,6 +25,7 @@ class Component:
         self.live = path.read_bytes()
 
 
+@pytest.mark.skipif(os.name == "nt", reason="requires durable directory publication")
 @pytest.mark.parametrize("committed", [False, True])
 def test_published_backup_survives_digest_interruption(tmp_path, monkeypatch, committed):
     workspace = tmp_path / "workspace"
@@ -55,6 +58,7 @@ def test_published_backup_survives_digest_interruption(tmp_path, monkeypatch, co
     assert component.live == b"original"
 
 
+@pytest.mark.skipif(os.name == "nt", reason="requires durable directory publication")
 def test_reused_task_id_does_not_adopt_previous_generation(tmp_path):
     gate = MaintenanceStore.for_workspace(tmp_path / "workspace")
     component = Component()

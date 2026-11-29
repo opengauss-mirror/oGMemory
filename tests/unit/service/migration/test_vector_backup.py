@@ -92,3 +92,15 @@ def test_chroma_rejects_physical_uri_during_capture(vector, tmp_path):
                               documents=["body"], uris=["file:///old"])
     with pytest.raises(ValueError, match="stored URI"):
         VectorBackup(vector).capture(tmp_path / "point.sqlite")
+
+
+def test_legacy_chroma_manifest_rejected_before_target_write(vector, tmp_path):
+    vector.upsert([record()])
+    backup = VectorBackup(vector)
+    path = tmp_path / "point.sqlite"
+    legacy = backup.capture(path)
+    del legacy["chroma_format"]
+    vector._collection.update(ids=["original"], uris=["file:///legacy"])
+    with pytest.raises(PackageError, match="Chroma backup format"):
+        backup.restore(path, legacy)
+    assert vector._collection.get(ids=["original"], include=["uris"])["uris"] == ["file:///legacy"]

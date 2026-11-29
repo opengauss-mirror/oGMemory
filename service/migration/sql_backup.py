@@ -18,7 +18,8 @@ from fs.sql_adapter.resource_identity import sql_resource_identity
 from service.migration.package import PackageError
 
 
-_COPY_FORMAT = 2
+# Format 3 only includes rows physically owned by each selected table.
+_COPY_FORMAT = 3
 
 
 def _columns_by_table(layout):

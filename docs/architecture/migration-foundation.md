@@ -54,3 +54,5 @@ AGFS 恢复要求 Linux localfs 提供恢复根目录的父级实际路径和文
 Windows 暂不支持备份集合的持久化发布与接管登记。本地附件及 Linux localfs 的 AGFS 备份遇到 setuid、setgid 或 sticky 权限位时会拒绝采集。
 
 SQL 向量索引使用表级 COPY 保存实际列值，包括历史行的空值。旧测试版本按逻辑记录生成的 SQL 向量备份缺少物理列，在写入目标前会被拒绝。
+
+SQL COPY 格式 3 仅保存显式选定表自身的行。Chroma 格式 2 表明采集时已检查原始文档、物理 URI 和元数据的可回放性。恢复预检拒绝使用旧 SQL 格式或缺少该标记的 Chroma 备份。

@@ -36,32 +36,78 @@ def _equivalent(stored, record):
 
 
 class VectorBackup:
-    """The identity callback must resolve the actual backend resource on every call.
+    """Select the backup implementation once for the maintained vector target."""
 
-    Callers hold maintenance throughout capture/restore. A manifest is stored in
-    the durable task, outside the data and collection that this component clears.
-    """
     def __init__(self, index: VectorRecoveryIndex):
+        if callable(getattr(index, "recovery_table", None)):
+            self._adapter = _SQLVectorBackup(index)
+        elif callable(getattr(index, "iter_backup_records", None)):
+            self._adapter = _ChromaBackup(index)
+        else:
+            self._adapter = _RecordBackup(index)
+
+    def capture(self, path):
+        return self._adapter.capture(path)
+
+    def validate(self, path, manifest):
+        self._adapter.validate(path, manifest)
+
+    def restore(self, path, manifest):
+        self.validate(path, manifest)
+        self._restore_prevalidated(path, manifest)
+
+    def _restore_prevalidated(self, path, manifest):
+        self._adapter._restore_prevalidated(path, manifest)
+
+    def verify_live(self, path, manifest):
+        self._adapter.verify_live(path, manifest)
+
+
+class _SQLVectorBackup:
+    def __init__(self, index):
         self.index = index
 
     @contextmanager
-    def _sql_backup(self):
+    def _table(self):
         from service.migration.sql_backup import SQLBackup
 
-        recovery_table = getattr(self.index, "recovery_table", None)
-        if not callable(recovery_table):
-            raise PackageError("vector recovery target differs from SQL backup")
-        with recovery_table() as (conn, schema, table):
+        with self.index.recovery_table() as (conn, schema, table):
             yield SQLBackup(conn, schema, [table])
 
+    def capture(self, path):
+        with self._table() as table:
+            return {"sql_table": table.capture(path)}
+
+    def _manifest(self, manifest):
+        if "sql_table" not in manifest:
+            raise PackageError("legacy SQL vector backup lacks physical columns")
+        return manifest["sql_table"]
+
+    def validate(self, path, manifest):
+        payload = self._manifest(manifest)
+        with self._table() as table:
+            table.validate(path, payload)
+
+    def _restore_prevalidated(self, path, manifest):
+        with self._table() as table:
+            table._restore_prevalidated(path, manifest["sql_table"])
+
+    def verify_live(self, path, manifest):
+        payload = self._manifest(manifest)
+        with self._table() as table:
+            table.verify_live(path, payload)
+
+
+class _RecordBackup:
+    format_fields = {}
+
+    def __init__(self, index):
+        self.index = index
+
     def _backup_records(self):
-        scan = getattr(self.index, "iter_backup_records", self.index.iter_records)
-        return scan()
+        return self.index.iter_records()
 
     def capture(self, path):
-        if callable(getattr(self.index, "recovery_table", None)):
-            with self._sql_backup() as sql_backup:
-                return {"sql_table": sql_backup.capture(path)}
         path = Path(path)
         # Do not replace a previously verified recovery point.
         with path.open("xb"):
@@ -78,15 +124,13 @@ class VectorBackup:
             db.commit()
         sync_directory_and_parent(path.parent)
         manifest = {"resource": resource, "sha256": file_digest(path), "records": count}
+        manifest.update(self.format_fields)
         self.verify_live(path, manifest)
         return manifest
 
     def validate(self, path, manifest):
         if "sql_table" in manifest:
-            with self._sql_backup() as sql_backup:
-                return sql_backup.validate(path, manifest["sql_table"])
-        if callable(getattr(self.index, "recovery_table", None)):
-            raise PackageError("legacy SQL vector backup lacks physical columns")
+            raise PackageError("vector recovery target differs from SQL backup")
         if self.index.migration_identity() != manifest["resource"]:
             raise PackageError("vector recovery target differs from backup")
         if file_digest(path) != manifest["sha256"]:
@@ -106,16 +150,7 @@ class VectorBackup:
             if count != manifest["records"]:
                 raise PackageError("vector backup record count mismatch")
 
-    def restore(self, path, manifest):
-        self.validate(path, manifest)
-        return self._restore_prevalidated(path, manifest)
-
     def _restore_prevalidated(self, path, manifest):
-        if "sql_table" in manifest:
-            with self._sql_backup() as sql_backup:
-                return sql_backup._restore_prevalidated(path, manifest["sql_table"])
-        # The collection-level preflight has already validated this point.
-
         # Snapshot IDs before deleting: offset-based scans would otherwise skip rows.
         with closing(sqlite3.connect("")) as ids:
             ids.execute("CREATE TABLE ids (id TEXT PRIMARY KEY)")
@@ -131,9 +166,6 @@ class VectorBackup:
         self._verify_live(path, manifest)
 
     def verify_live(self, path, manifest):
-        if "sql_table" in manifest:
-            with self._sql_backup() as sql_backup:
-                return sql_backup.verify_live(path, manifest["sql_table"])
         self.validate(path, manifest)
         self._verify_live(path, manifest)
 
@@ -147,3 +179,16 @@ class VectorBackup:
                 count += 1
             if count != manifest["records"]:
                 raise PackageError("restored vector count differs from backup")
+
+
+class _ChromaBackup(_RecordBackup):
+    # Version 2 certifies that raw document presence, URI and metadata were checked.
+    format_fields = {"chroma_format": 2}
+
+    def _backup_records(self):
+        return self.index.iter_backup_records()
+
+    def validate(self, path, manifest):
+        if manifest.get("chroma_format") != self.format_fields["chroma_format"]:
+            raise PackageError("unsupported Chroma backup format")
+        super().validate(path, manifest)
