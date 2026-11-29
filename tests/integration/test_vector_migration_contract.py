@@ -146,10 +146,13 @@ def test_vector_backup_restores_original_records_and_embeddings(vector_target, t
     index.upsert([original])
     legacy_node_id = None
     if isinstance(index, OpenGaussVectorIndex):
+        original.filters["space_id"] = str(uuid.uuid4())
+        index.upsert([original])
         legacy_node_id = str(uuid.uuid4())
         conn = index._get_connection()
         try:
             with conn.cursor() as cur:
+                cur.execute(f"UPDATE {index._table_name} SET space_id=NULL WHERE id=%s", (original.id,))
                 cur.execute("CREATE TABLE context_nodes (uri TEXT, account_id TEXT, node_id UUID)")
                 cur.execute("INSERT INTO context_nodes VALUES (%s,%s,%s)",
                             (original.uri, original.filters["account_id"], legacy_node_id))
@@ -159,7 +162,9 @@ def test_vector_backup_restores_original_records_and_embeddings(vector_target, t
         assert index.migrate_legacy_rows()
         assert index.get_record(original.id).metadata["node_id"] == legacy_node_id
         assert index.get_records([original.id])[0].metadata["node_id"] == legacy_node_id
-        hits = index.search_by_vector([1.0, 0.0, 0.0], original.filters, 10)
+        assert not index.search_by_vector([1.0, 0.0, 0.0], original.filters, 10)
+        broad = {k: v for k, v in original.filters.items() if k != "space_id"}
+        hits = index.search_by_vector([1.0, 0.0, 0.0], broad, 10)
         assert hits[0].metadata["node_id"] == legacy_node_id
     backup = VectorBackup(index)
     path = tmp_path / "vectors.sqlite"
@@ -170,6 +175,8 @@ def test_vector_backup_restores_original_records_and_embeddings(vector_target, t
     backup.restore(path, manifest)
     assert index.get_record("new") is None
     if legacy_node_id is not None:
-        hits = index.search_by_vector([1.0, 0.0, 0.0], original.filters, 10)
+        assert not index.search_by_vector([1.0, 0.0, 0.0], original.filters, 10)
+        broad = {k: v for k, v in original.filters.items() if k != "space_id"}
+        hits = index.search_by_vector([1.0, 0.0, 0.0], broad, 10)
         assert hits[0].metadata["node_id"] == legacy_node_id
     assert index.get_record(original.id) == stored

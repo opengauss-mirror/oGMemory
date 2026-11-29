@@ -37,6 +37,8 @@ class LocalTreeBackup:
                 if path.is_symlink() or not (path.is_dir() or path.is_file()):
                     raise PackageError('attachment recovery does not support links or special files')
                 relative = path.relative_to(self.root).as_posix()
+                if '\\' in relative:
+                    raise PackageError('unsafe attachment backup path')
                 count += 1
                 if count > self.max_entries or relative.count('/') > 64:
                     raise PackageError('attachment recovery entry/depth limit exceeded')
@@ -118,7 +120,7 @@ class LocalTreeBackup:
                 continue
             mode = stat.S_IMODE(info.st_mode)
             if not stat.S_ISDIR(info.st_mode):
-                if mode & stat.S_IWUSR == 0:
+                if os.name == "nt" and mode & stat.S_IWUSR == 0:
                     path.chmod(mode | stat.S_IWUSR)
                 continue
             if mode & stat.S_IRWXU != stat.S_IRWXU:
@@ -139,9 +141,9 @@ class LocalTreeBackup:
                 self.root.chmod(current_mode | stat.S_IWUSR)
             for path in self.root.iterdir():
                 if path.is_symlink() or not path.is_dir():
-                    if not path.is_symlink():
+                    if os.name == "nt" and not path.is_symlink():
                         mode = stat.S_IMODE(path.stat().st_mode)
-                        if mode & stat.S_IWUSR == 0:
+                        if os.name == "nt" and mode & stat.S_IWUSR == 0:
                             path.chmod(mode | stat.S_IWUSR)
                     path.unlink()
                 else:

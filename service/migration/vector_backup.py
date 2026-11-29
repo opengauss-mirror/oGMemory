@@ -3,7 +3,7 @@ import json
 import math
 import os
 import sqlite3
-from contextlib import closing
+from contextlib import closing, contextmanager
 from dataclasses import asdict
 from pathlib import Path
 
@@ -44,7 +44,20 @@ class VectorBackup:
     def __init__(self, index: VectorRecoveryIndex):
         self.index = index
 
+    @contextmanager
+    def _sql_backup(self):
+        from service.migration.sql_backup import SQLBackup
+
+        recovery_table = getattr(self.index, "recovery_table", None)
+        if not callable(recovery_table):
+            raise PackageError("vector recovery target differs from SQL backup")
+        with recovery_table() as (conn, schema, table):
+            yield SQLBackup(conn, schema, [table])
+
     def capture(self, path):
+        if callable(getattr(self.index, "recovery_table", None)):
+            with self._sql_backup() as sql_backup:
+                return {"sql_table": sql_backup.capture(path)}
         path = Path(path)
         # Do not replace a previously verified recovery point.
         with path.open("xb"):
@@ -65,6 +78,11 @@ class VectorBackup:
         return manifest
 
     def validate(self, path, manifest):
+        if "sql_table" in manifest:
+            with self._sql_backup() as sql_backup:
+                return sql_backup.validate(path, manifest["sql_table"])
+        if callable(getattr(self.index, "recovery_table", None)):
+            raise PackageError("legacy SQL vector backup lacks physical columns")
         if self.index.migration_identity() != manifest["resource"]:
             raise PackageError("vector recovery target differs from backup")
         if file_digest(path) != manifest["sha256"]:
@@ -86,6 +104,9 @@ class VectorBackup:
         return self._restore_prevalidated(path, manifest)
 
     def _restore_prevalidated(self, path, manifest):
+        if "sql_table" in manifest:
+            with self._sql_backup() as sql_backup:
+                return sql_backup._restore_prevalidated(path, manifest["sql_table"])
         # The collection-level preflight has already validated this point.
 
         # Snapshot IDs before deleting: offset-based scans would otherwise skip rows.
@@ -103,6 +124,9 @@ class VectorBackup:
         self._verify_live(path, manifest)
 
     def verify_live(self, path, manifest):
+        if "sql_table" in manifest:
+            with self._sql_backup() as sql_backup:
+                return sql_backup.verify_live(path, manifest["sql_table"])
         self.validate(path, manifest)
         self._verify_live(path, manifest)
 

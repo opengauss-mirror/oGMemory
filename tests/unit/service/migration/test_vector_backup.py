@@ -63,3 +63,11 @@ def test_recovery_comparison_tolerates_only_vector_roundoff():
         'embedding_model': 'other'}))
     assert not _equivalent(encoded, replace(restored, metadata={**restored.metadata,
         '_embedding': [-0.5390625, -0.3359, -0.09375]}))
+
+
+def test_legacy_sql_vector_backup_refused_before_target_access(tmp_path):
+    from types import SimpleNamespace
+
+    index = SimpleNamespace(recovery_table=lambda: pytest.fail("unexpected target access"))
+    with pytest.raises(PackageError, match="lacks physical columns"):
+        VectorBackup(index).restore(tmp_path / "old.sqlite", {"records": 1})

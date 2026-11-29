@@ -92,7 +92,7 @@ class SQLBackup:
             column[0] == "account_id" for column in columns
         ) else sql.SQL("")
         query = sql.SQL(
-            "COPY (SELECT t.* FROM {} t ORDER BY {}row_to_json(t)::text) TO STDOUT WITH CSV"
+            "COPY (SELECT t.* FROM ONLY {} t ORDER BY {}row_to_json(t)::text) TO STDOUT WITH CSV"
         ).format(self._table(name), order)
         with self.conn.cursor() as cur:
             self._set_copy_format(cur)
@@ -251,7 +251,7 @@ class SQLBackup:
                 for table, trigger in triggers:
                     cur.execute(sql.SQL('ALTER TABLE {} DISABLE TRIGGER {}').format(table, trigger))
                 for name in reversed(manifest["order"]):
-                    cur.execute(sql.SQL("DELETE FROM {}").format(self._table(name)))
+                    cur.execute(sql.SQL("DELETE FROM ONLY {}").format(self._table(name)))
                 for name in manifest["order"]:
                     self._copy_in(cur, name, Path(destination) / manifest['files'][name]['file'], columns[name])
                 for entry in manifest["sequences"]:

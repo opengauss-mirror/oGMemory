@@ -5,6 +5,7 @@ Supports efficient similarity search with HNSW indexing.
 import json
 import logging
 import re
+from contextlib import contextmanager
 from typing import Any
 
 from core.clip_lookup import validate_clip_lookup
@@ -619,6 +620,20 @@ class OpenGaussVectorIndex(PoolAdapterMixin, VectorIndex):
         ) for row in rows]
         # Reject inconsistent source_end_sec and invalid legacy provenance too.
         return [record for record in records if contains_time(record.metadata, timestamp)]
+
+    @contextmanager
+    def recovery_table(self):
+        """Resolve the relation on the same connection used to copy its physical rows."""
+        conn = self._get_connection()
+        try:
+            with conn.cursor() as cur:
+                cur.execute("SELECT n.nspname,c.relname FROM pg_class c "
+                            "JOIN pg_namespace n ON n.oid=c.relnamespace WHERE c.oid=%s::regclass",
+                            (self._table_name,))
+                schema, table = cur.fetchone()
+            yield conn, schema, table
+        finally:
+            self._return_connection(conn)
 
     def migration_identity(self) -> dict:
         from fs.sql_adapter.resource_identity import sql_resource_identity

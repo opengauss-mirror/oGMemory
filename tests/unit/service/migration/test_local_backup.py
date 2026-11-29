@@ -115,3 +115,30 @@ def test_capture_rejects_setgid_directory(tmp_path):
     root.chmod(0o2750)
     with pytest.raises(PackageError, match="special permission"):
         LocalTreeBackup(root).capture(tmp_path / "backup")
+
+
+@pytest.mark.skipif(os.name != "posix", reason="requires POSIX hard links")
+def test_restore_leaves_external_hard_link_permissions_intact(tmp_path):
+    root = tmp_path / "assets"
+    root.mkdir()
+    backup = LocalTreeBackup(root)
+    destination = tmp_path / "backup"
+    manifest = backup.capture(destination)
+    neighbor = tmp_path / "neighbor"
+    neighbor.write_bytes(b"shared")
+    neighbor.chmod(0o400)
+    nested = root / "nested"
+    nested.mkdir()
+    os.link(neighbor, root / "link")
+    os.link(neighbor, nested / "link")
+    backup.restore(destination, manifest)
+    assert neighbor.stat().st_mode & 0o777 == 0o400
+
+
+@pytest.mark.skipif(os.name != "posix", reason="requires a literal backslash in a filename")
+def test_capture_rejects_unrestorable_attachment_path(tmp_path):
+    root = tmp_path / "assets"
+    root.mkdir()
+    (root / r"day\log.txt").write_bytes(b"content")
+    with pytest.raises(PackageError, match="unsafe attachment backup path"):
+        LocalTreeBackup(root).capture(tmp_path / "backup")

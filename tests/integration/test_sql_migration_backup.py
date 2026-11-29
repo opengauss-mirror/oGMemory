@@ -323,3 +323,42 @@ def test_recovery_rejects_other_sql_cluster_over_unix_socket(tmp_path):
                 with conn.cursor() as cur:
                     cur.execute("DROP TABLE public.recovery_socket_test")
                 conn.commit()
+
+
+def test_parent_backup_leaves_unselected_inheritance_child_alone(tmp_path):
+    if os.getenv("MIGRATION_TEST_DIALECT") == "opengauss":
+        pytest.skip("PostgreSQL table inheritance")
+    dsn = os.environ.get("MIGRATION_TEST_ADMIN_DSN")
+    if not dsn:
+        pytest.skip("MIGRATION_TEST_ADMIN_DSN is required")
+    import psycopg2
+    from psycopg2 import sql
+
+    schema = "recovery_" + uuid.uuid4().hex
+    conn = psycopg2.connect(dsn)
+    try:
+        with conn.cursor() as cur:
+            cur.execute(sql.SQL("CREATE SCHEMA {}").format(sql.Identifier(schema)))
+            cur.execute(sql.SQL("SET search_path TO {}").format(sql.Identifier(schema)))
+            cur.execute("CREATE TABLE parent (id integer)")
+            cur.execute("CREATE TABLE child () INHERITS (parent)")
+            cur.execute("INSERT INTO parent VALUES (1)")
+            cur.execute("INSERT INTO child VALUES (2)")
+        conn.commit()
+        backup = SQLBackup(conn, schema, ["parent"])
+        manifest = backup.capture(tmp_path / "sql")
+        with conn.cursor() as cur:
+            cur.execute("UPDATE child SET id=3")
+        conn.commit()
+        backup.restore(tmp_path / "sql", manifest)
+        with conn.cursor() as cur:
+            cur.execute("SELECT id FROM ONLY parent")
+            assert cur.fetchall() == [(1,)]
+            cur.execute("SELECT id FROM child")
+            assert cur.fetchall() == [(3,)]
+    finally:
+        conn.rollback()
+        with conn.cursor() as cur:
+            cur.execute(sql.SQL("DROP SCHEMA IF EXISTS {} CASCADE").format(sql.Identifier(schema)))
+        conn.commit()
+        conn.close()
