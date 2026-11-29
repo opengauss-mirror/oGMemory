@@ -23,7 +23,7 @@ from core.validation import (
     validate_candidate,
 )
 from extraction.card_format import validate_memory_card
-from extraction.incremental_edit import INCREMENTAL_TOOLS, coalesce_incremental_edits
+from extraction.incremental_edit import INCREMENTAL_TOOLS, UPDATE_CATEGORIES, coalesce_incremental_edits
 from extraction.prefetch import PrefetchResult
 from extraction.source_attribution import route_source_preferences
 from extraction.summary_generator import SUMMARY_SCHEMA, SessionSummaryGenerator
@@ -89,6 +89,10 @@ class FastExtractor(Extractor):
             tool["name"]: tool for tool in create_tools
             if tool["metadata"]["memory_type"] in CANDIDATE_CATEGORIES or tool["name"] == "extract_relation"
         }
+        if self._profile_snapshot_enabled:
+            properties = self._fast_tools["extract_profile"]["input_schema"]["properties"]
+            if "routing_key" in properties:
+                properties["routing_key"].setdefault("enum", ["identity"])
         recall_categories = _RECALL_CATEGORIES if self._vector_index is not None and self._embedder is not None else {"profile"}
         self._recall_categories = sorted(
             {tool["metadata"]["memory_type"] for tool in self._fast_tools.values()} & recall_categories
@@ -96,6 +100,13 @@ class FastExtractor(Extractor):
         self._fast_tools.update(
             (tool["name"], tool) for tool in self._extraction_tools if tool["name"] in INCREMENTAL_TOOLS
         )
+        for name in self._fast_tools.keys() & INCREMENTAL_TOOLS:
+            schema = self._fast_tools[name]["input_schema"]
+            schema["required"].append("evidence_quote")
+            schema["properties"]["evidence_quote"]["description"] = (
+                "Copy a continuous verbatim quote from one current source message supporting this change. "
+                "For entity updates the quote must name the stored subject or an alias."
+            )
         self._fast_tools.update(summarize_session=_SUMMARY_TOOL, defer_memory=_DEFER_TOOL)
 
     def extract(self, messages, ctx, session_time=None, session_summary="", tool_stats_text="", archive_id=None,
@@ -109,6 +120,10 @@ class FastExtractor(Extractor):
             raise ExtractionBudgetError("fast extraction source exceeds the model context budget")
         recall_source = self._format_conversation(messages, session_time) if tool_stats_text else source
         reads = self._prefetch(prompt, recall_source, ctx, tools)
+        if not any(node.category in UPDATE_CATEGORIES for node in reads.read_nodes.values()):
+            tools = [tool for tool in tools if tool["name"] not in INCREMENTAL_TOOLS]
+        if self._profile_snapshot_enabled and any(node.category == "profile" for node in reads.read_nodes.values()):
+            tools = [tool for tool in tools if tool["name"] != "extract_profile"]
         if reads.messages:
             prompt += _PREFETCH_HEADER + "\n".join(reads.messages)
         calls = generate_memory_operations(

@@ -379,7 +379,9 @@ test("explicit compact remains available with automatic capture disabled", async
         ? { ok: true, prepareToken: "prepared-history" }
         : { ok: true, compacted: true, result: { summary: "existing history" } };
     },
-    persistTakeoverCompactionBoundary: async () => ({}),
+    persistTakeoverCompactionBoundary: async () => ({
+      firstKeptEntryId: "history-1", compactionEntryId: "compaction-1",
+    }),
   });
   assert.equal(result.compacted, true);
   assert.deepEqual(calls, ["prepare_compaction", "compact"]);

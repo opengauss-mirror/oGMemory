@@ -16,6 +16,16 @@ from core.validation import validate_attribution, validate_candidate
 logger = get_logger(__name__)
 
 
+def _log_extractor_failure(extractor, error):
+    from extraction.fast import FastPartialError
+
+    if isinstance(error, FastPartialError):
+        logger.warning("Extractor %s degraded: %s; failures=%s",
+                       extractor.__class__.__name__, error, error.failures)
+    else:
+        logger.error("Extractor %s failed: %s", extractor.__class__.__name__, error, exc_info=True)
+
+
 class CandidatePipeline:
     """Pipeline for parallel candidate extraction.
 
@@ -126,11 +136,7 @@ class CandidatePipeline:
                     candidates = future.result()
                     all_candidates.extend(candidates)
                 except Exception as e:
-                    logger.error(
-                        "Extractor %s failed: %s",
-                        extractor.__class__.__name__, e,
-                        exc_info=True
-                    )
+                    _log_extractor_failure(extractor, e)
                     raise
 
         # Validate all candidates
@@ -169,11 +175,7 @@ class CandidatePipeline:
                 )
                 all_candidates.extend(candidates)
             except Exception as e:
-                logger.error(
-                    "Extractor %s failed: %s",
-                    extractor.__class__.__name__, e,
-                    exc_info=True
-                )
+                _log_extractor_failure(extractor, e)
                 raise
 
         # Validate all candidates

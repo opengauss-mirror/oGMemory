@@ -530,12 +530,15 @@ const takeoverResult = await runCompactControlFlow({
     }
     throw new Error(`unexpected method: ${method}`);
   },
+  persistTakeoverCompactionBoundary: async () => ({
+    firstKeptEntryId: "entry-takeover", compactionEntryId: "compaction-takeover",
+  }),
 });
 
 assert.deepEqual(takeoverResult, {
   ok: true,
   compacted: true,
-  result: { summary: "takeover-summary" },
+  result: { summary: "takeover-summary", firstKeptEntryId: "entry-takeover" },
 });
 assert.deepEqual(takeoverCalls, [
   {

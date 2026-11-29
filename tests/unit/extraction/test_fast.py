@@ -1,3 +1,4 @@
+from dataclasses import replace
 from datetime import datetime
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -62,6 +63,10 @@ def test_fast_extracts_card_and_summary_and_applies_read_bound_edit_in_one_call(
     assert items[1].routing_key == "fern"
     assert "Alice adopted a cat named Fern." in items[2].content
     assert all(item.provenance_ids for item in items)
+    offered = {tool["name"]: tool for tool in llm.complete_with_tools.call_args.kwargs["tools"]}
+    for name in ("edit_memory", "append_memory"):
+        assert "evidence_quote" in offered[name]["input_schema"]["required"]
+    assert offered["extract_profile"]["input_schema"]["properties"]["routing_key"]["enum"] == ["identity"]
 
 
 def _summary(text):
@@ -69,6 +74,105 @@ def _summary(text):
         "events_with_dates": "", "facts_and_details": text,
         "preferences": "", "plans_and_intentions": "",
     }}
+
+
+@pytest.mark.parametrize("categories", [("event",), ("case",), ("event", "case")])
+@pytest.mark.parametrize("config", ["subset", "disabled"])
+def test_fast_extracts_add_only_schemas(tmp_path, categories, config):
+    registry = SchemaRegistry(str(tmp_path))
+    for schema in SchemaRegistry().list_enabled():
+        if config == "disabled" or schema.memory_type in categories:
+            registry.register(replace(schema, enabled=schema.memory_type in categories))
+    source = "Alice fixed the API timeout by raising the timeout to 30 seconds. The request succeeded."
+    calls = [{"tool": f"extract_{category}", "input": {
+        "routing_key": "api_timeout", "abstract": source, "overview": source,
+        "content": source, "confidence": .95,
+    }} for category in categories]
+    llm = SimpleNamespace(complete_with_tools=Mock(return_value=[*calls, _summary(source)]))
+    extractor = FastExtractor(llm, schema_registry=registry)
+
+    items = extractor.extract(
+        [{"role": "user", "content": source, "id": "m1"}],
+        RequestContext("acme", "alice", "agent", "session", "trace"),
+    )
+
+    assert [item.category for item in items] == [*categories, "session_summary"]
+    assert all(item.content == source for item in items[:-1])
+    assert source in items[-1].content
+    llm.complete_with_tools.assert_called_once()
+    offered = {tool["name"] for tool in llm.complete_with_tools.call_args.kwargs["tools"]}
+    assert offered == {f"extract_{category}" for category in categories} | {
+        "summarize_session", "defer_memory",
+    }
+
+
+@pytest.mark.parametrize("routing_keys", [None, ["custom_profile"], ["personal", "work"]])
+def test_fast_writes_single_file_profile_with_custom_schema_fields(routing_keys):
+    registry = SchemaRegistry()
+    profile = registry.get("profile")
+    fields = [field for field in profile.fields if field.name != "routing_key" or routing_keys is not None]
+    registry.register(replace(profile, fields=[
+        replace(field, enum=routing_keys) if field.name == "routing_key" else field for field in fields
+    ]))
+    source = "My name is Nora. I work as a teacher."
+
+    def respond(**kwargs):
+        values = {
+            "abstract": source, "overview": source, "content": source, "confidence": .96,
+            "evidence_quote": source, "attributed_speaker": "user", "attribution_basis": "self_first_person",
+        }
+        if routing_keys is not None:
+            tool = next(tool for tool in kwargs["tools"] if tool["name"] == "extract_profile")
+            values["routing_key"] = tool["input_schema"]["properties"]["routing_key"]["enum"][0]
+        return [{"tool": "extract_profile", "input": values}, _summary(source)]
+
+    llm = SimpleNamespace(complete_with_tools=Mock(side_effect=respond))
+    fs = MemoryFS()
+    ctx = RequestContext("acme", "nora", "agent", "session", "trace")
+    writer = MemoryWriteAPI(fs, llm, schema_registry=registry, extraction_mode="fast", directory_summary_enabled=False)
+
+    result = writer.commit_session([{"role": "user", "content": source, "id": "m1"}], ctx, archive_id="archive-1")
+
+    assert result["writes_completed"] == 2
+    uri = URIResolver(registry).resolve("profile", {}, ctx)
+    assert fs.read_node(uri, ctx).content == source
+    llm.complete_with_tools.assert_called_once()
+    if routing_keys is not None:
+        tool = next(tool for tool in llm.complete_with_tools.call_args.kwargs["tools"] if tool["name"] == "extract_profile")
+        assert tool["input_schema"]["properties"]["routing_key"]["enum"] == routing_keys
+
+
+def test_fast_updates_four_turns_from_each_latest_profile_snapshot():
+    fs = MemoryFS()
+    ctx = RequestContext("acme", "nora", "agent", "session", "trace")
+    uri = URIResolver(SchemaRegistry()).resolve("profile", {}, ctx)
+    facts = [f"I work as a {job}." for job in ("teacher", "baker", "pilot", "designer")]
+    responses = []
+    for index, fact in enumerate(facts):
+        fields = dict(abstract=fact, overview=fact, confidence=.96, evidence_quote=fact,
+                      attributed_speaker="user", attribution_basis="self_first_person")
+        if index:
+            fields.update(target_uri=uri, expected_version=index, search=facts[index - 1], replacement=fact)
+        else:
+            fields.update(routing_key="identity", content=fact)
+        responses.append([{"tool": "edit_memory" if index else "extract_profile", "input": fields},
+                          _summary(fact)])
+    llm = SimpleNamespace(complete_with_tools=Mock(side_effect=responses))
+    writer = MemoryWriteAPI(fs, llm, extraction_mode="fast", directory_summary_enabled=False)
+
+    for index, fact in enumerate(facts, 1):
+        result = writer.commit_session([{"role": "user", "content": fact, "id": f"m{index}"}],
+                                       ctx, archive_id=f"archive-{index}")
+        assert result["writes_completed"] == 2
+        node = fs.read_node(uri, ctx)
+        assert (node.content, node.metadata["version"]) == (fact, index)
+        offered = {tool["name"] for tool in llm.complete_with_tools.call_args.kwargs["tools"]}
+        expected = {"extract_profile"} if index == 1 else {"edit_memory", "append_memory"}
+        assert offered & {"extract_profile", "edit_memory", "append_memory"} == expected
+        if index > 1:
+            prompt = llm.complete_with_tools.call_args.kwargs["prompt"]
+            assert f"URI: {uri}\nVersion: {index - 1}" in prompt
+            assert f"Content: {facts[index - 2]}" in prompt
 
 
 @pytest.mark.parametrize("occupation_confidence, threshold, expected_job, occupation_first, failed_check", [
