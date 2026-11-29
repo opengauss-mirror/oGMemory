@@ -91,10 +91,13 @@ class VectorBackup:
             if db.execute("PRAGMA integrity_check").fetchone()[0] != "ok":
                 raise PackageError("vector backup database is corrupt")
             count = 0
+            validate_record = getattr(self.index, "validate_recovery_record", None)
             for identity, body in db.execute("SELECT id,body FROM records"):
                 record = IndexRecord(**json.loads(body))
                 if record.id != identity or _encode(record) != body:
                     raise PackageError("vector backup record differs from its identity")
+                if validate_record is not None:
+                    validate_record(record)
                 count += 1
             if count != manifest["records"]:
                 raise PackageError("vector backup record count mismatch")

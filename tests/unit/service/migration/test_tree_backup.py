@@ -129,3 +129,19 @@ def test_http_file_limit_checked_on_capture_and_before_restore(tmp_path, monkeyp
     monkeypatch.setattr(tree_backup, "_HTTP_FILE_LIMIT", 11)
     backup.restore(destination, manifest)
     assert original.read_bytes() == b"x" * 11
+
+
+@pytest.mark.parametrize("overlay", ["/local/accounts", "/local/accounts/nested"])
+def test_restore_rejects_new_overlay_on_existing_directory(tmp_path, overlay):
+    client = LocalClient(tmp_path / "remote")
+    root = client.path("/local/accounts")
+    (root / "nested").mkdir(parents=True)
+    backup = AGFSTreeBackup(client, ["/local/accounts"], lambda: {})
+    destination = tmp_path / "backup"
+    manifest = backup.capture(destination)
+    client.mounts = lambda: [{"path": "/local"}, {"path": overlay}]
+    sentinel = client.path(overlay) / "keep"
+    sentinel.write_bytes(b"other mount")
+    with pytest.raises(PackageError, match="contains a mount"):
+        backup.restore(destination, manifest)
+    assert sentinel.read_bytes() == b"other mount"

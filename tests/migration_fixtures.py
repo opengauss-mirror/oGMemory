@@ -19,6 +19,9 @@ class LocalClient:
 
     path = _path
 
+    def mounts(self):
+        return [{"path": "/local"}]
+
     def stat(self, path):
         value = self._path(path).stat()
         mode = value.st_mode & 0o777

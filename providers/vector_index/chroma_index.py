@@ -473,6 +473,15 @@ class ChromaVectorIndex(VectorIndex):
             return None
         return self._result_record(result, 0)
 
+    def validate_recovery_record(self, record):
+        """Reject stored metadata that the ordinary upsert cannot reproduce."""
+        stored = dict(record.metadata)
+        stored.pop("_embedding", None)
+        if "agent_memory_grounding_json" in stored:
+            stored.pop("grounding", None)
+        if json.dumps(stored, sort_keys=True) != json.dumps(self._record_to_meta(record), sort_keys=True):
+            raise ValueError("Chroma recovery cannot reproduce stored metadata")
+
     def iter_records(self, batch_size: int = 256):
         """Read stored records and embeddings for internal recovery.
 

@@ -116,6 +116,12 @@ class AGFSTreeBackup:
 
     def _checked_root_parents(self):
         """Use parent listings so a backend cannot follow a link while checking it."""
+        mounts = [entry["path"] for entry in self.client.mounts()]
+        for root in self.roots:
+            if any(path == root or path.startswith(root + "/") for path in mounts):
+                raise PackageError("AGFS recovery scope contains a mount")
+            if not any(root.startswith(path.rstrip("/") + "/") for path in mounts):
+                raise PackageError("AGFS recovery scope is outside the mount table")
         listings = {}
         parents = set()
         for root in self.roots:

@@ -137,8 +137,8 @@ class LocalTreeBackup:
             raise PackageError('invalid attachment root mode')
         current_mode = stat.S_IMODE(self.root.stat().st_mode)
         try:
-            if current_mode & stat.S_IWUSR == 0:
-                self.root.chmod(current_mode | stat.S_IWUSR)
+            if current_mode & stat.S_IRWXU != stat.S_IRWXU:
+                self.root.chmod(current_mode | stat.S_IRWXU)
             for path in self.root.iterdir():
                 if path.is_symlink() or not path.is_dir():
                     if os.name == "nt" and not path.is_symlink():

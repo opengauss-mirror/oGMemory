@@ -86,7 +86,8 @@ def test_attachment_restore_can_retry_with_read_only_directories(tmp_path):
         inner.chmod(0o700)
 
 
-def test_attachment_restore_can_retry_with_read_only_root(tmp_path):
+@pytest.mark.parametrize("interrupted_mode", [0o500, 0o300, 0o600])
+def test_attachment_restore_can_retry_with_read_only_root(tmp_path, interrupted_mode):
     import os
     import stat
 
@@ -100,6 +101,7 @@ def test_attachment_restore_can_retry_with_read_only_root(tmp_path):
     destination = tmp_path / "backup"
     try:
         manifest = backup.capture(destination)
+        root.chmod(interrupted_mode)
         for _ in range(2):
             backup.restore(destination, manifest)
             assert (root / "data").read_bytes() == b"original"

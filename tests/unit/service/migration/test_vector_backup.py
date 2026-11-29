@@ -71,3 +71,11 @@ def test_legacy_sql_vector_backup_refused_before_target_access(tmp_path):
     index = SimpleNamespace(recovery_table=lambda: pytest.fail("unexpected target access"))
     with pytest.raises(PackageError, match="lacks physical columns"):
         VectorBackup(index).restore(tmp_path / "old.sqlite", {"records": 1})
+
+
+def test_chroma_rejects_unreplayable_metadata_during_capture(vector, tmp_path):
+    vector.upsert([record()])
+    vector._collection.update(ids=["original"], metadatas=[{"source_revision_legacy": 3}])
+    with pytest.raises(ValueError, match="cannot reproduce"):
+        VectorBackup(vector).capture(tmp_path / "point.sqlite")
+    assert vector.get_record("original").metadata["source_revision_legacy"] == 3
