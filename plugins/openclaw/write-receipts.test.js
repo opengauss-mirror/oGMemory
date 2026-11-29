@@ -102,7 +102,10 @@ test("compaction completes after a source-only receipt finishes projection", asy
     cfg: { compactTakeoverEnabled: true },
     params: { sessionId: "compact-session", userId: "alice" },
     call: (method, params) => callHttp(url, method, params, { requestTimeoutMs: 5000 }),
-    persistTakeoverCompactionBoundary: async (boundary) => { boundaries.push(boundary); },
+    persistTakeoverCompactionBoundary: async (boundary) => {
+      boundaries.push(boundary);
+      return { firstKeptEntryId: "msg-1", compactionEntryId: "compaction-1" };
+    },
   });
 
   assert.equal(result.ok, true);
@@ -113,6 +116,24 @@ test("compaction completes after a source-only receipt finishes projection", asy
   assert.deepEqual(calls.map(({ method }) => method), ["POST", "POST", "GET"]);
   assert.equal(calls[1].body.prepareToken, "prepared-1");
   assert.equal(calls[2].path, "/api/v1/sessions/compact-session/write-requests?clientRequestId=compact-1");
+});
+
+test("compaction reports local persistence failure after backend settlement", async (t) => {
+  const { url, calls } = await receiptServer(t, false, "compact-1", [
+    [200, { ok: true, prepareToken: "prepared-1" }],
+    [200, { ok: true, compacted: true, result: { summary: "Saved fact.", tokensBefore: 12 } }],
+  ]);
+  const result = await runCompactControlFlow({
+    cfg: { compactTakeoverEnabled: true },
+    params: { sessionId: "compact-session" },
+    call: (method, params) => callHttp(url, method, params),
+    persistTakeoverCompactionBoundary: async () => { throw new Error("EACCES: session transcript"); },
+  });
+  assert.deepEqual(result, {
+    ok: false, compacted: false,
+    reason: "oGMemory backend compact completed; local compaction boundary failed: EACCES: session transcript",
+  });
+  assert.deepEqual(calls.map(({ path }) => path), ["/api/v1/prepare_compaction", "/api/v1/compact"]);
 });
 
 function receiptEngine(url, toolResultExternalizationEnabled = false) {
@@ -126,6 +147,23 @@ function receiptEngine(url, toolResultExternalizationEnabled = false) {
     registerContextEngine(_id, create) { factory = create; },
   });
   return factory();
+}
+
+for (const method of ["prepare_compaction", "compact"]) {
+  test(`native ${method} reports the backend HTTP failure`, async (t) => {
+    const failure = { ok: false, error: "compaction extraction write failed",
+      error_code: "extraction_failed", request_id: "compact-error" };
+    const replies = method === "compact" ? [[200, { ok: true, prepareToken: "prepared" }]] : [];
+    const { url } = await receiptServer(t, false, "compact-error", [...replies, [500, failure]]);
+    const engine = receiptEngine(url);
+    await assert.rejects(engine.compact({ sessionId: "compact-session" }), (error) => {
+      assert.equal(error.message, `og-memory ${method} failed: ${failure.error}`);
+      assert.equal(error.cause.error_code, failure.error_code);
+      assert.equal(error.cause.request_id, failure.request_id);
+      assert.equal(error.cause.httpStatus, 500);
+      return true;
+    });
+  });
 }
 
 test("compaction delegates to the runtime while the session is extracting", async (t) => {
