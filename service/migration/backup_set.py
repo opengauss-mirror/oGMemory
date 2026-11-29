@@ -59,6 +59,8 @@ class BackupSet:
 
     def capture(self, *, timeout=30):
         """Persist the complete manifest after all components have been captured."""
+        if os.name == "nt":
+            raise PackageError("durable backup publication requires directory fsync")
         generation = self._require_drained_target(timeout)
         expected = self.gate.backup_digest(self.task)
         if self.directory.exists() or self.directory.is_symlink():
@@ -100,5 +102,9 @@ class BackupSet:
         if hashlib.sha256(encoded).hexdigest() != self.gate.backup_digest(self.task):
             raise PackageError("backup manifest checksum mismatch")
         items = self._preflight(encoded, generation, allow_legacy=True)
+        for adapter in self.components.values():
+            probe = getattr(adapter, "probe_restore", None)
+            if probe is not None:
+                probe()
         for name, adapter in self.components.items():
             adapter._restore_prevalidated(self.directory / name, items[name])

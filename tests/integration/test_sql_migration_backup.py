@@ -69,13 +69,7 @@ def test_sql_recovery_preserves_types_sequences_and_neighbor(tmp_path):
             cur.execute("SELECT float8send(value) FROM child")
             original_float = bytes(cur.fetchone()[0])
 
-        def identity():
-            with conn.cursor() as cur:
-                cur.execute("SELECT current_database(),oid FROM pg_namespace WHERE nspname=%s", (schema,))
-                database, oid = cur.fetchone()
-                return {"database": database, "schema_oid": oid}
-
-        backup = SQLBackup(conn, schema, ["parent", "child"], identity)
+        backup = SQLBackup(conn, schema, ["parent", "child"])
         destination = tmp_path / "backup"
         manifest = backup.capture(destination)
         sequence = manifest["sequences"][0]
@@ -133,7 +127,10 @@ def test_sql_recovery_preserves_types_sequences_and_neighbor(tmp_path):
             assert cur.fetchone()[0] == 2
         conn.commit()
         backup.restore(destination, manifest)
-        backup.identity = lambda: {"database": "wrong"}
+        with conn.cursor() as cur:
+            cur.execute("ALTER TABLE parent RENAME TO old_parent")
+            cur.execute("CREATE TABLE parent (LIKE old_parent)")
+        conn.commit()
         with pytest.raises(PackageError, match="target"):
             backup.restore(destination, manifest)
     finally:
@@ -174,7 +171,7 @@ def test_sql_recovery_sets_each_account_and_preserves_csv_nulls(tmp_path, monkey
                 cur.execute('INSERT INTO tenant_records VALUES(%s,%s,%s,%s)',
                             (number, account, ('café,"quoted"\nsecond line' if client_encoding == 'LATIN1' else '中文,"quoted"\nsecond line'), '' if number else None))
         conn.commit()
-        backup = SQLBackup(conn, schema, ['tenant_records'], lambda: {'schema': schema})
+        backup = SQLBackup(conn, schema, ['tenant_records'])
         destination = tmp_path / 'backup'
         manifest = backup.capture(destination)
         with conn.cursor() as cur:
@@ -241,8 +238,7 @@ def test_shared_source_epoch_and_cleanup_queue_survive_recovery(tmp_path, monkey
             cur.execute("INSERT INTO context_nodes VALUES(%s,'acme','ACTIVE','original','','',1,%s)",
                         (uri, '{"agfs_content":{"uri":"' + uri + '"}}'))
         conn.commit()
-        backup = SQLBackup(conn, schema, ['context_nodes', 'relation_edges', 'edge_projection_jobs', 'outbox_events'],
-                           lambda: {'schema': schema})
+        backup = SQLBackup(conn, schema, ['context_nodes', 'relation_edges', 'edge_projection_jobs', 'outbox_events'])
         destination = tmp_path / 'backup'
         manifest = backup.capture(destination)
         with conn.cursor() as cur:
@@ -315,9 +311,9 @@ def test_recovery_rejects_other_sql_cluster_over_unix_socket(tmp_path):
             assert source_identity["socket_directory"] and target_identity["socket_directory"]
             assert source_identity["cluster"] != target_identity["cluster"]
             destination = tmp_path / "backup"
-            manifest = SQLBackup(source, "public", tables, lambda: sql_resource_identity(source, tables)).capture(destination)
+            manifest = SQLBackup(source, "public", tables).capture(destination)
             with pytest.raises(PackageError, match="recovery target"):
-                SQLBackup(target, "public", tables, lambda: sql_resource_identity(target, tables)).restore(destination, manifest)
+                SQLBackup(target, "public", tables).restore(destination, manifest)
             with target.cursor() as cur:
                 cur.execute("SELECT body FROM recovery_socket_test")
                 assert cur.fetchall() == [("unchanged",)]

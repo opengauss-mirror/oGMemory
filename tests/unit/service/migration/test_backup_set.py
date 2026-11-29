@@ -70,3 +70,17 @@ def test_reused_task_id_does_not_adopt_previous_generation(tmp_path):
             point.capture()
         assert gate.backup_digest("task") is None
     assert component.live == b"new original"
+
+
+def test_windows_capture_rejected_before_publishing(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from service.migration import backup_set
+
+    gate = MaintenanceStore.for_workspace(tmp_path / "workspace")
+    point = BackupSet(gate, "task", tmp_path / "backup", {"data": Component()})
+    gate.enter("task", mode="import")
+    monkeypatch.setattr(backup_set, "os", SimpleNamespace(name="nt"))
+    with pytest.raises(PackageError, match="directory fsync"):
+        point.capture()
+    assert not point.directory.exists()
+    assert gate.backup_digest("task") is None

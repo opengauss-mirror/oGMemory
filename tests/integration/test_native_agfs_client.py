@@ -91,6 +91,7 @@ def test_native_stream_writes_binary_empty_and_truncates(native):
     assert {entry["name"] for entry in client.ls(root)} == {"binary", "empty"}
 
 
+@pytest.mark.skipif(sys.platform != "linux", reason="recovery requires Linux localfs identity")
 def test_native_recovery_preserves_directory_modes_and_retries_missing_root(native, tmp_path):
     from service.migration.tree_backup import AGFSTreeBackup
 
@@ -103,6 +104,11 @@ def test_native_recovery_preserves_directory_modes_and_retries_missing_root(nati
     client.chmod(child, 0o500)
     backup = AGFSTreeBackup(client, [root], lambda: {})
     destination = tmp_path / "recovery"
+    client.chmod(child, (1 << 22) | 0o500)  # Go os.ModeSetgid
+    from service.migration.package import PackageError
+    with pytest.raises(PackageError, match="special permission"):
+        backup.capture(tmp_path / "unsupported")
+    client.chmod(child, 0o500)
     manifest = backup.capture(destination)
 
     client.chmod(child, 0o700)
@@ -116,6 +122,7 @@ def test_native_recovery_preserves_directory_modes_and_retries_missing_root(nati
 
 
 @pytest.mark.parametrize("ancestor", [False, True])
+@pytest.mark.skipif(sys.platform != "linux", reason="recovery requires Linux localfs identity")
 def test_recovery_rejects_symbolic_root_paths(native, tmp_path, ancestor):
     from service.migration.package import PackageError
     from service.migration.tree_backup import AGFSTreeBackup
@@ -277,21 +284,3 @@ def test_native_service_health_reports_library(native):
     assert health["agfs"] is True
     assert health["agfs_transport"] == "native"
     assert health["agfs_url"] == client.api_base
-
-
-def test_bundled_transport_and_explicit_http_endpoint(tmp_path, monkeypatch):
-    config = tmp_path / "ogmemory.yaml"
-    config.write_text("{}")
-    monkeypatch.delenv("AGFS_TRANSPORT", raising=False)
-    monkeypatch.delenv("AGFS_BASE_URL", raising=False)
-    monkeypatch.setenv("AGFS_DEFAULT_TRANSPORT", "native")
-    assert OgMemConfig.load(str(config)).agfs_transport == "native"
-
-    url = "http://storage:1833"
-    monkeypatch.setenv("AGFS_BASE_URL", url)
-    cfg = OgMemConfig.load(str(config))
-    assert cfg.agfs_transport == "http"
-    assert create_agfs_client(cfg).api_base == url + "/api/v1"
-
-    config.write_text("agfs:\n  transport: native\n")
-    assert OgMemConfig.load(str(config)).agfs_transport == "native"

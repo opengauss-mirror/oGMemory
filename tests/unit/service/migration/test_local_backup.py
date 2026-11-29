@@ -1,3 +1,4 @@
+import os
 import pytest
 
 from service.migration.local_backup import LocalTreeBackup
@@ -105,3 +106,12 @@ def test_attachment_restore_can_retry_with_read_only_root(tmp_path):
             assert stat.S_IMODE(root.stat().st_mode) == 0o500
     finally:
         root.chmod(0o700)
+
+
+@pytest.mark.skipif(os.name != "posix", reason="requires POSIX mode bits")
+def test_capture_rejects_setgid_directory(tmp_path):
+    root = tmp_path / "owned"
+    root.mkdir()
+    root.chmod(0o2750)
+    with pytest.raises(PackageError, match="special permission"):
+        LocalTreeBackup(root).capture(tmp_path / "backup")

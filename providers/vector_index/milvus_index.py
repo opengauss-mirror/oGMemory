@@ -667,7 +667,12 @@ class MilvusVectorIndex(VectorIndex):
         """Read only visible logical records; caller must validate the revision."""
         if type(batch_size) is not int or not 1 <= batch_size <= 16384:
             raise ValueError("batch_size must be between 1 and 16384")
-        for row in self._visible_rows({}, ["*"], page_size=batch_size):
+        # Bound a full row including JSON metadata, all VARCHAR fields and the vector.
+        row_bytes = (sum(_VARCHAR_LIMITS.values()) + _VARCHAR_LIMITS["id"]
+                     + (len(_TEXT_FIELDS) - 1) * _VARCHAR_LIMITS["text"]
+                     + 65536 + self._dimension * 4 + 1024)
+        page_size = min(batch_size, max(1, _QUERY_RESPONSE_BUDGET // row_bytes))
+        for row in self._visible_rows({}, ["*"], page_size=page_size):
             yield self._row_to_record(row, row.get("logical_id") or row["id"])
 
     def _row_to_record(self, row, record_id):

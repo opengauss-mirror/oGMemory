@@ -187,6 +187,8 @@ class AGFSTreeBackup:
                     mode = self.client.stat(root + ("/" + relative if relative else "")).get("mode")
                     if type(mode) is not int:
                         raise PackageError("AGFS recovery requires readable entry permissions")
+                    if mode & ((1 << 23) | (1 << 22) | (1 << 20)):
+                        raise PackageError("unsupported AGFS special permission bits")
                     db.execute("INSERT INTO files VALUES(?,?,?,?,?,?)",
                                (root, relative, int(directory), blob, digest.hexdigest(), mode & 0o777))
             db.commit()
@@ -230,11 +232,11 @@ class AGFSTreeBackup:
 
     def restore(self, destination, manifest):
         self.validate(destination, manifest)
+        self.probe_restore()
         return self._restore_prevalidated(destination, manifest)
 
     def _restore_prevalidated(self, destination, manifest):
         destination = Path(destination)
-        self.probe_restore()
         for root in self.roots:
             try:
                 self._make_removable(root)

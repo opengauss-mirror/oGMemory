@@ -79,6 +79,9 @@ def _ensure_dict(val: Any) -> dict:
     return {}
 
 
+_RECORD_COLUMNS = "id, uri, level, text, filters, metadata, embedding, node_id"
+
+
 class OpenGaussVectorIndex(PoolAdapterMixin, VectorIndex):
     """Vector-index implementation that targets openGauss (primary)
     and PostgreSQL+pgvector (single-DB convenience alias).
@@ -665,7 +668,7 @@ class OpenGaussVectorIndex(PoolAdapterMixin, VectorIndex):
             with conn.cursor(cursor_factory=RealDictCursor) as cur:
                 cur.execute(
                     f"""
-                    SELECT id, uri, level, text, filters, metadata, embedding, node_id
+                    SELECT {_RECORD_COLUMNS}
                     FROM   {self._table_name}
                     WHERE  id = %(rid)s
                     """,
@@ -686,7 +689,7 @@ class OpenGaussVectorIndex(PoolAdapterMixin, VectorIndex):
         conn = self._get_connection()
         try:
             with conn.cursor(cursor_factory=RealDictCursor) as cur:
-                cur.execute(f"SELECT id,uri,level,text,filters,metadata,embedding,node_id FROM {self._table_name} WHERE id=ANY(%s)",
+                cur.execute(f"SELECT {_RECORD_COLUMNS} FROM {self._table_name} WHERE id=ANY(%s)",
                             (record_ids,))
                 rows = cur.fetchall()
         finally:
@@ -707,7 +710,7 @@ class OpenGaussVectorIndex(PoolAdapterMixin, VectorIndex):
                     clause = "WHERE id > %s" if last is not None else ""
                     params = (last, batch_size) if last is not None else (batch_size,)
                     cur.execute(
-                        f"SELECT id,uri,level,text,filters,metadata,embedding,node_id "
+                        f"SELECT {_RECORD_COLUMNS} "
                         f"FROM {self._table_name} {clause} ORDER BY id LIMIT %s", params,
                     )
                     rows = cur.fetchall()

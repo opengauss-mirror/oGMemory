@@ -26,14 +26,15 @@ def _columns_by_table(layout):
 
 
 class SQLBackup:
-    def __init__(self, connection, schema, tables, identity):
+    def __init__(self, connection, schema, tables):
         self.conn = connection
         self.schema = schema
         self.tables = tuple(tables)
-        qualified_tables = [(schema, table) for table in self.tables]
-        self.identity = lambda: sql_resource_identity(self.conn, qualified_tables)
         if not tables or len(set(tables)) != len(tables):
             raise ValueError("distinct owned tables are required")
+
+    def _identity(self):
+        return sql_resource_identity(self.conn, [(self.schema, table) for table in self.tables])
 
     def _table(self, name):
         return sql.Identifier(self.schema, name)
@@ -140,7 +141,7 @@ class SQLBackup:
     def capture(self, destination):
         destination = Path(destination)
         destination.mkdir(mode=0o700)
-        resource = self.identity()
+        resource = self._identity()
         layout = self._layout()
         ordered = self._order(layout)
         columns = _columns_by_table(layout)
@@ -182,7 +183,7 @@ class SQLBackup:
             raise PackageError("unsupported SQL backup COPY format")
         if self._client_encoding() != manifest.get("client_encoding"):
             raise PackageError("SQL client encoding differs from backup")
-        if self.identity() != manifest["resource"] or manifest["schema"] != self.schema or self._layout() != manifest["layout"]:
+        if self._identity() != manifest["resource"] or manifest["schema"] != self.schema or self._layout() != manifest["layout"]:
             raise PackageError("SQL recovery target or table layout differs from backup")
         if self._order(manifest["layout"]) != manifest["order"] or set(manifest["files"]) != set(self.tables):
             raise PackageError("SQL recovery table scope differs from backup")

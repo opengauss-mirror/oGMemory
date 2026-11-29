@@ -11,6 +11,13 @@ from service.migration.durability import file_digest, open_readonly_backup_db, s
 from service.migration.package import PackageError
 
 
+def _backup_mode(path):
+    mode = stat.S_IMODE(path.stat().st_mode)
+    if mode & 0o7000:
+        raise PackageError("unsupported attachment special permission bits")
+    return mode
+
+
 class LocalTreeBackup:
     def __init__(self, root, *, max_bytes=50 * 1024**3, max_entries=1_000_000):
         self.root = Path(root).resolve()
@@ -68,13 +75,13 @@ class LocalTreeBackup:
                     if file_digest(source) != digest:
                         raise PackageError('attachment changed during backup')
                 db.execute('INSERT INTO files VALUES(?,?,?,?,?)',
-                           (relative, directory, blob, digest, stat.S_IMODE((self.root / relative).stat().st_mode) & 0o777))
+                           (relative, directory, blob, digest, _backup_mode(self.root / relative)))
                 count += 1
             db.commit()
         sync_directory_and_parent(destination)
         manifest = {'resource': resource, 'inventory_sha256': file_digest(destination / 'inventory.sqlite'),
                     'entries': count, 'bytes': size,
-                    'root_mode': stat.S_IMODE(self.root.stat().st_mode) & 0o777}
+                    'root_mode': _backup_mode(self.root)}
         self._verify_live(destination, manifest)
         return manifest
 

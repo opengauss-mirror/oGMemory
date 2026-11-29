@@ -70,13 +70,12 @@ def agfs_target():
 
 @pytest.mark.integration
 def test_real_sql_and_agfs_recovery_preserves_target_gate(tmp_path, recovery_targets, monkeypatch):
-    from fs.sql_adapter.resource_identity import sql_resource_identity
 
     client, live, conn, schema = recovery_targets
     gate = MaintenanceStore.for_workspace(tmp_path / "workspace")
     agfs = AGFSTreeBackup(client, [live], lambda: {"root": live})
     components = {
-        "sql": SQLBackup(conn, schema, ["memories"], lambda: sql_resource_identity(conn, ["memories"])),
+        "sql": SQLBackup(conn, schema, ["memories"]),
         "agfs": agfs,
     }
     backup_dir = tmp_path / "backup"
@@ -90,6 +89,17 @@ def test_real_sql_and_agfs_recovery_preserves_target_gate(tmp_path, recovery_tar
         with conn.cursor() as cur:
             cur.execute("UPDATE memories SET body='changed'")
         conn.commit()
+
+        with monkeypatch.context() as unavailable:
+            def reject_probe():
+                raise PermissionError("AGFS parent is read-only")
+            unavailable.setattr(agfs, "probe_restore", reject_probe)
+            with pytest.raises(PermissionError, match="read-only"):
+                backup.restore()
+        with conn.cursor() as cur:
+            cur.execute("SELECT body FROM memories")
+            assert cur.fetchone() == ("changed",)
+        conn.rollback()
 
         manifest_path = backup.directory / "manifest.json"
         original_manifest = manifest_path.read_bytes()
