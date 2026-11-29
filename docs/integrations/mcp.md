@@ -37,7 +37,7 @@ mcp:
 | `host` | `OGMEM_MCP_HOST` | `127.0.0.1` | HTTP 监听地址 |
 | `port` | `OGMEM_MCP_PORT` | `8091` | HTTP 监听端口 |
 | `path` | `OGMEM_MCP_PATH` | `/mcp` | Streamable HTTP/SSE 路径 |
-| `default_toolset` | `OGMEM_MCP_DEFAULT_TOOLSET` | `read-only` | `read-only`、`read-write`、`all`、`full` |
+| `default_toolset` | `OGMEM_MCP_DEFAULT_TOOLSET` | `read-only` | `read-only`、`read-write`、`all`、`full`、`code`、`search-edit` |
 | `enable_write_tools` | `OGMEM_MCP_ENABLE_WRITE_TOOLS` | `false` | 开启记忆写入、Skill 安装和更新工具 |
 | `enable_delete_tools` | `OGMEM_MCP_ENABLE_DELETE_TOOLS` | `false` | 开启记忆和 Skill 删除工具 |
 | `max_request_bytes` | `OGMEM_MCP_MAX_REQUEST_BYTES` | `1048576` | 工具请求上限 |
@@ -49,6 +49,14 @@ mcp:
 
 `default_toolset: read-write` 会打开记忆写入及 Skill 安装、更新工具；`all/full`
 还会打开记忆和 Skill 删除工具。也可保持 `read-only`，再用两个 enable 开关单独控制。
+
+`code` 只提供代码任务相关工具，源码编辑仍由 `enable_code_edit_tools` 控制。
+`search-edit` 只提供 `ogm_search_code` 与按工作区相对路径和 `root` 修改的 `ogm_edit_file`
+（可用 `edits` 一次提交多处修改，修改前无需 Read），选择该工具集即开启源码编辑，
+不再读取 `enable_code_edit_tools`；修改范围仍受工作区注册和
+`code_workspace_allowed_roots` 限制；注册了多个工作区时，每项修改须带上命中头部 `root=` 给出的工作区。搜索命中以单行头部显示，同一 MCP 会话中未变化的命中只显示
+`(unchanged, shown earlier)`。需要再次查看原文时，在本次搜索中传入
+`include_seen: true`，命中片段仍受正常响应长度限制。多行原文精确匹配不到时，按目标文件统一的 LF 或 CRLF 换行风格重试匹配和写入；替换后内容不变时返回 unchanged。
 
 ## 3. MCP 鉴权
 

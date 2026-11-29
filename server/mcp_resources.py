@@ -58,7 +58,7 @@ _HIDDEN_RESOURCE_TYPES = {"session_summary", "session_archive"}
 _WRITE_TOOLSETS = {"read-write", "read_write", "readwrite", "all", "full"}
 _DELETE_TOOLSETS = {"all", "full"}
 _READ_ONLY_TOOLSETS = {"read-only", "read_only", "readonly"}
-_CODE_TOOLSETS = {"code", "search-only"}
+_CODE_TOOLSETS = {"code", "search-edit"}
 
 
 @dataclass(frozen=True)
@@ -629,13 +629,13 @@ def mcp_delete_tools_enabled(cfg: Any) -> bool:
 
 
 def mcp_code_edit_tools_enabled(cfg: Any) -> bool:
-    """Return the independent source-edit capability state."""
+    """Return the source-edit capability state; search-edit always includes it."""
 
-    return bool(getattr(cfg, "mcp_enable_code_edit_tools", False))
+    return mcp_search_edit(cfg) or bool(getattr(cfg, "mcp_enable_code_edit_tools", False))
 
 
-def mcp_search_only(cfg: Any) -> bool:
-    return _normalized_toolset(cfg) == "search-only"
+def mcp_search_edit(cfg: Any) -> bool:
+    return _normalized_toolset(cfg) == "search-edit"
 
 
 def mcp_code_toolset_enabled(cfg: Any) -> bool:
@@ -648,7 +648,7 @@ def _normalized_toolset(cfg: Any) -> str:
     toolset = str(getattr(cfg, "mcp_default_toolset", "read-only") or "read-only").strip().lower()
     if toolset in _READ_ONLY_TOOLSETS | _WRITE_TOOLSETS | _DELETE_TOOLSETS | _CODE_TOOLSETS:
         return toolset
-    raise ValueError("mcp_default_toolset must be read-only, read-write, all, full, code, or search-only")
+    raise ValueError("mcp_default_toolset must be read-only, read-write, all, full, code, or search-edit")
 
 
 def _configured_max_response_chars(service: Any) -> int:
