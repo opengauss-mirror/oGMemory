@@ -54,6 +54,10 @@ class VectorBackup:
         with recovery_table() as (conn, schema, table):
             yield SQLBackup(conn, schema, [table])
 
+    def _backup_records(self):
+        scan = getattr(self.index, "iter_backup_records", self.index.iter_records)
+        return scan()
+
     def capture(self, path):
         if callable(getattr(self.index, "recovery_table", None)):
             with self._sql_backup() as sql_backup:
@@ -68,7 +72,7 @@ class VectorBackup:
         with closing(sqlite3.connect(path)) as db:
             db.execute("PRAGMA synchronous=FULL")
             db.execute("CREATE TABLE records (id TEXT PRIMARY KEY, body TEXT NOT NULL)")
-            for record in self.index.iter_records():
+            for record in self._backup_records():
                 db.execute("INSERT INTO records VALUES(?,?)", (record.id, _encode(record)))
                 count += 1
             db.commit()
@@ -136,7 +140,7 @@ class VectorBackup:
     def _verify_live(self, path, manifest):
         with open_readonly_backup_db(path) as db:
             count = 0
-            for record in self.index.iter_records():
+            for record in self._backup_records():
                 row = db.execute("SELECT body FROM records WHERE id=?", (record.id,)).fetchone()
                 if row is None or not _equivalent(row[0], record):
                     raise PackageError("restored vector differs from backup")

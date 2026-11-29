@@ -482,7 +482,7 @@ class ChromaVectorIndex(VectorIndex):
         if json.dumps(stored, sort_keys=True) != json.dumps(self._record_to_meta(record), sort_keys=True):
             raise ValueError("Chroma recovery cannot reproduce stored metadata")
 
-    def iter_records(self, batch_size: int = 256):
+    def iter_records(self, batch_size: int = 256, *, for_backup=False):
         """Read stored records and embeddings for internal recovery.
 
         The caller must hold a maintenance barrier for the entire scan.
@@ -499,8 +499,18 @@ class ChromaVectorIndex(VectorIndex):
             if not ids:
                 return
             for position in range(len(ids)):
+                if for_backup:
+                    documents = result.get("documents")
+                    metadata = (result.get("metadatas") or [{}] * len(ids))[position] or {}
+                    if documents is None or documents[position] is None:
+                        raise ValueError("Chroma recovery requires a stored document")
+                    if "_embedding" in metadata or "grounding" in metadata:
+                        raise ValueError("Chroma recovery cannot reproduce reserved metadata")
                 yield self._result_record(result, position)
             offset += len(ids)
+
+    def iter_backup_records(self):
+        return self.iter_records(for_backup=True)
 
     @staticmethod
     def _result_record(result, position):

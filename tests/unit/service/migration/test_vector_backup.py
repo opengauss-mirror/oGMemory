@@ -79,3 +79,9 @@ def test_chroma_rejects_unreplayable_metadata_during_capture(vector, tmp_path):
     with pytest.raises(ValueError, match="cannot reproduce"):
         VectorBackup(vector).capture(tmp_path / "point.sqlite")
     assert vector.get_record("original").metadata["source_revision_legacy"] == 3
+
+
+def test_chroma_rejects_missing_document_before_capture(vector, tmp_path):
+    vector._collection.upsert(ids=["embedding-only"], embeddings=[[1., 0., 0.]])
+    with pytest.raises(ValueError, match="requires a stored document"):
+        VectorBackup(vector).capture(tmp_path / "point.sqlite")
