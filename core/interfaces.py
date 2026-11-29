@@ -4,6 +4,7 @@ Phase 0 frozen — these protocols define the contracts between layers.
 All protocols use typing.Protocol for structural subtyping.
 """
 
+from collections.abc import Iterator
 from datetime import datetime
 from typing import Any, Protocol
 
@@ -1000,3 +1001,19 @@ class GraphStore(Protocol):
             GraphStats with node and edge counts, top memories
         """
         ...
+
+
+class VectorRecoveryIndex(Protocol):
+    """Optional capability for backups that preserve stored vector payloads."""
+
+    def migration_identity(self) -> dict:
+        """Return the identity of the concrete vector resource."""
+        ...
+
+    def iter_records(self, batch_size: int = 256) -> Iterator[IndexRecord]:
+        """Yield records with stored embeddings while the caller holds maintenance."""
+        ...
+
+    def upsert(self, records: list[IndexRecord]) -> None: ...
+
+    def delete(self, record_ids: list[str]) -> None: ...

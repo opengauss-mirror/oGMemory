@@ -375,7 +375,8 @@ func (fs *LocalFS) Stat(path string) (*filesystem.FileInfo, error) {
 			Name: PluginName,
 			Type: "local",
 			Content: map[string]string{
-				"local_path": localPath,
+				"local_path":    localPath,
+				"file_identity": fileIdentity(info),
 			},
 		},
 	}, nil

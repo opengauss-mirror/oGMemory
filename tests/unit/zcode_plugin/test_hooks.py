@@ -9,11 +9,17 @@ from cli.commands.plugin_config import Connection, build_artifacts
 
 SCRIPTS = Path(__file__).resolve().parents[3] / "plugins/zcode/scripts"
 ROOT = SCRIPTS.parents[2]
-sys.path.insert(0, str(SCRIPTS))
-from capture import capture
-import ogmemory_zcode_hook as hook
-from ogm_plugin_request import Client as HookClient
-from state import Queue, deliver
+with pytest.MonkeyPatch.context() as imports:
+    imports.syspath_prepend(str(SCRIPTS))
+    script_modules = ("capture", "ogmemory_zcode_hook", "ogm_plugin_request", "recall", "state")
+    for module in script_modules:
+        # Restore any same-named module from the Claude plugin after these imports.
+        imports.setitem(sys.modules, module, None)
+        del sys.modules[module]
+    from capture import capture
+    import ogmemory_zcode_hook as hook
+    from ogm_plugin_request import Client as HookClient
+    from state import Queue, deliver
 
 
 @pytest.mark.parametrize("url,allowed", [

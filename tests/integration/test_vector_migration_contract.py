@@ -9,6 +9,8 @@ import pytest
 from core.models import IndexRecord
 from providers.unified_config import OgMemConfig
 
+pytestmark = pytest.mark.integration
+
 
 @pytest.fixture(
     params=os.environ.get("MIGRATION_CONTRACT_BACKENDS", "opengauss,chroma,milvus").split(",")
@@ -130,3 +132,51 @@ def test_shared_retained_schema_dimension_contract(vector_target):
     with pytest.raises(ValueError, match="dimension|schema"):
         incompatible = vector_target(4)
         incompatible.check_migration_target()
+
+
+
+def test_vector_backup_restores_original_records_and_embeddings(vector_target, tmp_path):
+    from dataclasses import replace
+
+    from providers.vector_index.opengauss_index import OpenGaussVectorIndex
+    from service.migration.vector_backup import VectorBackup
+
+    index = vector_target()
+    original = record()
+    index.upsert([original])
+    legacy_node_id = None
+    if isinstance(index, OpenGaussVectorIndex):
+        original.filters["space_id"] = str(uuid.uuid4())
+        index.upsert([original])
+        legacy_node_id = str(uuid.uuid4())
+        conn = index._get_connection()
+        try:
+            with conn.cursor() as cur:
+                cur.execute(f"UPDATE {index._table_name} SET space_id=NULL WHERE id=%s", (original.id,))
+                cur.execute("CREATE TABLE context_nodes (uri TEXT, account_id TEXT, node_id UUID)")
+                cur.execute("INSERT INTO context_nodes VALUES (%s,%s,%s)",
+                            (original.uri, original.filters["account_id"], legacy_node_id))
+            conn.commit()
+        finally:
+            index._return_connection(conn)
+        assert index.migrate_legacy_rows()
+        assert index.get_record(original.id).metadata["node_id"] == legacy_node_id
+        assert index.get_records([original.id])[0].metadata["node_id"] == legacy_node_id
+        assert not index.search_by_vector([1.0, 0.0, 0.0], original.filters, 10)
+        broad = {k: v for k, v in original.filters.items() if k != "space_id"}
+        hits = index.search_by_vector([1.0, 0.0, 0.0], broad, 10)
+        assert hits[0].metadata["node_id"] == legacy_node_id
+    backup = VectorBackup(index)
+    path = tmp_path / "vectors.sqlite"
+    manifest = backup.capture(path)
+    stored = index.get_record(original.id)
+    index.delete([original.id])
+    index.upsert([replace(original, id="new", text="new")])
+    backup.restore(path, manifest)
+    assert index.get_record("new") is None
+    if legacy_node_id is not None:
+        assert not index.search_by_vector([1.0, 0.0, 0.0], original.filters, 10)
+        broad = {k: v for k, v in original.filters.items() if k != "space_id"}
+        hits = index.search_by_vector([1.0, 0.0, 0.0], broad, 10)
+        assert hits[0].metadata["node_id"] == legacy_node_id
+    assert index.get_record(original.id) == stored

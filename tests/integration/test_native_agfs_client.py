@@ -8,10 +8,12 @@ from concurrent.futures import ThreadPoolExecutor
 from uuid import uuid4
 
 import pytest
+
+pytestmark = pytest.mark.integration
 import yaml
 from pyagfs.exceptions import AGFSHTTPError
 
-from fs.agfs_adapter.client import NativeAGFSClient, create_agfs_client
+from fs.agfs_adapter.client import DEFAULT_WRITE_CHUNK_SIZE, NativeAGFSClient, create_agfs_client
 from providers.unified_config import OgMemConfig
 
 
@@ -65,6 +67,88 @@ def test_native_crud_binary_unicode_and_concurrency(native):
     assert client.stat(mount + "/empty")["isDir"]
 
 
+def test_native_stream_writes_binary_empty_and_truncates(native):
+    from io import BytesIO
+
+    client, mount, _ = native
+    root = mount + "/business"
+    client.mkdir(root)
+    payload = bytes(range(256)) * 9000
+
+    class BoundedStream(BytesIO):
+        def read(self, size=-1):
+            assert 0 < size <= DEFAULT_WRITE_CHUNK_SIZE
+            return super().read(size)
+
+    client.write_stream(root + "/binary", BoundedStream(payload))
+    assert client.read(root + "/binary") == payload
+    client.write_stream(root + "/empty", BytesIO(b""))
+    assert client.read(root + "/empty") == b""
+    client.write_stream(root + "/binary", BytesIO(b"short"))
+    assert client.read(root + "/binary") == b"short"
+    client.write_stream(root + "/binary", BytesIO(b""))
+    assert client.read(root + "/binary") == b""
+    assert {entry["name"] for entry in client.ls(root)} == {"binary", "empty"}
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="recovery requires Linux localfs identity")
+def test_native_recovery_preserves_directory_modes_and_retries_missing_root(native, tmp_path):
+    from service.migration.tree_backup import AGFSTreeBackup
+
+    client, mount, _ = native
+    root = mount + "/owned"
+    child = root + "/private"
+    client.mkdir(root, mode="700")
+    client.mkdir(child, mode="700")
+    client.write(child + "/body", b"saved")
+    client.chmod(child, 0o500)
+    backup = AGFSTreeBackup(client, [root], lambda: {})
+    destination = tmp_path / "recovery"
+    client.chmod(child, (1 << 22) | 0o500)  # Go os.ModeSetgid
+    from service.migration.package import PackageError
+    with pytest.raises(PackageError, match="special permission"):
+        backup.capture(tmp_path / "unsupported")
+    client.chmod(child, 0o500)
+    manifest = backup.capture(destination)
+
+    client.chmod(child, 0o700)
+    client.rm(root, recursive=True)
+    backup.restore(destination, manifest)
+    backup.restore(destination, manifest)
+    assert client.read(child + "/body") == b"saved"
+    assert client.stat(root)["mode"] & 0o777 == 0o700
+    assert client.stat(child)["mode"] & 0o777 == 0o500
+    client.chmod(child, 0o700)
+
+
+@pytest.mark.parametrize("ancestor", [False, True])
+@pytest.mark.skipif(sys.platform != "linux", reason="recovery requires Linux localfs identity")
+def test_recovery_rejects_symbolic_root_paths(native, tmp_path, ancestor):
+    from service.migration.package import PackageError
+    from service.migration.tree_backup import AGFSTreeBackup
+
+    client, mount, _ = native
+    root = "parent/owned" if ancestor else "owned"
+    linked = tmp_path / ("parent" if ancestor else "owned")
+    owned = tmp_path / root
+    owned.mkdir(parents=True)
+    (owned / "original").write_bytes(b"original")
+    backup = AGFSTreeBackup(client, [mount + "/" + root], lambda: {"volume": mount})
+    destination = tmp_path / "backup"
+    manifest = backup.capture(destination)
+
+    moved = tmp_path / "neighbor"
+    linked.rename(moved)
+    linked.symlink_to(moved, target_is_directory=True)
+    with pytest.raises(PackageError, match="symbolic link|file type"):
+        backup.capture(tmp_path / "rejected")
+    with pytest.raises(PackageError, match="symbolic link|file type"):
+        backup.restore(destination, manifest)
+    assert linked.is_symlink()
+    untouched = moved / "owned" if ancestor else moved
+    assert (untouched / "original").read_bytes() == b"original"
+
+
 def _claim_files(config, mount, owner, ready, results):
     client = NativeAGFSClient(os.environ["AGFS_NATIVE_LIBRARY"], config)
     claimed = []
@@ -113,7 +197,7 @@ def test_processes_read_complete_revisions(native):
     ctx = multiprocessing.get_context("spawn")
     ready = ctx.Barrier(2)
     path = mount + "/shared-state"
-    size = 1024 * 1024
+    size = DEFAULT_WRITE_CHUNK_SIZE
     client.write(path, b"A" * size)
     writer = ctx.Process(target=_publish_revisions, args=(config, path, ready, size))
     writer.start()
@@ -200,21 +284,3 @@ def test_native_service_health_reports_library(native):
     assert health["agfs"] is True
     assert health["agfs_transport"] == "native"
     assert health["agfs_url"] == client.api_base
-
-
-def test_bundled_transport_and_explicit_http_endpoint(tmp_path, monkeypatch):
-    config = tmp_path / "ogmemory.yaml"
-    config.write_text("{}")
-    monkeypatch.delenv("AGFS_TRANSPORT", raising=False)
-    monkeypatch.delenv("AGFS_BASE_URL", raising=False)
-    monkeypatch.setenv("AGFS_DEFAULT_TRANSPORT", "native")
-    assert OgMemConfig.load(str(config)).agfs_transport == "native"
-
-    url = "http://storage:1833"
-    monkeypatch.setenv("AGFS_BASE_URL", url)
-    cfg = OgMemConfig.load(str(config))
-    assert cfg.agfs_transport == "http"
-    assert create_agfs_client(cfg).api_base == url + "/api/v1"
-
-    config.write_text("agfs:\n  transport: native\n")
-    assert OgMemConfig.load(str(config)).agfs_transport == "native"

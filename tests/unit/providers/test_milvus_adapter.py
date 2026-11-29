@@ -512,3 +512,19 @@ def test_payload_validation_uses_write_encoding_without_rpc(index):
         with pytest.raises(ValueError, match='Milvus text exceeds'):
             operation([item])
     assert not index._client.mock_calls
+
+
+def test_recovery_scan_caps_long_text_pages(monkeypatch):
+    from providers.vector_index.milvus_index import MilvusVectorIndex
+
+    index = object.__new__(MilvusVectorIndex)
+    index._dimension = 1024
+    pages = []
+    def visible(filters, fields, page_size):
+        pages.append(page_size)
+        return iter(())
+    monkeypatch.setattr(index, "_visible_rows", visible)
+    list(index.iter_records())
+    list(index.iter_records(batch_size=3))
+    assert 0 < pages[0] * (300 * 1024) < 48 * 1024 * 1024
+    assert pages[1] == 3
