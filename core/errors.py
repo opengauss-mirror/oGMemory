@@ -10,6 +10,10 @@ class ContextEngineError(Exception):
     pass
 
 
+class WriteRejectedBeforePersistenceError(RuntimeError):
+    """A temporary rejection before submitting the candidate's durable write."""
+
+
 class AccessDeniedError(ContextEngineError):
     """Access control violation.
 

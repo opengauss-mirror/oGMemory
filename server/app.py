@@ -27,7 +27,7 @@ from werkzeug.exceptions import RequestEntityTooLarge
 
 from core.errors import AccessDeniedError, NodeNotFoundError, ValidationError
 from core.logging_config import configure_third_party_loggers
-from core.write_contract import error_fields, normalize_write_result, write_http_status
+from core.write_contract import error_fields, normalize_write_result, public_write_result, write_http_status
 from features.tool_result_externalization.store_base import (
     ArtifactNotVisibleError,
     ArtifactStoreUnavailableError,
@@ -329,7 +329,7 @@ def _lifecycle_result_ok(result: dict) -> bool:
 
 
 def _lifecycle_result_response(result: dict):
-    return jsonify(result), _lifecycle_result_status(result)
+    return jsonify(public_write_result(result)), _lifecycle_result_status(result)
 
 
 def _lifecycle_error_response(exc: Exception, params: dict):
@@ -340,7 +340,7 @@ def _lifecycle_error_response(exc: Exception, params: dict):
     result = normalize_write_result({**response.get_json(), **fields, "ok": False,
                                      "accepted": False, "http_status": status},
                                     fields["error_detail"]["request_id"])
-    return jsonify(result), status
+    return jsonify(public_write_result(result)), status
 
 
 @app.errorhandler(RequestEntityTooLarge)
@@ -651,7 +651,7 @@ def handle_write_request_status(session_id, client_request_id=None):
         params[camel] = params.get(camel) or params.get(snake) or request.headers.get(header)
     try:
         params["_ctx"] = _build_authenticated_context(params)
-        return jsonify(_get_service().get_write_request_status(params))
+        return jsonify(public_write_result(_get_service().get_write_request_status(params)))
     except Exception as exc:
         return _error_response(exc)
 
