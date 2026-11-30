@@ -7,7 +7,7 @@ from uuid import NAMESPACE_OID, uuid4, uuid5
 
 from commit.dreaming_facts import same_correction_scope
 from commit.write_receipts import PROJECTION_RECEIPTS_KEY, RECEIPTS_KEY, receipt_origin, receipt_projection
-from core.dreaming_evidence import EVIDENCE_KEY, matches_node_version, merge_evidence, node_created_at
+from core.dreaming_evidence import EVIDENCE_KEY, has_temporal_bounds, matches_node_version, memory_qualifiers, merge_evidence, node_created_at
 from core.enums import EventType, NodeStatus
 from core.errors import AccessDeniedError, NodeBrokenError, NodeNotFoundError
 from core.memory_names import merge_name_aliases
@@ -65,6 +65,15 @@ def _candidate_identity(node, other) -> bool:
     return bool(_identity_keys(node.metadata) & _identity_keys(other.metadata))
 
 
+def _topic_candidate(node, other):
+    return (
+        node.category in {"entity", "preference"}
+        and not any(peer.metadata.get("dreaming_promotion") for peer in (node, other))
+        and all(peer.metadata.get("provenance_ids") for peer in (node, other))
+        and memory_qualifiers(node) == memory_qualifiers(other)
+    )
+
+
 def candidates(fs, node, ctx, limit):
     """Read complete peers from a bounded scan of the canonical directory."""
     if limit <= 0:
@@ -75,6 +84,17 @@ def candidates(fs, node, ctx, limit):
     if node.category not in {"event", "case", "pattern"} and not _identity_keys(node.metadata):
         return []
     peers = []
+    topics = []
+
+    def read_peer(uri, matches):
+        try:
+            peer = fs.read_node(uri, ctx)
+        except (NodeNotFoundError, NodeBrokenError):
+            return None
+        if (published_agfs_uri(peer, uri) and _same_scope(node, peer) and not has_temporal_bounds(peer)
+                and matches(node, peer) and peer.content):
+            return peer
+
     after = None
     page_size = min(64, limit * 4)
     for _ in range(4):
@@ -85,26 +105,26 @@ def candidates(fs, node, ctx, limit):
             if (
                 summary.uri == node.uri
                 or not _same_scope(node, summary)
-                or not _candidate_identity(node, summary)
                 or not safe_agfs_uri(summary.uri)
+                or has_temporal_bounds(summary)
             ):
                 continue
-            try:
-                peer = fs.read_node(summary.uri, ctx)
-            except (NodeNotFoundError, NodeBrokenError):
+            if not _candidate_identity(node, summary):
+                if _topic_candidate(node, summary):
+                    topics.append(summary.uri)
                 continue
-            if (
-                published_agfs_uri(peer, summary.uri)
-                and _same_scope(node, peer)
-                and _candidate_identity(node, peer)
-                and peer.content
-            ):
+            if (peer := read_peer(summary.uri, _candidate_identity)) is not None:
                 peers.append(peer)
                 if len(peers) == limit:
                     return peers
         if len(page) < page_size:
             break
         after = fs.list_node_order_key(page[-1].uri)
+    for uri in topics:
+        if (peer := read_peer(uri, _topic_candidate)) is not None:
+            peers.append(peer)
+            if len(peers) == limit:
+                break
     return peers
 
 

@@ -5,7 +5,6 @@ from contextlib import nullcontext
 from dataclasses import asdict, replace
 from datetime import UTC, date, datetime
 from hashlib import sha256
-from itertools import chain
 from time import perf_counter
 
 from commit.dreaming_facts import assess_facts, correction_plan, same_correction_scope
@@ -13,7 +12,9 @@ from commit.dreaming_policy import Claim, Lifecycle, advance_lifecycle, equivale
 from core.dreaming_evidence import (
     EVIDENCE_KEY,
     archive_evidence_ref,
+    has_temporal_bounds,
     matches_node_version,
+    memory_qualifiers,
     node_created_at,
     timestamp,
 )
@@ -85,12 +86,14 @@ def _occurrence(node):
 
 def _claim(node):
     meta = node.metadata
+    qualifiers = memory_qualifiers(node)
     return Claim(
-        subject=str(meta.get("object_name") or meta.get("who") or _id(node)),
+        subject=str(meta.get("object_name") or (qualifiers[2] if node.category == "preference"
+                                               else meta.get("who")) or _id(node)),
         predicate=f"{node.category}:{_id(node)}",
         value=node.content,
         scope=str(meta.get("scope_ref") or ""),
-        qualifiers=tuple(str(meta.get(key) or "") for key in ("when", "where", "who")),
+        qualifiers=qualifiers,
         occurrence_id=str(_occurrence(node)),
     )
 
@@ -101,16 +104,6 @@ def _can_merge(node, other):
     if node.category in {"event", "case"} and not _occurrence(node):
         return False
     return node.owner_space == other.owner_space and equivalent(_claim(node), _claim(other))
-
-
-def _has_temporal_bounds(node):
-    metadata = node.metadata
-    assessment = metadata.get("dreaming_review", {})
-    evidence = metadata.get(EVIDENCE_KEY)
-    records = chain((metadata, assessment), assessment.get("facts", {}).values(),
-                    evidence if isinstance(evidence, list) else ())
-    return any(isinstance(record, dict) and (record.get("valid_from") or record.get("valid_to"))
-               for record in records)
 
 
 _MERGE_SCHEMA = {
@@ -397,10 +390,10 @@ class Dreaming:
                        or event.payload.get("review_only") or event.payload.get("restore"))
         candidates = []
         if (not review_only and node.category in MERGE_CATEGORIES
-                and not _has_temporal_bounds(node)):
+                and not has_temporal_bounds(node)):
             peers = (self._fs.dreaming_candidates(node, ctx) if self._enqueue_after_projection
                      else self._fs.dreaming_duplicates(node, ctx))
-            candidates = [candidate for candidate in peers if not _has_temporal_bounds(candidate)]
+            candidates = [candidate for candidate in peers if not has_temporal_bounds(candidate)]
         duplicate = next((candidate for candidate in candidates if _can_merge(node, candidate)), None)
         pair = None
         if duplicate is not None:

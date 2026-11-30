@@ -199,3 +199,90 @@ def test_oversize_source_skips_optional_stage_without_truncation(setup):
     assert reconcile_topic_aliases(candidates, [{"role": "user", "content": "x" * 60000}],
                                    ctx, resolver, llm) is candidates
     assert not llm.prompts
+
+
+def test_dreaming_preserves_independent_topic_cards_for_background_comparison(setup, monkeypatch):
+    ctx, fs, _, _ = setup
+    fs.dreaming_enabled = True
+    monkeypatch.setattr(type(fs), "dreaming_candidates", lambda *_: [], raising=False)
+    llm = Replies([[0, 1]])
+    writer = api(fs, llm)
+    first = memory("friday_followups", category="pattern", scope_ref="project_alpha",
+                   content="The user follows up on Project Alpha on Fridays.")
+    second = replace(first, routing_key="weekly_reminders",
+                     content="The user checks Project Alpha owners on Fridays.",
+                     provenance_ids=["second-source"])
+    drafts = [first, *prefs(), second]
+    monkeypatch.setattr(writer._pipeline, "extract", lambda *args, **kwargs: drafts)
+
+    result = writer.commit_session([{"role": "user", "content": "My Project Alpha Friday follow-ups"}], ctx)
+
+    assert result["writes_completed"] == 4
+    for node, draft in zip(fs.nodes.values(), drafts, strict=True):
+        assert node.category == draft.category
+        assert node.metadata["dreaming_deferred"] is True
+        assert draft.routing_key in node.metadata["routing_key_aliases"]
+        assert node.metadata["scope_ref"] == draft.scope_ref
+        assert node.metadata["provenance_ids"] == draft.provenance_ids
+        assert node.content == draft.content
+
+
+@pytest.mark.parametrize("category", ["entity", "preference"])
+@pytest.mark.parametrize("existing", [False, True])
+def test_dreaming_preserves_verified_topic_names_for_background_comparison(setup, monkeypatch, category, existing):
+    ctx, fs, _, _ = setup
+    fs.dreaming_enabled = True
+    monkeypatch.setattr(type(fs), "dreaming_candidates", lambda *_: [], raising=False)
+    llm = Replies([[0, 1]])
+    writer = api(fs, llm)
+    first, second = (replace(candidate, category=category,
+                             object_name=name if category == "entity" else "")
+                     for candidate, name in zip(prefs(), ("Drink choices", "Beverage choices"), strict=True))
+    drafts = [first]
+    monkeypatch.setattr(writer._pipeline, "extract", lambda *args, **kwargs: drafts)
+    if existing:
+        writer.commit_session([{"role": "user", "content": first.content}], ctx)
+    drafts[:] = [second] if existing else [first, second]
+
+    writer.commit_session([{"role": "user", "content": second.content}], ctx)
+
+    original, later = fs.nodes.values()
+    assert [original.content, later.content] == [first.content, second.content]
+    assert all(node.metadata["dreaming_deferred"] is True for node in (original, later))
+    assert set(original.metadata["routing_key_aliases"]) & set(later.metadata["routing_key_aliases"])
+    assert second.routing_key in later.metadata["routing_key_aliases"]
+    assert original.metadata["scope_ref"] == later.metadata["scope_ref"]
+
+
+def test_dreaming_creates_separate_observations_and_keeps_explicit_edit(setup, monkeypatch):
+    ctx, fs, _, _ = setup
+    fs.dreaming_enabled = True
+    monkeypatch.setattr(type(fs), "dreaming_candidates", lambda *_: [], raising=False)
+    writer = api(fs, Replies([]))
+    first = memory("field_receiver", object_name="Field Receiver",
+                   content="The field receiver has a brass handle.")
+    quote = "The field receiver has a weatherproof box."
+    second = replace(first, abstract=quote, overview=quote, content=quote,
+                     provenance_ids=["second-source"], evidence_quote=quote,
+                     attributed_speaker="user", attribution_basis="self_named",
+                     source_contexts=[quote])
+    drafts = [first, second, second]
+    monkeypatch.setattr(writer._pipeline, "extract", lambda *args, **kwargs: drafts)
+    messages = [{"role": "user", "content": quote}]
+    writer.commit_session(messages, ctx)
+
+    original, later = fs.nodes.values()
+    assert original.content == first.content
+    assert later.content == second.content
+    assert later.metadata["evidence_quote"] == quote
+    assert later.metadata["attributed_speaker"] == "user"
+    assert later.metadata["attribution_basis"] == "self_named"
+    assert later.metadata["routing_key_aliases"] == ["field_receiver"]
+
+    correction = "The field receiver has a steel handle."
+    drafts[:] = [replace(first, abstract=correction, overview=correction, content=correction,
+                         target_uri=original.uri, expected_version=original.metadata["version"])]
+    writer.commit_session([{"role": "user", "content": correction}], ctx)
+
+    assert fs.read_node(original.uri, ctx).content == correction
+    assert fs.read_node(later.uri, ctx).content == quote

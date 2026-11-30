@@ -710,7 +710,8 @@ def test_scoped_index_reads_decode_each_node_once(tmp_path, count):
             scopes.append((account, owner))
         inv.finish()
         rebuilder = Rebuilder.__new__(Rebuilder)
-        with patch("service.migration.engine.json.loads", wraps=json.loads) as decode:
+        with patch("service.migration.engine.json", wraps=json) as codec:
+            decode = codec.loads
             for scope in scopes:
                 records = list(rebuilder._records(inv, scope))
                 assert records
