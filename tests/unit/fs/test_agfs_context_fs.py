@@ -1811,7 +1811,7 @@ class TestWriteNode:
     def test_versioned_update_rejects_concurrent_agfs_writer(self):
         def move(source, destination):
             if destination.endswith(".demo.update-lock"):
-                raise AGFSClientError("already exists")
+                _AtomicMemoryAGFSClient._reject(409, "already exists")
 
         self.mock_client.mv.side_effect = move
         self.mock_client.read.side_effect = AGFSClientError("File not found")
@@ -1855,7 +1855,7 @@ class TestWriteNode:
             if destination.endswith(".demo.update-lock"):
                 lock_attempts += 1
                 if lock_attempts == 1:
-                    raise AGFSClientError("already exists")
+                    _AtomicMemoryAGFSClient._reject(409, "already exists")
                 acquired = True
 
         def read(path):
@@ -1981,10 +1981,9 @@ class TestWriteNode:
         self.mock_client.read.side_effect = read
         self.mock_client.rm.side_effect = remove
 
-        assert not self.fs._recover_update_lock(node_path, lock_path, marker_path)
-        assert [call.args[0] for call in self.mock_client.rm.call_args_list] == [
-            temporary_meta_path
-        ]
+        with pytest.raises(AGFSClientError, match="injected network failure"):
+            self.fs._recover_update_lock(node_path, lock_path, marker_path)
+        assert [call.args[0] for call in self.mock_client.rm.call_args_list] == [temporary_meta_path]
 
     def test_versioned_update_does_not_publish_after_losing_lease(self):
         acquired = False

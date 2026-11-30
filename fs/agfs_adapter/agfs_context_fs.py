@@ -2316,6 +2316,7 @@ class AGFSContextFS:
             return
 
         staging_path = None
+        rejection = None
         if create_only:
             final_path = PurePosixPath(final_node_path.rstrip("/"))
             parent_path = str(final_path.parent) + "/"
@@ -2340,18 +2341,21 @@ class AGFSContextFS:
                         node_path.rstrip("/"), final_node_path.rstrip("/")
                     )
                 except AGFSClientError as exc:
+                    if rejection_status(exc) != 409:
+                        raise
                     try:
                         existing = json.loads(
                             self._read_file(final_node_path + self.FILE_META)
                         )
                     except (NodeNotFoundError, json.JSONDecodeError):
                         raise exc
-                    raise ConcurrentModificationError(
-                        node.uri, 0, existing.get("version", 1)
-                    ) from exc
+                    rejection = ConcurrentModificationError(node.uri, 0, existing.get("version", 1))
+                    raise rejection from exc
         finally:
             if staging_path:
-                self._remove_tree_if_present(staging_path)
+                cleaned = self._remove_tree_if_present(staging_path)
+                if rejection is not None and cleaned:
+                    rejection.agfs_rejection_settled = True
         if self._on_node_change is not None:
             self._on_node_change(node.uri)
 
@@ -2378,6 +2382,7 @@ class AGFSContextFS:
             "temporary_meta_path": temporary_meta_path,
         }
         lock_acquired = False
+        rejection = None
         lease_stop = Event()
         lease_lost = Event()
         lease_thread = None
@@ -2390,20 +2395,20 @@ class AGFSContextFS:
                 self._client.mv(candidate_lock_path, lock_path)
                 lock_acquired = True
             except AGFSClientError as exc:
-                if "exist" not in str(exc).lower():
+                if rejection_status(exc) != 409:
                     raise
                 if not self._recover_update_lock(
                     final_node_path, lock_path, marker_path
                 ):
-                    raise ConcurrentModificationError(
-                        node.uri, expected_version, expected_version + 1
-                    ) from exc
+                    rejection = ConcurrentModificationError(node.uri, expected_version, expected_version + 1)
+                    raise rejection from exc
                 try:
                     self._client.mv(candidate_lock_path, lock_path)
                 except AGFSClientError as retry_exc:
-                    raise ConcurrentModificationError(
-                        node.uri, expected_version, expected_version + 1
-                    ) from retry_exc
+                    if rejection_status(retry_exc) != 409:
+                        raise
+                    rejection = ConcurrentModificationError(node.uri, expected_version, expected_version + 1)
+                    raise rejection from retry_exc
                 lock_acquired = True
 
             lease_thread = Thread(
@@ -2425,9 +2430,8 @@ class AGFSContextFS:
                               else self._read_node_version(final_node_path))
             if (actual_version != expected_version
                     or (expected_created_at and node_created_at(metadata) != expected_created_at)):
-                raise ConcurrentModificationError(
-                    node.uri, expected_version, actual_version
-                )
+                rejection = ConcurrentModificationError(node.uri, expected_version, actual_version)
+                raise rejection
 
             if update_metadata is None:
                 if self.dreaming_enabled:
@@ -2462,13 +2466,17 @@ class AGFSContextFS:
             lease_stop.set()
             if lease_thread is not None:
                 lease_thread.join()
-            self._remove_file_if_present(temporary_meta_path)
-            self._remove_tree_if_present(candidate_lock_path)
+            metadata_cleaned = self._remove_file_if_present(temporary_meta_path)
+            candidate_cleaned = self._remove_tree_if_present(candidate_lock_path)
+            released = not lock_acquired
             if lock_acquired and self._owns_update_lock(lock_path, token):
                 try:
                     self._client.rm(lock_path, recursive=True)
+                    released = True
                 except AGFSClientError:
                     logger.warning("Failed to release AGFS update lock: %s", lock_path)
+            if rejection is not None and metadata_cleaned and candidate_cleaned and released:
+                rejection.agfs_rejection_settled = True
 
     def _write_update_marker(
         self,
@@ -2592,12 +2600,18 @@ class AGFSContextFS:
         ):
             # Invalidate the retired writer before freeing the lock. Even if
             # it passed its owner check, it cannot publish without this file.
+            paths = ((temporary_meta_path, False), (lock_path, True))
+        else:
+            paths = ((lock_path, True),)
+        for path, recursive in paths:
             try:
-                self._client.rm(temporary_meta_path)
+                self._client.rm(path, recursive=recursive)
             except AGFSClientError as exc:
-                if not _is_not_found_error(exc):
+                status = rejection_status(exc)
+                if status is None:
+                    raise
+                if status != 404:
                     return False
-        self._remove_tree_if_present(lock_path)
         return True
 
     def _remove_tree_if_present(self, path: str) -> bool:
@@ -2607,11 +2621,12 @@ class AGFSContextFS:
             return rejection_status(exc) == 404
         return True
 
-    def _remove_file_if_present(self, path: str) -> None:
+    def _remove_file_if_present(self, path: str) -> bool:
         try:
             self._client.rm(path)
-        except AGFSClientError:
-            pass
+        except AGFSClientError as exc:
+            return rejection_status(exc) == 404
+        return True
 
     def _write_node_files(
         self,
@@ -3377,8 +3392,10 @@ class AGFSContextFS:
             try:
                 self._client.rm(self._uri_to_agfs_path(uri), recursive=True)
             except AGFSClientError as e:
-                if _is_not_found_error(e):
-                    raise NodeNotFoundError(uri)
+                if rejection_status(e) == 404:
+                    error = NodeNotFoundError(uri)
+                    error.agfs_rejection_settled = True
+                    raise error from e
                 raise
         if self._on_node_change is not None:
             self._on_node_change(uri, subtree=True)

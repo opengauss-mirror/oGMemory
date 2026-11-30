@@ -418,3 +418,80 @@ def test_session_lock_contention_reports_confirmed_rejection(native_agfs, monkey
 
         with contender.session_recovery_lock(uri, ctx) as lease:
             lease.ensure_owned()
+
+
+@pytest.mark.parametrize(("operation", "failure"), [
+    ("create", "rejected"), ("create", "cleanup_lost"), ("create", "response_lost"),
+    ("update", "rejected"), ("update", "cleanup_lost"), ("update", "lock_release_lost"),
+    ("update", "response_lost"), ("delete", "rejected"), ("delete", "response_lost"),
+])
+def test_ordinary_node_mutation_failure_confirmation(native_agfs, monkeypatch, operation, failure):
+    from dataclasses import replace
+
+    from pyagfs.exceptions import AGFSClientError
+
+    from core.errors import ConcurrentModificationError, NodeNotFoundError
+
+    address, _, _ = native_agfs
+    ctx = RequestContext("acme", "alice", "main", "session", "mutation-test")
+    uri = "ctx://acme/agents/main/skills/imported/demo"
+    original = ContextNode(uri, "SKILL", "skill", 0, "agent:main",
+                           "Demo", "Demo", "# Original", {"_expected_version": 0})
+    client = AGFSClient(address)
+    with client.session:
+        client.session.trust_env = False
+        fs = AGFSContextFS(client, mount_prefix="/local")
+        target = fs._uri_to_agfs_path(uri)
+        existing = operation == "update" or (operation, failure) in {
+            ("create", "rejected"), ("create", "cleanup_lost"), ("delete", "response_lost"),
+        }
+        if existing:
+            fs.write_node(original, ctx)
+
+        expected_version = 0
+        if operation == "update":
+            expected_version = fs.read_node(uri, ctx).metadata["version"]
+            if failure != "response_lost":
+                expected_version += 1
+        incoming = replace(original, content="# Replacement", metadata={"_expected_version": expected_version})
+        publication_path = target + fs.FILE_META if operation == "update" else target.rstrip("/")
+        move, remove = client.mv, client.rm
+
+        def lose_move(source, destination):
+            result = move(source, destination)
+            if destination == publication_path:
+                raise AGFSClientError("publication response lost")
+            return result
+
+        def lose_remove(path, **kwargs):
+            try:
+                return remove(path, **kwargs)
+            finally:
+                lost = (
+                    (operation == "delete" and path.rstrip("/") == target.rstrip("/"))
+                    or (failure == "cleanup_lost" and (".demo.create-" in path or ".meta.update-" in path))
+                    or (failure == "lock_release_lost" and path.endswith(".demo.update-lock"))
+                )
+                if lost:
+                    raise AGFSClientError("removal response lost") from None
+
+        if failure in {"cleanup_lost", "lock_release_lost"} or (operation, failure) == ("delete", "response_lost"):
+            monkeypatch.setattr(client, "rm", lose_remove)
+        elif failure == "response_lost":
+            monkeypatch.setattr(client, "mv", lose_move)
+
+        error_type = AGFSClientError if failure == "response_lost" else (
+            NodeNotFoundError if operation == "delete" else ConcurrentModificationError
+        )
+        with pytest.raises(error_type) as caught:
+            if operation == "delete":
+                fs.delete_node(uri, ctx)
+            else:
+                fs.write_node(incoming, ctx)
+
+        assert getattr(caught.value, "agfs_rejection_settled", False) is (failure == "rejected")
+        if operation == "delete":
+            assert not fs.exists(uri, ctx)
+        else:
+            node = fs.read_node(uri, ctx)
+            assert node.content == ("# Replacement" if failure == "response_lost" else "# Original")
