@@ -32,22 +32,28 @@ static uint8_t *host_alloc(size_t n, size_t align) {
   pthread_mutex_unlock(&alloc_mu);
   return p;
 }
-static void host_free(uint8_t *p, size_t n, size_t align) {
-  (void)n;
-  (void)align;
-  if (!p)
-    return;
+static struct allocation *take_allocation(void *p) {
+  if (!p) return NULL;
+  struct allocation *a = NULL;
   pthread_mutex_lock(&alloc_mu);
   struct allocation **q = &allocations;
   while (*q && (*q)->ptr != p)
     q = &(*q)->next;
   if (*q) {
-    struct allocation *a = *q;
+    a = *q;
     *q = a->next;
+  }
+  pthread_mutex_unlock(&alloc_mu);
+  return a;
+}
+static void host_free(uint8_t *p, size_t n, size_t align) {
+  (void)n;
+  (void)align;
+  struct allocation *a = take_allocation(p);
+  if (a) {
     free(a->ptr);
     free(a);
   }
-  pthread_mutex_unlock(&alloc_mu);
 }
 static int valid(OvCacheOwnedBufferV1 b) {
   if (!b.data)
@@ -181,31 +187,33 @@ int native_close(NativeCache *n) {
   return s;
 }
 
-// Release well-formed optional script trees even when this consumer rejects
-// their type. Inspect only tracked allocations, and retire parents before
-// following children so aliases and cycles cannot cause repeated frees.
-static size_t tracked_size(void *ptr) {
-  size_t size = 0;
-  pthread_mutex_lock(&alloc_mu);
-  for (struct allocation *a = allocations; a; a = a->next)
-    if (a->ptr == ptr) { size = a->len; break; }
-  pthread_mutex_unlock(&alloc_mu);
-  return size;
-}
-static void release_script(OvCacheScriptValueV1 value, unsigned depth) {
-  native_release(value.bytes);
-  size_t size = tracked_size(value.items);
-  if (!size) return;
-  OvCacheScriptValueV1 *copy = NULL;
-  if (depth < 16 && value.items_len <= 4096 &&
-      value.items_len <= size / sizeof(*value.items) && value.items_len) {
-    copy = malloc(value.items_len * sizeof(*copy));
-    if (copy) memcpy(copy, value.items, value.items_len * sizeof(*copy));
+// Reuse detached allocation records as the worklist: cleanup must not depend
+// on recursion limits or on another allocation succeeding. Retire arrays before
+// following children so repeated pointers and cycles cannot be visited twice.
+static void queue_script(OvCacheScriptValueV1 value, struct allocation **pending) {
+  struct allocation *a = take_allocation(value.items);
+  if (a) {
+    size_t count = a->len / sizeof(*value.items);
+    if (value.items_len < count) count = value.items_len;
+    a->len = count;
+    a->next = *pending;
+    *pending = a;
   }
-  host_free((uint8_t *)value.items, 0, 0);
-  if (copy) {
-    for (size_t i = 0; i < value.items_len; i++) release_script(copy[i], depth + 1);
-    free(copy);
+  native_release(value.bytes);
+}
+static void release_script(OvCacheScriptValueV1 value) {
+  struct allocation *pending = NULL;
+  queue_script(value, &pending);
+  while (pending) {
+    struct allocation *a = pending;
+    pending = a->next;
+    for (size_t i = 0; i < a->len; i++) {
+      OvCacheScriptValueV1 child;
+      memcpy(&child, (uint8_t *)a->ptr + i * sizeof(child), sizeof(child));
+      queue_script(child, &pending);
+    }
+    free(a->ptr);
+    free(a);
   }
 }
 
@@ -227,6 +235,6 @@ NativeResult native_program(NativeCache *n, OvCacheByteSliceV1 id,
   r.status = finish(status, error);
   if (!r.status && !good) r.status = OV_CACHE_STATUS_INVALID_DATA;
   if (!r.status) r.value = output.bytes;
-  else release_script(output, 0);
+  else release_script(output);
   return r;
 }

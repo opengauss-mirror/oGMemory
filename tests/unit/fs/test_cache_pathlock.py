@@ -80,6 +80,54 @@ def test_recovery_cleanup_failure_never_activates_new_owner():
     assert [call.args[0] for call in backend.execute.call_args_list] == ["acquire"]
 
 
+@pytest.mark.parametrize("source", ["publication", "staging"])
+@pytest.mark.parametrize("failure", ["http500", "redirect404", "unknown", "forbidden", "http404", "native404"])
+def test_recovery_only_ignores_confirmed_missing_sources(lease_stack, source, failure):
+    import requests
+    from pyagfs.exceptions import AGFSClientError
+
+    from fs.agfs_adapter.agfs_context_fs import AGFSContextFS
+    from fs.agfs_adapter.client import NativeAGFSHTTPError
+
+    backend, fs, ctx = lease_stack
+    old = "a" * 32
+    real_fs = AGFSContextFS.__new__(AGFSContextFS)
+    real_fs._client = fs._client
+    fs._revoke_resource_mutation_sources = real_fs._revoke_resource_mutation_sources
+    node = fs._uri_to_agfs_path("uri")
+    target = (real_fs._resource_mutation_publish_paths(node, old)[0] if source == "publication"
+              else fs._resource_mutation_lock_path(node) + "-" + old)
+    if failure == "native404":
+        error = NativeAGFSHTTPError("not found", status_code=404)
+    elif failure == "unknown":
+        error = AGFSClientError("storage not found; completion unknown")
+    else:
+        response = requests.Response()
+        response.status_code = {"http500": 500, "redirect404": 404, "forbidden": 403, "http404": 404}[failure]
+        if failure == "redirect404":
+            response.history = [requests.Response()]
+        error = AGFSClientError("storage not found")
+        error.__context__ = requests.HTTPError("storage not found", response=response)
+
+    def remove(path, **kwargs):
+        if path == target:
+            raise error
+
+    fs._client.rm.side_effect = remove
+    execute = backend.execute.side_effect
+    backend.execute.side_effect = lambda op, *args: (
+        {"status": "pending", "retired": [old]} if op == "acquire" else execute(op, *args)
+    )
+    if failure in {"http404", "native404"}:
+        with backend.acquire(fs, "uri", ctx, 0):
+            pass
+    else:
+        with pytest.raises(AGFSClientError):
+            with backend.acquire(fs, "uri", ctx, 0):
+                pytest.fail("unconfirmed revocation must not reach business code")
+        assert "activate" not in [call.args[0] for call in backend.execute.call_args_list]
+
+
 @pytest.fixture
 def lease_stack():
     backend = CachePathLocks.__new__(CachePathLocks)
@@ -311,6 +359,7 @@ def test_publication_revocation_removes_only_owner_sources():
     from pyagfs.exceptions import AGFSClientError
 
     from fs.agfs_adapter.agfs_context_fs import AGFSContextFS
+    from fs.agfs_adapter.client import NativeAGFSHTTPError
 
     node, owner = "/local/accounts/acme/node/", "a" * 32
     removed = []
@@ -324,7 +373,7 @@ def test_publication_revocation_removes_only_owner_sources():
     def remove(path, recursive):
         removed.append((path, recursive))
         if path == paths[1]:
-            raise AGFSClientError("not found")
+            raise NativeAGFSHTTPError("not found", status_code=404)
 
     fs._client = SimpleNamespace(rm=remove)
     AGFSContextFS._revoke_resource_mutation_sources(fs, node, owner)

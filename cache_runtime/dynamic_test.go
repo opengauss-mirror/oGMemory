@@ -138,3 +138,15 @@ func TestDynamicProgramByteContract(t *testing.T) {
 		})
 	}
 }
+
+func TestRejectedScriptTreesReleaseAllAllocations(t *testing.T) {
+	out := filepath.Join(t.TempDir(), "script-cleanup")
+	args := []string{"-pthread", "-Iinclude", "testdata/script_cleanup.c", "-o", out}
+	if runtime.GOOS == "linux" {
+		args = append(args, "-ldl")
+	}
+	compileNativeTest(t, args...)
+	if b, err := exec.Command(out).CombinedOutput(); err != nil {
+		t.Fatalf("script cleanup: %v\n%s", err, b)
+	}
+}

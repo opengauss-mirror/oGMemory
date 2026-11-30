@@ -944,8 +944,8 @@ func AGFS_CacheStats() *C.char {
 
 //export AGFS_PathLock
 func AGFS_PathLock(clientID C.int64_t, requestJSON *C.char) *C.char {
-	var request pathlock.Request
-	if err := json.Unmarshal([]byte(C.GoString(requestJSON)), &request); err != nil {
+	request, err := pathlock.DecodeRequest(bytes.NewReader([]byte(C.GoString(requestJSON))))
+	if err != nil {
 		return C.CString(`{"error":"invalid pathlock request"}`)
 	}
 	result, err := globalFS.PathLock(context.Background(), request)

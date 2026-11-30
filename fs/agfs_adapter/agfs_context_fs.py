@@ -1312,7 +1312,7 @@ class AGFSContextFS:
             try:
                 self._client.rm(path, recursive=path.endswith(owner_token))
             except Exception as exc:
-                if not self._is_not_found_error(exc):
+                if rejection_status(exc) != 404:
                     raise
 
     @contextmanager
@@ -1606,15 +1606,12 @@ class AGFSContextFS:
         # Invalidate every source from which the retired writer could still
         # publish after losing the lock.  The paths are token-derived so a
         # successor never removes another owner's candidate.
-        for path in self._resource_mutation_publish_paths(node_path, owner_token):
-            try:
-                self._client.rm(path, recursive=path.endswith(owner_token))
-            except Exception as exc:
-                status = rejection_status(exc)
-                if status is None:
-                    raise
-                if status != 404:
-                    return False
+        try:
+            self._revoke_resource_mutation_sources(node_path, owner_token)
+        except Exception as exc:
+            if rejection_status(exc) is None:
+                raise
+            return False
 
         final_confirmation = self._read_resource_mutation_marker(
             lock_path + "/transaction.json"

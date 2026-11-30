@@ -6,7 +6,6 @@ import (
 	"errors"
 	cache "github.com/ogmemory/cache-runtime"
 	"github.com/ogmemory/cache-runtime/pathlock"
-	"io"
 	"net/http"
 )
 
@@ -22,14 +21,8 @@ func (h *Handler) PathLock(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusNotImplemented, "cache pathlock unavailable")
 		return
 	}
-	var request pathlock.Request
-	decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, 16384))
-	decoder.DisallowUnknownFields()
-	if err := decoder.Decode(&request); err != nil {
-		writeError(w, http.StatusBadRequest, "invalid pathlock request")
-		return
-	}
-	if err := decoder.Decode(new(interface{})); err != io.EOF {
+	request, err := pathlock.DecodeRequest(r.Body)
+	if err != nil {
 		writeError(w, http.StatusBadRequest, "invalid pathlock request")
 		return
 	}

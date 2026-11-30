@@ -259,7 +259,7 @@ def test_slow_scope_cannot_delay_healthy_scope_past_lease_window(renewal_clock):
             scheduler.remove(item)
 
 
-def test_bounded_dispatch_has_no_unbounded_queue_and_skips_expired_work():
+def test_bounded_dispatch_has_no_unbounded_queue_and_skips_expired_work(renewal_clock):
 
     from fs.agfs_adapter.pathlock_renewal import MAX_INFLIGHT_BATCHES
 
@@ -288,6 +288,9 @@ def test_bounded_dispatch_has_no_unbounded_queue_and_skips_expired_work():
         assert len(calls) == MAX_INFLIGHT_BATCHES
         # Even a provider ignoring its deadline cannot create more in-flight
         # calls. Queued owners expire locally and must never reach the provider.
+        with scheduler.condition:
+            renewal_clock.now = 101
+            scheduler.condition.notify_all()
         for item in entries:
             assert item.lost.wait(2)
         assert len(calls) == MAX_INFLIGHT_BATCHES
@@ -300,7 +303,7 @@ def test_bounded_dispatch_has_no_unbounded_queue_and_skips_expired_work():
     assert len(calls) == MAX_INFLIGHT_BATCHES
 
 
-def test_late_success_cannot_resurrect_local_ownership():
+def test_late_success_cannot_resurrect_local_ownership(renewal_clock):
     scheduler = _Renewals()
     entered, resume = Event(), Event()
 
@@ -311,9 +314,14 @@ def test_late_success_cannot_resurrect_local_ownership():
 
     backend = SimpleNamespace(client=SimpleNamespace(api_base="http://late"),
                               lease_ms=1000, refresh_many=refresh)
-    item = scheduler.add(backend, "acme", "/local/accounts/acme/a", "a" * 32, Event())
+    with scheduler.condition:
+        item = scheduler.add(backend, "acme", "/local/accounts/acme/a", "a" * 32, Event())
+        item.due = 0
     try:
         assert entered.wait(2)
+        with scheduler.condition:
+            renewal_clock.now = 101
+            scheduler.condition.notify_all()
         assert item.lost.wait(2)
         resume.set()
     finally:
@@ -438,7 +446,7 @@ def test_slow_first_chunk_cannot_block_later_chunk_in_same_account(renewal_clock
             scheduler.remove(item)
 
 
-def test_batch_thread_start_failure_releases_slot_and_waiters(monkeypatch):
+def test_batch_thread_start_failure_releases_slot_and_waiters(monkeypatch, renewal_clock):
     from fs.agfs_adapter import pathlock_renewal
 
     thread = pathlock_renewal.Thread
@@ -453,7 +461,9 @@ def test_batch_thread_start_failure_releases_slot_and_waiters(monkeypatch):
     scheduler = _Renewals()
     backend = SimpleNamespace(client=SimpleNamespace(api_base="http://no-thread"),
                               lease_ms=1000, refresh_many=Mock())
-    item = scheduler.add(backend, "acme", "/local/accounts/acme/a", "a" * 32, Event())
+    with scheduler.condition:
+        item = scheduler.add(backend, "acme", "/local/accounts/acme/a", "a" * 32, Event())
+        item.due = 0
     assert item.lost.wait(2)
     assert item.idle.wait(2)
     scheduler.remove(item)

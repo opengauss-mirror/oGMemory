@@ -15,6 +15,7 @@ from threading import Event
 from urllib3.util import Timeout
 
 from . import pathlock_renewal
+from .client import rejection_status
 from .pathlock_request import LeaseLocation, encode_bounded_request, lease_request, refresh_request
 
 logger = logging.getLogger(__name__)
@@ -142,7 +143,7 @@ class CachePathLocks:
             try:
                 fs._client.rm(source, recursive=recursive)
             except Exception as exc:
-                if not fs._is_not_found_error(exc):
+                if rejection_status(exc) != 404:
                     raise
 
         try:

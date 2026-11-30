@@ -637,3 +637,27 @@ def test_maximum_path_length_single_lease_can_renew(stack, transport, character)
         assert backend.refresh_many("acme", [{"path": path, "owner": owner}], mount_prefix=prefix, deadline=time.monotonic()+0.3) == ["acquired"]
     finally:
         assert backend.execute("release", "acme", path, owner, prefix)["status"] == "released"
+
+
+@pytest.mark.parametrize("transport", ["http", "native"])
+@pytest.mark.parametrize("body", [
+    b'{"op":"probe","surprise":true}',
+    b'{"op":"refresh_batch","leases":[{"path":"x","owner":"x","surprise":true}]}',
+    b'{"op":"probe"} {}',
+    b'{"op":"probe"} trailing',
+    b'{"op":"probe","path":"' + b'x' * 17000 + b'"}',
+])
+def test_transport_rejects_invalid_pathlock_request(stack, transport, body):
+    import ctypes
+
+    client, _ = _connect(stack[transport])
+    if transport == "native":
+        result = client._json("PathLock", ctypes.c_char_p(body))
+        assert result == {"error": "invalid pathlock request"}
+    else:
+        response = client.session.post(client.api_base + "/pathlocks", data=body)
+        try:
+            assert response.status_code == 400
+            assert response.json() == {"error": "invalid pathlock request"}
+        finally:
+            response.close()
