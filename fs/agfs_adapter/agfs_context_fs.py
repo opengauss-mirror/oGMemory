@@ -53,7 +53,9 @@ from core.resource_identity import (
     validate_resource_uri_slug,
 )
 from fs.access_control import check_uri_access
-from fs.agfs_adapter.client import enable_registration_fence, publish_staged_file
+from fs.agfs_adapter.client import (
+    confirmed_rejection, enable_registration_fence, publish_staged_file, rejection_status,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -1298,6 +1300,8 @@ class AGFSContextFS:
         candidate_path = lock_path + "-" + owner_token
         deadline = time.monotonic() + timeout_seconds
         acquired = False
+        moves_settled = True
+        rejection = None
         lease_stop = Event()
         lease_lost = Event()
         lease_thread = None
@@ -1319,12 +1323,16 @@ class AGFSContextFS:
                     if self._owns_resource_mutation_lock(lock_path, owner_token):
                         acquired = True
                         break
+                    moves_settled = moves_settled and confirmed_rejection(exc)
                     if self._recover_resource_mutation_lock(node_path, lock_path):
                         continue
                     if time.monotonic() >= deadline:
-                        raise TimeoutError(
+                        timeout = TimeoutError(
                             f"timed out acquiring AGFS code-resource mutation lock: {uri}"
-                        ) from exc
+                        )
+                        if moves_settled:
+                            rejection = timeout
+                        raise timeout from exc
                     time.sleep(_RESOURCE_MUTATION_LOCK_POLL_SECONDS)
 
             lease_thread = Thread(
@@ -1348,7 +1356,8 @@ class AGFSContextFS:
             lease_stop.set()
             if lease_thread is not None:
                 lease_thread.join()
-            self._remove_tree_if_present(candidate_path)
+            if self._remove_tree_if_present(candidate_path) and rejection is not None:
+                rejection.agfs_rejection_settled = True
             if acquired:
                 try:
                     if self._owns_resource_mutation_lock(lock_path, owner_token):
@@ -1377,7 +1386,9 @@ class AGFSContextFS:
             try:
                 lease = stack.enter_context(self.resource_mutation_lock(uri, ctx, timeout_seconds=timeout_seconds))
             except TimeoutError as exc:
-                raise SessionMutationBusyError("AGFS session recovery is busy") from exc
+                busy = SessionMutationBusyError("AGFS session recovery is busy")
+                busy.agfs_rejection_settled = getattr(exc, "agfs_rejection_settled", False)
+                raise busy from exc
             token = _SESSION_RECOVERY.set((lease, (ctx.account_id, ctx.user_id, ctx.agent_id, ctx.session_id)))
             try:
                 yield lease
@@ -1555,7 +1566,10 @@ class AGFSContextFS:
             try:
                 self._client.rm(path, recursive=path.endswith(owner_token))
             except Exception as exc:
-                if not self._is_not_found_error(exc):
+                status = rejection_status(exc)
+                if status is None:
+                    raise
+                if status != 404:
                     return False
 
         final_confirmation = self._read_resource_mutation_marker(
@@ -1568,7 +1582,10 @@ class AGFSContextFS:
         try:
             self._client.rm(lock_path, recursive=True)
         except Exception as exc:
-            if not self._is_not_found_error(exc):
+            status = rejection_status(exc)
+            if status is None:
+                raise
+            if status != 404:
                 return False
         return True
 
@@ -2579,11 +2596,12 @@ class AGFSContextFS:
         self._remove_tree_if_present(lock_path)
         return True
 
-    def _remove_tree_if_present(self, path: str) -> None:
+    def _remove_tree_if_present(self, path: str) -> bool:
         try:
             self._client.rm(path.rstrip("/"), recursive=True)
-        except AGFSClientError:
-            pass
+        except AGFSClientError as exc:
+            return rejection_status(exc) == 404
+        return True
 
     def _remove_file_if_present(self, path: str) -> None:
         try:

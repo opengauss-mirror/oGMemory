@@ -260,6 +260,18 @@ class _AtomicMemoryAGFSClient:
             for name, is_dir in sorted(entries.items())
         ]
 
+    @staticmethod
+    def _reject(status, message):
+        from requests import Response
+        from requests.exceptions import HTTPError
+
+        response = Response()
+        response.status_code = status
+        try:
+            response.raise_for_status()
+        except HTTPError as exc:
+            raise AGFSClientError(message) from exc
+
     def mv(self, source, destination):
         source_key = self._normalize(source)
         destination_key = self._normalize(destination)
@@ -268,7 +280,7 @@ class _AtomicMemoryAGFSClient:
         with self._lock:
             if source_key in self.directories:
                 if destination_key in self.directories or destination_key in self.files:
-                    raise AGFSClientError("already exists")
+                    self._reject(409, "already exists")
                 source_prefix = source_key + "/"
                 destination_prefix = destination_key + "/"
                 moved_dirs = {
@@ -298,7 +310,7 @@ class _AtomicMemoryAGFSClient:
             elif source_key in self.files:
                 self.files[destination_key] = self.files.pop(source_key)
             else:
-                raise AGFSClientError("No such file")
+                self._reject(404, "No such file")
             self.operations.append(("mv", source_key, destination_key))
         if self.after_mv is not None:
             self.after_mv(source_key, destination_key)
@@ -313,7 +325,7 @@ class _AtomicMemoryAGFSClient:
                     for item in (*self.directories, *self.files)
                 )
                 if not found:
-                    raise AGFSClientError("No such file")
+                    self._reject(404, "No such file")
                 self.directories = {
                     item
                     for item in self.directories
@@ -329,7 +341,7 @@ class _AtomicMemoryAGFSClient:
             elif target in self.directories:
                 self.directories.remove(target)
             else:
-                raise AGFSClientError("No such file")
+                self._reject(404, "No such file")
             self.operations.append(("rm", target, recursive))
 
 
@@ -2017,6 +2029,21 @@ class TestWriteNode:
 
 
 class TestAtomicCodeResourceWrite:
+    def test_contended_session_lock_reports_confirmed_cleanup(self):
+        from fs.sql_adapter.session_mutation import SessionMutationBusyError
+
+        client = _AtomicMemoryAGFSClient()
+        owner = AGFSContextFS(client, mount_prefix="/local")
+        contender = AGFSContextFS(client, mount_prefix="/local")
+        ctx = _atomic_code_context()
+        uri = f"ctx://{ctx.account_id}/sessions/{ctx.session_id}/state.json"
+        with owner.resource_mutation_lock(uri, ctx):
+            with pytest.raises(SessionMutationBusyError) as failure:
+                with contender.session_recovery_lock(uri, ctx, timeout_seconds=0):
+                    pytest.fail("contender acquired the held lock")
+        assert failure.value.agfs_rejection_settled is True
+
+
     @pytest.mark.parametrize("failure_point", ["payload", "event", "publish"])
     def test_new_node_failure_never_exposes_node_without_event(self, failure_point):
         client, fs, outbox = _atomic_code_stack()

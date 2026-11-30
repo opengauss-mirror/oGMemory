@@ -368,3 +368,53 @@ def test_parallel_atlas_preference_reads_keep_one_committed_revision(native_agfs
             if process.pid is not None:
                 process.join(timeout=10)
         client.session.close()
+
+
+@pytest.mark.parametrize("fault", ["none", "lost_move", "lost_cleanup"])
+def test_session_lock_contention_reports_confirmed_rejection(native_agfs, monkeypatch, fault):
+    from pyagfs.exceptions import AGFSClientError
+
+    from fs.agfs_adapter.client import rejection_status
+    from fs.sql_adapter.session_mutation import SessionMutationBusyError
+
+    address, _, _ = native_agfs
+    ctx = RequestContext("acme", "alice", "main", "session", "lock-test")
+    uri = "ctx://acme/sessions/session/state.json"
+    owner_client, contender_client = AGFSClient(address), AGFSClient(address)
+    with owner_client.session, contender_client.session:
+        owner_client.session.trust_env = contender_client.session.trust_env = False
+        owner = AGFSContextFS(owner_client, mount_prefix="/local")
+        contender = AGFSContextFS(contender_client, mount_prefix="/local")
+        lock_path = contender._resource_mutation_lock_path(contender._uri_to_agfs_path(uri))
+        outcomes = []
+        original_move, original_remove = contender_client.mv, contender_client.rm
+
+        def move(source, target):
+            if target != lock_path:
+                return original_move(source, target)
+            try:
+                return original_move(source, target)
+            except AGFSClientError as exc:
+                if fault == "lost_move" and not outcomes:
+                    outcomes.append(None)
+                    raise ConnectionError("move response lost") from None
+                outcomes.append(rejection_status(exc))
+                raise
+
+        def remove(path, **kwargs):
+            result = original_remove(path, **kwargs)
+            if fault == "lost_cleanup" and path.startswith(lock_path + "-"):
+                raise AGFSClientError("cleanup response lost")
+            return result
+
+        with owner.resource_mutation_lock(uri, ctx), monkeypatch.context() as patch:
+            patch.setattr(contender_client, "mv", move)
+            patch.setattr(contender_client, "rm", remove)
+            with pytest.raises(SessionMutationBusyError) as failure:
+                with contender.session_recovery_lock(uri, ctx, timeout_seconds=.3):
+                    pytest.fail("contender acquired the held lock")
+            assert 409 in outcomes
+            assert failure.value.agfs_rejection_settled is (fault == "none")
+
+        with contender.session_recovery_lock(uri, ctx) as lease:
+            lease.ensure_owned()
