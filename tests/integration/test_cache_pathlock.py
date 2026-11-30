@@ -510,13 +510,78 @@ else:
     assert result.returncode == 0, (result.returncode, result.stdout, result.stderr)
 
 
+def _check_native_cache_consumers(library, config, cachefs_enabled, backend):
+    import ctypes as c
+    import json
+
+    from pyagfs.exceptions import AGFSClientError
+
+    from fs.agfs_adapter.client import NativeAGFSClient
+
+    cfg = SimpleNamespace(agfs_transport="native", agfs_native_library=library,
+                          agfs_native_config=config, pathlock_backend=backend)
+    client = create_agfs_client(cfg)
+    second = create_agfs_client(cfg)
+    lib = client.lib
+    lib.AGFS_CacheStats.argtypes, lib.AGFS_CacheStats.restype = [], c.c_void_p
+    lib.AGFS_Shutdown.argtypes, lib.AGFS_Shutdown.restype = [], c.c_void_p
+    try:
+        stats = json.loads(client._string(lib.AGFS_CacheStats()))
+        assert ("/local" in stats) == cachefs_enabled, stats
+        assert hasattr(client, "_pathlock_backend") == (cfg.pathlock_backend == "cache")
+        if cfg.pathlock_backend == "cache":
+            assert client.pathlock_execute({"op": "probe"})["status"] == "ready"
+        else:
+            try:
+                client.pathlock_execute({"op": "probe"})
+            except AGFSClientError:
+                pass
+            else:
+                raise AssertionError("CacheFS implicitly enabled cache PathLock")
+        client.write("/local/body", b"old")
+        assert client.read("/local/body") == b"old"
+        mount_only = Path(cfg.agfs_native_config).with_name("mount-only.yaml")
+        settings = yaml.safe_load(Path(cfg.agfs_native_config).read_text())
+        mount_only.write_text(yaml.safe_dump({"plugins": settings["plugins"]}))
+        plain = NativeAGFSClient(cfg.agfs_native_library, mount_only)
+        try:
+            assert plain.read("/local/body") == b"old"
+        finally:
+            plain.close()
+        before = json.loads(client._string(lib.AGFS_CacheStats()))
+        assert second.read("/local/body") == b"old"
+        after = json.loads(client._string(lib.AGFS_CacheStats()))
+        if cachefs_enabled:
+            assert after["/local"]["Hits"] == before["/local"]["Hits"] + 1, (before, after)
+            assert after["/local"]["Failures"] == 0, after
+        client.write("/local/body", b"new")
+        assert second.read("/local/body") == b"new"
+        client.ls("/local")
+        second.ls("/local")
+        client.write("/local/added", b"added")
+        assert "added" in {entry["name"] for entry in second.ls("/local")}
+        if cachefs_enabled:
+            settings = yaml.safe_load(Path(cfg.agfs_native_config).read_text())
+            settings["cachefs"]["enabled"] = False
+            Path(cfg.agfs_native_config).write_text(yaml.safe_dump(settings))
+            try:
+                create_agfs_client(cfg)
+            except AGFSClientError as error:
+                assert "Conflicting native cache consumer configuration" in str(error), str(error)
+            else:
+                raise AssertionError("disabled config reused active CacheFS")
+    finally:
+        second.close()
+        client.close()
+        error = lib.AGFS_Shutdown()
+        assert not error, client._string(error)
+
+
 @pytest.mark.parametrize("cachefs_enabled,backend", [
     (True, None), (True, "filesystem"), (True, "other"),
     (True, "cache"), (False, "cache"), (False, None),
 ])
 def test_native_cachefs_and_pathlock_configure_independently(stack, tmp_path, cachefs_enabled, backend):
-    import sys
-
     config = tmp_path / "native.yaml"
     settings = yaml.safe_load(Path(stack["native"]["agfs_native_config"]).read_text())
     settings["plugins"]["localfs"]["config"]["local_dir"] = str(tmp_path)
@@ -527,81 +592,20 @@ def test_native_cachefs_and_pathlock_configure_independently(stack, tmp_path, ca
         settings["pathlock"]["backend"] = backend
     config.write_text(yaml.safe_dump(settings))
     # Each combination gets a fresh Go runtime, with one library image per process.
-    code = """
-import ctypes as c
-import json
-import sys
-from pathlib import Path
-from types import SimpleNamespace
-import yaml
-from pyagfs.exceptions import AGFSClientError
-from fs.agfs_adapter.client import NativeAGFSClient, create_agfs_client
-
-cfg = SimpleNamespace(agfs_transport='native', agfs_native_library=sys.argv[1],
-                      agfs_native_config=sys.argv[2], pathlock_backend=sys.argv[4])
-client = create_agfs_client(cfg)
-second = create_agfs_client(cfg)
-lib = client.lib
-lib.AGFS_CacheStats.argtypes, lib.AGFS_CacheStats.restype = [], c.c_void_p
-lib.AGFS_Shutdown.argtypes, lib.AGFS_Shutdown.restype = [], c.c_void_p
-cachefs_enabled = sys.argv[3] == 'True'
-try:
-    stats = json.loads(client._string(lib.AGFS_CacheStats()))
-    assert ('/local' in stats) == cachefs_enabled, stats
-    assert hasattr(client, '_pathlock_backend') == (cfg.pathlock_backend == 'cache')
-    if cfg.pathlock_backend == 'cache':
-        assert client.pathlock_execute({'op': 'probe'})['status'] == 'ready'
-    else:
-        try:
-            client.pathlock_execute({'op': 'probe'})
-        except AGFSClientError:
-            pass
-        else:
-            raise AssertionError('CacheFS implicitly enabled cache PathLock')
-    client.write('/local/body', b'old')
-    assert client.read('/local/body') == b'old'
-    mount_only = Path(cfg.agfs_native_config).with_name('mount-only.yaml')
-    settings = yaml.safe_load(Path(cfg.agfs_native_config).read_text())
-    mount_only.write_text(yaml.safe_dump({'plugins': settings['plugins']}))
-    plain = NativeAGFSClient(cfg.agfs_native_library, mount_only)
-    try:
-        assert plain.read('/local/body') == b'old'
-    finally:
-        plain.close()
-    before = json.loads(client._string(lib.AGFS_CacheStats()))
-    assert second.read('/local/body') == b'old'
-    after = json.loads(client._string(lib.AGFS_CacheStats()))
-    if cachefs_enabled:
-        assert after['/local']['Hits'] == before['/local']['Hits'] + 1, (before, after)
-        assert after['/local']['Failures'] == 0, after
-    client.write('/local/body', b'new')
-    assert second.read('/local/body') == b'new'
-    client.ls('/local')
-    second.ls('/local')
-    client.write('/local/added', b'added')
-    assert 'added' in {entry['name'] for entry in second.ls('/local')}
-    if cachefs_enabled:
-        settings = yaml.safe_load(Path(cfg.agfs_native_config).read_text())
-        settings['cachefs']['enabled'] = False
-        Path(cfg.agfs_native_config).write_text(yaml.safe_dump(settings))
-        try:
-            create_agfs_client(cfg)
-        except AGFSClientError as error:
-            assert 'Conflicting native cache consumer configuration' in str(error), str(error)
-        else:
-            raise AssertionError('disabled config reused active CacheFS')
-finally:
-    second.close()
-    client.close()
-    error = lib.AGFS_Shutdown()
-    assert not error, client._string(error)
-"""
-    result = subprocess.run(
-        [sys.executable, "-c", code, stack["native"]["agfs_native_library"], str(config),
-         str(cachefs_enabled), backend or "filesystem"],
-        capture_output=True, text=True, timeout=30,
+    process = multiprocessing.get_context("spawn").Process(
+        target=_check_native_cache_consumers,
+        args=(stack["native"]["agfs_native_library"], str(config), cachefs_enabled,
+              backend or "filesystem"),
     )
-    assert result.returncode == 0, (result.returncode, result.stdout, result.stderr)
+    process.start()
+    try:
+        process.join(30)
+        assert not process.is_alive(), "native cache consumer check timed out"
+        assert process.exitcode == 0, process.exitcode
+    finally:
+        if process.is_alive():
+            process.kill()
+        process.join(5)
 
 
 @pytest.mark.parametrize("transport", ["http", "native"])
