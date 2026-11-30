@@ -129,12 +129,23 @@ def _sanitize_trace_args(value: Any) -> Any:
     Sanitize embedded Data URIs without interpreting business keys as blocks.
     """
     if isinstance(value, dict):
-        return {key: cleaned for key, item in value.items()
-                if _DATA_URI.search(key) is None
-                if (cleaned := _sanitize_trace_args(item)) is not None or item is None}
+        cleaned_mapping = {}
+        for key, item in value.items():
+            if _DATA_URI.search(key) is not None:
+                continue
+            cleaned = _sanitize_trace_args(item)
+            if cleaned is None and item is not None:
+                continue
+            cleaned_mapping[key] = cleaned
+        return cleaned_mapping
     if isinstance(value, list):
-        return [cleaned for item in value
-                if (cleaned := _sanitize_trace_args(item)) is not None or item is None]
+        cleaned_items = []
+        for item in value:
+            cleaned = _sanitize_trace_args(item)
+            if cleaned is None and item is not None:
+                continue
+            cleaned_items.append(cleaned)
+        return cleaned_items
     if isinstance(value, str):
         return _filter_media_text(value)
     if value is None or isinstance(value, (int, float, bool)):
@@ -151,7 +162,8 @@ def _serialize_trace(messages: list[BaseMessage]) -> list[dict[str, Any]]:
             continue
         calls = message.tool_calls if message.type == "ai" else []
         invalid_calls = message.invalid_tool_calls if message.type == "ai" else []
-        if not item["content"] and not calls and not invalid_calls and message.type != "tool":
+        has_tool_calls = bool(calls or invalid_calls)
+        if not item["content"] and not has_tool_calls and message.type != "tool":
             continue
         if calls:
             item["tool_calls"] = [
@@ -174,6 +186,60 @@ def _serialize_trace(messages: list[BaseMessage]) -> list[dict[str, Any]]:
             item["is_error"] = message.status == "error"
         result.append(item)
     return result
+
+
+def _validate_endpoint(endpoint: str) -> None:
+    """Validate the service base URL without weakening connection checks."""
+    parsed = urlsplit(endpoint)
+    try:
+        port = parsed.port
+    except ValueError:
+        raise ValueError("endpoint must have a valid port") from None
+    error = "endpoint must be an HTTP(S) base URL without credentials or /api/v1"
+    if parsed.scheme not in {"http", "https"} or not parsed.hostname:
+        raise ValueError(error)
+    if parsed.username is not None or parsed.password is not None:
+        raise ValueError(error)
+    if parsed.query or parsed.fragment or port == 0:
+        raise ValueError(error)
+    if "\\" in endpoint or any(c.isspace() for c in endpoint):
+        raise ValueError(error)
+    if parsed.path.rstrip("/").endswith("/api/v1"):
+        raise ValueError(error)
+
+
+def _validate_identity(name: str, value: str) -> None:
+    """Keep identity constraints and their existing error messages."""
+    if (
+        not value.strip()
+        or len(value) > 128
+        or any(ord(c) < 32 or ord(c) == 127 for c in value)
+    ):
+        raise ValueError(
+            f"{name} must be a non-empty, single-line identity up to 128 characters"
+        )
+
+
+def _validate_api_key(api_key: str) -> None:
+    """Reject control characters before constructing HTTP headers."""
+    if any(ord(c) < 32 or ord(c) == 127 for c in api_key):
+        raise ValueError("api_key must be a single-line string")
+
+
+def _update_pending_calls(message: dict[str, Any], pending: set[str]) -> bool:
+    """Match tool results to previously observed calls in trace order."""
+    if message["role"] == "assistant":
+        for call in message.get("tool_calls", []):
+            if not call["id"]:
+                return False
+            pending.add(call["id"])
+        return True
+    if message["role"] == "tool":
+        call_id = message["tool_call_id"]
+        if call_id not in pending:
+            return False
+        pending.remove(call_id)
+    return True
 
 
 class OGMemoryMiddleware(AgentMiddleware):
@@ -204,41 +270,16 @@ class OGMemoryMiddleware(AgentMiddleware):
         client: httpx.Client | None = None,
         async_client: httpx.AsyncClient | None = None,
     ) -> None:
-        parsed = urlsplit(endpoint)
-        try:
-            port = parsed.port
-        except ValueError:
-            raise ValueError("endpoint must have a valid port") from None
-        if (
-            parsed.scheme not in {"http", "https"}
-            or not parsed.hostname
-            or parsed.username is not None
-            or parsed.password is not None
-            or parsed.query
-            or parsed.fragment
-            or port == 0
-            or "\\" in endpoint
-            or any(c.isspace() for c in endpoint)
-            or parsed.path.rstrip("/").endswith("/api/v1")
-        ):
-            raise ValueError("endpoint must be an HTTP(S) base URL without credentials or /api/v1")
+        _validate_endpoint(endpoint)
         for name, value in (
             ("account_id", account_id),
             ("user_id", user_id),
             ("agent_id", agent_id),
         ):
-            if (
-                not value.strip()
-                or len(value) > 128
-                or any(ord(c) < 32 or ord(c) == 127 for c in value)
-            ):
-                raise ValueError(
-                    f"{name} must be a non-empty, single-line identity up to 128 characters"
-                )
+            _validate_identity(name, value)
         if timeout <= 0 or token_budget <= 0:
             raise ValueError("timeout and token_budget must be positive")
-        if any(ord(c) < 32 or ord(c) == 127 for c in api_key):
-            raise ValueError("api_key must be a single-line string")
+        _validate_api_key(api_key)
         self.endpoint = endpoint.rstrip("/")
         self.identity = {"accountId": account_id, "userId": user_id, "agentId": agent_id}
         self.headers = {"X-Account-ID": account_id, "X-User-ID": user_id, "X-Agent-ID": agent_id}
@@ -282,11 +323,15 @@ class OGMemoryMiddleware(AgentMiddleware):
         logger.warning("oGMemory %s failed (%s); continuing agent", path, type(exc).__name__)
         return {}
 
+    def _request_url(self, path: str) -> str:
+        """Append an internal API route without normalizing the configured proxy path."""
+        return f"{self.endpoint}/api/v1/{path}"
+
     def _post(self, path: str, payload: dict[str, Any]) -> dict[str, Any]:
         try:
             if self.client is not None:
                 response = self.client.post(
-                    self.endpoint + "/api/v1/" + path,
+                    self._request_url(path),
                     json=payload,
                     headers=self.headers,
                     timeout=self.timeout,
@@ -294,7 +339,7 @@ class OGMemoryMiddleware(AgentMiddleware):
             else:
                 with httpx.Client() as client:
                     response = client.post(
-                        self.endpoint + "/api/v1/" + path,
+                        self._request_url(path),
                         json=payload,
                         headers=self.headers,
                         timeout=self.timeout,
@@ -307,7 +352,7 @@ class OGMemoryMiddleware(AgentMiddleware):
         try:
             if self.async_client is not None:
                 response = await self.async_client.post(
-                    self.endpoint + "/api/v1/" + path,
+                    self._request_url(path),
                     json=payload,
                     headers=self.headers,
                     timeout=self.timeout,
@@ -315,7 +360,7 @@ class OGMemoryMiddleware(AgentMiddleware):
             else:
                 async with httpx.AsyncClient() as client:
                     response = await client.post(
-                        self.endpoint + "/api/v1/" + path,
+                        self._request_url(path),
                         json=payload,
                         headers=self.headers,
                         timeout=self.timeout,
@@ -346,14 +391,17 @@ class OGMemoryMiddleware(AgentMiddleware):
         messages = data.get("messages", [])
         if not isinstance(messages, list):
             return ""
-        return "\n\n".join(
-            message["content"]
-            for message in messages
-            if isinstance(message, dict)
-            and message.get("_ogmem") is True
-            and isinstance(message.get("content"), str)
-            and message["content"]
-        )
+        parts = []
+        for message in messages:
+            if not isinstance(message, dict):
+                continue
+            if message.get("_ogmem") is not True:
+                continue
+            content = message.get("content")
+            if not isinstance(content, str) or not content:
+                continue
+            parts.append(content)
+        return "\n\n".join(parts)
 
     def _prepare_before(
         self, state: OGMemoryState, identity: dict[str, Any] | None
@@ -522,15 +570,8 @@ class OGMemoryMiddleware(AgentMiddleware):
                              _serialize_trace(self._generated(state)))
         pending = set()
         for message in trace:
-            if message["role"] == "assistant":
-                for call in message.get("tool_calls", []):
-                    if not call["id"]:
-                        return None
-                    pending.add(call["id"])
-            elif message["role"] == "tool":
-                if message["tool_call_id"] not in pending:
-                    return None
-                pending.remove(message["tool_call_id"])
+            if not _update_pending_calls(message, pending):
+                return None
         if pending or trace[-1]["role"] not in {"assistant", "tool"}:
             return None
         return {"traceMessages": trace,
