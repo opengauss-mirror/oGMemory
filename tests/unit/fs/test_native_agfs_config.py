@@ -1,3 +1,11 @@
+import json
+from unittest.mock import Mock
+
+import pytest
+import yaml
+from pyagfs.exceptions import AGFSClientError
+
+from fs.agfs_adapter import client as clients
 from fs.agfs_adapter.client import create_agfs_client
 from providers.unified_config import OgMemConfig
 
@@ -18,3 +26,73 @@ def test_bundled_transport_and_explicit_http_endpoint(tmp_path, monkeypatch):
 
     config.write_text("agfs:\n  transport: native\n")
     assert OgMemConfig.load(str(config)).agfs_transport == "native"
+
+
+@pytest.fixture
+def native_library(tmp_path, monkeypatch):
+    library = Mock()
+    library.AGFS_ConfigureCache.return_value = None
+    monkeypatch.setattr(clients.c, "CDLL", lambda _: library)
+    # Process-global state belongs to this test's library only.
+    monkeypatch.setattr(clients, "_consumer_configs", {})
+    monkeypatch.setattr(clients, "_mounts", {})
+    return library
+
+
+@pytest.mark.parametrize("backend", [None, "filesystem", "other"])
+def test_native_cachefs_configures_without_pathlock_symbol(tmp_path, native_library, backend):
+    del native_library.AGFS_PathLock
+    settings = {
+        "cache": {"provider": "redis", "params": {"endpoints": ["redis://localhost:6379"]}},
+        "cachefs": {"enabled": True, "namespace": "native", "mounts": ["/local"]},
+        "plugins": {},
+    }
+    if backend is not None:
+        settings["pathlock"] = {"backend": backend}
+    config = tmp_path / "agfs.yaml"
+    config.write_text(yaml.safe_dump(settings))
+    clients.NativeAGFSClient(tmp_path / "library.so", config)
+    clients.NativeAGFSClient(tmp_path / "library.so", config)
+    native_library.AGFS_ConfigureCache.assert_called_once()
+    assert json.loads(native_library.AGFS_ConfigureCache.call_args.args[0]) == {
+        "cache": settings["cache"], "cachefs": settings["cachefs"],
+        "pathlock": settings.get("pathlock"),
+    }
+
+
+def test_native_cachefs_requires_configuration_symbol(tmp_path, native_library):
+    del native_library.AGFS_ConfigureCache
+    config = tmp_path / "agfs.yaml"
+    config.write_text("cachefs:\n  enabled: true\nplugins: {}\n")
+    with pytest.raises(AGFSClientError, match="cache configuration support"):
+        clients.NativeAGFSClient(tmp_path / "library.so", config)
+
+
+def test_native_cache_pathlock_still_requires_pathlock_symbol(tmp_path, native_library):
+    del native_library.AGFS_PathLock
+    config = tmp_path / "agfs.yaml"
+    config.write_text("cachefs:\n  enabled: true\npathlock:\n  backend: cache\nplugins: {}\n")
+    with pytest.raises(AGFSClientError, match="cache pathlock support"):
+        clients.NativeAGFSClient(tmp_path / "library.so", config)
+
+
+@pytest.mark.parametrize("replacement", [
+    "cachefs:\n  enabled: true\n  namespace: second\nplugins: {}\n",
+    "cachefs:\n  enabled: false\nplugins: {}\n",
+])
+def test_native_cachefs_rejects_conflicting_configuration(tmp_path, native_library, replacement):
+    config = tmp_path / "agfs.yaml"
+    config.write_text("cachefs:\n  enabled: true\n  namespace: first\nplugins: {}\n")
+    clients.NativeAGFSClient(tmp_path / "library.so", config)
+    config.write_text(replacement)
+    with pytest.raises(AGFSClientError, match="Conflicting native cache consumer configuration"):
+        clients.NativeAGFSClient(tmp_path / "library.so", config)
+
+
+def test_native_client_without_cache_settings_preserves_existing_consumers(tmp_path, native_library):
+    config = tmp_path / "agfs.yaml"
+    config.write_text("cachefs:\n  enabled: true\n  namespace: native\nplugins: {}\n")
+    clients.NativeAGFSClient(tmp_path / "library.so", config)
+    config.write_text("plugins: {}\n")
+    clients.NativeAGFSClient(tmp_path / "library.so", config)
+    native_library.AGFS_ConfigureCache.assert_called_once()

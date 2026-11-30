@@ -226,15 +226,21 @@ class NativeAGFSClient:
         settings = yaml.safe_load(Path(config_path).read_text(encoding="utf-8"))
         volumes = {}
         with _mount_lock:
-            if (settings.get("pathlock") or {}).get("backend") == "cache":
+            cachefs_enabled = (settings.get("cachefs") or {}).get("enabled", False)
+            pathlock_enabled = (settings.get("pathlock") or {}).get("backend") == "cache"
+            key = (os.getpid(), library_path)
+            # Mount-only clients do not reconfigure process-global consumers.
+            explicit_cache = any(name in settings for name in ("cache", "cachefs", "pathlock"))
+            if cachefs_enabled or pathlock_enabled or (key in _consumer_configs and explicit_cache):
                 identity = json.dumps({key: settings.get(key) for key in ("cache", "cachefs", "pathlock")}, sort_keys=True)
-                key = (os.getpid(), library_path)
                 if key in _consumer_configs:
                     if _consumer_configs[key] != identity:
                         raise AGFSClientError("Conflicting native cache consumer configuration")
                 else:
-                    if not all(hasattr(self.lib, name) for name in ("AGFS_ConfigureCache", "AGFS_PathLock")):
+                    if pathlock_enabled and not hasattr(self.lib, "AGFS_PathLock"):
                         raise AGFSClientError("native AGFS lacks cache pathlock support")
+                    if not hasattr(self.lib, "AGFS_ConfigureCache"):
+                        raise AGFSClientError("native AGFS lacks cache configuration support")
                     configure = self.lib.AGFS_ConfigureCache
                     configure.argtypes, configure.restype = [c.c_char_p], c.c_void_p
                     error = configure(identity.encode())
