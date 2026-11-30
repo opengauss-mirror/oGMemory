@@ -171,9 +171,9 @@ def wait_http(url, key, proc, timeout):
 
 
 def service_config(cfg, workspace, db_port, password, key, http_port, mcp_port):
-    search_only = cfg["ogmemory"].get("profile") == "search-only"
+    search_edit = cfg["ogmemory"].get("profile") == "search-edit"
     retrieval = {"mode": "candidate_local"}
-    if search_only:
+    if search_edit:
         retrieval.update(result_limit=3, snippet_chars=2400, candidate_embedding_batch_texts=4)
     embedding = expand_environment(cfg["ogmemory"]["embedding"])
     return {
@@ -203,9 +203,9 @@ def service_config(cfg, workspace, db_port, password, key, http_port, mcp_port):
             "enabled": True,
             "host": "127.0.0.1",
             "port": mcp_port,
-            "default_toolset": "search-only" if search_only else "code",
+            "default_toolset": "search-edit" if search_edit else "code",
             "candidate_search_default_deadline_ms": cfg["ogmemory"].get("candidate_search_default_deadline_ms"),
-            "enable_code_edit_tools": not search_only,
+            "enable_code_edit_tools": True,
             "enable_write_tools": False,
             "enable_delete_tools": False,
         },
@@ -578,7 +578,7 @@ def solve(cfg, row, arm, attempt, workspace, container, service):
         str(mcp_path),
         "--dangerously-skip-permissions",
     ]
-    if service and cfg["ogmemory"].get("profile") != "search-only":
+    if service and cfg["ogmemory"].get("profile") != "search-edit":
         args += ["--plugin-dir", str(ROOT / "plugins" / "claude-code")]
     with (
         (attempt / "session.jsonl").open("w", encoding="utf-8") as output,
@@ -733,7 +733,7 @@ def evaluate(cfg, row, patch, target, expected=None):
 def run_job(cfg, row, arm, batch):
     from report import session_metrics
 
-    search_only = arm == "sql" and cfg.get("ogmemory", {}).get("profile") == "search-only"
+    search_edit = arm == "sql" and cfg.get("ogmemory", {}).get("profile") == "search-edit"
 
     job = batch / "jobs" / f"{arm}--{row['instance_id']}"
     job.mkdir(parents=True, exist_ok=True)
@@ -753,16 +753,20 @@ def run_job(cfg, row, arm, batch):
         )
         with task_container(cfg, row, workspace, attempt, expected) as container, context as service:
             solve(cfg, row, arm, attempt, workspace, container, service)
-        metrics = session_metrics(attempt / "session.jsonl", search_only)
+        metrics = session_metrics(attempt / "session.jsonl", search_edit)
         result.update(metrics)
         if not metrics["agent_completed"]:
             raise RuntimeError("Agent has no successful terminal result")
         if not metrics["isolation_valid"] or metrics["sql_connected"] != (arm == "sql"):
             raise RuntimeError("Agent tool/plugin initialization does not match the selected arm")
-        search_attempted = metrics["actions"]["by_tool"].get("mcp__ogmemory__ogm_search_code", 0) if search_only else 0
-        if arm == "sql" and (not search_only or search_attempted) and not metrics["sql_tool_succeeded"]:
+        search_attempted = metrics["actions"]["by_tool"].get("mcp__ogmemory__ogm_search_code", 0) if search_edit else 0
+        if arm == "sql" and not search_edit and not metrics["sql_tool_succeeded"]:
             raise RuntimeError(
                 "SQL has no successful oGMemory tool result; not a valid integration run"
+            )
+        if search_attempted and not metrics["sql_search_succeeded"]:
+            raise RuntimeError(
+                "SQL attempted ogm_search_code but no search succeeded; not a valid integration run"
             )
         patch = extract_patch(workspace, row["base_commit"])
         (attempt / "produced.patch").write_text(patch, encoding="utf-8")
@@ -778,7 +782,7 @@ def run_job(cfg, row, arm, batch):
             except Exception as exc:
                 result["patch_error"] = str(exc)
         if (attempt / "session.jsonl").exists():
-            result.update(session_metrics(attempt / "session.jsonl", search_only))
+            result.update(session_metrics(attempt / "session.jsonl", search_edit))
         save_json(attempt / "result.json", result)
     print(
         f"{arm} {row['instance_id']}: {result['status']} resolved={result['resolved']}", flush=True

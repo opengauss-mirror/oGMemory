@@ -115,6 +115,42 @@ def test_exact_edit_is_atomic_preserves_mode_and_refreshes_full_mode(tmp_path):
     assert not list(target.parent.glob(".service.py.ogm-edit-*"))
 
 
+@pytest.mark.parametrize("newline", ["\r\n", "\n"])
+def test_multiline_search_excerpt_edits_file_in_its_newline_style(tmp_path, newline):
+    target = tmp_path / "values.py"
+    source = "a\nb\na\nb\n"
+    target.write_bytes(source.replace("\n", newline).encode())
+    service, _, _ = _service(tmp_path)
+    # Search excerpts use LF whatever the file stores.
+    args = dict(file_path=target.name, old_string="a\nb", new_string="x\ny\nz", ctx=_ctx())
+    with pytest.raises(ValueError, match="matched 2 times"):
+        service.edit(**args, replace_all=False)
+    assert service.edit(**args, replace_all=True)["occurrences"] == 2
+    assert target.read_bytes() == ("x\ny\nz\n" * 2).replace("\n", newline).encode()
+
+
+def test_exact_match_keeps_replacement_newlines(tmp_path):
+    target = tmp_path / "values.py"
+    target.write_bytes(b"a\r\nb\r\n")
+    service, _, _ = _service(tmp_path)
+    result = service.edit(file_path=target.name, old_string="a\r\nb\r\n", new_string="a\nb\n",
+                          replace_all=False, ctx=_ctx())
+    assert result["edit_state"] == "modified"
+    assert target.read_bytes() == b"a\nb\n"
+
+
+def test_edit_that_leaves_bytes_unchanged_is_not_reported_as_modified(tmp_path):
+    target = tmp_path / "values.py"
+    target.write_bytes(b"a\r\nb\r\n")
+    before = target.stat().st_mtime_ns
+    service, _, _ = _service(tmp_path)
+    # The LF excerpt matches only after conversion, and so does its replacement.
+    result = service.edit(file_path=target.name, old_string="a\nb", new_string="a\r\nb",
+                          replace_all=False, ctx=_ctx())
+    assert (result["edit_state"], result["refresh_state"]) == ("unchanged", "not_needed")
+    assert target.read_bytes() == b"a\r\nb\r\n" and target.stat().st_mtime_ns == before
+
+
 def test_replace_all_and_contained_absolute_path_use_request_local_refresh(tmp_path):
     root = tmp_path / "repo"
     root.mkdir()

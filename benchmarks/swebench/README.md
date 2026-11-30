@@ -9,7 +9,7 @@ SWE-bench Lite test 集包含 300 道 Python 项目问题，主要涉及功能�
 | 方案 | 工具与存储 |
 | --- | --- |
 | baseline | Claude Code 原生 Bash、Read、Edit、Write、Glob、Grep，不加载 oGMemory |
-| sql | 使用与 baseline 相同的编程助手和模型，默认启用本仓库 Claude 插件及代码 MCP 工具，选择 `search-only` 时仅增加代码搜索。每次执行自动创建独立的 openGauss 数据库容器，保存 oGMemory 的用户、Agent、资源及工作区注册信息，执行结束后清理容器。 |
+| sql | 使用与 baseline 相同的编程助手和模型，默认启用本仓库 Claude 插件及代码 MCP 工具，选择 `search-edit` 时仅增加代码搜索与按路径编辑两个工具。每次执行自动创建独立的 openGauss 数据库容器，保存 oGMemory 的用户、Agent、资源及工作区注册信息，执行结束后清理容器。 |
 
 SQL 配置使用当前 dev 的 `storage.backend=sql`、`storage.dialect=opengauss`、`features.code_retrieval.mode=candidate_local` 和工作区注册接口。默认设置 `mcp.default_toolset=code`，仅提供代码任务相关的 MCP 工具；同时设置 `mcp.enable_code_edit_tools=true`，允许通过 `ogm_edit_file` 修改源代码。openGauss 保存 oGMemory 的资源、身份及工作区注册等服务状态；题集、补丁、Token 统计和评分报告仍保存在文件中。代码搜索在请求内生成候选代码向量，不依赖数据库中的持久化代码向量索引。脚本自动部署 openGauss，不部署 AGFS 或另一套 LLM 服务；代码检索需要用户提供真实 Embedding API。通用会话写入关闭，未使用的记忆提取 LLM 配置为 mock，解题模型仍是真实模型。
 
@@ -49,7 +49,9 @@ SQL 配置使用当前 dev 的 `storage.backend=sql`、`storage.dialect=opengaus
 
 这与宿主机另建 Conda 的流程不同：减少依赖安装差异，但容器启动和 ARM 模拟耗时不能直接与其他流程比较。模型自行执行系统 python 的结果不能代替官方评分。
 
-要单独测量代码搜索的收益，可在测试配置的 `ogmemory` 下设置 `profile: search-only`。baseline 和 SQL 使用相同题面，SQL 只增加 `ogm_search_code`，不加载 Claude Code 插件。该配置最多返回 3 条结果，片段上限为 2400 字符，每批编码 4 个候选，保留默认的 4096 字符向量输入上限。报告保留零搜索调用的样本，实际尝试搜索却全部报错时标记为异常。可通过 `actions.by_tool` 和 `sql_tool_succeeded` 核对实际使用情况。省略 `profile` 时沿用带插件的 SQL 集成测试，仍须有成功的工具调用。
+要单独测量代码搜索与编辑的收益，可在测试配置的 `ogmemory` 下设置 `profile: search-edit`（服务端 `mcp.default_toolset: search-edit`）。baseline 和 SQL 使用相同题面，SQL 只增加 `ogm_search_code` 与 `ogm_edit_file`，不加载 Claude Code 插件，接入校验按这两个工具核对。该配置最多返回 3 条结果，片段上限为 2400 字符，每批编码 4 个候选，保留默认的 4096 字符向量输入上限。报告保留零搜索调用的样本，实际尝试搜索却全部报错时标记为异常。可通过 `actions.by_tool`、`sql_tool_succeeded` 和 `sql_search_succeeded` 核对实际使用情况；search-edit 下只要调用过搜索，就必须至少有一次搜索成功，编辑成功不能代替搜索成功。省略 `profile` 时沿用带插件的 SQL 集成测试，仍须有成功的工具调用。
+
+search-edit 下搜索命中以单行头部显示工作区相对路径和 `root=` 工作区标识，`ogm_edit_file` 直接使用该路径、root 和命中中的原文进行精确替换，无需先 Read；注册了多个工作区时每项修改都须带上命中中的 root，否则返回 `workspace_scope_ambiguous`；可用 `edits` 列表在一次调用中提交多处、跨文件的修改，按顺序逐条原子执行，中途失败时返回已生效的修改与失败原因。full 检索模式下修改后索引刷新未完成或失败时，结果会注明修改已生效、后续搜索可能仍显示旧源码，避免重复替换。同一 MCP 会话中路径、行号和内容均未变化的命中不再重复正文，只显示 `(unchanged, shown earlier)`。需要再次查看原文时，可在本次搜索中传入 `include_seen: true`。该工具集自带编辑能力，无需另设 `mcp.enable_code_edit_tools`。
 
 CPU 向量服务较慢时，可设置 `ogmemory.candidate_search_default_deadline_ms: 90000`，给一次 MCP candidate_local 搜索 90 秒。省略时沿用检索服务的预算。该参数取值为 1～360000 毫秒，客户端也应允许相应等待时间。
 
@@ -62,8 +64,11 @@ benchmarks/swebench/
 ├── requirements.txt
 ├── prepare.py     # 题集、源码、镜像与 testbed 环境检查
 ├── run.py         # 预检查、解题、官方评分、续跑、独立重评
-└── report.py      # 逐题明细、统计和共同成功题对比
+├── report.py      # 逐题明细、统计和共同成功题对比
+└── compare.py     # 汇总题目内容、配置与实际运行证据（嵌入模型、模型地址、CLI、产品源码等）一致的多个 Batch：总 Token 均值节省、置信区间与配对对比
 ```
+
+执行机的 Docker 默认 bridge 网络须可用：解题容器、openGauss 端口映射和官方评分容器都使用默认网络。
 
 完整执行要求 Linux 或 WSL2、Python 3.11/3.12、Git、可访问的本机 Docker Engine、Claude Code CLI，以及模型和 Embedding 服务。Python 运行环境与 Docker 必须看到相同宿主机路径；不支持通过远程 DOCKER_HOST 挂载本地工作目录。Windows 原生可查看文档及运行离线测试，实际解题请在 WSL2 内安装依赖并运行。
 
@@ -294,11 +299,12 @@ Token 不等同于账单费用，不包含 Embedding、服务运行或官方评�
 | 解题前项目安装失败或超时 | setup.sh、setup.log、构建依赖网络；必要时调整 evaluation.setup_timeout_seconds |
 | SQL 启动失败 | http.log、mcp.log、数据库镜像、Embedding 设置和本机端口 |
 | MCP 连接失败 | 当前源码及 MCP 依赖版本、Streamable HTTP、临时鉴权；不回退成 baseline |
-| MCP 编辑失败 | 复制 `edit_target.locator` 原值，按错误反馈核对定位符、精确文本和匹配范围后重试；未知内部错误查看 mcp.log。失败调用仍计入统计 |
+| MCP 编辑失败 | 默认集成模式复制 `edit_target.locator` 原值，`search-edit` 使用命中头部的工作区相对路径；按错误反馈核对路径、精确文本和匹配范围后重试；未知内部错误查看 mcp.log。失败调用仍计入统计 |
 | MCP 调用成功但搜索显示 partial_failure | 查看返回状态和候选检索诊断；连接成功、工具无异常不代表所有检索路径正常。分别核对候选文件读取、Embedding 和检索路径状态 |
 | 镜像启动 exec format error | Docker 架构与 QEMU/binfmt 注册 |
 | 本地缺少 Python 模块 | 是否使用题目容器中的 testbed 环境 |
 | 官方评分缺失 | evaluation/harness.log 及 logs/run_evaluation；不要按 false 补齐 |
+| 准备、安装或评分阶段访问 GitHub 失败 | 源码获取、部分项目安装（如 git 子模块）和评分准备都需要访问 GitHub。无法直连时可配置代理，或用 `git config --global url.<本地镜像>.insteadOf https://github.com/<仓库>` 指向本地镜像；安装失败用 `--retry-errors` 重试，仅评分失败用 `--evaluate` 独立重评 |
 | 独立重评拒绝执行 | 核对原 manifest.json 中的 SWE-bench 版本和镜像 ID，恢复相同环境后重试 |
 | 用量不完整 | 终态事件和字段是否完整，不计算虚假的零消耗 |
 

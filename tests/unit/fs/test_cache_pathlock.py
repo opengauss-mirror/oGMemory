@@ -244,6 +244,8 @@ def test_staging_cleanup_failure_retains_authority_record(lease_stack):
 
 
 def test_lost_owner_at_exit_is_still_an_error(lease_stack):
+    from core.errors import WriteCompletionUnconfirmedError
+
     backend, fs, ctx = lease_stack
     execute = backend.execute.side_effect
     lost = False
@@ -252,9 +254,33 @@ def test_lost_owner_at_exit_is_still_an_error(lease_stack):
         return {"status": "lost"} if op == "owned" and lost else execute(op, *args)
 
     backend.execute.side_effect = operation
-    with pytest.raises(RuntimeError, match="lost"):
+    with pytest.raises(WriteCompletionUnconfirmedError, match="lost"):
         with backend.acquire(fs, "uri", ctx, 0):
             lost = True
+
+
+@pytest.mark.parametrize("already_unconfirmed", [False, True])
+def test_cache_ownership_failure_requires_write_confirmation(lease_stack, already_unconfirmed):
+    from core.errors import WriteCompletionUnconfirmedError
+
+    backend, fs, ctx = lease_stack
+    error = (WriteCompletionUnconfirmedError("unknown owner") if already_unconfirmed
+             else OSError("ownership response lost"))
+    execute = backend.execute.side_effect
+
+    def operation(op, *args):
+        if op == "owned":
+            raise error
+        return execute(op, *args)
+
+    backend.execute.side_effect = operation
+    with pytest.raises(WriteCompletionUnconfirmedError) as caught:
+        with backend.acquire(fs, "uri", ctx, 0):
+            pytest.fail("unconfirmed owner cannot enter business code")
+    if already_unconfirmed:
+        assert caught.value is error
+    else:
+        assert caught.value.__cause__ is error
 
 
 @pytest.mark.parametrize("missing", [False, True])

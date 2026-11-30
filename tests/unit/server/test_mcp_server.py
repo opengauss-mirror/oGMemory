@@ -252,7 +252,8 @@ def test_create_mcp_server_excludes_context_from_tool_schema():
     )
     search_schema = search_tool.input_schema
     search_properties = search_schema.get("properties", {})
-    assert set(search_properties) == {"query", "scope", "budget"}
+    assert set(search_properties) == {"query", "scope", "budget", "include_seen"}
+    assert search_properties["include_seen"]["default"] is False
     assert search_schema.get("required") == ["query"]
     assert search_properties["query"]["type"] == "string"
     from jsonschema import Draft202012Validator
@@ -338,6 +339,7 @@ def test_search_code_tool_converts_narrow_inputs_to_existing_adapter_mappings():
         {"query": "\u001f"},
         {"query": 123},
         {"query": "find service", "unexpected_parameter": True},
+        {"query": "find service", "include_seen": "false"},
         {"query": "find service", "ctx": {}},
         {"query": "find service", "scope": {"root_slugs": ["repo"]}},
         {"query": "find service", "budget": {"candidate_limit": 3}},
@@ -920,7 +922,7 @@ def test_create_mcp_server_code_toolset_isolates_search_read_and_enabled_edit():
 
 
 @pytest.mark.parametrize("shared_spaces", [False, True])
-@pytest.mark.parametrize("toolset", ["search-only", "code", "read-only"])
+@pytest.mark.parametrize("toolset", ["search-edit", "code", "read-only"])
 def test_shared_memory_registration_respects_toolset(shared_spaces, toolset):
     cfg = OgMemConfig(mcp_default_toolset=toolset, mcp_enable_code_edit_tools=True,
                       shared_spaces_enabled=shared_spaces, storage_backend="sql",
@@ -928,16 +930,166 @@ def test_shared_memory_registration_respects_toolset(shared_spaces, toolset):
                       admin_api_keys=["test:unit-only"])
     server = create_mcp_server(service=_FakeService(), config=cfg)
     names = {tool.name for tool in anyio.run(server.list_tools)}
-    if toolset == "search-only":
-        assert names == {SEARCH_CODE_TOOL_NAME}
+    if toolset == "search-edit":
+        assert names == {SEARCH_CODE_TOOL_NAME, EDIT_FILE_TOOL_NAME}
     else:
         assert (SEARCH_SHARED_MEMORY_TOOL_NAME in names) == shared_spaces
 
 
+def test_search_edit_registers_edit_tool_without_separate_edit_flag():
+    server = create_mcp_server(service=_FakeService(), config=OgMemConfig(mcp_default_toolset="search-edit"))
+    tools = {tool.name: tool for tool in anyio.run(server.list_tools)}
+    assert set(tools) == {SEARCH_CODE_TOOL_NAME, EDIT_FILE_TOOL_NAME}
+    assert EDIT_FILE_TOOL_NAME in tools[SEARCH_CODE_TOOL_NAME].description
+
+
+def test_search_edit_tool_takes_hit_path_and_returns_plain_text():
+    cfg = OgMemConfig(mcp_default_toolset="search-edit", mcp_enable_code_edit_tools=True)
+    server = create_mcp_server(service=_FakeService(), config=cfg)
+    tools = {tool.name: tool for tool in anyio.run(server.list_tools)}
+    edit = tools[EDIT_FILE_TOOL_NAME]
+    schema = edit.input_schema
+    assert set(schema["properties"]) == {"path", "old_string", "new_string", "replace_all", "root", "edits"}
+    assert schema.get("additionalProperties") is False
+    item = schema["$defs"]["WorkspaceFileEditInput"]
+    assert set(item["properties"]) == {"path", "old_string", "new_string", "replace_all", "root"}
+    assert item["additionalProperties"] is False
+    assert edit.output_schema is None
+    assert "pass them all in edits in a single call" in edit.description
+    assert f"call {EDIT_FILE_TOOL_NAME} with the hit path" in tools[SEARCH_CODE_TOOL_NAME].description
+
+
+class _RecordingEditService(_RecordingCodeSearchService):
+    def __init__(self, missing=(), roots=None, unchanged=()):
+        super().__init__()
+        self.edits = []
+        self.missing = set(missing)
+        self.roots = roots
+        self.unchanged = set(unchanged)
+
+    def edit_code_file(self, params):
+        from service.code_workspace_sync import WorkspaceResolutionError
+
+        if self.roots is not None and params["root_slug"] is None and len(self.roots) > 1:
+            raise WorkspaceResolutionError("workspace_scope_ambiguous")
+        if self.roots is not None and params["root_slug"] not in {None, *self.roots}:
+            raise WorkspaceResolutionError("workspace_not_registered")
+        if params["old_string"] in self.missing:
+            raise ValueError("old_string not found in target file")
+        if params["old_string"] in self.unchanged:
+            return {"ok": True, "relative_path": params["file_path"], "occurrences": 1,
+                    "edit_state": "unchanged", "refresh_state": "not_needed"}
+        self.edits.append(dict(params))
+        return {"ok": True, "relative_path": params["file_path"], "occurrences": 1,
+                "edit_state": "modified", "refresh_state": "request_local"}
+
+
+def _search_edit(service, arguments):
+    cfg = OgMemConfig(mcp_default_toolset="search-edit", mcp_enable_code_edit_tools=True)
+    tool = create_mcp_server(service=service, config=cfg)._tool_manager.get_tool(EDIT_FILE_TOOL_NAME)
+    return tool.fn(**tool.fn_metadata.validate_arguments(arguments))
+
+
+def _batch(*pairs):
+    return {"edits": [{"path": path, "old_string": old, "new_string": old.upper()} for path, old in pairs]}
+
+
+def test_search_edit_batch_applies_changes_across_files_in_order():
+    service = _RecordingEditService()
+    text = _search_edit(service, _batch(("a.py", "x"), ("b.py", "y"), ("a.py", "z")))
+    assert text == "edited a.py: 1 replacement\nedited b.py: 1 replacement\nedited a.py: 1 replacement"
+    assert [(e["file_path"], e["old_string"], e["root_slug"]) for e in service.edits] == [
+        ("a.py", "x", None), ("b.py", "y", None), ("a.py", "z", None)]
+
+
+def test_search_edit_batch_reports_applied_edits_when_a_later_one_fails():
+    service = _RecordingEditService(missing={"y"})
+    text = _search_edit(service, _batch(("a.py", "x"), ("b.py", "y"), ("c.py", "z")))
+    first, failure = text.split("\n")
+    assert first == "edited a.py: 1 replacement"
+    assert failure.startswith("edit 2 of 3 failed and later edits were not applied: old_string_not_found")
+    assert [e["file_path"] for e in service.edits] == ["a.py"]
+
+
+def test_search_edit_batch_raises_when_nothing_was_applied():
+    from mcp.server.mcpserver.exceptions import ToolError
+
+    service = _RecordingEditService(missing={"x"})
+    with pytest.raises(ToolError, match="^edit 1 of 2: old_string_not_found"):
+        _search_edit(service, _batch(("a.py", "x"), ("b.py", "y")))
+    with pytest.raises(ToolError, match="^edit 2 of 2: invalid_path"):
+        _search_edit(service, _batch(("a.py", "q"), ("/etc/passwd", "y")))
+    assert service.edits == []
+
+
+def test_search_edit_batch_without_any_write_is_a_tool_error():
+    from mcp.server.mcpserver.exceptions import ToolError
+
+    service = _RecordingEditService(unchanged={"x"}, missing={"y"})
+    with pytest.raises(ToolError, match="^unchanged a.py: .*\nedit 2 of 2: old_string_not_found"):
+        _search_edit(service, _batch(("a.py", "x"), ("b.py", "y")))
+    assert service.edits == []
+    # Once an earlier edit was written, a later failure stays a partial success.
+    service = _RecordingEditService(unchanged={"x"}, missing={"z"})
+    text = _search_edit(service, _batch(("a.py", "x"), ("b.py", "y"), ("c.py", "z")))
+    assert text.splitlines()[1] == "edited b.py: 1 replacement"
+    assert text.splitlines()[2].startswith("edit 3 of 3 failed and later edits were not applied")
+
+
+def test_search_edit_resolves_each_edit_against_its_hit_root():
+    service = _RecordingEditService(roots={"alpha", "beta"})
+    edits = [{"path": "src/example.py", "old_string": "x", "new_string": "X", "root": "alpha"},
+             {"path": "src/example.py", "old_string": "y", "new_string": "Y", "root": "beta"}]
+    _search_edit(service, {"edits": edits})
+    _search_edit(service, {"path": "src/example.py", "old_string": "z", "new_string": "Z", "root": "beta"})
+    assert [(e["root_slug"], e["old_string"]) for e in service.edits] == [
+        ("alpha", "x"), ("beta", "y"), ("beta", "z")]
+
+
+def test_search_edit_explains_missing_or_unknown_root_with_several_workspaces():
+    from mcp.server.mcpserver.exceptions import ToolError
+
+    service = _RecordingEditService(roots={"alpha", "beta"})
+    with pytest.raises(ToolError, match="^workspace_scope_ambiguous: .*pass the root shown"):
+        _search_edit(service, {"path": "src/example.py", "old_string": "x", "new_string": "X"})
+    with pytest.raises(ToolError, match="^workspace_not_registered: .*root shown in the search hit"):
+        _search_edit(service, {"path": "src/example.py", "old_string": "x", "new_string": "X", "root": "gamma"})
+    with pytest.raises(ToolError, match="^edit 2 of 2: invalid_root"):
+        _search_edit(service, {"edits": [
+            {"path": "a.py", "old_string": "x", "new_string": "X", "root": "alpha"},
+            {"path": "a.py", "old_string": "y", "new_string": "Y", "root": "../beta"}]})
+    assert service.edits == []
+
+
+@pytest.mark.parametrize("arguments", [
+    {"path": "a.py", "old_string": "x"},
+    {"edits": [{"path": "a.py", "old_string": "x", "new_string": "y"}], "root": "alpha"},
+    {"edits": [{"path": "a.py", "old_string": "x", "new_string": "y"}], "path": "a.py"},
+    {"edits": [{"path": "a.py", "old_string": "x", "new_string": "y"}], "replace_all": True},
+])
+def test_search_edit_rejects_mixed_or_incomplete_arguments(arguments):
+    from mcp.server.mcpserver.exceptions import ToolError
+
+    service = _RecordingEditService()
+    with pytest.raises(ToolError, match="^invalid_arguments: No edit was applied"):
+        _search_edit(service, arguments)
+    assert service.edits == []
+
+
+def test_search_edit_single_edit_keeps_plain_failure_message():
+    from mcp.server.mcpserver.exceptions import ToolError
+
+    service = _RecordingEditService(missing={"x"})
+    with pytest.raises(ToolError, match="^old_string_not_found"):
+        _search_edit(service, {"path": "a.py", "old_string": "x", "new_string": "X"})
+    assert _search_edit(_RecordingEditService(),
+                             {"path": "a.py", "old_string": "x", "new_string": "X"}) == "edited a.py: 1 replacement"
+
+
 def test_search_code_returns_plain_text_without_structured_wrapper():
-    server = create_mcp_server(service=_FakeService(), config=OgMemConfig(mcp_default_toolset="search-only"))
+    server = create_mcp_server(service=_FakeService(), config=OgMemConfig(mcp_default_toolset="search-edit"))
     tool = next(t for t in anyio.run(server.list_tools) if t.name == SEARCH_CODE_TOOL_NAME)
-    assert getattr(tool, "outputSchema", None) is None
+    assert tool.output_schema is None
 
 
 def test_create_mcp_server_code_toolset_registers_only_status_resource():

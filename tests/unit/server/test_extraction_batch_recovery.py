@@ -802,3 +802,30 @@ def test_empty_postprocessing_does_not_emit_a_fake_model_request(ctx):
     with capture_llm_events() as events:
         assert service.after_turn(params(ctx))['status'] == 'completed'
     assert not [e for e in events if e['event'] == 'request']
+
+
+def test_confirmed_prewrite_rejection_allows_checkpointed_request_to_resume(ctx):
+    from core.errors import WriteRejectedBeforePersistenceError
+
+    class RejectOnceFS(MemoryFS):
+        rejected = False
+
+        def write_node(self, node, request):
+            if node.category == "event" and not self.rejected:
+                self.rejected = True
+                raise WriteRejectedBeforePersistenceError("publication temporarily unavailable")
+            return super().write_node(node, request)
+
+    fs = RejectOnceFS()
+    service, _, _ = setup_service(fs, ctx)
+    first = service.after_turn(params(ctx))
+    assert first["request_status"] == "RECOVERING"
+    assert first["error_detail"]["code"] == "WRITE_NOT_STARTED"
+    assert first["retry_action"] == "poll"
+    assert not nodes(fs, "event")
+
+    restarted, writer, _ = setup_service(fs, ctx, extract=lambda **kwargs: pytest.fail("model resumed"))
+    result = restarted.after_turn(params(ctx))
+    assert result["status"] == "completed"
+    assert len(nodes(fs, "event")) == 1
+    writer._pipeline.extract.assert_not_called()

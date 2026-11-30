@@ -17,12 +17,13 @@ from pydantic import (
     BeforeValidator,
     ConfigDict,
     Field,
+    StrictBool,
     StrictInt,
     StrictStr,
     ValidationInfo,
 )
 
-from core.write_contract import error_fields, normalize_write_result, write_http_status
+from core.write_contract import error_fields, normalize_write_result, public_write_result, write_http_status
 from features.tool_result_externalization.store_base import (
     ArtifactStoreUnavailableError,
 )
@@ -31,8 +32,8 @@ from server.auth import AuthenticationError, AuthorizationError, ControlPlaneDis
 from server.mcp_resources import (
     mcp_code_edit_tools_enabled,
     mcp_code_toolset_enabled,
-    mcp_search_only,
     mcp_delete_tools_enabled,
+    mcp_search_edit,
     mcp_write_tools_enabled,
     render_resource,
     render_status_resource,
@@ -48,6 +49,7 @@ from server.mcp_security import (
 from server.mcp_tools import delete_memory as delete_memory_tool
 from server.mcp_tools import delete_skill as delete_skill_tool
 from server.mcp_tools import edit_file as edit_file_tool
+from server.mcp_tools import edit_workspace_file as edit_workspace_file_tool
 from server.mcp_tools import get_write_request_status as get_write_request_status_tool
 from server.mcp_tools import install_skill as install_skill_tool
 from server.mcp_tools import list_memories as list_memories_tool
@@ -63,7 +65,11 @@ from server.mcp_tools import search_shared_memory as search_shared_memory_tool
 from server.mcp_tools import search_skills as search_skills_tool
 from server.mcp_tools import search_tool_result_artifacts as search_tool_result_artifacts_tool
 from server.mcp_tools import update_skill as update_skill_tool
-from server.mcp_tools import validate_write_arguments
+from server.mcp_tools import (
+    validate_write_arguments,
+    workspace_edit_path_is_safe,
+    workspace_edit_root_is_safe,
+)
 from server.mcp_tools import write_memory as write_memory_tool
 from server.memory_service import MemoryService
 from service.tool_output import parse_tool_output_uri
@@ -124,6 +130,39 @@ def _code_edit_retry_message(message: str) -> str | None:
             "only when every occurrence should change."
         )
     return None
+
+
+_SEARCH_EDIT_GUIDANCE = (
+    f" To change returned lines, call {EDIT_FILE_TOOL_NAME} with the hit path, its root and exact"
+    " text copied from them; no Read is needed first. Batch known changes into one call."
+)
+
+
+def _search_edit_exception_message(exc: Exception) -> str | None:
+    """Path-based variant of the edit hints; search-edit hits show no locator."""
+
+    if isinstance(exc, ValueError) and str(exc) == "path must be a workspace-relative file path":
+        return (
+            "invalid_path: No edit was applied. Pass the workspace-relative path shown in the "
+            "search hit, for example src/module.py, without a leading slash or line numbers."
+        )
+    if isinstance(exc, ValueError) and str(exc) == "root must be a workspace root slug":
+        return "invalid_root: No edit was applied. Pass the root shown in the search hit unchanged."
+    if isinstance(exc, FileNotFoundError) and str(exc) == "target file was not found":
+        return "target_file_not_found: No edit was applied. Check the path shown in the search hit."
+    from service.code_workspace_sync import WorkspaceResolutionError
+
+    if isinstance(exc, WorkspaceResolutionError) and exc.reason == "workspace_scope_ambiguous":
+        return (
+            "workspace_scope_ambiguous: No edit was applied. Several workspaces are registered; "
+            "pass the root shown in the search hit with each edit."
+        )
+    if isinstance(exc, WorkspaceResolutionError) and exc.reason == "workspace_not_registered":
+        return (
+            "workspace_not_registered: No edit was applied. Pass the root shown in the search hit "
+            "unchanged; do not invent a root."
+        )
+    return _code_edit_exception_message(exc)
 
 
 def _code_edit_exception_message(exc: Exception) -> str | None:
@@ -303,6 +342,23 @@ class CodeSearchBudgetInput(BaseModel):
     result_limit: StrictInt | None = Field(default=None, gt=0, description="Usually omit. Set only to request fewer hits; the server cap applies.")
 
 
+_MAX_BATCH_EDITS = 20
+_EDIT_PATH_DESCRIPTION = "Workspace-relative file path shown in an ogm_search_code hit."
+_EDIT_OLD_DESCRIPTION = "Smallest unique exact text, including indentation and line breaks."
+_EDIT_NEW_DESCRIPTION = "Replacement for old_string only."
+_EDIT_ROOT_DESCRIPTION = "Workspace root shown as root= in the same ogm_search_code hit."
+
+
+class WorkspaceFileEditInput(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    path: StrictStr = Field(description=_EDIT_PATH_DESCRIPTION)
+    old_string: StrictStr = Field(description=_EDIT_OLD_DESCRIPTION)
+    new_string: StrictStr = Field(description=_EDIT_NEW_DESCRIPTION)
+    replace_all: bool = False
+    root: StrictStr | None = Field(default=None, description=_EDIT_ROOT_DESCRIPTION)
+
+
 @lru_cache(maxsize=1)
 def get_memory_service(config_path: str | None = None) -> MemoryService:
     cfg = get_config(config_path)
@@ -457,7 +513,7 @@ def create_mcp_server(
         mcp.tool(name=QUERY_MEMORY_TOOL_NAME)(query_memory)
         mcp.tool(name=LIST_MEMORY_TOOL_NAME)(list_memories)
 
-    if cfg.shared_spaces_enabled and not mcp_search_only(cfg):
+    if cfg.shared_spaces_enabled and not mcp_search_edit(cfg):
         @mcp.tool(name=SEARCH_SHARED_MEMORY_TOOL_NAME)
         def search_shared_memory(
             query: str,
@@ -486,6 +542,7 @@ def create_mcp_server(
         query: Annotated[StrictStr, Field(pattern=_NON_BLANK_QUERY_PATTERN, description="Search query containing non-whitespace text.")],
         scope: CodeSearchScopeInput | None = None,
         budget: CodeSearchBudgetInput | None = None,
+        include_seen: Annotated[StrictBool, Field(description="Resend previously shown excerpts in this search.")] = False,
         ctx: Context | None = None,
     ) -> str:
         """Find source or tests by symbol or behavior. Usually pass query alone; narrow to a known path when useful. Reuse the returned lines. Batch already-needed independent searches and reads in one turn. Read only missing context, or search for a specific unresolved caller or test. Use workspace text search for docs. Consult version history only when the task depends on it. Verify a fix with a focused check, expanding coverage for affected behavior or task requirements. Summarize the change and checks briefly."""
@@ -496,6 +553,7 @@ def create_mcp_server(
                 query=query,
                 scope=scope.model_dump(exclude_none=True) if scope is not None else None,
                 budget=budget.model_dump(exclude_none=True) if budget is not None else None,
+                include_seen=include_seen,
                 session_id=None,
                 agent_id=None,
                 **_auth_kwargs_from_context(ctx),
@@ -518,7 +576,105 @@ def create_mcp_server(
     search_arguments.model_rebuild(force=True)
     search_tool.parameters = search_arguments.model_json_schema(by_alias=True)
 
-    if mcp_search_only(cfg):
+    if mcp_search_edit(cfg):
+        # Path-based edits let the Agent change returned lines without a
+        # native Read, which would otherwise re-send the file on later turns.
+        @mcp.tool(name=EDIT_FILE_TOOL_NAME, structured_output=False)
+        def search_edit_file(
+            path: Annotated[StrictStr | None, Field(description=_EDIT_PATH_DESCRIPTION)] = None,
+            old_string: Annotated[StrictStr | None, Field(description=_EDIT_OLD_DESCRIPTION)] = None,
+            new_string: Annotated[StrictStr | None, Field(description=_EDIT_NEW_DESCRIPTION)] = None,
+            replace_all: bool = False,
+            root: Annotated[StrictStr | None, Field(description=_EDIT_ROOT_DESCRIPTION)] = None,
+            edits: Annotated[
+                list[WorkspaceFileEditInput] | None,
+                Field(
+                    description=(
+                        "Several changes, in one or more files, applied in order in this one call; "
+                        "use instead of path/old_string/new_string."
+                    ),
+                    min_length=1,
+                    max_length=_MAX_BATCH_EDITS,
+                ),
+            ] = None,
+            ctx: Context | None = None,
+        ) -> str:
+            """Replace exact text in workspace files, e.g. lines returned by ogm_search_code. When you know several changes, pass them all in edits in a single call instead of one call per change."""
+
+            from mcp.server.mcpserver.exceptions import ToolError
+
+            single = (path, old_string, new_string)
+            if edits is not None:
+                if any(value is not None for value in single) or replace_all or root is not None:
+                    raise ToolError(
+                        "invalid_arguments: No edit was applied. Pass either edits (each with its "
+                        "own root) or path/old_string/new_string/root, not both."
+                    )
+                items = [edit.model_dump() for edit in edits]
+            elif any(value is None for value in single):
+                raise ToolError(
+                    "invalid_arguments: No edit was applied. Pass path, old_string and new_string, "
+                    "or a non-empty edits list."
+                )
+            else:
+                items = [dict(path=path, old_string=old_string, new_string=new_string,
+                              replace_all=replace_all, root=root)]
+
+            def failure_message(exc: Exception) -> str:
+                message = _search_edit_exception_message(exc)
+                if message is None:
+                    logger.exception("Unexpected code edit failure")
+                    message = "internal_error: Code edit failed. Check server logs."
+                return message
+
+            # Reject unsafe paths and roots for the whole batch before touching any file.
+            for number, item in enumerate(items, start=1):
+                problem = (
+                    "path must be a workspace-relative file path"
+                    if not workspace_edit_path_is_safe(item["path"]) else
+                    "root must be a workspace root slug"
+                    if not workspace_edit_root_is_safe(item["root"]) else None
+                )
+                if problem:
+                    prefix = f"edit {number} of {len(items)}: " if len(items) > 1 else ""
+                    raise ToolError(prefix + failure_message(ValueError(problem)))
+
+            applied: list[str] = []
+            written = False
+            for number, item in enumerate(items, start=1):
+                try:
+                    text = edit_workspace_file_tool(
+                        service,
+                        **item,
+                        session_id=None,
+                        agent_id=None,
+                        **_auth_kwargs_from_context(ctx),
+                    )
+                except MCPError:
+                    raise
+                except Exception as exc:
+                    message = failure_message(exc)
+                    if len(items) == 1:
+                        raise ToolError(message) from exc
+                    if not written:
+                        # Nothing reached disk, so the batch failed as a whole.
+                        raise ToolError("\n".join(
+                            applied + [f"edit {number} of {len(items)}: {message}"]
+                        )) from exc
+                    # Earlier edits are already on disk; say so instead of failing opaquely.
+                    return "\n".join(applied + [
+                        f"edit {number} of {len(items)} failed and later edits were not applied: {message}"
+                    ])
+                applied.append(text)
+                written = written or not text.startswith("unchanged ")
+            return "\n".join(applied)
+
+        edit_tool = mcp._tool_manager.get_tool(EDIT_FILE_TOOL_NAME)
+        edit_arguments = edit_tool.fn_metadata.arg_model
+        edit_arguments.model_config["extra"] = "forbid"
+        edit_arguments.model_rebuild(force=True)
+        edit_tool.parameters = edit_arguments.model_json_schema(by_alias=True)
+        search_tool.description = (search_tool.description or "") + _SEARCH_EDIT_GUIDANCE
         return mcp
 
     def read_memory(
@@ -1144,8 +1300,8 @@ def _auth_kwargs_from_context(ctx: Any | None) -> dict[str, Any]:
 
 def _mcp_instructions_for_config(cfg: OgMemConfig) -> str:
     code_toolset = mcp_code_toolset_enabled(cfg)
-    if mcp_search_only(cfg):
-        return "Workspace source search."
+    if mcp_search_edit(cfg):
+        return "Workspace source search and edit."
     if code_toolset:
         instructions = f"Read known files directly; use {SEARCH_CODE_TOOL_NAME} for missing context. "
     else:
@@ -1246,14 +1402,14 @@ def create_mcp_http_app(mcp: Any, service: MemoryService):
             )
             params["_ctx"] = ctx
             result = await anyio.to_thread.run_sync(service.dispose, params)
-            return JSONResponse(result, status_code=write_http_status(result))
+            return JSONResponse(public_write_result(result), status_code=write_http_status(result))
         except Exception as exc:
             fields = error_fields(exc, str(params.get("clientRequestId") or params.get("client_request_id") or ""))
             if fields["error_detail"]["code"] == "WRITE_INTERNAL_ERROR":
                 return _mcp_http_error_response(exc)
             result = normalize_write_result({"ok": False, "accepted": False, **fields},
                                             fields["error_detail"]["request_id"])
-            return JSONResponse(result, status_code=write_http_status(result))
+            return JSONResponse(public_write_result(result), status_code=write_http_status(result))
 
     async def idle(request):
         try:
@@ -1286,7 +1442,7 @@ def create_mcp_http_app(mcp: Any, service: MemoryService):
             params["_ctx"] = build_mcp_context(service, params, transport_headers=dict(request.headers),
                                                 allow_stdio_env_auth=False)
             result = await anyio.to_thread.run_sync(service.get_write_request_status, params)
-            return JSONResponse(result)
+            return JSONResponse(public_write_result(result))
         except Exception as exc:
             return _mcp_http_error_response(exc)
     app.add_route("/api/v1/sessions/{session_id}/write-requests",

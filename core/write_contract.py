@@ -6,7 +6,7 @@ from functools import wraps
 from core.errors import (
     ConcurrentModificationError, EmbeddingError, ExtractionBudgetError,
     ExtractionIncompleteError, ExtractionOutputError, LLMTransientError, OperationDeadlineExceededError,
-    ValidationError, VectorIndexError,
+    ValidationError, VectorIndexError, WriteCompletionUnconfirmedError, WriteRejectedBeforePersistenceError,
 )
 
 OUTCOMES_KEY = "memory_write_outcomes"
@@ -30,6 +30,8 @@ def error_fields(exc, request_id=""):
         code, component, status, action = "MODEL_TEMPORARILY_UNAVAILABLE", "model", 503, "retry_same_request"
     elif isinstance(exc, OperationDeadlineExceededError):
         code, component, status, action = "WRITE_DEADLINE_EXCEEDED", "memory", 504, "retry_same_request"
+    elif isinstance(exc, WriteRejectedBeforePersistenceError):
+        code, status, action = "WRITE_NOT_STARTED", 503, "retry_same_request"
     elif isinstance(exc, ExtractionOutputError):
         code, component, status = "EXTRACTION_OUTPUT_INVALID", "extraction", 503
         action = "retry_same_request"
@@ -49,8 +51,9 @@ def error_fields(exc, request_id=""):
         code, status, action = "WRITE_VERSION_CONFLICT", 409, "retry_same_request"
     elif name == "UsagePersistenceError":
         code, component = "MODEL_USAGE_PERSISTENCE_FAILED", "model_usage"
-    elif name in {"RecoveryNeedsConfirmationError", "RecoveryPersistenceError",
-                  "WriteOutcomeUnknownError", "SessionMutationLostError"}:
+    elif isinstance(exc, WriteCompletionUnconfirmedError) or name in {
+        "RecoveryNeedsConfirmationError", "RecoveryPersistenceError", "WriteOutcomeUnknownError", "SessionMutationLostError",
+    }:
         code, component, status = "WRITE_CONFIRMATION_REQUIRED", "persistence", 409
     elif isinstance(exc, (ValueError, ValidationError)):
         code, status = "WRITE_INVALID_ARGUMENT", 400
@@ -143,6 +146,14 @@ def normalize_write_result(result, request_id=""):
     else:
         result.setdefault("http_status", 200)
     return result
+
+
+def public_write_result(result):
+    """Report client resubmission policy without changing the recovery result."""
+    action = result.get("retry_action")
+    if action is None:
+        return result
+    return {**result, "retryable": action == "retry_same_request"}
 
 
 def write_http_status(result):

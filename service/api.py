@@ -19,7 +19,10 @@ from typing import Optional, Protocol
 from commit import CandidatePipeline, ContextWriter, OutboxStore
 from commit.context_writer import ArchivePreparationRequired
 from commit.write_receipts import WriteDeadlineExceededError, WriteNotStartedError, receipt_plan
-from core.errors import ConcurrentModificationError, ExtractionIncompleteError, MemoryCardFormatError, OperationDeadlineExceededError
+from core.errors import (
+    ConcurrentModificationError, ExtractionIncompleteError, MemoryCardFormatError,
+    OperationDeadlineExceededError, WriteRejectedBeforePersistenceError,
+)
 from core.evidence_query import MessageEvidenceResult
 from core.interfaces import LLM, CandidateExtractor, ContextFS
 from core.logging_config import get_logger
@@ -735,7 +738,7 @@ internal_tool_usage_tracker: Optional tracker for oGMem internal tool calls
             checkpoint.begin(index)
             try:
                 plan = writer.write_candidate(candidate, ctx)
-            except (WriteDeadlineExceededError, WriteNotStartedError) as exc:
+            except (WriteNotStartedError, WriteRejectedBeforePersistenceError) as exc:
                 checkpoint.reject(index, str(exc))
                 raise
             checkpoint.complete(index, plan)
@@ -763,7 +766,7 @@ internal_tool_usage_tracker: Optional tracker for oGMem internal tool calls
                         before_persistence=lambda: checkpoint.begin(index))
                 except ArchivePreparationRequired as required:
                     pending = required
-                except (WriteDeadlineExceededError, WriteNotStartedError) as exc:
+                except (WriteNotStartedError, WriteRejectedBeforePersistenceError) as exc:
                     checkpoint.reject(index, str(exc))
                     raise
                 else:

@@ -12,6 +12,13 @@ A Plugin-based RESTful file system server with a powerful plugin architecture th
 - **Built-in Plugins**: Includes various useful plugins like QueueFS, KVFS, S3FS, SQLFS, and more.
 - **Zero Cgo for Native Plugins**: Uses purego for FFI, eliminating the need for a C compiler for Go code.
 
+## Upgrading LocalFS deployments
+
+Upgrade the AGFS server before upgrading oGMemory clients that use versioned writes over HTTP.
+The server must return HTTP 409 when a directory rename collides with an existing non-empty
+directory. Older servers can return HTTP 500 for that collision, so the client treats the
+write outcome as uncertain and may require confirmation before retrying.
+
 ## Quick Start
 
 ### Using Docker (Recommended)

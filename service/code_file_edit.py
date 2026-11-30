@@ -122,6 +122,15 @@ class CodeFileEditService:
         target, relative_path = _resolve_target(workspace, file_path)
         original, snapshot = _read_utf8_regular_file(target)
         occurrences = original.count(old_string)
+        if occurrences == 0 and "\n" in old_string:
+            # Search excerpts use LF. Only when the exact text is absent, retry
+            # in the file's single newline style; mixed endings stay exact.
+            newline = _uniform_newline(original)
+            if newline is not None:
+                converted = _with_newline(old_string, newline)
+                occurrences = original.count(converted)
+                if occurrences:
+                    old_string, new_string = converted, _with_newline(new_string, newline)
         if occurrences == 0:
             raise ValueError("old_string not found in target file")
         if not replace_all and occurrences != 1:
@@ -142,6 +151,15 @@ class CodeFileEditService:
             if replace_all
             else original.replace(old_string, new_string, 1)
         )
+        if updated == original:
+            # Nothing to write; do not report or refresh a modification.
+            return {
+                "ok": True,
+                "relative_path": relative_path,
+                "occurrences": occurrences,
+                "edit_state": "unchanged",
+                "refresh_state": "not_needed",
+            }
         edit_state = _atomic_replace_utf8(
             target=target,
             workspace_root=workspace.physical_root,
@@ -404,6 +422,20 @@ def _fsync_directory(directory: Path) -> None:
         os.fsync(descriptor)
     finally:
         os.close(descriptor)
+
+
+def _uniform_newline(text: str) -> str | None:
+    """Return the file's single newline style, or None when absent or mixed."""
+
+    lf = text.count("\n")
+    crlf = text.count("\r\n")
+    if not lf or crlf not in (0, lf):
+        return None
+    return "\r\n" if crlf else "\n"
+
+
+def _with_newline(text: str, newline: str) -> str:
+    return text.replace("\r\n", "\n").replace("\n", newline)
 
 
 def _safe_refresh_state(result: Mapping[str, Any]) -> str:

@@ -137,3 +137,25 @@ def test_projection_terminal_receipt_updates_query_and_replay(
     assert queried.status_code == 200
     assert replayed.status_code == http_status
     assert manager.get_or_create(ctx.session_id, ctx).completed_request_ids == ["turn-one"]
+
+
+def test_http_write_status_reports_client_retry_policy(monkeypatch):
+    from types import SimpleNamespace
+
+    from core.errors import WriteRejectedBeforePersistenceError
+    from core.write_contract import error_fields
+
+    ctx = request_context("prewrite-receipt")
+    result = normalize_write_result({
+        "ok": False, "retryable": False,
+        **error_fields(WriteRejectedBeforePersistenceError("publication unavailable"), "turn-one"),
+    })
+    service = SimpleNamespace(get_write_request_status=lambda params: result)
+    response = http_client(monkeypatch, service, ctx).get(
+        f"/api/v1/sessions/{ctx.session_id}/write-requests/turn-one"
+    )
+
+    assert response.status_code == 200
+    assert response.json["retryable"] is True
+    assert response.json["retry_action"] == response.json["error_detail"]["retry_action"] == "retry_same_request"
+    assert result["retryable"] is False

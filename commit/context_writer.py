@@ -22,7 +22,10 @@ from commit.write_receipts import (
     receipt_plan,
     validate_receipt_target,
 )
-from core.errors import ConcurrentModificationError, NodeNotFoundError, OperationDeadlineExceededError, ValidationError
+from core.errors import (
+    ConcurrentModificationError, NodeNotFoundError, OperationDeadlineExceededError,
+    ValidationError, WriteCompletionUnconfirmedError, WriteRejectedBeforePersistenceError,
+)
 from core.evidence import DETERMINISTIC_MEMORY_TYPES
 from core.interfaces import LLM, ContextFS
 from core.logging_config import get_logger
@@ -238,8 +241,12 @@ class ContextWriter:
             if not persistence_started:
                 raise WriteDeadlineExceededError(str(exc)) from exc
             raise
+        except WriteCompletionUnconfirmedError as exc:
+            raise WriteOutcomeUnknownError(str(exc)) from exc
         except Exception as exc:
-            if not candidate.write_operation_id:
+            if not candidate.write_operation_id or (
+                isinstance(exc, WriteRejectedBeforePersistenceError) and not persistence_started
+            ):
                 raise
             error_type = (WriteOutcomeUnknownError if persistence_started
                           or isinstance(exc, WriteOutcomeUnknownError) else WriteNotStartedError)
@@ -498,19 +505,22 @@ class ContextWriter:
                         if on_persistence is not None:
                             on_persistence(True)
                         persist(*write_args)
-                        if event is not None and (
-                            use_atomic or (candidate.write_operation_id and register_once is not None)
-                        ):
-                            from commit.outbox_scope import record_persisted_event
-                            record_persisted_event(node.uri, event.event_id)
-                    except ConcurrentModificationError:
+                    except (ConcurrentModificationError, WriteRejectedBeforePersistenceError):
                         if on_persistence is not None:
                             on_persistence(False)
+                        raise
+                    except WriteCompletionUnconfirmedError:
                         raise
                     except Exception as exc:
                         if candidate.write_operation_id:
                             raise WriteOutcomeUnknownError(str(exc)) from exc
                         raise
+
+                    if event is not None and (
+                        use_atomic or (candidate.write_operation_id and register_once is not None)
+                    ):
+                        from commit.outbox_scope import record_persisted_event
+                        record_persisted_event(node.uri, event.event_id)
 
                     # Mark as executed only after successful write
                     if cache_operation:

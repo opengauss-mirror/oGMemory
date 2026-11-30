@@ -434,3 +434,409 @@ def test_parallel_atlas_preference_reads_keep_one_committed_revision(native_agfs
             if process.pid is not None:
                 process.join(timeout=10)
         client.session.close()
+
+
+@pytest.mark.parametrize("fault", ["none", "lost_move", "lost_cleanup"])
+def test_session_lock_contention_reports_confirmed_rejection(native_agfs, monkeypatch, fault):
+    from pyagfs.exceptions import AGFSClientError
+
+    from fs.agfs_adapter.agfs_context_fs import AGFSWriteCompletionUnconfirmedError
+    from fs.agfs_adapter.client import rejection_status
+    from fs.sql_adapter.session_mutation import SessionMutationBusyError
+
+    address, _, _ = native_agfs
+    ctx = RequestContext("acme", "alice", "main", "session", "lock-test")
+    uri = "ctx://acme/sessions/session/state.json"
+    owner_client, contender_client = AGFSClient(address), AGFSClient(address)
+    with owner_client.session, contender_client.session:
+        owner_client.session.trust_env = contender_client.session.trust_env = False
+        owner = AGFSContextFS(owner_client, mount_prefix="/local")
+        contender = AGFSContextFS(contender_client, mount_prefix="/local")
+        lock_path = contender._resource_mutation_lock_path(contender._uri_to_agfs_path(uri))
+        outcomes = []
+        original_move, original_remove = contender_client.mv, contender_client.rm
+
+        def move(source, target):
+            if target != lock_path:
+                return original_move(source, target)
+            try:
+                return original_move(source, target)
+            except AGFSClientError as exc:
+                if fault == "lost_move" and not outcomes:
+                    outcomes.append(None)
+                    raise ConnectionError("move response lost") from None
+                outcomes.append(rejection_status(exc))
+                raise
+
+        def remove(path, **kwargs):
+            result = original_remove(path, **kwargs)
+            if fault == "lost_cleanup" and path.startswith(lock_path + "-"):
+                raise AGFSClientError("cleanup response lost")
+            return result
+
+        with owner.resource_mutation_lock(uri, ctx), monkeypatch.context() as patch:
+            patch.setattr(contender_client, "mv", move)
+            patch.setattr(contender_client, "rm", remove)
+            error_type = SessionMutationBusyError if fault == "none" else AGFSWriteCompletionUnconfirmedError
+            with pytest.raises(error_type):
+                with contender.session_recovery_lock(uri, ctx, timeout_seconds=.3):
+                    pytest.fail("contender acquired the held lock")
+            assert 409 in outcomes
+
+        with contender.session_recovery_lock(uri, ctx) as lease:
+            lease.ensure_owned()
+
+
+@pytest.mark.parametrize(("operation", "failure"), [
+    ("create", "rejected"), ("create", "cleanup_lost"), ("create", "response_lost"),
+    ("update", "rejected"), ("update", "cleanup_lost"), ("update", "lock_release_lost"),
+    ("update", "response_lost"), ("delete", "rejected"), ("delete", "response_lost"),
+])
+def test_ordinary_node_mutation_failure_confirmation(native_agfs, monkeypatch, operation, failure):
+    from dataclasses import replace
+
+    from pyagfs.exceptions import AGFSClientError
+
+    from core.errors import ConcurrentModificationError, NodeNotFoundError
+    from fs.agfs_adapter.agfs_context_fs import AGFSWriteCompletionUnconfirmedError
+
+    address, _, _ = native_agfs
+    ctx = RequestContext("acme", "alice", "main", "session", "mutation-test")
+    uri = "ctx://acme/agents/main/skills/imported/demo"
+    original = ContextNode(uri, "SKILL", "skill", 0, "agent:main",
+                           "Demo", "Demo", "# Original", {"_expected_version": 0})
+    client = AGFSClient(address)
+    with client.session:
+        client.session.trust_env = False
+        fs = AGFSContextFS(client, mount_prefix="/local")
+        target = fs._uri_to_agfs_path(uri)
+        existing = operation == "update" or (operation, failure) in {
+            ("create", "rejected"), ("create", "cleanup_lost"), ("delete", "response_lost"),
+        }
+        if existing:
+            fs.write_node(original, ctx)
+
+        expected_version = 0
+        if operation == "update":
+            expected_version = fs.read_node(uri, ctx).metadata["version"]
+            if failure != "response_lost":
+                expected_version += 1
+        incoming = replace(original, content="# Replacement", metadata={"_expected_version": expected_version})
+        publication_path = target + fs.FILE_META if operation == "update" else target.rstrip("/")
+        move, remove = client.mv, client.rm
+
+        def lose_move(source, destination):
+            result = move(source, destination)
+            if destination == publication_path:
+                raise AGFSClientError("publication response lost")
+            return result
+
+        def lose_remove(path, **kwargs):
+            try:
+                return remove(path, **kwargs)
+            finally:
+                lost = (
+                    (operation == "delete" and path.rstrip("/") == target.rstrip("/"))
+                    or (failure == "cleanup_lost" and (".demo.create-" in path or ".meta.update-" in path))
+                    or (failure == "lock_release_lost" and path.endswith(".demo.update-lock"))
+                )
+                if lost:
+                    raise AGFSClientError("removal response lost") from None
+
+        if failure in {"cleanup_lost", "lock_release_lost"} or (operation, failure) == ("delete", "response_lost"):
+            monkeypatch.setattr(client, "rm", lose_remove)
+        elif failure == "response_lost":
+            monkeypatch.setattr(client, "mv", lose_move)
+
+        if failure == "rejected":
+            error_type = NodeNotFoundError if operation == "delete" else ConcurrentModificationError
+        elif failure == "response_lost":
+            error_type = AGFSClientError
+        else:
+            error_type = AGFSWriteCompletionUnconfirmedError
+        with pytest.raises(error_type):
+            if operation == "delete":
+                fs.delete_node(uri, ctx)
+            else:
+                fs.write_node(incoming, ctx)
+
+        if operation == "delete":
+            assert not fs.exists(uri, ctx)
+        else:
+            node = fs.read_node(uri, ctx)
+            assert node.content == ("# Replacement" if failure == "response_lost" else "# Original")
+
+
+@pytest.mark.parametrize("operation", ["create", "update", "delete", "durable_write"])
+def test_identity_lock_lost_release_keeps_result_unconfirmed(native_agfs, monkeypatch, operation):
+    from dataclasses import replace
+
+    from pyagfs.exceptions import AGFSClientError
+
+    from commit.write_receipts import WriteOutcomeUnknownError
+    from core.errors import ConcurrentModificationError, NodeNotFoundError
+    from fs.agfs_adapter.agfs_context_fs import AGFSWriteCompletionUnconfirmedError
+    from service.api import MemoryWriteAPI
+    from tests.unit.commit.test_memory_identity import memory
+    from tests.unit.server.test_extraction_batch_recovery import NoModel
+
+    address, _, _ = native_agfs
+    directory = "ctx://acme/users/alice/memories/preferences"
+    ctx = RequestContext("acme", "alice", "main", "session", "lock-test")
+    uri = directory + "/demo"
+    node = ContextNode(uri, "MEMORY", "preference", 0, "user:alice", "Demo", "Demo",
+                       "Original", {"_expected_version": 0})
+    client = AGFSClient(address)
+    with client.session:
+        client.session.trust_env = False
+        fs = AGFSContextFS(client, mount_prefix="/local")
+        if operation in {"create", "update"}:
+            fs.write_node(node, ctx)
+        remove = client.rm
+        lost = []
+
+        def lose_lock_release(path, **kwargs):
+            result = remove(path, **kwargs)
+            if path.endswith(".preferences.resource-mutation-lock"):
+                lost.append(path)
+                raise AGFSClientError("identity lock release response lost")
+            return result
+
+        monkeypatch.setattr(client, "rm", lose_lock_release)
+        if operation == "durable_write":
+            writer = MemoryWriteAPI(fs, NoModel(), directory_summary_enabled=False)
+            candidate = replace(memory("demo", category="preference"), write_operation_id="durable-op")
+            with pytest.raises(WriteOutcomeUnknownError) as caught:
+                writer.write_memory(candidate, ctx)
+            assert isinstance(caught.value.__cause__, AGFSWriteCompletionUnconfirmedError)
+        else:
+            with pytest.raises(AGFSWriteCompletionUnconfirmedError) as caught:
+                if operation == "delete":
+                    fs.delete_node(uri, ctx)
+                else:
+                    expected = 0 if operation == "create" else 99
+                    with fs.memory_identity_lock(directory, ctx):
+                        fs.write_node(replace(node, metadata={"_expected_version": expected}), ctx)
+            cause = NodeNotFoundError if operation == "delete" else ConcurrentModificationError
+            assert isinstance(caught.value.__cause__, cause)
+        assert len(lost) == 1
+
+
+@pytest.mark.parametrize("fault", ["publication_and_release", "release_owner_read"])
+def test_durable_update_cannot_confirm_unacknowledged_lock_release(native_agfs, monkeypatch, fault):
+    from pyagfs.exceptions import AGFSClientError
+
+    from commit.write_receipts import WriteOutcomeUnknownError
+    from fs.agfs_adapter.agfs_context_fs import AGFSWriteCompletionUnconfirmedError
+    from service.api import MemoryWriteAPI
+    from tests.unit.commit.test_memory_identity import memory
+    from tests.unit.server.test_extraction_batch_recovery import NoModel
+
+    address, _, _ = native_agfs
+    ctx = RequestContext("acme", "alice", "main", "session", "lock-test")
+    client = AGFSClient(address)
+    with client.session:
+        client.session.trust_env = False
+        fs = AGFSContextFS(client, mount_prefix="/local")
+        writer = MemoryWriteAPI(fs, NoModel(), directory_summary_enabled=False)
+        uri = writer.write_memory(memory("demo", category="preference", content="Likes milk."), ctx)["target_uri"]
+        version = fs.read_node(uri, ctx).metadata["version"]
+        update = memory("demo", category="preference", content="Also likes coffee.", target_uri=uri,
+                        expected_version=version, write_operation_id="durable-update")
+        meta_path = fs._uri_to_agfs_path(uri) + fs.FILE_META
+        move, remove, read = client.mv, client.rm, client.read
+        published = False
+        lost = []
+
+        def lose_publication(source, destination):
+            nonlocal published
+            result = move(source, destination)
+            if destination == meta_path and ".meta.update-" in source:
+                published = True
+                if fault == "publication_and_release":
+                    lost.append("publication")
+                    raise AGFSClientError("publication response lost")
+            return result
+
+        def lose_release(path, **kwargs):
+            result = remove(path, **kwargs)
+            if path.endswith(".update-lock"):
+                lost.append("release")
+                raise AGFSClientError("update lock release response lost")
+            return result
+
+        def lose_owner_read(path, **kwargs):
+            if published and not lost and path.endswith(".update-lock/transaction.json"):
+                lost.append("owner_read")
+                raise AGFSClientError("update lock owner read response lost")
+            return read(path, **kwargs)
+
+        monkeypatch.setattr(client, "mv", lose_publication)
+        if fault == "release_owner_read":
+            monkeypatch.setattr(client, "read", lose_owner_read)
+        else:
+            monkeypatch.setattr(client, "rm", lose_release)
+        with pytest.raises(WriteOutcomeUnknownError) as caught:
+            writer.write_memory(update, ctx)
+
+        assert lost == (["owner_read"] if fault == "release_owner_read" else ["publication", "release"])
+        unconfirmed = caught.value.__cause__
+        assert isinstance(unconfirmed, AGFSWriteCompletionUnconfirmedError)
+        expected_message = "update lock owner read response lost" if fault == "release_owner_read" else "publication response lost"
+        assert str(unconfirmed.__cause__) == expected_message
+        assert fs.read_node(uri, ctx).metadata["version"] == version + 1
+
+
+@pytest.mark.parametrize("staging_name", [".meta.update-", ".update-lock-"])
+def test_malformed_cleanup_response_keeps_durable_update_unconfirmed(native_agfs, monkeypatch, staging_name):
+    from commit.write_receipts import WriteOutcomeUnknownError
+    from fs.agfs_adapter.agfs_context_fs import AGFSWriteCompletionUnconfirmedError
+    from service.api import MemoryWriteAPI
+    from tests.unit.commit.test_memory_identity import memory
+    from tests.unit.server.test_extraction_batch_recovery import NoModel
+
+    address, _, _ = native_agfs
+    client, fs, ctx = _runtime(address, "cleanup-gateway")
+    with client.session:
+        writer = MemoryWriteAPI(fs, NoModel(), directory_summary_enabled=False)
+        uri = writer.write_memory(memory("demo", category="preference", content="Likes milk."), ctx)["target_uri"]
+        version = fs.read_node(uri, ctx).metadata["version"]
+        update = memory("demo", category="preference", content="Also likes coffee.", target_uri=uri,
+                        expected_version=version, write_operation_id="durable-update")
+        delete = client.session.delete
+        responses = []
+
+        def gateway_delete(url, **kwargs):
+            path = kwargs.get("params", {}).get("path", "")
+            response = delete(url, **kwargs)
+            if staging_name in path:
+                responses.append("unconfirmed staging cleanup")
+                # pyagfs expects a JSON object and raises AttributeError for this gateway response.
+                response.status_code = 502
+                response._content = b'["gateway unavailable"]'
+            elif path.endswith(".update-lock"):
+                responses.append(response.status_code)
+            return response
+
+        monkeypatch.setattr(client.session, "delete", gateway_delete)
+        with pytest.raises(WriteOutcomeUnknownError) as caught:
+            writer.write_memory(update, ctx)
+
+        assert responses == ["unconfirmed staging cleanup", 200]
+        unconfirmed = caught.value.__cause__
+        assert isinstance(unconfirmed, AGFSWriteCompletionUnconfirmedError)
+        assert isinstance(unconfirmed.__cause__, AttributeError)
+        assert fs.read_node(uri, ctx).metadata["version"] == version + 1
+
+
+@pytest.mark.parametrize("entrypoint", ["http", "mcp"])
+@pytest.mark.parametrize("stage", ["acquire", "final_ownership_check", "final_ownership_read", "release"])
+def test_session_lock_uncertainty_reports_acknowledged_write(native_agfs, monkeypatch, entrypoint, stage):
+    from threading import get_ident
+
+    from pyagfs.exceptions import AGFSClientError
+
+    import server.app as app_module
+    from core.write_contract import OUTCOMES_KEY
+    from fs.agfs_adapter.agfs_context_fs import _ResourceMutationLease
+    from server.mcp_tools import write_memory
+    from tests.unit.server.test_extraction_batch_recovery import setup_service
+
+    address, _, _ = native_agfs
+    client, fs, ctx = _runtime(address, "write-receipt")
+    with client.session:
+        service, _, manager = setup_service(fs, ctx)
+        manager._get_context_fs = lambda: fs
+        service._cfg.after_turn_threshold = 100000
+        monkeypatch.setattr(service, "_flush_session_tool_usage_async", lambda *args: None)
+        monkeypatch.setattr(app_module, "_get_service", lambda: service)
+        monkeypatch.setattr(app_module, "_build_authenticated_context", lambda params: ctx)
+        remove = client.rm
+        mkdir = client.mkdir
+        save = manager.save_session_state
+        read = client.read
+        acknowledged = False
+        request_thread = get_ident()
+        ensure_owned = _ResourceMutationLease.ensure_owned
+        checking_final_owner = False
+        released = []
+        lost = []
+
+        def record_acknowledgement(session_id, request_ctx):
+            nonlocal acknowledged
+            saved = save(session_id, request_ctx)
+            outcomes = manager.get_or_create(session_id, request_ctx).runtime_extensions.get(OUTCOMES_KEY, {})
+            if saved and not acknowledged and "probe" in outcomes.get("entries", {}):
+                acknowledged = True
+                if stage == "final_ownership_check":
+                    lease, _ = fs.active_session_recovery()
+                    lease._lost.set()
+                    lost.append("final ownership check")
+            return saved
+
+        def ensure_final_owner(lease):
+            nonlocal checking_final_owner
+            if (get_ident() != request_thread or not acknowledged or lost
+                    or lease._fs is not fs or not lease.lock_path.endswith(".state.json.resource-mutation-lock")):
+                return ensure_owned(lease)
+            checking_final_owner = True
+            try:
+                return ensure_owned(lease)
+            finally:
+                checking_final_owner = False
+                assert lost == [lease.lock_path + "/transaction.json"]
+
+        def lose_final_read(path, **kwargs):
+            if checking_final_owner and get_ident() == request_thread and not lost:
+                lost.append(path)
+                raise AGFSClientError("ownership read response lost")
+            return read(path, **kwargs)
+
+        def lose_candidate_creation(path):
+            result = mkdir(path)
+            if ".state.json.resource-mutation-lock-" in path:
+                lost.append(path)
+                raise AGFSClientError("session lock staging response lost")
+            return result
+
+        def lose_release(path, **kwargs):
+            result = remove(path, **kwargs)
+            if path.endswith(".state.json.resource-mutation-lock"):
+                released.append(path)
+                if stage == "release":
+                    lost.append(path)
+                    raise AGFSClientError("session lock release response lost")
+            return result
+
+        if stage == "acquire":
+            monkeypatch.setattr(client, "mkdir", lose_candidate_creation)
+        elif stage in {"final_ownership_check", "final_ownership_read"}:
+            monkeypatch.setattr(manager, "save_session_state", record_acknowledgement)
+            if stage == "final_ownership_read":
+                monkeypatch.setattr(_ResourceMutationLease, "ensure_owned", ensure_final_owner)
+                monkeypatch.setattr(client, "read", lose_final_read)
+                monkeypatch.setattr(client, "rm", lose_release)
+        else:
+            monkeypatch.setattr(client, "rm", lose_release)
+        http = app_module.app.test_client()
+        if entrypoint == "http":
+            response = http.post("/api/v1/after_turn", json={
+                "sessionId": ctx.session_id, "clientRequestId": "probe", "wait": True,
+                "messages": [{"id": "m1", "role": "user", "content": "The request was buffered."}],
+            })
+            assert response.status_code == 409
+            receipt = response.json
+        else:
+            receipt = write_memory(service, text="The request was buffered.", session_id=ctx.session_id,
+                                   client_request_id="probe", wait=True, request_context=ctx)
+        assert lost
+        if stage == "final_ownership_read":
+            assert len(lost) == len(released) == 1
+        observed = http.get(f"/api/v1/sessions/{ctx.session_id}/write-requests/probe")
+        accepted = stage != "acquire"
+        assert observed.json["request_status"] == ("ACCEPTED" if accepted else "UNKNOWN")
+        assert receipt["request_status"] == "NEEDS_CONFIRMATION"
+        assert receipt["accepted"] is observed.json["accepted"] is accepted
+        assert receipt["source_status"] == observed.json["source_status"]
+        assert receipt["retryable"] is False and receipt["retry_action"] == "manual_review"
+        assert receipt["error_detail"]["code"] == "WRITE_CONFIRMATION_REQUIRED"

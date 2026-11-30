@@ -149,6 +149,27 @@ def publish_staged_file(client, staged, target, payload=None):
             pass  # Publication succeeded; the unlisted staging file is safe to leave.
 
 
+class NativeAGFSHTTPError(AGFSHTTPError):
+    """A completed filesystem rejection from the synchronous native client."""
+
+
+def rejection_status(exc):
+    """Return a confirmed filesystem rejection status for one AGFS request."""
+    from requests.exceptions import HTTPError
+
+    if isinstance(exc, NativeAGFSHTTPError):
+        return exc.status_code
+    cause = exc.__context__ if isinstance(exc, AGFSClientError) else exc
+    if isinstance(cause, HTTPError) and cause.response is not None and not cause.response.history:
+        if cause.response.status_code in {403, 404, 409}:
+            return cause.response.status_code
+    return None
+
+
+def confirmed_rejection(exc):
+    return rejection_status(exc) is not None
+
+
 class NativeAGFSClient:
 
     def __init__(self, library_path, config_path):
@@ -283,11 +304,11 @@ class NativeAGFSClient:
         message = self._string(self.lib.AGFS_GetLastError(error_id))
         lower = message.lower()
         if "not found" in lower or "no such file" in lower:
-            raise AGFSHTTPError(message, status_code=404)
+            raise NativeAGFSHTTPError(message, status_code=404)
         if "already exists" in lower or "file exists" in lower:
-            raise AGFSHTTPError(message, status_code=409)
+            raise NativeAGFSHTTPError(message, status_code=409)
         if "permission denied" in lower or "access denied" in lower:
-            raise AGFSHTTPError(message, status_code=403)
+            raise NativeAGFSHTTPError(message, status_code=403)
         raise AGFSClientError(message)
 
     def _json(self, method, *args):
