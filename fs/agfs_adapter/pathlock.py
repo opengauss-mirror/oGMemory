@@ -26,10 +26,12 @@ class CachePathLocks:
         self.pid = os.getpid()
         self.lease_ms = self.execute("probe")["lease_ms"]
 
-    def execute(self, op, scope="", path="", owner=""):
+    def execute(self, op, scope="", path="", owner="", mount_prefix=None):
         if os.getpid() != self.pid:
             raise RuntimeError("cache pathlock client cannot be reused after fork")
         request = {"op": op, "scope": scope, "path": path, "owner": owner}
+        if mount_prefix is not None:
+            request["mount_prefix"] = mount_prefix
         result = self._request(request)
         return self._validate(result, op, owner)
 
@@ -89,13 +91,13 @@ class CachePathLocks:
             raise RuntimeError("invalid retired cache pathlock owners")
         return result
 
-    def refresh_many(self, scope, leases, *, deadline=None):
+    def refresh_many(self, scope, leases, *, deadline=None, mount_prefix=None):
         timeout_ms = None
         if deadline is not None:
             timeout_ms = min(300000, math.floor((deadline - time.monotonic()) * 1000))
             if timeout_ms < 1:
                 raise TimeoutError("cache pathlock renewal deadline expired")
-        request = refresh_request(scope, leases, timeout_ms)
+        request = refresh_request(scope, leases, timeout_ms, mount_prefix)
         result = self._request(request) if deadline is None else self._request(request, deadline=deadline)
         if (not isinstance(result, dict)
                 or result.get("contract") != "ogmemory.pathlock.refresh_batch.v1"
@@ -115,6 +117,7 @@ class CachePathLocks:
         if not math.isfinite(timeout_seconds) or timeout_seconds < 0:
             raise ValueError("pathlock timeout must be finite and nonnegative")
         node = fs._uri_to_agfs_path(uri)
+        mount_prefix = fs._mount_prefix
         canonical = fs._resource_mutation_lock_path(node)
         owner = uuid.uuid4().hex
         staging = canonical + "-" + owner
@@ -125,7 +128,7 @@ class CachePathLocks:
 
         def owned():
             return (
-                self.execute("owned", ctx.account_id, node.rstrip("/"), owner)["status"]
+                self.execute("owned", ctx.account_id, node.rstrip("/"), owner, mount_prefix)["status"]
                 == "acquired"
             )
 
@@ -139,7 +142,7 @@ class CachePathLocks:
         try:
             while True:
                 attempted_at = time.monotonic()
-                result = self.execute("acquire", ctx.account_id, node.rstrip("/"), owner)
+                result = self.execute("acquire", ctx.account_id, node.rstrip("/"), owner, mount_prefix)
                 if result["status"] == "pending":
                     break
                 if result["status"] != "conflict":
@@ -149,7 +152,7 @@ class CachePathLocks:
                 time.sleep(min(0.05, max(0, deadline - time.monotonic())))
             renewal = pathlock_renewal.renewals.add(
                 self, ctx.account_id, node.rstrip("/"), owner, lost,
-                expires_at=attempted_at + self.lease_ms / 1000,
+                expires_at=attempted_at + self.lease_ms / 1000, mount_prefix=mount_prefix,
             )
             # Revoke token-bound publication sources before making the lease
             # usable. A crashed recovery leaves its retired chain for the next
@@ -161,7 +164,7 @@ class CachePathLocks:
             if lost.is_set():
                 raise RuntimeError("cache pathlock lost during recovery")
             if (
-                self.execute("activate", ctx.account_id, node.rstrip("/"), owner)["status"]
+                self.execute("activate", ctx.account_id, node.rstrip("/"), owner, mount_prefix)["status"]
                 != "acquired"
             ):
                 raise RuntimeError("cache pathlock expired during recovery")
@@ -186,7 +189,7 @@ class CachePathLocks:
             try:
                 remove_source(staging, recursive=True)
                 if active:
-                    self.execute("release", ctx.account_id, node.rstrip("/"), owner)
+                    self.execute("release", ctx.account_id, node.rstrip("/"), owner, mount_prefix)
             except Exception:
                 # Finalization cannot undo committed work or replace its error.
                 # Retain the record for expiry/recovery if cleanup did not finish.

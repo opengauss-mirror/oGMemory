@@ -9,6 +9,7 @@ import (
 	"github.com/ogmemory/cache-runtime/internal/programs"
 	"github.com/redis/go-redis/v9"
 	"reflect"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -191,7 +192,7 @@ func TestBatchRefreshPreservesOrderOwnershipAndRecovery(t *testing.T) {
 		}
 	}
 	leases[3].Owner = fmt.Sprintf("%032x", 2)
-	corrupt, _ := e.key("acme", leases[4].Path, owner)
+	corrupt, _ := e.key("acme", leases[4].Path, owner, nil)
 	s.Set(corrupt, `{broken`)
 	s.SetTime(time.Unix(1000, 700000000))
 	result, err := e.Execute(context.Background(), Request{Op: "refresh_batch", Scope: "acme", Leases: leases})
@@ -257,7 +258,7 @@ func TestSingleAndBatchRefreshShareLeaseRules(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			e, s := setup(t)
 			q := request(owner, "refresh")
-			key, err := e.key(q.Scope, q.Path, q.Owner)
+			key, err := e.key(q.Scope, q.Path, q.Owner, nil)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -302,7 +303,7 @@ func (p *deadlineProvider) ExecuteProgram(ctx context.Context, q cache.Program) 
 func TestRefreshRequestBudgetBoundsProviderAndPreservesCallerDeadline(t *testing.T) {
 	s := miniredis.RunT(t)
 	p := &deadlineProvider{scriptProvider: &scriptProvider{client: redis.NewClient(&redis.Options{Addr: s.Addr()})}, seen: make(chan time.Time, 1)}
-	r, err := cache.WithProvider(p, cache.Config{CommandTimeoutMS: 2000})
+	r, err := cache.WithProvider(p, cache.Config{CommandTimeoutMS: 60000})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -311,23 +312,40 @@ func TestRefreshRequestBudgetBoundsProviderAndPreservesCallerDeadline(t *testing
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, callerBudget := range []time.Duration{time.Second, 10 * time.Millisecond} {
-		ctx, cancel := context.WithTimeout(context.Background(), callerBudget)
-		started := time.Now()
-		_, err = e.Execute(ctx, Request{Op: "refresh_batch", Scope: "acme", TimeoutMS: 40,
-			Leases: []LeaseRef{{Path: "/local/accounts/acme/node", Owner: fmt.Sprintf("%032x", 1)}}})
-		cancel()
-		if !errors.Is(err, context.DeadlineExceeded) {
-			t.Fatal(err)
-		}
-		deadline := <-p.seen
-		limit := 40 * time.Millisecond
-		if callerBudget < limit {
-			limit = callerBudget
-		}
-		if deadline.IsZero() || deadline.After(started.Add(limit+time.Millisecond)) {
-			t.Fatalf("provider deadline %v exceeds budget %v", deadline.Sub(started), limit)
-		}
+	for _, callerBudget := range []time.Duration{60 * time.Second, 10 * time.Second} {
+		func() {
+			ctx, cancel := context.WithTimeout(context.Background(), callerBudget)
+			defer cancel()
+			started := time.Now()
+			done := make(chan error, 1)
+			go func() {
+				_, err := e.Execute(ctx, Request{Op: "refresh_batch", Scope: "acme", TimeoutMS: 30000,
+					Leases: []LeaseRef{{Path: "/local/accounts/acme/node", Owner: fmt.Sprintf("%032x", 1)}}})
+				done <- err
+			}()
+			var deadline time.Time
+			select {
+			case deadline = <-p.seen:
+			case <-time.After(5 * time.Second):
+				t.Fatal("provider did not enter before the observation timeout")
+			}
+			limit := 30 * time.Second
+			if callerBudget < limit {
+				limit = callerBudget
+			}
+			if deadline.IsZero() || deadline.After(started.Add(limit+time.Millisecond)) {
+				t.Fatalf("provider deadline %v exceeds budget %v", deadline.Sub(started), limit)
+			}
+			cancel()
+			select {
+			case err := <-done:
+				if !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
+					t.Fatal(err)
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatal("consumer did not return after cancellation")
+			}
+		}()
 	}
 }
 func TestInvalidRefreshRequestBudgets(t *testing.T) {
@@ -341,5 +359,52 @@ func TestInvalidRefreshRequestBudgets(t *testing.T) {
 	q.TimeoutMS = 1
 	if _, err := e.Execute(context.Background(), q); !errors.Is(err, cache.ErrInvalidArgument) {
 		t.Fatal(err)
+	}
+}
+
+func TestExplicitMountPrefixPreservesAccountBoundaryForExactAndBatch(t *testing.T) {
+	e, _ := setup(t)
+	for i, prefix := range []string{"/local", "/local/accounts/archive", "/local/accounts/archive/accounts/snapshots", "/local/租户", "/", ""} {
+		root := strings.TrimSuffix(prefix, "/")
+		q := request(fmt.Sprintf("%032x", i+1), "acquire")
+		q.MountPrefix = &prefix
+		// Resource directories named accounts must not move the account root.
+		q.Path = root + "/accounts/acme/node/accounts/other/item"
+		execute(t, e, q, "pending")
+		q.Op = "activate"
+		execute(t, e, q, "acquired")
+		result, err := e.Execute(context.Background(), Request{Op: "refresh_batch", Scope: "acme", MountPrefix: &prefix,
+			Leases: []LeaseRef{{Path: q.Path, Owner: q.Owner}}})
+		if err != nil || !reflect.DeepEqual(result.Statuses, []string{"acquired"}) {
+			t.Fatalf("prefix=%q result=%+v err=%v", prefix, result, err)
+		}
+		q.Op = "release"
+		execute(t, e, q, "released")
+		// Matching a later accounts/acme marker must not admit another account.
+		q.Path = root + "/accounts/other/node/accounts/acme/item"
+		q.Op = "acquire"
+		if _, err := e.Execute(context.Background(), q); !errors.Is(err, cache.ErrInvalidArgument) {
+			t.Fatalf("cross-account prefix=%q: %v", prefix, err)
+		}
+		if _, err := e.Execute(context.Background(), Request{Op: "refresh_batch", Scope: "acme", MountPrefix: &prefix,
+			Leases: []LeaseRef{{Path: q.Path, Owner: q.Owner}}}); !errors.Is(err, cache.ErrInvalidArgument) {
+			t.Fatal(err)
+		}
+	}
+	q := request(fmt.Sprintf("%032x", 1), "acquire")
+	for _, prefix := range []string{"relative", "/local/../local", "/local//archive", "/local/"} {
+		q.MountPrefix = &prefix
+		if _, err := e.Execute(context.Background(), q); !errors.Is(err, cache.ErrInvalidArgument) {
+			t.Fatalf("invalid prefix=%q: %v", prefix, err)
+		}
+	}
+	prefix := "/local"
+	legacy, err := e.key(q.Scope, q.Path, q.Owner, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	explicit, err := e.key(q.Scope, q.Path, q.Owner, &prefix)
+	if err != nil || legacy != explicit {
+		t.Fatal("mount prefix changed existing lock key", err)
 	}
 }

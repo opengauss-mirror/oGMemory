@@ -36,11 +36,13 @@ Redis 首版仅支持 standalone。启动时校验 `maxmemory-policy=noeviction`
 
 公共 Runtime 新增可选的版本化原子程序调用，KV-only Provider 不受影响。调用只包含程序 ID、keys 和 args，RedisProvider 在内部按 ID 选择固定脚本，未知 ID 返回不支持；DynamicProvider 也只按 ID 分派，v1 ABI 的 source 槽位保留且传入 `{NULL, 0}`，未知 ID 返回 `UNSUPPORTED_OPERATION`，结构布局不变。Go consumer、Provider 注册和 Lua 响应的程序 ID 共用 provider 无关的契约常量。单条与批量续租共用记录校验、存活 owner 判断和续租转换，保持各自错误返回方式。`ogmemory.pathlock.exact.v1` 支持 probe、acquire、activate、owned、refresh、release，结果包含固定 contract、status 和 lease_ms。这里只提供当前业务需要的 exact 互斥，不开放 Tree 或跨路径批量锁。
 
+Python 从当前 AGFSContextFS 显式携带 `mount_prefix`，exact 与批量续租按该前缀后的 `/accounts/{scope}/` 校验账号根，不从路径中猜测第一个或最后一个 `accounts` 目录。不同前缀的租约分别组批，字段计入请求字节预算。未携带字段的原调用保持既有解析规则；锁 key 仍按完整物理路径计算。该字段描述调用方文件系统布局，不替代应用层访问控制。
+
 锁 key 独立于 CacheFS 的 key/epoch。记录包含 owner、服务端时间计算的到期点、active 和待清理的 retired owner。Redis Lua 原子执行所有状态转换；失败或超时表示所有权未确认，不能解释为冲突、空锁或成功，也不自动退回文件锁。
 
 1. acquire 预留一个 pending 租约；其他 owner 在到期前只能得到 conflict。`timeout_seconds=0` 仍立即尝试一次，空闲时获取、冲突时抛 `TimeoutError`，保留 Outbox 非阻塞 claim 的原语义；负数和非有限超时拒绝执行。
 2. 接管过期 owner 时，先清除它的 token 绑定发布源和暂存目录，再 activate。pending 预留成功即注册续租，长时间清理不会因没有保活而自行过期；pending 续租保持未激活状态及 retired 链。清理或续租失败禁止进入业务代码。恢复者再次崩溃时，下一任仍继承恢复依据。
-3. pending 与活动租约每约三分之一租期续租；续租和提交前检查均校验 owner，失败即停止受保护操作。每个进程对每个 AGFS authority 使用一个共享调度线程，按 account 与租期分组；同一 authority 的不同客户端可合并请求。每个 authority 最多并行 4 个在途批次，慢 account 或拆分批次不会串行阻塞其他到期批次；不建立无界任务队列。容量耗尽时未派发租约仍按本地有效期失效，不能保证故障或过载时保有全部锁。
+3. pending 与活动租约按每次派发开始时间加三分之一租期安排下次续租，成功响应的处理耗时不累加到周期中；续租和提交前检查均校验 owner，失败即停止受保护操作。每个进程对每个 AGFS authority 使用一个共享调度线程，按 account 与租期分组；同一 authority 的不同客户端可合并请求。每个 authority 最多并行 4 个在途批次，慢 account 或拆分批次不会串行阻塞其他到期批次；不建立无界任务队列。容量耗尽时未派发租约仍按本地有效期失效，不能保证故障或过载时保有全部锁。
 4. 释放前注销续租并等待已在途的续租结束，清除本 owner 暂存目录，再按 owner 原子释放。旧 owner 不能续租或删除新 owner 的锁。清理失败时不释放记录，由过期恢复继续处理；最终清理或释放异常记录 warning，不覆盖业务异常或把已完成的业务提交改报失败。进入业务及退出业务前的所有权检查仍失败关闭，不因最终清理容错而忽略失去所有权。
 5. 记录不设置 Redis TTL：过期只失去所有权，恢复依据仍保留。恢复者崩溃后，下一任会继承整个 retired 链，清理完成后才能发布。连续未完成恢复超过 64 任时失败关闭，需要运维处理。
 

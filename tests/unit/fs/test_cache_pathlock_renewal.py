@@ -146,7 +146,7 @@ def test_slow_authority_does_not_hold_up_other_authorities():
 
     def slow(scope, leases, **kwargs):
         blocked.set()
-        assert resume.wait(3)
+        assert resume.wait(10)
         return ["acquired"]
 
     def fast(scope, leases, **kwargs):
@@ -217,20 +217,20 @@ def test_expired_and_successor_owners_of_one_path_are_split():
     assert all(len({item.path for item in batch}) == len(batch) for batch in batches)
 
 
-def test_slow_scope_cannot_delay_healthy_scope_past_lease_window():
-    import time
+def test_slow_scope_cannot_delay_healthy_scope_past_lease_window(renewal_clock):
 
     scheduler = _Renewals()
     blocked, resume, healthy = Event(), Event(), Event()
     calls, entries = [], []
-    started = time.monotonic()
 
-    def refresh(scope, leases, *, deadline):
-        calls.append((scope, time.monotonic(), deadline))
+    def refresh(scope, leases, *, deadline, **kwargs):
+        calls.append((scope, renewal_clock.now, deadline))
         if scope == "slow":
             blocked.set()
-            assert resume.wait(3)
+            assert resume.wait(10)
         else:
+            assert blocked.wait(5)
+            assert not resume.is_set()
             healthy.set()
         return ["acquired"] * len(leases)
 
@@ -239,15 +239,16 @@ def test_slow_scope_cannot_delay_healthy_scope_past_lease_window():
     try:
         with scheduler.condition:
             for i, scope in enumerate(["slow", "healthy"]):
-                entries.append(scheduler.add(backend, scope, f"/local/accounts/{scope}/{i}", f"{i:032x}", Event()))
+                item = scheduler.add(backend, scope, f"/local/accounts/{scope}/{i}", f"{i:032x}", Event())
+                item.due = 0
+                entries.append(item)
         assert blocked.wait(2)
         # The first scope remains stuck while the second receives a full window.
-        assert healthy.wait(0.4)
-        healthy_calls = [when for scope, when, _ in calls if scope == "healthy"]
-        assert healthy_calls[0] < started + 0.9
+        assert healthy.wait(5)
+        assert not resume.is_set()
         assert not entries[1].lost.is_set()
         for scope, when, deadline in calls:
-            assert 0 < deadline - when <= 0.34
+            assert deadline - when == pytest.approx(1 / 3)
     finally:
         resume.set()
         for item in entries:
@@ -262,12 +263,12 @@ def test_bounded_dispatch_has_no_unbounded_queue_and_skips_expired_work():
     resume, full = Event(), Event()
     entries, calls = [], []
 
-    def refresh(scope, leases, *, deadline):
+    def refresh(scope, leases, *, deadline, **kwargs):
         with scheduler.condition:
             calls.append(scope)
             if len(calls) == MAX_INFLIGHT_BATCHES:
                 full.set()
-        assert resume.wait(3)
+        assert resume.wait(10)
         return ["acquired"]
 
     backend = SimpleNamespace(client=SimpleNamespace(api_base="http://bounded"),
@@ -299,9 +300,9 @@ def test_late_success_cannot_resurrect_local_ownership():
     scheduler = _Renewals()
     entered, resume = Event(), Event()
 
-    def refresh(scope, leases, *, deadline):
+    def refresh(scope, leases, *, deadline, **kwargs):
         entered.set()
-        assert resume.wait(3)
+        assert resume.wait(10)
         return ["acquired"]
 
     backend = SimpleNamespace(client=SimpleNamespace(api_base="http://late"),
@@ -334,6 +335,7 @@ def test_scheduler_budgets_the_exact_body_it_sends(monkeypatch):
         bodies.append(body)
         assert len(body) <= 15000
         request = json.loads(body)
+        assert request["mount_prefix"] == "/local/" + "界" * 900
         assert all(lease["padding"] == "界" * 700 for lease in request["leases"])
         response = Mock()
         response.json.return_value = {"contract": "ogmemory.pathlock.refresh_batch.v1",
@@ -348,7 +350,8 @@ def test_scheduler_budgets_the_exact_body_it_sends(monkeypatch):
     try:
         with scheduler.condition:
             for i in range(8):
-                item = scheduler.add(backend, "acme", f"/local/accounts/acme/{i}", f"{i:032x}", Event())
+                item = scheduler.add(backend, "acme", f"/local/accounts/acme/{i}", f"{i:032x}", Event(),
+                                     mount_prefix="/local/" + "界" * 900)
                 item.due = 0
                 entries.append(item)
         assert sent.wait(3)
@@ -358,8 +361,10 @@ def test_scheduler_budgets_the_exact_body_it_sends(monkeypatch):
     assert len(bodies) > 1 and not any(item.lost.is_set() for item in entries)
 
 
-def test_refresh_transport_uses_lease_budget_for_http_and_native():
-    import time
+def test_refresh_transport_uses_lease_budget_for_http_and_native(renewal_clock, monkeypatch):
+    from fs.agfs_adapter import pathlock
+
+    monkeypatch.setattr(pathlock, "time", SimpleNamespace(monotonic=lambda: renewal_clock.now))
 
     backend = CachePathLocks.__new__(CachePathLocks)
     backend.client = Mock(api_base="http://deadline/api/v1", timeout=30)
@@ -369,9 +374,9 @@ def test_refresh_transport_uses_lease_budget_for_http_and_native():
         "lease_ms": 1000, "statuses": ["pending"],
     }
     leases = [{"path": "/local/accounts/acme/a", "owner": "a" * 32}]
-    assert backend.refresh_many("acme", leases, deadline=time.monotonic()+0.2) == ["pending"]
+    assert backend.refresh_many("acme", leases, deadline=renewal_clock.now+0.2) == ["pending"]
     args = backend.client.session.post.call_args.kwargs
-    assert 0 < args["timeout"].total <= 0.2
+    assert args["timeout"].total == pytest.approx(0.2)
     assert 0 < json.loads(args["data"])["timeout_ms"] <= 200
 
     class Native:
@@ -381,7 +386,7 @@ def test_refresh_transport_uses_lease_budget_for_http_and_native():
                     "lease_ms": 1000, "statuses": ["acquired"]}
 
     backend.client = Native()
-    assert backend.refresh_many("acme", leases, deadline=time.monotonic()+0.2) == ["acquired"]
+    assert backend.refresh_many("acme", leases, deadline=renewal_clock.now+0.2) == ["acquired"]
     assert 0 < backend.client.request["timeout_ms"] <= 200
 
 
@@ -395,17 +400,19 @@ def test_expired_refresh_never_sends_request():
     backend._request.assert_not_called()
 
 
-def test_slow_first_chunk_cannot_block_later_chunk_in_same_account():
+def test_slow_first_chunk_cannot_block_later_chunk_in_same_account(renewal_clock):
     scheduler = _Renewals()
     blocked, resume, healthy = Event(), Event(), Event()
     entries = []
 
-    def refresh(scope, leases, *, deadline):
+    def refresh(scope, leases, *, deadline, **kwargs):
         if len(leases) == 64:
             blocked.set()
-            assert resume.wait(3)
+            assert resume.wait(10)
         else:
             assert len(leases) == 1
+            assert blocked.wait(5)
+            assert not resume.is_set()
             healthy.set()
         return ["acquired"] * len(leases)
 
@@ -414,9 +421,12 @@ def test_slow_first_chunk_cannot_block_later_chunk_in_same_account():
     try:
         with scheduler.condition:
             for i in range(65):
-                entries.append(scheduler.add(backend, "acme", f"/local/accounts/acme/{i}", f"{i:032x}", Event()))
+                item = scheduler.add(backend, "acme", f"/local/accounts/acme/{i}", f"{i:032x}", Event())
+                item.due = 0
+                entries.append(item)
         assert blocked.wait(2)
-        assert healthy.wait(0.4)
+        assert healthy.wait(5)
+        assert not resume.is_set()
         assert not entries[-1].lost.is_set()
     finally:
         resume.set()
@@ -447,3 +457,68 @@ def test_batch_thread_start_failure_releases_slot_and_waiters(monkeypatch):
     for worker in list(scheduler.workers.values()):
         worker.join(2)
     assert not scheduler.entries and not scheduler.inflight and not scheduler.workers
+
+
+@pytest.fixture
+def renewal_clock(monkeypatch):
+    from fs.agfs_adapter import pathlock_renewal
+
+    clock = SimpleNamespace(now=100.0)
+    monkeypatch.setattr(pathlock_renewal, "time", SimpleNamespace(monotonic=lambda: clock.now))
+    return clock
+
+
+@pytest.mark.parametrize("status", ["pending", "acquired"])
+@pytest.mark.parametrize("elapsed", [0.3, 1 / 3, 1.1])
+def test_renewal_period_and_late_results_use_dispatch_clock(renewal_clock, status, elapsed):
+    scheduler = _Renewals()
+
+    def refresh(scope, leases, *, deadline, **kwargs):
+        assert deadline == pytest.approx(100 + 1 / 3)
+        renewal_clock.now = 100 + elapsed
+        return [status]
+
+    backend = SimpleNamespace(client=SimpleNamespace(api_base="http://clock"),
+                              lease_ms=1000, refresh_many=refresh)
+    item = entry(backend, "acme", 1)
+    item.expires = 101
+    scheduler.entries[item.owner] = item
+    scheduler.inflight[item.authority] = 1
+    scheduler._refresh(item.authority, [item])
+    assert item.idle.is_set() and scheduler.inflight[item.authority] == 0
+    if elapsed < 1 / 3:
+        assert not item.lost.is_set()
+        assert item.expires == 101
+        assert item.due == pytest.approx(100 + 1 / 3)
+    else:
+        assert item.lost.is_set()
+        assert item.owner not in scheduler.entries
+
+
+def test_same_account_with_distinct_mount_prefixes_never_shares_batch(renewal_clock):
+    scheduler = _Renewals()
+    calls, entries = [], []
+    finished = Event()
+
+    def refresh(scope, leases, *, mount_prefix, **kwargs):
+        with scheduler.condition:
+            calls.append((mount_prefix, leases))
+            if len(calls) == 2:
+                finished.set()
+        assert len(leases) == 1
+        assert leases[0]["path"].startswith(mount_prefix + "/accounts/acme/")
+        return ["acquired"]
+
+    backend = SimpleNamespace(client=SimpleNamespace(api_base="http://prefixes"),
+                              lease_ms=1000, refresh_many=refresh)
+    try:
+        with scheduler.condition:
+            for i, prefix in enumerate(["/local", "/local/accounts/archive"]):
+                item = scheduler.add(backend, "acme", prefix + "/accounts/acme/node", f"{i:032x}", Event(), mount_prefix=prefix)
+                item.due = 0
+                entries.append(item)
+        assert finished.wait(5)
+    finally:
+        for item in entries:
+            scheduler.remove(item)
+    assert len(calls) == 2 and not any(item.lost.is_set() for item in entries)

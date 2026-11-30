@@ -19,6 +19,7 @@ class _Renewal:
     lost: Event
     due: float
     expires: float = float("inf")
+    mount_prefix: str | None = None
     idle: Event = field(default_factory=Event)
 
     @property
@@ -27,7 +28,7 @@ class _Renewal:
 
     @property
     def group(self):
-        return self.backend.lease_ms, self.scope
+        return self.backend.lease_ms, self.scope, self.mount_prefix
 
 
 class _Renewals:
@@ -37,11 +38,11 @@ class _Renewals:
         self.workers = {}
         self.inflight = {}
 
-    def add(self, backend, scope, path, owner, lost, *, expires_at=None):
+    def add(self, backend, scope, path, owner, lost, *, expires_at=None, mount_prefix=None):
         now, ttl = time.monotonic(), backend.lease_ms / 1000
         expires = now + ttl if expires_at is None else expires_at
         entry = _Renewal(backend, scope, path, owner, lost,
-                         min(now + ttl / 3, expires - 2 * ttl / 3), expires)
+                         min(now + ttl / 3, expires - 2 * ttl / 3), expires, mount_prefix)
         entry.idle.set()
         with self.condition:
             self.entries[owner] = entry
@@ -74,7 +75,7 @@ class _Renewals:
             item = lease_request(entry)
             # Budget the actual encoder, including the largest timeout field.
             if batch and (len(batch) == 64 or entry.path in paths or
-                          len(encode_request(refresh_request(entry.scope, [*leases, item], 300000))) > 15000):
+                          len(encode_request(refresh_request(entry.scope, [*leases, item], 300000, entry.mount_prefix))) > 15000):
                 yield batch
                 batch, leases, paths = [], [], set()
             batch.append(entry)
@@ -131,7 +132,8 @@ class _Renewals:
             if deadline <= started:
                 raise TimeoutError("cache pathlock renewal deadline expired")
             statuses = batch[0].backend.refresh_many(
-                batch[0].scope, [lease_request(entry) for entry in batch], deadline=deadline,
+                batch[0].scope, [lease_request(entry) for entry in batch],
+                deadline=deadline, mount_prefix=batch[0].mount_prefix,
             )
             if len(statuses) != len(batch):
                 raise RuntimeError("invalid renewal batch length")
@@ -152,7 +154,7 @@ class _Renewals:
                 # Authority TIME occurs after request dispatch: this is a lower
                 # bound, independent of response latency or the client's clock.
                 entry.expires = started + ttl
-                entry.due = min(now + ttl / 3, entry.expires - ttl / 3)
+                entry.due = started + ttl / 3
             entry.idle.set()
         self.inflight[authority] -= 1
         self.condition.notify_all()

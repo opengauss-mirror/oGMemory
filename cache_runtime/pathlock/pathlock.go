@@ -38,12 +38,13 @@ func (c Config) Validate() error {
 }
 
 type Request struct {
-	Op        string     `json:"op"`
-	Scope     string     `json:"scope"`
-	Path      string     `json:"path"`
-	Owner     string     `json:"owner"`
-	Leases    []LeaseRef `json:"leases,omitempty"`
-	TimeoutMS int        `json:"timeout_ms,omitempty"`
+	Op          string     `json:"op"`
+	Scope       string     `json:"scope"`
+	Path        string     `json:"path"`
+	Owner       string     `json:"owner"`
+	Leases      []LeaseRef `json:"leases,omitempty"`
+	TimeoutMS   int        `json:"timeout_ms,omitempty"`
+	MountPrefix *string    `json:"mount_prefix,omitempty"`
 }
 type LeaseRef struct {
 	Path  string `json:"path"`
@@ -106,7 +107,7 @@ func (e *Engine) Execute(ctx context.Context, q Request) (Result, error) {
 	}
 	keys := []string{}
 	if q.Op != "probe" {
-		key, err := e.key(q.Scope, q.Path, q.Owner)
+		key, err := e.key(q.Scope, q.Path, q.Owner, q.MountPrefix)
 		if err != nil {
 			return result, err
 		}
@@ -135,9 +136,22 @@ func (e *Engine) Execute(ctx context.Context, q Request) (Result, error) {
 	return result, nil
 }
 
-func (e *Engine) key(scope, logicalPath, owner string) (string, error) {
+func (e *Engine) key(scope, logicalPath, owner string, mountPrefix *string) (string, error) {
 	marker := "/accounts/" + scope + "/"
 	index := strings.Index(logicalPath, "/accounts/")
+	if mountPrefix != nil {
+		prefix := *mountPrefix
+		if prefix != "" && (!strings.HasPrefix(prefix, "/") || path.Clean(prefix) != prefix) {
+			return "", cache.ErrInvalidArgument
+		}
+		// The Python filesystem owns its configured prefix. Do not infer it
+		// from directory names inside either the prefix or the resource path.
+		prefix = strings.TrimSuffix(prefix, "/")
+		if !strings.HasPrefix(logicalPath, prefix+marker) {
+			return "", cache.ErrInvalidArgument
+		}
+		index = len(prefix)
+	}
 	if scope == "" || scope == "." || scope == ".." || len(scope) > 256 || strings.ContainsAny(scope, "/\\\x00") ||
 		!ownerPattern.MatchString(owner) || len(logicalPath) > 4096 || !strings.HasPrefix(logicalPath, "/") ||
 		path.Clean(logicalPath) != logicalPath || index < 0 || !strings.HasPrefix(logicalPath[index:], marker) {
@@ -158,7 +172,7 @@ func (e *Engine) refreshBatch(ctx context.Context, q Request, probe bool) (Resul
 	args := []string{strconv.Itoa(e.config.LeaseMS)}
 	seen := make(map[string]bool)
 	for _, lease := range q.Leases {
-		key, err := e.key(q.Scope, lease.Path, lease.Owner)
+		key, err := e.key(q.Scope, lease.Path, lease.Owner, q.MountPrefix)
 		if err != nil {
 			return Result{}, err
 		}

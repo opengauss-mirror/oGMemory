@@ -536,3 +536,35 @@ def test_stalled_account_does_not_expire_healthy_account_on_same_authority(stack
                     assert backend.execute("acquire", "bravo", healthy.node_path.rstrip("/"), uuid.uuid4().hex)["status"] == "conflict"
             finally:
                 resume.set()
+
+
+@pytest.mark.parametrize("transport", ["http", "native"])
+@pytest.mark.parametrize("prefix", ["/local/accounts/archive", "/local/accounts/acme/accounts/snapshots", "/local/租户"])
+def test_custom_mount_prefix_carries_account_root_through_lock_lifecycle(stack, transport, prefix, monkeypatch):
+    from threading import Event
+
+    client, _ = _connect(stack[transport])
+    fs = AGFSContextFS(client, mount_prefix=prefix)
+    backend = client._pathlock_backend
+    ctx = RequestContext("acme", "alice", "agent", "session", "trace")
+    uri = "ctx://acme/resources/" + uuid.uuid4().hex
+    renewed = Event()
+    refresh = backend.refresh_many
+
+    def observed(scope, leases, **kwargs):
+        assert kwargs["mount_prefix"] == prefix
+        statuses = refresh(scope, leases, **kwargs)
+        if statuses == ["acquired"]:
+            renewed.set()
+        return statuses
+
+    monkeypatch.setattr(backend, "refresh_many", observed)
+    with fs.resource_mutation_lock(uri, ctx, timeout_seconds=0) as lease:
+        assert renewed.wait(5)
+        lease.ensure_owned()
+        assert backend.execute("acquire", "acme", lease.node_path.rstrip("/"), uuid.uuid4().hex, prefix)["status"] == "conflict"
+        with pytest.raises(Exception):
+            backend.execute("acquire", "other", lease.node_path.rstrip("/"), uuid.uuid4().hex, prefix)
+    # Successful re-entry also exercises release with the same explicit prefix.
+    with fs.resource_mutation_lock(uri, ctx, timeout_seconds=0) as lease:
+        lease.ensure_owned()

@@ -67,6 +67,7 @@ def test_recovery_cleanup_failure_never_activates_new_owner():
             raise AGFSClientError("permission denied")
 
     fs = SimpleNamespace(
+        _mount_prefix="/local",
         _uri_to_agfs_path=lambda _: "/local/accounts/acme/node/",
         _resource_mutation_lock_path=lambda _: "/local/accounts/acme/.node.resource-mutation-lock",
         _revoke_resource_mutation_sources=lambda *_: remove("old-publication"),
@@ -91,6 +92,7 @@ def lease_stack():
                 "refresh": "acquired", "release": "released"}
     backend.execute = Mock(side_effect=lambda op, *args: {"status": statuses[op]})
     fs = SimpleNamespace(
+        _mount_prefix="/local",
         _uri_to_agfs_path=lambda _: "/local/accounts/acme/node/",
         _resource_mutation_lock_path=lambda _: "/local/accounts/acme/.node.resource-mutation-lock",
         _revoke_resource_mutation_sources=Mock(),
@@ -258,6 +260,7 @@ def test_publication_revocation_removes_only_owner_sources():
     node, owner = "/local/accounts/acme/node/", "a" * 32
     removed = []
     fs = SimpleNamespace(
+        _mount_prefix="/local",
         _resource_mutation_publish_paths=lambda *args: AGFSContextFS._resource_mutation_publish_paths(fs, *args),
         DIR_OUTBOX=".outbox", _is_not_found_error=lambda exc: "not found" in str(exc),
     )
