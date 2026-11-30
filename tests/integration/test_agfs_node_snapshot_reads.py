@@ -657,16 +657,19 @@ def test_malformed_cleanup_response_keeps_durable_update_unconfirmed(native_agfs
             writer.write_memory(update, ctx)
 
         assert responses == ["unconfirmed staging cleanup", 200]
-        assert isinstance(caught.value.__cause__, AGFSWriteCompletionUnconfirmedError)
+        unconfirmed = caught.value.__cause__
+        assert isinstance(unconfirmed, AGFSWriteCompletionUnconfirmedError)
+        assert isinstance(unconfirmed.__cause__, AttributeError)
         assert fs.read_node(uri, ctx).metadata["version"] == version + 1
 
 
 @pytest.mark.parametrize("entrypoint", ["http", "mcp"])
-@pytest.mark.parametrize("stage", ["acquire", "release"])
+@pytest.mark.parametrize("stage", ["acquire", "final_ownership_check", "release"])
 def test_session_lock_uncertainty_reports_acknowledged_write(native_agfs, monkeypatch, entrypoint, stage):
     from pyagfs.exceptions import AGFSClientError
 
     import server.app as app_module
+    from core.write_contract import OUTCOMES_KEY
     from server.mcp_tools import write_memory
     from tests.unit.server.test_extraction_batch_recovery import setup_service
 
@@ -681,7 +684,17 @@ def test_session_lock_uncertainty_reports_acknowledged_write(native_agfs, monkey
         monkeypatch.setattr(app_module, "_build_authenticated_context", lambda params: ctx)
         remove = client.rm
         mkdir = client.mkdir
+        save = manager.save_session_state
         lost = []
+
+        def lose_renewal_after_acknowledgement(session_id, request_ctx):
+            saved = save(session_id, request_ctx)
+            outcomes = manager.get_or_create(session_id, request_ctx).runtime_extensions.get(OUTCOMES_KEY, {})
+            if saved and not lost and "probe" in outcomes.get("entries", {}):
+                lease, _ = fs.active_session_recovery()
+                lease._lost.set()
+                lost.append("final ownership check")
+            return saved
 
         def lose_candidate_creation(path):
             result = mkdir(path)
@@ -699,6 +712,8 @@ def test_session_lock_uncertainty_reports_acknowledged_write(native_agfs, monkey
 
         if stage == "acquire":
             monkeypatch.setattr(client, "mkdir", lose_candidate_creation)
+        elif stage == "final_ownership_check":
+            monkeypatch.setattr(manager, "save_session_state", lose_renewal_after_acknowledgement)
         else:
             monkeypatch.setattr(client, "rm", lose_release)
         http = app_module.app.test_client()
@@ -714,7 +729,7 @@ def test_session_lock_uncertainty_reports_acknowledged_write(native_agfs, monkey
                                    client_request_id="probe", wait=True, request_context=ctx)
         assert lost
         observed = http.get(f"/api/v1/sessions/{ctx.session_id}/write-requests/probe")
-        accepted = stage == "release"
+        accepted = stage != "acquire"
         assert observed.json["request_status"] == ("ACCEPTED" if accepted else "UNKNOWN")
         assert receipt["request_status"] == "NEEDS_CONFIRMATION"
         assert receipt["accepted"] is observed.json["accepted"] is accepted

@@ -1376,23 +1376,15 @@ class AGFSContextFS:
             lease_stop.set()
             if lease_thread is not None:
                 lease_thread.join()
-            cleaned = self._remove_tree_if_present(candidate_path)
-            released = not acquired
-            cleanup_error = None
-            if acquired:
-                try:
-                    if self._owns_resource_mutation_lock(lock_path, owner_token):
-                        self._client.rm(lock_path, recursive=True)
-                        released = True
-                except Exception as exc:
-                    cleanup_error = exc
-                    logger.warning(
-                        "Failed to release AGFS code-resource mutation lock: %s",
-                        lock_path,
-                    )
-            settled = moves_settled and cleaned and released and not lease_lost.is_set()
+            candidate_error = self._remove_staging(candidate_path, recursive=True)
+            released, release_error = (
+                self._release_owned_lock(lock_path, owner_token, self._owns_resource_mutation_lock)
+                if acquired else (True, None)
+            )
+            settled = moves_settled and candidate_error is None and released and not lease_lost.is_set()
             _raise_for_unconfirmed_completion(
-                settled, body_error, "AGFS resource lock completion is unconfirmed", cleanup_error=cleanup_error,
+                settled, body_error, "AGFS resource lock completion is unconfirmed",
+                cleanup_error=candidate_error or release_error,
             )
 
     @contextmanager
@@ -2368,8 +2360,11 @@ class AGFSContextFS:
             raise
         finally:
             if staging_path:
-                cleaned = self._remove_tree_if_present(staging_path)
-                _raise_for_unconfirmed_completion(cleaned, body_error, "AGFS create staging cleanup is unconfirmed")
+                cleanup_error = self._remove_staging(staging_path, recursive=True)
+                _raise_for_unconfirmed_completion(
+                    cleanup_error is None, body_error, "AGFS create staging cleanup is unconfirmed",
+                    cleanup_error=cleanup_error,
+                )
         if self._on_node_change is not None:
             self._on_node_change(node.uri)
 
@@ -2480,19 +2475,14 @@ class AGFSContextFS:
             lease_stop.set()
             if lease_thread is not None:
                 lease_thread.join()
-            metadata_cleaned = self._remove_file_if_present(temporary_meta_path)
-            candidate_cleaned = self._remove_tree_if_present(candidate_lock_path)
-            released = not lock_acquired
-            cleanup_error = None
-            if lock_acquired:
-                try:
-                    if self._owns_update_lock(lock_path, token):
-                        self._client.rm(lock_path, recursive=True)
-                        released = True
-                except Exception as exc:
-                    cleanup_error = exc
-                    logger.warning("Failed to release AGFS update lock: %s", lock_path)
-            settled = metadata_cleaned and candidate_cleaned and released and not lease_lost.is_set()
+            metadata_error = self._remove_staging(temporary_meta_path)
+            candidate_error = self._remove_staging(candidate_lock_path, recursive=True)
+            released, release_error = (
+                self._release_owned_lock(lock_path, token, self._owns_update_lock)
+                if lock_acquired else (True, None)
+            )
+            cleanup_error = metadata_error or candidate_error or release_error
+            settled = cleanup_error is None and released and not lease_lost.is_set()
             if not lock_acquired and body_error is not None and body_error is not rejection:
                 settled = settled and confirmed_rejection(body_error)
             _raise_for_unconfirmed_completion(
@@ -2635,19 +2625,40 @@ class AGFSContextFS:
                     return False
         return True
 
-    def _remove_tree_if_present(self, path: str) -> bool:
+    def _release_owned_lock(self, path, token, owns_lock):
+        try:
+            if not owns_lock(path, token):
+                return False, None
+            self._client.rm(path, recursive=True)
+        except Exception as exc:
+            logger.warning("Failed to release AGFS lock: %s", path)
+            return False, exc
+        return True, None
+
+    def _remove_staging(self, path: str, *, recursive: bool = False) -> Exception | None:
+        try:
+            if recursive:
+                self._client.rm(path.rstrip("/"), recursive=True)
+            else:
+                self._client.rm(path)
+        except Exception as exc:
+            if rejection_status(exc) != 404:
+                return exc
+        return None
+
+    def _remove_tree_if_present(self, path: str) -> None:
+        """Best-effort removal for callers that do not require a cleanup receipt."""
         try:
             self._client.rm(path.rstrip("/"), recursive=True)
-        except Exception as exc:
-            return rejection_status(exc) == 404
-        return True
+        except AGFSClientError:
+            pass
 
-    def _remove_file_if_present(self, path: str) -> bool:
+    def _remove_file_if_present(self, path: str) -> None:
+        """Best-effort removal for callers that do not require a cleanup receipt."""
         try:
             self._client.rm(path)
-        except Exception as exc:
-            return rejection_status(exc) == 404
-        return True
+        except AGFSClientError:
+            pass
 
     def _write_node_files(
         self,

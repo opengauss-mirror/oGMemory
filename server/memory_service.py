@@ -233,6 +233,9 @@ def _guard_session_mutation(function):
                 if guard is not None and function.__name__ == "commit_session_buffer":
                     params = {**params, "wait": True}
                 result = function(self, {**params, "_ctx": ctx})
+                # A durable receipt may already acknowledge the request.
+                if result.get("accepted") is True:
+                    acknowledged = result
                 if guard is not None:
                     guard.ensure_owned()
                     if (function.__name__ not in ("dispose", "delete_session")
