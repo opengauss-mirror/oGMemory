@@ -1320,10 +1320,10 @@ class AGFSContextFS:
                     self._client.mv(candidate_path, lock_path)
                     acquired = True
                 except Exception as exc:
+                    moves_settled = moves_settled and confirmed_rejection(exc)
                     if self._owns_resource_mutation_lock(lock_path, owner_token):
                         acquired = True
                         break
-                    moves_settled = moves_settled and confirmed_rejection(exc)
                     if self._recover_resource_mutation_lock(node_path, lock_path):
                         continue
                     if time.monotonic() >= deadline:
@@ -1350,23 +1350,31 @@ class AGFSContextFS:
                 lost=lease_lost,
             )
             lease.ensure_owned()
-            yield lease
+            try:
+                yield lease
+            except ConcurrentModificationError as exc:
+                if moves_settled and getattr(exc, "agfs_write_not_started", False) is True:
+                    rejection = exc
+                raise
             lease.ensure_owned()
         finally:
             lease_stop.set()
             if lease_thread is not None:
                 lease_thread.join()
-            if self._remove_tree_if_present(candidate_path) and rejection is not None:
-                rejection.agfs_rejection_settled = True
+            cleaned = self._remove_tree_if_present(candidate_path)
+            released = not acquired
             if acquired:
                 try:
                     if self._owns_resource_mutation_lock(lock_path, owner_token):
                         self._client.rm(lock_path, recursive=True)
+                        released = True
                 except Exception:
                     logger.warning(
                         "Failed to release AGFS code-resource mutation lock: %s",
                         lock_path,
                     )
+            if rejection is not None and cleaned and released:
+                rejection.agfs_rejection_settled = True
 
     @contextmanager
     def session_recovery_lock(self, uri: str, ctx: RequestContext, *, timeout_seconds=1.0):
@@ -1969,11 +1977,9 @@ class AGFSContextFS:
             existing_meta_raw = self._read_optional_raw(meta_path)
             if existing_meta_raw is None:
                 if expected_version != 0:
-                    raise ConcurrentModificationError(
-                        node.uri,
-                        expected_version,
-                        0,
-                    )
+                    error = ConcurrentModificationError(node.uri, expected_version, 0)
+                    error.agfs_write_not_started = True
+                    raise error
                 self._remove_empty_code_resource_destination(
                     final_node_path,
                     lease,
@@ -2004,11 +2010,9 @@ class AGFSContextFS:
             ):
                 raise RuntimeError("invalid committed AGFS code-resource version")
             if expected_version != actual_version:
-                raise ConcurrentModificationError(
-                    node.uri,
-                    expected_version,
-                    actual_version,
-                )
+                error = ConcurrentModificationError(node.uri, expected_version, actual_version)
+                error.agfs_write_not_started = True
+                raise error
 
             existing = self.read_node(node.uri, ctx)
             if self._canonical_node_index_records(existing) != event_records:

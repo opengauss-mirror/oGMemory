@@ -2296,6 +2296,39 @@ class TestAtomicCodeResourceWrite:
             fs.write_node_with_outbox(stale, ctx, outbox.build_write_event(stale))
         assert fs.read_node(node.uri, ctx).metadata["description"] == "updated"
 
+    @pytest.mark.parametrize("existing", [False, True])
+    @pytest.mark.parametrize("lost_cleanup", [None, "candidate", "lock"])
+    def test_atomic_version_conflict_only_settles_after_cleanup(self, monkeypatch, existing, lost_cleanup):
+        client, fs, outbox = _atomic_code_stack()
+        ctx = _atomic_code_context()
+        node = _atomic_code_node(description="original")
+        if existing:
+            fs.write_node_with_outbox(node, ctx, outbox.build_write_event(node))
+
+        stale = _atomic_code_node(description="stale", expected_version=2)
+        lock_path = fs._resource_mutation_lock_path(fs._uri_to_agfs_path(node.uri))
+        original_remove = client.rm
+
+        def remove(path, recursive=False):
+            matches = (lost_cleanup == "lock" and path == lock_path
+                       or lost_cleanup == "candidate" and path.startswith(lock_path + "-"))
+            if matches:
+                if path == lock_path:
+                    original_remove(path, recursive)
+                raise AGFSClientError("cleanup response lost")
+            return original_remove(path, recursive)
+
+        monkeypatch.setattr(client, "rm", remove)
+        with pytest.raises(ConcurrentModificationError) as failure:
+            fs.write_node_with_outbox(stale, ctx, outbox.build_write_event(stale))
+
+        assert getattr(failure.value, "agfs_rejection_settled", False) is (lost_cleanup is None)
+        if existing:
+            current = fs.read_node(node.uri, ctx)
+            assert current.metadata["version"] == 1 and current.metadata["description"] == "original"
+        else:
+            assert not fs.exists(node.uri, ctx)
+
     def test_existing_different_records_fail_before_node_or_event_mutation(self):
         client, fs, outbox = _atomic_code_stack()
         ctx = _atomic_code_context()
