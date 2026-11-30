@@ -74,6 +74,8 @@ macOS 可将输出命名为 `libagfsbinding.dylib`。`agfs/go.mod` 使用 `repla
 
 HTTP pyagfs 调用方不需要加载动态库。native 调用方继续使用同一份 `libagfsbinding`，在任何 mount 前调用 `AGFS_ConfigureCache(config_json)`，JSON 顶层为上述 `cache` 与 `cachefs`。成功返回 NULL，失败返回需用 `AGFS_FreeString` 释放的错误字符串。`AGFS_CacheStats()` 返回同样需释放的 JSON。进程 owner 最后调用 `AGFS_Shutdown()`，返回值约定与 ConfigureCache 相同；不在单个 client 释放时关闭共享 Runtime。
 
+oGMemory 的 native 客户端从 `agfs.native_config` 读取这些配置，在 `cachefs.enabled: true` 或 `pathlock.backend: cache` 时自动于 mount 前装配；两者独立启用。仅启用 CacheFS 不要求 `AGFS_PathLock` 符号，也不启用缓存锁；相同配置的多个客户端复用首次装配，显式冲突配置报错。不声明 `cache`、`cachefs`、`pathlock` 的普通客户端不重配置已有消费者，也不表示关闭进程级缓存。
+
 本次没有交付独立 `libogmemory_cache_runtime`，也没有实现 Python 公共 KV 薄绑定。公共 Go Runtime 可直接导入，应用使用 `UseCache` 注入时保留其关闭所有权。
 
 ## 观察与回滚
