@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"github.com/ogmemory/cache-runtime/internal/programs"
 	"github.com/redis/go-redis/v9"
 	"os"
 	"time"
@@ -107,3 +108,36 @@ func (r *redisProvider) Delete(c context.Context, keys []string) (uint64, error)
 }
 func (r *redisProvider) Ping(c context.Context) error { return r.client.Ping(c).Err() }
 func (r *redisProvider) Close() error                 { return r.client.Close() }
+
+// ExecuteProgram uses the Redis script cache. Only an explicit NOSCRIPT permits
+// fallback to EVAL; timeouts and unknown mutation results are never retried.
+func (r *redisProvider) ExecuteProgram(ctx context.Context, p Program) ([]byte, error) {
+	source, ok := programs.RedisSource(p.ID)
+	if !ok {
+		return nil, fmt.Errorf("%w: atomic program %s", ErrUnsupported, p.ID)
+	}
+	return r.executeScript(ctx, redis.NewScript(source), p.Keys, p.Args)
+}
+
+func (r *redisProvider) executeScript(ctx context.Context, script *redis.Script, keys, values []string) ([]byte, error) {
+	args := make([]interface{}, len(values))
+	for i, value := range values {
+		args[i] = value
+	}
+	value, err := script.Run(ctx, r.client, keys, args...).Text()
+	return []byte(value), err
+}
+
+// Coordination records must never disappear through capacity eviction.
+func (r *redisProvider) CheckCoordination(ctx context.Context) error {
+	for name, wanted := range map[string]string{"maxmemory-policy": "noeviction", "appendonly": "yes", "appendfsync": "always"} {
+		settings, err := r.client.ConfigGet(ctx, name).Result()
+		if err != nil {
+			return err
+		}
+		if settings[name] != wanted {
+			return fmt.Errorf("%w: pathlock requires Redis %s=%s", ErrInvalidArgument, name, wanted)
+		}
+	}
+	return nil
+}

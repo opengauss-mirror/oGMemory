@@ -679,6 +679,7 @@ func (h *Handler) setupFileRoutes(mux *http.ServeMux, prefix string) {
 
 // SetupRoutes sets up all HTTP routes with /api/v1 prefix
 func (h *Handler) SetupRoutes(mux *http.ServeMux) {
+	mux.HandleFunc("/api/v1/pathlocks", h.PathLock)
 	mux.HandleFunc("POST /api/v1/registration-session", h.registration)
 	mux.HandleFunc("/api/v1/registration-session/", h.registrationOperation)
 	mux.HandleFunc("/api/v1/health", h.Health)

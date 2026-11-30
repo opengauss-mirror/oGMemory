@@ -157,6 +157,29 @@ static int del(void *p, const OvCacheByteSliceV1 *k, size_t count,
   pthread_mutex_unlock(&s->mu);
   return 0;
 }
+// Only this fixture operation is supported. A script callback alone must not
+// cause PathLock capability validation to succeed.
+static int execute(void *p, OvCacheByteSliceV1 id, OvCacheByteSliceV1 source,
+    const OvCacheByteSliceV1 *keys, size_t nk, const OvCacheByteSliceV1 *args,
+    size_t na, OvCacheScriptValueV1 *out, OvCacheOwnedBufferV1 *error) {
+  (void)keys; (void)nk;
+  if (source.data || source.len) return OV_CACHE_STATUS_INVALID_ARGUMENT;
+  const char expected[] = "fixture.echo.v1";
+  if (id.len != sizeof(expected)-1 || memcmp(id.data, expected, id.len))
+    return OV_CACHE_STATUS_UNSUPPORTED_OPERATION;
+  if (na != 1) return OV_CACHE_STATUS_INVALID_ARGUMENT;
+  Store *s = p;
+  out->kind = OV_CACHE_SCRIPT_BYTES;
+  if (args[0].len) {
+    out->bytes.data = s->host->alloc(args[0].len, 1);
+    if (!out->bytes.data) return OV_CACHE_STATUS_UNAVAILABLE;
+    out->bytes.len = args[0].len;
+    memcpy(out->bytes.data, args[0].data, args[0].len);
+    if (s->bad) out->bytes.len += 123;
+    if (s->alias_output) *error = out->bytes;
+  }
+  return 0;
+}
 static const OvCacheProviderApiV1 api = {.abi_version = BAD_ABI ? 99 : 1,
                                          .struct_size =
                                              sizeof(OvCacheProviderApiV1),
@@ -165,7 +188,8 @@ static const OvCacheProviderApiV1 api = {.abi_version = BAD_ABI ? 99 : 1,
                                          .close = close_store,
                                          .get = get,
                                          .set = set,
-                                         .del = del};
+                                         .del = del,
+                                         .execute_script = execute};
 OV_CACHE_PROVIDER_EXPORT const OvCacheProviderApiV1 *
 cache_provider_v1(void) {
   return &api;

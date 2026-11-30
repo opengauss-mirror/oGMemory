@@ -32,22 +32,28 @@ static uint8_t *host_alloc(size_t n, size_t align) {
   pthread_mutex_unlock(&alloc_mu);
   return p;
 }
-static void host_free(uint8_t *p, size_t n, size_t align) {
-  (void)n;
-  (void)align;
-  if (!p)
-    return;
+static struct allocation *take_allocation(void *p) {
+  if (!p) return NULL;
+  struct allocation *a = NULL;
   pthread_mutex_lock(&alloc_mu);
   struct allocation **q = &allocations;
   while (*q && (*q)->ptr != p)
     q = &(*q)->next;
   if (*q) {
-    struct allocation *a = *q;
+    a = *q;
     *q = a->next;
+  }
+  pthread_mutex_unlock(&alloc_mu);
+  return a;
+}
+static void host_free(uint8_t *p, size_t n, size_t align) {
+  (void)n;
+  (void)align;
+  struct allocation *a = take_allocation(p);
+  if (a) {
     free(a->ptr);
     free(a);
   }
-  pthread_mutex_unlock(&alloc_mu);
 }
 static int valid(OvCacheOwnedBufferV1 b) {
   if (!b.data)
@@ -179,4 +185,56 @@ int native_close(NativeCache *n) {
   dlclose(n->lib);
   free(n);
   return s;
+}
+
+// Reuse detached allocation records as the worklist: cleanup must not depend
+// on recursion limits or on another allocation succeeding. Retire arrays before
+// following children so repeated pointers and cycles cannot be visited twice.
+static void queue_script(OvCacheScriptValueV1 value, struct allocation **pending) {
+  struct allocation *a = take_allocation(value.items);
+  if (a) {
+    size_t count = a->len / sizeof(*value.items);
+    if (value.items_len < count) count = value.items_len;
+    a->len = count;
+    a->next = *pending;
+    *pending = a;
+  }
+  native_release(value.bytes);
+}
+static void release_script(OvCacheScriptValueV1 value) {
+  struct allocation *pending = NULL;
+  queue_script(value, &pending);
+  while (pending) {
+    struct allocation *a = pending;
+    pending = a->next;
+    for (size_t i = 0; i < a->len; i++) {
+      OvCacheScriptValueV1 child;
+      memcpy(&child, (uint8_t *)a->ptr + i * sizeof(child), sizeof(child));
+      queue_script(child, &pending);
+    }
+    free(a->ptr);
+    free(a);
+  }
+}
+
+// Versioned coordination programs return a bounded byte schema. Other script
+// result types are outside this optional consumer contract.
+NativeResult native_program(NativeCache *n, OvCacheByteSliceV1 id,
+    OvCacheByteSliceV1 source, const OvCacheByteSliceV1 *keys, size_t keys_len,
+    const OvCacheByteSliceV1 *args, size_t args_len) {
+  NativeResult r = {0};
+  if (!n->api->execute_script) { r.status = OV_CACHE_STATUS_UNSUPPORTED_OPERATION; return r; }
+  OvCacheScriptValueV1 output = {0};
+  OvCacheOwnedBufferV1 error = {0};
+  int status = n->api->execute_script(n->provider, id, source, keys, keys_len,
+      args, args_len, &output, &error);
+  int good = output.kind == OV_CACHE_SCRIPT_BYTES && valid(output.bytes)
+      && output.bytes.len <= 8192 && !output.items && !output.items_len
+      && !output.integer && !output.boolean;
+  if (output.bytes.data == error.data && error.data) good = 0;
+  r.status = finish(status, error);
+  if (!r.status && !good) r.status = OV_CACHE_STATUS_INVALID_DATA;
+  if (!r.status) r.value = output.bytes;
+  else release_script(output);
+  return r;
 }

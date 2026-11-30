@@ -55,7 +55,10 @@ from core.resource_identity import (
 )
 from fs.access_control import check_uri_access
 from fs.agfs_adapter.client import (
-    confirmed_rejection, enable_registration_fence, publish_staged_file, rejection_status,
+    confirmed_rejection,
+    enable_registration_fence,
+    publish_staged_file,
+    rejection_status,
 )
 
 logger = logging.getLogger(__name__)
@@ -101,6 +104,7 @@ class _ResourceMutationLease:
         lock_path: str,
         owner_token: str,
         lost: Event,
+        ownership_check=None,
     ) -> None:
         self._fs = fs
         self.uri = uri
@@ -108,13 +112,15 @@ class _ResourceMutationLease:
         self.lock_path = lock_path
         self.owner_token = owner_token
         self._lost = lost
+        self._ownership_check = ownership_check
 
     def ensure_owned(self) -> None:
         """Fail closed once the lease or canonical lock ownership is lost."""
 
         try:
-            owned = not self._lost.is_set() and self._fs._owns_resource_mutation_lock(
-                self.lock_path, self.owner_token,
+            owned = not self._lost.is_set() and (
+                self._ownership_check() if self._ownership_check is not None else
+                self._fs._owns_resource_mutation_lock(self.lock_path, self.owner_token)
             )
         except WriteCompletionUnconfirmedError:
             raise
@@ -1300,6 +1306,15 @@ class AGFSContextFS:
             node_path + f".delete_tombstone.mutation-{owner_token}.json",
         )
 
+    def _revoke_resource_mutation_sources(self, node_path: str, owner_token: str) -> None:
+        """Revoke only this owner's publication sources; propagate uncertain cleanup."""
+        for path in self._resource_mutation_publish_paths(node_path, owner_token):
+            try:
+                self._client.rm(path, recursive=path.endswith(owner_token))
+            except Exception as exc:
+                if rejection_status(exc) != 404:
+                    raise
+
     @contextmanager
     def resource_mutation_lock(
         self,
@@ -1311,6 +1326,11 @@ class AGFSContextFS:
         """Serialize code-resource writes and deletes across AGFS processes."""
 
         self._ensure_accessible(uri, ctx)
+        backend = vars(self._client).get("_pathlock_backend")
+        if backend is not None:
+            with backend.acquire(self, uri, ctx, timeout_seconds) as lease:
+                yield lease
+            return
         node_path = self._uri_to_agfs_path(uri)
         final_path = PurePosixPath(node_path.rstrip("/"))
         parent_path = str(final_path.parent) + "/"
@@ -1586,15 +1606,12 @@ class AGFSContextFS:
         # Invalidate every source from which the retired writer could still
         # publish after losing the lock.  The paths are token-derived so a
         # successor never removes another owner's candidate.
-        for path in self._resource_mutation_publish_paths(node_path, owner_token):
-            try:
-                self._client.rm(path, recursive=path.endswith(owner_token))
-            except Exception as exc:
-                status = rejection_status(exc)
-                if status is None:
-                    raise
-                if status != 404:
-                    return False
+        try:
+            self._revoke_resource_mutation_sources(node_path, owner_token)
+        except Exception as exc:
+            if rejection_status(exc) is None:
+                raise
+            return False
 
         final_confirmation = self._read_resource_mutation_marker(
             lock_path + "/transaction.json"

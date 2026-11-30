@@ -2,6 +2,7 @@ package mountablefs
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"github.com/c4pt0r/agfs/agfs-server/pkg/cachefs"
@@ -20,6 +21,23 @@ func (mfs *MountableFS) ConfigureCache(c cachefs.Config, rc cache.Config) error 
 		return err
 	}
 	if !c.Enabled {
+		return nil
+	}
+	// A lock consumer may already own the process runtime.
+	mfs.mu.Lock()
+	runtime := mfs.cacheRuntime
+	mfs.mu.Unlock()
+	if runtime != nil {
+		mfs.mu.Lock()
+		defer mfs.mu.Unlock()
+		if mfs.closing.Load() || len(mfs.GetMounts()) > 0 || mfs.cacheConfig.Enabled || mfs.pathLocks == nil {
+			return fmt.Errorf("configure cache before mounting")
+		}
+		signature, err := json.Marshal(rc)
+		if err != nil || string(signature) != mfs.runtimeConfig {
+			return fmt.Errorf("cache consumers require identical runtime configuration")
+		}
+		mfs.cacheConfig = c.Defaults()
 		return nil
 	}
 	r, err := cache.New(rc)

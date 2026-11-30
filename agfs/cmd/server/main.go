@@ -228,8 +228,8 @@ func main() {
 
 	// Create mountable file system
 	mfs := mountablefs.NewMountableFS(poolConfig)
-	if err := mfs.ConfigureCache(cfg.CacheFS, cfg.Cache); err != nil {
-		log.Fatalf("Cache configuration failed: %v", err)
+	if err := mfs.ConfigureCacheConsumers(cfg.CacheFS, cfg.PathLock, cfg.Cache); err != nil {
+		log.Fatalf("Cache consumer configuration failed: %v", err)
 	}
 
 	// Create traffic monitor early so it can be injected into plugins during mounting

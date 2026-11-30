@@ -114,3 +114,45 @@ func TestDynamicAliasedOutputAndBatchDelete(t *testing.T) {
 		t.Fatalf("batch delete: count=%d err=%v", count, err)
 	}
 }
+
+func TestDynamicProgramByteContract(t *testing.T) {
+	for _, mode := range []string{"", "badoutput", "aliasoutput"} {
+		t.Run(mode, func(t *testing.T) {
+			r, err := New(Config{Provider: "dynamic", CommandTimeoutMS: 500, Params: map[string]interface{}{"library": compileFixture(t, false), "mode": mode}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer r.Close(context.Background())
+			result, err := ExecuteProgram(context.Background(), r, Program{ID: "fixture.echo.v1", Args: []string{"binary\x00value"}})
+			if mode == "" {
+				if err != nil || string(result) != "binary\x00value" {
+					t.Fatal(result, err)
+				}
+			} else if !errors.Is(err, ErrInvalidData) {
+				t.Fatal(err)
+			}
+			_, err = ExecuteProgram(context.Background(), r, Program{ID: "ogmemory.pathlock.exact.v1", Args: []string{"probe"}})
+			if !errors.Is(err, ErrUnsupported) {
+				t.Fatal("callback must not imply pathlock support", err)
+			}
+		})
+	}
+}
+
+func TestRejectedScriptTreesReleaseAllAllocations(t *testing.T) {
+	out := filepath.Join(t.TempDir(), "script-cleanup")
+	args := []string{"-pthread", "-Iinclude", "testdata/script_cleanup.c", "-o", out}
+	if runtime.GOOS == "linux" {
+		args = append(args, "-ldl")
+	}
+	compileNativeTest(t, args...)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	b, err := exec.CommandContext(ctx, out).CombinedOutput()
+	if ctx.Err() == context.DeadlineExceeded {
+		t.Fatalf("script cleanup did not terminate within 5s\n%s", b)
+	}
+	if err != nil {
+		t.Fatalf("script cleanup: %v\n%s", err, b)
+	}
+}

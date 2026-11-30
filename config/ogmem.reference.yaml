@@ -439,3 +439,8 @@ bot:
     backend: agfs
     base_url: "http://127.0.0.1:1833"
     mount_prefix: /memorybot
+
+# AGFS 业务路径锁：只有 cache 启用 CacheRuntime；其他值保留原文件锁。
+# AGFS server/native_config 也需配置 pathlock.backend: cache。
+pathlock:
+  backend: filesystem

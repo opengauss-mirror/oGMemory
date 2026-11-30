@@ -15,3 +15,5 @@ NativeResult native_delete(NativeCache *, const OvCacheByteSliceV1 *, size_t);
 int native_ping(NativeCache *);
 int native_close(NativeCache *);
 void native_release(OvCacheOwnedBufferV1);
+NativeResult native_program(NativeCache *, OvCacheByteSliceV1, OvCacheByteSliceV1,
+    const OvCacheByteSliceV1 *, size_t, const OvCacheByteSliceV1 *, size_t);
