@@ -37,6 +37,10 @@ from server.tenant_admin import TenantAdminService
 logger = logging.getLogger(__name__)
 
 
+class KnowledgeBaseNotConfiguredError(ControlPlaneDisabledError):
+    pass
+
+
 class DocumentResourceRuntime:
     def __init__(
         self,
@@ -76,12 +80,12 @@ class DocumentResourceRuntime:
     def _external_config(self) -> ExternalKnowledgeBaseConfig:
         config = self._config.knowledge_base
         if config.mode == "local":
-            raise ControlPlaneDisabledError(
+            raise KnowledgeBaseNotConfiguredError(
                 "Local knowledge base document operations are unavailable"
             )
         external = config.external
         if external is None or external.provider != "ragflow":
-            raise ControlPlaneDisabledError("External knowledge base provider is unavailable")
+            raise KnowledgeBaseNotConfiguredError("External knowledge base provider is unavailable")
         return external
 
     def scope(self, ctx: KnowledgeBaseContext) -> tuple[str, list[dict[str, str]]]:
@@ -435,9 +439,9 @@ def _name(value: Any) -> str:
 
 def create_document_resource_runtime(config: OgMemConfig) -> DocumentResourceRuntime:
     if config.knowledge_base.mode == "local":
-        raise ControlPlaneDisabledError("Local knowledge base document operations are unavailable")
+        raise KnowledgeBaseNotConfiguredError("Local knowledge base document operations are unavailable")
     if not config.sql_connection_string:
-        raise ControlPlaneDisabledError("Document resources require SQL connection settings")
+        raise KnowledgeBaseNotConfiguredError("Document resources require SQL connection settings")
     pool = SharedConnectionPool(
         config.sql_connection_string,
         pool_size=config.sql_pool_size,

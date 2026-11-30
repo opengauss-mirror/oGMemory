@@ -9,6 +9,7 @@ from flask import Blueprint, jsonify, request, send_file
 
 from core.document_backend import DocumentBackendError
 from core.resource_models import DocumentResource
+from server.document_resource_runtime import KnowledgeBaseNotConfiguredError
 from server.document_resource_store import DocumentResourceStoreError
 
 
@@ -57,6 +58,8 @@ def create_document_resource_blueprint(create_runtime, error_response):
         return runtime, runtime.authenticate(dict(request.headers))
 
     def operation_error(exc):
+        if isinstance(exc, KnowledgeBaseNotConfiguredError):
+            return jsonify(error=str(exc), code="KNOWLEDGE_BASE_NOT_CONFIGURED"), 503
         if isinstance(exc, DocumentBackendError):
             return jsonify(error="Knowledge base operation failed"), 502
         if isinstance(exc, DocumentResourceStoreError):

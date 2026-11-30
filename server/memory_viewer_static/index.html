@@ -308,78 +308,95 @@
       </section>
       <section id="knowledge-view" hidden aria-labelledby="knowledge-heading">
         <header class="view-heading knowledge-heading">
-          <h1 id="knowledge-heading">资源管理</h1>
-          <div class="knowledge-heading-actions">
+          <h1 id="knowledge-heading" tabindex="-1">资源管理</h1>
+          <div id="knowledge-heading-actions" class="knowledge-heading-actions">
             <button id="knowledge-base-create" class="secondary-button" type="button" hidden>新建知识库</button>
             <button id="knowledge-upload" class="primary-button" type="button" disabled>上传文档</button>
           </div>
         </header>
-        <div class="knowledge-base-toolbar">
-          <div class="knowledge-base-picker">
-            <label for="knowledge-base-select">当前知识库</label>
-            <select id="knowledge-base-select" disabled><option value="">选择知识库</option></select>
-            <span id="knowledge-base-scope" aria-live="polite"></span>
-          </div>
-          <div class="knowledge-base-actions" role="group" aria-label="知识库管理">
-            <button id="knowledge-base-edit" class="secondary-button" type="button" hidden>重命名</button>
-            <button id="knowledge-base-manage-members" class="secondary-button" type="button" hidden>成员管理</button>
-            <button id="knowledge-base-delete" class="secondary-button knowledge-base-danger" type="button" hidden>删除空库</button>
-          </div>
-        </div>
-        <form id="knowledge-search" role="search" novalidate>
-          <div class="retrieval-query">
-            <span class="search-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="10.5" cy="10.5" r="6.5"/><path d="m16 16 4 4"/></svg></span>
-            <input id="knowledge-query" type="search" maxlength="2000" autocomplete="off" placeholder="输入问题或关键词" aria-label="语义检索知识文档" aria-describedby="knowledge-feedback" disabled>
-            <button id="knowledge-clear" class="field-clear" type="button" aria-label="清除知识检索" hidden>×</button>
-            <button class="retrieval-submit" type="submit" disabled>检索</button>
-          </div>
-        </form>
-        <p id="knowledge-feedback" class="form-feedback knowledge-feedback" aria-live="polite" aria-atomic="true"></p>
-        <div class="knowledge-workspace">
-          <section class="knowledge-index" aria-labelledby="knowledge-list-title">
-            <header class="knowledge-index-head">
-              <h2 id="knowledge-list-title">文档列表</h2>
-              <span id="knowledge-count"></span>
-            </header>
-            <ul id="knowledge-list" class="knowledge-list" role="list" aria-labelledby="knowledge-list-title"></ul>
-            <p id="knowledge-empty" class="knowledge-empty" hidden>暂无文档。上传文档后可在此查看。</p>
-            <footer id="knowledge-pagination" class="tasks-pagination knowledge-pagination" hidden>
-              <span id="knowledge-page"></span>
-              <div>
-                <button id="knowledge-previous" type="button" disabled>上一页</button>
-                <button id="knowledge-next" type="button" disabled>下一页</button>
-              </div>
-            </footer>
-          </section>
-          <article class="knowledge-document" aria-label="文档详情">
-            <div id="knowledge-detail-placeholder" class="detail-placeholder knowledge-placeholder">
-              <strong>选择一份文档</strong>
-              <p>查看索引状态或检索片段。</p>
+        <div class="sr-only" id="knowledge-setup-announcement" role="status"></div>
+        <section id="knowledge-setup" class="knowledge-setup" aria-labelledby="knowledge-setup-title" hidden>
+          <div class="knowledge-setup-intro">
+            <h2 id="knowledge-setup-title">知识库尚未配置</h2>
+            <p>请联系管理员开启知识库配置。</p>
+            <div class="knowledge-setup-actions">
+              <button id="knowledge-setup-retry" class="primary-button" type="button" disabled>重新检查</button>
+              <span id="knowledge-setup-status" role="status"></span>
             </div>
-            <div id="knowledge-detail" hidden>
-              <header class="knowledge-document-head">
-                <h2 id="knowledge-document-title" tabindex="-1"></h2>
-                <p id="knowledge-document-uri" class="detail-uri"></p>
+          </div>
+          <dl class="knowledge-setup-details">
+            <dt>服务端配置项</dt>
+            <dd><code>knowledge_base</code></dd>
+          </dl>
+        </section>
+        <div id="knowledge-content">
+          <div class="knowledge-base-toolbar">
+            <div class="knowledge-base-picker">
+              <label for="knowledge-base-select">当前知识库</label>
+              <select id="knowledge-base-select" disabled><option value="">选择知识库</option></select>
+              <span id="knowledge-base-scope" aria-live="polite"></span>
+            </div>
+            <div class="knowledge-base-actions" role="group" aria-label="知识库管理">
+              <button id="knowledge-base-edit" class="secondary-button" type="button" hidden>重命名</button>
+              <button id="knowledge-base-manage-members" class="secondary-button" type="button" hidden>成员管理</button>
+              <button id="knowledge-base-delete" class="secondary-button knowledge-base-danger" type="button" hidden>删除空库</button>
+            </div>
+          </div>
+          <form id="knowledge-search" role="search" novalidate>
+            <div class="retrieval-query">
+              <span class="search-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="10.5" cy="10.5" r="6.5"/><path d="m16 16 4 4"/></svg></span>
+              <input id="knowledge-query" type="search" maxlength="2000" autocomplete="off" placeholder="输入问题或关键词" aria-label="语义检索知识文档" aria-describedby="knowledge-feedback" disabled>
+              <button id="knowledge-clear" class="field-clear" type="button" aria-label="清除知识检索" hidden>×</button>
+              <button class="retrieval-submit" type="submit" disabled>检索</button>
+            </div>
+          </form>
+          <p id="knowledge-feedback" class="form-feedback knowledge-feedback" aria-live="polite" aria-atomic="true"></p>
+          <div class="knowledge-workspace">
+            <section class="knowledge-index" aria-labelledby="knowledge-list-title">
+              <header class="knowledge-index-head">
+                <h2 id="knowledge-list-title">文档列表</h2>
+                <span id="knowledge-count"></span>
               </header>
-              <div class="knowledge-metadata-panel">
-                <dl class="knowledge-metadata">
-                  <div><dt>文件类型</dt><dd id="knowledge-document-type"></dd></div>
-                  <div><dt>索引状态</dt><dd id="knowledge-document-state" aria-live="polite"></dd></div>
-                  <div><dt>片段数</dt><dd id="knowledge-document-chunks"></dd></div>
-                </dl>
-                <button id="knowledge-status-refresh" class="secondary-button" type="button">刷新状态</button>
+              <ul id="knowledge-list" class="knowledge-list" role="list" aria-labelledby="knowledge-list-title"></ul>
+              <p id="knowledge-empty" class="knowledge-empty" hidden>暂无文档。上传文档后可在此查看。</p>
+              <footer id="knowledge-pagination" class="tasks-pagination knowledge-pagination" hidden>
+                <span id="knowledge-page"></span>
+                <div>
+                  <button id="knowledge-previous" type="button" disabled>上一页</button>
+                  <button id="knowledge-next" type="button" disabled>下一页</button>
+                </div>
+              </footer>
+            </section>
+            <article class="knowledge-document" aria-label="文档详情">
+              <div id="knowledge-detail-placeholder" class="detail-placeholder knowledge-placeholder">
+                <strong>选择一份文档</strong>
+                <p>查看索引状态或检索片段。</p>
               </div>
-              <section id="knowledge-evidence" class="knowledge-evidence" aria-labelledby="knowledge-evidence-title" hidden>
-                <h3 id="knowledge-evidence-title">命中片段</h3>
-                <pre id="knowledge-excerpt" class="detail-content"></pre>
-              </section>
-              <div class="knowledge-actions" role="group" aria-label="文档操作">
-                <button id="knowledge-download" class="secondary-button" type="button">下载原文</button>
-                <button id="knowledge-replace" class="secondary-button" type="button">替换原文</button>
-                <button id="knowledge-delete" class="secondary-button knowledge-delete" type="button">删除文档</button>
+              <div id="knowledge-detail" hidden>
+                <header class="knowledge-document-head">
+                  <h2 id="knowledge-document-title" tabindex="-1"></h2>
+                  <p id="knowledge-document-uri" class="detail-uri"></p>
+                </header>
+                <div class="knowledge-metadata-panel">
+                  <dl class="knowledge-metadata">
+                    <div><dt>文件类型</dt><dd id="knowledge-document-type"></dd></div>
+                    <div><dt>索引状态</dt><dd id="knowledge-document-state" aria-live="polite"></dd></div>
+                    <div><dt>片段数</dt><dd id="knowledge-document-chunks"></dd></div>
+                  </dl>
+                  <button id="knowledge-status-refresh" class="secondary-button" type="button">刷新状态</button>
+                </div>
+                <section id="knowledge-evidence" class="knowledge-evidence" aria-labelledby="knowledge-evidence-title" hidden>
+                  <h3 id="knowledge-evidence-title">命中片段</h3>
+                  <pre id="knowledge-excerpt" class="detail-content"></pre>
+                </section>
+                <div class="knowledge-actions" role="group" aria-label="文档操作">
+                  <button id="knowledge-download" class="secondary-button" type="button">下载原文</button>
+                  <button id="knowledge-replace" class="secondary-button" type="button">替换原文</button>
+                  <button id="knowledge-delete" class="secondary-button knowledge-delete" type="button">删除文档</button>
+                </div>
               </div>
-            </div>
-          </article>
+            </article>
+          </div>
         </div>
       </section>
       <section id="monitoring-view" class="monitoring-view" hidden>
