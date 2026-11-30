@@ -387,6 +387,53 @@ def _dreaming_job(outbox, ctx, event_id, uri):
         yield event
 
 
+@pytest.mark.parametrize("category,directory,who", [
+    ("entity", "entities", "alice"), ("preference", "preferences", None),
+    ("preference", "preferences", "user"), ("preference", "preferences", "alice"),
+])
+@pytest.mark.parametrize("limit", [1, 2])
+def test_dreaming_discovers_other_names_after_known_identities(dreaming_storage, category, directory, limit, who):
+    fs, _, ctx = dreaming_storage
+    parent = f"ctx://acme/users/alice/memories/{directory}"
+    uris = [parent + suffix for suffix in ("/a-other-name", "/y-known-name", "/z-current")]
+    for index, uri in enumerate(uris):
+        key = "field_receiver" if index == 0 else "portable_radio"
+        name = ("Field receiver" if index == 0 else "Portable radio") if category == "entity" else ""
+        fs.write_node(ContextNode(uri, "MEMORY", category, 4, "user:alice", "Fact", "Fact", "Fact", {
+            "_expected_version": 0, "routing_key": key, "object_name": name,
+            "scope_ref": "project", "who": who if category == "preference" and index == 0 else ctx.user_id,
+            "provenance_ids": [f"source-{index}"],
+        }), ctx)
+
+    current = fs.read_node(uris[2], ctx)
+    result = fs.dreaming_candidates(current, ctx, limit=limit)
+
+    assert [node.uri for node in result] == [uris[1], uris[0]][:limit]
+    assert all(node.content == "Fact" for node in result)
+
+
+@pytest.mark.parametrize("known_identity", [False, True])
+@pytest.mark.parametrize("bounds", [
+    {"valid_from": "2026-01-01T00:00:00Z"},
+    {"dreaming_review": {"valid_to": "2027-01-01T00:00:00Z"}},
+    {"dreaming_review": {"facts": {"fact": {"valid_from": "2026-01-01T00:00:00Z"}}}},
+    {EVIDENCE_KEY: [{"valid_to": "2027-01-01T00:00:00Z"}]},
+])
+def test_dreaming_fills_comparison_slots_with_usable_peers(dreaming_storage, known_identity, bounds):
+    fs, _, ctx = dreaming_storage
+    parent = "ctx://acme/users/alice/memories/preferences"
+    uris = [f"{parent}/aa-{index}" for index in range(8)] + [parent + "/zz-first", parent + "/zz-second"]
+    for index, uri in enumerate(uris):
+        fs.write_node(ContextNode(uri, "MEMORY", "preference", 4, "user:alice", "Fact", "Fact", "Fact", {
+            "_expected_version": 0, "routing_key": "topic" if known_identity else f"topic-{index}",
+            "scope_ref": "project", "who": ctx.user_id, "provenance_ids": [f"source-{index}"],
+            **(bounds if index < 8 else {}),
+        }), ctx)
+
+    for current, peer in ((uris[-2], uris[-1]), (uris[-1], uris[-2])):
+        assert [node.uri for node in fs.dreaming_candidates(fs.read_node(current, ctx), ctx)] == [peer]
+
+
 @pytest.mark.parametrize("layers", [None, {"abstract": "Combined", "overview": "Summary", "content": "Complete"}])
 def test_dreaming_merge_resumes_with_one_canonical_receipt_and_stable_projections(layers, dreaming_storage):
     from fs.agfs_adapter import dreaming

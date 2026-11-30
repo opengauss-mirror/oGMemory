@@ -658,21 +658,23 @@ def test_occurrence_key_survives_allocated_filename_and_versioned_updates(ctx, c
     writer = api(fs, DecisionLLM())
     first = replace(memory("valve_inspection", category=category,
                            content="Valve R4 passed inspection.", when="2025-03-04", who="Mira"),
-                    owner_scope=owner)
+                    owner_scope=owner, source_occurrence_id="0123456789abcdef" * 4)
     uri = writer.write_memory(first, ctx)["target_uri"]
     created = fs.read_node(uri, ctx)
     assert created.metadata["routing_key"] == "valve_inspection"
+    assert created.metadata["source_occurrence_id"] == first.source_occurrence_id
     assert uri.rsplit("/", 1)[-1].startswith("valve_inspection_")
 
     for version, supplied_key in enumerate((uri.rsplit("/", 1)[-1], "r4_verified_inspection"), 1):
         text = first.content + f" Report revision {version} verified the result."
         updated = replace(first, routing_key=supplied_key, content=text,
-                          target_uri=uri, expected_version=version)
+                          target_uri=uri, expected_version=version, source_occurrence_id="")
         result = writer.write_memory(updated, ctx)
         stored = fs.read_node(uri, ctx)
         assert result["target_uri"] == uri
         assert stored.content == text
         assert stored.metadata["routing_key"] == "valve_inspection"
+        assert stored.metadata["source_occurrence_id"] == first.source_occurrence_id
         assert stored.metadata["version"] == version + 1
     assert stored.metadata["routing_key_aliases"] == ["valve_inspection", "r4_verified_inspection"]
 

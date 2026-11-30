@@ -62,6 +62,25 @@ def test_committed_observation_gets_lifecycle_review():
     assert result["lifecycle"]["tier"] == "warm"
 
 
+@pytest.mark.parametrize("who", [None, "user", "<user>", "用户", "alice"])
+def test_semantic_preferences_compare_the_same_owner(who):
+    original = memory("unsweetened_drinks", "2026-10-01T00:00:00Z")
+    later = memory("sugar_free_beverages", "2026-10-02T00:00:00Z")
+    for node, key, holder, fact in ((original, "unsweetened_drinks", "alice", "Tea without sugar."),
+                                    (later, "sugar_free_beverages", who, "Coffee without sugar.")):
+        node.metadata.update(routing_key=key, who=holder, provenance_ids=["source-" + key])
+        node.abstract = node.content = fact
+        node.overview = "- " + fact
+        node.content = "# Drinks\n- " + fact
+    llm = Mock()
+    llm.complete_json.return_value = {"relationship": "compatible"}
+
+    canonical, source, layers = _semantic_pair(original, later, llm)
+
+    assert canonical.uri == original.uri and source.uri == later.uri
+    assert "Tea without sugar." in layers["content"] and "Coffee without sugar." in layers["content"]
+
+
 def test_search_heat_is_published_during_semantic_assessment():
     from concurrent.futures import ThreadPoolExecutor
     from threading import Event, RLock

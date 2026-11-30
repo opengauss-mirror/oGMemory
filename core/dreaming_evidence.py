@@ -6,12 +6,32 @@ from bisect import bisect_left
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
 from hashlib import sha256
+from itertools import chain
 
 from core.memory_names import canonical_object_name, canonical_scope
 from core.provenance_resolver import ProvenanceResolver
 
 EVIDENCE_KEY = "dreaming_evidence_v1"
 EVIDENCE_INPUT = "evidence_assertions"
+
+
+def has_temporal_bounds(node):
+    metadata = node.metadata
+    assessment = metadata.get("dreaming_review", {})
+    evidence = metadata.get(EVIDENCE_KEY)
+    records = chain((metadata, assessment), assessment.get("facts", {}).values(),
+                    evidence if isinstance(evidence, list) else ())
+    return any(isinstance(record, dict) and (record.get("valid_from") or record.get("valid_to"))
+               for record in records)
+
+
+def memory_qualifiers(node):
+    metadata = node.metadata
+    who = str(metadata.get("who") or "")
+    if (node.category == "preference" and node.owner_space.startswith("user:")
+            and canonical_scope(who) in {"", "user", "<user>", "用户"}):
+        who = node.owner_space.split(":", 1)[-1]
+    return str(metadata.get("when") or ""), str(metadata.get("where") or ""), who
 
 
 def enabled():
