@@ -2037,10 +2037,11 @@ class TestAtomicCodeResourceWrite:
         ctx = _atomic_code_context()
         uri = f"ctx://{ctx.account_id}/sessions/{ctx.session_id}/state.json"
         with owner.resource_mutation_lock(uri, ctx):
-            with pytest.raises(SessionMutationBusyError) as failure:
+            with pytest.raises(SessionMutationBusyError):
                 with contender.session_recovery_lock(uri, ctx, timeout_seconds=0):
                     pytest.fail("contender acquired the held lock")
-        assert failure.value.agfs_rejection_settled is True
+        with contender.session_recovery_lock(uri, ctx) as lease:
+            lease.ensure_owned()
 
 
     @pytest.mark.parametrize("failure_point", ["payload", "event", "publish"])
@@ -2318,11 +2319,11 @@ class TestAtomicCodeResourceWrite:
             return original_remove(path, recursive)
 
         monkeypatch.setattr(client, "rm", remove)
-        error_type = AGFSClientError if lost_cleanup else ConcurrentModificationError
-        with pytest.raises(error_type) as failure:
-            fs.write_node_with_outbox(stale, ctx, outbox.build_write_event(stale))
+        from fs.agfs_adapter.agfs_context_fs import AGFSWriteCompletionUnconfirmedError
 
-        assert getattr(failure.value, "agfs_rejection_settled", False) is (lost_cleanup is None)
+        error_type = AGFSWriteCompletionUnconfirmedError if lost_cleanup else ConcurrentModificationError
+        with pytest.raises(error_type):
+            fs.write_node_with_outbox(stale, ctx, outbox.build_write_event(stale))
         if existing:
             current = fs.read_node(node.uri, ctx)
             assert current.metadata["version"] == 1 and current.metadata["description"] == "original"

@@ -412,11 +412,10 @@ def test_session_lock_contention_reports_confirmed_rejection(native_agfs, monkey
             patch.setattr(contender_client, "mv", move)
             patch.setattr(contender_client, "rm", remove)
             error_type = SessionMutationBusyError if fault == "none" else AGFSWriteCompletionUnconfirmedError
-            with pytest.raises(error_type) as failure:
+            with pytest.raises(error_type):
                 with contender.session_recovery_lock(uri, ctx, timeout_seconds=.3):
                     pytest.fail("contender acquired the held lock")
             assert 409 in outcomes
-            assert getattr(failure.value, "agfs_rejection_settled", False) is (fault == "none")
 
         with contender.session_recovery_lock(uri, ctx) as lease:
             lease.ensure_owned()
@@ -433,6 +432,7 @@ def test_ordinary_node_mutation_failure_confirmation(native_agfs, monkeypatch, o
     from pyagfs.exceptions import AGFSClientError
 
     from core.errors import ConcurrentModificationError, NodeNotFoundError
+    from fs.agfs_adapter.agfs_context_fs import AGFSWriteCompletionUnconfirmedError
 
     address, _, _ = native_agfs
     ctx = RequestContext("acme", "alice", "main", "session", "mutation-test")
@@ -482,16 +482,18 @@ def test_ordinary_node_mutation_failure_confirmation(native_agfs, monkeypatch, o
         elif failure == "response_lost":
             monkeypatch.setattr(client, "mv", lose_move)
 
-        error_type = AGFSClientError if failure != "rejected" else (
-            NodeNotFoundError if operation == "delete" else ConcurrentModificationError
-        )
-        with pytest.raises(error_type) as caught:
+        if failure == "rejected":
+            error_type = NodeNotFoundError if operation == "delete" else ConcurrentModificationError
+        elif failure == "response_lost":
+            error_type = AGFSClientError
+        else:
+            error_type = AGFSWriteCompletionUnconfirmedError
+        with pytest.raises(error_type):
             if operation == "delete":
                 fs.delete_node(uri, ctx)
             else:
                 fs.write_node(incoming, ctx)
 
-        assert getattr(caught.value, "agfs_rejection_settled", False) is (failure == "rejected")
         if operation == "delete":
             assert not fs.exists(uri, ctx)
         else:
@@ -554,7 +556,8 @@ def test_identity_lock_lost_release_keeps_result_unconfirmed(native_agfs, monkey
         assert len(lost) == 1
 
 
-def test_durable_update_cannot_confirm_lost_publication_and_lock_release(native_agfs, monkeypatch):
+@pytest.mark.parametrize("fault", ["publication_and_release", "release_owner_read"])
+def test_durable_update_cannot_confirm_unacknowledged_lock_release(native_agfs, monkeypatch, fault):
     from pyagfs.exceptions import AGFSClientError
 
     from commit.write_receipts import WriteOutcomeUnknownError
@@ -575,14 +578,18 @@ def test_durable_update_cannot_confirm_lost_publication_and_lock_release(native_
         update = memory("demo", category="preference", content="Also likes coffee.", target_uri=uri,
                         expected_version=version, write_operation_id="durable-update")
         meta_path = fs._uri_to_agfs_path(uri) + fs.FILE_META
-        move, remove = client.mv, client.rm
+        move, remove, read = client.mv, client.rm, client.read
+        published = False
         lost = []
 
         def lose_publication(source, destination):
+            nonlocal published
             result = move(source, destination)
             if destination == meta_path and ".meta.update-" in source:
-                lost.append("publication")
-                raise AGFSClientError("publication response lost")
+                published = True
+                if fault == "publication_and_release":
+                    lost.append("publication")
+                    raise AGFSClientError("publication response lost")
             return result
 
         def lose_release(path, **kwargs):
@@ -592,13 +599,25 @@ def test_durable_update_cannot_confirm_lost_publication_and_lock_release(native_
                 raise AGFSClientError("update lock release response lost")
             return result
 
+        def lose_owner_read(path, **kwargs):
+            if published and not lost and path.endswith(".update-lock/transaction.json"):
+                lost.append("owner_read")
+                raise AGFSClientError("update lock owner read response lost")
+            return read(path, **kwargs)
+
         monkeypatch.setattr(client, "mv", lose_publication)
-        monkeypatch.setattr(client, "rm", lose_release)
+        if fault == "release_owner_read":
+            monkeypatch.setattr(client, "read", lose_owner_read)
+        else:
+            monkeypatch.setattr(client, "rm", lose_release)
         with pytest.raises(WriteOutcomeUnknownError) as caught:
             writer.write_memory(update, ctx)
 
-        assert lost == ["publication", "release"]
-        assert isinstance(caught.value.__cause__, AGFSWriteCompletionUnconfirmedError)
+        assert lost == (["owner_read"] if fault == "release_owner_read" else ["publication", "release"])
+        unconfirmed = caught.value.__cause__
+        assert isinstance(unconfirmed, AGFSWriteCompletionUnconfirmedError)
+        expected_message = "update lock owner read response lost" if fault == "release_owner_read" else "publication response lost"
+        assert str(unconfirmed.__cause__) == expected_message
         assert fs.read_node(uri, ctx).metadata["version"] == version + 1
 
 

@@ -78,6 +78,15 @@ class AGFSWriteCompletionUnconfirmedError(AGFSClientError, WriteCompletionUnconf
     """An AGFS write or lock request could still be in flight."""
 
 
+def _raise_for_unconfirmed_completion(settled, error, message, *, cleanup_error=None):
+    if settled or isinstance(error, WriteCompletionUnconfirmedError):
+        return
+    if error is None and isinstance(cleanup_error, WriteCompletionUnconfirmedError):
+        raise cleanup_error
+    if error is None or isinstance(error, Exception):
+        raise AGFSWriteCompletionUnconfirmedError(message) from (error or cleanup_error)
+
+
 class _ResourceMutationLease:
     """Ownership token yielded by the cross-process RESOURCE mutation lock."""
 
@@ -1360,8 +1369,6 @@ class AGFSContextFS:
             lease.ensure_owned()
         except BaseException as exc:
             body_error = exc
-            if isinstance(exc, ConcurrentModificationError) and getattr(exc, "agfs_write_not_started", False):
-                rejection = exc
             if not acquired and exc is not rejection and not confirmed_rejection(exc):
                 moves_settled = False
             raise
@@ -1371,21 +1378,22 @@ class AGFSContextFS:
                 lease_thread.join()
             cleaned = self._remove_tree_if_present(candidate_path)
             released = not acquired
+            cleanup_error = None
             if acquired:
                 try:
                     if self._owns_resource_mutation_lock(lock_path, owner_token):
                         self._client.rm(lock_path, recursive=True)
                         released = True
-                except Exception:
+                except Exception as exc:
+                    cleanup_error = exc
                     logger.warning(
                         "Failed to release AGFS code-resource mutation lock: %s",
                         lock_path,
                     )
             settled = moves_settled and cleaned and released and not lease_lost.is_set()
-            if settled and rejection is not None:
-                rejection.agfs_rejection_settled = True
-            if not settled and (body_error is None or isinstance(body_error, Exception)):
-                raise AGFSWriteCompletionUnconfirmedError("AGFS resource lock completion is unconfirmed") from body_error
+            _raise_for_unconfirmed_completion(
+                settled, body_error, "AGFS resource lock completion is unconfirmed", cleanup_error=cleanup_error,
+            )
 
     @contextmanager
     def session_recovery_lock(self, uri: str, ctx: RequestContext, *, timeout_seconds=1.0):
@@ -1405,9 +1413,7 @@ class AGFSContextFS:
             try:
                 lease = stack.enter_context(self.resource_mutation_lock(uri, ctx, timeout_seconds=timeout_seconds))
             except TimeoutError as exc:
-                busy = SessionMutationBusyError("AGFS session recovery is busy")
-                busy.agfs_rejection_settled = getattr(exc, "agfs_rejection_settled", False)
-                raise busy from exc
+                raise SessionMutationBusyError("AGFS session recovery is busy") from exc
             token = _SESSION_RECOVERY.set((lease, (ctx.account_id, ctx.user_id, ctx.agent_id, ctx.session_id)))
             try:
                 yield lease
@@ -1988,9 +1994,7 @@ class AGFSContextFS:
             existing_meta_raw = self._read_optional_raw(meta_path)
             if existing_meta_raw is None:
                 if expected_version != 0:
-                    error = ConcurrentModificationError(node.uri, expected_version, 0)
-                    error.agfs_write_not_started = True
-                    raise error
+                    raise ConcurrentModificationError(node.uri, expected_version, 0)
                 self._remove_empty_code_resource_destination(
                     final_node_path,
                     lease,
@@ -2021,9 +2025,7 @@ class AGFSContextFS:
             ):
                 raise RuntimeError("invalid committed AGFS code-resource version")
             if expected_version != actual_version:
-                error = ConcurrentModificationError(node.uri, expected_version, actual_version)
-                error.agfs_write_not_started = True
-                raise error
+                raise ConcurrentModificationError(node.uri, expected_version, actual_version)
 
             existing = self.read_node(node.uri, ctx)
             if self._canonical_node_index_records(existing) != event_records:
@@ -2327,7 +2329,6 @@ class AGFSContextFS:
             return
 
         staging_path = None
-        rejection = None
         body_error = None
         if create_only:
             final_path = PurePosixPath(final_node_path.rstrip("/"))
@@ -2361,18 +2362,14 @@ class AGFSContextFS:
                         )
                     except (NodeNotFoundError, json.JSONDecodeError):
                         raise exc
-                    rejection = ConcurrentModificationError(node.uri, 0, existing.get("version", 1))
-                    raise rejection from exc
+                    raise ConcurrentModificationError(node.uri, 0, existing.get("version", 1)) from exc
         except BaseException as exc:
             body_error = exc
             raise
         finally:
             if staging_path:
                 cleaned = self._remove_tree_if_present(staging_path)
-                if not cleaned and (body_error is None or isinstance(body_error, Exception)):
-                    raise AGFSWriteCompletionUnconfirmedError("AGFS create staging cleanup is unconfirmed") from body_error
-                if rejection is not None and cleaned:
-                    rejection.agfs_rejection_settled = True
+                _raise_for_unconfirmed_completion(cleaned, body_error, "AGFS create staging cleanup is unconfirmed")
         if self._on_node_change is not None:
             self._on_node_change(node.uri)
 
@@ -2486,20 +2483,21 @@ class AGFSContextFS:
             metadata_cleaned = self._remove_file_if_present(temporary_meta_path)
             candidate_cleaned = self._remove_tree_if_present(candidate_lock_path)
             released = not lock_acquired
-            if lock_acquired and self._owns_update_lock(lock_path, token):
+            cleanup_error = None
+            if lock_acquired:
                 try:
-                    self._client.rm(lock_path, recursive=True)
-                    released = True
-                except AGFSClientError:
+                    if self._owns_update_lock(lock_path, token):
+                        self._client.rm(lock_path, recursive=True)
+                        released = True
+                except Exception as exc:
+                    cleanup_error = exc
                     logger.warning("Failed to release AGFS update lock: %s", lock_path)
             settled = metadata_cleaned and candidate_cleaned and released and not lease_lost.is_set()
             if not lock_acquired and body_error is not None and body_error is not rejection:
                 settled = settled and confirmed_rejection(body_error)
-            if not settled and (body_error is None or isinstance(body_error, Exception)):
-                if not isinstance(body_error, WriteCompletionUnconfirmedError):
-                    raise AGFSWriteCompletionUnconfirmedError("AGFS update lock completion is unconfirmed") from body_error
-            if rejection is not None:
-                rejection.agfs_rejection_settled = True
+            _raise_for_unconfirmed_completion(
+                settled, body_error, "AGFS update lock completion is unconfirmed", cleanup_error=cleanup_error,
+            )
 
     def _write_update_marker(
         self,
@@ -3416,9 +3414,7 @@ class AGFSContextFS:
                 self._client.rm(self._uri_to_agfs_path(uri), recursive=True)
             except AGFSClientError as e:
                 if rejection_status(e) == 404:
-                    error = NodeNotFoundError(uri)
-                    error.agfs_rejection_settled = True
-                    raise error from e
+                    raise NodeNotFoundError(uri) from e
                 raise
         if self._on_node_change is not None:
             self._on_node_change(uri, subtree=True)
