@@ -2638,14 +2638,14 @@ class AGFSContextFS:
     def _remove_tree_if_present(self, path: str) -> bool:
         try:
             self._client.rm(path.rstrip("/"), recursive=True)
-        except AGFSClientError as exc:
+        except Exception as exc:
             return rejection_status(exc) == 404
         return True
 
     def _remove_file_if_present(self, path: str) -> bool:
         try:
             self._client.rm(path)
-        except AGFSClientError as exc:
+        except Exception as exc:
             return rejection_status(exc) == 404
         return True
 

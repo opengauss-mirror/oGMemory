@@ -621,6 +621,46 @@ def test_durable_update_cannot_confirm_unacknowledged_lock_release(native_agfs, 
         assert fs.read_node(uri, ctx).metadata["version"] == version + 1
 
 
+@pytest.mark.parametrize("staging_name", [".meta.update-", ".update-lock-"])
+def test_malformed_cleanup_response_keeps_durable_update_unconfirmed(native_agfs, monkeypatch, staging_name):
+    from commit.write_receipts import WriteOutcomeUnknownError
+    from fs.agfs_adapter.agfs_context_fs import AGFSWriteCompletionUnconfirmedError
+    from service.api import MemoryWriteAPI
+    from tests.unit.commit.test_memory_identity import memory
+    from tests.unit.server.test_extraction_batch_recovery import NoModel
+
+    address, _, _ = native_agfs
+    client, fs, ctx = _runtime(address, "cleanup-gateway")
+    with client.session:
+        writer = MemoryWriteAPI(fs, NoModel(), directory_summary_enabled=False)
+        uri = writer.write_memory(memory("demo", category="preference", content="Likes milk."), ctx)["target_uri"]
+        version = fs.read_node(uri, ctx).metadata["version"]
+        update = memory("demo", category="preference", content="Also likes coffee.", target_uri=uri,
+                        expected_version=version, write_operation_id="durable-update")
+        delete = client.session.delete
+        responses = []
+
+        def gateway_delete(url, **kwargs):
+            path = kwargs.get("params", {}).get("path", "")
+            response = delete(url, **kwargs)
+            if staging_name in path:
+                responses.append("unconfirmed staging cleanup")
+                # pyagfs expects a JSON object and raises AttributeError for this gateway response.
+                response.status_code = 502
+                response._content = b'["gateway unavailable"]'
+            elif path.endswith(".update-lock"):
+                responses.append(response.status_code)
+            return response
+
+        monkeypatch.setattr(client.session, "delete", gateway_delete)
+        with pytest.raises(WriteOutcomeUnknownError) as caught:
+            writer.write_memory(update, ctx)
+
+        assert responses == ["unconfirmed staging cleanup", 200]
+        assert isinstance(caught.value.__cause__, AGFSWriteCompletionUnconfirmedError)
+        assert fs.read_node(uri, ctx).metadata["version"] == version + 1
+
+
 @pytest.mark.parametrize("entrypoint", ["http", "mcp"])
 @pytest.mark.parametrize("stage", ["acquire", "release"])
 def test_session_lock_uncertainty_reports_acknowledged_write(native_agfs, monkeypatch, entrypoint, stage):
