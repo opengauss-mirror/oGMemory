@@ -1,59 +1,116 @@
-# oGMemory 文档
+# oGMemory Documentation
 
-## 入门
+English | [中文](README_zh.md)
 
-- [特性能力与使用指南](/docs/features.md)：记忆写入、检索、管理、关系网络、学习复用等对外特性的介绍、操作步骤与效果验证。
-- [快速开始](/docs/QUICKSTART.md)：本地 CLI 启动，以及 Compose、ARM64 和 OpenClaw 部署入口。
-- [客户端接入总览](/docs/integrations/README.md)：HTTP、Python、MCP 和 Agent 插件的选择规则。
-- [memoryBot 特性说明与使用指南](/docs/memorybot.md)：能力介绍、单机与多实例部署，以及前台、HTTP 和 CLI 操作。
+**oGMemory** is a context lifecycle and long-term memory infrastructure for AI Agents—combining schema-driven extraction, Dreaming background consolidation, L0/L1/L2 hierarchical & hybrid BM25 retrieval, multi-tenant RBAC, skill sedimentation, code & document resources, Team Shared Spaces, Memory Viewer, and memoryBot.
 
-## 配置
+```mermaid
+flowchart LR
+    START["1. Getting Started & Config<br/>Quickstart · YAML & Env · Decision Models"] --> ARCH["2. Architecture & Features<br/>Software Design Specs · Capabilities & UI"]
+    START --> DEPLOY["3. Deployment & Operations<br/>Local · Compose · ARM64 · Migration · Ops"]
+    DEPLOY --> INTEG["4. External Integrations<br/>Agents · Databases & Backends · APIs"]
+    INTEG --> TEST["5. E2E Testing & Benchmarks<br/>Suite Index · Memory Eval · Browser UI"]
+```
 
-- [oGMemory 配置参考](/docs/OGMEMORY_ENV.md)：字段说明、环境变量映射和 SQL 直连示例。
-- [配置模板](/config/ogmem.reference.yaml)：所有部署模式共用的参考 YAML。
+---
 
-## 部署与运维
+## Quick Paths by Role
 
-- [Compose 部署](/deploy/compose/README_zh.md)：openGauss、oGMemory、HTTP 和 MCP 的容器部署。
-- [部署运维指南](/docs/deployment/deployment_operations_guide.md)：OpenClaw 容器部署、日志、健康检查和故障处理。
-- [Docker 部署说明](/docs/deployment/docker_deployment_guide.md)：镜像构建和容器运行参考。
-- [OpenClaw Context Engine 部署](/docs/deployment/openclaw_context_engine_quickstart_zh.md)：OpenClaw 单机接入。
-- [部署方式选择](/docs/deployment.md)：Compose、ARM64、源码和镜像部署。
-- [记忆导入导出](/docs/deployment/memory-migration.md)：维护窗口内的全量迁移、附件恢复与索引重建。
-- [Memory Viewer 使用指南](/docs/memory_viewer_guide.md)：连接账户、浏览记忆和查看运行状态。
-- [团队空间使用指南](/docs/shared_spaces.md)：成员管理、来源贡献、规则、团队记忆与读取权限，含前台截图和后台接口示例。
+| Your Role | Recommended Reading Path |
+| --- | --- |
+| **Agent / App Developer** | [Quickstart](QUICKSTART.md) → [AI Agent Integrations](integrations/agents/README.md) → [APIs & Protocols](integrations/apis/README.md) |
+| **Platform / SRE Engineer** | [Deployment & Operations Hub](deployment/README.md) → [Databases & Backends](integrations/backends/README.md) → [Configuration Reference](OGMEMORY_ENV_en.md) → [Operations Guide](deployment/deployment_operations_guide_en.md) |
+| **Team Admin / Power User** | [Features & Usage Guide](features_en.md) → [Team Shared Spaces](features_en.md#memory-sharing--access-control) → [Memory Viewer & memoryBot](features_en.md#interactive-workspaces-memory-viewer--memorybot) |
+| **Architect / Contributor** | [Software Architecture & Design](architecture/README.md) → [Repository Layout](architecture/repository-layout.md) → [E2E Testing & Evaluation](testing/README.md) |
 
-## 集成
+---
 
-- [集成总览](/docs/integrations/README.md)
-- [Agent 接入配置生成](/docs/integrations/plugin-config.md)
-- [HTTP REST](/docs/integrations/http-rest.md)
-- [Python API](/docs/integrations/python-api.md)
-- [MCP](/docs/integrations/mcp.md)
-- [MCP 协议兼容性](/docs/integrations/mcp-protocol-compatibility.md)
-- [通用 Agent Plugin](/docs/integrations/agent-plugins.md)
-- [Claude Code](/docs/integrations/claude-code.md)
-- [Codex](/docs/integrations/codex.md)
-- [OpenCode](/docs/integrations/opencode.md)
-- [DeepSeek Harness](/docs/integrations/deepseek-harness.md)
-- [Hermes Agent](/docs/integrations/hermes.md)
-- [Deep Agents](/docs/integrations/deepagents.md)
-- [OpenClaw](/docs/integrations/openclaw.md)
+## 1. Getting Started & Configuration
 
-## 架构
+Everything needed to install oGMemory, launch locally, and configure LLM, Embedding, storage, retrieval, and optional subsystems.
 
-- [memoryBot 设计](/docs/memorybot-design.md)：功能、数据模型、接口报文、多实例执行与验收。
-- [仓库目录说明](/docs/architecture/repository-layout.md)
-- [AGFS 目录规范](/docs/architecture/agfs-directory-spec.md)
-- [记忆卡片格式](/docs/architecture/memory-card-format.md)
-- [目录摘要流程](/docs/architecture/directory-summarizer-flow.md)
-- [节点处理流程](/docs/architecture/node-processing.md)
-- [异步索引设计](/docs/architecture/async-indexing.md)
-- [Dreaming 设计](/docs/architecture/dreaming.md)：证据评分、节点整理、有效事实投影及召回复用。
-- [记忆导入导出设计](/docs/architecture/memory-migration.md)
+| Document | Description |
+| --- | --- |
+| [Quickstart Guide](QUICKSTART.md) · [中文](QUICKSTART_zh.md) | Local setup with `ogmem onboard`, end-to-end `after_turn` → `compose` verification, Memory Viewer, and complete `ogmem` CLI reference. |
+| [Configuration Reference](OGMEMORY_ENV_en.md) · [中文](OGMEMORY_ENV.md) | Exhaustive YAML & `OGMEM_*` environment reference, `pyproject.toml` extras, openGauss 7.0.0-RC2/RC3/LTS compatibility matrix, CacheFS & PathLock pointers, and tuning knobs. |
+| [`config/ogmem.reference.yaml`](../config/ogmem.reference.yaml) | Single commented YAML template shared by local and container deployments. |
+| [Config Directory Guide](../config/README.md) | Reference files layout, hierarchical retrieval precedence, and AGFS/operator templates. |
 
-## 开发与测试
+---
 
-- [脚本与测试指南](/scripts/README.md)
-- [记忆评测教程](/docs/testing/memory-evaluation-guide-zh.md)：六个 Agent 宿主、MCP、LoCoMO 与自备数据的预检、四阶段命令、全部参数和结果口径。
-- [Jenkins 测试方案](/docs/testing/jenkins-test-strategy.md)：测试分层、触发矩阵和流水线设计。
+## 2. Software Architecture & Feature Guides
+
+Dedicated engineering design specifications in `docs/architecture/` paired with a unified user-facing feature & workbench guide.
+
+| Document | Description |
+| --- | --- |
+| [Software Architecture & Design Hub](architecture/README.md) · [中文](architecture/README_zh.md) | 13-domain system architecture overview and index to all subsystem design specs: [Repository Layout](architecture/repository-layout.md), [Memory Pipeline](architecture/memory-pipeline.md), [Dreaming](architecture/dreaming.md), [Storage & CacheFS](architecture/storage-and-cache.md), [Context & Skills](architecture/context-and-skills.md), [Graphs & Scene](architecture/graph-and-scene.md), [Knowledge & Code](architecture/knowledge-and-code.md), [Multimodal & M3](architecture/multimodal-and-m3.md), [Team Spaces & memoryBot](architecture/workspaces-and-spaces.md). |
+| [Features & Usage Guide](features_en.md) · [中文](features.md) | Practical walkthroughs and verification workflows for memory write/recall/Dreaming/management, CacheFS, compaction & tool-result externalization, skills & agent memory, relation networks, Scene Memory, code understanding & editing, Knowledge Bases, multimodal memory, Team Shared Spaces, Memory Viewer, and memoryBot. |
+
+---
+
+## 3. Deployment & Operations
+
+Production topologies, container builds, bare-metal & ARM64 quickstarts, Day-2 operations, and maintenance-window migration.
+
+| Document | Description |
+| --- | --- |
+| [Deployment & Operations Hub](deployment/README.md) · [中文](deployment/README_zh.md) | Runtime topology, Storage × Vector × Lexical compatibility matrix, port boundaries (`:8090` / `:8091`), and RBAC bootstrap. |
+| [Deployment Entry](deployment.md) | Quick decision table across Compose, ARM64, source, and custom image deployments. |
+| [Docker Build & Deployment Guide](deployment/docker_deployment_guide_en.md) · [中文](deployment/docker_deployment_guide.md) | Multi-target Dockerfiles, build args, container architecture, and troubleshooting. |
+| [Production Operations Guide](deployment/deployment_operations_guide_en.md) · [中文](deployment/deployment_operations_guide.md) | Health checks, logging, AGFS CacheFS observability & rollback, security hardening, upgrades, and recovery. |
+| [OpenClaw Source Deployment](deployment/openclaw_context_engine_quickstart.md) · [中文](deployment/openclaw_context_engine_quickstart_zh.md) | Running OpenClaw and oGMemory Context Engine directly on Linux without Docker. |
+| [Memory Migration Operations](deployment/memory-migration_en.md) · [中文](deployment/memory-migration.md) | Maintenance-window export, 4-way AGFS/SQL transfer, attachment restoration, target backup/recovery, and index rebuild. |
+| [Production Compose Stack (ZH)](../deploy/compose/README_zh.md) | Turnkey Compose deployment for openGauss, oGMemory HTTP/MCP, and AGFS. |
+| [ARM64 One-Click Quickstart (ZH)](../deploy/user-quickstart/README_zh.md) | Four-container ARM64 Linux experience with OpenClaw CE & MCP. |
+| [openGauss Container Guide (ZH)](../deploy/ogmem_opengauss_deploy.md) | Step-by-step openGauss + oGMemory container deployment. |
+| [Agent Tool & Experience Deployment](../deploy/agent-memory.md) | Enabling and operating trace-driven Agent Memory (`agent_memory.enabled`). |
+
+---
+
+## 4. External Integrations (`integrations/`)
+
+Browse the [Integrations Hub](integrations/README.md) ([中文](integrations/README_zh.md)), organized into three categories:
+
+### 4.1 AI Agent Clients & Host Plugins (`integrations/agents/`)
+
+| Guide | Description |
+| --- | --- |
+| [AI Agent Integrations Hub](integrations/agents/README.md) · [中文](integrations/agents/README_zh.md) | Full capability & lifecycle hook matrix and adapter selection guide. |
+| [Plugin Configuration Export](integrations/agents/plugin-config_en.md) · [中文](integrations/agents/plugin-config.md) | Generate client configs for existing agents via `ogmem onboard --mode plugin`. |
+| [Portable Agent Plugins](integrations/agents/agent-plugins_en.md) · [中文](integrations/agents/agent-plugins.md) | Cross-client Agent Plugins 1.0 stdio proxy and bundled memory Skill. |
+| **Native Host Plugins (8 Clients)** | [OpenClaw](integrations/agents/openclaw_en.md) ([中文](integrations/agents/openclaw.md)) · [Claude Code](integrations/agents/claude-code_en.md) ([中文](integrations/agents/claude-code.md)) · [Codex](integrations/agents/codex_en.md) ([中文](integrations/agents/codex.md)) · [ZCode](integrations/agents/zcode_en.md) ([中文](integrations/agents/zcode.md)) · [OpenCode (ZH)](integrations/agents/opencode.md) · [DeepSeek Harness (ZH)](integrations/agents/deepseek-harness.md) · [Hermes (ZH)](integrations/agents/hermes.md) · [QwenPaw (ZH)](integrations/agents/qwenpaw.md) |
+
+### 4.2 Databases, External Backends & Decision Models (`integrations/backends/`)
+
+| Guide | Description |
+| --- | --- |
+| [Databases & External Backends Hub](integrations/backends/README.md) · [中文](integrations/backends/README_zh.md) | Storage × Vector × Lexical compatibility matrix and vector-free mode options. |
+| [openGauss & PostgreSQL](integrations/backends/opengauss-postgres_en.md) · [中文](integrations/backends/opengauss-postgres.md) | Canonical SQL storage, HNSW vector search, and openGauss native BM25 (7.0.0-RC2 / RC3 / LTS). |
+| [Milvus 2.6 Vector Database](integrations/backends/milvus_en.md) · [中文](integrations/backends/milvus.md) | External Milvus 2.6 vector index integration via `pymilvus`. |
+| [RAGFlow External Knowledge Base](integrations/backends/ragflow_en.md) · [中文](integrations/backends/ragflow.md) | Managed document parsing, personal/shared KB ACLs, and CAS document replacement. |
+| [Redis & DynamicProvider (CacheFS / PathLock)](integrations/backends/cachefs-redis_en.md) · [中文](integrations/backends/cachefs-redis.md) | Opt-in AGFS read caching and cache-backed PathLock via Redis or custom C ABI v1 libraries. |
+| [Jev-Compatible Decision Models](integrations/backends/decision-models.md) · [中文](integrations/backends/decision-models_zh.md) | External decision model protocol for retrieval reranking and Lazy extraction gating. |
+
+### 4.3 APIs, Standard Protocols & Python Frameworks (`integrations/apis/`)
+
+| Guide | Description |
+| --- | --- |
+| [APIs, Protocols & Frameworks Hub](integrations/apis/README.md) · [中文](integrations/apis/README_zh.md) | Selection guide across HTTP REST, MCP Server, Python SDK, and LangChain Deep Agents middleware. |
+| [HTTP REST API](integrations/apis/http-rest_en.md) · [中文](integrations/apis/http-rest.md) | Complete 80+ route contract (`/compose`, `/after_turn`, `/compact`, `/memories/*`, `/knowledge-bases`, `/scenes`, `/bot`, `/admin`). |
+| [MCP Server](integrations/apis/mcp_en.md) · [中文](integrations/apis/mcp.md) | stdio, Streamable HTTP (`/mcp`), and SSE transports, 19 tools, and 10 resource URIs. |
+| [MCP Protocol Compatibility](integrations/apis/mcp-protocol-compatibility.md) · [中文](integrations/apis/mcp-protocol-compatibility_zh.md) | Dual-era MCP Python SDK 2.x protocol support (`2024-11-05` – `2026-07-28`). |
+| [Python API](integrations/apis/python-api_en.md) · [中文](integrations/apis/python-api.md) | In-process `MemoryService`, `MemoryWriteAPI`, and `ReadAPI` integration. |
+| [LangChain Deep Agents Middleware (ZH)](integrations/apis/deepagents.md) | In-process Python `OGMemoryMiddleware` for `create_deep_agent` (`invoke`/`ainvoke`/`stream`/`astream`). |
+
+---
+
+## 5. End-to-End Testing & Benchmarks
+
+End-to-end test suites, multi-host memory evaluation (`ingest → qa → judge → stat`), browser UI verification, and repository tooling scripts.
+
+| Document | Description |
+| --- | --- |
+| [E2E Testing & Memory Evaluation Guide](testing/README.md) · [中文](testing/README_zh.md) | Complete index and runnable guide for `tests/e2e/`: HTTP lifecycle, 1000-turn stress, concurrency perf, live plugin/RAGFlow smokes, multi-host LoCoMo & custom-dataset evaluation, and Shared Spaces browser UI verification. |
+| [tau2-bench Evaluation Report](benchmarks/tau2-bench/README.md) | Paired OpenClaw CE benchmark report, [results.json](benchmarks/tau2-bench/results.json), and [manifest.json](benchmarks/tau2-bench/manifest.json). |
+| [Scripts & Tooling Guide](../scripts/README.md) | Development, deployment check, standalone CV service, BEAM/M3, and maintenance scripts. |

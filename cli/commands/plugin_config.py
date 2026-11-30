@@ -101,7 +101,7 @@ def build_artifacts(adapter: str, connection: Connection) -> dict[str, str]:
             "4. Run node /absolute/path/plugins/agent-plugins/scripts/doctor.mjs. "
             "The expected tools are ogm_query_memory, ogm_read_memory and ogm_write_memory. "
             "The service must enable memory writes for the third tool.\n"
-            "5. Follow docs/integrations/agent-plugins.md for OpenClaw, DSH, Claude Code and Codex. "
+            "5. Follow docs/integrations/agents/agent-plugins.md for OpenClaw, DSH, Claude Code and Codex. "
             "This is model-driven memory, without lifecycle hooks.\n"
         )
     elif adapter == "openclaw":
@@ -167,7 +167,7 @@ def build_artifacts(adapter: str, connection: Connection) -> dict[str, str]:
         steps = (
             "1. Copy zcode-plugin.json to ~/.ogmemory/zcode-plugin.json or set "
             "OG_MEMORY_ZCODE_CONFIG to its private path.\n"
-            "2. Follow docs/integrations/zcode.md to load plugins/zcode and verify Python.\n"
+            "2. Follow docs/integrations/agents/zcode.md to load plugins/zcode and verify Python.\n"
             "3. Open a new task after enabling plugin hooks.\n"
         )
     elif adapter == "opencode":

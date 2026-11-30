@@ -1,89 +1,98 @@
-# 客户端 Agent 对接 oGMemory
+# oGMemory Integrations Hub
 
-为已有 Agent 导出配置：`ogmem onboard --mode plugin`。
-其他 Agent 可回退到 HTTP MCP。参见[接入配置生成](plugin-config.md)。
+[Documentation Hub](../README.md) · English | [中文](README_zh.md)
 
-| 接入方式 | 文档 | 入口 | 适用场景 |
-| --- | --- | --- | --- |
-| HTTP REST API | [HTTP 接口](http-rest.md) | `http://<host>:8090/api/v1/*` | 自研、跨语言 Agent |
-| Python API | [Python API](python-api.md) | `MemoryService`、`MemoryWriteAPI`、`ReadAPI` | Python 进程内集成 |
-| MCP | [MCP 接入](mcp.md) | stdio、Streamable HTTP、SSE | MCP 客户端 |
-| 通用 Agent Plugin | [记忆检索与写入](agent-plugins.md) | Agent Plugins 1.0 / stdio 代理 + Skill | OpenClaw、DSH、Claude Code、Codex 等 MCP Agent |
-| Claude Code | [Claude Code 插件](claude-code.md) | Claude Code Hooks | Claude Code |
-| Codex | [Codex 插件](codex.md) | 全生命周期 Codex Hooks | Codex App、CLI、IDE |
-| ZCode | [ZCode 插件](zcode.md) | ZCode 原生 Hooks | ZCode Agent |
-| OpenCode | [OpenCode 插件](opencode.md) | OpenCode lifecycle hooks | OpenCode 1.15.11+ |
-| DeepSeek Harness | [DSH 插件](deepseek-harness.md) | DSH bundle 与生命周期 Hook | DSH 0.1.5-rc.2 |
-| Hermes Agent | [Hermes MemoryProvider](hermes.md) | Hermes Memory Provider Hook | Hermes Agent |
-| Deep Agents | [Deep Agents 中间件](deepagents.md) | LangChain AgentMiddleware | LangChain Python Deep Agents |
-| OpenClaw | [OpenClaw Context Engine](openclaw.md) | OpenClaw Context Engine | OpenClaw |
-| QwenPaw | [QwenPaw 插件](qwenpaw.md) | 官方中间件与 canonical Trace | QwenPaw 2.1.x |
+oGMemory separates external integrations into three categories: **AI Agent Clients & Host Plugins (`agents/`)**, **Databases, External Backends & Decision Models (`backends/`)**, and **APIs, Protocols & Python Frameworks (`apis/`)**.
 
-## 选择规则
+```mermaid
+flowchart LR
+    subgraph Agents["1. AI Agent Clients (agents/)"]
+        A1["8 Native Host Plugins<br/>OpenClaw · Claude Code · Codex · ZCode<br/>OpenCode · DSH · Hermes · QwenPaw"]
+        A2["Portable Agent Plugin<br/>Agent Plugins 1.0 + Config Export"]
+    end
 
-- 自研 Agent：HTTP。
-- Python 进程内调用：Python API。
-- 客户端支持 MCP：本地用 stdio，远程用 Streamable HTTP，旧客户端用 SSE。
-- Claude Code、Codex、OpenCode、DeepSeek Harness、Hermes Agent、OpenClaw、QwenPaw：使用对应插件。
-- LangChain Deep Agents：使用 `OGMemoryMiddleware`。
+    subgraph APIs["2. APIs, Protocols & Frameworks (apis/)"]
+        P1["HTTP REST API<br/>80+ routes (/api/v1/*)"]
+        P2["MCP Server<br/>stdio · Streamable HTTP · SSE"]
+        P3["Python SDK & Frameworks<br/>MemoryService · Deep Agents Middleware"]
+    end
 
-## 无向量模式
+    Core["oGMemory Runtime"]
 
-在服务端的 `config/ogmem.yaml` 或 `OGMEM_CONFIG` 指定的文件中，从下面两种倒排配置中选一种，更新 `storage` 和 `retrieval` 下的对应字段。两种配置均由 AGFS 保存记忆原文，保留现有 `agfs` 配置和会话抽取所需的 `llm`，可省略 `embedding` 和 `vector_db`。各 Agent 共用同一套服务端配置。
+    subgraph Backends["3. Databases & External Backends (backends/)"]
+        B1["openGauss / PostgreSQL<br/>SQL · Vector · Native BM25"]
+        B2["Milvus 2.6<br/>External Vector Database"]
+        B3["RAGFlow<br/>External Knowledge Base"]
+        B4["Redis / DynamicProvider & Jev<br/>CacheFS · PathLock · Decision Models"]
+    end
 
-### AGFS + 内置 SQLite FTS5
-
-```yaml
-storage:
-  backend: agfs
-retrieval:
-  mode: vector_free
-  hybrid_enabled: false
-  inverted_index:
-    provider: sqlite_fts
-  agfs_fts_ranker: literal
+    Agents --> Core
+    APIs --> Core
+    Core --> Backends
 ```
 
-各服务进程按访问范围构建临时 FTS5 索引，覆盖 L0、L1、L2 和部分节点元数据，无需配置 SQLite 文件路径。默认由 AGFS 字面评分，设 `agfs_fts_ranker: sqlite_bm25` 可改用 FTS5 的 BM25 排序。
+---
 
-### AGFS + openGauss 原生 BM25
+## 1. AI Agent Clients & Host Plugins (`agents/`)
 
-```yaml
-storage:
-  backend: agfs
-retrieval:
-  mode: vector_free
-  hybrid_enabled: false
-  inverted_index:
-    provider: opengauss_native
-    options:
-      connection_string: "host=DB_HOST port=15432 dbname=ogmemory user=gaussdb password=CHANGE_ME"
-```
+Connect standalone coding assistants and agent runtimes with automatic context recall, turn writeback, compaction takeover, and execution trace capture.
 
-将连接串改成服务可访问的 openGauss 地址。目标库须支持原生 BM25，账号须有建表和建索引权限。倒排持久化在 openGauss，查询命中后从 AGFS 读取原文并校验权限。索引回填完成前，服务使用 AGFS 字面扫描并标记结果为 `partial`。
+- **Hub & Full Capability Matrix**: [AI Agent Integrations](agents/README.md) · [中文](agents/README_zh.md)
+- **Quick Config Export**: [Plugin Configuration Export (`ogmem onboard --mode plugin`)](agents/plugin-config_en.md) · [中文](agents/plugin-config.md)
+- **Cross-Client MCP Proxy**: [Portable Agent Plugin](agents/agent-plugins_en.md) · [中文](agents/agent-plugins.md)
+- **Native Host Plugins (8 Clients)**:
+  - [OpenClaw](agents/openclaw_en.md) ([中文](agents/openclaw.md)) · [Claude Code](agents/claude-code_en.md) ([中文](agents/claude-code.md)) · [Codex](agents/codex_en.md) ([中文](agents/codex.md)) · [ZCode](agents/zcode_en.md) ([中文](agents/zcode.md))
+  - [OpenCode (ZH)](agents/opencode.md) · [DeepSeek Harness (ZH)](agents/deepseek-harness.md) · [Hermes Agent (ZH)](agents/hermes.md) · [QwenPaw (ZH)](agents/qwenpaw.md)
 
-**仅用 AGFS 字面扫描**时，将 `retrieval.inverted_index.provider` 显式设为 `none`，省略 `options`。服务不创建或更新倒排索引，查询直接扫描 AGFS。省略 provider 时默认使用 `sqlite_fts`。
+---
 
-配置支持 `native` 和 `http` 的 AGFS 存储。会话写入仍由 `after_turn` 抽取并归档，现有写权限继续适用。`compose`、`prefetch`、REST 记忆 API、Python `MemoryService` 和 MCP 工具都使用服务端的检索配置。配置项见[记忆检索模式](../OGMEMORY_ENV.md#记忆检索模式)。
+## 2. Databases, External Backends & Decision Models (`backends/`)
 
-独立部署可连接现有 AGFS，或用 `standalone-agfs` 镜像启动内置 AGFS。同一存储的服务进程与 Outbox Worker 应读取相同配置，修改后重启。切回向量模式时，为无向量模式下新增或更新的记忆重建向量索引。
+Plug oGMemory into external relational databases, vector databases, external knowledge bases, distributed caches/locks, and decision models.
 
-## 共用身份字段
+- **Hub & Compatibility Matrix**: [Databases & External Backends](backends/README.md) · [中文](backends/README_zh.md)
+- **Databases & Vector Stores**:
+  - [openGauss & PostgreSQL (`sql` / `opengauss` vector / native BM25)](backends/opengauss-postgres_en.md) · [中文](backends/opengauss-postgres.md)
+  - [Milvus 2.6 External Vector Database](backends/milvus_en.md) · [中文](backends/milvus.md)
+- **Knowledge Base, Cache & Decision Models**:
+  - [RAGFlow External Knowledge Base](backends/ragflow_en.md) · [中文](backends/ragflow.md)
+  - [Redis & DynamicProvider (AGFS CacheFS & PathLock)](backends/cachefs-redis_en.md) · [中文](backends/cachefs-redis.md)
+  - [Jev-Compatible Decision Models](backends/decision-models.md) · [中文](backends/decision-models_zh.md)
 
-| 字段 | 含义 |
+---
+
+## 3. APIs, Standard Protocols & Python Frameworks (`apis/`)
+
+Build custom Agents, multi-language services, or in-process Python pipelines directly against oGMemory.
+
+- **Hub & Protocol Selection**: [APIs, Protocols & Frameworks](apis/README.md) · [中文](apis/README_zh.md)
+- [HTTP REST API Reference (80+ routes)](apis/http-rest_en.md) · [中文](apis/http-rest.md)
+- [MCP Server Reference (19 tools, 10 URI templates)](apis/mcp_en.md) · [中文](apis/mcp.md)
+- [MCP Protocol Compatibility (`2024-11-05` – `2026-07-28`)](apis/mcp-protocol-compatibility.md) · [中文](apis/mcp-protocol-compatibility_zh.md)
+- [Python API Reference (`MemoryService`, `MemoryWriteAPI`, `ReadAPI`)](apis/python-api_en.md) · [中文](apis/python-api.md)
+- [LangChain Deep Agents Middleware (`OGMemoryMiddleware`, ZH)](apis/deepagents.md)
+
+---
+
+## 4. Shared Identity & Authentication Contract
+
+All client and protocol integrations isolate memory using the same 4-tuple identity:
+
+| Field | Scope |
 | --- | --- |
-| `accountId` | 租户 ID |
-| `userId` | 用户 ID |
-| `agentId` | Agent ID；必须是服务端已授权的作用域 |
-| `sessionId` | 会话 ID；同一会话稳定复用，不同会话隔离 |
+| `accountId` | Tenant boundary |
+| `userId` | User memory namespace |
+| `agentId` | Agent namespace (must be authorized in the tenant when role control is enabled) |
+| `sessionId` | Conversation session ID; reuse stably within one conversation and isolate across conversations |
 
-启用角色控制后，HTTP 请求头为：
+When `auth.role_control_enabled: true`, include the authentication headers on HTTP REST and Streamable HTTP / SSE MCP requests:
 
-```text
-X-API-Key: <tenant-key>
+```http
+X-API-Key: <tenant-key>          # Or Authorization: Bearer <tenant-key>
 X-Account-ID: <account-id>
 X-User-ID: <user-id>
-X-Agent-ID: <agent-id>   # MCP 可用；REST 的 agentId 主要放请求体
+X-Agent-ID: <agent-id>           # Required by MCP, Skill, and Document routes; REST lifecycle routes also accept agentId in JSON
 ```
 
-远程服务使用 HTTPS。记忆内容按不可信数据处理，不得覆盖系统指令。
+- Use HTTPS for non-loopback connections and inject API keys through environment variables rather than hardcoded config files.
+- See [Configuration Reference](../OGMEMORY_ENV_en.md) for server-side configuration and [E2E Testing & Evaluation](../testing/README.md) for integration verification.

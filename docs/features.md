@@ -1,1527 +1,1242 @@
-# oGMemory 特性能力与使用指南
+# oGMemory 特性与用户使用指南
 
-oGMemory 帮助 Agent 保存和查找长期记忆、在连续任务中使用上下文，并从执行过程积累可复用的经验与技能。应用可对接代码和多模态材料，通过统一身份在多个客户端之间使用记忆。
+[English](features_en.md) | 中文
+
+oGMemory 是面向 AI Agent 与企业应用的多租户长期记忆与上下文管理引擎，帮助系统持久化长期记忆、在长会话中治理上下文、从执行轨迹中沉淀经验与技能，并统一接入代码仓库、外部知识库、多模态内容、团队共享空间以及可视化工作台（Memory Viewer 与 memoryBot）。
+
+> 本文档聚焦**面向产品用户的能力说明、配置片段、HTTP / CLI 用法与界面操作流程**；底层系统架构与协议细节请参阅 [架构与设计文档](architecture/README_zh.md)，完整部署与环境变量请参阅 [快速开始](QUICKSTART_zh.md) 与 [配置说明](OGMEMORY_ENV.md)。
+
+---
 
 ## 特性总览
 
-| 特性 | 使用效果 |
-| --- | --- |
-| [记忆写入](#记忆写入) | 将原话、对话和业务交互保存为记忆，持续补充和更新事实。 |
-| [记忆检索](#记忆检索) | 按问题查找相关记忆，读取回答所需的摘要与详情。 |
-| [记忆管理](#记忆管理) | 浏览、盘点和读取记忆，按用户要求遗忘指定内容。 |
-| [记忆后台整理 Dreaming](#记忆后台整理-dreaming) | 异步合并同类记忆、压制过时事实，并维护证据与冷热状态。 |
-| [记忆导入导出](#记忆导入导出) | 在不同机器及 AGFS、SQL 存储模式之间迁移持久化记忆，恢复附件并重建检索索引。 |
-| [上下文管理](#上下文管理) | 跨会话使用记忆，压缩长对话和工具结果，控制模型输入。 |
-| [技能学习与复用](#技能学习与复用) | 导入、学习和维护操作技能，在后续任务中复用。 |
-| [工具与经验学习](#工具与经验学习) | 从任务执行过程学习工具约束和解决方法。 |
-| [场景记忆](#场景记忆) | 关联同一活动的多项事实，支持综合理解和查询。 |
-| [记忆关系网络](#记忆关系网络) | 连接跨记忆的依赖与业务关系，沿关联路径补充回答所需事实。 |
-| [代码理解与编辑](#代码理解与编辑) | 定位代码实现、读取源码证据并执行精确编辑。 |
-| [多模态记忆](#多模态记忆) | 处理文档、图像、音频和视频，检索内容并追溯来源。 |
-| [记忆共享与权限管理](#记忆共享与权限管理) | 注册成员组成团队，授权来源生成团队记忆，按 ACL 检索；也可配置既有 Agent 共享。 |
-| [可视化管理](#可视化管理) | 查看记忆、技能、场景、处理进度及模型用量。 |
+| 特性模块 | 核心能力与使用效果 | 设计参考 |
+| --- | --- | --- |
+| [使用准备](#使用准备) | 多租户层级（`ROOT` → 租户 → 用户 → Agent）、API Key 鉴权与请求头规范。 | [架构与设计](architecture/README_zh.md) |
+| [记忆写入](#记忆写入) | 单条/轮次/批量写入与回执去重；YAML 分类体系；4 种抽取模式（`fast`/`eager`/`lazy`/`deterministic`）；卡片格式、两阶段节点处理与 Dreaming 后台维护。 | [架构与设计](architecture/README_zh.md) |
+| [记忆检索](#记忆检索) | `compose`/`query`/`read` 与 MCP 检索；`deterministic` 证据片段与 `owner_scope` 消歧；L0/L1/L2 分层读取；openGauss 原生 BM25 / SQLite FTS5 混合 RRF、`vector_free` 与 JEV 重排。 | [决策模型](integrations/backends/decision-models_zh.md) |
+| [记忆管理与缓存加速](#记忆管理与缓存加速) | 记忆分页盘点、软归档遗忘、离线迁移包（`ogmem migration`），以及可选的 AGFS CacheFS（Redis / DynamicProvider）读加速。 | [记忆迁移](deployment/memory-migration.md) |
+| [上下文管理](#上下文管理) | 滚动压缩、两阶段压缩、大工具结果外置化 v2 与 Artifact 字节级召回、TTL 缓存延迟与自适应 `Read`/`Bash` 过滤。 | [工具结果外置](../features/tool_result_externalization/README.md) |
+| [技能学习与复用](#技能学习与复用) | 轨迹沉淀与 Worked Examples IR、JSON / 20 MiB ZIP 校验与上传、MCP 技能工具与 `ogmem skill` CLI 同步。 | [架构与设计](architecture/README_zh.md) |
+| [工具与经验记忆](#工具与经验记忆) | 从完整执行轨迹中学习工具约束（`tool_memory`/`tool_evidence`）与可迁移任务经验（`experience`），支持按 `unit_key` 精准溯源。 | [Agent 记忆部署](../deploy/agent-memory.md) |
+| [记忆关系网络](#记忆关系网络) | SQL 语义关系图（`SemanticContextGraph` 一跳/受保护两跳扩展）与异构图记忆（`MemoryGraph` 溯源链与 PageRank）。 | [架构与设计](architecture/README_zh.md) |
+| [场景记忆](#场景记忆) | 自动或手动关联同一活动的多条记忆，支持 `revision` 乐观并发、热更新配置、`flush` 触发与 `/memory-viewer/#scenes` 视图。 | [架构与设计](architecture/README_zh.md) |
+| [代码理解与编辑](#代码理解与编辑) | 白名单工作区同步、四路融合检索（`full` / `candidate_local`）与 MCP `ogm_edit_file` 精确源码编辑。 | [MCP 接入](integrations/apis/mcp.md) |
+| [知识库与文档资源](#知识库与文档资源) | 外部知识库（RAGFlow）集成，支持个人库与账户共享库、成员读写 ACL、文档上传/替换/下载与检索。 | [配置说明](OGMEMORY_ENV.md) |
+| [多模态记忆](#多模态记忆) | 13 个内置多模态抽取算子、支持 `when` 条件与并行的 DAG 流水线，以及 M3 长视频情景记忆与问答流水线。 | [架构与设计](architecture/README_zh.md) |
+| [记忆共享与权限管理](#记忆共享与权限管理) | Agent 共享名单与完整的团队共享空间（成员管理、来源贡献、自由文本规则、单条 ACL 与后台隐私脱敏）。 | [架构与设计](architecture/README_zh.md) |
+| [交互工作台：Memory Viewer 与 memoryBot](#交互工作台memory-viewer-与-memorybot) | 浏览器可视化管理界面（租户、资源库、目录树、监控与任务中心）与内置长期记忆助手 memoryBot（资料问答、模板、计划与多实例接续）。 | [部署与运维](deployment/deployment_operations_guide.md) |
+| [接入方式与客户端生态](#接入方式与客户端生态) | HTTP REST、Python SDK、MCP 与主流 Coding / Agent 客户端（OpenClaw、Claude Code、Codex、OpenCode、Hermes 等）一键配置。 | [接入总览](integrations/README_zh.md) |
+
+---
 
 ## 使用准备
 
-准备已运行的 oGMemory HTTP 服务、LLM、Embedding 和持久化存储。服务启动与连接配置见 [快速开始](/docs/QUICKSTART.md)、[配置说明](/docs/OGMEMORY_ENV.md)。配置片段合并到服务使用的 YAML 文件后，重启服务使其生效；明确支持热更新的场景配置可通过管理接口修改。
+在开始使用各项特性前，先完成服务部署并确认 HTTP 服务（默认 `8090`）、持久化存储、LLM 与 Embedding 均已就绪（参见 [快速开始](QUICKSTART_zh.md) 与 [配置说明](OGMEMORY_ENV.md)）。YAML 配置变更在合并后重启服务生效；支持热更新的场景配置可通过管理接口实时修改。
 
-SQL 主存储和向量索引使用同一数据库连接与匹配的方言。HTTP、MCP 和索引服务使用相同的存储、身份和特性配置。
+### 启用角色控制与初始化租户
 
-在服务配置中启用角色控制并设置管理密钥，重启 HTTP 和 MCP 服务：
+生产与多用户场景应开启 `auth.role_control_enabled`，形成 **`ROOT`（部署管理员） → `accounts`（租户） → `users`（用户） → `agents`（Agent）** 的隔离边界：
 
 ```yaml
 auth:
   role_control_enabled: true
-  root_api_key: "<服务端 Root Key>"
+  root_api_key: "<服务端 Root Key>"   # 也可通过环境变量 OG_ROOT_API_KEY 提供
 ```
 
-管理密钥也可通过 `auth.admin_api_keys` 配置。
+使用 `ROOT_KEY` 初始化租户与首位管理员，再由租户管理员创建普通用户并注册 Agent（也可在 [Memory Viewer 租户管理](#租户管理) 中可视化完成）：
 
-| 信息 | 用途 |
+```bash
+export BASE="http://127.0.0.1:8090"
+export ROOT_KEY="<服务端 Root Key>"
+
+# 1. 创建租户与首位租户管理员（响应返回该管理员的 user_key）
+curl -fsS -X POST "$BASE/api/v1/admin/accounts" \
+  -H "X-API-Key: $ROOT_KEY" -H "Content-Type: application/json" \
+  -d '{"account_id":"acme","admin_user_id":"alice"}'
+
+export ADMIN_KEY="<响应中 alice 的 user_key>"
+
+# 2. 注册普通用户（role 支持 ADMIN / MEMBER；响应返回 bob 的 user_key）
+curl -fsS -X POST "$BASE/api/v1/admin/accounts/acme/users" \
+  -H "X-API-Key: $ADMIN_KEY" -H "Content-Type: application/json" \
+  -d '{"user_id":"bob","role":"MEMBER"}'
+
+# 3. 注册 Agent 并绑定归属用户（省略 owner_user_id 可保留未绑定状态）
+curl -fsS -X POST "$BASE/api/v1/admin/accounts/acme/agents" \
+  -H "X-API-Key: $ADMIN_KEY" -H "Content-Type: application/json" \
+  -d '{"agent_id":"ops-agent","owner_user_id":"bob"}'
+```
+
+### 客户端认证与常用请求头
+
+| 请求头 / 参数 | 用途说明 |
 | --- | --- |
-| HTTP 地址 | 访问记忆、会话、代码资源和管理接口 |
-| MCP 地址 | MCP 客户端发现并调用工具 |
-| 账户、用户、Agent | 标识数据归属和可见范围 |
-| API Key | 认证当前调用者，执行已授权操作 |
-| 会话 ID | 关联连续对话、写入与工具结果 |
+| `X-API-Key` 或 `Authorization: Bearer <key>` | 认证当前调用者；oGMemory API Key 与上游 LLM / Embedding 密钥独立配置。 |
+| `X-Account-ID` / `X-User-ID` / `X-Agent-ID` | 标识租户、用户与 Agent 空间范围（角色控制开启后，租户与用户以密钥绑定身份为准）。 |
+| `sessionId` / `session_id` | 关联同一连续会话中的对话、压缩、工具产物与写入回执。 |
 
-在客户端设置实际服务地址与身份：
+> 验证服务与当前身份范围：`curl -fsS -H "X-API-Key: $USER_KEY" "$BASE/api/v1/health"` 与 `GET /api/v1/memory-viewer/scope`。
 
-```bash
-export OGMEM_CONFIG='<服务配置文件路径>'
-export REPO_DIR='<oGMemory源码目录>'
-export RUN_ID="$(python -c 'import uuid; print(uuid.uuid4().hex[:10])')"
-export OGMEM_URL='http://127.0.0.1:8090'
-export OGMEM_MCP_URL='http://127.0.0.1:8091/mcp'
-export OG_ACCOUNT_ID='acct-dev'
-export OG_USER_ID='user-dev'
-export OG_AGENT_ID='agent-dev'
-export OG_AUTH_API_KEY='<oGMemory API Key>'
-```
-
-在源码目录安装示例依赖，后续 Python 命令使用同一环境：
-
-```bash
-cd "$REPO_DIR"
-python -m pip install -e .
-```
-
-创建实际账户、用户和已授权 Agent，示例统一使用所属账户的 Admin Key。`OG_ACCOUNT_ID`、`OG_USER_ID`、`OG_AGENT_ID` 与该密钥对应的身份保持一致。服务端 Root Key 用于管理账户；`OG_AUTH_API_KEY` 填写账户 Admin Key，与模型服务的 LLM、Embedding 密钥分别配置。
-
-每项特性的 Python 示例按顺序在同一 Python 会话中执行，先运行下面的公共调用代码。Shell 准备命令在启动该会话前执行，使导出的变量可被 Python 读取。
-
-```python
-import json
-import os
-import time
-from urllib.request import Request, urlopen
-from urllib.error import HTTPError
-
-BASE = os.environ["OGMEM_URL"].rstrip("/")
-ACCOUNT = os.environ["OG_ACCOUNT_ID"]
-USER = os.environ["OG_USER_ID"]
-AGENT = os.environ["OG_AGENT_ID"]
-RUN_ID = os.environ["RUN_ID"]
-HEADERS = {
-    "Content-Type": "application/json",
-    "X-API-Key": os.environ["OG_AUTH_API_KEY"],
-    "X-Account-ID": ACCOUNT,
-    "X-User-ID": USER,
-    "X-Agent-ID": AGENT,
-}
-
-def api(method, path, body=None):
-    data = None if body is None else json.dumps(body, ensure_ascii=False).encode("utf-8")
-    request = Request(BASE + path, data=data, headers=HEADERS, method=method)
-    with urlopen(request, timeout=600) as response:
-        return json.load(response)
-
-def wait_idle(session, timeout=180, *, agent=None):
-    deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
-        result = api("POST", "/api/v1/call/wait_until_idle", {
-            "agentId": AGENT if agent is None else agent, "sessionId": session, "timeoutSeconds": 10,
-            "drainOutbox": False, "waitOutbox": True,
-        })
-        if result.get("idle"):
-            return result
-        if result.get("outbox", {}).get("failed", 0):
-            raise RuntimeError(result)
-        time.sleep(1)
-    raise TimeoutError(f"会话处理超时：{result}")
-
-def remember(text, session, request_id):
-    deadline = time.monotonic() + 180
-    while time.monotonic() < deadline:
-        result = api("POST", "/api/v1/memories/write", {
-            "agentId": AGENT, "sessionId": session, "text": text,
-            "client_request_id": request_id, "force_extract": True, "wait": True,
-        })
-        if result.get("ok") and result.get("status") in {"completed", "duplicate"}:
-            wait_idle(session)
-            return result
-        if not result.get("retryable"):
-            raise RuntimeError(result)
-        time.sleep(1)
-    raise TimeoutError(f"写入处理超时：{result}")
-
-def find_memory(query, marker, types=None, timeout=90, *, agent=None):
-    deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
-        params = {"agentId": AGENT if agent is None else agent, "query": query, "top_k": 20}
-        if types:
-            params["types"] = types
-        try:
-            found = api("POST", "/api/v1/memories/query", params)
-        except HTTPError as error:
-            detail = json.loads(error.read())
-            if error.code == 500 and detail.get("error") == "required lexical backfill is not ready":
-                time.sleep(1)
-                continue
-            raise
-        for hit in found["hits"]:
-            if marker in (hit.get("abstract", "") + hit.get("content_excerpt", "")):
-                return hit
-        time.sleep(1)
-    raise TimeoutError(f"记忆索引等待超时：{marker}")
-
-scope = api("GET", "/api/v1/memory-viewer/scope")
-assert scope["role_control_active"] and scope["admin_mode"], scope
-assert (scope["account_id"], scope["user_id"]) == (ACCOUNT, USER), scope
-assert any(row["agent_id"] == AGENT for row in scope["agents"]), scope
-print(scope["account_id"], scope["user_id"], AGENT)
-print(api("GET", "/api/v1/health"))
-```
-
-将示例的 `acct-dev`、`user-dev`、`agent-dev` 替换为相应身份。查询返回的 URI、游标、任务 ID 和 revision 直接用于后续调用。写入以返回状态、持久化正文和检索结果共同验证；异步接收响应后，待处理与索引完成再验证召回。
-
-MCP 客户端按工具名调用服务，并通过 `arguments` 传入参数；客户端展示的工具名可能带服务名前缀。每项效果验证创建自己的示例事实或输入材料，使用 `RUN_ID` 区分运行。文件类能力的路径由调用方传入，生成器先创建样例文件和输出目录，再提交对应接口。
+---
 
 ## 记忆写入
 
-### 能力介绍
+oGMemory 将用户原话、对话轮次和业务交互提炼为分层长期记忆（`L0` 摘要、`L1` 概览、`L2` 正文），自动归类并持续更新事实，同时保留来源证据与幂等写入回执。
 
-oGMemory 将用户原话、对话消息和业务交互转为可长期使用的记忆，支持单条保存、完整轮次提交和批量消息接入。应用提交原始内容后，服务提取信息、识别类型并保存摘要、概览与正文。
+### 写入入口与幂等回执
 
-应用可持续提交新的项目事实、工作偏好和业务进展，使用会话标识关联连续交互，请求标识支持客户端重试去重。
+| 入口 | 协议 / 路径 | 适用场景与关键参数 |
+| --- | --- | --- |
+| 单条显式写入 | `POST /api/v1/memories/write` | 接收 `text`、`agentId`、`sessionId`、`client_request_id`、`force_extract`、`wait`。 |
+| 轮次提交 | `POST /api/v1/after_turn` | Agent 完成一轮交互后提交有序 `messages`（含 `role`/`content`），支持 `forceExtract`、`wait`、`clientRequestId`。 |
+| 批量接入 | `POST /api/v1/ingest_batch` | 批量写入历史消息，再配合 `/after_turn` 或会话提交触发抽取。 |
+| MCP 写入工具 | `ogm_write_memory` | 接收 `text` 或 `messages`，需开启 `mcp.enable_write_tools: true` 或 `mcp.default_toolset: read-write`。 |
+| 写入回执查询 | `GET /api/v1/sessions/{session_id}/write-requests[/{client_request_id}]` | 按 `client_request_id` 追踪写入进度；相同请求重放返回 `status: duplicate` 避免重复落盘。 |
 
-| 输入内容 | 典型记忆 |
-| --- | --- |
-| 身份与背景 | 用户画像 |
-| 工作、沟通和开发习惯 | 偏好 |
-| 项目、系统和组织信息 | 实体 |
-| 会议、行动和发生事项 | 事件 |
-| 问题、处理过程与结果 | 案例 |
-| 可重复使用的规律和方法 | 模式 |
+```bash
+# 显式写入并等待完成
+curl -fsS -X POST "$BASE/api/v1/memories/write" \
+  -H "X-API-Key: $USER_KEY" -H "Content-Type: application/json" \
+  -d '{
+    "agentId": "ops-agent",
+    "sessionId": "release-s1",
+    "text": "请记住：订单服务使用 Python 和 openGauss，每周四 20:00 发布，发布前必须完成接口回归和安全扫描。",
+    "client_request_id": "req-release-001",
+    "force_extract": true,
+    "wait": true
+  }'
 
-### 使用指南
+# 等待后台索引与 Outbox 处理完成
+curl -fsS -X POST "$BASE/api/v1/call/wait_until_idle" \
+  -H "X-API-Key: $USER_KEY" -H "Content-Type: application/json" \
+  -d '{"agentId":"ops-agent","sessionId":"release-s1","timeoutSeconds":30,"waitOutbox":true}'
+```
 
-启用写入接口：
+### YAML Schema 记忆分类体系
+
+抽取规则由 `extraction/schemas/definitions/*.yaml` 与 `agent_definitions/*.yaml` 驱动，按归属空间自动分目录存放：
+
+| 归属空间 | 记忆类别（`category`） | 典型内容 |
+| --- | --- | --- |
+| 用户空间（`users/{user_id}`） | `profile`、`preference`、`entity`、`event`、`fact`、`relation`、`session_summary`、`session_archive` | 身份背景、工作偏好、项目/系统实体、时间事件、通用事实、会话摘要与原文归档。 |
+| Agent 空间（`agents/{agent_id}`） | `case`、`pattern`、`tool`、`experience`、`skill` | 问题排查案例、可复用规律模式、工具使用约束、任务经验与 Agent Skill。 |
+
+### 四种记忆抽取选项
+
+根据成本、延迟与精度需求，可在 `memory.extraction` 下选择 4 种抽取方案：
+
+| 选项 | 配置方式 | 核心机制与适用场景 |
+| --- | --- | --- |
+| **`fast`（服务端默认）** | `memory.extraction.mode: fast` | 单批次合并执行卡片抽取与更新决策（1 次核心调用），兼顾吞吐、延迟与结构质量，适合绝大多数在线对话服务。 |
+| **`eager`（单轮 / 双轮抽取）** | `memory.extraction.mode: eager`<br>`dual_pass_enabled: false \| true` | 先完整抽取候选再执行合并决策；将 `dual_pass_enabled` 设为 `true` 时对同一文本段执行两轮原生抽取，提升长对话与多事实场景的召回率。 |
+| **`lazy`（ReAct + JEV 门控）** | `memory.extraction.mode: lazy`<br>`read_probability_threshold: 0.70` | 以 ReAct 方式按需检索已有旧记忆后再决定增量编辑或追加；配合 [决策模型（JEV）](integrations/backends/decision-models_zh.md) 可通过概率阈值过滤低相关旧记忆读取，降低上下文膨胀。 |
+| **`deterministic`（确定性抽取）** | `memory.extraction.engine: deterministic` | 不依赖 LLM 自由生成，结合 spaCy（`en_core_web_sm` / `zh_core_web_sm`）与规则引擎抽取结构化记忆，并以**原始消息片段（source span）为权威依据**；需安装 `deterministic` 可选依赖，`on_model_missing` 支持 `error`（默认严格检查）或 `rules_only`。 |
 
 ```yaml
-mcp:
-  enable_write_tools: true
+memory:
+  extraction:
+    mode: fast                       # fast（默认） / eager / lazy
+    dual_pass_enabled: false         # eager 模式下开启双轮抽取
+    read_probability_threshold: 0.70 # lazy 模式下 JEV 读取旧记忆的最低概率阈值
+    card_format_enabled: false       # 校验 entity/preference 卡片格式并在后台修复畸形输出
+    node_processing_enabled: false   # 在 eager / lazy 抽取后启用两阶段主题节点处理
+    # 切换确定性抽取引擎（需安装 deterministic 扩展与对应 spaCy 模型）：
+    # engine: deterministic
+    # deterministic:
+    #   spacy_model_en: en_core_web_sm
+    #   spacy_model_zh: zh_core_web_sm
+    #   on_model_missing: error      # error / rules_only
 ```
 
-创建独立项目事实，保存技术栈和发布要求：
+### 卡片格式与两阶段节点处理
 
-```python
-project = f"研发发布-{RUN_ID}"
-session = f"write-session-{RUN_ID}"
-initial = remember(
-    f"请记住：{project}项目使用 Python 和 openGauss，发布前必须完成接口回归和安全扫描。",
-    session, f"write-initial-{RUN_ID}",
-)
-print(initial["status"], initial["stats"])
+- **卡片格式校验（`card_format_enabled: true`）**：对 `entity` 和 `preference` 节点强制执行结构化 Markdown 卡片契约，输出畸形时在后台自动修复，避免长期更新破坏节点结构。
+- **两阶段节点处理（`node_processing_enabled: true`）**：在 `eager` 或 `lazy` 抽取阶段之后增加独立的主题节点归并处理，适合多话题长对话的精细整理。
+
+### 记忆后台整理 Dreaming
+
+在服务进程设置 `OGMEM_DREAMING_ENABLED=true` 并重启后启用。节点投影完成后自动进入后台整理，并按 UTC 日定期巡检存量记忆（支持 SQL 与 AGFS 存储后端，详细算法与快照复用设计见 [Dreaming 设计](architecture/dreaming.md)）：
+
+| 可观察效果 | 触发条件 |
+| --- | --- |
+| 同一主题的等价内容保留唯一代表项，互补卡片合并来源与条目（旧 URI 留别名） | 写入同一授权空间和范围，后台复核确认等价或互补 |
+| 当前检索返回最新事实，同一卡片内其余有效偏好继续可见 | 有来源支持的明确带日期更正（关闭旧事实区间） |
+| 多次独立 `event` 晋升为 `pattern`，多次独立 `case` 晋升为 Agent `experience` | 至少两份独立授权来源共同支持同一事实 |
+| 冷记忆仍可搜索，满足保护与宽限条件的低价值节点软退役，所有者可随时恢复 | 后台日巡检结合近 30 天热度与价值评分 |
+
+例如先保存住址苏州与饮品偏好，再保存自某日迁居杭州的明确记录；后台整理完成后，常规检索返回杭州且保留原有效偏好，也可按指定 ISO 时间点读取历史有效事实或恢复已退役节点：
+
+```bash
+# 按指定时间点读取有效原子事实
+curl -fsS -X POST "$BASE/api/v1/call/read_dreaming_memory" \
+  -H "X-API-Key: $USER_KEY" -H "Content-Type: application/json" \
+  -d '{"agentId":"ops-agent","uri":"ctx://acme/users/bob/memories/entities/order-svc","as_of":"2026-01-15T00:00:00Z"}'
+
+# 恢复归属空间内已退役的记忆节点
+curl -fsS -X POST "$BASE/api/v1/call/restore_dreaming_memory" \
+  -H "X-API-Key: $USER_KEY" -H "Content-Type: application/json" \
+  -d '{"agentId":"ops-agent","uri":"ctx://acme/users/bob/memories/patterns/paging-rule"}'
 ```
 
-Agent 完成一轮交互后，可一次提交有序消息。每条消息使用 `role`、`content`，并可携带来源标识与时间：
-
-```python
-turn = api("POST", "/api/v1/after_turn", {
-    "agentId": AGENT, "sessionId": f"write-turn-{RUN_ID}",
-    "messages": [
-        {"role": "user", "content": f"{project}项目的发布窗口为每周四晚上八点。"},
-        {"role": "assistant", "content": "发布窗口已记录。"},
-    ],
-    "forceExtract": True, "wait": True,
-    "clientRequestId": f"write-turn-request-{RUN_ID}",
-})
-print(turn["ok"], turn["status"], turn.get("writes_completed", 0))
-```
-
-HTTP `/api/v1/memories/write` 接收 `text`；MCP `ogm_write_memory` 接收 `text` 或 `messages`。用户要求保存时设置 `force_extract=true`，需要等待结果时设置 `wait=true`。生命周期接口 `/after_turn` 使用对应的 `forceExtract` 和 `clientRequestId` 字段。
-
-批量接入历史消息使用 `/api/v1/ingest_batch`，随后通过 `/after_turn` 提交轮次。相同请求重试保持会话、请求标识和内容一致，新的交互使用新的请求标识。
-
-### 效果验证
-
-写入返回 `ok=true`、`status=completed` 后，等待关联处理结束，再在新会话中查询并读取：
-
-```python
-wait_idle(session)
-wait_idle(f"write-turn-{RUN_ID}")
-selected = find_memory(
-    f"{project}项目使用什么技术栈、发布前有哪些要求？", project, types=["entity"],
-)
-detail = api("POST", "/api/v1/memories/read", {
-    "agentId": AGENT, "uri": selected["uri"], "level": "content",
-})
-print(selected["type"], selected["uri"], detail["content"])
-assert all(word in detail["content"] for word in (project, "Python", "openGauss", "接口回归", "安全扫描"))
-window = find_memory(
-    f"{project}项目的发布窗口是什么？", "每周四晚上八点", types=["event", "session_archive"],
-)
-window_detail = api("POST", "/api/v1/memories/read", {
-    "agentId": AGENT, "uri": window["uri"], "level": "content",
-})
-assert project in window_detail["content"]
-print(window_detail["content"])
-```
-
-实体正文包含生成的项目名称、Python、openGauss、接口回归和安全扫描。发布窗口查询返回该项目每周四晚上八点发布的记录。写入统计中的 `candidates_extracted`、`writes_completed` 和 `writes_failed` 用于核对处理结果；已完成请求的相同重试可返回 `status=duplicate`。
+---
 
 ## 记忆检索
 
-### 能力介绍
+oGMemory 提供语义、词法混合、无向量与决策重排等多种检索路径，并通过 `L0` 摘要 / `L1` 概览 / `L2` 正文分层控制召回成本。
 
-应用使用自然语言寻找相关记忆，支持语义查询、记忆类型筛选、结果数量和相关性阈值控制。命中结果包含相关性分数、摘要和精确 URI，可继续读取概览或正文，帮助 Agent 按回答需要获取信息。
+### 检索入口对比
 
-检索可结合向量语义与关键词匹配：语义查询适合改写表达，关键词匹配适合项目代号、接口名和精确术语。摘要、概览和正文的分层组织用于定位内容并控制读取量。
+| 入口 | 协议 / 路径 | 用途说明 |
+| --- | --- | --- |
+| 上下文组装 | `POST /api/v1/compose` | 面向对话主链路：按 `tokenBudget` 自动预取相关记忆、拼接系统提示与历史消息，直接输出可送入 LLM 的 `messages`。 |
+| 显式查询 | `POST /api/v1/memories/query` | 按自然语言返回命中列表（含 `uri`、`score`、`abstract`、`content_excerpt`），支持 `types`、`top_k`（`1–20`）、`score_threshold`。 |
+| 分层读取 | `POST /api/v1/memories/read` | 按精确 `uri` 读取 `level`: `abstract`（L0）、`overview`（L1）、`content`（L2）或 `all`；`max_chars` 支持 `1–50000`。 |
+| MCP 检索工具 | `ogm_query_memory` / `ogm_read_memory` | 协议客户端标准检索入口，使用 `agent_id`、`session_id` 标识范围；查询返回的 URI 原样用于详情读取。 |
 
-### 使用指南
+```bash
+# 1. 检索相关实体记忆
+curl -fsS -X POST "$BASE/api/v1/memories/query" \
+  -H "X-API-Key: $USER_KEY" -H "Content-Type: application/json" \
+  -d '{"agentId":"ops-agent","query":"订单服务使用什么技术栈，发布前有哪些检查？","types":["entity"],"top_k":5}'
 
-先创建一条独立事实，再用不同表达查询：
-
-```python
-project = f"search-{RUN_ID}"
-session = f"search-write-{RUN_ID}"
-remember(
-    f"请记住：{project}项目负责支付流水核对，每天输出交易差异报告。",
-    session, f"search-seed-{RUN_ID}",
-)
-wait_idle(session)
-selected = find_memory(
-    f"{project}项目如何对账并报告差异？", project, types=["entity"],
-)
-print(selected["uri"], selected["score"], selected["abstract"])
-for level in ("abstract", "overview", "content"):
-    print(api("POST", "/api/v1/memories/read", {
-        "agentId": AGENT, "uri": selected["uri"],
-        "level": level, "max_chars": 12000,
-    }))
+# 2. 按命中 URI 分层读取正文
+curl -fsS -X POST "$BASE/api/v1/memories/read" \
+  -H "X-API-Key: $USER_KEY" -H "Content-Type: application/json" \
+  -d '{"agentId":"ops-agent","uri":"<命中返回的 uri>","level":"content","max_chars":12000}'
 ```
 
-`types` 选择要查询的记忆类型；`top_k` 为 `1–20`，`score_threshold` 设置最低相关性分数。读取的 `level` 可选 `abstract`、`overview`、`content` 或 `all`；`max_chars` 为 `1–50000`，同时受服务响应上限约束。
+### 确定性证据片段与 `case` 归属消歧
 
-向量检索可与 SQLite FTS5 或 openGauss 原生 BM25 融合。服务与索引 Worker 维护 `inverted_index` 指定的索引，查询由 `hybrid_enabled` 控制是否融合。下例使用 openGauss 原生 BM25。
+- **`deterministic` `message_evidence`**：开启确定性抽取后，检索与上下文渲染可附带受预算约束的 `message_evidence` 结构，按查询词提取基于原话引用的片段，便于核对来源消息而非仅看模型改写摘要。
+- **`owner_scope` / `owner_agent_id` 消歧**：读取共享短 URI 或跨可见 Agent 空间的 `case` 节点时，可在 `POST /api/v1/memories/read` 请求体中显式传入 `"owner_scope": "user"` 或 `"owner_agent_id": "<agent_id>"`（或使用带明确空间前缀的规范 URI），避免多个可见 Agent 存在同名案例时产生歧义。
+
+### 分层展开与检索模式配置
+
+`retrieval.expand_hierarchy`（默认 `true`）控制是否沿 L0/L1 目录节点分层下钻；设为 `false` 时仅检索 L2 叶子节点，可减少检索轮次但可能跳过依赖目录摘要命中的条目（实例级配置，修改后需重启所有 Worker）。
+
+#### 1. 混合检索（向量 + openGauss 原生 BM25 / SQLite FTS5 RRF）
+
+适合同时兼顾语义改写与精确术语（项目代号、错误码、接口名）。API 服务与所有 Outbox Worker 必须保持相同 `inverted_index` 配置：
 
 ```yaml
 retrieval:
+  mode: default
   hybrid_enabled: true
+  expand_hierarchy: true
   vector_top_k: 100
   lexical_top_k: 50
   rrf_k: 60
   semantic_weight: 1.0
   lexical_weight: 1.0
   inverted_index:
-    provider: opengauss_native
+    provider: opengauss_native       # openGauss RC3/LTS 原生 BM25；或改用 sqlite_fts
+    options:
+      connection_string: "host=127.0.0.1 port=15432 dbname=ogmemory user=gaussdb password=CHANGE_ME"
+      table_name: lexical_index_opengauss_native
+      # provider 为 sqlite_fts 时改配：
+      # path: /data/ogmemory/lexical.db
 ```
 
-启用混合检索并重启服务后，对同一条自建项目事实执行两种查询：
+#### 2. 无向量模式（`vector_free`）
 
-```python
-exact = find_memory(project, project, types=["entity"])
-semantic = find_memory(
-    f"{project}项目如何对账并报告差异？", project, types=["entity"],
-)
-print(exact["uri"], exact["score"])
-print(semantic["uri"], semantic["score"])
-assert exact["uri"] == semantic["uri"]
-```
-
-首次查询会触发关键词索引回填，`find_memory` 等待回填就绪后继续查询。
-
-MCP 客户端调用 `ogm_query_memory` 和 `ogm_read_memory`；其身份和会话参数为 `agent_id`、`session_id`。查询返回的 URI 原样用于详情读取。
-
-### 效果验证
-
-“对账并报告差异”应命中写入的“支付流水核对、交易差异报告”。命中项包含生成的项目名称、URI、分数和摘要；三次读取分别返回摘要、概览和正文，正文对应同一项目事实。
-
-启用混合检索后，分别使用精确项目代号和自然语言改写提问，核对相同项目的命中 URI、排名与正文。响应中的 `truncated` 用于检查返回长度，相关性分数用于排序与筛选。
-
-## 记忆管理
-
-### 能力介绍
-
-应用可以浏览当前身份可见的记忆，按类型或分页盘点内容，读取完整详情，并根据用户要求遗忘指定记忆。目录、URI 和元数据帮助开发者定位具体条目，管理操作沿用账户、用户与 Agent 的访问范围。
-
-用户要求撤销保留信息时，对确认过的精确 URI 执行遗忘。管理界面提供相同内容的目录浏览与详情查看。
-
-### 使用指南
-
-启用写入与删除，创建两个独立主题的偏好：
+在无 Embedding 服务或轻量本地 AGFS 环境中，可关闭向量索引并直接基于词法与 AGFS 正文核验检索（需 `storage.backend: agfs`，保持 `hybrid_enabled: false`，并关闭团队空间、代码检索、场景记忆与技能沉淀）：
 
 ```yaml
-mcp:
-  enable_write_tools: true
-  enable_delete_tools: true
+retrieval:
+  mode: vector_free
+  hybrid_enabled: false
+  agfs_fts_ranker: literal           # literal（核验文本匹配排序）或 sqlite_bm25（FTS5 BM25 排序）
+  inverted_index:
+    provider: sqlite_fts             # sqlite_fts（进程内临时 FTS5）或 none（直接扫描 AGFS）
 ```
 
-```python
-from urllib.parse import urlencode
+#### 3. JEV 决策模型重排
 
-subjects = [f"manage-review-{RUN_ID}", f"manage-docs-{RUN_ID}"]
-facts = ["我偏好周二上午做代码评审", "我偏好周三下午整理开发文档"]
-expected_uris = set()
-for index, (subject, fact) in enumerate(zip(subjects, facts)):
-    session = f"manage-write-{index}-{RUN_ID}"
-    remember(f"请记住：在{subject}项目中，{fact}。",
-             session, f"manage-request-{index}-{RUN_ID}")
-    wait_idle(session)
-    selected = find_memory(subject, subject, types=["preference"])
-    expected_uris.add(selected["uri"])
+对高准确率问答场景，可配置 JEV 兼容协议决策模型（官方 Jev、Vercel 网关或自托管 Laya）执行证据重排，详细接入参见 [决策模型配置参考](integrations/backends/decision-models_zh.md)：
+
+```yaml
+decision:
+  provider: jev
+  base_url: "https://ai-gateway.vercel.sh/typesafe"
+  model: "typesafe-ai/jev"           # 密钥通过 OGMEM_DECISION_API_KEY 提供
+  timeout_seconds: 30
+
+retrieval:
+  decision_rerank_enabled: true
 ```
 
-偏好属于用户目录，分页请求使用 `type=preference`；`agentId` 用于选择 Agent 目录。将每页数量设为 1，使用返回的 `next_cursor` 继续读取：
+---
 
-```python
-cursor = None
-visible_uris = set()
-while True:
-    params = {"type": "preference", "limit": 1}
-    if cursor:
-        params["cursor"] = cursor
-    page = api("GET", "/api/v1/memories?" + urlencode(params))
-    visible_uris.update(item["uri"] for item in page["memories"])
-    assert page["count"] == len(page["memories"])
-    print(page["count"], page["truncated"], page["next_cursor"])
-    if expected_uris <= visible_uris or not page["truncated"]:
-        break
-    cursor = page["next_cursor"]
-assert expected_uris <= visible_uris
-print("已找到两个示例偏好")
+## 记忆管理与缓存加速
+
+### 分页浏览与软归档遗忘
+
+应用可按类型和游标分页盘点当前身份可见的记忆，并在确认精确 URI 后按软归档（`mode: archive`）方式遗忘，同时保留审计记录：
+
+```bash
+# 分页列出用户偏好记忆（MCP 对应 ogm_list_memories）
+curl -fsS -H "X-API-Key: $USER_KEY" \
+  "$BASE/api/v1/memories?type=preference&limit=20"
+# 若响应 truncated=true，携带 &cursor=<next_cursor> 继续翻页
+
+# 确认内容后执行软归档遗忘（MCP 对应 ogm_delete_memory，需 mcp.enable_delete_tools: true）
+curl -fsS -X POST "$BASE/api/v1/memories/delete" \
+  -H "X-API-Key: $USER_KEY" -H "Content-Type: application/json" \
+  -d '{
+    "agentId": "ops-agent",
+    "sessionId": "manage-s1",
+    "uri": "<已确认的精确记忆 URI>",
+    "reason": "用户要求撤销该偏好"
+  }'
 ```
 
-MCP 对应工具为 `ogm_list_memories`，使用 `limit` 和 `cursor` 翻页。确认要遗忘的条目后，读取正文并提交目标 URI：
+### 离线记忆导入导出（跨机 / AGFS ↔ SQL 迁移）
 
-```python
-for uri in sorted(expected_uris):
-    detail = api("POST", "/api/v1/memories/read", {
-        "agentId": AGENT, "uri": uri, "level": "content",
-    })
-    print(uri, detail["content"])
+`ogmem migration` 通过统一 `.ogmem.tar.gz` 迁移包在任意两台机器以及 AGFS / SQL 四种存储组合之间迁移持久化记忆，保留节点内容、摘要、状态、所属范围、关系、历史归档及声明的本地附件，并在目标端按自身模型配置重建向量与词法索引（不复用旧向量，不迁移运行中会话或密钥）。
 
-target_uri = sorted(expected_uris)[0]
-confirmed = api("POST", "/api/v1/memories/read", {
-    "agentId": AGENT, "uri": target_uri, "level": "content",
-})
-print(confirmed)
-forgotten = api("POST", "/api/v1/memories/delete", {
-    "agentId": AGENT, "sessionId": f"manage-forget-{RUN_ID}",
-    "uri": target_uri, "reason": "用户要求撤销该示例偏好",
-})
-print(forgotten)
+维护窗口内停止源/目标业务服务后，在源、目标节点分别启动独立迁移服务（默认端口 `8091`，使用 `auth.root_api_key` 或 `OGMEM_MIGRATION_API_KEY` 登录）：
+
+```bash
+ogmem migration \
+  --config /path/to/ogmem.yaml \
+  --workspace /path/to/migration-work \
+  --asset-root /path/to/persistent-assets \
+  --maintenance-confirmed
 ```
 
-### 效果验证
+随后通过浏览器访问 `http://127.0.0.1:8091` 执行导出、上传预检与导入。完整停写检查、RLS 权限与容量限制见 [记忆导入导出操作说明](deployment/memory-migration.md)。
 
-两个自建主题的 URI 应出现在分页结果中，单页 `count` 等于该页实际条目数。读取正文分别对应代码评审与文档整理偏好。
+### 可选 AGFS CacheFS 读加速
 
-遗忘响应应包含 `ok=true`、`deleted=true`、`mode=archive` 和确认过的 URI；审计记录中的目标、原因和会话应与请求一致。
+使用 AGFS 存储后端时，可在 AGFS 服务配置（参考 `config/agfs/config.reference.yaml`）中启用 **CacheFS** 为热点小文件完整读取（`Read(0, -1)`）与目录列表提供分布式缓存加速。
 
-## 记忆后台整理 Dreaming
+- **适用前提**：必须由**单个 AGFS 实例独占写入**对应的 LocalFS、S3FS 或 SQLite 版 SQLFS 挂载（多个 Python HTTP 客户端可共享该 AGFS 实例；禁止旁路直接修改底层文件或另起嵌入式 AGFS 指向同一存储）。
+- **安全隔离与自动回源**：锁文件、租约/声明文件、暂存状态以及可写句柄存续期间自动 bypass；显式请求 `fresh=true` 的目录读取直接回源；包装 S3FS / SQLFS 时自动关闭插件内部缓存；Redis 故障时自动降级回源并在每秒有界探测恢复后切换新 epoch（无需 `FLUSHDB`）。
 
-AGFS 部署可在服务进程设置 `OGMEM_DREAMING_ENABLED=true` 后重启。节点投影完成后进入后台整理，定期复查存量。AGFS 配置见[配置参考](/docs/OGMEMORY_ENV.md)。
+在传给 `agfs-server -c` 的配置文件中追加以下片段（支持 `redis` 或遵循 `cache_runtime/include/cache_provider_v1.h` C ABI 的可信 `dynamic` 适配器）：
 
-| 你会看到 | 触发条件 |
-| --- | --- |
-| 同一主题的等价内容只保留一个代表项，两张互补卡片合并来源和条目 | 写入同一授权空间和范围，后台确认语义 |
-| 当前结果使用新事实，部分过时的卡片仍返回有效条目 | 有来源支持的明确带日期纠正 |
-| 多次独立事件形成规律，多次独立案例形成 Agent 经验 | 两份独立来源支持同一事实 |
-| 冷记忆仍可搜索，符合保护与宽限条件的低价值节点软退役 | 后台日巡检 |
+```yaml
+cache:
+  provider: redis                    # 或 dynamic（在 params 中提供 library 与 endpoint）
+  command_timeout_ms: 50
+  max_inflight: 32
+  params:
+    mode: standalone
+    endpoints: ["redis://127.0.0.1:6379"]   # 跨主机建议使用 rediss:// 并配置最小 ACL（GETRANGE/GET/SET/DEL/PING）
+    pool_size: 32
+    connect_timeout_ms: 1000
+    # password_env: OGMEM_CACHE_REDIS_PASSWORD
 
-例如先保存住址苏州，再保存自某日迁居杭州的明确记录。后台任务结束后，用原检索入口查询当前住址。结果显示杭州，同卡片中仍有效的偏好继续可见。配置、支持类型、历史读取与测量口径见[Dreaming 架构设计](/docs/architecture/dreaming.md)。
+cachefs:
+  enabled: true
+  namespace: ogmemory-prod           # 多部署键空间隔离
+  mounts: [/local]                   # 支持 localfs、s3fs、SQLite sqlfs
+  max_file_size_bytes: 1048576       # 默认 1 MiB，配置上限 16 MiB
+  max_dir_entries: 4096
+  max_dir_encoded_bytes: 4194304
+  file_ttl_seconds: 300              # 上限 86400 秒
+  dir_ttl_seconds: 30
+  traversal_mode: backend
+  bypass_prefixes: []
+```
 
-## 记忆导入导出
+**观测与无损回滚**：
 
-### 能力介绍
+```bash
+# 查看按挂载聚合的 Hits / Misses / Bypasses / Failures / Fills / Coalesced / Epochs
+curl -fsS http://127.0.0.1:1833/api/v1/cachefs/stats
+```
 
-通过统一迁移包在不同机器之间迁移已持久化记忆，自动适配 AGFS／SQL 内容存储。保留节点内容、摘要、状态、所属范围、关系、历史归档及声明的本地附件；目标使用自身配置重建检索索引，不复用旧向量。
+如需回滚，只需将 `cachefs.enabled` 改为 `false` 并重启 AGFS 服务即可；持久化文件格式完全不变，无需清空共享 Redis。
 
-### 使用指南
-
-在维护窗口内停止源、目标业务写入，准备空目标。通过 Memory Viewer 的“导入导出”入口查看启动说明，在独立迁移页面执行源端导出和目标端上传、预检、导入。预检展示模型、维度及存储差异；来源描述不会覆盖目标配置。
-
-迁移不接续运行中会话，不复制凭证、连接配置或工作区同步状态。启动命令、管理员认证、附件目录与操作步骤统一见[操作说明](/docs/deployment/memory-migration.md)，数据范围和协议见[设计说明](/docs/architecture/memory-migration.md)。
-
-### 效果验证
-
-检查迁移报告中的数据对账和索引结果；启动正常业务服务后验证记忆读取、检索、证据及附件访问，并确认租户隔离和归档状态。非空目标、损坏包或不支持的数据会被拒绝。
+---
 
 ## 上下文管理
 
-### 能力介绍
+上下文管理覆盖从单轮预取组装到长对话压缩与超大工具输出治理的完整生命周期，确保 Agent 在有限上下文窗口内保持高信噪比。
 
-应用在模型请求前组装相关记忆和会话进展，在长对话中压缩历史，在会话结束时提交和释放运行状态。Agent 因而能够跨会话使用已保存事实，并在有限上下文窗口内继续完成任务。
-
-上下文管理同时处理较大的工具结果：模型接收有界摘要与必要证据，完整原文可按需搜索或分段读取。
-
-### 使用指南
-
-开启预取并配置候选数量：
+### 会话生命周期与滚动压缩
 
 ```yaml
 memory:
   prefetch_enabled: true
   prefetch_top_k: 5
+  rolling_compress_enabled: true
+  compact_prepare_token_ttl: 300
+```
+
+标准接入链路为 **`/api/v1/prefetch`（可选预热） → `/api/v1/compose`（按 `tokenBudget` 组装 `messages`） → 调用业务 LLM → `/api/v1/after_turn`（提交轮次） → `/api/v1/dispose`（会话结束释放状态）**。
+
+当单会话对话变长时，使用**两阶段压缩（Two-Stage Compaction）**安全生成摘要并回收历史 Token，避免并发写入丢失：
+
+```bash
+# 阶段 1：准备压缩并获取一次性 prepareToken
+TOKEN=$(curl -fsS -X POST "$BASE/api/v1/prepare_compaction" \
+  -H "X-API-Key: $USER_KEY" -H "Content-Type: application/json" \
+  -d '{"agentId":"ops-agent","sessionId":"release-s1","summaryMaxChars":2000,"shortTermIndexMode":"sync"}' \
+  | jq -er '.prepareToken')
+
+# 阶段 2：凭令牌执行压缩
+curl -fsS -X POST "$BASE/api/v1/compact" \
+  -H "X-API-Key: $USER_KEY" -H "Content-Type: application/json" \
+  -d "{\"agentId\":\"ops-agent\",\"sessionId\":\"release-s1\",\"prepareToken\":\"$TOKEN\",\"tokenBudget\":8000,\"summaryMaxChars\":2000,\"shortTermIndexMode\":\"sync\"}"
+```
+
+### 大工具结果外置化 v2 与 Artifact 字节级召回
+
+开启后，超过 `single_result_chars`（默认 `20000`）的工具输出会在送入模型前外置为持久化 Artifact，向模型返回有界摘要与关键证据存根，需要细节时再按字节区间或关键词精准回查原文（详参见 [大工具结果外置化说明](../features/tool_result_externalization/README.md)）：
+
+```yaml
 tool_result_externalization:
   enabled: true
-  first_view_enabled: true
+  first_view_enabled: true           # 工具返回后、首次请求模型前即刻治理
+  single_result_chars: 20000
+  synopsis_max_chars: 2000
+  stub_summary_turn_chars: 12000
+  read_default_bytes: 32768
 ```
 
-创建独立项目事实，在新会话中组装模型消息：
+```bash
+# 1. 首次视图治理（适配器在工具返回后、调用 LLM 前执行）
+curl -fsS -X POST "$BASE/api/v1/govern_first_view_tool_result" \
+  -H "X-API-Key: $USER_KEY" -H "Content-Type: application/json" \
+  -d '{"agentId":"ops-agent","sessionId":"s1","adapterId":"cli-host","turnId":"t1","toolCallId":"c1","toolName":"run_tests","content":"<超大日志文本>"}'
 
-```python
-project = f"context-{RUN_ID}"
-write_session = f"context-write-{RUN_ID}"
-remember(
-    f"请记住：{project}项目每周四晚上八点发布，发布前完成接口回归和安全扫描。",
-    write_session, f"context-seed-{RUN_ID}",
-)
-wait_idle(write_session)
-session = f"context-read-{RUN_ID}"
-question = f"{project}项目的发布安排和检查要求是什么？"
-api("POST", "/api/v1/prefetch", {
-    "agentId": AGENT, "sessionId": session, "query": question, "prefetchTopK": 5,
-})
-composed = api("POST", "/api/v1/compose", {
-    "agentId": AGENT, "sessionId": session, "prompt": question,
-    "messages": [{"role": "user", "content": question}], "tokenBudget": 16000,
-})
-model_messages = composed["messages"]
-print(composed["estimatedTokens"], composed["budgetUsedBySlot"])
-print(model_messages)
+# 2. 列举会话 Artifact、按关键词检索或按字节范围精确召回原文
+curl -fsS -H "X-API-Key: $USER_KEY" "$BASE/api/v1/sessions/s1/tool-results?agentId=ops-agent"
+curl -fsS -X POST "$BASE/api/v1/sessions/s1/tool-results/search" \
+  -H "X-API-Key: $USER_KEY" -H "Content-Type: application/json" \
+  -d '{"agentId":"ops-agent","query":"AssertionError","top_k":5}'
+curl -fsS -H "X-API-Key: $USER_KEY" \
+  "$BASE/api/v1/sessions/s1/tool-results/<artifact_id>?agentId=ops-agent&offset_bytes=0&length_bytes=32768"
 ```
 
-将 `model_messages` 交给业务模型。轮次完成后，使用 `/after_turn` 提交用户、助手和工具消息；长会话先准备压缩，再使用返回的令牌完成压缩：
+### TTL 缓存延迟与自适应 `Read` / `Bash` 输出过滤
 
-```python
-api("POST", "/api/v1/ingest_batch", {
-    "agentId": AGENT, "sessionId": session,
-    "messages": [
-        {"role": "user", "content": f"{project}项目升级采用先灰度、后全量的顺序。灰度前运行接口回归，检查错误率与数据库查询延迟，完成升级和回滚脚本验证。"},
-        {"role": "assistant", "content": "先完成灰度验证，再由负责人确认全量发布。"},
-        {"role": "user", "content": "负责人确认后进入全量发布，全量后继续观察错误率和查询延迟，并保留回滚窗口。"},
-    ],
-})
-prepared = api("POST", "/api/v1/prepare_compaction", {
-    "agentId": AGENT, "sessionId": session,
-    "summaryMaxChars": 2000, "shortTermIndexMode": "sync",
-})
-compacted = api("POST", "/api/v1/compact", {
-    "agentId": AGENT, "sessionId": session, "prepareToken": prepared["prepareToken"],
-    "tokenBudget": 8000, "summaryMaxChars": 2000, "shortTermIndexMode": "sync",
-})
-print(compacted)
+- **TTL 缓存延迟（Cache-Delay）**：在 Prompt Prefix 缓存尚未过期的空闲窗口内延迟压缩中等体积工具结果，避免破坏上游 LLM KV-Cache 命中率（详见 [工具结果优化说明](../features/tool_result_optimization/README.md)）：
+
+```yaml
+tool_result_optimization:
+  cache_delay:
+    enabled: true
+    delayed_result_chars: 2000
+    idle_ttl_seconds: 300
 ```
 
-大工具结果处理可配置 `tool_result_externalization.enabled=true` 和 `first_view_enabled=true`；适配器在工具返回后、模型请求前调用 `/api/v1/govern_first_view_tool_result`，向接口提供真实会话、回合及工具调用标识。下面自行生成日志作为输入：
-
-```python
-from urllib.parse import quote, urlencode
-
-artifact_session = f"context-artifact-{RUN_ID}"
-log = "INFO operation completed\n" * 1000 + f"request={RUN_ID} status=200\n"
-governed = api("POST", "/api/v1/govern_first_view_tool_result", {
-    "agentId": AGENT, "sessionId": artifact_session, "adapterId": "developer-host",
-    "turnId": f"turn-{RUN_ID}", "toolCallId": f"call-{RUN_ID}",
-    "toolName": "generate_log", "content": log,
-})
-base = f"/api/v1/sessions/{quote(artifact_session, safe='')}/tool-results"
-artifacts = api("GET", base + "?" + urlencode({"agentId": AGENT}))
-artifact_id = artifacts["artifacts"][0]["artifact_id"]
-original = api("GET", f"{base}/{artifact_id}?" + urlencode({
-    "agentId": AGENT, "offset_bytes": 0, "length_bytes": 32768,
-}))
-print(governed["content"])
-print("原文字符数：", len(original["content"]))
-print("原文一致：", original["content"] == log)
-assert original["content"] == log
-```
-
-文件读取和命令输出也可生成精简内容，并保留可恢复的原文。启用工具输出处理：
+- **自适应 `Read` / `Bash` 输出过滤**：针对源码读取、测试报告、Git Diff 和报错日志自动裁剪冗余行，同时将完整原文存入可恢复的 `memory_uri`：
 
 ```yaml
 features:
   tool_output_filter:
     enabled: true
+    read_enabled: true
+    bash_enabled: true
+    adaptive_enabled: true
+    read_min_chars: 8000
+    bash_min_chars: 8000
 ```
 
-创建源码文件并执行差异比较，再分别提交实际文件内容和命令输出：
+对应接口为 `POST /api/v1/filter_read`（传入 `relative_path`、`content`）、`POST /api/v1/filter_bash`（传入 `command`、`output`、`exit_code`），以及通过返回的 `memory_uri` 恢复完整原文的 `POST /api/v1/tool_output_original`。
 
-```python
-from pathlib import Path
-import subprocess
-import tempfile
-
-with tempfile.TemporaryDirectory(prefix="ogmem-guide-") as directory:
-    source_path = Path(directory) / "sample.py"
-    updated_path = Path(directory) / "updated.py"
-    source = "def total():\n    value = 0\n" + "".join(
-        f"    value += {index}\n" for index in range(600)
-    ) + "    return value\n"
-    source_path.write_text(source)
-    updated_path.write_text(source.replace("value +=", "value -="))
-    diff = subprocess.run(
-        ["git", "diff", "--no-index", "--", str(source_path), str(updated_path)],
-        capture_output=True, text=True,
-    )
-    requests = [
-        ("filter_read", {"relative_path": source_path.name, "content": source_path.read_text()}, source),
-        ("filter_bash", {"command": "git diff --no-index sample.py updated.py", "output": diff.stdout,
-                         "exit_code": diff.returncode}, diff.stdout),
-    ]
-    for operation, payload, original_text in requests:
-        payload.update(agentId=AGENT, sessionId=f"filter-{RUN_ID}")
-        filtered = api("POST", f"/api/v1/{operation}", payload)
-        restored = api("POST", "/api/v1/tool_output_original", {
-            "agentId": AGENT, "memory_uri": filtered["memory_uri"], "max_chars": 50000,
-        })
-        assert filtered["ok"] and filtered["was_shortened"]
-        assert restored["original"] == original_text
-        print(operation, len(original_text), len(filtered["filtered_output"]), "原文一致")
-```
-
-会话结束时提交待处理内容并释放运行状态：
-
-```python
-disposed = api("POST", "/api/v1/dispose", {
-    "agentId": AGENT, "sessionId": session, "wait": True,
-})
-print(disposed)
-wait_idle(session)
-```
-
-### 效果验证
-
-- 新会话的 `compose.messages` 包含独立项目的发布安排和检查要求，可作为业务模型的输入。
-- `estimatedTokens` 与 `budgetUsedBySlot` 展示上下文占用；摘要、概览与正文按请求预算参与组装。
-- 压缩返回 `ok=true`、`compacted=true`；`result.summary` 保留项目的灰度、全量、负责人确认和回滚要求，Token 估算值反映压缩效果。
-- 日志治理返回 Artifact 引用，原文读取的 `content` 与自行生成的 `log` 一致；超过单次读取长度时，使用 `next_request` 分段获取。
-- 文件内容和命令差异输出精简后字符数减少，使用返回的 `memory_uri` 读取原文，打印“原文一致”。会话释放返回 `disposed=true`，后续等待返回 `idle=true`。
+---
 
 ## 技能学习与复用
 
-### 能力介绍
+oGMemory 支持将稳定的业务方法与脚本打包为 **Agent Skill**（包含 `SKILL.md` 及可选 `scripts/`、`assets/` 附件），既支持人工校验上传（存放在 `imported` 目录），也支持从高质量执行轨迹自动学习沉淀（存放在 `generated` 目录）。两类技能共用统一的发现、检索和读取入口。
 
-将稳定的操作方法保存为 Agent Skill，供后续任务按需发现和调用。技能可由开发者导入，也可从成功任务的执行记录中学习，经质量评估和审核后发布。已有技能支持更新、附件管理和删除，适合积累发布检查、数据处理、代码审查等可重复执行的工作方法。
+### 技能包校验、上传与更新（JSON / 20 MiB ZIP）
 
-客户端先按任务描述搜索技能，再读取匹配技能的步骤和附件。导入技能保存在 `imported` 目录，学习生成的技能保存在 `generated` 目录；两类技能使用统一的目录、搜索和读取入口。
+技能包支持 JSON 多文件对象或标准 ZIP 压缩包上传（单包上限 **20 MiB**）。写入与更新需使用账户 Admin Key 或具备技能发布权限的凭据：
 
-### 使用指南
+```bash
+# 1. 预校验 JSON 技能包
+curl -fsS -X POST "$BASE/api/v1/skills/validate?agent_id=ops-agent" \
+  -H "X-API-Key: $ADMIN_KEY" -H "Content-Type: application/json" \
+  -d '{
+    "data": {
+      "files": [
+        {"path": "SKILL.md", "content": "---\nname: release-checklist\ndescription: 执行发布前回归与安全核查\n---\n\n# 发布核查\n\n1. 执行接口回归。\n2. 核查服务健康状态。"},
+        {"path": "assets/checks.json", "content": "{\"checks\":[\"regression\",\"health\"]}", "media_type": "application/json"}
+      ]
+    }
+  }'
 
-技能管理使用账户 Admin Key。通过 HTTP 提交完整技能包；MCP 对应 `ogm_install_skill`、`ogm_list_skills`、`ogm_search_skills`、`ogm_read_skill`、`ogm_update_skill`。MCP 安装和更新启用 `read-write` 工具集或 `mcp.enable_write_tools=true`。
+# 2. 安装技能（创建返回 action=create, version=1；更新使用 PUT /api/v1/skills/release-checklist）
+curl -fsS -X POST "$BASE/api/v1/skills?agent_id=ops-agent" \
+  -H "X-API-Key: $ADMIN_KEY" -H "Content-Type: application/json" \
+  -d '<同上 JSON 包>'
 
-下面创建自含 Python 脚本的分批摘要技能，校验并安装，更新正文和附件后，从服务取回已保存脚本，用新的记录数量执行：
+# 也可直接上传 ZIP 压缩包（<= 20 MiB）
+curl -fsS -X POST "$BASE/api/v1/skills?agent_id=ops-agent" \
+  -H "X-API-Key: $ADMIN_KEY" -F "file=@release-checklist.zip"
 
-```python
-import subprocess
-import sys
-from urllib.parse import quote, urlencode
-
-skill_name = f"batch-digest-{RUN_ID}"
-skill_path = "/api/v1/skills/" + quote(skill_name, safe="")
-agent_query = urlencode({"agent_id": AGENT})
-program = r"""
-import hashlib, json, sys
-records = json.loads(sys.argv[1])
-max_batch_size = int(sys.argv[2])
-batches = []
-covered = []
-for start in range(0, len(records), max_batch_size):
-    batch = records[start:start + max_batch_size]
-    batches.append({
-        "count": len(batch),
-        "sha256": hashlib.sha256("\n".join(batch).encode()).hexdigest(),
-        "first_record": batch[0], "last_record": batch[-1],
-    })
-    covered.extend(batch)
-assert covered == records
-assert sum(item["count"] for item in batches) == len(records)
-print(json.dumps({"batches": batches, "verified_total": len(covered)}))
-"""
-skill_text = (f"---\nname: {skill_name}\ndescription: 按顺序分批计算记录摘要并校验完整覆盖。\n---\n\n"
-              "# 分批摘要\n\n1. 将JSON记录列表和每批上限作为参数传入 scripts/digest.py。\n"
-              "2. 按输入顺序计算各批SHA256摘要，输出批次边界和记录数。")
-package = {"files": [
-    {"path": "SKILL.md", "content": skill_text},
-    {"path": "scripts/digest.py", "content": program, "media_type": "text/x-python"},
-]}
-validation = api("POST", "/api/v1/skills/validate?" + agent_query, {"data": package})
-installed = api("POST", "/api/v1/skills?" + agent_query, {"data": package})
-matches = api("GET", "/api/v1/skills?" + urlencode({"agent_id": AGENT, "q": skill_name, "limit": 5}))
-original = api("GET", skill_path + "?" + urlencode({"agent_id": AGENT, "source": "imported"}))
-assert validation["valid"]
-assert installed["action"] == "create" and installed["version"] == 1
-assert any(item["name"] == skill_name for item in matches["skills"])
-assert "SHA256" in original["content"]
-package["files"][0]["content"] += "\n3. 核对各批记录总数，并确认覆盖顺序与输入一致。"
-package["files"].append({
-    "path": "assets/checklist.json", "content":
-    '{"checks":["ordered_coverage","count_sum"]}', "media_type": "application/json",
-})
-updated = api("PUT", skill_path + "?" + agent_query, {"data": package})
-latest = api("GET", skill_path + "?" + urlencode({"agent_id": AGENT, "source": "imported"}))
-attachment = api("GET", skill_path + "/assets/checklist.json?" + agent_query)
-saved_script = api("GET", skill_path + "/scripts/digest.py?" + agent_query)
-assert updated["action"] == "update" and updated["version"] == 2
-assert "覆盖顺序与输入一致" in latest["content"]
-assert json.loads(attachment["content"])["checks"] == ["ordered_coverage", "count_sum"]
-
-def run_batches(records, max_batch_size):
-    completed = subprocess.run(
-        [sys.executable, "-", json.dumps(records), str(max_batch_size)],
-        input=saved_script["content"], check=True, capture_output=True, text=True,
-    )
-    return json.loads(completed.stdout)
-
-new_records = [f"new-{index:03d}" for index in range(18)]
-reused = run_batches(new_records, 8)
-assert [item["count"] for item in reused["batches"]] == [8, 8, 2]
-assert reused["verified_total"] == len(new_records)
-print(latest["name"], updated["version"], attachment["content"])
-print([item["count"] for item in reused["batches"]], reused["verified_total"])
+# 3. 检索、读取正文与附件、删除
+curl -fsS -H "X-API-Key: $USER_KEY" "$BASE/api/v1/skills?agent_id=ops-agent&q=release&limit=10"
+curl -fsS -H "X-API-Key: $USER_KEY" "$BASE/api/v1/skills/release-checklist?agent_id=ops-agent&source=imported"
+curl -fsS -H "X-API-Key: $USER_KEY" "$BASE/api/v1/skills/release-checklist/assets/checks.json?agent_id=ops-agent"
+curl -fsS -X DELETE -H "X-API-Key: $ADMIN_KEY" "$BASE/api/v1/skills/release-checklist?agent_id=ops-agent&source=imported"
 ```
 
-技能包也可采用 ZIP 上传。更新时提交完整包，包内名称与目标技能一致。MCP 删除使用 `ogm_delete_skill`，HTTP 删除使用 `DELETE /api/v1/skills/<名称>?source=imported&agent_id=<Agent>`；MCP 删除入口启用 `mcp.enable_delete_tools=true` 或 `all` 工具集。
+### 轨迹沉淀与 Worked Examples IR
 
-自动技能学习使用 PostgreSQL SQL 存储，并启用：
+开启自动技能沉淀后，服务会持续扫描通过 `POST /api/v1/trace/events` 上报的完整成功执行轨迹（客户端 Hook 需设置 `OGMEM_TRACE_CAPTURE_CONTENT=1`），生成结构化 **Worked Examples IR** 并渲染为标准 `SKILL.md`，经质量打分与审核后发布到 `generated` 目录。
+
+> 多实例协同沉淀需使用 SQL 存储后端；AGFS 后端启用时需将 `service.workers` 设为 `1`。
 
 ```yaml
 skills:
   sedimentation:
     enabled: true
-    worked_examples_enabled: true
+    worked_examples_enabled: true    # 从首个成功轨迹生成 Worked Examples IR 并渲染至 SKILL.md
     min_evidence_turns: 1
     min_distinct_sessions: 1
     turn_score_threshold: 0.85
     publish_score_threshold: 0.90
+    # sync_target: ~/.agents/skills  # 可选：ogmem skill sync 默认本地同步目录
 ```
 
-上报完整的成功执行过程，包括用户目标、实际执行的代码和参数、工具输出、完成回复及轮次结束事件。下面创建独立 Agent，实际分三批计算250条记录的摘要，再查看该执行过程的技能候选评估：
+可通过 `GET /api/v1/skill-candidates?agent_id=ops-agent` 查看待审/已通过的候选摘要、证据轮次数及评估理由。
 
-```python
-import hashlib, time
-from urllib.parse import urlencode, quote
+### MCP 技能工具与 `ogmem skill` CLI
 
-learning_agent = f"skill-learner-{RUN_ID}"
-api("POST", f"/api/v1/admin/accounts/{ACCOUNT}/agents", {
-    "agent_id": learning_agent, "owner_user_id": USER,
-})
-session = f"skill-learning-{RUN_ID}"
-tool_name = f"digest_batch_{RUN_ID}"
-records = [f"record-{index:03d}" for index in range(250)]
+- **MCP 工具**：`ogm_list_skills`、`ogm_search_skills`、`ogm_read_skill`（只读默认可用）；`ogm_install_skill`、`ogm_update_skill`（需 `mcp.enable_write_tools: true`）；`ogm_delete_skill`（需 `mcp.enable_delete_tools: true`）。
+- **CLI 命令**：使用 `ogmem skill` 在本地查看候选并将服务端 `generated` 技能安全同步到 Agent 本地目录（由清单文件 `.ogmemory-managed-skills.json` 保护，不覆盖未托管技能）：
 
-def digest_batch(batch):
-    if not 1 <= len(batch) <= 100:
-        raise ValueError("每批记录数必须为1到100")
-    digest = hashlib.sha256("\n".join(batch).encode()).hexdigest()
-    return {"count": len(batch), "sha256": digest,
-            "first_record": batch[0], "last_record": batch[-1]}
-
-events = [{"event_type": "user_message", "prompt":
-           f"任务{RUN_ID}：将250条样例记录分批计算SHA256摘要，每批最多100条。核对每批记录数和总覆盖范围，保存可复用方法。"}]
-results = []
-for index, start in enumerate(range(0, len(records), 100)):
-    batch = records[start:start + 100]
-    result = digest_batch(batch)
-    results.append(result)
-    call_id = f"digest-{RUN_ID}-{index}"
-    events += [
-        {"event_type": "tool_start", "tool_name": tool_name,
-         "tool_use_id": call_id, "tool_input": {"batch": batch}},
-        {"event_type": "tool_success", "tool_name": tool_name,
-         "tool_use_id": call_id, "tool_response": result},
-    ]
-assert [item["count"] for item in results] == [100, 100, 50]
-assert sum(item["count"] for item in results) == len(records)
-answer = ("按输入顺序以100为步长切片，依次计算每批记录的SHA256摘要，"
-          "各批条数为[100,100,50]，合计250。每批核对count、first_record和last_record，"
-          "确认覆盖范围连续，再处理下一批；最终核对各批count之和等于原始记录总数。")
-events += [
-    {"event_type": "assistant_message", "assistant_message": answer},
-    {"event_type": "turn_end", "status": "ok", "assistant_message": answer},
-    {"event_type": "session_end", "status": "ok"},
-]
-for index, event in enumerate(events):
-    received = api("POST", "/api/v1/trace/events", {
-        "agent_id": learning_agent, "session_id": session,
-        "request_id": f"{RUN_ID}-skill-learning-{index}", "event": event,
-    })
-    assert received["ok"], received
-
-candidate = None
-deadline = time.monotonic() + 300
-while time.monotonic() < deadline:
-    candidates = api("GET", "/api/v1/skill-candidates?" +
-                     urlencode({"agent_id": learning_agent}))["candidates"]
-    if candidates:
-        candidate = candidates[0]
-        break
-    time.sleep(3)
-assert candidate and candidate["evidence_count"] >= 1
-assert candidate["summary"]
-print(candidate["summary"], candidate["state"], candidate["evidence_count"])
-print(candidate["reason"])
+```bash
+ogmem skill list --query release --limit 20
+ogmem skill show release-checklist --source generated --raw
+ogmem skill candidates --state pending
+ogmem skill sync --target-dir ~/.agents/skills --dry-run
+ogmem skill sync --target-dir ~/.agents/skills --prune
 ```
 
-### 效果验证
+---
 
-导入校验返回 `valid=true`，安装返回 `action=create`、`version=1`，搜索命中自建技能名称。更新后 `version=2`，正文增加完整覆盖检查，附件的 `checks` 包含 `ordered_coverage` 和 `count_sum`。
+## 工具与经验记忆
 
-执行的 Python 脚本来自保存后的技能附件。输入18条新记录、每批上限8条，返回批次条数 `[8, 8, 2]` 和 `verified_total=18`。
+启用 Agent 轨迹学习后，oGMemory 会从完整的 `tool_start` / `tool_success` / `assistant_reasoning` / `turn_end` 执行事件中自动提炼两类可迁移知识：
 
-自动学习入口接收真实执行记录后，候选摘要描述分批 SHA256 计算与完整覆盖方法，`evidence_count` 至少为1。`state` 和 `reason` 展示当前质量评估结论；通过审核的技能进入 `generated` 目录，使用统一的技能搜索与读取接口。
-
-## 工具与经验学习
-
-### 能力介绍
-
-从 Agent 完成任务的过程学习工具用法和处理经验，帮助后续任务复用已验证的参数约束、调用顺序和解决方法。工具知识记录适用条件与可核验事实，任务经验记录可迁移的处理策略；查询时可返回知识单元、修订号及来源证据。
-
-例如，Agent 完成分页读取后，可学习游标的传递方式；后续面对相同工具或同类任务时，先检索已有经验，再据此组织调用，并通过来源定位核对约束。
-
-### 使用指南
-
-启用：
+- **`tool_memory` / `tool_evidence`**：记录工具参数约束、返回结构、分页游标规则与错误边界，每条知识单元附带 `unit_key`、`unit_revision` 与原始工具调用 `grounding`。
+- **`experience`**：提炼跨工具、跨任务的处理策略与排障方法。
 
 ```yaml
 agent_memory:
-  enabled: true
+  enabled: true                      # 也可通过环境变量 OGMEM_AGENT_MEMORY_ENABLED=true 启用
 ```
 
-使用账户 Admin Key 创建独立 Agent，执行两页读取，将实际过程提交给学习入口。等待知识可检索后，读取工具知识和来源，再按游标策略重新遍历样例记录：
+上游客户端通过 `POST /api/v1/trace/events` 上报执行轨迹；检索时在 `/api/v1/memories/query` 指定 `types: ["tool_evidence"]` 或 `["experience"]`。当命中结果携带 `unit_key` 时，将其原样传给 `POST /api/v1/memories/read`（或 MCP `ogm_read_memory`）即可精确读取该知识单元及其来源依据：
 
-```python
-from urllib.parse import urlencode
-
-tool_agent = f"tool-learner-{RUN_ID}"
-api("POST", f"/api/v1/admin/accounts/{ACCOUNT}/agents", {
-    "agent_id": tool_agent, "owner_user_id": USER,
-})
-session = f"tool-learning-{RUN_ID}"
-tool_name = f"page_reader_{RUN_ID}"
-items = [f"{RUN_ID}-item-{index}" for index in range(7)]
-
-def read_page(cursor=0, limit=4):
-    stop = min(cursor + limit, len(items))
-    return {"items": items[cursor:stop],
-            "next_cursor": stop if stop < len(items) else None}
-
-first = read_page()
-second = read_page(first["next_cursor"])
-actual = first["items"] + second["items"]
-summary = f"{tool_name}沿返回的next_cursor继续读取，合并得到7条有序记录。"
-events = [{"event_type": "user_message", "prompt": f"读取{RUN_ID}的全部记录并核对分页结果。"}]
-for index, (cursor, page) in enumerate([(0, first), (first["next_cursor"], second)]):
-    call_id = f"page-{RUN_ID}-{index}"
-    events += [
-        {"event_type": "tool_start", "tool_name": tool_name,
-         "tool_use_id": call_id, "tool_input": {"cursor": cursor, "limit": 4}},
-        {"event_type": "tool_success", "tool_name": tool_name,
-         "tool_use_id": call_id, "tool_response": page},
-    ]
-events += [
-    {"event_type": "assistant_reasoning", "reasoning":
-     f"{tool_name}返回的游标是下一页起点，沿游标继续读取并合并，可保持顺序并完整遍历数据。"},
-    {"event_type": "assistant_message", "assistant_message": summary},
-    {"event_type": "turn_end", "status": "ok", "assistant_message": summary},
-]
-for index, event in enumerate(events):
-    api("POST", "/api/v1/trace/events", {
-        "agent_id": tool_agent, "session_id": session,
-        "request_id": f"{RUN_ID}-tool-learning-{index}", "event": event,
-    })
-
-wait_idle(session, agent=tool_agent)
-hit = find_memory(f"{tool_name}如何使用next_cursor遍历全部记录？",
-                  tool_name, ["tool_evidence"], timeout=180, agent=tool_agent)
-args = {"agentId": tool_agent, "uri": hit["uri"], "level": "content", "max_chars": 10000}
-if hit.get("unit_key"):
-    args["unit_key"] = hit["unit_key"]
-knowledge = api("POST", "/api/v1/memories/read", args)
-assert actual == items
-assert "cursor" in knowledge["content"].lower()
-assert knowledge.get("grounding"), knowledge
-print("TOOL_KNOWLEDGE", json.dumps(knowledge, ensure_ascii=False))
-replayed, cursor = [], 0
-while cursor is not None:
-    page = read_page(cursor)
-    replayed += page["items"]
-    cursor = page["next_cursor"]
-assert replayed == items
-experience = find_memory("如何沿分页游标完整遍历记录并保持顺序？", "cursor", ["experience"], timeout=180, agent=tool_agent)
-print("EXPERIENCE", json.dumps(experience, ensure_ascii=False))
-print("PAGING_REUSE_OK", len(replayed))
+```bash
+curl -fsS -X POST "$BASE/api/v1/memories/read" \
+  -H "X-API-Key: $USER_KEY" -H "Content-Type: application/json" \
+  -d '{"agentId":"ops-agent","uri":"<命中 URI>","unit_key":"<命中 unit_key>","level":"content","max_chars":10000}'
 ```
 
-MCP 使用 `ogm_query_memory` 和 `ogm_read_memory`。命中包含 `unit_key` 时，将该标识原样用于读取，获取对应知识单元及其来源。
+更多端到端接入配置见 [Agent 记忆部署说明](../deploy/agent-memory.md)。
 
-### 效果验证
-
-两页结果按顺序合并后与创建的七条 `items` 一致。工具知识描述 `cursor`、`limit`、`next_cursor` 的实际行为，`unit_key`、`unit_revision` 和 `grounding` 可定位到提交的工具参数与响应。
-
-经验检索返回沿游标继续读取和按顺序合并的方法，并附带处理结论的来源。再次遍历得到相同的七条记录。
-
-## 场景记忆
-
-### 能力介绍
-
-把同一活动、任务或主题的多条记忆关联为完整场景，便于回答需要综合多项事实的问题。例如，将发布评审、接口回归和回滚演练关联到一次发布准备，检索时同时获得活动进展及相关证据。
-
-场景支持自动学习，也支持开发者创建、编辑、查询和归档。每个场景保存标题、描述、时间边界、成员记忆及来源，成员变化后可以继续维护对应活动的内容。
-
-### 使用指南
-
-使用 SQL ContextFS 并启用场景功能：
-
-```yaml
-scene:
-  enabled: true
-  options:
-    analysis_trigger_tokens: 4096
-    max_pending_nodes: 32
-    max_llm_calls_per_batch: 3
-    lexical_enabled: false
-```
-
-自行写入发布评审与回滚演练事实，逐次等待写入及索引完成。使用返回的规范 URI 创建场景，更新后重新读取成员和描述：
-
-```python
-from datetime import date
-from urllib.parse import urlencode
-
-session = f"scene-{RUN_ID}"
-project = f"scenerelease{RUN_ID}"
-today = date.today().isoformat()
-review = remember(f"请保存已完成活动：{today}，{project}完成发布评审。开发团队执行了接口回归，42条接口用例全部通过；发布负责人确认接口兼容性检查通过，评审结论为允许继续准备发布。",
-                  session + "-review", f"{RUN_ID}-scene-review")
-rollback = remember(f"请保存已完成活动：{today}，{project}完成回滚演练。开发团队验证数据库回滚脚本，演练中数据恢复成功，服务在17秒内恢复正常；发布负责人确认回滚方案验证通过，等待执行发布。",
-                    session + "-rollback", f"{RUN_ID}-scene-rollback")
-find_memory(f"{project}发布准备", RUN_ID, ["event"])
-selected_uris = set()
-members = []
-cursor = None
-while True:
-    params = {"type": "event", "limit": 100}
-    if cursor:
-        params["cursor"] = cursor
-    page = api("GET", "/api/v1/memories?" + urlencode(params))
-    for row in page["memories"]:
-        detail = api("POST", "/api/v1/memories/read", {
-            "agentId": AGENT, "uri": row["uri"], "level": "content", "max_chars": 10000,
-        })
-        if project in detail["content"]:
-            members.append(row["context_uri"])
-            selected_uris.add(row["uri"])
-    cursor = page.get("next_cursor")
-    if not cursor:
-        break
-assert members
-content = "\n".join(api("POST", "/api/v1/memories/read", {
-    "agentId": AGENT, "uri": uri, "level": "content", "max_chars": 10000,
-})["content"] for uri in selected_uris)
-assert "42" in content and "17" in content, content
-owner = f"user:{USER}"
-list_path = "/api/v1/scenes?" + urlencode({"owner_space": owner, "limit": 100})
-snapshot = api("GET", list_path)
-created = api("POST", "/api/v1/scenes", {
-    "owner_space": owner, "revision": snapshot["revision"],
-    "title": project + "发布准备", "description": "发布评审、接口回归与回滚演练。",
-    "member_uris": members,
-})
-scene_id = created["scene"]["scene_id"]
-updated = api("PUT", f"/api/v1/scenes/{scene_id}", {
-    "owner_space": owner, "revision": created["revision"],
-    "description": "接口回归和回滚演练完成，等待发布。",
-})
-saved = api("GET", list_path)
-scene = next(item for item in saved["items"] if item["scene_id"] == scene_id)
-assert updated["revision"] > created["revision"] > snapshot["revision"]
-assert {item["context_uri"] for item in scene["cluster"]["members"]} == set(members)
-assert scene["cluster"]["summary"] == "接口回归和回滚演练完成，等待发布。"
-found = api("POST", "/api/v1/memories/query", {
-    "agentId": AGENT, "sessionId": f"scene-read-{RUN_ID}",
-    "query": f"{project}发布前已经完成哪些准备？", "types": ["event"], "top_k": 10,
-})
-assert selected_uris.issubset({hit["uri"] for hit in found["hits"]})
-print("SCENE_OK", scene_id, saved["revision"], len(members))
-print(content)
-```
-
-自动关联通过 `POST /api/v1/scenes/flush` 提交 `{"owner_space": owner}`，推动已写入证据的分析。等待接口携带 `waitScenes=true` 可查看场景处理结果。`GET/PUT /api/v1/scenes/configuration` 管理场景参数，配置更新使用返回的 `revision`；`DELETE /api/v1/scenes/<场景ID>` 携带当前 `revision` 和 `owner_space` 归档指定场景。
-
-### 效果验证
-
-事件正文包含42条接口用例通过和服务17秒恢复两项事实。创建、更新响应中的 `revision` 依次增加，重新读取的场景描述为“接口回归和回滚演练完成，等待发布”，成员与选定的规范 URI 一致。
-
-查询发布准备问题时，结果包含两项活动事实的记忆。场景成员保存记忆版本和来源引用，可沿关联记忆逐项核对活动详情。
+---
 
 ## 记忆关系网络
 
-### 能力介绍
+oGMemory 提供两种互补的图谱能力，分别服务于长期对话记忆的语义关联扩展和多模态材料的全链路溯源：
 
-记忆关系网络将多次交互中的项目、系统和事件记忆连接起来，表达依赖、归属、支持和引用等有向关系。
+### 1. SQL 语义关系图（`SemanticContextGraph`）
 
-写入新记忆时，服务结合已有相关记忆建立关联，保留关系类型、权重和来源依据。检索时，在已有召回结果的基础上补充直接关联或两跳路径上的事实，帮助 Agent 整合分散信息，理解数据流、系统依赖和业务背景。关联记忆遵循原有访问权限。
+在 `storage.backend: sql` 模式下启用，针对规范 `ContextNode` 持久化有向语义边（如依赖、归属、支持、冲突）并由 Outbox 维护边向量投影（`PROJECT_GRAPH`）。检索时在不改变原生主召回排序的前提下，沿高质量语义边执行**一跳及受保护两跳扩展**，并严格复用调用方的租户、目录和类别权限：
 
-例如，账单导出服务依赖账单生成服务，账单生成服务依赖数据库。围绕导出服务提问时，关系网络可补充服务依赖、数据库名称和部署位置，为 Agent 判断数据的最终存储位置提供上下文。
+```yaml
+graph:
+  backend: sql                       # none（默认关闭） / sql（需 storage.backend: sql）
+  enable_expansion: true
+  expand_top_k: 5                    # 锚点上限（1–5）
+  expand_limit: 3                    # 扩展补充上限（1–3）
+  min_weight: 0.0
+  edge_similarity_threshold: 0.35
+  supplement_enabled: true
+```
+
+### 2. 异构图记忆（`MemoryGraph`）
+
+面向多模态抽取与长视频处理，由 `GraphService` 与 `SQLGraphStore`（生产）/ `MemoryGraphStore`（本地测试）构成，统一管理三种节点与四种边，并通过增量 PageRank 计算支撑可信度：
+
+| 图元素 | 类型 | 含义 |
+| --- | --- | --- |
+| 节点（`GraphNodeType`） | `RawNode` / `ExtractedNode` / `MemoryNode` | 原始多模态材料（文档、图像、音频、视频、网页、文本） → 算子抽取结果 → 结构化记忆节点。 |
+| 边（`GraphEdgeType`） | `extracted_from` / `supports` / `evolves` / `references` | 抽取来源、证据支撑、记忆演进与通用引用关系；可通过 `get_supporting_chain()` 回溯完整证据链。 |
+
+---
+
+## 场景记忆
+
+场景记忆（Scene Memory）把同一活动、项目或任务中分散在不同来源、不同时间点的多条记忆关联为完整场景（含标题、描述、时间边界、版本与成员列表），支持综合检索与手动编排。
+
+### 启用与运行机制
+
+场景记忆基于 SQL ContextFS（支持 PostgreSQL 与 `PG` 兼容模式的 openGauss），复用主连接池持久化场景快照、任务租约、通知去重键和配置历史：
+
+```yaml
+scene:
+  enabled: true                      # 也可通过环境变量 OGMEM_SCENE_ENABLED=true 覆盖
+  options:
+    analysis_trigger_tokens: 4096    # 触发场景分析的累计 Token 阈值
+    max_pending_nodes: 32            # 单批待处理证据节点上限
+    max_llm_calls_per_batch: 3       # 单批 LLM 调用预算
+    lexical_enabled: false           # true 时使用 openGauss 原生词法表 scene_lexical_v1（可热更新）
+```
+
+**后台执行与检索流程**：
+
+1. 普通记忆完成向量索引后，Outbox 投递幂等场景通知。
+2. 后台按 `owner_space` 聚合有界证据窗口、领取租约并续租，执行预检补查、聚类决策与质量审核。
+3. 发布前同时校验任务租约、场景 `revision` 与成员规范版本；证据不足返回 `WAIT` 等待新证据，遇到限流 `429` 记录失败并停止当前 Worker。
+4. 检索综合语义、词法与直接命中成员，补充同场景关联节点，并保留直接证据配额。调用 `/api/v1/call/wait_until_idle` 时传入 `"waitScenes": true` 可同步等待场景队列并查看 `scenes` 状态。
+
+### 管理接口与乐观并发控制
+
+所有场景写操作均复用 API Key 鉴权与 `owner_space` 授权，并要求携带当前 `revision`（版本冲突返回 HTTP `409`，重新读取后重试）：
+
+| 方法与路径 | 用途说明 |
+| --- | --- |
+| `GET /api/v1/scenes?owner_space=user:alice&offset=0&limit=20` | 分页获取场景列表与当前 `revision`（`limit` 范围 `1–100`）。 |
+| `POST /api/v1/scenes` | 创建自定义场景（成员须为同一租户与 `owner_space` 下的已索引规范记忆，默认最多 64 个）。 |
+| `PUT /api/v1/scenes/{scene_id}` | 更新标题、描述或成员列表，自动刷新场景向量并保留原有时间边界。 |
+| `DELETE /api/v1/scenes/{scene_id}` | 携带 `owner_space` 与当前 `revision` 归档指定场景。 |
+| `GET / PUT /api/v1/scenes/configuration` | 查询或**热更新**指定 `owner_space` 的场景参数（携带配置自身的 `revision`）。 |
+| `GET /api/v1/scenes/status` | 查询队列深度、运行中任务与限流停止状态。 |
+| `POST /api/v1/scenes/flush` | 立即触发待处理证据分析（发送 `{}` 操作当前用户范围，或指定 `owner_space`）。 |
+
+```bash
+# 创建自定义场景
+curl -fsS -X POST "$BASE/api/v1/scenes" \
+  -H "X-API-Key: $USER_KEY" -H "Content-Type: application/json" \
+  -d '{
+    "owner_space": "user:bob",
+    "revision": 0,
+    "title": "订单服务发布准备",
+    "description": "汇总发布评审、接口回归与回滚演练记录。",
+    "member_uris": ["ctx://acme/users/bob/memories/events/release-review"]
+  }'
+
+# 热更新场景触发阈值（无需重启服务）
+curl -fsS -X PUT "$BASE/api/v1/scenes/configuration" \
+  -H "X-API-Key: $USER_KEY" -H "Content-Type: application/json" \
+  -d '{"owner_space":"user:bob","revision":0,"values":{"analysis_trigger_tokens":2048}}'
+
+# 主动触发待处理证据归并
+curl -fsS -X POST "$BASE/api/v1/scenes/flush" \
+  -H "X-API-Key: $USER_KEY" -H "Content-Type: application/json" \
+  -d '{"owner_space":"user:bob"}'
+```
+
+在浏览器中访问 **`/memory-viewer/#scenes`** 可按用户或 Agent 切换空间，分页浏览场景标题、时间、版本并直接点击成员查看原记忆详情。
+
+---
 
 ## 代码理解与编辑
 
-### 能力介绍
+将代码工作区接入 oGMemory 后，Agent 可通过四路融合检索定位代码实现、读取带文件路径与行号的源码片段，并通过 MCP 执行精确编辑与索引同步。
 
-将代码仓库接入记忆服务后，Agent 可以按自然语言、符号或关键词定位实现，读取带文件和行号的代码证据，再对选定位置执行精确编辑。代码变化后更新资源和索引，使后续查询获取新的实现。
+### 白名单同步配置
 
-### 使用指南
-
-在服务端创建独立代码样例：
-
-```bash
-export CODE_ROOT="$(mktemp -d)"
-mkdir -p "$CODE_ROOT/src"
-cat > "$CODE_ROOT/src/math_utils.py" <<'PY'
-def calculate_total(price, quantity):
-    return price * quantity
-PY
-```
-
-将生成的 `CODE_ROOT` 填入服务的代码访问范围，重启服务。注册和编辑使用账户 Admin Key；HTTP 与 MCP 服务使用同一配置和存储：
+工作区路径采用 **Fail-Closed 白名单** 机制（`code_workspace_allowed_roots` 为空时拒绝一切本地路径注册，禁止配置 `/`）：
 
 ```yaml
 features:
   code_resources_enabled: true
-  code_workspace_allowed_roots: ["<生成的 CODE_ROOT>"]
+  code_workspace_allowed_roots: ["/srv/workspaces/payment-service"]
   code_sync_enabled: true
   code_retrieval_enabled: true
+  code_retrieval:
+    mode: full                       # full（持久化索引）或 candidate_local（单工作区请求内候选向量）
+    fusion_mode: weighted_rrf        # semantic(0.33) + bm25(0.17) + symbolic(0.17) + graph(0.33)
+    result_limit: 5
+    snippet_chars: 1200
+    batch_chars: 8000
 mcp:
-  enable_code_edit_tools: true
+  enable_code_edit_tools: true       # 开启 MCP ogm_edit_file 编辑工具
+  candidate_search_default_deadline_ms: 90000   # candidate_local 经 MCP 检索的默认超时（须小于客户端超时）
 ```
 
-注册样例、等待索引可见，然后搜索函数并读取片段：
+### 注册、四路融合检索与精确编辑
 
-```python
-registration = api("POST", "/api/v1/resources/code/sync/registrations", {
-    "path": os.environ["CODE_ROOT"], "name": f"code-{RUN_ID}",
-    "trigger_mode": "manual", "watch_enabled": False,
-    "wait_mode": "index_visible", "agentId": AGENT,
-})
-sync = api("POST", "/api/v1/resources/code/sync", {
-    "root_id": registration["root_id"],
-    "wait_mode": "index_visible", "agentId": AGENT,
-})
-found = api("POST", "/api/v1/resources/code/search", {
-    "query": "calculate_total",
-    "scope": {"root_slugs": [registration["resource_root_slug"]]},
-    "budget": {"result_limit": 3, "snippet_chars": 1200, "batch_chars": 3600},
-    "agentId": AGENT,
-})
-selected = next(item for item in found["evidence"]
-                if "src/math_utils.py" in item["locator"])
-snippet = api("POST", "/api/v1/resources/code/snippet", {
-    "uri": selected["uri"], "max_chars": 1200, "agentId": AGENT,
-})
-assert sync["index_visible"], sync["diagnostics"]
-assert "return price * quantity" in snippet["content"]
-print(snippet["content"])
+```bash
+# 1. 注册工作区并等待索引可见（使用账户 Admin Key；持续监听可设 trigger_mode=hybrid, watch_enabled=true）
+curl -fsS -X POST "$BASE/api/v1/resources/code/sync/registrations" \
+  -H "X-API-Key: $ADMIN_KEY" -H "Content-Type: application/json" \
+  -d '{"path":"/srv/workspaces/payment-service","name":"payment-svc","trigger_mode":"manual","watch_enabled":false,"wait_mode":"index_visible","agentId":"ops-agent"}'
+
+# 2. 手动触发同步
+curl -fsS -X POST "$BASE/api/v1/resources/code/sync" \
+  -H "X-API-Key: $ADMIN_KEY" -H "Content-Type: application/json" \
+  -d '{"root_id":"<注册返回的 root_id>","wait_mode":"index_visible","agentId":"ops-agent"}'
+
+# 3. 四路融合检索（支持 scope.root_slugs / paths / glob_patterns / grep_terms）
+curl -fsS -X POST "$BASE/api/v1/resources/code/search" \
+  -H "X-API-Key: $USER_KEY" -H "Content-Type: application/json" \
+  -d '{"query":"calculate_total","scope":{"root_slugs":["payment-svc"]},"budget":{"result_limit":5,"snippet_chars":1200,"batch_chars":3600},"agentId":"ops-agent"}'
+
+# 4. 读取命中片段
+curl -fsS -X POST "$BASE/api/v1/resources/code/snippet" \
+  -H "X-API-Key: $USER_KEY" -H "Content-Type: application/json" \
+  -d '{"uri":"<命中证据的 uri>","max_chars":1200,"agentId":"ops-agent"}'
 ```
 
-使用 MCP SDK 调用 `ogm_edit_file`，将检索返回的 `locator` 原样传入，修改唯一的返回表达式：
+- **两种检索模式**：`full` 依赖持久化多路索引，适合常规多仓库查询；`candidate_local` 针对单个以 `manual` 注册且关闭监听的工作区在请求内动态计算候选向量，适合低维护成本的临时代码库分析。
+- **MCP 精确编辑（`ogm_edit_file`）**：将 `/resources/code/search` 返回的 `locator` 原样传入 MCP 工具 `ogm_edit_file`，配合 `old_string`、`new_string`、`replace_all` 执行精确替换；修改后通过 `/resources/code/sync`（或 `hybrid` 监听）更新索引。
+- **路径冲突与多副本约束**：注册以解析符号链接与 `..` 后的规范路径为准；新增目录不得与任意租户已有注册目录相同或互为父子目录（冲突返回 HTTP `409` 且不泄露冲突方信息），独立兄弟目录可分别注册。HTTP AGFS 模式下，同一次注册请求须路由到同一持锁 AGFS 实例；跨版本升级期间应暂停工作区注册入口并先巡检存量登记记录。
 
-```python
-import asyncio
-import httpx
-from mcp import ClientSession
-from mcp.client.streamable_http import streamable_http_client
+---
 
-async def edit_code():
-    async with httpx.AsyncClient(headers=HEADERS, timeout=600) as client:
-        async with streamable_http_client(
-            os.environ["OGMEM_MCP_URL"], http_client=client,
-        ) as streams:
-            async with ClientSession(streams[0], streams[1]) as session:
-                await session.initialize()
-                result = await session.call_tool("ogm_edit_file", {
-                    "locator": selected["locator"],
-                    "old_string": "return price * quantity",
-                    "new_string": "return round(price * quantity, 2)",
-                    "replace_all": False,
-                })
-                assert result.structured_content["ok"], result
-                print(result.structured_content)
+## 知识库与文档资源
 
-asyncio.run(edit_code())
+oGMemory 提供面向租户和个人的文档知识库管理与语义检索能力，当前已交付 **外部知识库模式（`knowledge_base.mode: external`，支持 RAGFlow）**。
+
+> [!IMPORTANT]
+> 默认模式 `knowledge_base.mode: local` 的文档操作接口当前尚未启用，调用会返回 **HTTP 503**（`Local knowledge base document operations are unavailable`）。使用文档知识库前须启用 `auth.role_control_enabled: true` 并配置外部 RAGFlow 后端。
+
+### 外部知识库配置（RAGFlow）
+
+```yaml
+auth:
+  role_control_enabled: true
+
+knowledge_base:
+  mode: external                     # 也可设置 OGMEM_KNOWLEDGE_BASE_MODE=external
+  external:
+    provider: ragflow                # OGMEM_KNOWLEDGE_BASE_EXTERNAL_PROVIDER
+    base_url: "https://ragflow.example.com"  # OGMEM_KNOWLEDGE_BASE_EXTERNAL_BASE_URL
+    # 外部 API Token 请通过环境变量 OGMEM_KNOWLEDGE_BASE_EXTERNAL_API_KEY 提供
+    account_namespaces:              # 可选：为租户绑定默认共享知识库的 RAGFlow dataset_id
+      acme: "private-dataset-id"
 ```
 
-等待同步后，重新搜索并用新结果的 URI 读取代码：
+### 知识库目录、成员 ACL 与文档接口
 
-```python
-synced = api("POST", "/api/v1/resources/code/sync", {
-    "root_id": registration["root_id"],
-    "wait_mode": "index_visible", "agentId": AGENT,
-})
-assert synced["index_visible"], synced["diagnostics"]
-after = api("POST", "/api/v1/resources/code/search", {
-    "query": "calculate_total",
-    "scope": {"root_slugs": [registration["resource_root_slug"]]},
-    "agentId": AGENT,
-})
-selected_after = next(row for row in after["evidence"]
-                      if "src/math_utils.py" in row["locator"])
-new_snippet = api("POST", "/api/v1/resources/code/snippet", {
-    "uri": selected_after["uri"], "max_chars": 1200, "agentId": AGENT,
-})
-assert "return round(price * quantity, 2)" in new_snippet["content"]
-print(new_snippet["content"])
+| 方法与路径 | 权限与用途 |
+| --- | --- |
+| `GET /api/v1/knowledge-bases` | 列出当前身份有读权限的个人库（`private`）与账户共享库（`shared`）及权限摘要。 |
+| `POST /api/v1/knowledge-bases` | 创建知识库：`visibility: "private"` 需已注册用户 Key；`visibility: "shared"` 需账户管理员或 ROOT。 |
+| `PATCH / DELETE /api/v1/knowledge-bases/{knowledge_base_id}` | 有管理权限时重命名、更新成员或删除**空且非默认**的知识库。 |
+| `GET /api/v1/knowledge-bases/{id}/members?q=...` | 查询共享库已授权成员与当前租户待选用户。 |
+| `PUT / DELETE /api/v1/knowledge-bases/{id}/members/{user_id}` | 授予/变更共享库成员权限（`{"permission": "read" | "write"}`）或撤销权限。 |
+| `GET /api/v1/resources/documents/scope` | 查询当前密钥可访问的知识库租户范围（ROOT 可跨租户切换）。 |
+| `GET / POST /api/v1/resources/documents?knowledge_base_id={id}` | 分页列出文档（`page`、`page_size` `1–100`）或通过 `multipart/form-data`（字段名 `file`）上传文档并异步解析。 |
+| `GET / PUT / DELETE /api/v1/resources/documents/{resource_id}?knowledge_base_id={id}` | 查询文档解析状态与片段数（`index_state`、`chunk_count`）、替换原文（保留原 `uri`）或删除文档。 |
+| `GET /api/v1/resources/documents/{resource_id}/content?knowledge_base_id={id}` | 下载文档原始文件。 |
+| `POST /api/v1/resources/documents/search?knowledge_base_id={id}` | 在指定知识库内检索（`query` 长度 `1–2000`，`limit` `1–100`），返回命中片段与来源。 |
+
+```bash
+# 创建个人知识库并上传、检索文档
+KB_ID=$(curl -fsS -X POST "$BASE/api/v1/knowledge-bases" \
+  -H "X-API-Key: $USER_KEY" -H "Content-Type: application/json" \
+  -d '{"name":"研发设计文档","visibility":"private"}' | jq -er '.id')
+
+curl -fsS -X POST "$BASE/api/v1/resources/documents?knowledge_base_id=$KB_ID" \
+  -H "X-API-Key: $USER_KEY" -F "file=@architecture.pdf"
+
+curl -fsS -X POST "$BASE/api/v1/resources/documents/search?knowledge_base_id=$KB_ID" \
+  -H "X-API-Key: $USER_KEY" -H "Content-Type: application/json" \
+  -d '{"query":"容灾切换步骤","limit":5}'
 ```
 
-应用可用 `scope.paths`、`glob_patterns`、`grep_terms` 收敛检索范围。持续跟踪代码变化时，将工作区注册为 `trigger_mode=hybrid`、`watch_enabled=true`。`full` 检索模式使用持久化索引；`candidate_local` 模式对单个以 `manual` 注册且关闭监听的工作区执行请求内候选检索。
+可视化管理可直接在浏览器打开 **`/memory-viewer/#knowledge`**（左侧 **资源管理**）。
 
-工作区注册以解析符号链接和 `..` 后的目录为准。同租户重复注册同一目录、名称不变或未传名称时更新原记录；改名仍被拒绝。新增注册不得与任意租户已注册目录相同或互为父子目录，否则返回 HTTP 409，且不公开冲突方信息；独立的兄弟目录可以分别注册。已有历史重叠记录不会自动删除，同租户原目录仍可更新。此规则防止重复占用，不代替首次注册的目录访问授权。
-
-目录占用按注册时保存的规范路径判断；历史目录失效不会影响无关目录注册，也不会自动释放原路径的占用。
-
-目录检查与注册写入由存储会话串行执行。SQLFS 在占用检查时直接查询账号和登记目录。注册进程退出后，其他进程可重新取得锁。HTTP 模式下，注册操作绑定到持锁的 AGFS 实例，断开的会话不能继续写入；经负载均衡部署时，同一次注册的请求需要路由到同一实例。
-
-**升级期间暂停工作区注册。** 先关闭所有共享该控制面存储的注册入口，等待在途注册结束，并停掉所有仍可执行注册的旧版进程，包括绕过网关直接调用服务的作业。`b4b36487` 注册时直接写登记记录，不访问 `_system/code_workspace_registration.lock`。同名目录只会拦截尝试独占创建该锁文件的过渡版本。若该版本异常退出后遗留同名普通文件，须在旧版注册进程全部停止后再清理。
-
-在注册入口关闭期间升级全部实例，并同步更新 AGFS 服务或 native 动态库。localfs、SQLFS 和 memfs 支持注册会话。本地及 SQLite 锁数据库须与对应的存储目录一同共享，运行中请勿移动或删除。
-
-**恢复写入前检查存量登记。** 在新版服务的管理环境中，通过当前控制面存储的 `list_code_workspace_sync_registrations()` 读取所有租户的 `(account_id, root_id, state)`。取各记录保存的 `workspace_path`，按服务所在系统的路径规则比较每一对不同登记（包括同租户）。若 `Path(a).is_relative_to(Path(b))` 或反向判断为真，则两者同目录或互为父子目录，应记录双方的账号和根标识供管理员核对。直接比较已保存的规范路径，目录已从磁盘移除的登记也要纳入检查。
-
-若读取失败、路径无效或发现重叠，保持注册入口关闭，备份登记数据并核实归属后人工处理，再次全量检查。升级不会自动清理历史冲突。确认检查通过且所有注册入口均已切至新版后，再恢复注册。
-
-SQL 的占用检查和最终注册记录写入共用持锁事务，全部成功后提交，断连或失败时不发布新的注册记录。AGFS/本地登记记录存在但无法读取或解析时返回脱敏错误，不按空闲目录处理；修复记录后可重试。
-
-### 效果验证
-
-- `sync.index_visible=true`，搜索结果的定位符指向生成的 `src/math_utils.py` 及行号。
-- 片段包含 `calculate_total` 和原始乘法表达式，URI 与选中证据一致。
-- 编辑后文件中的表达式为 `round(price * quantity, 2)`；资源和索引完成更新后，再次搜索与读取返回新表达式。
-- 检索结果的 `diagnostics` 可核对召回路由、耗时和生效预算。
+---
 
 ## 多模态记忆
 
-### 能力介绍
+oGMemory 通过可组合的抽取算子流水线将文档、图像、音频和视频转为可检索的异构记忆图，并在问答时精准追溯到原始文件、画面或时间片段。
 
-将文档、图像、音频和视频转成可检索的结构化信息与记忆，保留原始材料、抽取结果和记忆之间的来源关系。应用可以查询文档内容、识别画面中的对象、检索语音和视频事件，并按片段或时间核对答案。
+### 13 个内置抽取算子
 
-| 输入 | 可处理的信息 |
-| --- | --- |
-| 文档与文本 | 章节、内容结构和语义信息 |
-| 图像 | 图像描述、目标、人脸、姿态和文字 |
-| 音频 | 转写、说话人、语音片段及关联信息 |
-| 视频 | 情景描述、事件、实体、人物、时间及跨片段问答 |
+| 适用模态 | 算子 ID（`operator_type`） | 默认后端与抽取能力 |
+| --- | --- | --- |
+| 文本 / 通用 | `prompt_analyzer` | 基于配置的 LLM 执行自定义提示词抽取。 |
+| 文档（`document`） | `document_structure` | 纯 Python 章节与结构化内容解析。 |
+| 图像（`image`） | `image_caption` | 图像语义描述（可接入视觉后端）。 |
+| 图像（`image`） | `object_detection` | 目标检测与边界框标注。 |
+| 图像（`image`） | `face_detection` | 人脸检测与定位。 |
+| 图像（`image`） | `pose_detection` | 人体姿态关键点检测。 |
+| 图像（`image`） | `ocr` | 图像文字识别。 |
+| 视频（`video`） | `video_frame_extractor` | 基于 OpenCV 按时间间隔抽取关键帧。 |
+| 视频（`video`） | `audio_extractor` | 基于 FFmpeg 提取视频音轨。 |
+| 音频（`audio`） | `voice_segmentation` | 基于 RMS 能量的语音活动检测（VAD）分段。 |
+| 音频（`audio`） | `voice_asr` | 语音转写（`faster-whisper` / `openai_http`）。 |
+| 音频（`audio`） | `speaker_diarization` | 说话人分离（`pyannote.audio 3.1`）。 |
+| 音频（`audio`） | `speaker_embedding` | 说话人声纹向量（`speechbrain` ECAPA-TDNN）。 |
 
-### 使用指南
+> 另内置 `episodic_memory_generator` 算子，由视频流水线驱动并结合多模态 LLM 生成带时间戳的情景记忆片段。
 
-应用选择相应算子或流水线，传入自己的原始材料。文档样例直接创建输入，并把抽取结果写成带来源链的记忆：
+### 算子 HTTP 接口与 DAG 条件流水线
 
-```python
-from core.models import RequestContext
-from core.graph_enums import RawDataType
-from providers.graph_store import MemoryGraphStore
-from service.graph_service import GraphService
-from service.operator_service import OperatorService
-from extraction.operators import OperatorRegistry
-from extraction.operators.builtin.document_extractor import DocumentExtractor
-
-ctx = RequestContext(account_id=ACCOUNT, user_id=USER, agent_id=AGENT,
-                     session_id=f"document-{RUN_ID}", trace_id=f"document-{RUN_ID}")
-graph = GraphService(MemoryGraphStore())
-registry = OperatorRegistry()
-registry.register(DocumentExtractor())
-operators = OperatorService(graph_service=graph, registry=registry)
-raw = graph.create_raw_node(
-    raw_type=RawDataType.DOCUMENT,
-    content="# 发布流程\n\n发布前执行接口回归、安全扫描和数据库升级验证。\n\n"
-            "# 回滚流程\n\n回滚后验证服务健康状态和关键业务接口。", ctx=ctx,
-)
-extracted = operators.run_operator(raw.node_id, "document_structure", ctx)
-memory = graph.create_memory_node(
-    summary=f"发布流程-{RUN_ID}", content=json.dumps(extracted["extracted_content"], ensure_ascii=False),
-    supporting_node_ids=[extracted["extracted_node_id"]], topic="release", ctx=ctx,
-)
-hits = graph.search_memories(query="发布流程", ctx=ctx)
-chain = graph.get_supporting_chain(memory.node_id, ctx)
-print(extracted, hits, chain)
-```
-
-持久化图使用 `SQLGraphStore`。HTTP 通过 `/api/v1/operators` 发现已配置算子，再调用单算子或 `/api/v1/operators/pipelines/run` 执行组合处理。长任务调用 `run_async`，使用返回的 `task_id` 查询进度。
-
-视频流程使用 FFmpeg 和 Python 抽帧依赖 `opencv-python-headless`、`numpy`。在多模态处理配置中填写以下参数，模型密钥通过环境变量传入：
-
-| 配置 | 用途 |
-| --- | --- |
-| `m3.episodic_llm` | 支持图像输入的视觉模型；填写 `provider`、`model`、`base_url`、`api_key` |
-| `m3.qa_llm` | 问答模型；填写 `provider`、`model`、`base_url`、`api_key` |
-| `m3.embedding` | 检索模型；填写 `provider`、`model`、`base_url`、`api_key`、`dimension`，维度与模型实际输出一致 |
-| `m3.graph_store.connection_string` | 持久化原始节点、抽取节点和来源关系的数据库连接 |
-| `vector_db.connection_string` | 向量索引数据库连接 |
-| `m3.vector_index.backend` | openGauss 使用 `opengauss`，安装 pgvector 扩展的 PostgreSQL 使用 `pgvector` |
-
-M3 的 Embedding 支持 `openai`、`st`、`volcengine` 适配器。火山引擎多模态 Embedding 选择 `volcengine`，执行 `python -m pip install "volcengine-python-sdk[ark]"`；`dimension` 设置为该模型支持的输出维度。
-
-配置中的模型名称、地址、密钥和数据库连接对应以下环境变量；填写所选模型的实际值：
+服务通过 `/api/v1/operators` 暴露算子发现、单算子执行及支持 **`parallel` 并行组**、**`alias` 别名** 与 **`when` 条件表达式**（支持 `results.<alias>.ok` / `confidence` / `skipped` 与 `and`/`or`/`not` 比较运算）的同步/异步 DAG 流水线：
 
 ```bash
-export OGMEM_VISION_MODEL='<支持图像输入的模型名称>'
-export OGMEM_VISION_BASE_URL='<视觉模型的 OpenAI 兼容地址>'
-export OGMEM_VISION_API_KEY='<视觉模型密钥>'
-export OGMEM_QA_MODEL='<问答模型名称>'
-export OGMEM_QA_BASE_URL='<问答模型的 OpenAI 兼容地址>'
-export OGMEM_QA_API_KEY='<问答模型密钥>'
-export OGMEM_M3_EMBEDDING_PROVIDER='<openai、st 或 volcengine>'
-export OGMEM_M3_EMBEDDING_MODEL='<Embedding 模型名称>'
-export OGMEM_M3_EMBEDDING_BASE_URL='<Embedding 服务地址>'
-export OGMEM_M3_EMBEDDING_API_KEY='<Embedding 密钥>'
-export OGMEM_M3_EMBEDDING_DIMENSION='<模型支持的输出维度>'
-export OGMEM_GRAPH_CONNECTION_STRING='<图存储数据库连接>'
-export OGMEM_M3_VECTOR_CONNECTION_STRING='<向量索引数据库连接>'
-export OGMEM_M3_VECTOR_BACKEND='<opengauss 或 pgvector>'
+# 发现已注册算子（可按 raw_type 过滤）
+curl -fsS -H "X-API-Key: $USER_KEY" "$BASE/api/v1/operators?raw_type=image"
+
+# 执行带并行组与 when 条件的 DAG 流水线（耗时任务改用 /api/v1/operators/pipelines/run_async 并轮询 /api/v1/operators/tasks/{task_id}）
+curl -fsS -X POST "$BASE/api/v1/operators/pipelines/run" \
+  -H "X-API-Key: $USER_KEY" -H "Content-Type: application/json" \
+  -d '{
+    "raw_node_id": "<已创建的 RawNode ID>",
+    "write_to_graph": true,
+    "pipeline": {
+      "steps": [
+        {
+          "parallel": [
+            {"operator": "object_detection", "alias": "detect"},
+            {"operator": "image_caption", "alias": "caption"}
+          ]
+        },
+        {
+          "operator": "ocr",
+          "alias": "text_ocr",
+          "when": "results.detect.ok and results.detect.confidence >= 0.7"
+        }
+      ]
+    }
+  }'
 ```
 
-创建多模态处理配置：
+### M3 长视频情景记忆与问答流水线
 
-```bash
-export M3_CONFIG="$(mktemp)"
-cat > "$M3_CONFIG" <<'YAML'
+长视频处理依赖 FFmpeg 与 `opencv-python-headless`、`numpy`；如需联合音频与 CV 识别，可额外安装 `cv`、`asr` 扩展，并使用 `config/m3/pipelines/video_episodic_full.yaml`。M3 Embedding 支持 `openai`、`st` 及 `volcengine`（火山引擎多模态 Embedding 需安装 `volcengine-python-sdk[ark]`）。
+
+准备 M3 配置文件 `m3.yaml`：
+
+```yaml
 m3:
   episodic_llm:
     provider: openai
-    model: ${OGMEM_VISION_MODEL}
-    base_url: ${OGMEM_VISION_BASE_URL}
-    api_key: ${OGMEM_VISION_API_KEY}
+    model: "${OGMEM_VISION_MODEL}"
+    base_url: "${OGMEM_VISION_BASE_URL}"
+    api_key: "${OGMEM_VISION_API_KEY}"
   qa_llm:
     provider: openai
-    model: ${OGMEM_QA_MODEL}
-    base_url: ${OGMEM_QA_BASE_URL}
-    api_key: ${OGMEM_QA_API_KEY}
+    model: "${OGMEM_QA_MODEL}"
+    base_url: "${OGMEM_QA_BASE_URL}"
+    api_key: "${OGMEM_QA_API_KEY}"
   embedding:
-    provider: ${OGMEM_M3_EMBEDDING_PROVIDER}
-    model: ${OGMEM_M3_EMBEDDING_MODEL}
-    base_url: ${OGMEM_M3_EMBEDDING_BASE_URL}
-    api_key: ${OGMEM_M3_EMBEDDING_API_KEY}
-    dimension: ${OGMEM_M3_EMBEDDING_DIMENSION}
+    provider: openai                 # openai / st / volcengine
+    model: "${OGMEM_M3_EMBEDDING_MODEL}"
+    base_url: "${OGMEM_M3_EMBEDDING_BASE_URL}"
+    api_key: "${OGMEM_M3_EMBEDDING_API_KEY}"
+    dimension: 1024
   graph_store:
-    connection_string: ${OGMEM_GRAPH_CONNECTION_STRING}
+    connection_string: "${OGMEM_GRAPH_CONNECTION_STRING}"
   vector_index:
-    backend: ${OGMEM_M3_VECTOR_BACKEND}
+    backend: opengauss               # opengauss 或 pgvector
+    table_name: m3_episodic_vectors
 vector_db:
-  connection_string: ${OGMEM_M3_VECTOR_CONNECTION_STRING}
-YAML
+  connection_string: "${OGMEM_M3_VECTOR_CONNECTION_STRING}"
 ```
 
-在源码环境中创建已知画面和问题：
+运行视频情景入库与 ReAct 跨片段问答：
 
 ```bash
-cd "$REPO_DIR"
-python -m pip install 'opencv-python-headless>=4.8,<5' 'numpy>=1.26'
-WORK_DIR="$(mktemp -d)"
-ffmpeg -f lavfi -i color=c=blue:s=320x240:d=5 \
-  -vf 'drawbox=x=100:y=70:w=120:h=100:color=yellow:t=fill' \
-  -c:v mpeg4 -pix_fmt yuv420p "$WORK_DIR/example.mp4"
+# 1. 视频切片、情景记忆抽取与向量索引构建（纯视频可用 --no-audio --disable-stage extract_audio）
 python -m m3.run_video_pipeline \
-  --video "$WORK_DIR/example.mp4" --video-id "video-$RUN_ID" \
-  --seconds 5 --clip-seconds 5 --work-dir "$WORK_DIR/memory" \
-  --pipeline "$REPO_DIR/config/m3/pipelines/video_episodic.yaml" \
-  --config "$M3_CONFIG" --graph-store sql --account-id "$OG_ACCOUNT_ID" \
+  --video /path/to/demo.mp4 --video-id demo-001 \
+  --seconds 30 --clip-seconds 10 --work-dir ./m3-work \
+  --pipeline config/m3/pipelines/video_episodic.yaml \
+  --config ./m3.yaml --graph-store sql --account-id acme \
   --no-audio --disable-stage extract_audio --build-index
-python - "$WORK_DIR/questions.json" "video-$RUN_ID" <<'PY'
-import json, sys
-from pathlib import Path
-Path(sys.argv[1]).write_text(json.dumps({sys.argv[2]: {"qa_list": [
-    {"question_id": "q1", "question": "画面中矩形是什么颜色？"}
-]}}, ensure_ascii=False), encoding="utf-8")
-PY
+
+# 2. 基于构建的记忆图执行 ReAct 问答（questions.json 包含 video_id -> qa_list）
 python -c 'from m3.qa import main_react_qa; raise SystemExit(main_react_qa())' \
-  --annotations "$WORK_DIR/questions.json" --video "video-$RUN_ID" \
-  --config "$M3_CONFIG" --graph-store sql --account-id "$OG_ACCOUNT_ID" \
-  --output-jsonl "$WORK_DIR/qa.jsonl"
-python - "$WORK_DIR/qa.jsonl" <<'PY'
-import json, sys
-from pathlib import Path
-result = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8").splitlines()[0])
-assert "黄" in result["predicted_answer"] or "yellow" in result["predicted_answer"].lower()
-print(result["question"], result["predicted_answer"])
-print(result["search_rounds"], result["search_history"])
-PY
+  --annotations ./questions.json --video demo-001 \
+  --config ./m3.yaml --graph-store sql --account-id acme \
+  --output-jsonl ./qa-results.jsonl
 ```
 
-音视频联合处理选择 `video_episodic_full.yaml`，安装 `cv`、`asr` 扩展并配置 CV、语音识别和说话人模型；QA 阶段传入生成的问题文件。问答可通过 `m3.qa_context` 配置上下文预算、检索次数和证据数量。参数见 [视频流水线](/docs/m3_resume.md)、[问答配置](/docs/m3_bounded_context.md)。
+结果 JSONL 中包含 `predicted_answer`、实际检索轮次 `search_rounds` 与可回溯的 `search_history` 证据节点。
 
-### 效果验证
-
-- 文档抽取返回两个章节，分别包含发布和回滚流程；查询可找到创建的记忆。
-- 来源链包含原始文档、抽取节点及其支撑的记忆。
-- 视频处理产物写入新建工作目录，情景描述与答案对应蓝色背景、黄色矩形。
-- 处理调用方提供的音视频时，将转写、事件与人物逐项对照原材料；答案可定位到对应时间片段。
-- `qa.jsonl` 中的 `predicted_answer` 包含黄色矩形的结论；`search_rounds`、`search_history` 给出实际检索次数、问题和证据节点。
+---
 
 ## 记忆共享与权限管理
 
-### 能力介绍
+oGMemory 以租户为严格隔离边界，提供两种互补的共享机制：
 
-应用按租户、用户和 Agent 管理记忆归属。用户画像和偏好归属用户，Agent 技能和执行知识归属 Agent。多个客户端使用相同身份时，可以持续使用同一份记忆。
-
-| 方式 | 共享内容 | 配置入口 | 读取方式 |
+| 共享方式 | 共享内容 | 配置与管理入口 | 权限模型与读取方式 |
 | --- | --- | --- | --- |
-| 团队空间 | 系统从已授权来源生成的文本团队记忆 | 前台“团队空间”或 `/management/spaces` | 专用共享检索，逐条应用成员关系与 ACL |
-| Agent 共享 | 指定 Agent 已有的技能、执行知识等 | `sharing.agent_shared_mode` 与 `agent_shared_list` | 既有 Agent 记忆和技能接口 |
-
-### 租户身份管理
-
-租户是记忆系统的隔离边界。租户管理员负责用户和 Agent，团队角色只管理所在团队空间。用户 Key 决定 HTTP 和 MCP 请求的租户、用户和角色；客户端可在该身份允许的范围内选择 Agent。配置中的部署管理员 Key 用于初始化租户，已有部署级运维调用可继续使用原入口。
-
-部署管理员在记忆查看器的「租户管理」创建租户与首位管理员。租户管理员使用个人管理员 Key 进入同一入口，可从用户列表创建普通用户、变更租户角色、轮换 Key 或绑定 Agent。用户和 Agent 只有注册后才能被选为团队成员。具体操作和 API 示例见[记忆查看器指南](memory_viewer_guide.md#管理租户与用户)。
-
-### 团队空间
-
-一个租户可创建多个团队空间，名称在租户内唯一。成员从当前租户已注册且有效的用户、Agent 中选择；前台加载注册候选列表，后台保存时再次核验身份。用户可担任管理者或成员，Agent 作为成员加入。
-
-团队成员共享的是生成后的团队记忆。来源所有者先授权“成员身份 + 记忆类别”，系统再按团队规则整理这些来源。规则用自由文本表达需要沉淀的经验、适用范围和整理要求，生成内容为文本或 Markdown。规则归团队管理，其内容与修订由显式保存更新，成员及来源变化更新系统输入与产物。
-
-| 能力 | 使用方式 |
-| --- | --- |
-| 成员管理 | 搜索已注册身份，选择并保存；角色、移出操作统一保存 |
-| 来源贡献 | 用户授权自己的记忆或所属 Agent 的记忆；租户管理员也可授权 |
-| 规则 | 团队所有者、管理者、租户管理员新增或编辑规则；成员可查看规则 |
-| 读取权限 | 可选“继承团队权限”或“指定成员读取”，后者按单条记忆选择读者 |
-| 团队记忆 | 支持“关键词检索”“语义检索”“混合检索”，按权限返回分页结果 |
-| 生命周期 | 系统执行生成、更新、有效期管理、归档及清理 |
-| 后台脱敏 | 后台在生成和读取时应用隐私策略，前台和检索返回处理后的内容 |
-
-团队所有者、管理者和租户管理员可编辑单条记忆的“读取权限”。普通成员按团队继承或指定读者列表读取。受托 Agent 调用时，用户与 Agent 均须满足读取权限。手工设置的读取权限随记忆更新继承，成员和来源授权变更在检索时复核。
-
-启用 `shared_spaces.enabled=true`、`auth.role_control_enabled=true`，配置 openGauss 与 AGFS 后：
-
-1. 打开 Memory Viewer 的“团队空间”，点击“创建团队空间”。
-2. 在“成员管理”通过“添加已注册成员”选择用户或 Agent，再点击“保存成员”。
-3. 在“来源贡献”点击“增加来源贡献”，选择“授权贡献的成员”并填写实际记忆类别。
-4. 在“规则”点击“新增规则”，填写“规则内容”并点击“保存规则”，等待系统生成团队记忆。
-5. 在“团队记忆”点击“检索”，或点击“查看详情”，按需编辑“读取权限”。
-
-完整配置、截图及可运行接口示例见[团队空间使用指南](shared_spaces.md)。外部调用使用 `POST /api/spaces/search`；MCP 使用 `search_shared_memory` 工具。
-
-```http
-POST /api/spaces/search HTTP/1.1
-X-API-Key: <已注册用户的密钥>
-Content-Type: application/json
-
-{"query":"连接池排障","space_ids":["database-ops"],"kind":"experience","mode":"hybrid","top_k":100,"limit":20,"max_context_tokens":8192}
-```
-
-响应包含 `items`、`total`、`next_cursor`、`mode`。`mode` 可选 `keyword`、`semantic`、`hybrid`；翻页保留查询参数并传入 `next_cursor`。
+| **团队共享空间（Team Shared Spaces）** | 系统从已授权成员来源按自由文本规则生成的团队记忆 | Memory Viewer「团队空间」或 `/management/spaces` | 成员关系 + 来源贡献授权 + 单条记忆 ACL；`POST /api/spaces/search` 或 MCP `search_shared_memory` |
+| **Agent 共享** | 指定共享 Agent 空间下已有的技能、工具知识与经验 | `sharing.agent_shared_mode` + `sharing.agent_shared_list` | 租户内所有用户共享读取指定 Agent 空间；复用既有记忆与技能接口 |
 
 ### Agent 共享配置
 
-在服务配置中启用 `auth.role_control_enabled=true`，为实际账户配置 Admin Key。调用方通过 `X-API-Key`、`X-Account-ID` 和 `X-User-ID` 传递身份，通过请求中的 Agent 标识选择知识空间。
+在服务 YAML 中将团队公用 Agent 加入共享名单并重启服务，租户内各用户即可凭各自 `user_key` 读取该 Agent 下的技能与经验，同时保持个人记忆严格私有：
 
-使用账户 Admin Key 创建两个独立用户，以及归属于其中一个用户的 Agent：
-
-```python
-shared_agent = f"shared-{RUN_ID}"
-reader_ids = [f"reader-a-{RUN_ID}", f"reader-b-{RUN_ID}"]
-readers = [api("POST", f"/api/v1/admin/accounts/{ACCOUNT}/users", {
-    "user_id": user_id, "role": "MEMBER",
-}) for user_id in reader_ids]
-created_agent = api("POST", f"/api/v1/admin/accounts/{ACCOUNT}/agents", {
-    "agent_id": shared_agent, "owner_user_id": reader_ids[0],
-})
-sharing_configuration = {
-    "sharing": {
-        "agent_shared_mode": "user",
-        "agent_shared_list": [shared_agent],
-    }
-}
-print(sharing_configuration)
+```yaml
+auth:
+  role_control_enabled: true
+sharing:
+  agent_shared_mode: "user"          # off（默认） / user
+  agent_shared_list:
+    - "agent-shared-ops"
+    - "agent-shared-release"
 ```
 
-将生成的 Agent 名称加入服务配置的共享名单，设置 `sharing.agent_shared_mode=user`，重新加载服务。应用将用户创建响应中的 `user_key` 保存在该用户的私有配置中，用于后续认证。
+可通过 `GET /api/v1/admin/config/agent-sharing` 查看当前共享配置，通过 `GET /api/v1/admin/accounts/{account_id}/audit-logs` 核对用户、Agent 与管理操作审计记录。
 
-接着向共享 Agent 安装一个独立团队技能：
+### 团队共享空间（Team Shared Spaces）
 
-```python
-skill_name = f"team-check-{RUN_ID}"
-installed = api("POST", f"/api/v1/skills?agent_id={shared_agent}", {
-    "data": {
-        "name": skill_name,
-        "description": "团队发布检查",
-        "content": "# 发布检查\n\n1. 执行回归测试。\n2. 执行安全扫描。",
-    }
-})
+团队共享空间遵循三层职责分离：**「成员管理」**决定谁能加入团队；**「来源贡献」**决定哪些原始记忆允许参与整理（加入团队不会自动暴露成员原始记忆）；**「团队记忆 → 读取权限」**决定谁可阅读最终生成的团队记忆。
+
+#### 1. 配置与启动管理服务
+
+团队空间支持 openGauss + AGFS（openGauss 存控制面目录、权限、任务与向量索引，AGFS 存正文版本）或纯 SQL 后端。多副本部署须配置相同的 `OGMEM_SPACE_CURSOR_SECRET` 用于签名分页游标：
+
+```yaml
+shared_spaces:
+  enabled: true
+storage:
+  backend: agfs                      # agfs 或 sql
+  dialect: opengauss
+  pool_size: 5
+agfs:
+  base_url: http://127.0.0.1:1833
+  mount_prefix: /local/plugin
+vector_db:
+  type: opengauss
+  dimension: 1024
+  table_name: vector_index
+auth:
+  role_control_enabled: true
 ```
-
-分别使用两个新用户的密钥读取共享技能：
-
-```python
-import json
-from urllib.parse import urlencode
-from urllib.request import Request, urlopen
-
-shared_content = {}
-for user_id, user in zip(reader_ids, readers):
-    query = urlencode({"agent_id": shared_agent, "source": "imported"})
-    request = Request(
-        BASE + f"/api/v1/skills/{skill_name}?" + query,
-        headers={
-            "X-API-Key": user["user_key"], "X-Account-ID": ACCOUNT,
-            "X-User-ID": user_id, "X-Agent-ID": shared_agent,
-        },
-    )
-    with urlopen(request, timeout=30) as response:
-        shared_content[user_id] = json.load(response)
-print({user_id: result["content"] for user_id, result in shared_content.items()})
-```
-
-客户端接入相同规则：配置实际账户、用户和 Agent，向每个用户提供其访问密钥。团队知识通过共享 Agent 使用，个人记忆通过用户身份使用。
-
-### 效果验证
-
-- 用户列表包含新建的两个用户，角色均为 `MEMBER`；Agent 列表中的 `owner_user_id` 对应创建者。
-- 共享配置接口 `GET /api/v1/admin/config/agent-sharing` 返回共享模式和生成的 Agent 名称。
-- 两个用户读取到相同的 `skill_name`，正文均包含回归测试和安全扫描。
-- `GET /api/v1/admin/accounts/{ACCOUNT}/audit-logs` 可核对新建用户、Agent 及相关管理操作，目标名称与生成的标识一致。
-
-## 可视化管理
-
-### 能力介绍
-
-管理界面集中提供记忆浏览、语义检索、技能和场景查看，以及模型用量、组件状态和任务进度。开发者可以从回答中使用的事实定位到存储正文，检查当前数据归属，并结合处理记录分析记忆效果与运行开销。
-
-### 使用指南
-
-先创建独立记忆和技能，作为界面操作的输入：
-
-```python
-viewer_subject = f"界面项目-{RUN_ID}"
-written = remember(
-    f"请记住：{viewer_subject} 使用 uv 管理 Python 依赖，发布前执行接口回归。",
-    f"viewer-write-{RUN_ID}", f"viewer-request-{RUN_ID}",
-)
-viewer_skill = f"viewer-check-{RUN_ID}"
-installed = api("POST", f"/api/v1/skills?agent_id={AGENT}", {
-    "data": {
-        "name": viewer_skill, "description": "界面操作验证清单",
-        "content": "# 检查清单\n\n1. 执行接口回归。\n2. 核对服务健康状态。",
-    }
-})
-ready = wait_idle(f"viewer-write-{RUN_ID}")
-print(written["status"], installed["name"], ready["idle"])
-```
-
-浏览器打开实际服务地址的 `/memory-viewer/`。在 **连接设置** 中填写 API Key，选择 `ACCOUNT`、`USER` 和 `AGENT` 对应空间。
-
-| 操作目标 | 界面操作 |
-| --- | --- |
-| 查看记忆 | 打开 **记忆**，定位 `viewer_subject`，查看摘要、概览、正文和元数据 |
-| 按语义查找 | 打开 **检索**，查询项目名称和“依赖管理、上线前检查”，选择命中项读取详情 |
-| 查看技能 | 打开 **Agent Skill**，在 Agent 的 `skills/imported` 目录中选择 `viewer_skill` |
-| 查看场景 | 打开 **场景记忆**，选择用户或 Agent，查看场景描述、时间与关联记忆 |
-| 查看用量 | 打开 **控制台**，查看执行操作时段的模型调用和 Token 消耗 |
-| 检查组件 | 打开 **监控**，查看服务、存储、模型、索引和任务队列状态 |
-| 跟踪处理 | 打开 **任务中心**，按任务类型与状态筛选，核对关联资源、更新时间和处理详情 |
-
-验证场景视图时，启用 `scene.enabled=true`，创建一条独立事件并关联场景：
-
-```python
-from datetime import date
-from urllib.parse import urlencode
-
-scene_subject = f"界面发布-{RUN_ID}"
-scene_session = f"viewer-scene-{RUN_ID}"
-remember(
-    f"{date.today().isoformat()}，{scene_subject}完成接口回归并通过发布评审。",
-    scene_session, f"viewer-scene-request-{RUN_ID}",
-)
-ready = wait_idle(scene_session)
-members, cursor = [], None
-while True:
-    query = {"type": "event", "limit": 100}
-    if cursor:
-        query["cursor"] = cursor
-    page = api("GET", "/api/v1/memories?" + urlencode(query))
-    for row in page["memories"]:
-        if RUN_ID not in (row.get("abstract", "") + row["id"]):
-            continue
-        detail = api("POST", "/api/v1/memories/read", {
-            "uri": row["uri"], "level": "all", "agentId": AGENT,
-        })
-        content = detail["content"]
-        if RUN_ID in content and "界面发布" in content:
-            members.append(row["context_uri"])
-    cursor = page.get("next_cursor")
-    if not cursor:
-        break
-assert ready["idle"] and members
-owner = f"user:{USER}"
-snapshot = api("GET", "/api/v1/scenes?" + urlencode({"owner_space": owner}))
-scene = api("POST", "/api/v1/scenes", {
-    "owner_space": owner, "revision": snapshot["revision"],
-    "title": scene_subject, "description": "接口回归与发布评审。",
-    "member_uris": members,
-})
-print(scene["scene"]["scene_id"])
-```
-
-在场景视图中选择生成的标题，打开关联记忆。用量和工具统计也可通过 `GET /api/v1/token_stats`、`GET /api/v1/stats/tool-usage` 获取，便于应用统一展示。
-
-### 效果验证
-
-- 记忆正文包含 `viewer_subject`、`uv` 和接口回归要求；语义查询返回相同事实与对应 URI。
-- 技能正文包含接口回归和服务健康检查，数据所在 Agent 与请求身份一致。
-- 场景标题为 `scene_subject`，成员详情包含该事件的发生日期和评审事实。
-- 模型用量与创建、提取和检索操作的调用记录对应；组件状态和任务详情可用于跟踪相关处理。
-- 处理完成后的记忆可以从目录和检索结果读取，页面显示内容与接口返回一致。
-
-## 接入方式
-
-各接入方式使用相同的账户、用户和 Agent 身份。自研应用可选 HTTP 或 Python；协议客户端使用 MCP；已有 Agent 使用对应插件或中间件。
-
-| 方式 | 接入入口 | 操作步骤 |
-| --- | --- | --- |
-| HTTP | `/api/v1/memories/*` 和会话接口 | [HTTP API](/docs/integrations/http-rest.md) |
-| Python | `MemoryService`、`MemoryWriteAPI`、`ReadAPI` | [Python API](/docs/integrations/python-api.md) |
-| MCP | stdio、Streamable HTTP、SSE | [MCP 接入](/docs/integrations/mcp.md) |
-| OpenClaw | Context Engine 插件 | [OpenClaw](/docs/integrations/openclaw.md) |
-| Claude Code | 原生 Hook 插件 | [Claude Code](/docs/integrations/claude-code.md) |
-| Codex | 原生插件与 Hooks | [Codex](/docs/integrations/codex.md) |
-| OpenCode | 原生生命周期插件 | [OpenCode](/docs/integrations/opencode.md) |
-| DeepSeek Harness | DSH 插件 | [DeepSeek Harness](/docs/integrations/deepseek-harness.md) |
-| Hermes | MemoryProvider 插件 | [Hermes](/docs/integrations/hermes.md) |
-| QwenPaw | 原生插件和 Agent 中间件 | [QwenPaw](/docs/integrations/qwenpaw.md) |
-| Deep Agents | `OGMemoryMiddleware` | [Deep Agents](/docs/integrations/deepagents.md) |
-| 通用 Agent Plugin | MCP 代理与记忆 Skill | [通用插件](/docs/integrations/agent-plugins.md) |
-
-使用配置生成器为客户端创建连接配置，输出目录由调用方指定：
 
 ```bash
-cd "$REPO_DIR"
-export CLIENT_CONFIG_DIR="$(mktemp -d)"
-python -m cli.main onboard --mode plugin --agent mcp --non-interactive \
-  --ogmem-url "$OGMEM_URL" --mcp-url "$OGMEM_MCP_URL" \
-  --ogmem-api-key-env OG_AUTH_API_KEY \
-  --account-id "$OG_ACCOUNT_ID" --user-id "$OG_USER_ID" --agent-id "$OG_AGENT_ID" \
-  --output-dir "$CLIENT_CONFIG_DIR"
-python - "$CLIENT_CONFIG_DIR" <<'PY'
-import json, sys
-from pathlib import Path
-folder = Path(sys.argv[1])
-config = json.loads((folder / "mcp.config.json").read_text(encoding="utf-8"))
-print("服务项：", list(config["mcpServers"]))
-print("安装步骤：", folder / "README.md")
-PY
+export OGMEM_CONFIG=./ogmem.yaml
+export STORAGE_DB_CONNECTION_STRING='host=127.0.0.1 port=5432 dbname=ogmemory user=ogmemory password=YOUR_PASSWORD'
+export VECTOR_DB_CONNECTION_STRING="$STORAGE_DB_CONNECTION_STRING"
+export OG_ROOT_API_KEY='YOUR_ROOT_KEY'
+python -m server.management_app      # 默认监听 127.0.0.1:8091，同源提供前台、/management/spaces 与 /api/spaces/search
 ```
 
-原生适配器可选择 `openclaw`、`claude-code`、`codex`、`opencode`、`deepseek-harness`、`hermes`、`deepagents`。MCP 客户端使用 `--agent mcp --mcp-url "$OGMEM_MCP_URL"`。安装插件、加载生成配置后，在新会话保存带唯一标识的事实，再切换会话查询并核对服务端正文。
+#### 2. 前台六步体验流程
 
-远程 MCP 使用启用角色控制的服务，并按访问地址配置 `allowed_hosts`。MCP 客户端通过以下配置开放记忆读写，从工具列表确认所需能力：
+访问 `http://127.0.0.1:8091/memory-viewer/`，使用当前租户已注册用户的 API Key 连接后进入左侧 **团队空间**：
+
+**步骤 1：创建团队空间** — 点击「创建团队空间」，填写标识（最长 64 字符）与租户内唯一名称（最长 128 字符），创建者自动成为所有者。
+
+![创建团队空间](images/team-spaces/01-create.png)
+
+**步骤 2：成员管理** — 在右侧「添加已注册成员」按关键字或身份类型筛选本租户已注册用户与 Agent（勾选跨页保留），在「当前成员」中为用户指定 **`团队成员`** 或 **`团队管理员`** 角色（Agent 作为成员加入），点击「保存成员」生效。
+
+![已注册成员选择与管理](images/team-spaces/02-members.png)
+
+**步骤 3：来源贡献** — 点击「增加来源贡献」，选择已授权成员及来源实际存在的记忆类别（原生用户记忆常用 `case, event, entity`，原生 Agent 经验常用 `experience`），设为「启用」并保存。成员可授权自己的记忆及归属自己的 Agent 记忆，租户管理员可代为授权。
+
+![配置来源贡献](images/team-spaces/03-sources.png)
+
+**步骤 4：配置自由文本规则** — 进入「规则」点击「新增规则」，用自然语言描述希望沉淀的经验、适用范围与 Markdown 整理要求，启用并保存。成员与来源变更会自动刷新输入，规则本身仅在显式保存时更新修订。
+
+![自由文本规则](images/team-spaces/04-rule.png)
+
+**步骤 5：检索团队记忆** — 已授权来源的新记忆写入后，后台按规则自动生成、更新和索引团队记忆。在「团队记忆」中支持 **关键词检索**（全文与中文子串）、**语义检索**（Embedding 相似度）和 **混合检索**（排名融合），点击「查看详情」阅读正文。
+
+![团队记忆和检索](images/team-spaces/05-memories.png)
+
+**步骤 6：单条记忆读取权限（ACL）与移出删除** — 打开详情后，有管理权限者可在「读取权限」选择 **继承团队权限** 或 **指定成员读取**（勾选允许读取的成员）。手工设置的读取权限随对应记忆更新继承；成员移出后其来源贡献自动暂停，系统按剩余有效来源重算更新团队记忆。
+
+![团队记忆读取权限](images/team-spaces/06-permissions.png)
+
+#### 3. 团队空间权限矩阵
+
+| 操作 | 允许执行的身份 |
+| --- | --- |
+| 读取「继承团队权限」的团队记忆 | 当前有效成员、团队所有者、团队管理员、租户管理员 |
+| 读取「指定成员读取」的团队记忆 | 指定读者中的有效成员、团队所有者、团队管理员、租户管理员 |
+| 管理成员、规则、单条读取权限与团队名称 | 团队所有者、团队管理员、租户管理员 |
+| 授权或编辑来源贡献 | 来源用户本人、Agent 所有者、租户管理员 |
+| 删除来源贡献 | 来源所有者、团队所有者、团队管理员、租户管理员 |
+| 归档、转移所有者、删除团队空间 | 团队所有者、租户管理员 |
+
+> 受托 Agent 检索（请求携带 `X-Agent-Id`）时，调用用户与该 Agent 均须同时满足团队关系和单条读取权限。
+
+#### 4. HTTP / MCP 接口与并发控制规范
+
+| 操作 | 方法与路径 | 修订来源与必需请求头 |
+| --- | --- | --- |
+| 创建团队空间 | `POST /management/spaces` | `Idempotency-Key` |
+| 新建来源贡献 / 规则 | `PUT /management/spaces/{space_id}/sources/{binding_id}`<br>`PUT /management/spaces/{space_id}/rules/{rule_id}` | `Idempotency-Key`、`If-None-Match: *` |
+| 更新成员 / 团队配置 / 读取权限 / 删除团队 | `PUT .../members`、`PUT .../acl`、`DELETE /management/spaces/{space_id}` | `Idempotency-Key`、`If-Match: "<authz_rev>"` |
+| 更新 / 删除规则 | `PUT / DELETE /management/spaces/{space_id}/rules/{rule_id}` | `Idempotency-Key`、`If-Match: "<rule_rev>"` |
+| 更新 / 删除来源 | `PUT / DELETE /management/spaces/{space_id}/sources/{binding_id}` | `Idempotency-Key`、`If-Match: "<grant_rev>"` |
+| 查看任务、条目与权限 | `GET .../jobs`、`GET .../items`、`GET .../permissions?item_id=...` | `X-API-Key` |
+| 外部检索 / MCP 检索 | `POST /api/spaces/search`（MCP：`search_shared_memory`） | `X-API-Key`（受托 Agent 另附 `X-Agent-Id`） |
+
+```bash
+# 创建空间并执行混合检索示例
+curl -fsS -X POST "http://127.0.0.1:8091/management/spaces" \
+  -H "X-API-Key: $ALICE_KEY" -H "Content-Type: application/json" \
+  -H "Idempotency-Key: create-db-ops-001" \
+  -d '{"space_id":"database-ops","name":"数据库运维团队"}'
+
+curl -fsS -X POST "http://127.0.0.1:8091/api/spaces/search" \
+  -H "X-API-Key: $BOB_KEY" -H "Content-Type: application/json" \
+  -d '{"query":"连接池耗尽怎么排查","space_ids":["database-ops"],"kind":"experience","mode":"hybrid","top_k":100,"limit":20,"max_context_tokens":8192}'
+```
+
+#### 5. 后台隐私脱敏与生命周期
+
+生成前的来源摘录以及发布后的标题、摘要与正文均经过自动脱敏，默认遮蔽邮箱、中国大陆手机号和 18 位身份证号。管理员还可在规则 `spec` 中追加自定义业务敏感词（前台展示与检索均自动应用）：
+
+```json
+{
+  "privacy_policy": {
+    "redact_terms": ["示例客户公司", "张某（客户联系人）"]
+  }
+}
+```
+
+后台任务采用数据库租约防重与异步分页处理（LLM 调用位于数据库事务之外）；检索先批量核验授权与版本，再并发回源读取正文并在返回前二次复核权限。
+
+---
+
+## 交互工作台：Memory Viewer 与 memoryBot
+
+oGMemory 内置面向运维与终端用户的浏览器工作台，包括用于全景管理与诊断的 **Memory Viewer**，以及用于文档问答、成果撰写与计划提醒的长期记忆助手 **memoryBot**。
+
+### 端口与访问入口速查
+
+| 服务进程 | 默认端口 | 主要路径与用途 |
+| --- | --- | --- |
+| 主业务 HTTP 服务（`server.app` / `ogmem start`） | `8090`（`service.http_port`） | `/memory-viewer/`（主页）、`#knowledge`（资源管理）、`#scenes`（场景记忆）、`#bot`（嵌入式 memoryBot）、`/bot`（独立 memoryBot 页面）与 `/api/v1/*`。 |
+| 团队空间管理服务（`server.management_app`） | `8091` | 同源提供 `/memory-viewer/`、`/management/spaces` 与 `/api/spaces/search`。 |
+| 离线迁移控制台（`ogmem migration`） | `8091` | `/memory-viewer/migration`（仅在维护停写窗口内独立启动，不与主服务共用）。 |
+| MCP 服务（`mcp.port`） | `8091` | `/mcp`（Streamable HTTP / SSE）；若与 `management_app` 同机并行运行，请为两者分配不同端口。 |
+
+远程服务器仅监听本机回环地址时，建议通过 SSH 隧道安全访问：
+
+```bash
+ssh -N -L 18090:127.0.0.1:8090 <用户名>@<服务器IP>
+# 然后在本地浏览器打开 http://127.0.0.1:18090/memory-viewer/
+```
+
+---
+
+### Memory Viewer 使用指南
+
+#### 身份与 API Key
+
+打开 `/memory-viewer/`，点击左侧 **身份与 API Key**，填入 oGMemory API Key（保存在浏览器会话存储中，非 LLM/Embedding 密钥）并点击 **连接**，在右上角 **账户** 确认当前范围：
+
+| 身份 | 可见与管理范围 |
+| --- | --- |
+| **Root（部署管理员）** | 可切换查看所有租户，通过 **租户管理** 创建租户和首位管理员，进入任意租户管理用户和 Agent。 |
+| **租户管理员** | 管理本租户的用户、Agent、用户 Key、共享知识库与本租户所有空间。 |
+| **普通用户** | 访问本人空间及已获授权的 Agent、共享知识库和团队空间。 |
+
+#### 租户管理
+
+启用 `auth.role_control_enabled: true` 后，部署管理员与租户管理员可直接在左侧 **租户管理** 中完成全生命周期身份操作：
+
+1. **创建租户与复制 Key**：部署管理员点击「创建租户」，填写租户标识与首位管理员用户名；创建后即可一键「复制 API Key」或「复制接入配置」JSON，也可点击「进入租户」直接管理。
+
+![租户管理的租户目录和创建入口](images/tenant-management/01-tenant-catalog.png)
+
+2. **管理用户与签发 / 轮换 Key**：进入「租户管理 → 用户」点击「创建用户」并选择租户角色，签发后立即复制用户 API Key；标识重复时会以红字定位提示。支持「更多 → 查看 API Key」（带审计记录）与「轮换 Key」（旧 Key 立即失效）；每个租户至少保留一名管理员，移除用户前须先转交其归属 Agent。
+
+![租户管理员的用户列表](images/tenant-management/02-tenant-users.png)
+
+![创建用户后复制 API Key，截图中的 Key 已遮蔽](images/tenant-management/05-key-issued.png)
+
+![创建重复用户时的红色提示](images/tenant-management/04-duplicate-user.png)
+
+3. **注册 Agent 与变更归属**：在「Agent」页点击「注册 Agent」，可按部分标识检索已注册归属用户或留空，后续可随时「变更归属」完成绑定、转交或解绑。
+
+![注册 Agent 时选择归属用户](images/tenant-management/03-register-agent.png)
+
+> 对应 HTTP 管理接口详见前文 [使用准备](#使用准备)；用户与 Agent 列表均支持 `limit`、`after`、`q` 分页检索，角色变更使用 `PATCH /api/v1/admin/accounts/{account}/users/{user}/role`，Key 轮换/查看分别使用 `POST .../key` 与 `POST .../key/reveal`，Agent 变更归属使用 `PATCH /api/v1/admin/accounts/{account}/agents/{agent}`。
+
+#### 资源管理（知识库）、记忆浏览、检索与运维视图
+
+| 左侧导航入口 | 路径 / 锚点 | 主要能力 |
+| --- | --- | --- |
+| **资源管理（知识库）** | `/memory-viewer/#knowledge` | 切换个人库或账户共享库；新建、重命名、删除空库；共享库成员权限授予与撤销；上传、替换（保留 URI）、下载与检索文档。 |
+| **记忆** | `/memory-viewer/` | 按 ContextFS 目录树（`ctx://{account}/users/{user}/memories/*` 与 `agents/{agent}/memories/*`）分页浏览，查看 **L0 · 摘要**、**L1 · 概览**、**L2 · 正文** 及元数据，支持「定位当前文件」。 |
+| **检索** | `/memory-viewer/` | 输入自然语言或关键词，按范围、返回数量、记忆类型、最低分数或 Session ID 执行语义/混合检索并预览正文。 |
+| **Agent Skill** | `/memory-viewer/` | 查看各 Agent 下的 `generated` 与 `imported` 技能摘要、概览与 `SKILL.md` 正文。 |
+| **场景记忆** | `/memory-viewer/#scenes` | 切换用户/Agent 空间，分页浏览场景标题、时间边界、版本及关联成员详情。 |
+| **控制台 / 监控 / 任务中心** | `/memory-viewer/` | 控制台展示记忆概况与模型调用/Token 趋势（对应 `GET /api/v1/token_stats`、`GET /api/v1/stats/tool-usage`）；监控展示服务、存储、模型、索引与队列健康状态；任务中心支持按类型/状态筛选、定位失败原因并一键 **重新触发**。 |
+
+#### 常见故障排查
+
+| 现象 | 排查要点 |
+| --- | --- |
+| 浏览器打不开页面 | 在服务器本机执行 `curl -i http://127.0.0.1:8090/api/v1/health` 与 `/memory-viewer/`；若本机通而远程不通，检查监听地址、安全组或改用 SSH 隧道。 |
+| 访问返回 `404` | 核对端口是否为 HTTP 端口 `8090`（切勿误访问纯 MCP 端口 `8091`），且路径含完整 `/memory-viewer/`；反向代理需同步转发 `/memory-viewer/` 与 `/api/v1/`。 |
+| 提示认证失败或无权限 | 在 **身份与 API Key** 确认填写的是当前 oGMemory 服务的有效 Key；Key 轮换后需使用新 Key 重新连接。 |
+| 看不到刚写入的记忆 | 核对右上角账户与展开的 `users`/`agents` 目录、当前 Key 权限，点击刷新并在 **任务中心** 检查索引/处理任务状态。 |
+| 数据加载提示 `is not valid JSON` | 通常为反代路由错误导致 API 返回了 HTML 页面；查看浏览器 Network 响应并执行 `docker logs --tail 100 ogmem` 定位。 |
+
+---
+
+### memoryBot 长期记忆助手
+
+**memoryBot** 是内置于 oGMemory 的长期记忆工作台，支持跨会话决策召回、多资料与网页问答、内置/自定义模板成果撰写与修订、CSV 精确分组统计、一次性/周期性计划调度、显式记忆维护（记住/更正/遗忘）以及多实例故障接续。前台、HTTP（`/api/v1/bot`）和 CLI（`ogmem bot`）共用同一用户身份与会话数据。
+
+#### 架构与存储兼容性
+
+memoryBot 同时支持 **`storage.backend: sql`** 与 **`storage.backend: agfs` + 向量数据库** 两种 oGMemory 核心部署模式，并通过 `bot.files` 指定的 AGFS HTTP 挂载统一存放上传原件（单文件上限 **50 MiB**）、解析文本与生成成果：
+
+| 记忆后端模式 | 记忆正文 | 检索索引 | Bot 会话、计划与任务状态 | Bot 上传与成果文件 |
+| --- | --- | --- | --- | --- |
+| `storage.backend: sql` | openGauss（PG 兼容模式） | 同库 openGauss | 同库 SQL 表 | `bot.files` 指定的 AGFS HTTP 挂载 |
+| `storage.backend: agfs` | 沿用现有 AGFS 挂载 | 沿用 `vector_db`（Chroma / Milvus / openGauss 等） | `storage.connection_string` 指定的 SQL 表 | `bot.files` 指定的 AGFS HTTP 挂载 |
+
+> AGFS 挂载文件支持 `plugins.localfs`（持久目录或共享卷）或 `plugins.s3fs`（对象存储，各 AGFS 实例指向同一桶/前缀并设置 `cache_enabled: false`）。即使核心记忆使用原生 AGFS 模式，memoryBot 工作文件仍通过 `bot.files.base_url` 的 HTTP 地址读写。
+
+#### 安装、配置与启动
+
+```bash
+# 1. 安装 memoryBot 可选依赖
+uv sync --extra bot
+```
+
+在 `ogmem.yaml` 中合并以下配置（确保 `auth.role_control_enabled: true` 且 `storage.connection_string` 指向具备建表权限的 SQL 数据库）：
+
+```yaml
+bot:
+  enabled: true
+  worker_concurrency: 4              # 单 Worker 并发数
+  cluster_concurrency: 16            # 集群总并发上限
+  tenant_concurrency: 8              # 单租户并发上限
+  max_file_bytes: 52428800           # 单文件上传上限（50 MiB）
+  allowed_web_hosts:                 # 可选：允许「收录网页」访问的公开域名白名单
+    - "docs.example.com"
+  files:
+    backend: agfs
+    base_url: "http://127.0.0.1:1833"
+    mount_prefix: /memorybot
+```
+
+**单机 / 多实例启动**：
+
+```bash
+# 单机模式（两个终端使用同一份 ogmem.yaml）
+uv run ogmem start local -d -c ./ogmem.yaml     # HTTP 服务 + 前台（/memory-viewer/#bot 与独立 /bot）
+uv run ogmem bot worker -c ./ogmem.yaml         # 后台执行任务与定时计划
+
+# 多实例生产模式（各接入节点与执行节点共享同一数据库、向量库和 AGFS 挂载）
+# 接入节点：
+OGMEM_CONFIG=/etc/ogmemory/ogmem.yaml uv run gunicorn -c python:server.gunicorn_config -w 2 --threads 16 -b 0.0.0.0:8090 server.app:app
+# 执行节点（任意节点退出后，租约到期即由其他实例无缝接续同一任务，计划触发严格去重）：
+uv run ogmem bot worker -c /etc/ogmemory/ogmem.yaml
+```
+
+#### 可视化操作体验
+
+1. **连接与专用会话身份配置**：打开 `/memory-viewer/`（或直接访问 `/bot`），输入管理员分配的用户 API Key 连接后进入左侧 **memoryBot**。首次使用时点击 **会话设置**，在 **会话身份 → 新建 Agent** 中注册归属当前执行用户的专用 Agent（`POST /api/v1/bot/identities`）；后续新会话自动复用已选专用身份，需隔离 Agent 经验时可另建独立身份。ROOT 操作者可先选择目标租户与执行用户，租户管理员可选择本租户执行用户，普通用户固定为本人。
+
+![oGMemory 连接弹窗，密钥输入框下方是连接按钮](assets/memorybot/usage/connect.png)
+
+![会话设置包含会话身份、记忆来源与知识库三个页签](assets/memorybot/session-settings.jpg)
+
+2. **记忆来源与知识库整库选择**：在 **会话设置 → 记忆来源** 中按 **用户记忆**（当前租户与执行用户空间，对应主导航 `users/`）与 **Agent 记忆**（当前专用 Agent 与其他只读已授权 Agent，对应 `agents/`）逐项勾选（`memory_owners`）；在 **知识库** 页签勾选执行用户可读的个人或共享知识库（`knowledge_base_ids`），库内新增文档在索引完成后动态参与检索。点击 **保存并用于新会话**；历史会话固定保留创建时的身份与范围。
+
+![用户记忆与 Agent 记忆来源分组选择](assets/memorybot/session-memory-sources.jpg)
+
+![会话设置中按整库勾选个人或共享知识库](assets/memorybot/session-settings-knowledge.jpg)
+
+3. **上传资料与网页收录**：在 **资料** 页上传 TXT / Markdown / CSV（≤ 50 MiB）或通过 **收录网页** 抓取 `allowed_web_hosts` 白名单内的公开网页；状态变为 **可用** 后点击 **用于对话**，作为本条消息附件独立参与取材。
+
+![资料与成果页面显示三份发布依据及手册稿件，每行有用于对话、下载和处理记录](assets/memorybot/usage/files.png)
+
+4. **跨会话问答、流式回复与原文引用**：对话支持增量流式 Markdown 渲染（稳定保留已完成段落、表格与代码块，向上阅读时可点击 **最新消息** 返回底部，执行中支持 **停止生成**）。展开回复下方的 **执行过程** 可查看每步状态与记忆落盘进度，展开 **N 项来源** 可按 `[S1]`、`[S2]`、`[S3]` 核对原文归属并下载原件。
+
+![连续流式回复、来源归属与执行过程](assets/memorybot/session-reply.jpg)
+
+![对话显示青禾放行核对结果和检索记忆、读取资料、生成回复的执行步骤](assets/memorybot/usage/chat-evidence.png)
+
+![来源列表展开后显示文件名、引用原文和下载来源](assets/memorybot/usage/chat-citations.png)
+
+5. **内置 5 类模板、成果修订与自定义 Skill 模板**：在 **生成设置** 中可直接选用 5 个内置模板，支持输出 Markdown 或 CSV；选中历史成果再次发起对话即可生成修订版（自动通过 `previous_file_id` 关联原稿）。管理员也可在 `SKILL.md` 的 YAML Frontmatter 中声明 `memorybot_template` 并发布为 Agent Skill，使获授权用户在前台、HTTP 和 CLI 共享同一业务模板。
+
+| 内置模板 ID | 名称 | 默认输出格式 | 核心用途 |
+| --- | --- | --- | --- |
+| `weekly_report` | 周报 | `markdown` | 按已完成、待办、风险与下周计划整理，保留负责人与日期。 |
+| `handover` | 交接稿 | `markdown` | 整理背景、已完成、待办、风险与资料入口，标明未知项。 |
+| `handbook` | 多资料手册 | `markdown` | 逐份资料分段检查点生成独立章节，并汇总目录与跨资料结论。 |
+| `release_check` | 发布检查 | `markdown`、`csv` | 按清单逐项核对证据，输出完成/待办/待确认状态与来源引用。 |
+| `csv_summary` | CSV 分组统计 | `csv`、`markdown` | 按第一列分组并对第二列数值执行确定性高精度求和（含负数冲销与总计）。 |
+
+![输入框列出三项附件，生成设置中选择发布检查及 CSV 成果格式](assets/memorybot/usage/compose-template.png)
+
+6. **一次性与周期性计划**：在 **计划 → 新建计划** 中绑定归属会话、模板与资料，支持 **一次提醒**（`--at`）、**固定间隔**（`--interval` ≥ 60 秒）和 **按周重复**（`--weekdays` + `--local-time` + `--timezone`）。到点后结果自动进入目标会话，多实例部署下同一计划触发时间严格去重。
+
+![新建计划表单已填写计划名称、归属会话、任务内容和一次提醒时间](assets/memorybot/usage/plan-dialog.png)
+
+![计划列表按行展示周报和提醒的状态以及执行记录入口](assets/memorybot/usage/plans.png)
+
+7. **显式记忆维护**：在 **记忆** 页选择 **我的记忆** 或 **会话可读记忆** 检索记录，可直接执行 **记住信息**（`remember`）、**更正**（`correct`）、**遗忘**（`forget`，保留原始资料但屏蔽后续问答与自动整理）或凭原 URI **重新记住**。
+
+![记忆页面可选择浏览范围、查询晚班交接，并在匹配条目上更正或遗忘](assets/memorybot/usage/memories.png)
+
+#### 流式事件（SSE）、待确认处理与备份恢复
+
+- **持久 SSE 与断点续传**：`GET /api/v1/bot/tasks/{task_id}/events` 流式推送任务进度与记忆整理状态；断线重连携带 `Last-Event-ID: {task_id}:{event_seq}`（或 `?after=<seq>`）。若旧事件已超过保留窗口（默认 `event_retention_days: 7`），服务返回 **HTTP `410 EVENT_CURSOR_EXPIRED`** 及 `snapshot_url`、`last_event_seq`，客户端拉取 `GET /api/v1/bot/tasks/{task_id}` 快照即可无缝恢复。
+- **任务取消与待确认核对**：运行中任务可通过 `POST /api/v1/bot/tasks/{task_id}/cancel` 停止；若外部操作结果不确定进入 `waiting_confirmation`（或会话存在 `pending_memory_confirmations`），通过 `POST /api/v1/bot/tasks/{task_id}/confirm` 提交 `{"operation_id": "<原编号>", "decision": "recheck" | "cancel"}` 核对或取消。
+- **数据备份与校验**：停写窗口内导出租户文件清单并同步备份 SQL 与 AGFS 卷，恢复后执行完整性校验：
+
+```bash
+uv run ogmem bot backup export  -c ./ogmem.yaml    --account-id acme --backup-id bk-001 --manifest ./bot-files.json
+uv run ogmem bot backup verify  -c ./restored.yaml --manifest ./bot-files.json
+uv run ogmem bot backup release -c ./ogmem.yaml    --manifest ./bot-files.json   # 保留期结束后释放保护
+```
+
+#### memoryBot CLI 与 `/api/v1/bot/*` 接口速查
+
+设置环境变量 `OGMEM_HTTP_BASE_URL` 与 `OGMEM_BOT_API_KEY` 后，可通过 `ogmem bot` 或直接调用 HTTP 接口操作全部能力（写请求支持 `Idempotency-Key` 幂等重放，文件下载支持 `Range` 断点续传）：
+
+| 能力域 | `ogmem bot` CLI 命令 | 对应 HTTP 接口（`/api/v1/bot` 前缀） |
+| --- | --- | --- |
+| 专用身份与来源范围 | —（通过 HTTP 或前台配置；管理员可带 `X-Bot-Account-ID` / `X-Bot-User-ID`） | `GET/POST /identities`、`GET/PATCH /identities/{binding_id}`<br>`GET /memory-sources`、`GET /knowledge-bases`、`GET /context`、`POST /context-preview` |
+| 服务与 Agent | `config`、`agent list` | `GET /config`、`GET /agents` |
+| 会话管理 | `session create \| list \| show \| rename \| archive \| restore` | `POST/GET /sessions`、`GET/PATCH /sessions/{id}` |
+| 对话与任务 | `chat <sid> <text> [--template-id ...] [--file-id ...] --follow`<br>`task show \| events \| cancel \| confirm` | `POST /sessions/{id}/tasks`、`GET /tasks/{id}`<br>`GET /tasks/{id}/events`、`POST /tasks/{id}/cancel \| confirm` |
+| 资料与成果 | `file upload \| add-url \| list \| show \| download` | `POST/GET /files`、`GET /files/{id}`、`GET /files/{id}/content` |
+| 模板发现 | `template list [--query ...] [--output-format csv\|markdown]` | `GET /templates` |
+| 定时计划 | `schedule create \| list \| show \| update \| pause \| resume \| cancel \| runs` | `POST/GET /schedules`、`GET/PATCH /schedules/{id}`、`GET /schedules/{id}/runs` |
+| 显式记忆与回执 | `memory list \| remember \| correct \| forget`、`delivery list` | `GET /memories`、`POST /memory-actions`、`GET /deliveries` |
+| 后台与备份 | `worker -c ...`、`backup export \| verify \| release` | —（本地运维进程） |
+
+---
+
+## 接入方式与客户端生态
+
+各客户端共用同一套租户、用户、Agent 身份与 API Key，在不同端无缝延续同一份长期记忆：
+
+| 接入方式 | 入口 / 协议 | 详细文档 |
+| --- | --- | --- |
+| HTTP REST | `/api/v1/memories/*`、会话与管理接口 | [HTTP API 接入指南](integrations/apis/http-rest.md) |
+| Python SDK | `MemoryService`、`MemoryWriteAPI`、`ReadAPI` | [Python API 接入指南](integrations/apis/python-api.md) |
+| MCP Server | stdio、Streamable HTTP、SSE（`ogmemory://types`、`ogmemory://status`） | [MCP 接入指南](integrations/apis/mcp.md) |
+| Python 框架中间件 | LangChain Deep Agents（`OGMemoryMiddleware`） | [Deep Agents 对接指南](integrations/apis/deepagents.md) |
+| 主流 Agent 宿主插件 | OpenClaw、Claude Code、Codex、ZCode、OpenCode、DeepSeek Harness、Hermes、QwenPaw、通用 Agent Plugin | [OpenClaw](integrations/agents/openclaw.md) · [Claude Code](integrations/agents/claude-code.md) · [Codex](integrations/agents/codex.md) · [ZCode](integrations/agents/zcode.md) · [OpenCode](integrations/agents/opencode.md) · [DeepSeek Harness](integrations/agents/deepseek-harness.md) · [Hermes](integrations/agents/hermes.md) · [QwenPaw](integrations/agents/qwenpaw.md) · [通用插件](integrations/agents/agent-plugins.md) |
+
+### 一键生成客户端配置与开启 MCP 读写
+
+```bash
+# 为 MCP 或指定 Agent 自动生成连接配置与安装说明（--agent 支持 mcp / openclaw / claude-code / codex / zcode / opencode / deepseek-harness / hermes / deepagents / agent-plugins）
+python -m cli.main onboard --mode plugin --agent mcp --non-interactive \
+  --ogmem-url "http://127.0.0.1:8090" \
+  --mcp-url "http://127.0.0.1:8091/mcp" \
+  --ogmem-api-key-env OG_AUTH_API_KEY \
+  --account-id acme --user-id bob --agent-id ops-agent \
+  --output-dir ./client-config
+```
+
+MCP 服务端默认开放只读工具集；如需允许客户端直接写入记忆、删除记忆或编辑代码，可在 `ogmem.yaml` 中显式配置（远程访问同时配置 `allowed_hosts`）：
 
 ```yaml
 mcp:
   enabled: true
-  default_toolset: read-write
+  default_toolset: read-write        # read-only / read-write / all
+  enable_write_tools: true
+  enable_delete_tools: false         # 按需开启 ogm_delete_memory / ogm_delete_skill
+  enable_code_edit_tools: false      # 按需开启 ogm_edit_file
+  allowed_hosts: ["127.0.0.1", "localhost"]
 ```
-
-`ogm_write_memory`、`ogm_query_memory`、`ogm_read_memory` 对应记忆写入、检索与读取；`ogm_list_memories` 提供清单；Skill 工具用于技能管理。资源 `ogmemory://types` 公布记忆类型，`ogmemory://status` 返回服务状态。删除和代码编辑分别通过 `mcp.enable_delete_tools`、`mcp.enable_code_edit_tools` 开启。
-
-自研 Agent 在模型请求前调用 `compose`，使用返回的 `messages`；完成轮次后提交 `after_turn`；需要压缩时调用 `prepare_compaction` 和 `compact`。Python 进程内通过相应的 `MemoryService` 方法执行同一流程，结合已认证的 `RequestContext` 传递身份。Deep Agents 将中间件加入 `create_deep_agent(middleware=[...])`，以 `thread_id` 区分会话。
-
-
-使用准备阶段的连接参数发现 MCP 工具和资源：
-
-```python
-import asyncio
-import httpx
-from mcp import ClientSession
-from mcp.client.streamable_http import streamable_http_client
-
-async def inspect_mcp():
-    async with httpx.AsyncClient(headers=HEADERS, timeout=600) as client:
-        async with streamable_http_client(
-            os.environ["OGMEM_MCP_URL"], http_client=client,
-        ) as streams:
-            async with ClientSession(streams[0], streams[1]) as session:
-                await session.initialize()
-                tools = await session.list_tools()
-                resources = await session.list_resources()
-                print([tool.name for tool in tools.tools])
-                print([str(resource.uri) for resource in resources.resources])
-                status = await session.read_resource("ogmemory://status")
-                print(status.contents[0].text)
-
-asyncio.run(inspect_mcp())
-```
-
-工具列表中可找到 `ogm_write_memory`、`ogm_query_memory`、`ogm_read_memory`；资源包含 `ogmemory://types`、`ogmemory://status`。状态资源返回 `status=ok` 和当前开放的工具集。

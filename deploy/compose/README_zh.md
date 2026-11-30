@@ -273,11 +273,11 @@ Account、User、Agent 是不同字段。根密钥用于初始化与管理，普
 
 HTTP 接入使用 `compose`、`prefetch`、`after_turn` 等生命周期接口；逐条查询和读取通过 `memories/query`、`memories/read` 接口或 MCP 工具完成。所用接口应与服务镜像的支持范围一致。
 
-HTTP 接入使用上述 Base URL，参考 [HTTP REST 接入说明](../../docs/integrations/http-rest.md)。服务已经由 Compose 启动，不重复执行接入文档中的服务安装或启动步骤。
+HTTP 接入使用上述 Base URL，参考 [HTTP REST 接入说明](../../docs/integrations/apis/http-rest.md)。服务已经由 Compose 启动，不重复执行接入文档中的服务安装或启动步骤。
 
 ### 6.1 OpenClaw Context Engine
 
-用户自行安装兼容的 OpenClaw 和 `og-memory-context-engine` 插件，参考 [OpenClaw 接入说明](../../docs/integrations/openclaw.md)，使用 **remote 模式**连接已部署服务。
+用户自行安装兼容的 OpenClaw 和 `og-memory-context-engine` 插件，参考 [OpenClaw 接入说明](../../docs/integrations/agents/openclaw.md)，使用 **remote 模式**连接已部署服务。
 
 填写 `memoryApiBaseUrl`、认证密钥、Account、User 和 Agent。Base URL 不带 `/api/v1`。如果使用独立 Agent，先通过管理接口登记并确认属于对应用户；部署自动初始化的是默认 Agent。
 
@@ -292,7 +292,7 @@ X-User-ID: User ID
 X-Agent-ID: Agent ID
 ```
 
-参考 [MCP 接入说明](../../docs/integrations/mcp.md) 的鉴权与 Streamable HTTP 部分。客户端不需要安装 oGMemory Python 服务；本指南不要求下载集成 OpenClaw 镜像。确认客户端能完成 MCP 初始化、发现工具，再验证实际写入和检索。
+参考 [MCP 接入说明](../../docs/integrations/apis/mcp.md) 的鉴权与 Streamable HTTP 部分。客户端不需要安装 oGMemory Python 服务；本指南不要求下载集成 OpenClaw 镜像。确认客户端能完成 MCP 初始化、发现工具，再验证实际写入和检索。
 
 用户可以选择 Context Engine、MCP 或按客户端能力分别配置两种方式；同一轮对话不要无意中重复提交记忆。
 
@@ -335,9 +335,9 @@ bash deploy/compose/deploy.sh down
 
 ## 8. 相关文档
 
-- [HTTP REST 接入](../../docs/integrations/http-rest.md)
-- [OpenClaw 接入](../../docs/integrations/openclaw.md)
-- [MCP 接入](../../docs/integrations/mcp.md)
+- [HTTP REST 接入](../../docs/integrations/apis/http-rest.md)
+- [OpenClaw 接入](../../docs/integrations/agents/openclaw.md)
+- [MCP 接入](../../docs/integrations/apis/mcp.md)
 - [客户端接入目录](../../docs/integrations/README.md)
 
 客户端版本、插件版本与服务镜像版本应匹配；使用接入文档中的其他功能时，确认当前镜像支持相应接口。

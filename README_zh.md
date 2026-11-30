@@ -612,11 +612,11 @@ result = write_api.commit_session(messages, ctx)
 [`plugins/agent-plugins/`](plugins/agent-plugins/) 提供记忆检索、详情读取和写入三个 MCP 工具，
 配套 `ogmemory-memory` Skill，适用于标准插件客户端及普通 MCP Agent。
 OpenClaw、DSH、Claude Code、Codex 的操作步骤见
-[通用 Agent Plugin 教程](docs/integrations/agent-plugins.md)。此接入由模型主动调用，不自动捕获对话。
+[通用 Agent Plugin 教程](docs/integrations/agents/agent-plugins.md)。此接入由模型主动调用，不自动捕获对话。
 
 ## Codex 集成
 
-仓库内的 [`ogmemory` Codex 插件](plugins/ogmemory/) 可连接本机或远端 oGMemory HTTP 服务，并接入全部 Codex 生命周期 Hook，覆盖会话、提示、工具、权限、压缩、子代理、轮次完成和会话结束。安装与配置见 [Codex 对接指南](docs/integrations/codex.md)。
+仓库内的 [`ogmemory` Codex 插件](plugins/ogmemory/) 可连接本机或远端 oGMemory HTTP 服务，并接入全部 Codex 生命周期 Hook，覆盖会话、提示、工具、权限、压缩、子代理、轮次完成和会话结束。安装与配置见 [Codex 对接指南](docs/integrations/agents/codex.md)。
 
 ---
 
@@ -633,7 +633,7 @@ OpenClaw、DSH、Claude Code、Codex 的操作步骤见
 仓库中的可安装 [`plugins/deepseek-harness`](plugins/deepseek-harness/) bundle 支持
 DeepSeek Harness 连接 oGMemory HTTP 服务，并提供自动跨会话记忆召回。
 
-接入、配置与跨会话体验步骤见 [DeepSeek Harness 对接指南](docs/integrations/deepseek-harness.md)。
+接入、配置与跨会话体验步骤见 [DeepSeek Harness 对接指南](docs/integrations/agents/deepseek-harness.md)。
 
 ---
 
@@ -643,7 +643,7 @@ DeepSeek Harness 连接 oGMemory HTTP 服务，并提供自动跨会话记忆召
 `integrations.deepagents.OGMemoryMiddleware` 传入
 `create_deep_agent(middleware=[...])`，即可自动召回记忆和写回完成轮次。
 支持同步与异步调用，通过 `configurable.thread_id` 隔离会话。
-详见 [Deep Agents 对接指南](docs/integrations/deepagents.md) 和
+详见 [Deep Agents 对接指南](docs/integrations/apis/deepagents.md) 和
 [交互示例](examples/deepagents_memory.py)。
 
 ## Hermes Agent 集成
@@ -652,7 +652,7 @@ DeepSeek Harness 连接 oGMemory HTTP 服务，并提供自动跨会话记忆召
 `MemoryProvider`，支持自动召回、轮次写回、会话提交，以及
 `ogmemory_search`、`ogmemory_remember` 工具。
 
-安装、配置与体验步骤见 [Hermes Agent 对接指南](docs/integrations/hermes.md)。
+安装、配置与体验步骤见 [Hermes Agent 对接指南](docs/integrations/agents/hermes.md)。
 
 ---
 
@@ -687,7 +687,7 @@ ogmem onboard --mode plugin --agent my-agent --non-interactive \
 
 结果写入 `./ogmem-client-config/<adapter>/`（可用 `--output-dir` 指定），附带插件安装、
 配置合并及验证说明。配置生成不代表接入已生效。MCP 提供工具调用；自动召回、写回等
-生命周期能力需要对应的原生适配器。详见[Agent 接入配置生成](docs/integrations/plugin-config.md)。
+生命周期能力需要对应的原生适配器。详见[Agent 接入配置生成](docs/integrations/agents/plugin-config.md)。
 
 ```
 OpenClaw Agent
@@ -738,9 +738,9 @@ ContextFS / SQL 存储 + 向量索引
 | [docs/OGMEMORY_ENV.md](docs/OGMEMORY_ENV.md) | 环境配置 |
 | [快速开始](docs/QUICKSTART.md) | 端到端使用指南 |
 | [客户端 Agent 对接指南](docs/integrations/README.md) | REST、Python、MCP 与 Agent 插件接入汇总 |
-| [Codex 对接](docs/integrations/codex.md) | Codex 插件安装与全生命周期 Hooks 配置 |
-| [DeepSeek Harness 对接](docs/integrations/deepseek-harness.md) | DSH 插件安装、配置与跨会话体验 |
-| [Hermes Agent 对接](docs/integrations/hermes.md) | Hermes MemoryProvider 安装、配置与体验 |
+| [Codex 对接](docs/integrations/agents/codex.md) | Codex 插件安装与全生命周期 Hooks 配置 |
+| [DeepSeek Harness 对接](docs/integrations/agents/deepseek-harness.md) | DSH 插件安装、配置与跨会话体验 |
+| [Hermes Agent 对接](docs/integrations/agents/hermes.md) | Hermes MemoryProvider 安装、配置与体验 |
 | [部署指南](docs/deployment/deployment_operations_guide.md) | 生产环境部署 |
 | [OpenClaw + oGMemory Context Engine 单机部署](docs/deployment/openclaw_context_engine_quickstart_zh.md) | 拉取 `dev` 分支后的可验收部署教程 |
 | [OpenClaw + oGMemory 双接入镜像部署](deploy/ogmem_opengauss_deploy.md) | 一键复用 Context Engine、独立配置 MCP 的验证教程 |

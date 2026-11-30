@@ -462,7 +462,7 @@ compatible vector backend. Start the configured service with `ogmem start local 
 
 The next example uses the default local HTTP port. With role control enabled,
 send the tenant API key and account/user headers and provide an authorized
-agent ID. See [HTTP authentication](docs/integrations/http-rest.md).
+agent ID. See [HTTP authentication](docs/integrations/apis/http-rest_en.md).
 
 ```bash
 # Submit a short turn and force extraction below the configured threshold.
@@ -488,7 +488,7 @@ curl -fsS http://127.0.0.1:8090/api/v1/compose \
 <summary><strong>Python SDK</strong></summary>
 
 Use the configured service dependencies from a Python process. See the
-[Python API guide](docs/integrations/python-api.md) for context and query options.
+[Python API guide](docs/integrations/apis/python-api_en.md) for context and query options.
 
 ```python
 from providers.unified_config import OgMemConfig
@@ -569,7 +569,7 @@ The table lists service fallback values. The [reference YAML](config/ogmem.refer
 | `OGMEM_LLM_MODEL` | `gpt-4o-mini` | LLM model for extraction + classification |
 | `OGMEM_EMBEDDING_MODEL` | `text-embedding-ada-002` | Embedding model for vector indexing |
 | `OGMEM_EMBEDDING_API_KEY` | — | Separate key for embedding API (falls back to `OGMEM_API_KEY`) |
-| `VECTOR_DB_TYPE` | `chroma` | Vector backend: `memory`, `chroma`, `opengauss` (also for pgvector), or [`milvus`](docs/integrations/milvus.md) |
+| `VECTOR_DB_TYPE` | `chroma` | Vector backend: `memory`, `chroma`, `opengauss` (also for pgvector), or [`milvus`](docs/integrations/backends/milvus_en.md) |
 | `STORAGE_BACKEND` | `agfs` | Canonical storage: `agfs` or `sql`. The local wizard defaults to SQL. |
 | `SQL_DIALECT` | `postgresql` or auto-detected | Set `postgresql` or `opengauss` for the SQL storage connection. The local wizard defaults to openGauss. |
 | `STORAGE_DB_CONNECTION_STRING` | — | Canonical SQL DSN. `SQL_CONNECTION_STRING` is a legacy alias. |
@@ -599,9 +599,9 @@ The table lists service fallback values. The [reference YAML](config/ogmem.refer
 
 For portable memory retrieval and writing across clients, see the
 [Agent Plugin package](plugins/agent-plugins/README.md) and
-[client tutorial](docs/integrations/agent-plugins.md).
+[client tutorial](docs/integrations/agents/agent-plugins_en.md).
 
-The repository-local [`ogmemory` Codex plugin](plugins/ogmemory/) connects supported Codex lifecycle hooks to a local or remote oGMemory HTTP service. It captures sessions, prompts, tools, permissions, compaction, subagents, completed turns, and session shutdown. See the [Codex integration guide](docs/integrations/codex.md).
+The repository-local [`ogmemory` Codex plugin](plugins/ogmemory/) connects supported Codex lifecycle hooks to a local or remote oGMemory HTTP service. It captures sessions, prompts, tools, permissions, compaction, subagents, completed turns, and session shutdown. See the [Codex integration guide](docs/integrations/agents/codex_en.md).
 
 ---
 
@@ -619,7 +619,7 @@ The installable [`plugins/deepseek-harness`](plugins/deepseek-harness/) bundle c
 DeepSeek Harness to an oGMemory HTTP service and provides automatic cross-session
 memory recall.
 
-See the [DeepSeek Harness integration guide](docs/integrations/deepseek-harness.md).
+See the [DeepSeek Harness integration guide](docs/integrations/agents/deepseek-harness.md).
 
 ---
 
@@ -629,7 +629,7 @@ Install `python -m pip install '.[deepagents]'` and pass
 `OGMemoryMiddleware` from `integrations.deepagents` to
 `create_deep_agent(middleware=[...])` for automatic recall and turn capture.
 Both sync and async execution are supported, with `configurable.thread_id`
-isolating sessions. See the [Deep Agents integration guide](docs/integrations/deepagents.md)
+isolating sessions. See the [Deep Agents integration guide](docs/integrations/apis/deepagents.md)
 and [example](examples/deepagents_memory.py).
 
 ## Hermes Agent Integration
@@ -638,13 +638,13 @@ The native [`plugins/hermes`](plugins/hermes/) provider adds automatic
 recall, turn write-back, session commit, and explicit `ogmemory_search` and
 `ogmemory_remember` tools to Hermes Agent.
 
-See the [Hermes Agent integration guide](docs/integrations/hermes.md).
+See the [Hermes Agent integration guide](docs/integrations/agents/hermes.md).
 
 ---
 
 ## QwenPaw Integration
 
-The native [QwenPaw adapter](docs/integrations/qwenpaw.md) connects QwenPaw middleware to oGMemory. Follow its integration guide to install and configure it.
+The native [QwenPaw adapter](docs/integrations/agents/qwenpaw.md) connects QwenPaw middleware to oGMemory. Follow its integration guide to install and configure it.
 
 ---
 
@@ -679,7 +679,7 @@ Files are exported to `./ogmem-client-config/<adapter>/` (or `--output-dir`),
 including instructions to install the plugin, merge the configuration, and verify
 it on the Agent machine. Configuration export does not mean the integration is
 active. MCP provides tools; native lifecycle recall/writeback requires an adapter.
-See [Agent configuration export](docs/integrations/plugin-config.md).
+See [Agent configuration export](docs/integrations/agents/plugin-config_en.md).
 
 ```
 OpenClaw Agent
@@ -694,27 +694,27 @@ The plugin can run in `remote` mode against an existing oGMemory service, or in 
 
 ## Implementation Status
 
-**Current capabilities:** oGMemory supports schema-based extraction, scoped memory and skill retrieval, session state and compaction, source archives, durable write receipts, and outbox indexing. It also provides authorized memory access through HTTP and MCP, plus Memory Viewer for browsing records, background activity, and model usage. See the [feature guide](docs/features.md) and [Memory Viewer guide](docs/memory_viewer_guide.md).
+**Current capabilities:** oGMemory supports schema-based extraction, scoped memory and skill retrieval, session state and compaction, source archives, durable write receipts, and outbox indexing. It also provides authorized memory access through HTTP and MCP, plus Memory Viewer for browsing records, background activity, and model usage. See the [feature guide](docs/features_en.md) and [Memory Viewer guide](docs/features_en.md#interactive-workspaces-memory-viewer--memorybot).
 
 ### Benchmark Results (LoCoMo10)
 
-**LoCoMo benchmark: 92.21% accuracy across 1,540 scored questions (1,420 correct).** The November 2026 920B run used source revision `59d354ae8`, native OpenClaw CE, DeepSeek-V4.1-Flash-1017, and `BAAI/bge-m3`. All 272 session writes settled. The run used eager single-pass extraction and native openGauss BM25. Category 5 was excluded from scoring. See the [evaluation protocol](docs/testing/memory-evaluation-guide-zh.md) and [`tests/e2e/`](tests/e2e/).
+**LoCoMo benchmark: 92.21% accuracy across 1,540 scored questions (1,420 correct).** The November 2026 920B run used source revision `59d354ae8`, native OpenClaw CE, DeepSeek-V4.1-Flash-1017, and `BAAI/bge-m3`. All 272 session writes settled. The run used eager single-pass extraction and native openGauss BM25. Category 5 was excluded from scoring. See the [evaluation protocol](docs/testing/README.md) and [`tests/e2e/`](tests/e2e/).
 
 **Lifecycle stages covered:** Native adapters cover different sets of hooks. OpenClaw supports contextual recall, turn write-back, two-stage compaction, session finalization, and tool-call traces. See the [OpenClaw plugin guide](plugins/openclaw/README.md) and [integration matrix](docs/integrations/README.md).
 
-**Optional runtimes:** Enable the SQL text relationship graph to build and retrieve typed links. [Scenario memory](docs/scene-runtime.md) has a separate configuration and groups related facts. [Agent tool and experience memory](deploy/agent-memory.md) can learn from finalized traces. The service also supports [skill management and learning](docs/features.md#技能学习与复用).
+**Optional runtimes:** Enable the SQL text relationship graph to build and retrieve typed links. [Scenario memory](docs/architecture/graph-and-scene.md) has a separate configuration and groups related facts. [Agent tool and experience memory](deploy/agent-memory.md) can learn from finalized traces. The service also supports [skill management and learning](docs/features_en.md#skill-learning--reuse).
 
-**Tool integration:** Native adapters handle tool hooks according to the host. See the [context management guide](docs/features.md#上下文管理) for supported behavior.
+**Tool integration:** Native adapters handle tool hooks according to the host. See the [context management guide](docs/features_en.md#context-management) for supported behavior.
 
-**Dev extensions:** [Code understanding and editing](docs/features.md#代码理解与编辑) supports workspace registration, search, and targeted edits when enabled. [Multimodal memory](docs/MultiModelMemory-architecture.md) uses an [operator service](docs/operator_service.md) for document, image, audio, and video inputs. Compatible hosts can also enable large tool-result externalization.
+**Dev extensions:** [Code understanding and editing](docs/features_en.md#code-understanding--editing) supports workspace registration, search, and targeted edits when enabled. [Multimodal memory](docs/architecture/multimodal-and-m3.md) uses an [operator service](docs/architecture/multimodal-and-m3.md) for document, image, audio, and video inputs. Compatible hosts can also enable large tool-result externalization.
 
-**Documentation:** [docs/OGMEMORY_ENV.md](docs/OGMEMORY_ENV.md) (environment setup) | [Client integrations](docs/integrations/README.md) | [Codex](docs/integrations/codex.md) | [DeepSeek Harness](docs/integrations/deepseek-harness.md) | [Hermes Agent](docs/integrations/hermes.md) | [Quickstart](docs/QUICKSTART.md) | [Deployment](docs/deployment/deployment_operations_guide.md) | [OpenClaw Plugin](plugins/openclaw/README.md) | [Benchmark](tests/e2e/) (LoCoMO evaluation)
+**Documentation:** [docs/OGMEMORY_ENV_en.md](docs/OGMEMORY_ENV_en.md) (environment setup) | [Client integrations](docs/integrations/README.md) | [Codex](docs/integrations/agents/codex_en.md) | [DeepSeek Harness](docs/integrations/agents/deepseek-harness.md) | [Hermes Agent](docs/integrations/agents/hermes.md) | [Quickstart](docs/QUICKSTART.md) | [Deployment](docs/deployment/deployment_operations_guide_en.md) | [OpenClaw Plugin](plugins/openclaw/README.md) | [Benchmark](tests/e2e/) (LoCoMo evaluation)
 
-**MCP:** [Protocol compatibility](docs/integrations/mcp-protocol-compatibility.md)
+**MCP:** [Protocol compatibility](docs/integrations/apis/mcp-protocol-compatibility.md)
 
-**Optional ContextNode graph:** [Semantic graph ingestion and retrieval](docs/semantic-context-graph.md) (opt-in SQL storage; no retrieval-time LLM)
+**Optional ContextNode graph:** [Semantic graph ingestion and retrieval](docs/architecture/graph-and-scene.md) (opt-in SQL storage; no retrieval-time LLM)
 
-**Testing:** Install `.[dev]` and run `python -m pytest tests/unit -q` for unit tests or `python -m pytest tests/contract -v` for core contracts. To generate an HTML unit-test coverage report, run `python -m pytest tests/unit --cov=core --cov=fs --cov=service --cov-report=html`. See the [test strategy](docs/testing/jenkins-test-strategy.md) for integration and evaluation prerequisites.
+**Testing:** Install `.[dev]` and run `python -m pytest tests/unit -q` for unit tests or `python -m pytest tests/contract -v` for core contracts. To generate an HTML unit-test coverage report, run `python -m pytest tests/unit --cov=core --cov=fs --cov=service --cov-report=html`. See the [testing & evaluation guide](docs/testing/README.md) for integration and evaluation prerequisites.
 
 ---
 
