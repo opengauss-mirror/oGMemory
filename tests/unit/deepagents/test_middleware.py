@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from concurrent.futures import ThreadPoolExecutor
+from functools import partial
 from typing import Any
 
 import httpx
@@ -73,6 +74,63 @@ class MemoryServer:
 
 def config(thread_id="conversation-1"):
     return {"configurable": {"thread_id": thread_id}}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("asynchronous", [False, True])
+@pytest.mark.parametrize("supplied_client", [False, True])
+@pytest.mark.parametrize("endpoint,expected_base", [
+    ("https://proxy.example", "https://proxy.example/api/v1/"),
+    ("https://proxy.example/base/", "https://proxy.example/base/api/v1/"),
+    ("https://proxy.example/gateway//tenant", "https://proxy.example/gateway//tenant/api/v1/"),
+])
+async def test_requests_preserve_proxy_path(endpoint, expected_base, asynchronous, supplied_client, monkeypatch):
+    await _check_request_urls(endpoint, None, expected_base, asynchronous, supplied_client, monkeypatch)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("asynchronous", [False, True])
+@pytest.mark.parametrize("supplied_client", [False, True])
+async def test_requests_follow_updated_endpoint(asynchronous, supplied_client, monkeypatch):
+    await _check_request_urls(
+        "https://old.example/base", "https://new.example/gateway//tenant",
+        "https://new.example/gateway//tenant/api/v1/", asynchronous, supplied_client, monkeypatch,
+    )
+
+
+async def _check_request_urls(endpoint, updated_endpoint, expected_base, asynchronous, supplied_client, monkeypatch):
+    seen = []
+
+    def handle(request):
+        seen.append(str(request.url))
+        return httpx.Response(200, json={"ok": True})
+
+    transport = httpx.MockTransport(handle)
+    client_type = httpx.AsyncClient if asynchronous else httpx.Client
+    make_client = partial(client_type, transport=transport)
+    clients = {}
+    client = None
+    if supplied_client:
+        client = make_client()
+        clients["async_client" if asynchronous else "client"] = client
+    else:
+        monkeypatch.setattr(httpx, "AsyncClient" if asynchronous else "Client", make_client)
+    memory = OGMemoryMiddleware(endpoint, account_id="a", user_id="u", agent_id="g", **clients)
+    if updated_endpoint is not None:
+        memory.endpoint = updated_endpoint
+    try:
+        for path in ["compose", "after_turn", "dispose"]:
+            if asynchronous:
+                assert await memory._apost(path, {}) == {"ok": True}
+            else:
+                assert memory._post(path, {}) == {"ok": True}
+        assert seen == [expected_base + path for path in ["compose", "after_turn", "dispose"]]
+    finally:
+        if client is not None:
+            if asynchronous:
+                await client.aclose()
+            else:
+                client.close()
 
 
 def graph(memory, responses=None):
