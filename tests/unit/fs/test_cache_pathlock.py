@@ -282,3 +282,51 @@ def test_publication_revocation_removes_only_owner_sources():
     fs._client.rm = fail
     with pytest.raises(AGFSClientError, match="permission denied"):
         AGFSContextFS._revoke_resource_mutation_sources(fs, node, owner)
+
+
+def test_unrenewable_locator_is_rejected_before_acquisition(lease_stack):
+    backend, fs, ctx = lease_stack
+    prefix = "/local/" + "\n" * 3900
+    fs._mount_prefix = prefix
+    fs._uri_to_agfs_path = lambda _: prefix + "/accounts/acme/node/"
+    with pytest.raises(ValueError, match="byte budget"):
+        with backend.acquire(fs, "uri", ctx, 0):
+            pytest.fail("unrenewable lock entered business code")
+    backend.execute.assert_not_called()
+    fs._client.rm.assert_not_called()
+
+
+def test_all_lifecycle_calls_and_renewal_share_one_locator(lease_stack, monkeypatch):
+    from fs.agfs_adapter import pathlock_renewal
+
+    backend, fs, ctx = lease_stack
+    prefix = "/local/accounts/archive"
+    fs._mount_prefix = prefix
+    fs._uri_to_agfs_path = lambda _: prefix + "/accounts/acme/node/"
+    registration = Mock(wraps=pathlock_renewal.renewals.add)
+    monkeypatch.setattr(pathlock_renewal.renewals, "add", registration)
+    with backend.acquire(fs, "uri", ctx, 0) as lease:
+        lease.ensure_owned()
+    expected = (ctx.account_id, prefix + "/accounts/acme/node", lease.owner_token, prefix)
+    assert {call.args[0] for call in backend.execute.call_args_list} == {"acquire", "activate", "owned", "release"}
+    assert all(call.args[1:] == expected for call in backend.execute.call_args_list)
+    fields = registration.call_args.kwargs
+    assert tuple(fields[name] for name in ("scope", "path", "owner", "mount_prefix")) == expected
+
+
+def test_native_entry_uses_shared_utf8_encoder_and_rejects_oversized_requests():
+    import json
+
+    from fs.agfs_adapter.client import NativeAGFSClient
+
+    client = NativeAGFSClient.__new__(NativeAGFSClient)
+    client.lib = SimpleNamespace(AGFS_PathLock=Mock())
+    client._json = Mock(return_value={"status": "acquired"})
+    request = {"op": "owned", "path": "/local/😀/accounts/acme/node"}
+    assert client.pathlock_execute(request) == {"status": "acquired"}
+    body = client._json.call_args.args[1]
+    assert "😀".encode() in body and json.loads(body) == request
+    client._json.reset_mock()
+    with pytest.raises(ValueError, match="byte budget"):
+        client.pathlock_execute({"path": "\x01" * 4000})
+    client._json.assert_not_called()

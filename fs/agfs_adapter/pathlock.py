@@ -15,7 +15,7 @@ from threading import Event
 from urllib3.util import Timeout
 
 from . import pathlock_renewal
-from .pathlock_request import encode_request, refresh_request
+from .pathlock_request import LeaseLocation, encode_bounded_request, lease_request, refresh_request
 
 logger = logging.getLogger(__name__)
 
@@ -41,13 +41,14 @@ class CachePathLocks:
         remaining = None if deadline is None else deadline - time.monotonic()
         if remaining is not None and remaining <= 0:
             raise TimeoutError("cache pathlock request deadline expired")
+        body = encode_bounded_request(request)
         native = getattr(type(self.client), "pathlock_execute", None)
         if native is not None:
             result = native(self.client, request)
         else:
             response = self.client.session.post(
                 self.client.api_base + "/pathlocks",
-                data=encode_request(request),
+                data=body,
                 headers={"Content-Type": "application/json"},
                 timeout=(self.client.timeout if remaining is None else
                          Timeout(total=remaining, connect=remaining, read=remaining)),
@@ -117,9 +118,14 @@ class CachePathLocks:
         if not math.isfinite(timeout_seconds) or timeout_seconds < 0:
             raise ValueError("pathlock timeout must be finite and nonnegative")
         node = fs._uri_to_agfs_path(uri)
-        mount_prefix = fs._mount_prefix
         canonical = fs._resource_mutation_lock_path(node)
         owner = uuid.uuid4().hex
+        location = LeaseLocation(ctx.account_id, node.rstrip("/"), owner, fs._mount_prefix)
+        # Verify the largest one-lease renewal before acquiring any authority
+        # state; a batch cannot split an individually oversized request.
+        encode_bounded_request(refresh_request(
+            location.scope, [lease_request(location)], 300000, location.mount_prefix,
+        ))
         staging = canonical + "-" + owner
         deadline = time.monotonic() + timeout_seconds
         lost = Event()
@@ -128,7 +134,7 @@ class CachePathLocks:
 
         def owned():
             return (
-                self.execute("owned", ctx.account_id, node.rstrip("/"), owner, mount_prefix)["status"]
+                self.execute("owned", *location)["status"]
                 == "acquired"
             )
 
@@ -142,7 +148,7 @@ class CachePathLocks:
         try:
             while True:
                 attempted_at = time.monotonic()
-                result = self.execute("acquire", ctx.account_id, node.rstrip("/"), owner, mount_prefix)
+                result = self.execute("acquire", *location)
                 if result["status"] == "pending":
                     break
                 if result["status"] != "conflict":
@@ -151,8 +157,8 @@ class CachePathLocks:
                     raise TimeoutError(f"timed out acquiring cache pathlock: {uri}")
                 time.sleep(min(0.05, max(0, deadline - time.monotonic())))
             renewal = pathlock_renewal.renewals.add(
-                self, ctx.account_id, node.rstrip("/"), owner, lost,
-                expires_at=attempted_at + self.lease_ms / 1000, mount_prefix=mount_prefix,
+                self, lost=lost, **location._asdict(),
+                expires_at=attempted_at + self.lease_ms / 1000,
             )
             # Revoke token-bound publication sources before making the lease
             # usable. A crashed recovery leaves its retired chain for the next
@@ -164,7 +170,7 @@ class CachePathLocks:
             if lost.is_set():
                 raise RuntimeError("cache pathlock lost during recovery")
             if (
-                self.execute("activate", ctx.account_id, node.rstrip("/"), owner, mount_prefix)["status"]
+                self.execute("activate", *location)["status"]
                 != "acquired"
             ):
                 raise RuntimeError("cache pathlock expired during recovery")
@@ -189,7 +195,7 @@ class CachePathLocks:
             try:
                 remove_source(staging, recursive=True)
                 if active:
-                    self.execute("release", ctx.account_id, node.rstrip("/"), owner, mount_prefix)
+                    self.execute("release", *location)
             except Exception:
                 # Finalization cannot undo committed work or replace its error.
                 # Retain the record for expiry/recovery if cleanup did not finish.

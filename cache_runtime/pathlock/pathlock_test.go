@@ -288,13 +288,18 @@ func TestSingleAndBatchRefreshShareLeaseRules(t *testing.T) {
 // The consumer deadline bounds the managed provider call for both HTTP and native callers.
 type deadlineProvider struct {
 	*scriptProvider
-	seen chan time.Time
+	seen chan deadlineObservation
+}
+
+type deadlineObservation struct {
+	deadline time.Time
+	entered  time.Time
 }
 
 func (p *deadlineProvider) ExecuteProgram(ctx context.Context, q cache.Program) ([]byte, error) {
 	if q.ID == BatchContract && len(q.Keys) > 0 {
 		deadline, _ := ctx.Deadline()
-		p.seen <- deadline
+		p.seen <- deadlineObservation{deadline: deadline, entered: time.Now()}
 		<-ctx.Done()
 		return nil, ctx.Err()
 	}
@@ -302,7 +307,7 @@ func (p *deadlineProvider) ExecuteProgram(ctx context.Context, q cache.Program) 
 }
 func TestRefreshRequestBudgetBoundsProviderAndPreservesCallerDeadline(t *testing.T) {
 	s := miniredis.RunT(t)
-	p := &deadlineProvider{scriptProvider: &scriptProvider{client: redis.NewClient(&redis.Options{Addr: s.Addr()})}, seen: make(chan time.Time, 1)}
+	p := &deadlineProvider{scriptProvider: &scriptProvider{client: redis.NewClient(&redis.Options{Addr: s.Addr()})}, seen: make(chan deadlineObservation, 1)}
 	r, err := cache.WithProvider(p, cache.Config{CommandTimeoutMS: 60000})
 	if err != nil {
 		t.Fatal(err)
@@ -316,25 +321,36 @@ func TestRefreshRequestBudgetBoundsProviderAndPreservesCallerDeadline(t *testing
 		func() {
 			ctx, cancel := context.WithTimeout(context.Background(), callerBudget)
 			defer cancel()
-			started := time.Now()
+			before := make(chan time.Time, 1)
 			done := make(chan error, 1)
 			go func() {
+				before <- time.Now()
 				_, err := e.Execute(ctx, Request{Op: "refresh_batch", Scope: "acme", TimeoutMS: 30000,
 					Leases: []LeaseRef{{Path: "/local/accounts/acme/node", Owner: fmt.Sprintf("%032x", 1)}}})
 				done <- err
 			}()
-			var deadline time.Time
+			var observed deadlineObservation
 			select {
-			case deadline = <-p.seen:
+			case observed = <-p.seen:
 			case <-time.After(5 * time.Second):
 				t.Fatal("provider did not enter before the observation timeout")
 			}
-			limit := 30 * time.Second
-			if callerBudget < limit {
-				limit = callerBudget
-			}
-			if deadline.IsZero() || deadline.After(started.Add(limit+time.Millisecond)) {
-				t.Fatalf("provider deadline %v exceeds budget %v", deadline.Sub(started), limit)
+			parentDeadline, _ := ctx.Deadline()
+			if callerBudget < 30*time.Second {
+				if !observed.deadline.Equal(parentDeadline) {
+					t.Fatalf("provider deadline %v differs from caller deadline %v", observed.deadline, parentDeadline)
+				}
+			} else {
+				var started time.Time
+				select {
+				case started = <-before:
+				case <-time.After(5 * time.Second):
+					t.Fatal("missing consumer dispatch timestamp")
+				}
+				earliest, latest := started.Add(30*time.Second), observed.entered.Add(30*time.Second)
+				if observed.deadline.Before(earliest) || observed.deadline.After(latest) {
+					t.Fatalf("provider deadline %v outside dispatch bounds [%v, %v]", observed.deadline, earliest, latest)
+				}
 			}
 			cancel()
 			select {

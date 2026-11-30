@@ -5,7 +5,7 @@ import time
 from dataclasses import dataclass, field
 from threading import Condition, Event, Thread
 
-from .pathlock_request import encode_request, lease_request, refresh_request
+from .pathlock_request import MAX_REQUEST_BYTES, encode_request, lease_request, refresh_request
 
 MAX_INFLIGHT_BATCHES = 4
 
@@ -73,9 +73,15 @@ class _Renewals:
         batch, leases, paths = [], [], set()
         for entry in entries:
             item = lease_request(entry)
+            # A single lease cannot be split. Isolate an oversized entry instead
+            # of sending it or terminating the authority's renewal dispatcher.
+            single = refresh_request(entry.scope, [item], 300000, entry.mount_prefix)
+            if len(encode_request(single)) > MAX_REQUEST_BYTES:
+                entry.lost.set()
+                continue
             # Budget the actual encoder, including the largest timeout field.
             if batch and (len(batch) == 64 or entry.path in paths or
-                          len(encode_request(refresh_request(entry.scope, [*leases, item], 300000, entry.mount_prefix))) > 15000):
+                          len(encode_request(refresh_request(entry.scope, [*leases, item], 300000, entry.mount_prefix))) > MAX_REQUEST_BYTES):
                 yield batch
                 batch, leases, paths = [], [], set()
             batch.append(entry)
@@ -90,7 +96,7 @@ class _Renewals:
                 now = time.monotonic()
                 entries = [entry for entry in self.entries.values() if entry.authority == authority]
                 for entry in entries:
-                    if entry.expires <= now:
+                    if entry.expires <= now or entry.lost.is_set():
                         entry.lost.set()
                         self.entries.pop(entry.owner, None)
                 entries = [entry for entry in entries if not entry.lost.is_set()]
@@ -112,7 +118,9 @@ class _Renewals:
                 first = min(eligible, key=lambda entry: (entry.expires, entry.due))
                 group = sorted((entry for entry in available if entry.group == first.group),
                                key=lambda entry: (entry.expires, entry.due))
-                batch = next(self.batches(group))
+                batch = next(self.batches(group), None)
+                if batch is None:
+                    continue
                 for entry in batch:
                     entry.idle.clear()
                 self.inflight[authority] += 1

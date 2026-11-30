@@ -522,3 +522,64 @@ def test_same_account_with_distinct_mount_prefixes_never_shares_batch(renewal_cl
         for item in entries:
             scheduler.remove(item)
     assert len(calls) == 2 and not any(item.lost.is_set() for item in entries)
+
+
+@pytest.mark.parametrize("character", ["界", "😀", '"', "\n"])
+def test_longest_legal_single_lease_uses_utf8_on_actual_http_send(character):
+    from fs.agfs_adapter.pathlock_request import MAX_REQUEST_BYTES
+
+    prefix = "/local/" + character * ((4096 - 100) // len(character.encode("utf-8")))
+    path = prefix + "/accounts/acme/node"
+    assert len(path.encode("utf-8")) <= 4096
+    backend = CachePathLocks.__new__(CachePathLocks)
+    backend.pid, backend.lease_ms = os.getpid(), 60000
+    backend.client = Mock(api_base="http://long/api/v1", timeout=3)
+    item = entry(backend, "acme", 1, path)
+    item.mount_prefix = prefix
+    batches = list(_Renewals.batches([item]))
+    if character in {"\n", '"'}:
+        # Mandatory JSON escapes can make even one item too large. It is
+        # rejected locally rather than sent or allowed to kill the dispatcher.
+        assert not batches and item.lost.is_set()
+        backend.client.session.post.assert_not_called()
+        return
+    assert batches == [[item]] and not item.lost.is_set()
+    backend.client.session.post.return_value.json.return_value = {
+        "contract": "ogmemory.pathlock.refresh_batch.v1", "status": "refreshed",
+        "lease_ms": 60000, "statuses": ["acquired"],
+    }
+    assert backend.refresh_many("acme", [lease_request(item)], mount_prefix=prefix) == ["acquired"]
+    body = backend.client.session.post.call_args.kwargs["data"]
+    assert len(body) <= MAX_REQUEST_BYTES
+    assert json.loads(body)["leases"][0]["path"] == path
+    if character in {"界", "😀"}:
+        assert character.encode("utf-8") in body
+
+
+def test_oversized_single_entry_does_not_stop_healthy_renewals(renewal_clock):
+    scheduler = _Renewals()
+    renewed = Event()
+    backend = SimpleNamespace(client=SimpleNamespace(api_base="http://oversized"), lease_ms=1000,
+                              refresh_many=Mock(side_effect=lambda *args, **kwargs: renewed.set() or ["acquired"]))
+    bad = entry(backend, "acme", 1, "/local/accounts/acme/" + "\x01" * 4000)
+    good = entry(backend, "acme", 2)
+    bad.expires = good.expires = 101
+    bad.idle.set()
+    good.idle.set()
+    from threading import Thread
+
+    with scheduler.condition:
+        scheduler.entries = {item.owner: item for item in [bad, good]}
+        scheduler.inflight[bad.authority] = 0
+        worker = Thread(target=scheduler._run, args=(bad.authority,), daemon=True)
+        scheduler.workers[bad.authority] = worker
+        worker.start()
+    try:
+        assert renewed.wait(5)
+        assert bad.lost.is_set() and not good.lost.is_set()
+        assert backend.refresh_many.call_args.args[1] == [lease_request(good)]
+    finally:
+        for item in [bad, good]:
+            scheduler.remove(item)
+        worker.join(5)
+    assert not worker.is_alive() and not scheduler.entries

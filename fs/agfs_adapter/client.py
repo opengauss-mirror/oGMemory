@@ -13,6 +13,8 @@ import yaml
 from pyagfs import AGFSClient
 from pyagfs.exceptions import AGFSClientError, AGFSHTTPError
 
+from .pathlock_request import encode_bounded_request
+
 # The C library shares one mount table among all clients in a process.
 _mount_lock = threading.Lock()
 _mounts = {}
@@ -307,7 +309,7 @@ class NativeAGFSClient:
     def pathlock_execute(self, request):
         if not hasattr(self.lib, "AGFS_PathLock"):
             raise AGFSClientError("native AGFS lacks cache pathlock support")
-        result = self._json("PathLock", json.dumps(request).encode())
+        result = self._json("PathLock", encode_bounded_request(request))
         if "error" in result:
             raise AGFSClientError(result["error"])
         return result

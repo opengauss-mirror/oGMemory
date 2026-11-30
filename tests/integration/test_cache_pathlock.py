@@ -568,3 +568,67 @@ def test_custom_mount_prefix_carries_account_root_through_lock_lifecycle(stack, 
     # Successful re-entry also exercises release with the same explicit prefix.
     with fs.resource_mutation_lock(uri, ctx, timeout_seconds=0) as lease:
         lease.ensure_owned()
+
+
+@pytest.mark.parametrize("transport", ["http", "native"])
+@pytest.mark.parametrize("character,segments", [("界", 22), ("😀", 15)], ids=["bmp", "supplementary"])
+def test_long_unicode_prefix_can_acquire_activate_and_renew(stack, transport, character, segments, monkeypatch):
+    import json
+    from threading import Event
+
+    from fs.agfs_adapter.pathlock_request import MAX_REQUEST_BYTES
+
+    prefix = "/local" + ("/" + character * 45) * segments
+    client, _ = _connect(stack[transport])
+    fs = AGFSContextFS(client, mount_prefix=prefix)
+    backend = client._pathlock_backend
+    ctx = RequestContext("acme", "alice", "agent", "session", "trace")
+    renewed = Event()
+    refresh = backend.refresh_many
+    bodies = []
+    if transport == "http":
+        post = client.session.post
+
+        def capture(url, **kwargs):
+            if url.endswith("/pathlocks"):
+                body = kwargs["data"]
+                assert len(body) <= MAX_REQUEST_BYTES
+                bodies.append(json.loads(body))
+                assert character.encode("utf-8") in body
+            return post(url, **kwargs)
+
+        monkeypatch.setattr(client.session, "post", capture)
+
+    def observed(scope, leases, **kwargs):
+        statuses = refresh(scope, leases, **kwargs)
+        if statuses == ["acquired"]:
+            renewed.set()
+        return statuses
+
+    monkeypatch.setattr(backend, "refresh_many", observed)
+    with fs.resource_mutation_lock("ctx://acme/resources/" + uuid.uuid4().hex, ctx, timeout_seconds=0) as lease:
+        assert len(lease.node_path.encode("utf-8")) < 4096
+        assert renewed.wait(5)
+        lease.ensure_owned()
+    if transport == "http":
+        assert {body["op"] for body in bodies} >= {"acquire", "activate", "owned", "refresh_batch", "release"}
+
+
+@pytest.mark.parametrize("transport", ["http", "native"])
+@pytest.mark.parametrize("character", ["界", "😀"])
+def test_maximum_path_length_single_lease_can_renew(stack, transport, character):
+    # Test the coordination boundary without filesystem staging suffixes, which
+    # have their own OS path length limit beyond the authority's 4096-byte path.
+    client, _ = _connect(stack[transport])
+    backend = client._pathlock_backend
+    prefix = "/local" + ("/" + character * 45) * 21
+    root = prefix + "/accounts/acme/"
+    path = root + "x" * (4096 - len(root.encode("utf-8")))
+    assert len(path.encode("utf-8")) == 4096
+    owner = uuid.uuid4().hex
+    assert backend.execute("acquire", "acme", path, owner, prefix)["status"] == "pending"
+    try:
+        assert backend.execute("activate", "acme", path, owner, prefix)["status"] == "acquired"
+        assert backend.refresh_many("acme", [{"path": path, "owner": owner}], mount_prefix=prefix, deadline=time.monotonic()+0.3) == ["acquired"]
+    finally:
+        assert backend.execute("release", "acme", path, owner, prefix)["status"] == "released"

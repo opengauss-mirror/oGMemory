@@ -36,7 +36,7 @@ Redis 首版仅支持 standalone。启动时校验 `maxmemory-policy=noeviction`
 
 公共 Runtime 新增可选的版本化原子程序调用，KV-only Provider 不受影响。调用只包含程序 ID、keys 和 args，RedisProvider 在内部按 ID 选择固定脚本，未知 ID 返回不支持；DynamicProvider 也只按 ID 分派，v1 ABI 的 source 槽位保留且传入 `{NULL, 0}`，未知 ID 返回 `UNSUPPORTED_OPERATION`，结构布局不变。Go consumer、Provider 注册和 Lua 响应的程序 ID 共用 provider 无关的契约常量。单条与批量续租共用记录校验、存活 owner 判断和续租转换，保持各自错误返回方式。`ogmemory.pathlock.exact.v1` 支持 probe、acquire、activate、owned、refresh、release，结果包含固定 contract、status 和 lease_ms。这里只提供当前业务需要的 exact 互斥，不开放 Tree 或跨路径批量锁。
 
-Python 从当前 AGFSContextFS 显式携带 `mount_prefix`，exact 与批量续租按该前缀后的 `/accounts/{scope}/` 校验账号根，不从路径中猜测第一个或最后一个 `accounts` 目录。不同前缀的租约分别组批，字段计入请求字节预算。未携带字段的原调用保持既有解析规则；锁 key 仍按完整物理路径计算。该字段描述调用方文件系统布局，不替代应用层访问控制。
+Python 从当前 AGFSContextFS 显式携带 `mount_prefix`，exact 与批量续租按该前缀后的 `/accounts/{scope}/` 校验账号根，不从路径中猜测第一个或最后一个 `accounts` 目录。不同前缀的租约分别组批，字段计入请求字节预算。共享 JSON 编码直接使用 UTF-8，避免 Unicode 转义将前缀和完整路径重复放大；HTTP/native 单条调用发送前校验 15,000 字节预算，获取前用相同定位值检查单租约续租的最大报文。必须转义的控制字符等若使单条报文超限，则在获取前拒绝；调度器也隔离超限条目，继续处理其他租约。未携带字段的原调用保持既有解析规则；锁 key 仍按完整物理路径计算。该字段描述调用方文件系统布局，不替代应用层访问控制。
 
 锁 key 独立于 CacheFS 的 key/epoch。记录包含 owner、服务端时间计算的到期点、active 和待清理的 retired owner。Redis Lua 原子执行所有状态转换；失败或超时表示所有权未确认，不能解释为冲突、空锁或成功，也不自动退回文件锁。
 
@@ -46,7 +46,7 @@ Python 从当前 AGFSContextFS 显式携带 `mount_prefix`，exact 与批量续�
 4. 释放前注销续租并等待已在途的续租结束，清除本 owner 暂存目录，再按 owner 原子释放。旧 owner 不能续租或删除新 owner 的锁。清理失败时不释放记录，由过期恢复继续处理；最终清理或释放异常记录 warning，不覆盖业务异常或把已完成的业务提交改报失败。进入业务及退出业务前的所有权检查仍失败关闭，不因最终清理容错而忽略失去所有权。
 5. 记录不设置 Redis TTL：过期只失去所有权，恢复依据仍保留。恢复者崩溃后，下一任会继承整个 retired 链，清理完成后才能发布。连续未完成恢复超过 64 任时失败关闭，需要运维处理。
 
-`ogmemory.pathlock.refresh_batch.v1` 提供独立版本化批量续租程序，启用缓存锁时同时探测 exact 和 batch 两个程序。每批最多 64 条，仅包含同一 account 的路径及各自 owner；所有输入先校验，再执行脚本。结果按输入顺序逐项返回 `pending/acquired/lost/error`，过期租约不会复活，坏记录或错误 owner 不影响其他路径续租。Python 的拆批、实际调度和 HTTP 发送复用同一 lease 转换、请求构造及 JSON 字节编码入口，计入超时字段后保持请求低于 15000 字节。续租调用预算取剩余有效期和三分之一租期的较小值；HTTP 使用该传输超时，HTTP/native 均向 Go consumer 传递 `timeout_ms`，并与已有 context deadline 取更早者。晚到的成功响应不能恢复本地所有权；注销仍等待已在途调用返回，以保护客户端生命周期。租约全部注销后，共享续租线程退出；fork 后清空调度器，旧客户端仍拒绝复用。
+`ogmemory.pathlock.refresh_batch.v1` 提供独立版本化批量续租程序，启用缓存锁时同时探测 exact 和 batch 两个程序。每批最多 64 条，仅包含同一 account 的路径及各自 owner；所有输入先校验，再执行脚本。结果按输入顺序逐项返回 `pending/acquired/lost/error`，过期租约不会复活，坏记录或错误 owner 不影响其他路径续租。Python 的拆批、实际调度和 HTTP 发送复用同一 lease 转换、请求构造及 JSON 字节编码入口，计入超时字段后保持请求不超过 15000 字节，单条条目同样受限。续租调用预算取剩余有效期和三分之一租期的较小值；HTTP 使用该传输超时，HTTP/native 均向 Go consumer 传递 `timeout_ms`，并与已有 context deadline 取更早者。晚到的成功响应不能恢复本地所有权；注销仍等待已在途调用返回，以保护客户端生命周期。租约全部注销后，共享续租线程退出；fork 后清空调度器，旧客户端仍拒绝复用。
 
 Redis 执行程序优先使用 `EVALSHA`。首次调用或脚本缓存清空后，仅在明确收到 `NOSCRIPT` 时回退 `EVAL` 并缓存脚本；网络超时、结果未知和其他脚本错误均不重试，避免重复执行变更。这里缓存的是脚本，不是锁状态。
 
