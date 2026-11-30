@@ -456,8 +456,8 @@ def test_shared_batch_renewal_keeps_survivors_owned(stack, transport, monkeypatc
     batch_seen = Event()
     refresh = backend.refresh_many
 
-    def observed(scope, leases):
-        statuses = refresh(scope, leases)
+    def observed(scope, leases, **kwargs):
+        statuses = refresh(scope, leases, **kwargs)
         if len(leases) > 1:
             batch_seen.set()
         return statuses
@@ -503,3 +503,36 @@ else:
     result = subprocess.run([sys.executable, "-c", code, stack["native"]["agfs_native_library"], str(config)],
                             capture_output=True, text=True, timeout=20)
     assert result.returncode == 0, (result.returncode, result.stdout, result.stderr)
+
+
+@pytest.mark.parametrize("transport", ["http", "native"])
+def test_stalled_account_does_not_expire_healthy_account_on_same_authority(stack, transport, monkeypatch):
+    from threading import Event
+
+    client, fs = _connect(stack[transport])
+    backend = client._pathlock_backend
+    refresh = backend.refresh_many
+    blocked, resume = Event(), Event()
+    slow_ctx = RequestContext("acme", "alice", "agent", "session", "trace")
+    healthy_ctx = RequestContext("bravo", "alice", "agent", "session", "trace")
+
+    def stalled(scope, leases, **kwargs):
+        if scope == "acme":
+            blocked.set()
+            assert resume.wait(4)
+        return refresh(scope, leases, **kwargs)
+
+    monkeypatch.setattr(backend, "refresh_many", stalled)
+    with pytest.raises(RuntimeError, match="lost"):
+        with fs.resource_mutation_lock("ctx://acme/resources/" + uuid.uuid4().hex, slow_ctx) as slow:
+            try:
+                with fs.resource_mutation_lock("ctx://bravo/resources/" + uuid.uuid4().hex, healthy_ctx) as healthy:
+                    assert blocked.wait(2)
+                    # Keep the first account's request blocked beyond its lease;
+                    # the same authority must still renew the other account.
+                    assert slow._lost.wait(2)
+                    time.sleep(0.4)
+                    healthy.ensure_owned()
+                    assert backend.execute("acquire", "bravo", healthy.node_path.rstrip("/"), uuid.uuid4().hex)["status"] == "conflict"
+            finally:
+                resume.set()

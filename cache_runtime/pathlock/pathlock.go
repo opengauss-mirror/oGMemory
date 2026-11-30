@@ -8,13 +8,15 @@ import (
 	"encoding/json"
 	"fmt"
 	cache "github.com/ogmemory/cache-runtime"
+	"github.com/ogmemory/cache-runtime/internal/contracts"
 	"path"
 	"regexp"
 	"strconv"
 	"strings"
+	"time"
 )
 
-const Contract = "ogmemory.pathlock.exact.v1"
+const Contract = contracts.PathLockExact
 
 var namePattern = regexp.MustCompile(`^[A-Za-z0-9_-]{1,128}$`)
 var ownerPattern = regexp.MustCompile(`^[a-f0-9]{32}$`)
@@ -36,11 +38,12 @@ func (c Config) Validate() error {
 }
 
 type Request struct {
-	Op     string     `json:"op"`
-	Scope  string     `json:"scope"`
-	Path   string     `json:"path"`
-	Owner  string     `json:"owner"`
-	Leases []LeaseRef `json:"leases,omitempty"`
+	Op        string     `json:"op"`
+	Scope     string     `json:"scope"`
+	Path      string     `json:"path"`
+	Owner     string     `json:"owner"`
+	Leases    []LeaseRef `json:"leases,omitempty"`
+	TimeoutMS int        `json:"timeout_ms,omitempty"`
 }
 type LeaseRef struct {
 	Path  string `json:"path"`
@@ -82,6 +85,14 @@ func New(ctx context.Context, r cache.Runtime, c Config) (*Engine, error) {
 }
 func (e *Engine) Execute(ctx context.Context, q Request) (Result, error) {
 	result := Result{}
+	if q.TimeoutMS < 0 || q.TimeoutMS > 300000 || (q.TimeoutMS != 0 && q.Op != "refresh_batch") {
+		return result, cache.ErrInvalidArgument
+	}
+	if q.TimeoutMS > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, time.Duration(q.TimeoutMS)*time.Millisecond)
+		defer cancel()
+	}
 	if q.Op == "refresh_batch" {
 		return e.refreshBatch(ctx, q, false)
 	}
@@ -136,7 +147,7 @@ func (e *Engine) key(scope, logicalPath, owner string) (string, error) {
 	return "ogmemory:pathlock:" + e.config.Namespace + ":{" + hex.EncodeToString(account[:]) + "}:" + hex.EncodeToString(sum[:]), nil
 }
 
-const BatchContract = "ogmemory.pathlock.refresh_batch.v1"
+const BatchContract = contracts.PathLockRefreshBatch
 const MaxRefreshBatch = 64
 
 func (e *Engine) refreshBatch(ctx context.Context, q Request, probe bool) (Result, error) {

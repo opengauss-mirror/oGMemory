@@ -84,7 +84,7 @@ def lease_stack():
     backend = CachePathLocks.__new__(CachePathLocks)
     backend.lease_ms = 60000
     backend.client = SimpleNamespace(api_base="test://leases")
-    backend.refresh_many = lambda scope, leases: [
+    backend.refresh_many = lambda scope, leases, **kwargs: [
         backend.execute("refresh", scope, lease["path"], lease["owner"])["status"] for lease in leases
     ]
     statuses = {"acquire": "pending", "activate": "acquired", "owned": "acquired",

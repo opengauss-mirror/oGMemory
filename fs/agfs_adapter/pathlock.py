@@ -12,6 +12,8 @@ import uuid
 from contextlib import contextmanager
 from threading import Event
 
+from urllib3.util import Timeout
+
 from . import pathlock_renewal
 from .pathlock_request import encode_request, refresh_request
 
@@ -31,9 +33,12 @@ class CachePathLocks:
         result = self._request(request)
         return self._validate(result, op, owner)
 
-    def _request(self, request):
+    def _request(self, request, *, deadline=None):
         if os.getpid() != self.pid:
             raise RuntimeError("cache pathlock client cannot be reused after fork")
+        remaining = None if deadline is None else deadline - time.monotonic()
+        if remaining is not None and remaining <= 0:
+            raise TimeoutError("cache pathlock request deadline expired")
         native = getattr(type(self.client), "pathlock_execute", None)
         if native is not None:
             result = native(self.client, request)
@@ -42,7 +47,8 @@ class CachePathLocks:
                 self.client.api_base + "/pathlocks",
                 data=encode_request(request),
                 headers={"Content-Type": "application/json"},
-                timeout=self.client.timeout,
+                timeout=(self.client.timeout if remaining is None else
+                         Timeout(total=remaining, connect=remaining, read=remaining)),
                 allow_redirects=False,
             )
             try:
@@ -50,6 +56,8 @@ class CachePathLocks:
                 result = response.json()
             finally:
                 response.close()
+        if deadline is not None and time.monotonic() >= deadline:
+            raise TimeoutError("cache pathlock response exceeded renewal deadline")
         return result
 
     def _validate(self, result, op, owner):
@@ -81,8 +89,14 @@ class CachePathLocks:
             raise RuntimeError("invalid retired cache pathlock owners")
         return result
 
-    def refresh_many(self, scope, leases):
-        result = self._request(refresh_request(scope, leases))
+    def refresh_many(self, scope, leases, *, deadline=None):
+        timeout_ms = None
+        if deadline is not None:
+            timeout_ms = min(300000, math.floor((deadline - time.monotonic()) * 1000))
+            if timeout_ms < 1:
+                raise TimeoutError("cache pathlock renewal deadline expired")
+        request = refresh_request(scope, leases, timeout_ms)
+        result = self._request(request) if deadline is None else self._request(request, deadline=deadline)
         if (not isinstance(result, dict)
                 or result.get("contract") != "ogmemory.pathlock.refresh_batch.v1"
                 or result.get("status") != "refreshed"
@@ -124,6 +138,7 @@ class CachePathLocks:
 
         try:
             while True:
+                attempted_at = time.monotonic()
                 result = self.execute("acquire", ctx.account_id, node.rstrip("/"), owner)
                 if result["status"] == "pending":
                     break
@@ -132,7 +147,10 @@ class CachePathLocks:
                 if time.monotonic() >= deadline:
                     raise TimeoutError(f"timed out acquiring cache pathlock: {uri}")
                 time.sleep(min(0.05, max(0, deadline - time.monotonic())))
-            renewal = pathlock_renewal.renewals.add(self, ctx.account_id, node.rstrip("/"), owner, lost)
+            renewal = pathlock_renewal.renewals.add(
+                self, ctx.account_id, node.rstrip("/"), owner, lost,
+                expires_at=attempted_at + self.lease_ms / 1000,
+            )
             # Revoke token-bound publication sources before making the lease
             # usable. A crashed recovery leaves its retired chain for the next
             # owner; the authority never expires this recovery evidence.

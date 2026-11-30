@@ -673,6 +673,6 @@ HTTP 模式由 AGFS 端执行协调，不要求 Python 公共 KV native consumer
 
 零超时保留立即尝试一次的非阻塞获取语义，兼容 Outbox processing 和 agent worker claim。pending 阶段即开始按 owner 续租，续租不激活租约、不丢弃 retired 恢复链；清理完成后仍须 activate 和所有权检查。最终清理/释放异常只记录日志，不覆盖原业务异常或改写已完成的提交结果；清理失败保留协调记录用于后续恢复，提交前与退出时的所有权失败仍报错。
 
-Python 每个进程按 AGFS authority 共享续租线程，再按 account 和租期合并；独立 authority 不互相阻塞，租约清空后退出线程，fork 后重建调度器。新增 `ogmemory.pathlock.refresh_batch.v1`，每批最多 64 个同 account 的独立 owner，并按 JSON 请求大小拆批；输入先完整校验，结果逐项报告，不复活过期租约。该能力仅优化续租，不开放批量获取或 Tree API。
+Python 每个进程按 AGFS authority 共享续租调度线程，再按 account 和租期合并；每个 authority 最多并行 4 个在途批次，慢 account/批次不串行阻塞其他到期批次，不使用无界任务队列。续租预算取剩余有效期与三分之一租期的较小值，约束 HTTP 传输及 HTTP/native 共用的 Go consumer context；超时或晚到成功均失败关闭，容量耗尽时待派发租约仍按本地有效期失效。注销等待在途调用完成，租约清空后退出线程，fork 后重建调度器。新增 `ogmemory.pathlock.refresh_batch.v1`，每批最多 64 个同 account 的独立 owner，并按包含超时字段的实际 JSON 请求大小拆批；拆批及派发共用 lease 转换和请求编码，Go consumer、Provider 注册和 Lua 响应复用契约 ID 常量；输入先完整校验，结果逐项报告，不复活过期租约。该能力仅优化续租，不开放批量获取或 Tree API。
 
 Redis 使用 EVALSHA 和 NOSCRIPT 后的 EVAL 回退复用脚本缓存，仅在确定脚本未执行时回退。超时、结果未知及普通脚本错误不重试。回归覆盖非阻塞业务 claim、慢恢复与恢复者崩溃、最终释放失败、批量续租隔离及脚本缓存清空/响应丢失。

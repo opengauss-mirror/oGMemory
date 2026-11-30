@@ -1,11 +1,13 @@
-"""One renewal worker per authority; account scopes and owner results stay separate."""
+"""Bounded renewal batches; slow requests cannot serialize unrelated leases."""
 
 import os
 import time
 from dataclasses import dataclass, field
 from threading import Condition, Event, Thread
 
-from .pathlock_request import encode_request, refresh_request
+from .pathlock_request import encode_request, lease_request, refresh_request
+
+MAX_INFLIGHT_BATCHES = 4
 
 
 @dataclass
@@ -16,6 +18,7 @@ class _Renewal:
     owner: str
     lost: Event
     due: float
+    expires: float = float("inf")
     idle: Event = field(default_factory=Event)
 
     @property
@@ -32,10 +35,13 @@ class _Renewals:
         self.condition = Condition()
         self.entries = {}
         self.workers = {}
+        self.inflight = {}
 
-    def add(self, backend, scope, path, owner, lost):
+    def add(self, backend, scope, path, owner, lost, *, expires_at=None):
+        now, ttl = time.monotonic(), backend.lease_ms / 1000
+        expires = now + ttl if expires_at is None else expires_at
         entry = _Renewal(backend, scope, path, owner, lost,
-                         time.monotonic() + backend.lease_ms / 3000)
+                         min(now + ttl / 3, expires - 2 * ttl / 3), expires)
         entry.idle.set()
         with self.condition:
             self.entries[owner] = entry
@@ -43,10 +49,12 @@ class _Renewals:
                 worker = Thread(target=self._run, args=(entry.authority,), daemon=True,
                                 name="cache-pathlock-renew")
                 self.workers[entry.authority] = worker
+                self.inflight[entry.authority] = 0
                 try:
                     worker.start()
                 except Exception:
                     del self.workers[entry.authority]
+                    del self.inflight[entry.authority]
                     del self.entries[owner]
                     raise
             self.condition.notify_all()
@@ -56,18 +64,17 @@ class _Renewals:
         with self.condition:
             self.entries.pop(entry.owner, None)
             self.condition.notify_all()
-        # Release/close must wait for any renewal already using this client.
+        # Keep clients alive until a native/HTTP call already using them returns.
         entry.idle.wait()
 
     @staticmethod
     def batches(entries):
         batch, leases, paths = [], [], set()
         for entry in entries:
-            item = {"path": entry.path, "owner": entry.owner}
-            # Use the actual HTTP encoder; duplicate paths must stay in separate
-            # requests while expired and successor owners overlap locally.
+            item = lease_request(entry)
+            # Budget the actual encoder, including the largest timeout field.
             if batch and (len(batch) == 64 or entry.path in paths or
-                          len(encode_request(refresh_request(entry.scope, [*leases, item]))) > 15000):
+                          len(encode_request(refresh_request(entry.scope, [*leases, item], 300000))) > 15000):
                 yield batch
                 batch, leases, paths = [], [], set()
             batch.append(entry)
@@ -79,38 +86,76 @@ class _Renewals:
     def _run(self, authority):
         while True:
             with self.condition:
-                entries = [entry for entry in self.entries.values() if entry.authority == authority]
-                if not entries:
-                    del self.workers[authority]
-                    return
                 now = time.monotonic()
-                delay = min(entry.due for entry in entries) - now
-                if delay > 0:
-                    self.condition.wait(delay)
-                    continue
-                due_groups = {entry.group for entry in entries if entry.due <= now}
-                groups = {}
+                entries = [entry for entry in self.entries.values() if entry.authority == authority]
                 for entry in entries:
-                    if entry.group in due_groups:
-                        groups.setdefault(entry.group, []).append(entry)
-                        entry.due = now + entry.backend.lease_ms / 3000
-                        entry.idle.clear()
-            for entries in groups.values():
-                for batch in self.batches(entries):
-                    try:
-                        statuses = batch[0].backend.refresh_many(
-                            batch[0].scope, [{"path": entry.path, "owner": entry.owner} for entry in batch],
-                        )
-                        if len(statuses) != len(batch):
-                            raise RuntimeError("invalid renewal batch length")
-                    except Exception:
-                        statuses = ["error"] * len(batch)
-                    with self.condition:
-                        for entry, status in zip(batch, statuses, strict=True):
-                            if status not in {"pending", "acquired"}:
-                                entry.lost.set()
-                                self.entries.pop(entry.owner, None)
-                            entry.idle.set()
+                    if entry.expires <= now:
+                        entry.lost.set()
+                        self.entries.pop(entry.owner, None)
+                entries = [entry for entry in entries if not entry.lost.is_set()]
+                if not entries:
+                    if self.inflight[authority]:
+                        self.condition.wait()
+                        continue
+                    del self.workers[authority]
+                    del self.inflight[authority]
+                    return
+                available = [entry for entry in entries if entry.idle.is_set()]
+                eligible = [entry for entry in available if entry.due <= now]
+                if not eligible or self.inflight[authority] >= MAX_INFLIGHT_BATCHES:
+                    wake = min(entry.expires for entry in entries)
+                    if self.inflight[authority] < MAX_INFLIGHT_BATCHES and available:
+                        wake = min(wake, min(entry.due for entry in available))
+                    self.condition.wait(max(0, wake - now))
+                    continue
+                first = min(eligible, key=lambda entry: (entry.expires, entry.due))
+                group = sorted((entry for entry in available if entry.group == first.group),
+                               key=lambda entry: (entry.expires, entry.due))
+                batch = next(self.batches(group))
+                for entry in batch:
+                    entry.idle.clear()
+                self.inflight[authority] += 1
+                worker = Thread(target=self._refresh, args=(authority, batch), daemon=True,
+                                name="cache-pathlock-batch")
+                try:
+                    worker.start()
+                except Exception:
+                    self._finish(authority, batch, ["error"] * len(batch), now, now)
+
+    def _refresh(self, authority, batch):
+        started = time.monotonic()
+        # Keep headroom for other due work and fail closed before local expiry.
+        deadline = min(min(entry.expires for entry in batch),
+                       started + batch[0].backend.lease_ms / 3000)
+        try:
+            if deadline <= started:
+                raise TimeoutError("cache pathlock renewal deadline expired")
+            statuses = batch[0].backend.refresh_many(
+                batch[0].scope, [lease_request(entry) for entry in batch], deadline=deadline,
+            )
+            if len(statuses) != len(batch):
+                raise RuntimeError("invalid renewal batch length")
+        except Exception:
+            statuses = ["error"] * len(batch)
+        with self.condition:
+            self._finish(authority, batch, statuses, started, deadline)
+
+    def _finish(self, authority, batch, statuses, started, deadline):
+        now = time.monotonic()
+        for entry, status in zip(batch, statuses, strict=True):
+            if (not isinstance(status, str) or status not in {"pending", "acquired"}
+                    or now >= deadline or entry.lost.is_set()):
+                entry.lost.set()
+                self.entries.pop(entry.owner, None)
+            else:
+                ttl = entry.backend.lease_ms / 1000
+                # Authority TIME occurs after request dispatch: this is a lower
+                # bound, independent of response latency or the client's clock.
+                entry.expires = started + ttl
+                entry.due = min(now + ttl / 3, entry.expires - ttl / 3)
+            entry.idle.set()
+        self.inflight[authority] -= 1
+        self.condition.notify_all()
 
 
 renewals = _Renewals()

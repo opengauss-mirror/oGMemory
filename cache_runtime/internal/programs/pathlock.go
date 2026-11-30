@@ -1,15 +1,14 @@
 // Package programs holds provider-private implementations of versioned operations.
 package programs
 
-const PathLockExact = "ogmemory.pathlock.exact.v1"
-const PathLockRefreshBatch = "ogmemory.pathlock.refresh_batch.v1"
+import "github.com/ogmemory/cache-runtime/internal/contracts"
 
 // RedisSource rejects unregistered IDs without sending anything to Redis.
 func RedisSource(id string) (string, bool) {
 	switch id {
-	case PathLockExact:
+	case contracts.PathLockExact:
 		return exactProgram, true
-	case PathLockRefreshBatch:
+	case contracts.PathLockRefreshBatch:
 		return refreshBatchProgram, true
 	default:
 		return "", false
@@ -40,7 +39,7 @@ end
 // from renewing. Each mutation still requires a live matching owner.
 const refreshBatchProgram = leaseHelpers + `
 local ttl = tonumber(ARGV[1])
-local result = {contract='ogmemory.pathlock.refresh_batch.v1', lease_ms=ttl,
+local result = {contract='` + contracts.PathLockRefreshBatch + `', lease_ms=ttl,
   status=(#KEYS == 0 and 'ready' or 'refreshed')}
 if #KEYS == 0 then return cjson.encode(result) end
 local clock = redis.call('TIME')
@@ -71,7 +70,7 @@ return cjson.encode(result)
 const exactProgram = leaseHelpers + `
 local op, owner, ttl = ARGV[1], ARGV[2], tonumber(ARGV[3])
 local function reply(status, retired)
-  local result = {status=status, lease_ms=ttl, contract='ogmemory.pathlock.exact.v1'}
+  local result = {status=status, lease_ms=ttl, contract='` + contracts.PathLockExact + `'}
   if retired and #retired > 0 then result.retired=retired end
   return cjson.encode(result)
 end

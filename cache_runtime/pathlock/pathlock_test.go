@@ -283,3 +283,63 @@ func TestSingleAndBatchRefreshShareLeaseRules(t *testing.T) {
 		})
 	}
 }
+
+// The consumer deadline bounds the managed provider call for both HTTP and native callers.
+type deadlineProvider struct {
+	*scriptProvider
+	seen chan time.Time
+}
+
+func (p *deadlineProvider) ExecuteProgram(ctx context.Context, q cache.Program) ([]byte, error) {
+	if q.ID == BatchContract && len(q.Keys) > 0 {
+		deadline, _ := ctx.Deadline()
+		p.seen <- deadline
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
+	return p.scriptProvider.ExecuteProgram(ctx, q)
+}
+func TestRefreshRequestBudgetBoundsProviderAndPreservesCallerDeadline(t *testing.T) {
+	s := miniredis.RunT(t)
+	p := &deadlineProvider{scriptProvider: &scriptProvider{client: redis.NewClient(&redis.Options{Addr: s.Addr()})}, seen: make(chan time.Time, 1)}
+	r, err := cache.WithProvider(p, cache.Config{CommandTimeoutMS: 2000})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { r.Close(context.Background()) })
+	e, err := New(context.Background(), r, Config{Backend: "cache", Namespace: "test", LeaseMS: 1000})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, callerBudget := range []time.Duration{time.Second, 10 * time.Millisecond} {
+		ctx, cancel := context.WithTimeout(context.Background(), callerBudget)
+		started := time.Now()
+		_, err = e.Execute(ctx, Request{Op: "refresh_batch", Scope: "acme", TimeoutMS: 40,
+			Leases: []LeaseRef{{Path: "/local/accounts/acme/node", Owner: fmt.Sprintf("%032x", 1)}}})
+		cancel()
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatal(err)
+		}
+		deadline := <-p.seen
+		limit := 40 * time.Millisecond
+		if callerBudget < limit {
+			limit = callerBudget
+		}
+		if deadline.IsZero() || deadline.After(started.Add(limit+time.Millisecond)) {
+			t.Fatalf("provider deadline %v exceeds budget %v", deadline.Sub(started), limit)
+		}
+	}
+}
+func TestInvalidRefreshRequestBudgets(t *testing.T) {
+	e, _ := setup(t)
+	for _, budget := range []int{-1, 300001} {
+		if _, err := e.Execute(context.Background(), Request{Op: "refresh_batch", TimeoutMS: budget}); !errors.Is(err, cache.ErrInvalidArgument) {
+			t.Fatal(err)
+		}
+	}
+	q := request(fmt.Sprintf("%032x", 1), "acquire")
+	q.TimeoutMS = 1
+	if _, err := e.Execute(context.Background(), q); !errors.Is(err, cache.ErrInvalidArgument) {
+		t.Fatal(err)
+	}
+}

@@ -294,6 +294,11 @@ typedef int32_t (*OvCacheProviderLmoveV1)(
     OvCacheOptionalOwnedBufferV1 *output,
     OvCacheOwnedBufferV1 *error);
 
+/* Versioned atomic programs are selected exclusively by script_id. The host
+ * passes script_source as {NULL, 0}; this reserved slot and the v1 ABI layout
+ * remain unchanged. Providers must return OV_CACHE_STATUS_UNSUPPORTED_OPERATION
+ * for an unknown ID, rather than interpreting missing source as invalid input.
+ */
 typedef int32_t (*OvCacheProviderExecuteScriptV1)(
     void *provider,
     OvCacheByteSliceV1 script_id,
