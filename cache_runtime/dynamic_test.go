@@ -146,7 +146,13 @@ func TestRejectedScriptTreesReleaseAllAllocations(t *testing.T) {
 		args = append(args, "-ldl")
 	}
 	compileNativeTest(t, args...)
-	if b, err := exec.Command(out).CombinedOutput(); err != nil {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	b, err := exec.CommandContext(ctx, out).CombinedOutput()
+	if ctx.Err() == context.DeadlineExceeded {
+		t.Fatalf("script cleanup did not terminate within 5s\n%s", b)
+	}
+	if err != nil {
 		t.Fatalf("script cleanup: %v\n%s", err, b)
 	}
 }
