@@ -394,7 +394,9 @@ class DocumentResourceRuntime:
         external = self._external_config()
         try:
             with RagFlowResourceAdapter(
-                base_url=external.base_url, api_key=external.api_key
+                base_url=external.base_url,
+                api_key=external.api_key,
+                timeout=external.request_timeout_seconds,
             ) as adapter:
                 yield adapter
         except RagFlowError:

@@ -56,6 +56,8 @@ memoryBot 通过 `--accent → --violet`、`--soft → --surface-soft`、`--warn
 
 ## Elevation & Depth
 
+memoryBot 顶部保留会话名称与“会话设置”。设置弹窗依次呈现会话身份、记忆来源与知识库，正文与控件采用清晰的常规字号。新建 Agent 使用独立操作。记忆来源分为用户记忆与 Agent 记忆，用户组显示当前租户和执行用户，并对应主导航记忆页 users 下的位置；Agent 组对应 agents 下各 Agent 的执行经验，其他来源标明只读。知识库按库选择，权限随原生授权实时核对。输入区在需要操作时显示具体原因。
+
 主要层级由底色、边框和留白表达；浮层使用既有 dialog 遮罩和阴影。消息执行过程通过折叠层级呈现。
 
 ## Shapes
@@ -66,7 +68,7 @@ memoryBot 通过 `--accent → --violet`、`--soft → --surface-soft`、`--warn
 
 按钮提供悬停、可见焦点、禁用和处理中状态。焦点与常用动效时长分别由 `--focus-ring` 和 `--motion-fast` 管理。原生 select/date 控件保留平台弹层与键盘交互。表单由 `formDialog` 统一提供校验、提交状态和错误提示；dialog 负责焦点隔离与 Escape。
 
-任务进度使用服务端阶段、耗时和结果摘要；连续文本使用 Markdown 渲染并净化。自动滚动尊重用户向上阅读。动画只用于短时交互反馈，遵循 reduced-motion。
+任务进度使用服务端阶段、耗时和结果摘要。流式正文增量更新文本及变化的 Markdown 块，稳定保留已完成段落、表格与代码块；最终结果统一净化。自动滚动尊重用户向上阅读。动画只用于短时交互反馈，遵循 reduced-motion。
 
 ## Do's and Don'ts
 

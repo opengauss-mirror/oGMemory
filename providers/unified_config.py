@@ -476,6 +476,7 @@ class ExternalKnowledgeBaseConfig:
     base_url: str
     api_key: str = field(repr=False)
     account_namespaces: dict[str, str]
+    request_timeout_seconds: float = 10.0
 
     def __post_init__(self) -> None:
         if not isinstance(self.provider, str) or not self.provider.strip():
@@ -495,6 +496,14 @@ class ExternalKnowledgeBaseConfig:
             )
         if len(set(namespaces.values())) != len(namespaces):
             raise ValueError("knowledge_base.external.account_namespaces must be one-to-one")
+        timeout = self.request_timeout_seconds
+        if (
+            isinstance(timeout, bool)
+            or not isinstance(timeout, (int, float))
+            or not math.isfinite(timeout)
+            or timeout <= 0
+        ):
+            raise ValueError("knowledge_base.external.request_timeout_seconds must be finite and positive")
 
 
 def _validate_knowledge_base_url(base_url: str) -> None:
@@ -565,6 +574,12 @@ class KnowledgeBaseConfig:
                 base_url=strings["base_url"],
                 api_key=strings["api_key"],
                 account_namespaces=namespaces,
+                request_timeout_seconds=_resolve(
+                    external.get("request_timeout_seconds"),
+                    env_prefix + "REQUEST_TIMEOUT_SECONDS",
+                    10.0,
+                    float,
+                ),
             ),
         )
 

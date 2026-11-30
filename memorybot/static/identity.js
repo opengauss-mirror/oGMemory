@@ -1,0 +1,360 @@
+"use strict";
+
+window.createBotIdentity = function ({api, adminApi, state, $, el, button, option, dialog, closeDialog, query, requestId, refreshTarget, changed}) {
+  let actor = {}, target = null, bindings = [], selected = "", context = null;
+  let generation = 0, previewRequest = 0, previewTimer, busy = false, initialized = false, error = "";
+  const cloneScope = value => ({memory_scope: "authorized", memory_owners: [...(value?.memory_owners || [])], resource_ids: [...(value?.resource_ids || [])], knowledge_base_ids: [...(value?.knowledge_base_ids || [])]});
+  const targetKey = () => `${target?.account_id || ""}/${target?.user_id || ""}`;
+  const storageKey = name => `memorybot.${name}.${targetKey()}`;
+  const binding = () => bindings.find(item => item.binding_id === selected);
+  const scope = () => state.draftScope || cloneScope(binding()?.default_scope);
+  const managed = () => ["ROOT", "ADMIN"].includes(String(actor.role || "").toUpperCase());
+  const targetStorageKey = () => `memorybot.target.${actor.role || ""}/${actor.account_id || ""}/${actor.user_id || ""}`;
+  function headers(result) {
+    if (target?.account_id) result.set("X-Bot-Account-ID", target.account_id);
+    if (target?.user_id) result.set("X-Bot-User-ID", target.user_id);
+  }
+  async function initialize() {
+    initialized = false; render();
+    const first = await api("/context");
+    actor = first.actor || first;
+    target = first.execution_identity || (first.registered_user && actor.user_id ? actor : null);
+    context = first;
+    if (managed()) {
+      let saved;
+      try { saved = JSON.parse(sessionStorage.getItem(targetStorageKey()) || "null"); } catch { saved = null; }
+      if (saved?.account_id && saved?.user_id) {
+        target = saved;
+        try { context = await api("/context"); }
+        catch (failure) { target = first.execution_identity || null; sessionStorage.removeItem(targetStorageKey()); error = failure.message; }
+      }
+    }
+    if (target?.user_id) await loadBindings();
+    initialized = true;
+    render();
+    return Boolean(target?.user_id);
+  }
+  async function loadBindings() {
+    const version = ++generation;
+    const result = await api("/identities");
+    if (version !== generation) return;
+    bindings = result.items || [];
+    const saved = sessionStorage.getItem(storageKey("binding"));
+    selected = bindings.some(item => item.binding_id === saved) ? saved : result.default_binding_id || bindings.find(item => item.is_default)?.binding_id || bindings[0]?.binding_id || "";
+    state.draftAgentId = binding()?.agent_id || "";
+    state.draftScope = binding() ? cloneScope(binding().default_scope) : null;
+    await refresh();
+  }
+  function reset() {
+    generation += 1; previewRequest += 1; clearTimeout(previewTimer);
+    actor = {}; target = null; bindings = []; selected = ""; context = null; busy = false; initialized = false; error = "";
+    render();
+  }
+  function draftInput() {
+    return {text: $("#message").value.trim(), file_ids: [...state.attachments.keys()], template_id: $("#chat-template").value || null, output_format: $("#chat-format").value || "markdown", delivery: {channel: "web"}};
+  }
+  function key() {
+    return JSON.stringify([targetKey(), state.session?.session_id, selected, state.session?.scope || scope(), draftInput()]);
+  }
+  async function refresh() {
+    const request = ++previewRequest, signature = key();
+    clearTimeout(previewTimer);
+    busy = true; error = ""; render();
+    try {
+      const body = {binding_id: state.session?.binding_id || selected || null, scope: state.session?.scope || scope(), input: draftInput()};
+      if (state.session) body.session_id = state.session.session_id;
+      const result = await api("/context-preview", {method: "POST", body});
+      if (request !== previewRequest || signature !== key()) return;
+      context = result.context || result;
+      context.conversation_ready = result.ready ?? context.conversation_ready;
+      if (result.issues?.length) context.blocking_reasons = result.issues;
+    } catch (failure) {
+      if (request !== previewRequest || signature !== key()) return;
+      error = failure.message;
+    } finally {
+      if (request === previewRequest) { busy = false; render(); changed(); }
+    }
+  }
+  function queue() {
+    previewRequest += 1; busy = true; clearTimeout(previewTimer); render();
+    previewTimer = setTimeout(() => refresh(), 300);
+  }
+  function reason() {
+    if (!state.key) return "连接工作空间后配置会话身份。";
+    if (state.workspaceLoading) return "正在恢复工作空间…";
+    if (state.sessionLoading) return "正在打开会话并核对读取范围…";
+    if (state.sending) return "正在提交消息…";
+    if (!target?.user_id) return "请选择会话所属租户和执行用户。";
+    if (!state.session && !selected) return "为当前用户创建 memoryBot 专用身份。";
+    if (busy) return "正在核对身份、读取范围和消息…";
+    if (error) return error;
+    const reasons = context?.blocking_reasons || [];
+    if (reasons.length) return reasons.map(item => item.message || item.code || String(item)).join("；");
+    if (!context?.conversation_ready) return "请打开配置，核对专用身份与读取范围。";
+    if (!$("#message").value.trim() && !state.attachments.size && !$("#chat-template").value) return "输入消息，或选择资料、模板后发送。";
+    return "可以发送";
+  }
+  function ready() { return Boolean(context?.conversation_ready && !busy && !error && !state.workspaceLoading && !state.sessionLoading && target?.user_id); }
+  function summary(current = context) {
+    const identity = current?.execution_identity || target || {};
+    const agent = current?.agent || (state.session ? {agent_id: state.session.agent_id, owner_user_id: identity.user_id} : binding()) || {};
+    return `租户 ${identity.account_id || "待选择"} · 执行用户 ${identity.user_id || "待选择"} · 专用Agent ${agent.agent_id || "待创建"} · Agent归属 ${agent.owner_user_id || identity.user_id || "待确认"}`;
+  }
+  function detail(current = context) {
+    const memory = current?.memory || {}, chosen = state.session?.scope || scope();
+    const reads = memory.effective_owner_spaces || chosen.memory_owners || [];
+    const writes = memory.write_owner_spaces || (target?.user_id && currentAgent() ? [`user:${target.user_id}`, `agent:${currentAgent()}`] : []);
+    return `读取记忆：${reads.join("、") || "未选择"}；知识库 ${(chosen.knowledge_base_ids || []).length} 个\n写入归属：${writes.join("、") || "待配置"}`;
+  }
+  function render() {
+    const region = $("#identity-summary");
+    if (!region) return;
+    $("#identity-owner").textContent = summary();
+    $("#identity-read-write").textContent = detail();
+    const message = reason(), hint = $("#composer-reason");
+    hint.textContent = message;
+    hint.hidden = ["可以发送", "输入消息，或选择资料、模板后发送。"].includes(message);
+    $("#identity-status").textContent = busy ? "核对中" : context?.conversation_ready ? "身份就绪" : "需要配置";
+    $("#identity-configure").disabled = !initialized || state.workspaceLoading || state.sending || Boolean(state.sessionLoading);
+  }
+  function currentAgent() { return state.session?.agent_id || binding()?.agent_id || ""; }
+  async function selectTarget(next) {
+    if (targetKey() === `${next.account_id}/${next.user_id}`) return;
+    generation += 1; previewRequest += 1; target = next; bindings = []; selected = ""; context = null;
+    sessionStorage.setItem(targetStorageKey(), JSON.stringify(next));
+    await refreshTarget();
+    await loadBindings();
+    await changed(true);
+  }
+  async function configure({forPlan = false, onClose} = {}) {
+    const pane = el("div", null, "identity-config");
+    const feedback = el("p", "", "form-error"); feedback.setAttribute("role", "alert"); feedback.hidden = true;
+    let dialogVersion = 0, pending = false, activeScope = cloneScope(scope()), activeBinding = selected;
+    const showError = failure => { feedback.textContent = failure.message || String(failure); feedback.hidden = false; };
+    const run = async callback => {
+      if (pending) return;
+      pending = true; feedback.hidden = true; pane.setAttribute("aria-busy", "true");
+      for (const control of pane.querySelectorAll("button")) control.disabled = true;
+      try { await callback(); } catch (failure) { showError(failure); }
+      finally { pending = false; pane.removeAttribute("aria-busy"); for (const control of pane.querySelectorAll("button")) control.disabled = false; }
+    };
+    const tabs = el("div", null, "settings-tabs"), tabPanels = [];
+    tabs.setAttribute("role", "tablist"); tabs.setAttribute("aria-label", "设置分类"); pane.append(tabs);
+    function selectPanel(index, focus = false) {
+      for (const [position, {tab, node}] of tabPanels.entries()) {
+        const active = position === index;
+        tab.setAttribute("aria-selected", String(active)); tab.tabIndex = active ? 0 : -1; node.hidden = !active;
+      }
+      if (focus) tabPanels[index].tab.focus();
+    }
+    function section(title) {
+      const index = tabPanels.length, tab = el("button", title, "settings-tab"); tab.type = "button";
+      tab.id = `bot-settings-tab-${index}`; tab.setAttribute("role", "tab");
+      const node = el("section", null, "settings-section");
+      node.id = `bot-settings-panel-${index}`; node.setAttribute("role", "tabpanel"); node.setAttribute("aria-labelledby", tab.id);
+      tab.setAttribute("aria-controls", node.id); tab.setAttribute("aria-selected", String(index === 0)); tab.tabIndex = index === 0 ? 0 : -1; node.hidden = index !== 0;
+      tab.addEventListener("click", () => selectPanel(index));
+      tab.addEventListener("keydown", event => {
+        const next = {ArrowRight: (index + 1) % tabPanels.length, ArrowLeft: (index + tabPanels.length - 1) % tabPanels.length, Home: 0, End: tabPanels.length - 1}[event.key];
+        if (next !== undefined) { event.preventDefault(); selectPanel(next, true); }
+      });
+      tabs.append(tab); tabPanels.push({tab, node});
+      node.append(el("h3", title, "sr-only")); pane.append(node); return node;
+    }
+    const identitySection = section("会话身份");
+    identitySection.append(el("p", target?.user_id ? `执行用户：${target.user_id}` : "请选择执行用户", "settings-user"));
+    if (managed()) {
+      const targets = el("div", null, "form-grid");
+      const accountLabel = el("label", "租户"), account = el("select"); account.setAttribute("aria-label", "执行租户"); accountLabel.append(account);
+      const userLabel = el("label", "执行用户"), user = el("select"); user.setAttribute("aria-label", "执行用户"); userLabel.append(user);
+      const accountsMore = button("加载更多租户", "", undefined, "subtle"), usersMore = button("加载更多用户", "", undefined, "subtle");
+      accountsMore.hidden = usersMore.hidden = true;
+      const applyTarget = button("使用所选用户", "", undefined, "secondary");
+      targets.append(accountLabel, userLabel, accountsMore, usersMore, applyTarget); identitySection.append(targets);
+      let accountAfter, userAfter, userRequest = 0;
+      async function loadUsers(more = false) {
+        const request = ++userRequest;
+        if (!more) { user.replaceChildren(); option(user, "", "选择执行用户"); }
+        if (!account.value) return;
+        const result = await adminApi(`/accounts/${encodeURIComponent(account.value)}/users` + query({limit: 30, after: more ? userAfter : null}));
+        if (request !== userRequest || !pane.isConnected) return;
+        for (const item of result.users || []) option(user, item.user_id, item.display_name ? `${item.display_name} · ${item.user_id}` : item.user_id, item.user_id === target?.user_id);
+        userAfter = result.next_after; usersMore.hidden = !userAfter;
+      }
+      async function loadAccounts(more = false) {
+        const result = await adminApi("/accounts" + query({limit: 30, after: more ? accountAfter : null}));
+        for (const item of result.accounts || []) option(account, item.account_id, item.account_id, item.account_id === target?.account_id);
+        accountAfter = result.next_after; accountsMore.hidden = !accountAfter;
+        await loadUsers();
+      }
+      option(account, "", "选择租户");
+      if (String(actor.role).toUpperCase() === "ROOT") accountsMore.addEventListener("click", () => run(() => loadAccounts(true)));
+      else { option(account, actor.account_id || target?.account_id, actor.account_id || target?.account_id, true); account.disabled = true; }
+      account.addEventListener("change", () => run(() => loadUsers()));
+      usersMore.addEventListener("click", () => run(() => loadUsers(true)));
+      applyTarget.addEventListener("click", () => run(async () => {
+        if (!account.value || !user.value) throw new Error("请选择租户和执行用户。");
+        await selectTarget({account_id: account.value, user_id: user.value});
+        await configure({forPlan, onClose});
+      }));
+      queueMicrotask(() => run(() => String(actor.role).toUpperCase() === "ROOT" ? loadAccounts() : loadUsers()));
+    }
+    const identityLabel = el("label", "专用 Agent"), identitySelect = el("select");
+    identitySelect.setAttribute("aria-label", "memoryBot 专用身份"); identityLabel.append(identitySelect); identitySection.append(identityLabel);
+    let registration;
+    try { registration = JSON.parse(sessionStorage.getItem(storageKey("registration")) || "null"); } catch { registration = null; }
+    const registrationPanel = el("details", null, "settings-create-agent");
+    registrationPanel.open = !bindings.length || Boolean(registration);
+    registrationPanel.append(el("summary", "新建 Agent"));
+    const nameLabel = el("label", "Agent 名称"), name = el("input");
+    name.maxLength = 64; name.value = registration?.body.display_name || (target?.user_id ? `${target.user_id} 的记忆助手` : "记忆助手"); nameLabel.append(name);
+    const create = button(registration ? "继续注册" : "创建 Agent", "", undefined, "secondary");
+    const provisioning = el("p", "", "settings-notice"); provisioning.setAttribute("role", "status"); provisioning.hidden = true;
+    registrationPanel.append(nameLabel, create, provisioning); identitySection.append(registrationPanel);
+    function fillBindings() {
+      identitySelect.replaceChildren(); option(identitySelect, "", "选择专用 Agent");
+      for (const item of bindings) option(identitySelect, item.binding_id, `${item.display_name || "记忆助手"}${item.is_default ? "（默认）" : ""}`, item.binding_id === activeBinding);
+    }
+    fillBindings();
+    const memorySection = section("记忆来源");
+    const userGroup = el("section", null, "memory-source-group"), userDescription = el("p", "", "settings-notice");
+    const userSources = el("div", null, "identity-source-list");
+    userGroup.setAttribute("aria-label", "用户记忆");
+    userGroup.append(el("h4", "用户记忆"), userDescription, userSources);
+    const agentGroup = el("section", null, "memory-source-group"), agentSources = el("div", null, "identity-source-list");
+    agentGroup.setAttribute("aria-label", "Agent 记忆");
+    agentGroup.append(el("h4", "Agent 记忆"), el("p", "对应主导航“记忆”页 agents 下各 Agent 的执行经验。其他已授权 Agent 仅供读取。", "settings-notice"));
+    const sourceSearch = el("div", null, "identity-search"), sourceQuery = el("input");
+    sourceQuery.type = "search"; sourceQuery.placeholder = "搜索 Agent"; sourceQuery.setAttribute("aria-label", "搜索记忆来源");
+    const clearSource = button("×", "", undefined, "icon-button"); clearSource.setAttribute("aria-label", "清除记忆来源搜索"); clearSource.hidden = true;
+    sourceSearch.append(sourceQuery, clearSource);
+    const sourcesStatus = el("p", "", "settings-notice"); sourcesStatus.setAttribute("role", "status");
+    const moreSources = button("加载更多来源", "", undefined, "subtle"); moreSources.hidden = true;
+    agentGroup.append(sourceSearch, agentSources, moreSources);
+    memorySection.append(userGroup, agentGroup, sourcesStatus);
+    const knowledgeSection = section("知识库");
+    const knowledgeList = el("div", null, "identity-source-list"), knowledgeStatus = el("p", "", "settings-notice"); knowledgeStatus.setAttribute("role", "status");
+    knowledgeSection.append(knowledgeList, knowledgeStatus);
+    pane.append(feedback);
+    let sourceAfter, sourceRequest = 0, sourceTimer, composing = false;
+    const sourceRows = new Map(), userRows = new Map(), knowledgeRows = new Map();
+    function checkbox(container, value, label, selectedValues, onUpdate, tag = "") {
+      const row = el("label", null, "identity-source"), check = el("input");
+      check.type = "checkbox"; check.value = value; check.checked = selectedValues.includes(value);
+      const content = el("span"); content.append(el("span", label));
+      if (tag) content.append(el("span", tag, "settings-source-kind"));
+      row.append(check, content); container.append(row);
+      check.addEventListener("change", () => onUpdate(check.checked));
+    }
+    function sourceKind(item) { return item.kind || item.owner_space.split(":", 1)[0]; }
+    function renderSources() {
+      userSources.replaceChildren(); agentSources.replaceChildren();
+      const currentBinding = bindings.find(item => item.binding_id === activeBinding), current = currentBinding?.agent_id;
+      const own = `user:${target?.user_id}`, agent = `agent:${current}`;
+      if (!sourceRows.has(own) && context?.memory?.authorized_owner_spaces?.includes(own)) {
+        sourceRows.set(own, {owner_space: own, kind: "user", display_name: target.user_id});
+      }
+      const owner = sourceRows.get(own), displayName = owner?.display_name;
+      const userName = displayName && displayName !== target?.user_id ? `${displayName}（${target.user_id}）` : target?.user_id || "待选择";
+      userDescription.textContent = `租户 ${target?.account_id || "待选择"} · 用户 ${userName}。对应主导航“记忆”页 users 下的当前用户，包含事实、偏好与会话归档。`;
+      const agentDisplayName = sourceRows.get(agent)?.display_name;
+      const agentName = currentBinding?.display_name || (agentDisplayName !== current ? agentDisplayName : "");
+      const agentLabel = agentName ? `${agentName}（当前 Agent）` : "当前 Agent";
+      const rows = [...sourceRows.values()].sort((left, right) => Number(right.owner_space === agent) - Number(left.owner_space === agent) || left.owner_space.localeCompare(right.owner_space));
+      for (const item of rows) {
+        const value = item.owner_space, kind = sourceKind(item);
+        const label = value === own ? "我的记忆" : value === agent ? agentLabel : item.display_name || value;
+        if (kind !== "user" && kind !== "agent") continue;
+        checkbox(kind === "user" ? userSources : agentSources, value, label, activeScope.memory_owners, checked => {
+          activeScope.memory_owners = checked ? [...new Set([...activeScope.memory_owners, value])] : activeScope.memory_owners.filter(owner => owner !== value);
+        }, kind === "agent" && value !== agent ? "只读" : "");
+      }
+    }
+    async function loadSources(more = false) {
+      if (!target?.user_id) { sourcesStatus.textContent = "选择执行用户后加载记忆来源。"; return; }
+      const request = ++sourceRequest, current = dialogVersion;
+      sourcesStatus.textContent = "正在加载…";
+      const result = await api("/memory-sources" + query({q: sourceQuery.value.trim(), limit: 30, after: more ? sourceAfter : null, selected_owner_space: activeScope.memory_owners}));
+      if (request !== sourceRequest || current !== dialogVersion || !pane.isConnected) return;
+      if (!more) sourceRows.clear();
+      for (const item of [...(result.selected || []), ...(result.items || [])]) {
+        sourceRows.set(item.owner_space, item);
+        if (sourceKind(item) === "user") userRows.set(item.owner_space, item);
+      }
+      for (const item of userRows.values()) sourceRows.set(item.owner_space, item);
+      for (const item of result.unavailable || []) sourceRows.set(item.owner_space, {owner_space: item.owner_space, display_name: item.message});
+      sourceAfter = result.next_after; moreSources.hidden = !sourceAfter;
+      sourcesStatus.textContent = result.unavailable?.length ? "部分已选来源需要重新核对授权。" : sourceRows.size ? "" : "暂无可读记忆来源。";
+      sourcesStatus.hidden = !sourcesStatus.textContent; renderSources();
+    }
+    function renderKnowledgeBases() {
+      knowledgeList.replaceChildren();
+      for (const item of knowledgeRows.values()) checkbox(knowledgeList, item.id, item.name || "未命名知识库", activeScope.knowledge_base_ids, checked => {
+        activeScope.knowledge_base_ids = checked ? [...new Set([...activeScope.knowledge_base_ids, item.id])] : activeScope.knowledge_base_ids.filter(id => id !== item.id);
+      }, item.visibility === "shared" || item.kind === "shared" ? "共享" : "个人");
+      for (const id of activeScope.knowledge_base_ids) if (!knowledgeRows.has(id)) checkbox(knowledgeList, id, "原知识库（访问待确认）", activeScope.knowledge_base_ids, checked => {
+        if (!checked) activeScope.knowledge_base_ids = activeScope.knowledge_base_ids.filter(value => value !== id);
+      }, "待核对");
+    }
+    async function loadKnowledgeBases() {
+      if (!target?.user_id) { knowledgeStatus.textContent = "选择执行用户后加载知识库。"; return; }
+      const current = dialogVersion;
+      knowledgeStatus.textContent = "正在加载…";
+      const result = await api("/knowledge-bases");
+      if (current !== dialogVersion || !pane.isConnected) return;
+      knowledgeRows.clear();
+      for (const item of result.items || []) knowledgeRows.set(item.id, item);
+      knowledgeStatus.textContent = result.message || (knowledgeRows.size ? "" : "暂无可读知识库。请先在资源管理中创建或接入知识库。");
+      knowledgeStatus.hidden = !knowledgeStatus.textContent; renderKnowledgeBases();
+    }
+    create.addEventListener("click", () => run(async () => {
+      if (!target?.user_id) throw new Error("请先选择执行用户。");
+      registration ||= {key: requestId(), body: {mode: bindings.length ? "isolated" : "default", display_name: name.value.trim() || "记忆助手"}};
+      sessionStorage.setItem(storageKey("registration"), JSON.stringify(registration));
+      create.textContent = "继续注册"; provisioning.hidden = false; provisioning.textContent = "正在创建专用 Agent…";
+      let result = await api("/identities", {method: "POST", body: registration.body, key: registration.key});
+      const until = Date.now() + 30000;
+      while (result.state === "provisioning" && Date.now() < until && pane.isConnected) {
+        await new Promise(resolve => setTimeout(resolve, Math.min(2000, (result.retry_after_seconds || 2) * 1000)));
+        result = await api(`/identities/${encodeURIComponent(result.binding_id)}`);
+      }
+      bindings = [...bindings.filter(item => item.binding_id !== result.binding_id), result]; activeBinding = result.binding_id;
+      activeScope = cloneScope(result.default_scope); fillBindings(); renderKnowledgeBases(); await loadSources();
+      provisioning.textContent = result.state === "ready" ? "已创建，请选择记忆来源和知识库。" : (result.blocking_reasons || []).map(item => item.message).join("；") || "注册进行中，可稍后继续。";
+      if (result.state === "ready") { sessionStorage.removeItem(storageKey("registration")); registration = null; }
+      create.textContent = registration ? "继续注册" : "创建 Agent";
+    }));
+    identitySelect.addEventListener("change", () => {
+      activeBinding = identitySelect.value;
+      activeScope = cloneScope(bindings.find(value => value.binding_id === activeBinding)?.default_scope);
+      dialogVersion += 1; renderKnowledgeBases();
+      Promise.all([loadSources().catch(showError), loadKnowledgeBases().catch(showError)]);
+    });
+    function search() { clearTimeout(sourceTimer); sourceRequest += 1; clearSource.hidden = !sourceQuery.value; if (!composing) sourceTimer = setTimeout(() => loadSources().catch(showError), 300); }
+    sourceQuery.addEventListener("input", search); sourceQuery.addEventListener("compositionstart", () => { composing = true; search(); }); sourceQuery.addEventListener("compositionend", () => { composing = false; search(); });
+    clearSource.addEventListener("click", () => { clearTimeout(sourceTimer); sourceQuery.value = ""; clearSource.hidden = true; sourceQuery.focus(); loadSources().catch(showError); });
+    moreSources.addEventListener("click", () => run(() => loadSources(true)));
+    const actions = el("div", null, "form-actions"), cancel = button("取消", "", undefined, "secondary"), save = button(forPlan ? "用于新建计划会话" : "保存并用于新会话", "", undefined, "primary");
+    const finish = () => { clearTimeout(sourceTimer); sourceRequest += 1; dialogVersion += 1; closeDialog(); if (onClose) onClose(); };
+    cancel.addEventListener("click", finish);
+    save.addEventListener("click", () => run(async () => {
+      const item = bindings.find(value => value.binding_id === activeBinding);
+      if (!item || item.state !== "ready") throw new Error("请选择已就绪的专用 Agent。");
+      const updated = await api(`/identities/${encodeURIComponent(item.binding_id)}`, {method: "PATCH", body: {expected_revision: item.revision, default_scope: activeScope}});
+      bindings = bindings.map(value => value.binding_id === updated.binding_id ? updated : value);
+      selected = updated.binding_id; sessionStorage.setItem(storageKey("binding"), selected);
+      state.draftScope = cloneScope(updated.default_scope); state.draftAgentId = updated.agent_id;
+      if (state.session && !forPlan) await changed("new"); else await changed(true);
+      await refresh(); finish();
+    }));
+    actions.append(cancel, save); pane.append(actions); dialog("会话设置", pane);
+    if (state.session) pane.prepend(el("p", "修改将用于新会话，当前会话保持原设置。", "settings-notice"));
+    renderSources();
+    await Promise.all([loadSources().catch(showError), loadKnowledgeBases().catch(failure => {
+      knowledgeStatus.textContent = failure.message || "知识库加载失败，请重新打开设置重试。"; knowledgeStatus.hidden = false;
+    })]);
+  }
+  function operationSummary(form) { form.prepend(el("p", `执行用户：${target?.user_id || "待选择"}`, "settings-user")); }
+  function sessionPointer(value) { if (value) sessionStorage.setItem(storageKey("session"), value); else sessionStorage.removeItem(storageKey("session")); }
+  return {initialize, reset, headers, configure, refresh, queue, ready, reason, render, summary, detail, operationSummary, scope, currentAgent, targetKey, binding: () => binding(), bindings: () => bindings, selected: () => selected, sessionPointer, restoredSession: () => sessionStorage.getItem(storageKey("session")), hasTarget: () => Boolean(target?.user_id)};
+};

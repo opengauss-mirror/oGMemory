@@ -6,6 +6,7 @@ memoryBot 是 oGMemory 前台内置的长期记忆助手。你可以让它记住
 
 | 特性能力 | 使用场景 | 预期结果 | 操作案例 |
 |---|---|---|---|
+| 会话身份与读取范围 | 首次注册专用 Agent，选择用户、Agent 记忆及整库资料 | 跨会话复用身份，库内新增资料自动参与检索，明确读写归属 | [身份配置与范围操作](memorybot-session-identity-guide.md) |
 | 跨会话问答 | 告诉它“请记住，青禾发布由林悦负责”。等记忆可用于后续问答后，新建会话问“谁负责青禾发布？” | 回答负责人，可展开来源核对原话 | [跨会话决策检索](#跨会话问答在新会话中召回发布决策及其依据) |
 | 资料问答 | 上传 TXT、Markdown、CSV，或收录公开网页，选入会话后提问 | 针对资料内容的答复、来源引用和可下载原件 | [发布放行条件核对](#多资料问答引用三份资料逐项核对放行条件) |
 | 撰写与修订 | 用周报、交接稿、多资料手册或发布检查模板整理资料，再选中已有成果提出修改要求 | 可下载的稿件。多资料手册按来源分章，修订稿保留与原稿的关联 | [成果生成与修订](#成果生成与修订用同一组资料生成四种成果并保留手册原稿) |
@@ -15,7 +16,7 @@ memoryBot 是 oGMemory 前台内置的长期记忆助手。你可以让它记住
 | 管理会话与任务 | 搜索、重命名、归档或恢复会话，展开回复的执行过程，按需停止任务 | 刷新后仍能查看历史消息、引用与成果 | [查找归档会话](#跨会话问答在新会话中召回发布决策及其依据) · [停止与核对](#任务控制停止生成或核对待确认任务的结果) |
 | 共用业务模板 | 管理员通过 oGMemory 的 Agent Skill 发布整理要求 | 获授权用户可在前台、HTTP 或 CLI 选择同一模板 | [自定义模板发布与调用](#自定义模板发布检查清单并按授权调用) |
 
-**检索范围。** “我的记忆”读取本人空间，包括本人会话的原文与摘要。“全部已授权记忆”还可检索已获授权的 Agent 空间。归档会话会将其收入“已归档”列表，原文与摘要仍可作为后续问答的来源。
+**会话身份与范围。** 首次为执行用户注册 memoryBot 专用 Agent，后续会话复用已选专用身份。通过 **会话设置** 逐项选择用户记忆、专用 Agent 记忆、其他只读 Agent 来源，并在知识库页签选择整库资料。记忆页的 **我的记忆** 在当前范围内筛选本人空间；**会话可读记忆** 使用会话已选来源。会话创建后保存身份及范围，修改默认配置用于后续新会话。归档会话的原文与摘要仍可作为已选用户记忆的来源。
 
 **多实例使用。** 同一用户可通过不同接入实例继续会话、查看任务和下载成果。执行实例退出后，其他实例可接续任务。同一个计划触发时间只创建一次执行任务。[执行节点接管](#跨实例任务接续执行节点退出后继续生成同一份手册)
 
@@ -39,7 +40,7 @@ memoryBot 是 oGMemory 前台内置的长期记忆助手。你可以让它记住
 
 ### memoryBot 启用条件与配置项
 
-在已经可以写入和检索记忆的 oGMemory 部署上操作。管理员先启用角色控制，配置管理凭据，为使用者分配用户 API Key 和可访问的 Agent。
+在已经可以写入和检索记忆的 oGMemory 部署上操作。管理员先启用角色控制，配置管理凭据，为使用者分配用户 API Key；使用者首次进入 memoryBot 时注册本人专用 Agent。
 
 1. 在应用目录安装依赖，运行 `uv sync --extra bot`。
 2. 核对 `ogmem.yaml` 中的配置。下表列出需要合并的字段，保留现有业务配置。
@@ -152,6 +153,8 @@ uv run ogmem bot backup verify -c ./restored.yaml --manifest ./files.json
 
 *在连接设置中输入用户 API Key，连接后进入 memoryBot。*
 
+首次进入时，在 **会话设置** 点 **新建 Agent → 创建 Agent**，确认来源后点 **保存并用于新会话**。ROOT 先选择 **租户** 和 **执行用户**，点 **使用所选用户**；会话归属所选的真实用户。已配置的用户可直接复用专用身份；点 **新建 Agent** 可分别保存另一组 Agent 经验。[完整操作](memorybot-session-identity-guide.md)
+
 多份资料可逐份通过 **资料 → 上传资料 → 选择文件 → 上传并处理** 添加。资料显示 **可用** 后点 **用于对话**。每次选择后会回到对话，继续到 **资料** 选择下一份。发送前核对输入框上方的附件名。
 
 ![资料与成果页面显示三份发布依据及手册稿件，每行有用于对话、下载和处理记录](assets/memorybot/usage/files.png)
@@ -160,12 +163,12 @@ uv run ogmem bot backup verify -c ./restored.yaml --manifest ./files.json
 
 #### 跨会话问答（在新会话中召回发布决策及其依据）
 
-1. 点 **新建会话**，选择已授权 Agent，点右上角 **会话设置**，名称填“青禾发布决策”，记忆范围选 **我的记忆**。发送：“请记住，青禾由林悦负责。周五 10 点先开放 20%，观察 30 分钟，因为要先看付款回调重试。陈默负责灰度。”
-2. 回复出现后展开 **执行过程**，等到 **记忆可用于后续问答**。在会话列表点 **… → 归档会话**，再点 **新建会话**。新会话命名为“青禾发布交接”。
-3. 在新会话只问：“接着青禾上次的决定写一条值班便笺。几点开始、谁看灰度、为什么分批、多久后复核？”核对回答中的 **周五 10:00、陈默、付款回调重试、30 分钟**，再展开 **N 项来源** 阅读对应记录。这样可以区分“当时决定的原因”和事后的推测。
+1. 点 **新建会话**，通过 **会话设置** 核对执行用户、专用 Agent，并选中该用户记忆。点 **保存并用于新会话**，发送：“请记住，青禾由林悦负责。周五 10 点先开放 20%，观察 30 分钟，因为要先看付款回调重试。陈默负责灰度。”创建后在 **重命名会话** 将名称改为“青禾发布决策”。
+2. 回复出现后展开 **执行过程**，等到 **记忆可用于后续问答**。在会话列表点 **… → 归档会话**，再点 **新建会话**，沿用同一专用身份和用户记忆来源。
+3. 在新会话只问：“接着青禾上次的决定写一条值班便笺。几点开始、谁看灰度、为什么分批、多久后复核？”核对回答中的 **周五 10:00、陈默、付款回调重试、30 分钟**，再展开 **N 项来源** 阅读对应记录。在 **重命名会话** 将新会话命名为“青禾发布交接”。
 4. 要查原话，在会话列表将 **最近会话** 切为 **已归档**，搜索“青禾发布决策”，打开原会话。点 **… → 恢复会话** 可继续使用原讨论。
 
-**授权范围检索（区分本人记忆与 Agent 经验）。** 如果所选 Agent 已有一条你获准读取的灰度处置经验，在 **记忆** 页选择 **全部已授权记忆**，用该经验中的特有词查询，查看条目的 Agent 归属。切回 **我的记忆**，用“青禾”查本人决定，查看用户归属。要在问答中同时使用两类背景，新建会话，在首次发送前用 **会话设置 → 记忆范围** 选择 **全部已授权记忆**，问“结合已记录的处置经验，列出这次灰度要观察的事项，并分别注明决定和建议的依据”。
+**选定来源检索（区分本人记忆与 Agent 经验）。** 点 **会话设置**，在 **记忆来源** 中选中本人用户记忆和具有灰度处置经验的已授权 Agent，点 **保存并用于新会话**。问“结合已记录的处置经验，列出这次灰度要观察的事项，并分别注明决定和建议的依据”。在 **记忆** 页选 **会话可读记忆**，用经验中的特有词查询并核对 Agent 归属；切回 **我的记忆**，用“青禾”查询用户归属的决定。在 **会话设置 → 记忆来源** 的 **用户记忆** 组核对当前租户与执行用户。主导航 **记忆** 页的 **users → 当前执行用户 → memories** 对应本人事实、偏好与归档；**agents → 对应 Agent → memories** 对应执行经验。
 
 #### 多资料问答（引用三份资料逐项核对放行条件）
 
@@ -180,7 +183,7 @@ uv run ogmem bot backup verify -c ./restored.yaml --manifest ./files.json
 | 谁需发客服通知 | **待办**。周宁负责发送 | `drill.txt` |
 | 是否触发正式回退条件 | **1.2%** 是周三演练观测值，**2%** 是正式灰度的回退阈值。判断正式灰度是否触发回退，还需当时的实际观测值 | `drill.txt`、`brief.md` |
 
-![对话显示青禾放行核对结果和检索记忆、读取资料、生成回复的执行步骤](assets/memorybot/usage/chat-evidence.png)
+![对话回复、来源及执行过程](assets/memorybot/session-reply.jpg)
 
 *在回复下方展开执行过程，查看本次读取的资料和各步骤状态。*
 
@@ -222,8 +225,6 @@ uv run ogmem bot backup verify -c ./restored.yaml --manifest ./files.json
 
 #### 长期记忆维护（更正联系人、遗忘并重新记住临时约定）
 
-![记忆页面可选择浏览范围、查询晚班交接，并在匹配条目上更正或遗忘](assets/memorybot/usage/memories.png)
-
 *在记忆页选定范围并查询，再从匹配条目右侧进入更正或遗忘。*
 
 | 业务变化 | 前台操作 | 结果核对 |
@@ -254,7 +255,7 @@ uv run ogmem bot backup verify -c ./restored.yaml --manifest ./files.json
 
 ### 3.2 HTTP API 调用
 
-准备好 curl 和 jq，在存放示例资料的目录打开 Bash，设置服务地址和用户 API Key，选取已授权的 Agent。下面两个案例可分别执行。
+准备好 curl 和 jq，在存放示例资料的目录打开 Bash，设置服务地址和用户 API Key，注册或复用该用户的默认专用身份。下面两个案例可分别执行。
 
 ```bash
 set -euo pipefail
@@ -269,14 +270,21 @@ post() {
   curl -fsS "$API$1" -H "$AUTH" -H 'Content-Type: application/json' \
     -H "Idempotency-Key: $RUN_ID-$2" --data-binary "$3"
 }
-AGENT_ID=$(get /agents | jq -er '.data.default_agent_id')
+IDENTITY=$(post /identities identity '{"mode":"default","display_name":"青禾 memoryBot"}' | jq -ec '.data')
+BINDING_ID=$(jq -er '.binding_id' <<<"$IDENTITY")
+for attempt in {1..15}; do
+  [[ $(jq -r '.state' <<<"$IDENTITY") == ready ]] && break
+  sleep 2
+  IDENTITY=$(get "/identities/$BINDING_ID" | jq -ec '.data')
+done
+AGENT_ID=$(jq -er 'select(.state=="ready") | .agent_id' <<<"$IDENTITY")
 AGENT_Q=$(jq -rn --arg id "$AGENT_ID" '$id|@uri')
-SESSION_ID=$(post /sessions session "$(jq -n --arg a "$AGENT_ID" \
-  '{title:"青禾发布",agent_id:$a,scope:{memory_scope:"user",resource_ids:[]}}')" \
+SESSION_ID=$(post /sessions session "$(jq -n --arg b "$BINDING_ID" \
+  '{title:"青禾发布",binding_id:$b}')" \
   | jq -er '.data.session_id')
 ```
 
-会话创建成功返回 `201`。上传和消息提交返回 `202`，任务在后台运行。下面两个函数用于等待结果和上传资料。同一次写操作重试时沿用 `RUN_ID` 与操作名，新操作使用新名称。
+会话复制该专用身份保存的默认范围，首次默认包含用户与专用 Agent 记忆。会话创建成功返回 `201`。上传和消息提交返回 `202`，任务在后台运行。下面两个函数用于等待结果和上传资料。同一次写操作重试时沿用 `RUN_ID` 与操作名，新操作使用新名称。
 
 ```bash
 wait_task() {
@@ -295,7 +303,7 @@ wait_task() {
 }
 upload() {
   local receipt
-  receipt=$(curl -fsS "$API/files?agent_id=$AGENT_Q" -H "$AUTH" \
+  receipt=$(curl -fsS "$API/files?agent_id=$AGENT_Q&binding_id=$BINDING_ID&context_session_id=$SESSION_ID" -H "$AUTH" \
     -H "Idempotency-Key: $RUN_ID-upload-$2" -F "file=@$1") || return 1
   wait_task "$(jq -er '.data.task.task_id' <<<"$receipt")" >/dev/null || return 1
   jq -er '.data.file.file_id' <<<"$receipt"
@@ -354,7 +362,7 @@ export OGMEM_SKILL_PUBLISHER_KEY='<有技能发布权限的 API Key>'
 jq -Rs '{data:.}' SKILL.md | curl -fsS "$ROOT/api/v1/skills?agent_id=$AGENT_Q" \
   -H "Authorization: Bearer $OGMEM_SKILL_PUBLISHER_KEY" \
   -H 'Content-Type: application/json' --data-binary @- | jq '{name,action,version}'
-TEMPLATE=$(get "/templates?agent_id=$AGENT_Q&memory_scope=user&q=release_review&output_format=markdown" \
+TEMPLATE=$(get "/templates?agent_id=$AGENT_Q&binding_id=$BINDING_ID&context_session_id=$SESSION_ID&q=release_review&output_format=markdown" \
   | jq -ec '.data.items[] | select(.id=="release_review")')
 jq '{id,name,input,output,permission_requirements}' <<<"$TEMPLATE"
 ```
@@ -376,15 +384,14 @@ curl -fsS -H "$AUTH" "$API/files/$REVIEW_ID/content" -o release-review.md
 jq -r '.result.citations[] | [.id,.title,.uri,.quote] | @tsv' <<<"$REVIEW"
 ```
 
-**检查结论与引用核对。** 从表中选一个“完成”项，在回显中找到它标注的来源编号。按该条 `uri` 读取原文，对照演练结论、负责人或时限。资料尚缺的检查项应列为“待确认”。下面默认打开第一条引用，也可将 `CITED_URI` 设为其他条目的地址。
+**检查结论与引用核对。** 在表中找到回退演练项，按回显标注的来源编号核对演练结论、负责人或时限。下载对应的 `drill.txt` 原件，与引用原文比对。资料尚缺的检查项应列为“待确认”。
 
 ```bash
-CITED_URI=$(jq -er '.result.citations[0].uri' <<<"$REVIEW")
-curl -fsSG "$API/memories" -H "$AUTH" --data-urlencode "agent_id=$AGENT_ID" \
-  --data-urlencode "uri=$CITED_URI" | jq '.data.items[] | {title,text,source_refs}'
+curl -fsS -H "$AUTH" "$API/files/$DRILL_ID/content" -o drill-original.txt
+cat drill-original.txt
 ```
 
-**模板共享（授权用户从前台或 CLI 调用同一模板）。** 同事用获授权的用户密钥进入同一 Agent，上传自己的三份资料，在 **生成设置** 选择 **发布清单复核**。从 CLI 也可查看并使用同一模板。以下命令沿用上文当前用户已上传的文件编号。
+**模板共享（不同用户调用同一业务模板）。** 管理员向各使用者的专用 Agent 发布同一技能模板。同事用本人用户密钥配置专用身份，上传自己的三份资料，在 **生成设置** 选择 **发布清单复核**。从 CLI 也可查看并使用该模板。以下命令沿用上文当前用户已上传的文件编号。
 
 ```bash
 uv run ogmem bot template list --agent-id "$AGENT_ID" --memory-scope user --query release_review
@@ -404,14 +411,15 @@ uv run ogmem bot chat "$SESSION_ID" '根据清单制作下一班的三项放行�
 
 沿用前台同一用户的 API Key。在 Bash 中设置 `OGMEM_HTTP_BASE_URL` 为服务地址、`OGMEM_BOT_API_KEY` 为用户密钥。下面用 `jq` 取出服务返回的真实编号。
 
-**通过 CLI 创建会话与手册初稿**
+**通过 CLI 接续会话并生成手册初稿**
 
-在案例文件所在目录运行。三份资料全部就绪后提交初稿。如果中途失败，终端会显示需要检查的文件和已就绪数量。
+先在前台配置专用身份及读取范围，发送“请协助整理青禾发布交接”，再将会话命名为“青禾发布交接”。在案例文件所在目录运行以下命令，选择该会话。三份资料全部就绪后提交初稿。如果中途失败，终端会显示需要检查的文件和已就绪数量。
 
 ```bash
 bot() { uv run ogmem bot "$@"; }
-AGENT=$(bot agent list | jq -er '.data.default_agent_id')
-SID=$(bot session create '青禾发布交接' --agent-id "$AGENT" | jq -er '.data.session_id')
+bot session list --query '青禾发布交接' | jq -r '.data.items[] | [.title,.agent_id,.session_id] | @tsv'
+read -rp '选择会话编号：' SID
+AGENT=$(bot session show "$SID" | jq -er '.data.session.agent_id')
 SOURCE_FILES=(brief.md drill.txt checklist.md)
 INPUTS=()
 for name in "${SOURCE_FILES[@]}"; do

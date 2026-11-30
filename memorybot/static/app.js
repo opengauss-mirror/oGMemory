@@ -27,7 +27,7 @@
     tasks: new Map(), drafts: new Map(), progress: new Map(), streams: new Map(),
     attachments: new Map(), historyCursor: null, previewTask: null, sendRequest: null, sessionRequest: null,
     draftTitle: "", draftScope: null, sending: false, pendingSend: null, sessionListRequest: 0,
-    workspaceVersion: 0, connectionVersion: 0, renderScheduled: false, followBottom: true,
+    workspaceVersion: 0, connectionVersion: 0, renderScheduled: false, followBottom: true, workspaceLoading: false, sessionLoading: false, templateUnavailable: false,
   };
   const iconPaths = {
     plus: "M12 5v14M5 12h14", close: "m6 6 12 12M6 18 18 6", up: "M12 19V5m-6 6 6-6 6 6",
@@ -70,16 +70,64 @@
     if (open) $('[data-action="close-sidebar"]', sidebar).focus({preventScroll: true});
     else if (restoreFocus && toggle.getClientRects().length) toggle.focus({preventScroll: true});
   }
+  // Keep completed blocks mounted while the current Markdown block grows.
+  const markdownBlocks = new WeakMap();
+  function patchMarkdownNode(current, incoming) {
+    if (!current || current.nodeType !== incoming.nodeType || current.nodeName !== incoming.nodeName) {
+      if (current) current.replaceWith(incoming);
+      return incoming;
+    }
+    if (current.isEqualNode(incoming)) return current;
+    if (current.nodeType === Node.TEXT_NODE) { current.data = incoming.data; return current; }
+    for (const attribute of [...current.attributes]) if (!incoming.hasAttribute(attribute.name)) current.removeAttribute(attribute.name);
+    for (const attribute of [...incoming.attributes]) if (current.getAttribute(attribute.name) !== attribute.value) current.setAttribute(attribute.name, attribute.value);
+    const before = [...current.childNodes], after = [...incoming.childNodes];
+    for (let index = 0; index < after.length; index += 1) {
+      const child = patchMarkdownNode(before[index], after[index]);
+      if (!before[index]) current.append(child);
+    }
+    for (const child of before.slice(after.length)) child.remove();
+    return current;
+  }
   function renderMarkdown(node, text) {
     if (node.dataset.text === text) return;
     const selection = window.getSelection();
     if (selection && !selection.isCollapsed && node.contains(selection.anchorNode)) return;
     node.dataset.text = text;
     if (!window.marked || !window.DOMPurify) { node.textContent = text; return; }
-    node.innerHTML = DOMPurify.sanitize(marked.parse(text, {gfm: true, breaks: true}), {
-      ALLOWED_TAGS: ["p", "br", "strong", "em", "del", "a", "code", "pre", "blockquote", "h1", "h2", "h3", "h4", "h5", "h6", "ul", "ol", "li", "table", "thead", "tbody", "tr", "th", "td", "hr"],
-      ALLOWED_ATTR: ["href", "title", "class", "start", "align"],
-    });
+    const tokens = marked.lexer(text, {gfm: true, breaks: true});
+    const linkSignature = JSON.stringify(tokens.links), previous = markdownBlocks.get(node) || [];
+    const blocks = [];
+    let preceding = null;
+    for (const token of tokens) {
+      if (token.type === "space") continue;
+      const prior = previous[blocks.length];
+      let nodes;
+      if (prior?.raw === token.raw && prior.linkSignature === linkSignature) nodes = prior.nodes;
+      else {
+        const fragment = document.createElement("template"), blockTokens = [token]; blockTokens.links = tokens.links;
+        fragment.innerHTML = DOMPurify.sanitize(marked.parser(blockTokens, {gfm: true, breaks: true}), {
+          ALLOWED_TAGS: ["p", "br", "strong", "em", "del", "a", "code", "pre", "blockquote", "h1", "h2", "h3", "h4", "h5", "h6", "ul", "ol", "li", "table", "thead", "tbody", "tr", "th", "td", "hr"],
+          ALLOWED_ATTR: ["href", "title", "class", "start", "align"],
+        });
+        decorateMarkdown(fragment.content);
+        const incoming = [...fragment.content.childNodes];
+        nodes = incoming.map((child, index) => patchMarkdownNode(prior?.nodes[index], child));
+        for (const child of prior?.nodes.slice(incoming.length) || []) child.remove();
+      }
+      for (const child of nodes) {
+        const position = preceding ? preceding.nextSibling : node.firstChild;
+        if (position !== child) node.insertBefore(child, position);
+        preceding = child;
+      }
+      blocks.push({raw: token.raw, linkSignature, nodes});
+    }
+    for (const block of previous.slice(blocks.length)) for (const child of block.nodes) child.remove();
+    const retained = new Set(blocks.flatMap(block => block.nodes));
+    for (const child of [...node.childNodes]) if (!retained.has(child)) child.remove();
+    markdownBlocks.set(node, blocks);
+  }
+  function decorateMarkdown(node) {
     for (const link of node.querySelectorAll("a")) {
       try {
         const url = new URL(link.getAttribute("href") || "", location.origin);
@@ -141,6 +189,7 @@
     const result = new Headers();
     if (state.key) result.set("Authorization", `Bearer ${state.key}`);
     if (key) result.set("Idempotency-Key", key);
+    identity.headers(result);
     return result;
   }
   async function decodeError(response) {
@@ -161,6 +210,10 @@
     const form = body instanceof FormData;
     if (body !== undefined && !form) auth.set("Content-Type", "application/json");
     try {
+      const explicitBinding = Boolean(body?.binding_id || /[?&]binding_id=/.test(path));
+      const bindingId = body?.binding_id || state.session?.binding_id || identity.selected();
+      if (bindingId && !/[?&]binding_id=/.test(path) && !/^\/(identities|context)(?:[/?-]|$)/.test(path)) path += (path.includes("?") ? "&" : "?") + "binding_id=" + id(bindingId);
+      if (state.session && !explicitBinding && /^\/(templates|memories|files|memory-actions)(?:[/?]|$)/.test(path)) path += (path.includes("?") ? "&" : "?") + "context_session_id=" + id(state.session.session_id);
       const response = await fetch(API + path, {method, headers: auth, signal: signal || controller.signal,
         body: body === undefined ? undefined : form ? body : JSON.stringify(body), credentials: "same-origin"});
       if (!response.ok) throw await decodeError(response);
@@ -181,7 +234,23 @@
     return params.toString() ? `?${params}` : "";
   }
   const id = value => encodeURIComponent(value);
-  const defaultScope = () => ({memory_scope: "user", resource_ids: []});
+  const defaultScope = () => identity.scope();
+  async function adminApi(path) {
+    const response = await fetch("/api/v1/admin" + path, {headers: headers(), credentials: "same-origin"});
+    if (!response.ok) throw await decodeError(response);
+    const result = await response.json(); return result.data || result;
+  }
+  const identity = window.createBotIdentity({api, adminApi, state, $, el, button, option, dialog, closeDialog, query, requestId,
+    refreshTarget: async () => { stopStreams(); clearWorkspace(true); },
+    changed: async reload => {
+      if (reload === "new") newSession();
+      if (reload) {
+        state.agents = identity.bindings().map(item => ({...item, owner_user_id: item.user_id}));
+        await Promise.all([loadSessions(), loadCollection("templates"), loadCollection("files")]);
+      }
+      updateComposer();
+    },
+  });
 
   function dialog(title, content) {
     state.previewTask = null;
@@ -279,30 +348,35 @@
       if (nextKey !== state.key) clearWorkspace();
       state.key = nextKey;
       sessionStorage.setItem("memorybot.apiKey", state.key);
-      await connect();
       closeDialog();
+      await connect();
       toast("已连接工作空间");
     });
     form.elements.api_key.value = state.key;
     if (state.key) $(".form-actions", form).prepend(button("清除连接", "disconnect"));
   }
   async function connect() {
-    const version = state.workspaceVersion;
-    state.config = await api("/config");
-    const agents = await api("/agents");
-    state.agents = agents.items;
-    state.draftAgentId = agents.default_agent_id || state.agents[0]?.agent_id || "";
-    renderAgentPicker();
-    await loadSessions();
-    await Promise.all([loadCollection("templates"), loadCollection("files")]);
-    if (version !== state.workspaceVersion) return;
-    $("#connection-dot").classList.add("connected");
-    $("#connection-label").textContent = "工作空间已连接";
-    $("#status-banner").hidden = true;
-    if (state.page !== "chat") await loadPage();
-    const selected = sessionStorage.getItem("memorybot.session");
-    if (selected) await openSession(selected);
-    else renderConversation();
+    const version = state.workspaceVersion, connection = state.connectionVersion;
+    state.workspaceLoading = true; updateComposer();
+    try {
+      const hasTarget = await identity.initialize();
+      if (hasTarget) {
+        state.config = await api("/config");
+        state.agents = identity.bindings().map(item => ({...item, owner_user_id: item.user_id}));
+        await Promise.all([loadSessions(), loadCollection("templates"), loadCollection("files")]);
+      }
+      if (version !== state.workspaceVersion) return;
+      $("#connection-dot").classList.add("connected");
+      $("#connection-label").textContent = "工作空间已连接";
+      $("#status-banner").hidden = true;
+      if (hasTarget && state.page !== "chat") await loadPage();
+      const selected = hasTarget && identity.restoredSession();
+      if (selected) await openSession(selected);
+      else renderConversation();
+      if (!hasTarget || !identity.selected()) await identity.configure();
+    } finally {
+      if (connection === state.connectionVersion) { state.workspaceLoading = false; updateComposer(); }
+    }
   }
   function disconnect() {
     stopStreams();
@@ -314,9 +388,10 @@
     closeDialog();
     toast("已清除连接");
   }
-  function clearWorkspace() {
+  function clearWorkspace(keepIdentity = false) {
     state.workspaceVersion += 1;
     state.connectionVersion += 1;
+    if (!keepIdentity) identity.reset();
     sessionStorage.removeItem("memorybot.session");
     state.session = null;
     state.tasks.clear();
@@ -332,9 +407,16 @@
     state.plans = [];
     state.memories = [];
     state.templates = [];
-    state.agents = []; state.draftAgentId = ""; renderAgentPicker();
+    state.agents = []; state.draftAgentId = "";
     state.attachments.clear();
-    state.pendingSend = null; state.sending = false; state.draftTitle = ""; state.draftScope = null;
+    state.pendingSend = null; state.sending = false; state.workspaceLoading = false; state.sessionLoading = false; state.draftTitle = ""; state.draftScope = null;
+    state.templateUnavailable = false;
+    $("#chat-template").value = "";
+    $("#message").value = "";
+    $("#session-search").value = "";
+    $("#memory-query").value = "";
+    $("#clear-memory-query").hidden = true;
+    $("#clear-session-search").hidden = true;
     $("#conversation").replaceChildren();
     renderSessions();
     renderConversation();
@@ -393,70 +475,59 @@
     $("#session-more").hidden = !state.cursors.sessions;
   }
   async function openSession(sessionId, more = false) {
+    if (state.sending) return;
     const sameSession = state.session?.session_id === sessionId;
     const version = more ? state.workspaceVersion : ++state.workspaceVersion;
     const scroll = $("#chat-scroll"), beforeHeight = scroll.scrollHeight, beforeTop = scroll.scrollTop;
-    const result = await api(`/sessions/${id(sessionId)}` + query({limit: 100, history_order: "desc", cursor: more ? state.historyCursor : null}));
-    if (version !== state.workspaceVersion) return;
-    if (!more) {
-      stopStreams(); state.tasks.clear(); state.drafts.clear(); state.progress.clear();
-      state.pendingSend = null; state.sending = false; state.followBottom = true;
-      $("#conversation").replaceChildren();
-      if (!sameSession) { $("#message").value = ""; state.attachments.clear(); resizeComposer(); }
+    if (!more) { stopStreams(); state.sessionLoading = true; updateComposer(); }
+    try {
+      const result = await api(`/sessions/${id(sessionId)}` + query({limit: 100, history_order: "desc", cursor: more ? state.historyCursor : null}));
+      if (version !== state.workspaceVersion) return;
+      if (!more) {
+        state.tasks.clear(); state.drafts.clear(); state.progress.clear();
+        state.pendingSend = null; state.sending = false; state.followBottom = true;
+        $("#conversation").replaceChildren();
+        if (!sameSession) { $("#message").value = ""; state.attachments.clear(); }
+      }
+      state.session = result.session;
+      state.historyCursor = result.next_cursor;
+      identity.sessionPointer(sessionId);
+      for (const task of result.messages) state.tasks.set(task.task_id, task);
+      state.sessionLoading = false;
+      showPage("chat"); setSidebar(false); renderSessions(); renderConversation();
+      if (more) { scroll.scrollTop = beforeTop + scroll.scrollHeight - beforeHeight; state.followBottom = nearBottom(); }
+      else scrollBottom();
+      for (const task of result.messages) if (!settled(task)) watchTask(task);
+      await Promise.all([loadCollection("templates"), identity.refresh()]);
+    } finally {
+      if (version === state.workspaceVersion) { state.sessionLoading = false; updateComposer(); }
     }
-    state.session = result.session;
-    renderAgentPicker();
-    await loadCollection("templates");
-    if (version !== state.workspaceVersion) return;
-    state.historyCursor = result.next_cursor;
-    sessionStorage.setItem("memorybot.session", sessionId);
-    for (const task of result.messages) state.tasks.set(task.task_id, task);
-    if (version !== state.workspaceVersion) return;
-    showPage("chat");
-    setSidebar(false);
-    renderSessions();
-    renderConversation();
-    if (more) { scroll.scrollTop = beforeTop + scroll.scrollHeight - beforeHeight; state.followBottom = nearBottom(); }
-    else scrollBottom();
-    for (const task of result.messages) if (!settled(task)) watchTask(task);
   }
   function newSession() {
-    const agentId = currentAgentId();
     state.workspaceVersion += 1;
     stopStreams(); state.session = null; state.tasks.clear(); state.drafts.clear(); state.progress.clear();
-    state.draftAgentId = state.agents.some(agent => agent.agent_id === agentId) ? agentId : state.agents[0]?.agent_id || "";
-    renderAgentPicker();
+    state.draftAgentId = identity.binding()?.agent_id || "";
+    state.sessionLoading = false;
     state.attachments.clear(); state.pendingSend = null; state.sending = false; state.historyCursor = null;
-    state.sendRequest = null; state.sessionRequest = null; state.draftTitle = ""; state.draftScope = null; state.followBottom = true;
-    sessionStorage.removeItem("memorybot.session");
+    state.sendRequest = null; state.sessionRequest = null; state.draftTitle = ""; state.draftScope = identity.binding()?.default_scope || null; state.followBottom = true;
+    identity.sessionPointer(null);
     $("#message").value = ""; $("#message").style.height = ""; $("#conversation").replaceChildren();
     $("#status-banner").hidden = true; showPage("chat"); renderSessions(); renderConversation(); setSidebar(false);
     state.templates = []; renderCollection("templates");
-    if (state.key) loadCollection("templates").catch(report);
+    if (state.key && identity.hasTarget()) { loadCollection("templates").catch(report); identity.refresh(); }
     $("#message").focus();
   }
   function sessionSettings(sessionId = null) {
     const selected = sessionId ? state.sessions.find(item => item.session_id === sessionId) : state.session;
-    const scope = selected?.scope || state.draftScope || defaultScope();
-    const form = formDialog(selected ? "会话设置" : "新会话设置", '<label class="full">名称<input name="title" maxlength="128" placeholder="默认使用第一条消息"></label><label class="full">记忆范围<select name="memory_scope"><option value="user">我的记忆</option><option value="authorized">全部已授权记忆</option></select></label><label class="full">资料 URI（每行一项）<textarea name="resources" rows="2" placeholder="ctx://…"></textarea></label>', "保存", async (form, key) => {
+    if (!selected) return identity.configure();
+    const form = formDialog("重命名会话", '<label class="full">名称<input name="title" maxlength="128" required></label>', "保存", async (form, key) => {
       const title = form.elements.title.value.trim();
-      if (selected) {
-        if (!title) throw new Error("请填写会话名称");
-        const updated = await api(`/sessions/${id(selected.session_id)}`, {method: "PATCH", key, body: {expected_revision: selected.revision, title}});
-        if (state.session?.session_id === updated.session_id) state.session = updated;
-        await loadSessions();
-      } else {
-        state.draftTitle = title;
-        state.draftScope = {memory_scope: form.elements.memory_scope.value, resource_ids: form.elements.resources.value.split("\n").map(item => item.trim()).filter(Boolean)};
-        await loadCollection("templates");
-      }
-      closeDialog(); showPage(state.page);
+      if (!title) throw new Error("请填写会话名称");
+      const updated = await api(`/sessions/${id(selected.session_id)}`, {method: "PATCH", key, body: {expected_revision: selected.revision, title}});
+      if (state.session?.session_id === updated.session_id) state.session = updated;
+      await loadSessions(); closeDialog(); showPage(state.page);
     });
-    form.elements.title.value = selected?.title || state.draftTitle;
-    form.elements.memory_scope.value = scope.memory_scope;
-    form.elements.resources.value = (scope.resource_ids || []).join("\n");
-    for (const name of ["memory_scope", "resources"]) form.elements[name].disabled = !!selected;
-    if (selected) form.elements.title.required = true;
+    form.elements.title.value = selected.title;
   }
   async function archiveSession(sessionId) {
     const session = state.sessions.find(item => item.session_id === sessionId) || state.session;
@@ -473,7 +544,7 @@
       else nav.removeAttribute("aria-current");
     }
     $("#session-settings").hidden = name !== "chat";
-    $("#agent-picker").hidden = name !== "chat";
+    identity.render();
     $("#page-title").textContent = name === "chat" ? state.session?.title || state.draftTitle || "新会话" : pageTitles[name];
     document.title = `${$("#page-title").textContent} · memoryBot`;
   }
@@ -513,12 +584,15 @@
     turn.append(avatar, answer); card.append(turn); patchTaskNode(card, task); return card;
   }
   function patchTaskNode(card, task) {
-    const draft = state.drafts.get(task.task_id)?.text || "", text = task.result?.text || draft;
     const body = $(".answer-text", card), streaming = !terminal.has(task.state);
+    const draft = state.drafts.get(task.task_id);
+    const text = streaming && draft?.attempt !== undefined ? draft.text : task.result?.text || draft?.text || "";
+    body.setAttribute("aria-label", streaming ? "正在回复" : "回复内容");
     if (text) { body.classList.remove("thinking"); renderMarkdown(body, text); }
     else if (!streaming) { body.classList.remove("thinking"); body.textContent = task.confirmation?.reason || task.error?.message || labels[task.state] || "已结束"; delete body.dataset.text; }
     else if (!body.classList.contains("thinking")) {
       body.replaceChildren(el("span"), el("span"), el("span")); body.classList.add("thinking"); body.setAttribute("aria-label", "正在回复"); delete body.dataset.text;
+      markdownBlocks.delete(body);
     }
     const progress = state.progress.get(task.task_id);
     const pendingMemory = task.pending_memory_confirmations || [];
@@ -534,9 +608,8 @@
       const summary = el("summary");
       summary.append(el("span", "执行过程", "execution-title"), el("span", `${steps.length ? steps.length + " 步 · " : ""}${phase}`, "execution-phase"));
       const path = steps.length > 5 ? [steps[0].label, steps[1].label, "…", steps.at(-2).label, latest.label] : steps.map(step => step.label);
-      if (path.length) summary.append(el("span", path.join(" → "), "execution-path"));
       const memoryLabel = pendingMemory.length ? "记忆待核对" : task.memory_status === "pending" ? "记忆整理中" : labels[task.memory_status] || task.memory_status;
-      if (task.memory_status && task.memory_status !== "not_requested") summary.append(el("span", memoryLabel, "execution-memory"));
+      if (pendingMemory.length) summary.append(el("span", memoryLabel, "execution-memory"));
       const list = el("ol", null, "execution-steps");
       for (const step of steps) {
         const item = el("li", null, "execution-step"); item.dataset.stepId = step.step_id; item.dataset.state = step.state;
@@ -562,6 +635,10 @@
         list.append(item);
       }
       const info = el("div", null, "task-detail-content");
+      if (path.length) info.append(el("p", path.join(" → "), "execution-path"));
+      if (task.memory_status && task.memory_status !== "not_requested" && !pendingMemory.length) {
+        info.append(el("p", memoryLabel, "execution-memory"));
+      }
       if (task.error) info.append(el("p", task.error.message, "step-result"));
       if (task.confirmation) {
         info.append(button("核对结果", "confirm-task", task.task_id), button("停止任务", "cancel-confirmation", task.task_id));
@@ -643,7 +720,7 @@
         item.append(link);
       } else if (citation.file_id) item.append(button("下载来源", "download", citation.file_id, "subtle"));
       else if (citation.task_id) item.append(button("查看来源任务", "open-task", citation.task_id, "subtle"));
-      else item.append(button("查看记忆来源", "source-memory", citation.uri, "subtle"));
+      else item.append(button("查看来源", "source-memory", citation.uri, "subtle"));
       section.append(item);
     }
     return section;
@@ -654,22 +731,44 @@
   function updateComposer() {
     const active = activeTask();
     $("#stop-button").hidden = !active; $("#stop-button").disabled = Boolean(active?.cancel_requested);
-    $("#send-button").hidden = Boolean(active); $("#send-button").disabled = state.sending || !currentAgentId() || !($("#message").value.trim() || state.attachments.size || $("#chat-template").value);
-    $("#chat-agent").disabled = Boolean(state.session) || state.sending;
+    $("#send-button").hidden = Boolean(active);
+    $("#send-button").disabled = state.sending || !identity.ready() || state.templateUnavailable || !($("#message").value.trim() || state.attachments.size || $("#chat-template").value);
+    identity.render();
+    if (active) $("#composer-reason").hidden = true;
+    else if (state.templateUnavailable) {
+      $("#composer-reason").textContent = "所选模板当前不可用，请重新选择模板或自由对话。";
+      $("#composer-reason").hidden = false;
+    }
     $("#composer-mode").textContent = $("#chat-template").value ? $("#chat-template").selectedOptions[0]?.textContent || "" : "";
   }
-  function currentAgentId() { return state.session?.agent_id || state.draftAgentId; }
+  function currentAgentId() { return identity.currentAgent(); }
   function populateAgents(select, selected) {
     select.replaceChildren();
     for (const agent of state.agents) option(select, agent.agent_id, agent.agent_id, agent.agent_id === selected);
     if (selected && !state.agents.some(agent => agent.agent_id === selected)) option(select, selected, selected, true);
     if (!select.options.length) option(select, "", "暂无可用 Agent");
   }
-  function renderAgentPicker() { populateAgents($("#chat-agent"), currentAgentId()); $("#chat-agent").disabled = Boolean(state.session) || state.sending; }
+  function renderAgentPicker() { identity.render(); }
   function resizeComposer() { const input = $("#message"); input.style.height = "auto"; input.style.height = `${Math.min(200, Math.max(44, input.scrollHeight))}px`; updateComposer(); }
-  function scheduleRender() {
+  const pendingReplyRenders = new Set();
+  let fullConversationRender = false;
+  function scheduleRender(taskId) {
+    if (taskId) pendingReplyRenders.add(taskId); else fullConversationRender = true;
     if (state.renderScheduled) return;
-    state.renderScheduled = true; requestAnimationFrame(() => { state.renderScheduled = false; renderConversation(); });
+    state.renderScheduled = true;
+    requestAnimationFrame(() => {
+      state.renderScheduled = false;
+      if (fullConversationRender) renderConversation();
+      else {
+        for (const card of $("#conversation").children) {
+          const task = state.tasks.get(card.dataset.taskId);
+          if (task && pendingReplyRenders.has(card.dataset.taskId)) patchTaskNode(card, task);
+        }
+        renderPreview();
+        if (state.followBottom) scrollBottom(); else $("#jump-latest").hidden = nearBottom();
+      }
+      pendingReplyRenders.clear(); fullConversationRender = false;
+    });
   }
   document.addEventListener("selectionchange", () => { if (window.getSelection()?.isCollapsed) scheduleRender(); });
   function renderConversation() {
@@ -773,7 +872,7 @@
       });
     }
     if (type === "task.completed" || type === "task.updated") await getTask(taskId);
-    scheduleRender();
+    scheduleRender(type === "answer.delta" || type === "answer.reset" ? taskId : undefined);
     return event;
   }
   async function watchTask(task) {
@@ -855,7 +954,8 @@
         if (!currentAgentId()) { state.templates = []; renderCollection(name); return; }
         params.agent_id = currentAgentId();
         const scope = state.session?.scope || state.draftScope || defaultScope();
-        params.memory_scope = scope.memory_scope; params.resource_uri = scope.resource_ids || [];
+        params.memory_scope = scope.memory_scope; params.memory_owner = scope.memory_owners || []; params.resource_uri = scope.resource_ids || [];
+        params.knowledge_base_id = scope.knowledge_base_ids || [];
       }
       state.collectionParams[name] = params;
     }
@@ -890,7 +990,10 @@
   }
   function renderCollection(name) {
     if (name === "templates") {
-      populateTemplates($("#chat-template"), $("#chat-template").value);
+      const selectedTemplate = $("#chat-template").value;
+      populateTemplates($("#chat-template"), selectedTemplate);
+      state.templateUnavailable = Boolean(selectedTemplate && !state.templates.some(item => item.id === selectedTemplate));
+      if (state.templateUnavailable) option($("#chat-template"), selectedTemplate, "原模板（当前不可用）", true);
       populateFormats($("#chat-format"), $("#chat-template").value, $("#chat-format").value);
       updateTemplateDescription(); return;
     }
@@ -931,7 +1034,7 @@
         card.append(el("p", item.text, "card-text"), el("p", formatTime(item.updated_at), "meta"));
         if (item.source_refs?.length) card.append(citationNode(item.source_refs.map(ref => ({...ref, title: ref.file_id ? `资料 ${ref.file_id}` : "记忆来源", uri: ref.uri || ref.file_id || ref.task_id}))));
         const actions = el("div", null, "actions");
-        actions.append(button("更正", "correct-memory", item.uri));
+        if (item.can_correct !== false) actions.append(button("更正", "correct-memory", item.uri));
         if (item.can_forget === true) actions.append(button("遗忘", "forget-memory", item.uri, "subtle danger"));
         card.append(actions);
       }
@@ -957,7 +1060,7 @@
       ? '<label class="full">网页地址<input name="url" type="url" required placeholder="https://…"></label>'
       : '<label class="full">选择文件<input name="file" type="file" accept=".txt,.md,.csv,text/plain,text/markdown,text/csv" required></label><p class="form-help full">支持 TXT、Markdown、CSV，每份最大 50 MiB。处理完成后可用于问答。</p>', isUrl ? "收录" : "上传并处理", async (form, key) => {
       let body;
-      const scope = defaultScope();
+      const scope = state.session?.scope || defaultScope();
       if (isUrl) body = {source_kind: "url", source_url: form.elements.url.value, scope};
       else {
         const file = form.elements.file.files[0];
@@ -970,6 +1073,7 @@
       if (result.task) { updateTask(result.task); watchTask(result.task); }
       toast("资料已接收，正在处理");
     });
+    identity.operationSummary(form);
   }
   async function download(fileId) {
     const file = state.files.find(item => item.file_id === fileId) || await api(`/files/${id(fileId)}`);
@@ -1006,7 +1110,7 @@
     const availableFiles = new Map(state.files.filter(item => item.state === "ready").map(file => [file.file_id, file]));
     for (const file of selectedFiles) availableFiles.set(file.file_id, file);
     let planTemplates = [];
-    const form = formDialog(plan ? "编辑计划" : "新建计划", '<label class="full">计划名称<input name="name" required maxlength="128" placeholder="例如：周五工作周报"></label><label class="full">归属会话<select name="session_id" required></select></label><label class="full" data-plan-agent>新会话 Agent<select name="agent_id"></select></label><label class="full">任务内容<textarea name="text" placeholder="到点需要完成什么？"></textarea></label><label>执行模板<select name="template_id"></select></label><label>成果格式<select name="output_format"><option value="markdown">Markdown</option><option value="csv">CSV</option></select></label><label class="full">引用资料（可多选）<select name="file_ids" multiple size="3"></select></label><label>执行频率<select name="rule_type"><option value="once">一次提醒</option><option value="weekly">每周</option><option value="interval">固定间隔</option></select></label><label>时区<input name="timezone" required></label><label class="full" data-rule="once">一次时间（本机时区）<input name="at" type="datetime-local"></label><label class="full" data-rule="interval" hidden>间隔秒数<input name="interval_seconds" type="number" min="60" max="31536000" value="3600"></label><div class="full" data-rule="weekly" hidden><p class="form-help">星期</p><div class="weekdays"></div><label class="form-field">当地时间<input name="local_time" type="time" value="09:00"></label></div><p class="form-help full">执行结果会显示在所选会话，可在会话中继续追问。</p>', plan ? "保存修改" : "创建计划", async (form, key) => {
+    const form = formDialog(plan ? "编辑计划" : "新建计划", '<label class="full">计划名称<input name="name" required maxlength="128" placeholder="例如：周五工作周报"></label><label class="full">归属会话<select name="session_id" required></select></label><label class="full" data-plan-agent>新会话专用身份<select name="binding_id"></select></label><label class="full">任务内容<textarea name="text" placeholder="到点需要完成什么？"></textarea></label><label>执行模板<select name="template_id"></select></label><label>成果格式<select name="output_format"><option value="markdown">Markdown</option><option value="csv">CSV</option></select></label><label class="full">引用资料（可多选）<select name="file_ids" multiple size="3"></select></label><label>执行频率<select name="rule_type"><option value="once">一次提醒</option><option value="weekly">每周</option><option value="interval">固定间隔</option></select></label><label>时区<input name="timezone" required></label><label class="full" data-rule="once">一次时间（本机时区）<input name="at" type="datetime-local"></label><label class="full" data-rule="interval" hidden>间隔秒数<input name="interval_seconds" type="number" min="60" max="31536000" value="3600"></label><div class="full" data-rule="weekly" hidden><p class="form-help">星期</p><div class="weekdays"></div><label class="form-field">当地时间<input name="local_time" type="time" value="09:00"></label></div><p class="form-help full">执行结果会显示在所选会话，可在会话中继续追问。</p>', plan ? "保存修改" : "创建计划", async (form, key) => {
       const fields = form.elements;
       const taskInput = {
         text: fields.text.value, file_ids: [...fields.file_ids.selectedOptions].map(item => item.value),
@@ -1039,7 +1143,7 @@
       if (!templateUnavailable) body.task_input = taskInput;
       if (plan) { body.action = "update"; body.expected_revision = plan.revision; }
       else if (fields.session_id.value === "new") {
-        const session = await api("/sessions", {method: "POST", key: key + "-session", body: {title: fields.name.value.trim(), scope: defaultScope(), agent_id: fields.agent_id.value}});
+        const session = await api("/sessions", {method: "POST", key: key + "-session", body: {title: fields.name.value.trim(), binding_id: fields.binding_id.value, scope: identity.bindings().find(item => item.binding_id === fields.binding_id.value)?.default_scope || defaultScope()}});
         body.session_id = session.session_id;
       } else body.session_id = fields.session_id.value;
       await api(plan ? `/schedules/${id(plan.schedule_id)}` : "/schedules", {method: plan ? "PATCH" : "POST", body, key});
@@ -1074,7 +1178,20 @@
         } finally { loadMore.disabled = false; }
       });
     }
-    populateAgents(fields.agent_id, currentAgentId());
+    const planIdentity = el("div", null, "identity-operation-summary full");
+    const planSummary = el("p"); planSummary.setAttribute("role", "status");
+    const configurePlan = button("配置专用身份与读取范围", "", undefined, "subtle");
+    planIdentity.append(planSummary, configurePlan); fields.binding_id.closest("label").after(planIdentity);
+    function populatePlanIdentities() {
+      const selected = fields.binding_id.value || identity.selected(); fields.binding_id.replaceChildren();
+      for (const item of identity.bindings()) option(fields.binding_id, item.binding_id, `${item.display_name || item.agent_id}${item.is_default ? " · 默认" : ""} · ${item.agent_id}`, item.binding_id === selected);
+    }
+    populatePlanIdentities();
+    const planTarget = identity.targetKey();
+    configurePlan.addEventListener("click", () => identity.configure({forPlan: true, onClose: () => {
+      if (planTarget !== identity.targetKey()) { planDialog().catch(report); return; }
+      populatePlanIdentities(); dialog(plan ? "编辑计划" : "新建计划", form); refreshPlanTemplates();
+    }}).catch(report));
     const save = $("button[type=submit]", form);
     const templateFeedback = el("div", null, "full");
     const templateError = el("p", "模板加载失败。", "form-error");
@@ -1092,13 +1209,18 @@
       templateFeedback.hidden = true;
       $("[data-plan-agent]", form).hidden = fields.session_id.value !== "new";
       const session = sessions.get(fields.session_id.value);
-      const agentId = session?.agent_id || fields.agent_id.value;
-      const scope = session?.scope || defaultScope();
+      const planBinding = identity.bindings().find(item => item.binding_id === fields.binding_id.value);
+      const agentId = session?.agent_id || planBinding?.agent_id;
+      const scope = session?.scope || planBinding?.default_scope || defaultScope();
+      configurePlan.hidden = fields.session_id.value !== "new";
+      const selectedIdentity = identity.bindings().find(item => item.agent_id === agentId);
+      planSummary.textContent = `${selectedIdentity?.display_name || "会话助手"} · ${scope.memory_owners?.length || 0} 个记忆来源 · ${scope.knowledge_base_ids?.length || 0} 个知识库`;
+      if (!agentId) { templateError.textContent = "请配置已就绪的专用身份。"; templateFeedback.hidden = false; return; }
       const selected = fields.template_id.value || plan?.task_input?.template_id;
       const templates = []; let cursor = null;
       try {
         do {
-          const page = await api("/templates" + query({agent_id: agentId, memory_scope: scope.memory_scope, resource_uri: scope.resource_ids || [], limit: 100, cursor}));
+          const page = await api("/templates" + query({context_session_id: session?.session_id, binding_id: session ? session.binding_id : planBinding?.binding_id, agent_id: agentId, memory_scope: scope.memory_scope, resource_uri: scope.resource_ids || [], memory_owner: scope.memory_owners || [], knowledge_base_id: scope.knowledge_base_ids || [], limit: 100, cursor}));
           if (request !== planTemplatesRequest) return;
           templates.push(...page.items); cursor = page.next_cursor;
         } while (cursor);
@@ -1128,7 +1250,7 @@
       }
     }
     retryTemplates.addEventListener("click", refreshPlanTemplates);
-    fields.agent_id.addEventListener("change", refreshPlanTemplates);
+    fields.binding_id.addEventListener("change", refreshPlanTemplates);
     fields.session_id.addEventListener("change", refreshPlanTemplates);
     fields.template_id.addEventListener("change", updatePlanFormats);
     for (const file of availableFiles.values()) option(fields.file_ids, file.file_id, file.name, plan?.task_input?.file_ids?.includes(file.file_id));
@@ -1193,6 +1315,7 @@
       closeDialog(); updateTask(result.task); await openTask(result.task.task_id);
       toast("记忆操作已接收");
     });
+    identity.operationSummary(form);
     if (memory && action === "correct") form.elements.text.value = memory.text;
     if (uri && action === "forget") form.prepend(el("code", uri, "form-help full"));
   }
@@ -1200,23 +1323,25 @@
     event.preventDefault();
     if (state.sending || activeTask()) return;
     if (!state.key) { connectDialog(); return; }
-    if (!currentAgentId()) { report(new Error("请先选择已授权 Agent")); return; }
+    if (!identity.ready() || state.templateUnavailable) { report(new Error(state.templateUnavailable ? "请选择可用模板。" : identity.reason())); return; }
     const submittedText = $("#message").value;
     const submittedAttachments = new Map(state.attachments);
     const input = {text: submittedText.trim(), file_ids: [...submittedAttachments.keys()], template_id: $("#chat-template").value || null, output_format: $("#chat-format").value};
     if (!input.text && !input.file_ids.length && !input.template_id) return;
     const version = state.workspaceVersion;
     state.sending = true; state.followBottom = true;
+    await identity.refresh();
+    if (!identity.ready()) { state.sending = false; updateComposer(); report(new Error(identity.reason())); return; }
     state.pendingSend = {task_id: "pending", state: "queued", kind: "chat", input, created_at: new Date().toISOString()}; renderConversation();
     try {
       if (!state.session) {
         const title = state.draftTitle || (input.text || "资料处理").slice(0, 32);
-        const body = {title, scope: state.draftScope || defaultScope(), agent_id: currentAgentId()};
+        const body = {title, scope: state.draftScope || defaultScope(), binding_id: identity.selected()};
         const fingerprint = JSON.stringify(body);
         if (state.sessionRequest?.fingerprint !== fingerprint) state.sessionRequest = {fingerprint, key: requestId()};
         const session = await api("/sessions", {method: "POST", key: state.sessionRequest.key, body});
         if (version !== state.workspaceVersion) return;
-        state.sessionRequest = null; state.session = session; sessionStorage.setItem("memorybot.session", session.session_id);
+        state.sessionRequest = null; state.session = session; identity.sessionPointer(session.session_id);
         renderAgentPicker();
       }
       const fingerprint = JSON.stringify({session: state.session.session_id, input});
@@ -1260,6 +1385,7 @@
     if (name === "copy-answer") return copyText(state.tasks.get(value)?.result?.text || state.drafts.get(value)?.text);
     if (name === "new-session") return newSession();
     if (!state.key) return connectDialog();
+    if (name === "configure-identity") return identity.configure();
     if (name === "session-settings") return sessionSettings();
     if (name === "rename-session") return sessionSettings(value);
     if (name === "archive-session") return archiveSession(value);
@@ -1275,8 +1401,8 @@
     if (name === "upload") return uploadDialog();
     if (name === "add-url") return uploadDialog(true);
     if (name === "download") return download(value);
-    if (name === "attach") { const file = state.files.find(item => item.file_id === value); state.attachments.set(value, file.name); showPage("chat"); renderAttachments(); updateComposer(); toast("资料已加入下一条消息"); return; }
-    if (name === "remove-attachment") { state.attachments.delete(value); renderAttachments(); updateComposer(); return; }
+    if (name === "attach") { const file = state.files.find(item => item.file_id === value); state.attachments.set(value, file.name); showPage("chat"); renderAttachments(); identity.queue(); updateComposer(); toast("资料已加入下一条消息"); return; }
+    if (name === "remove-attachment") { state.attachments.delete(value); renderAttachments(); identity.queue(); updateComposer(); return; }
     if (name === "open-task") return openTask(value);
     if (name === "refresh-task") return getTask(value);
     if (name === "cancel-task") { const task = await api(`/tasks/${id(value)}/cancel`, {method: "POST", body: {}}); updateTask(task); watchTask(task); return; }
@@ -1301,11 +1427,19 @@
     if (name === "correct-memory") return memoryDialog("correct", value);
     if (name === "forget-memory") return memoryDialog("forget", value);
     if (name === "source-memory") {
-      const result = await api("/memories" + query({uri: value, limit: 100}));
-      const content = el("div");
-      for (const memory of result.items) { content.append(el("h3", memory.title || "来源记忆"), el("p", memory.text, "answer-text"), el("p", memory.uri, "meta")); }
-      if (!result.items.length) content.append(el("p", "当前授权范围内的来源内容已更新，请刷新记忆列表。", "form-help"));
-      dialog("原始来源", content); return;
+      const content = el("div"), status = el("p", "正在读取来源…", "form-help");
+      status.setAttribute("role", "status"); content.setAttribute("aria-busy", "true");
+      content.append(status); dialog("来源内容", content);
+      try {
+        const result = await api("/memories" + query({uri: value, limit: 100}));
+        if (!content.isConnected) return;
+        content.replaceChildren();
+        for (const source of result.items) content.append(el("h3", source.title || "来源"), el("p", source.text, "answer-text"), el("p", source.uri, "meta"));
+        if (!result.items.length) content.append(el("p", "来源内容已更新，请重新检索。", "form-help"));
+      } catch (failure) {
+        if (content.isConnected) content.replaceChildren(el("p", failure.message, "form-error"), button("重试", "source-memory", value, "secondary"));
+      } finally { content.removeAttribute("aria-busy"); }
+      return;
     }
   }
 
@@ -1323,14 +1457,10 @@
   $("#memory-search").addEventListener("submit", event => { event.preventDefault(); loadCollection("memories").catch(report); });
   $("#memory-scope").addEventListener("change", () => loadCollection("memories").catch(report));
   $("#chat-template").addEventListener("change", () => {
-    populateFormats($("#chat-format"), $("#chat-template").value); updateTemplateDescription();
+    state.templateUnavailable = false; populateFormats($("#chat-format"), $("#chat-template").value); updateTemplateDescription(); identity.queue();
   });
-  $("#chat-agent").addEventListener("change", () => {
-    state.draftAgentId = $("#chat-agent").value; state.sessionRequest = null;
-    state.templates = []; renderCollection("templates"); updateComposer();
-    loadCollection("templates").catch(report);
-  });
-  $("#message").addEventListener("input", resizeComposer);
+  $("#message").addEventListener("input", () => { resizeComposer(); identity.queue(); });
+  $("#chat-format").addEventListener("change", () => identity.queue());
   $("#chat-scroll").addEventListener("scroll", () => { state.followBottom = nearBottom(); $("#jump-latest").hidden = state.followBottom; }, {passive: true});
   let searchTimer;
   let searchComposing = false;

@@ -9,7 +9,10 @@ from urllib.parse import urlsplit
 
 from psycopg2 import sql
 
+from memorybot.authorization import generation, request_authorization, validate_task_authorization
+from memorybot.knowledge_sources import read_template_source
 from memorybot.models import BotError, ChatInput, Scope, digest, jsonable, new_id, public
+from memorybot.read_scope import with_attached_resources
 from memorybot.scheduling import as_utc, next_run
 from memorybot.store import TERMINAL
 
@@ -30,6 +33,9 @@ class BotService:
         self.gateway = gateway
         if recover_memory_write := getattr(gateway, "recover_memory_write", None):
             self.store.recover_memory_write = recover_memory_write
+        from memorybot.identities import BotIdentityService
+
+        self.identities = BotIdentityService(store, memory_service, validate_scope=self.validate_scope)
 
     def authenticate(self, headers, *, agent_id="memorybot", session_id="memorybot"):
         auth = self.memory.get_auth_service()
@@ -48,6 +54,7 @@ class BotService:
         )
 
     def resolve_task_context(self, task):
+        validate_task_authorization(self.memory, task)
         account, user = task["account_id"], task["user_id"]
         record = next(
             (
@@ -70,11 +77,17 @@ class BotService:
         )
         if (ctx.account_id, ctx.user_id) != (account, user):
             raise BotError("PERMISSION_DENIED", "任务用户归属已变化", 403)
+        if authz.get("binding_id"):
+            self.memory.get_tenant_admin_service().get_memorybot_agent(
+                ctx, ctx.agent_id, authz["binding_operation_id"]
+            )
         return ctx
 
     def snapshot(self, ctx, *, session=None, task_id=None, scope=None, tool_ids=None):
-        scope = scope or (session or {}).get("scope", Scope().model_dump())
-        return {
+        grant = request_authorization.get() or {}
+        if scope is None:
+            scope = (session or {}).get("scope") or grant.get("scope") or Scope().model_dump(exclude_none=True)
+        authorization = {
             "agent_id": (session or {}).get("agent_id", ctx.agent_id),
             "memory_session_id": (session or {}).get("session_id", task_id),
             "session_generation": (session or {}).get("session_generation", 1),
@@ -83,10 +96,50 @@ class BotService:
             "config_revision": 1,
             "credential_ref": f"user:{ctx.account_id}:{ctx.user_id}",
         }
+        authorization.update({key: grant[key] for key in ("actor", "actor_ref", "target_user_created_at") if key in grant})
+        binding_id = session.get("binding_id") if session is not None else grant.get("binding_id")
+        if binding_id:
+            authorization.update(
+                binding_id=binding_id,
+                binding_operation_id=(session or {}).get("_binding_operation_id") or grant.get("binding_operation_id"),
+                identity_revision=(session or {}).get("_identity_revision") or grant.get("identity_revision"),
+                scope=scope,
+            )
+        return authorization
 
     def validate_scope(self, ctx, scope):
+        from memorybot.read_scope import validate_scope
+
+        scope = validate_scope(ctx, scope)
+        if scope.get("knowledge_base_ids"):
+            self.gateway.validate_knowledge_bases(ctx, scope)
         for uri in scope.get("resource_ids", []):
-            self.gateway.read_memory(ctx, uri)
+            self.gateway.read_memory(ctx, uri, scope=scope)
+        return scope
+
+    def input_scope(self, ctx, scope, files):
+        scope = self.validate_scope(ctx, scope)
+        effective = with_attached_resources(scope, files)
+        # Attachment chunks are internal references, separate from the public selection limit.
+        for uri in set(effective["resource_ids"]) - set(scope["resource_ids"]):
+            self.gateway.read_memory(ctx, uri, scope=effective)
+        return effective
+
+    def session_binding(self, ctx, tx, session):
+        if not session.get("binding_id"):
+            return None
+        binding = self.require(tx, "bot_identity", {"binding_id": session["binding_id"]})
+        expected = (request_authorization.get() or {}).get("target_user_created_at")
+        if expected and generation(binding["user_created_at"]) != expected:
+            raise BotError("PERMISSION_DENIED", "专用身份的用户归属已变化", 403)
+        if binding["state"] != "ready" or binding["agent_id"] != session["agent_id"]:
+            raise BotError("IDENTITY_SETUP_REQUIRED", "请先完成专用身份配置", 409)
+        self.memory.get_tenant_admin_service().get_memorybot_agent(
+            ctx, binding["agent_id"], binding["operation_id"]
+        )
+        session["_binding_operation_id"] = binding["operation_id"]
+        session["_identity_revision"] = binding["revision"]
+        return binding
 
     def require(self, tx, table, identity, *, lock=False):
         row = tx.get(table, identity, for_update=lock)
@@ -188,9 +241,20 @@ class BotService:
             raise BotError("CAPACITY_LIMIT", "任务队列已满", 429, {"retry_after_seconds": 5})
 
     def create_session(self, ctx, tx, data):
+        data = dict(data)
+        if data.get("binding_id"):
+            binding = self.require(tx, "bot_identity", {"binding_id": data["binding_id"]})
+            data["agent_id"] = binding["agent_id"]
+            data["scope"] = data.get("scope") if data.get("scope") is not None else binding["default_scope"]
+            if data["scope"].get("memory_owners") is None:
+                data["scope"] = {**data["scope"], "memory_owners": binding["default_scope"]["memory_owners"]}
+            self.session_binding(ctx, tx, dict(data))
+        else:
+            data["agent_id"] = data.get("agent_id") or "memorybot"
+            data["scope"] = data.get("scope") or Scope().model_dump(exclude_none=True)
         session_id = new_id("s")
         ctx = self._agent_context(ctx, data["agent_id"], session_id)
-        self.validate_scope(ctx, data["scope"])
+        data["scope"] = self.validate_scope(ctx, data["scope"])
         row = tx.insert(
             "bot_session",
             {
@@ -223,24 +287,25 @@ class BotService:
 
     def prepare_input(self, ctx, tx, session, data):
         data = ChatInput.model_validate(data).model_dump(mode="json")
+        self.session_binding(ctx, tx, session)
         ctx = self._agent_context(ctx, session["agent_id"], session["session_id"])
-        self.validate_scope(ctx, session["scope"])
-        documents = []
+        files = []
         for file_id in data["file_ids"]:
             item = self.require(tx, "bot_file", {"file_id": file_id}, lock=True)
             if item["state"] != "ready":
                 raise BotError("FILE_NOT_READY", "资料正在处理", 409, {"file_id": file_id})
             self.validate_scope(ctx, item["scope"])
-            documents.append({"mime_type": parsed_mime_type(item)})
+            files.append(item)
+        scope = self.input_scope(ctx, session["scope"], files)
         if data["template_id"]:
             self.templates(ctx).validate(
                 data["template_id"],
                 data["text"],
-                documents,
+                [{"mime_type": parsed_mime_type(item)} for item in files],
                 data["output_format"],
                 ctx=ctx,
-                scope=session["scope"],
-                resource_reader=lambda uri: self.gateway.read_memory(ctx, uri),
+                scope=scope,
+                resource_reader=lambda uri: read_template_source(self.gateway, ctx, scope, uri),
             )
         data["delivery"]["target_id"] = session["session_id"]
         return data, ctx
@@ -526,8 +591,12 @@ class BotService:
             return 200, public("schedule", updated)
         next_item = {**item, **changed}
         session = self.require(tx, "bot_session", {"session_id": item["session_id"]}, lock=True)
-        if "task_input" in changed:
-            changed["task_input"], ctx = self.prepare_input(ctx, tx, session, changed["task_input"])
+        if action in {"update", "resume"}:
+            changed["task_input"], ctx = self.prepare_input(ctx, tx, session, next_item["task_input"])
+            changed["accepted_authz"] = self.snapshot(
+                ctx, session=session,
+                tool_ids=[changed["task_input"]["template_id"]] if changed["task_input"]["template_id"] else [],
+            )
         next_state = {"pause": "paused", "resume": "active", "cancel": "cancelled"}.get(
             action, item["state"]
         )
@@ -553,6 +622,16 @@ class BotService:
         )
 
     def memory_action(self, ctx, tx, data, request_id):
+        from memorybot.read_scope import authorize_write
+
+        grant = request_authorization.get() or {}
+        scope = grant.get("scope") if grant.get("binding_id") else None
+
+        def read(uri):
+            return self.gateway.read_memory(ctx, uri, scope=scope) if scope is not None else self.gateway.read_memory(ctx, uri)
+
+        if data.get("memory_uri"):
+            authorize_write(ctx, data["memory_uri"], binding_id=grant.get("binding_id"))
         self.check_capacity(tx, ctx.user_id)
         if data.get("memory_uri") and data["action"] == "remember":
             forgotten = tx.get(
@@ -561,9 +640,9 @@ class BotService:
                 for_update=True,
             )
             if forgotten is None:
-                self.gateway.read_memory(ctx, data["memory_uri"])
+                read(data["memory_uri"])
         elif data.get("memory_uri"):
-            memory = self.gateway.read_memory(ctx, data["memory_uri"])
+            memory = read(data["memory_uri"])
             if not data["source_refs"]:
                 data = {**data, "source_refs": memory.get("source_refs", [])[:100]}
         for ref in data["source_refs"]:
@@ -572,7 +651,7 @@ class BotService:
             elif ref.get("task_id"):
                 self.require(tx, "bot_task", {"task_id": ref["task_id"]})
             else:
-                self.gateway.read_memory(ctx, ref["uri"])
+                read(ref["uri"])
         task_id = new_id("t")
         task = self.store.create_task(
             tx,
@@ -612,5 +691,5 @@ class BotService:
 
     def template_list(self, ctx, scope=None):
         return self.templates(ctx).visible(
-            ctx, scope, resource_reader=lambda uri: self.gateway.read_memory(ctx, uri)
+            ctx, scope, resource_reader=lambda uri: read_template_source(self.gateway, ctx, scope, uri)
         )

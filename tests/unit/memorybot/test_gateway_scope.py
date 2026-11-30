@@ -10,7 +10,10 @@ from memorybot.templates import TemplateRegistry
 
 
 def test_template_materials_follow_memory_and_resource_scopes():
-    ctx = SimpleNamespace(user_space_name=lambda: "user:reader")
+    ctx = RequestContext(
+        "a", "reader", "writer", "session", "trace",
+        visible_owner_spaces=("user:reader", "agent:writer"),
+    )
     scope = {
         "memory_scope": "authorized",
         "memory_owners": ["user:reader"],
@@ -39,7 +42,7 @@ def test_template_materials_follow_memory_and_resource_scopes():
 
 
 def test_template_resource_owner_scope_accepts_selected_user_document():
-    ctx = SimpleNamespace(user_space_name=lambda: "user:reader")
+    ctx = RequestContext("a", "reader", "writer", "session", "trace")
     scope = {"memory_scope": "user", "resource_owners": ["user:reader"], "resource_uris": []}
     value = {
         "uri": "ctx://a/users/reader/memories/documents/guide",
@@ -50,7 +53,10 @@ def test_template_resource_owner_scope_accepts_selected_user_document():
 
 
 def test_public_scope_combines_user_memory_with_selected_shared_resource():
-    ctx = SimpleNamespace(user_space_name=lambda: "user:reader")
+    ctx = RequestContext(
+        "a", "reader", "writer", "session", "trace",
+        visible_owner_spaces=("user:reader", "agent:writer"),
+    )
     selected = "ctx://a/agents/writer/resources/checklist"
     scope = Scope(resource_ids=[selected]).model_dump()
     rows = [
@@ -132,7 +138,7 @@ def test_empty_query_lists_existing_profile_nodes(fields):
     gateway = object.__new__(MemoryGateway)
     gateway.service = SimpleNamespace(_get_context_fs=lambda: fs)
 
-    def read(_, uri):
+    def read(_, uri, scope=None):
         if uri not in stored:
             raise NodeNotFoundError(uri)
         return {"uri": uri, "owner_space": "user:reader", "context_type": "MEMORY"}

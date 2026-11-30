@@ -10,7 +10,9 @@ import re
 from decimal import Context, Decimal, Inexact, InvalidOperation
 
 from core.errors import AccessDeniedError, NodeBrokenError, NodeNotFoundError
+from memorybot.knowledge_sources import document_id
 from memorybot.models import BotError
+from memorybot.read_scope import memory_owners, native_owner_spaces, node_uri
 from retrieval.owner_scope import canonical_owner_space
 
 _READ_TOOLS = frozenset({"search_memory", "read_memory"})
@@ -176,13 +178,7 @@ class TemplateRegistry:
     def execution_scope(template, ctx, scope=None):
         """Intersect declared action ranges with native grants and the session range."""
         own = ctx.user_space_name()
-        owners = {
-            canonical_owner_space(value)
-            for value in (
-                ctx.visible_owner_spaces
-                or (own, *([ctx.agent_space_name()] if ctx.agent_id else []))
-            )
-        }
+        owners = set(native_owner_spaces(ctx))
         effective = dict(
             scope if scope is not None else {"memory_scope": "authorized", "resource_ids": []}
         )
@@ -191,13 +187,9 @@ class TemplateRegistry:
             grouped.setdefault(requirement["action"], set()).add(requirement["scope"])
 
         def selected_owners(action):
-            available = owners
-            if (
-                action == "memory.read"
-                and scope is not None
-                and scope.get("memory_scope", "user") == "user"
-            ):
-                available = owners & {own}
+            available = (
+                set(memory_owners(ctx, effective)) if action == "memory.read" else owners
+            )
             allowed = set()
             for required in grouped.get(action, ()):
                 if required == "authorized":
@@ -211,11 +203,18 @@ class TemplateRegistry:
         effective["memory_owners"] = selected_owners("memory.read")
         effective["resource_owners"] = selected_owners("resource.read")
         effective["resource_uris"] = sorted(
-            required
+            node_uri(required)
             for required in grouped.get("resource.read", ())
             if required.startswith(f"ctx://{ctx.account_id}/")
-            and (scope is None or required in scope.get("resource_ids", []))
+            and (
+                scope is None
+                or node_uri(required) in {node_uri(uri) for uri in scope.get("resource_ids", [])}
+                or (scope.get("knowledge_base_ids") and document_id(ctx, required) is not None)
+            )
         )
+        if ("knowledge_base_ids" in effective and own not in effective["resource_owners"]
+                and not any(document_id(ctx, uri) is not None for uri in effective["resource_uris"])):
+            effective["knowledge_base_ids"] = []
         tools = set(template.get("tools", [])) & _READ_TOOLS
         if "tool.execute" in grouped:
             tools &= grouped["tool.execute"]
@@ -266,7 +265,10 @@ class TemplateRegistry:
             grouped.setdefault(requirement["action"], set()).add(requirement["scope"])
         for action, required in grouped.items():
             if action == "memory.read":
-                require(effective["memory_owners"], "模板记忆范围需要当前身份和会话授权")
+                allowed = effective["memory_owners"]
+                if scope is not None and scope.get("memory_owners") is not None:
+                    allowed = TemplateRegistry.execution_scope(template, ctx)["memory_owners"]
+                require(allowed, "模板记忆范围需要当前身份和会话授权")
             elif action == "resource.read":
                 readable = bool(effective["resource_owners"])
                 for uri in effective["resource_uris"]:
@@ -309,7 +311,7 @@ class TemplateRegistry:
             self.authorize(template, ctx, scope, resource_reader)
         spec = template["input"]
         if not spec["file_min"] <= len(documents) <= spec["file_max"]:
-            raise ValueError("资料数量超出模板范围")
+            raise ValueError(f"资料数量超出模板范围（需要{spec['file_min']}至{spec['file_max']}份，当前{len(documents)}份）")
         if spec["text_required"] and not text.strip():
             raise ValueError("模板需要文字要求")
         if output_format not in template["output"]["formats"]:

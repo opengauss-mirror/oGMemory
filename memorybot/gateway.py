@@ -11,6 +11,14 @@ from types import SimpleNamespace
 from core.errors import NodeNotFoundError
 from core.models import ContextNode, OutboxEvent, Role
 from memorybot.models import BotError
+from memorybot.read_scope import (
+    authorize_read,
+    authorize_write,
+    in_scope,
+    memory_owners,
+    scoped_context,
+    write_context,
+)
 from retrieval.owner_scope import expand_owner_space_aliases
 
 
@@ -75,6 +83,17 @@ class MemoryGateway:
     def context(self, task):
         return self.context_resolver(task)
 
+    def knowledge_sources(self):
+        from memorybot.knowledge_sources import KnowledgeSources
+
+        if getattr(self, "_knowledge_sources", None) is None:
+            self._knowledge_sources = KnowledgeSources(self.service)
+        return self._knowledge_sources
+
+    def validate_knowledge_bases(self, ctx, scope):
+        if scope.get("knowledge_base_ids"):
+            self.knowledge_sources().validate(ctx, scope)
+
     def templates(self, ctx):
         from memorybot.templates import TemplateRegistry
 
@@ -132,13 +151,23 @@ class MemoryGateway:
             "owner_space": node.owner_space,
         }
 
-    def read_memory(self, ctx, uri):
-        return self._read_memory(ctx, uri, self.fs._get_connection, self.fs._return_connection)
+    def read_memory(self, ctx, uri, scope=None):
+        from memorybot.knowledge_sources import document_id
 
-    def _read_memory(self, ctx, uri, get_connection, return_connection):
+        if document_id(ctx, uri) is not None:
+            return self.knowledge_sources().read(ctx, scope, uri)
+        authorize_read(ctx, scope, uri)
+        return self._read_memory(
+            ctx, uri, self.fs._get_connection, self.fs._return_connection, scope=scope
+        )
+
+    def _read_memory(self, ctx, uri, get_connection, return_connection, *, scope=None):
         from fs.sql_adapter.pool import PoolAdapterMixin
 
         value = self._value(self.fs.read_node(_node_uri(uri), ctx))
+        authorize_read(
+            ctx, scope, uri, owner_space=value["owner_space"], context_type=value["context_type"]
+        )
         conn = get_connection()
         try:
             PoolAdapterMixin.bind_tenant(conn, ctx.account_id)
@@ -179,8 +208,13 @@ class MemoryGateway:
 
     def list_memories(self, ctx, q="", scope=None):
         scope = scope or {}
+        if not memory_owners(ctx, scope):
+            return []
+        read_ctx = scoped_context(ctx, scope)
         if q:
-            hits = self.service.get_read_api().search_memory(q, ctx, top_k=30).hits
+            hits = self.service.get_read_api().search_memory(
+                q, read_ctx, top_k=30, context_type="MEMORY", _include_message_evidence=False
+            ).hits
             uris = list(dict.fromkeys(_node_uri(hit.uri) for hit in hits))
         else:
             fs = self.service._get_context_fs()
@@ -189,20 +223,24 @@ class MemoryGateway:
             for directory in directories:
                 if directory.endswith("/profile"):
                     uris.append(directory)
-                uris.extend(fs.list_children(directory, ctx))
+                uris.extend(fs.list_children(directory, read_ctx))
         return self._read_memory_values(ctx, scope, uris)
 
     @staticmethod
     def _memory_directories(fs, ctx, scope):
-        roots = [f"ctx://{ctx.account_id}/users/{ctx.user_id}/memories/"]
-        owners = [ctx.user_space_name()]
-        if scope.get("memory_scope") == "authorized":
-            for space in ctx.visible_owner_spaces:
-                if space.startswith("agent:"):
-                    roots.append(f"ctx://{ctx.account_id}/agents/{space[6:]}/memories/")
-                    owners.append(space)
+        owners = memory_owners(ctx, scope)
+        if not owners:
+            return [], []
+        roots = [
+            f"ctx://{ctx.account_id}/{kind}s/{owner_id}/memories/"
+            for kind, owner_id in (owner.split(":", 1) for owner in owners)
+        ]
         prefixes = tuple(roots)
-        directories = [uri for uri in fs.count_memory_children(ctx) if uri.startswith(prefixes)]
+        directories = [
+            uri
+            for uri in fs.count_memory_children(scoped_context(ctx, scope))
+            if uri.startswith(prefixes)
+        ]
         return directories, owners
 
     def list_memory_page(self, ctx, q, scope, hidden, *, limit, offset):
@@ -245,8 +283,13 @@ class MemoryGateway:
         values = []
         for uri in uris:
             try:
-                value = self.read_memory(ctx, uri)
+                authorize_read(ctx, scope, uri)
+                value = self.read_memory(ctx, uri, scope)
             except NodeNotFoundError:
+                continue
+            except BotError as exc:
+                if exc.code != "PERMISSION_DENIED":
+                    raise
                 continue
             if self.in_scope(value, ctx, scope):
                 values.append(value)
@@ -254,28 +297,12 @@ class MemoryGateway:
 
     @staticmethod
     def in_scope(value, ctx, scope):
-        from retrieval.owner_scope import canonical_owner_space
-
-        owner = canonical_owner_space(value["owner_space"])
-        if value.get("context_type", "MEMORY") == "RESOURCE":
-            uri = _node_uri(value["uri"])
-            selected = scope.get("resource_ids")
-            if selected is not None and all(uri != _node_uri(item) for item in selected):
-                return False
-            owners, uris = scope.get("resource_owners"), scope.get("resource_uris")
-            if owners is not None or uris is not None:
-                return owner in (owners or ()) or any(uri == _node_uri(item) for item in uris or ())
-            return selected is not None
-        if scope.get("memory_scope", "user") == "user" and owner != ctx.user_space_name():
-            return False
-        if scope.get("memory_owners") is not None:
-            return owner in scope["memory_owners"]
-        return True
+        return in_scope(value, ctx, scope)
 
     def retrieve(self, task, messages, scope, excluded):
         ctx = self.context(task)
         query = task["input"].get("text") or "工作进展"
-        raw = self.service.compose(
+        raw = {"messages": messages} if scope.get("memory_owners") is not None else self.service.compose(
             {
                 "_ctx": ctx,
                 "sessionId": ctx.session_id,
@@ -286,11 +313,18 @@ class MemoryGateway:
             }
         )
         values = self.list_memories(ctx, query, scope)
+        if scope.get("knowledge_base_ids"):
+            values.extend(self.knowledge_sources().search(ctx, scope, query))
         seen = {_node_uri(item["uri"]) for item in values}
         for uri in scope.get("resource_ids", []):
             if _node_uri(uri) in seen:
                 continue
-            value = self.read_memory(ctx, uri)
+            try:
+                value = self.read_memory(ctx, uri, scope)
+            except BotError as exc:
+                if exc.code != "PERMISSION_DENIED":
+                    raise
+                continue
             if self.in_scope(value, ctx, scope):
                 values.append(value)
                 seen.add(_node_uri(value["uri"]))
@@ -356,8 +390,10 @@ class MemoryGateway:
         ctx = self.context(task)
         if name == "search_memory":
             values = self.list_memories(ctx, str(arguments.get("query", "")), scope)
+            if scope.get("knowledge_base_ids"):
+                values.extend(self.knowledge_sources().search(ctx, scope, str(arguments.get("query", ""))))
         elif name == "read_memory":
-            value = self.read_memory(ctx, str(arguments["uri"]))
+            value = self.read_memory(ctx, str(arguments["uri"]), scope)
             values = [value] if self.in_scope(value, ctx, scope) else []
         else:
             raise ValueError("工具尚未发布")
@@ -371,7 +407,9 @@ class MemoryGateway:
         }
 
     def capture(self, task, messages, operation_id, *, timeout=900):
-        ctx = self.context(task)
+        ctx = write_context(
+            self.context(task), binding_id=task.get("accepted_authz", {}).get("binding_id")
+        )
         response = self.service.after_turn(
             {
                 "_ctx": ctx,
@@ -435,7 +473,9 @@ class MemoryGateway:
         return self.capture(task, frozen["messages"], operation_id)
 
     def prepare_target(self, task, uri):
-        return self.read_memory(self.context(task), uri)
+        ctx = self.context(task)
+        authorize_write(ctx, uri, binding_id=task.get("accepted_authz", {}).get("binding_id"))
+        return self.read_memory(ctx, uri)
 
     def _correct_agent(self, node, ctx, frozen, operation_id, task, write_source):
         from commit.agent_memory import AgentMemoryPolicy
@@ -621,6 +661,7 @@ class MemoryGateway:
         ctx = self.context(task)
         fs = self.fs
         uri = frozen["memory_uri"]
+        authorize_write(ctx, uri, binding_id=task.get("accepted_authz", {}).get("binding_id"))
         with tx.connection.cursor() as cur:
             cur.execute(
                 "SELECT version FROM context_nodes WHERE account_id=%s AND uri=%s FOR UPDATE",
@@ -720,6 +761,11 @@ class MemoryGateway:
         from psycopg2.extras import Json
 
         ctx = self.context(task)
+        authorize_write(
+            ctx,
+            self._source_uri(ctx.account_id, ctx.user_id, file["file_id"], chunk_index),
+            binding_id=task.get("accepted_authz", {}).get("binding_id"),
+        )
         fs = self.service._get_context_fs()
         receipts = []
         with tx.connection.cursor() as cur:
@@ -882,7 +928,7 @@ READ_TOOLS = [
     },
     {
         "name": "search_memory",
-        "description": "搜索当前授权记忆与资料",
+        "description": "搜索当前会话可读记忆与已选知识库资料",
         "input_schema": {
             "type": "object",
             "properties": {"query": {"type": "string"}},
@@ -891,7 +937,7 @@ READ_TOOLS = [
     },
     {
         "name": "read_memory",
-        "description": "读取授权来源原文",
+        "description": "读取当前会话可读的记忆或已选知识库资料原文",
         "input_schema": {
             "type": "object",
             "properties": {"uri": {"type": "string"}},

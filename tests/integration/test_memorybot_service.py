@@ -13,7 +13,7 @@ from memorybot.config import BotConfig
 from memorybot.models import ChatInput, MemoryAction, ScheduleCreate, SessionCreate
 from memorybot.service import BotService
 from memorybot.store import BotStore, new_id
-from server.auth import ResolvedIdentity
+from server.auth import AuthService, ResolvedIdentity
 
 pytestmark = pytest.mark.integration
 
@@ -25,17 +25,23 @@ class IdentityProvider:
     def get_auth_service(self):
         return SimpleNamespace(
             role_control_active=lambda: True,
-            resolve_identity=lambda headers: ResolvedIdentity(
-                role=Role.MEMBER, account_id=self.account_id, user_id=self.user_id
+            _extract_api_key=AuthService._extract_api_key,
+            resolve_identity=lambda headers, **kwargs: ResolvedIdentity(
+                role=Role.MEMBER, account_id=self.account_id, user_id=self.user_id,
+                registered_user=True, user_created_at="2026-11-28T00:00:00+00:00",
             ),
         )
 
     def get_key_manager(self):
         return SimpleNamespace(
             get_users=lambda account: [
-                {"user_id": self.user_id, "key": "integration-user-key", "status": "active"}
+                {"user_id": self.user_id, "key": "integration-user-key", "status": "active",
+                 "created_at": "2026-11-28T00:00:00+00:00", "role": "user"}
             ]
         )
+
+    def get_tenant_admin_service(self):
+        return SimpleNamespace(require_active_account=lambda *args, **kwargs: None)
 
     def build_context(self, payload, *, identity):
         return RequestContext(
@@ -49,7 +55,7 @@ class IdentityProvider:
 
 
 class MemoryGateway:
-    def read_memory(self, ctx, uri):
+    def read_memory(self, ctx, uri, scope=None):
         return {
             "uri": uri,
             "content": "Current progress",
