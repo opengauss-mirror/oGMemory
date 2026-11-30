@@ -185,9 +185,12 @@ class ContextReader:
                 for (uri, unit_key), read_uri in read_uris.items():
                     try:
                         node = nodes[read_uri]
-                        if isinstance(node, _READ_ERRORS):
+                        if self.uses_dreaming and isinstance(node, NodeNotFoundError):
+                            results[uri, unit_key] = self.read_authorized(uri, ctx, unit_key=unit_key)
+                        elif (isinstance(node, _READ_ERRORS)
+                              or (self.uses_dreaming and isinstance(node, Exception))):
                             raise node
-                        if isinstance(node, Exception):
+                        elif isinstance(node, Exception):
                             logger.warning("[ContextReader] read_node failed for %s: %s", uri, node)
                             results[uri, unit_key] = RetrievedBlock(uri=uri, level_hit="L2")
                         else:
@@ -196,9 +199,10 @@ class ContextReader:
                         results[uri, unit_key] = exc
                 return results
 
+        read = self.read_authorized if self.uses_dreaming else self.read
         for uri, unit_key in requests:
             try:
-                results[uri, unit_key] = self.read(uri, ctx, unit_key=unit_key)
+                results[uri, unit_key] = read(uri, ctx, unit_key=unit_key)
             except Exception as exc:
                 results[uri, unit_key] = exc
         return results

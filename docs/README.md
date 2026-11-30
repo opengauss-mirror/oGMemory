@@ -49,6 +49,7 @@
 - [目录摘要流程](/docs/architecture/directory-summarizer-flow.md)
 - [节点处理流程](/docs/architecture/node-processing.md)
 - [异步索引设计](/docs/architecture/async-indexing.md)
+- [Dreaming 设计](/docs/architecture/dreaming.md)：证据评分、节点整理、有效事实投影及召回复用。
 - [记忆导入导出设计](/docs/architecture/memory-migration.md)
 
 ## 开发与测试
