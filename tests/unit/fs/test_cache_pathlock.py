@@ -127,11 +127,37 @@ def test_invalid_timeouts_never_reach_authority(lease_stack, timeout):
     backend.execute.assert_not_called()
 
 
-def test_pending_lease_renews_before_recovery_finishes(lease_stack):
+@pytest.fixture
+def advance_pending_renewal(monkeypatch):
+    from fs.agfs_adapter import pathlock, pathlock_renewal
+
+    clock = SimpleNamespace(now=100.0)
+    fake_time = SimpleNamespace(monotonic=lambda: clock.now)
+    scheduler = pathlock_renewal._Renewals()
+    monkeypatch.setattr(pathlock, "time", fake_time)
+    monkeypatch.setattr(pathlock_renewal, "time", fake_time)
+    monkeypatch.setattr(pathlock_renewal, "renewals", scheduler)
+
+    def advance(backend):
+        # Called by recovery after acquire has registered the pending owner.
+        # Advance to its first due time without consuming its valid lease.
+        with scheduler.condition:
+            item, = (entry for entry in scheduler.entries.values() if entry.backend is backend)
+            clock.now = item.due
+            assert clock.now < item.expires
+            scheduler.condition.notify_all()
+        return item
+
+    yield advance
+    for worker in list(scheduler.workers.values()):
+        worker.join(5)
+    assert not scheduler.entries and not scheduler.workers and not scheduler.inflight
+
+
+def test_pending_lease_renews_before_recovery_finishes(lease_stack, advance_pending_renewal):
     from threading import Event
 
     backend, fs, ctx = lease_stack
-    backend.lease_ms = 30
     renewed = Event()
     execute = backend.execute.side_effect
 
@@ -142,18 +168,23 @@ def test_pending_lease_renews_before_recovery_finishes(lease_stack):
         return execute(op, *args)
 
     backend.execute.side_effect = operation
-    fs._mkdir_p.side_effect = lambda _: renewed.wait(2) or pytest.fail("pending never renewed")
+    def wait_for_renewal(_):
+        item = advance_pending_renewal(backend)
+        assert renewed.wait(5)
+        assert item.idle.wait(5)
+        assert not item.lost.is_set()
+
+    fs._mkdir_p.side_effect = wait_for_renewal
     with backend.acquire(fs, "uri", ctx, 0):
         pass
     operations = [call.args[0] for call in backend.execute.call_args_list]
     assert operations.index("refresh") < operations.index("activate")
 
 
-def test_recovery_renewal_failure_never_activates(lease_stack):
+def test_recovery_renewal_failure_never_activates(lease_stack, advance_pending_renewal):
     from threading import Event
 
     backend, fs, ctx = lease_stack
-    backend.lease_ms = 30
     failed = Event()
     execute = backend.execute.side_effect
 
@@ -165,11 +196,9 @@ def test_recovery_renewal_failure_never_activates(lease_stack):
 
     backend.execute.side_effect = operation
     def wait_for_lost(_):
-        from fs.agfs_adapter.pathlock_renewal import renewals
-
-        with renewals.condition:
-            lost = next(item.lost for item in renewals.entries.values() if item.backend is backend)
-        assert failed.wait(2) and lost.wait(2)
+        item = advance_pending_renewal(backend)
+        assert failed.wait(5) and item.lost.wait(5)
+        assert item.idle.wait(5)
 
     fs._mkdir_p.side_effect = wait_for_lost
     with pytest.raises(RuntimeError, match="lost"):

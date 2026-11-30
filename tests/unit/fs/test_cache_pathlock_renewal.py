@@ -169,7 +169,7 @@ def test_slow_authority_does_not_hold_up_other_authorities():
     assert not any(item.lost.is_set() for item in entries)
 
 
-def test_removal_waits_for_inflight_batch_before_client_can_close():
+def test_removal_waits_for_inflight_batch_before_client_can_close(renewal_clock, monkeypatch):
     from concurrent.futures import ThreadPoolExecutor
 
     scheduler = _Renewals()
@@ -177,7 +177,7 @@ def test_removal_waits_for_inflight_batch_before_client_can_close():
 
     def refresh(scope, leases, **kwargs):
         entered.set()
-        assert finish.wait(3)
+        assert finish.wait(10)
         return ["acquired"]
 
     backend = SimpleNamespace(client=SimpleNamespace(api_base="http://inflight"),
@@ -185,21 +185,25 @@ def test_removal_waits_for_inflight_batch_before_client_can_close():
     with scheduler.condition:
         item = scheduler.add(backend, "acme", "/local/accounts/acme/node", "a" * 32, Event())
         item.due = 0
-    assert entered.wait(2)
+    assert entered.wait(5)
 
-    def remove():
+    wait = item.idle.wait
+
+    def observed_wait(timeout=None):
         removing.set()
-        scheduler.remove(item)
+        return wait(timeout)
 
+    monkeypatch.setattr(item.idle, "wait", observed_wait)
     try:
         with ThreadPoolExecutor(max_workers=1) as pool:
-            task = pool.submit(remove)
+            task = pool.submit(scheduler.remove, item)
             try:
-                assert removing.wait(2)
+                assert removing.wait(5)
+                assert not finish.is_set() and not item.idle.is_set()
                 assert not task.done()
             finally:
                 finish.set()
-            task.result(2)
+            task.result(timeout=5)
     finally:
         finish.set()
         scheduler.remove(item)

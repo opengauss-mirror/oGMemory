@@ -315,12 +315,16 @@ def test_outbox_nonblocking_claim_and_projection(stack, transport):
         from concurrent.futures import ThreadPoolExecutor
 
         def competing_claim():
-            with other.claim_processing_event(deepcopy(event), node.uri, "second") as acquired:
-                return acquired
+            try:
+                with other.claim_processing_event(deepcopy(event), node.uri, "second") as acquired:
+                    return acquired
+            except TimeoutError:
+                return "lock_conflict"
 
         with ThreadPoolExecutor(max_workers=1) as pool:
-            with pytest.raises(TimeoutError):
-                pool.submit(competing_claim).result(5)
+            # Future.result's own TimeoutError must fail the test, rather than
+            # masquerading as the business call's nonblocking lock conflict.
+            assert pool.submit(competing_claim).result(timeout=5) == "lock_conflict"
     index = InMemoryVectorIndex(dimension=16)
     worker = OutboxWorker(index, MockEmbedder(16), fs=fs)
     stats = worker.run_once(store, [ctx.account_id], "first", [(event.uri, event)])
