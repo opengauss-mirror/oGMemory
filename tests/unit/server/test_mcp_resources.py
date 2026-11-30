@@ -215,6 +215,16 @@ def test_code_toolset_status_suppresses_generic_write_and_delete_flags():
     assert payload["toolsets"]["code_edit"] is True
 
 
+def test_search_edit_status_reports_code_edit_without_separate_flag():
+    service = _FakeService(OgMemConfig(mcp_default_toolset="search-edit"), [])
+
+    payload = render_resource(service, "ogmemory://status", _ctx())
+
+    assert payload["toolsets"]["write"] is False
+    assert payload["toolsets"]["delete"] is False
+    assert payload["toolsets"]["code_edit"] is True
+
+
 def test_types_resource_exposes_public_memory_types_without_internal_types():
     service = _FakeService(OgMemConfig(mcp_enable_write_tools=True), [])
 

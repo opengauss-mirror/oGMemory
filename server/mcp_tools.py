@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import re
+import threading
 import time
+from collections import OrderedDict
 from collections.abc import Mapping
 from typing import Any, Protocol
 from urllib.parse import quote, unquote
@@ -24,7 +27,7 @@ from server.mcp_resources import (
     external_to_internal_uri_candidates,
     internal_to_external_uri,
     iter_internal_uri_candidates,
-    mcp_search_only,
+    mcp_search_edit,
     parse_ogmemory_uri,
     public_type_from_internal,
     read_case_node,
@@ -124,6 +127,17 @@ _CODE_RENDERED_LOCATOR_QUALIFIERS = re.compile(
 _SAFE_ROOT_SLUG = re.compile(r"[A-Za-z0-9._-]+")
 _URI_OR_DRIVE_PREFIX = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*:")
 _CODE_EXCERPT_CLIPPED_MARKER = "\n... [excerpt clipped] ..."
+# Per-MCP-session memory of hits already rendered in full (path, lines and an
+# excerpt digest only; no source text).  Bounded so idle sessions age out.
+_SEEN_HITS_MAX_SESSIONS = 256
+_SEEN_HITS_MAX_PER_SESSION = 2048
+_SEEN_HITS: OrderedDict[tuple[str, str], set[tuple[str, str]]] = OrderedDict()
+_SEEN_HITS_LOCK = threading.Lock()
+# Edit results stay one line; only non-visible index states add a note.
+_SEARCH_EDIT_REFRESH_NOTES = {
+    "accepted": "applied; index refresh pending, searches may show old source until it completes",
+    "failed": "applied; index refresh failed, searches may show old source; do not repeat this edit",
+}
 
 
 class SkillCatalogService(Protocol):
@@ -634,6 +648,7 @@ def search_code(
     query: str,
     scope: Mapping[str, Any] | None = None,
     budget: Mapping[str, Any] | None = None,
+    include_seen: bool = False,
     session_id: str | None = None,
     agent_id: str | None = None,
     transport_headers: dict[str, Any] | None = None,
@@ -675,12 +690,19 @@ def search_code(
         ),
         operation="code search",
     )
+    # search-edit shows workspace-relative paths; its edit tool takes
+    # those paths directly, so no caller needs root-qualified edit_target.
+    compact = mcp_search_edit(service._cfg)
     return _render_code_search_result(
         result,
         query=normalized_query,
         max_chars=_configured_max_response_chars(service),
-        # search-only never registers the edit facade, so no caller needs edit_target.
-        compact=mcp_search_only(service._cfg),
+        compact=compact,
+        include_seen=include_seen,
+        seen_hits=(
+            _seen_hits_for_session(getattr(ctx, "account_id", ""), transport_headers)
+            if compact else None
+        ),
     )
 
 
@@ -1263,6 +1285,90 @@ def edit_file(
         ),
         operation="code file edit",
     )
+
+
+def workspace_edit_path_is_safe(path: object) -> bool:
+    """Return whether a path is acceptable to edit_workspace_file, without I/O."""
+
+    return bool(_safe_code_path(path))
+
+
+def workspace_edit_root_is_safe(root: object) -> bool:
+    """Return whether an optional root slug is acceptable to edit_workspace_file."""
+
+    return root is None or (
+        isinstance(root, str) and _SAFE_ROOT_SLUG.fullmatch(root) is not None and root not in {".", ".."}
+    )
+
+
+def edit_workspace_file(
+    service: Any,
+    *,
+    path: str,
+    old_string: str,
+    new_string: str,
+    replace_all: bool = False,
+    root: str | None = None,
+    session_id: str | None = None,
+    agent_id: str | None = None,
+    transport_headers: dict[str, Any] | None = None,
+    allow_stdio_env_auth: bool = True,
+    resolved_identity: Any | None = None,
+) -> str:
+    """Edit a file by the workspace-relative path and root that search-edit hits display.
+
+    Without ``root`` the edit resolves against the request's only registered
+    workspace; with several workspaces the hit's root selects one.
+    """
+
+    if not isinstance(replace_all, bool):
+        raise ValueError("replace_all must be a boolean")
+    file_path = _safe_code_path(path)
+    if not file_path:
+        raise ValueError("path must be a workspace-relative file path")
+    if not workspace_edit_root_is_safe(root):
+        raise ValueError("root must be a workspace root slug")
+    _validate_request_size(
+        service,
+        {
+            "path": path,
+            "root": root,
+            "old_string": old_string,
+            "new_string": new_string,
+            "replace_all": replace_all,
+            "session_id": session_id,
+            "agent_id": agent_id,
+        },
+    )
+    ctx = build_mcp_context(
+        service,
+        {"session_id": session_id, "agent_id": agent_id},
+        transport_headers=transport_headers,
+        allow_stdio_env_auth=allow_stdio_env_auth,
+        resolved_identity=resolved_identity,
+    )
+    result = _public_result_mapping(
+        service.edit_code_file(
+            {
+                "file_path": file_path,
+                "old_string": old_string,
+                "new_string": new_string,
+                "replace_all": replace_all,
+                "root_slug": root,
+                "_ctx": ctx,
+            }
+        ),
+        operation="code file edit",
+    )
+    edited = _safe_code_path(result.get("relative_path")) or file_path
+    count = result.get("occurrences")
+    count = count if type(count) is int and count > 0 else 1
+    if result.get("edit_state") == "unchanged":
+        return f"unchanged {edited}: new_string matches the current text"
+    text = f"edited {edited}: {count} replacement{'s' if count != 1 else ''}"
+    # The change is on disk either way; say when searches may still show old source.
+    refresh = _SEARCH_EDIT_REFRESH_NOTES.get(str(result.get("refresh_state") or ""))
+    return f"{text} ({refresh})" if refresh else text
 
 
 def read_memory(
@@ -1913,6 +2019,33 @@ def _code_search_retry_hint(result: Mapping[str, Any]) -> str:
     return hint
 
 
+def _seen_hit_key(locator: str, excerpt: str) -> tuple[str, str]:
+    """Identify a rendered hit by its locator header and exact excerpt text."""
+
+    digest = hashlib.sha256(excerpt.encode("utf-8", "surrogatepass")).hexdigest()
+    return locator.partition("\n# related_files:")[0], digest
+
+
+def _seen_hits_for_session(account_id: object, transport_headers: Mapping[str, Any] | None) -> set | None:
+    """Return the bounded seen-hit set for one MCP HTTP session, if identifiable."""
+
+    session_id = next(
+        (str(v) for k, v in (transport_headers or {}).items() if str(k).lower() == "mcp-session-id"),
+        "",
+    ).strip()
+    if not session_id or len(session_id) > 256:
+        return None
+    key = (str(account_id or ""), session_id)
+    with _SEEN_HITS_LOCK:
+        seen = _SEEN_HITS.pop(key, None)
+        if seen is None or len(seen) >= _SEEN_HITS_MAX_PER_SESSION:
+            seen = set()
+        _SEEN_HITS[key] = seen
+        while len(_SEEN_HITS) > _SEEN_HITS_MAX_SESSIONS:
+            _SEEN_HITS.popitem(last=False)
+        return seen
+
+
 def _workspace_relative_code_path(locator: str) -> str:
     """Strip the root slug so the path matches native file tools and scope.paths."""
 
@@ -1930,7 +2063,11 @@ def _compact_code_hit_prefix(index: int, locator: str, note: str, repeated_signa
         path = json.loads(first.removeprefix("edit_target: "))["locator"]
     except (ValueError, TypeError, KeyError):
         path = first
-    parts = [f"# hit {index}: {_workspace_relative_code_path(str(path))}"]
+    try:
+        root, relative = _parse_code_edit_locator(str(path))
+        parts = [f"# hit {index}: {relative}", f"root={root}"]
+    except ValueError:
+        parts = [f"# hit {index}: {path}"]
     drop = repeated_signature.strip()
     for line in rest.splitlines():
         if line.startswith("# related_files: "):
@@ -1959,13 +2096,17 @@ def _render_code_search_result(
     query: str,
     max_chars: int,
     compact: bool = False,
+    include_seen: bool = False,
+    seen_hits: set[tuple[str, str]] | None = None,
 ) -> str:
     """Project one bounded, deduplicated Agent-facing code-search result.
 
     ``compact`` renders each hit header on one line with a workspace-relative
-    path.  It is meant for search-only surfaces, where no edit facade consumes
+    path.  It is meant for search-edit surfaces, where no edit facade consumes
     root-qualified ``edit_target`` locators and every repeated header line is
-    re-read by the Agent on all later turns.
+    re-read by the Agent on all later turns.  ``seen_hits`` is the caller's
+    per-session record; hits already rendered with identical text collapse to
+    a one-line "shown earlier" header.
     """
 
     status = str(result.get("status") or "error").strip().lower()
@@ -1993,6 +2134,10 @@ def _render_code_search_result(
     selected: list[str] = []
     used = len(reserved_header)
     for index, (locator, excerpt, coverage, repeated_signature) in enumerate(blocks, start=1):
+        # The key includes the excerpt itself, so a file changed since the
+        # earlier result (by any tool) is shown in full again.
+        seen_key = _seen_hit_key(locator, excerpt) if compact and seen_hits is not None else None
+
         def prefix_for(locator, coverage):
             note = "# coverage: " + json.dumps(coverage, separators=(",", ":")) + "\n" if coverage else ""
             if (coverage.get("truncated") is False and coverage.get("read_lines") == []
@@ -2003,8 +2148,18 @@ def _render_code_search_result(
             if compact:
                 return _compact_code_hit_prefix(index, locator, note, repeated_signature)
             return f"\n# hit {index}\n{locator}\n{note}"
-        prefix = prefix_for(locator, coverage)
         remaining = max_chars - used
+        if not include_seen and seen_key is not None and seen_key in seen_hits:
+            # Identical lines are already in this session's context; repeating
+            # them would be re-read on every later turn.
+            prefix = _compact_code_hit_prefix(index, locator, "", repeated_signature).rstrip("\n")
+            prefix += " (unchanged, shown earlier)"
+            if remaining <= len(prefix):
+                break
+            selected.append(prefix)
+            used += len(prefix)
+            continue
+        prefix = prefix_for(locator, coverage)
         if "\n# related_files:" in locator and len(prefix) + len(excerpt) > remaining:
             locator = locator.split("\n# related_files:", 1)[0]
             prefix = prefix_for(locator, coverage)
@@ -2030,6 +2185,8 @@ def _render_code_search_result(
         used += len(block)
         if clipped:
             break
+        if seen_key is not None:
+            seen_hits.add(seen_key)
 
     rendered = header_for(len(selected)) + "".join(selected)
     return rendered[:max_chars]

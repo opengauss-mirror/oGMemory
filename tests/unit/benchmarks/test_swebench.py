@@ -60,15 +60,32 @@ def test_usage_counts_cache_once_and_deduplicates_calls(tmp_path):
     assert m["isolation_valid"] and not m["sql_connected"]
 
 
-def test_search_only_isolation_requires_exact_tool_and_no_plugin(tmp_path):
+def test_search_edit_isolation_requires_search_and_edit_tools_and_no_plugin(tmp_path):
     init = {"type": "system", "subtype": "init", "plugins": [],
-            "tools": ["Bash", "mcp__ogmemory__ogm_search_code"],
+            "tools": ["Bash", "mcp__ogmemory__ogm_search_code", "mcp__ogmemory__ogm_edit_file"],
             "mcp_servers": [{"name": "ogmemory", "status": "connected"}]}
-    p = session(tmp_path, [init])
-    assert report.session_metrics(p, True)["isolation_valid"]
-    assert not report.session_metrics(p)["isolation_valid"]
-    init["tools"].append("mcp__ogmemory__ogm_edit_file")
+    assert report.session_metrics(session(tmp_path, [init]), True)["isolation_valid"]
+    assert not report.session_metrics(session(tmp_path, [init]))["isolation_valid"]
+    init["tools"].remove("mcp__ogmemory__ogm_edit_file")
     assert not report.session_metrics(session(tmp_path, [init]), True)["isolation_valid"]
+    init["tools"] += ["mcp__ogmemory__ogm_edit_file", "mcp__ogmemory__ogm_read_memory"]
+    assert not report.session_metrics(session(tmp_path, [init]), True)["isolation_valid"]
+
+
+def test_successful_edit_does_not_count_as_successful_search(tmp_path):
+    def call(ident, name):
+        return {"type": "assistant", "message": {"content": [{"type": "tool_use", "id": ident, "name": name}]}}
+
+    def result(ident, error):
+        return {"type": "user", "message": {"content": [
+            {"type": "tool_result", "tool_use_id": ident, "is_error": error}]}}
+
+    events = [call("s", "mcp__ogmemory__ogm_search_code"), result("s", True),
+              call("e", "mcp__ogmemory__ogm_edit_file"), result("e", False)]
+    m = report.session_metrics(session(tmp_path, events), True)
+    assert m["sql_tool_succeeded"] and not m["sql_search_succeeded"]
+    events[1] = result("s", False)
+    assert report.session_metrics(session(tmp_path, events), True)["sql_search_succeeded"]
 
 
 def test_truncated_session_does_not_report_zero(tmp_path):
@@ -165,14 +182,14 @@ def test_sql_config_matches_current_product_contract(tmp_path, monkeypatch, dead
     monkeypatch.setenv("SWE_EMBEDDING_API_KEY", "test-only")
     cfg = prepare.load_config(SCRIPTS / "config.example.yaml")
     if deadline is not None:
-        cfg["ogmemory"].update(profile="search-only", candidate_search_default_deadline_ms=deadline)
+        cfg["ogmemory"].update(profile="search-edit", candidate_search_default_deadline_ms=deadline)
     service = runner.service_config(cfg, tmp_path, 5432, "test-only", "test-only", 8090, 8091)
     assert service["storage"]["backend"] == "sql"
     assert service["storage"]["dialect"] == "opengauss"
     assert "user=swebench" in service["storage"]["connection_string"]
     assert service["features"]["code_workspace_allowed_roots"] == [str(tmp_path)]
     assert service["features"]["code_retrieval"]["mode"] == "candidate_local"
-    assert service["mcp"]["default_toolset"] == ("code" if deadline is None else "search-only")
+    assert service["mcp"]["default_toolset"] == ("code" if deadline is None else "search-edit")
     # Validate against the actual latest-dev parser, not a duplicated schema.
     import yaml
 
@@ -185,11 +202,189 @@ def test_sql_config_matches_current_product_contract(tmp_path, monkeypatch, dead
     assert product.admin_api_keys == ["swebench:test-only"]
     assert product.code_retrieval_mode == "candidate_local"
     assert product.mcp_candidate_search_default_deadline_ms == deadline
-    assert product.mcp_enable_code_edit_tools is (deadline is None)
+    assert product.mcp_enable_code_edit_tools is True
     if deadline:
-        assert product.mcp_default_toolset == "search-only"
+        assert product.mcp_default_toolset == "search-edit"
         assert product.code_retrieval_result_limit == 3
         assert product.code_retrieval_candidate_embedding_batch_texts == 4
+
+
+def _run(batch, arm, tokens, resolved=True):
+    return {"batch": batch, "arm": arm, "tokens": dict(tokens),
+            "resolved": {i: resolved for i in tokens}}
+
+
+def test_multi_run_comparison_averages_runs_and_pairs_batches():
+    compare = load("compare")
+    runs = [
+        _run("b1", "baseline", {"a": 100, "b": 300}), _run("b1", "sql", {"a": 80, "b": 220}),
+        _run("b2", "baseline", {"a": 120, "b": 280}), _run("b2", "sql", {"a": 70, "b": 230}),
+        _run("b3", "sql", {"a": 90, "b": 210}, resolved=False),
+    ]
+    result = compare.compare(runs, samples=200, seed=1)
+    assert result["instances"] == 2
+    assert result["mean_saving_percent"] == pytest.approx(25.0)
+    low, high = result["bootstrap_90_percent"]
+    assert low <= result["mean_saving_percent"] <= high
+    assert [p["saving_percent"] for p in result["paired_batches"]] == [pytest.approx(25.0), pytest.approx(25.0)]
+    assert [r["resolved"] for r in result["runs"]["sql"]] == [2, 2, 0]
+
+
+def test_multi_run_comparison_rejects_mismatched_instance_sets():
+    compare = load("compare")
+    with pytest.raises(ValueError, match="same instance set"):
+        compare.compare([_run("b1", "baseline", {"a": 1}), _run("b1", "sql", {"b": 1})])
+    with pytest.raises(ValueError, match="at least one complete"):
+        compare.compare([_run("b1", "baseline", {"a": 1})])
+
+
+def _batch_attempt(batch, arm, iid, tokens, *, status="completed", isolation=True):
+    attempt = batch / "jobs" / f"{arm}--{iid}" / "attempt-0001"
+    usage = {"evidence_status": "COMPLETE", "total_tokens": tokens}
+    prepare.save_json(attempt / "result.json", {"status": status, "resolved": True,
+                                                "isolation_valid": isolation, "usage": usage})
+    if status == "completed":
+        prepare.save_json(attempt / "evaluation/validation.json", {"status": "completed", "resolved": True})
+
+
+@pytest.mark.parametrize("status, isolation, reason", [
+    ("error", False, "x is error without an official verdict"),
+    ("completed", False, "x failed tool isolation"),
+])
+def test_multi_run_comparison_excludes_invalid_runs_that_keep_tokens(tmp_path, status, isolation, reason):
+    compare = load("compare")
+    prepare.save_json(tmp_path / "manifest.json", {"config": {"arms": ["baseline", "sql"]}})
+    prepare.save_json(tmp_path / "dataset.json", [{"instance_id": "x"}])
+    _batch_attempt(tmp_path, "baseline", "x", 1000)
+    # An early isolation failure keeps complete but tiny token evidence.
+    _batch_attempt(tmp_path, "sql", "x", 100, status=status, isolation=isolation)
+    runs, skipped = compare.collect_runs([tmp_path])
+    assert [r["arm"] for r in runs] == ["baseline"]
+    assert skipped == [{"batch": str(tmp_path), "arm": "sql", "reason": reason}]
+    with pytest.raises(ValueError, match="at least one complete"):
+        compare.compare(runs)
+
+
+def test_multi_run_comparison_rejects_batches_with_different_tool_profiles(tmp_path):
+    compare = load("compare")
+    batches = []
+    for name, profile, sql_tokens in (("code", "code", 1300), ("edit", "search-edit", 700)):
+        batch = tmp_path / name
+        config = {"arms": ["baseline", "sql"], "model": {"name": "m"}, "ogmemory": {"profile": profile}}
+        prepare.save_json(batch / "manifest.json", {"config": config})
+        prepare.save_json(batch / "dataset.json", [{"instance_id": "x"}])
+        _batch_attempt(batch, "baseline", "x", 1000)
+        _batch_attempt(batch, "sql", "x", sql_tokens)
+        batches.append(batch)
+    runs, skipped = compare.collect_runs(batches)
+    assert not skipped and len(runs) == 4
+    with pytest.raises(ValueError, match="all sql runs must use the same .*differing in ogmemory.profile;"):
+        compare.compare(runs)
+    one, _ = compare.collect_runs(batches[1:])
+    result = compare.compare(one, samples=50)
+    assert result["mean_saving_percent"] == pytest.approx(30.0)
+    assert result["setting"]["ogmemory"]["profile"] == "search-edit"
+
+
+def test_multi_run_comparison_rejects_same_yaml_with_different_resolved_embedding(tmp_path):
+    compare = load("compare")
+    batches = []
+    for name, model, sql_tokens in (("a", "embed-a", 1300), ("b", "embed-b", 700)):
+        batch = tmp_path / name
+        config = {"arms": ["baseline", "sql"], "model": {"name": "m"},
+                  "ogmemory": {"profile": "search-edit", "embedding": {"model": "${SWE_EMBEDDING_MODEL}"}}}
+        evidence = {"embedding": {"provider": "openai", "model": model, "base_url": "http://secret.example/v1"}}
+        prepare.save_json(batch / "manifest.json", {"config": config, "evidence": evidence})
+        prepare.save_json(batch / "dataset.json", [{"instance_id": "x"}])
+        _batch_attempt(batch, "baseline", "x", 1000)
+        _batch_attempt(batch, "sql", "x", sql_tokens)
+        batches.append(batch)
+    runs, _ = compare.collect_runs(batches)
+    with pytest.raises(ValueError, match="all sql runs .*differing in runtime.embedding;") as error:
+        compare.compare(runs)
+    assert "secret.example" not in str(error.value)
+    result = compare.compare(compare.collect_runs(batches[:1])[0], samples=20)
+    assert "runtime" not in result["setting"] and len(result["setting"]["runtime_digest"]) == 16
+
+
+def _single_arm_batch(batch, arm, tokens, evidence):
+    config = {"arms": [arm], "model": {"name": "m"},
+              "ogmemory": {"profile": "search-edit", "embedding": {"model": "${SWE_EMBEDDING_MODEL}"}}}
+    prepare.save_json(batch / "manifest.json", {"config": config, "evidence": evidence})
+    prepare.save_json(batch / "dataset.json", [{"instance_id": "x"}])
+    _batch_attempt(batch, arm, "x", tokens)
+    return batch
+
+
+def test_multi_run_comparison_accepts_separate_single_arm_batches(tmp_path):
+    compare = load("compare")
+    common = {"claude_version": "2.1", "source_hash": "s", "model_base_url": "http://m/"}
+    # Like run.py, a baseline-only batch records no embedding or database image.
+    base = _single_arm_batch(tmp_path / "base", "baseline", 1000,
+                             {**common, "embedding": None, "database_image_id": None})
+    sql = {**common, "embedding": {"model": "embed-a"}, "database_image_id": "sha256:db"}
+    sql_a = _single_arm_batch(tmp_path / "sql-a", "sql", 700, sql)
+    runs, skipped = compare.collect_runs([base, sql_a])
+    assert not skipped
+    assert compare.compare(runs, samples=20)["mean_saving_percent"] == pytest.approx(30.0)
+    # The embedding model is still checked between sql runs.
+    sql_b = _single_arm_batch(tmp_path / "sql-b", "sql", 1300, {**sql, "embedding": {"model": "embed-b"}})
+    runs, _ = compare.collect_runs([base, sql_a, sql_b])
+    with pytest.raises(ValueError, match="all sql runs .*differing in runtime.embedding;"):
+        compare.compare(runs)
+    # Evidence both arms use is checked across arms.
+    other = _single_arm_batch(tmp_path / "base-2", "baseline", 1000,
+                              {**common, "claude_version": "2.2", "embedding": None, "database_image_id": None})
+    runs, _ = compare.collect_runs([other, sql_a])
+    with pytest.raises(ValueError, match="all runs must .*differing in runtime.claude_version;"):
+        compare.compare(runs)
+
+
+def _task_batch(batch, arm, tasks, tokens):
+    config = {"arms": [arm], "model": {"name": "m"}, "ogmemory": {"profile": "search-edit"}}
+    prepare.save_json(batch / "manifest.json", {"config": config, "dataset_hash": prepare.digest(tasks)})
+    prepare.save_json(batch / "dataset.json", tasks)
+    for task in tasks:
+        _batch_attempt(batch, arm, task["instance_id"], tokens)
+    return batch
+
+
+def test_multi_run_comparison_rejects_same_ids_with_different_task_content(tmp_path):
+    compare = load("compare")
+    base = _task_batch(tmp_path / "a", "baseline", [{"instance_id": "x", "problem_statement": "old"}], 1000)
+    sql = _task_batch(tmp_path / "b", "sql", [{"instance_id": "x", "problem_statement": "new"}], 700)
+    runs, skipped = compare.collect_runs([base, sql])
+    assert not skipped
+    with pytest.raises(ValueError, match="all runs must .*differing in dataset.hash;"):
+        compare.compare(runs)
+
+
+def test_multi_run_comparison_ignores_task_order_but_not_edited_snapshots(tmp_path):
+    compare = load("compare")
+    x, y = {"instance_id": "x", "problem_statement": "px"}, {"instance_id": "y", "problem_statement": "py"}
+    base = _task_batch(tmp_path / "base", "baseline", [x, y], 1000)
+    sql = _task_batch(tmp_path / "sql", "sql", [y, x], 700)
+    assert compare.read_json(base / "manifest.json")["dataset_hash"] != compare.read_json(
+        sql / "manifest.json")["dataset_hash"]
+    runs, skipped = compare.collect_runs([base, sql])
+    assert not skipped
+    assert compare.compare(runs, samples=20)["mean_saving_percent"] == pytest.approx(30.0)
+    # A snapshot edited after the run no longer matches its recorded hash.
+    prepare.save_json(sql / "dataset.json", [y, {**x, "problem_statement": "edited"}])
+    runs, skipped = compare.collect_runs([base, sql])
+    assert [r["arm"] for r in runs] == ["baseline"]
+    assert skipped[0]["reason"] == "dataset.json does not match the manifest dataset_hash"
+
+
+def test_multi_run_comparison_counts_valid_runs(tmp_path):
+    compare = load("compare")
+    prepare.save_json(tmp_path / "manifest.json", {"config": {"arms": ["baseline", "sql"]}})
+    prepare.save_json(tmp_path / "dataset.json", [{"instance_id": "x"}])
+    _batch_attempt(tmp_path, "baseline", "x", 1000)
+    _batch_attempt(tmp_path, "sql", "x", 700)
+    runs, skipped = compare.collect_runs([tmp_path])
+    assert not skipped
+    assert compare.compare(runs, samples=50)["mean_saving_percent"] == pytest.approx(30.0)
 
 
 def test_unknown_instance_is_rejected():

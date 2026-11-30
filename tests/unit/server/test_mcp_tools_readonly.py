@@ -25,6 +25,7 @@ from server.mcp_security import (
 from server.mcp_tools import (
     delete_memory,
     edit_file,
+    edit_workspace_file,
     list_memories,
     list_skill_candidates,
     list_skills,
@@ -1992,7 +1993,7 @@ def test_search_formats_only_verified_complete_spans(source, end, short):
     assert 'edit_target: {"locator": "repo/a.py"}' in text and "def f():\n    pass" in text
 
 
-def _search_only_hit(**overrides):
+def _search_edit_hit(**overrides):
     hit = dict(relative_path="pkg/a.py", root_slug="repo", start_line=5, end_line=6,
                excerpt="def compute(x):\n    pass", symbol="compute", signature="compute(x)",
                coverage=dict(source_lines=[5, 6], truncated=False, read_lines=[],
@@ -2001,31 +2002,143 @@ def _search_only_hit(**overrides):
     return hit
 
 
-def test_search_only_renders_one_line_workspace_relative_hit_header():
-    service = _CodeAdapterService(cfg=OgMemConfig(mcp_default_toolset="search-only"),
-                                  result={"status": "ok", "evidence": [_search_only_hit()]})
+def test_search_edit_renders_one_line_workspace_relative_hit_header():
+    service = _CodeAdapterService(cfg=OgMemConfig(mcp_default_toolset="search-edit"),
+                                  result={"status": "ok", "evidence": [_search_edit_hit()]})
     text = search_code(service, query="compute")
     assert "# code_search status: ok\n# hit_count: 1\n" in text
-    assert "\n# hit 1: pkg/a.py lines 5-6 symbol=compute complete\ndef compute(x):\n    pass" in text
+    assert "\n# hit 1: pkg/a.py root=repo lines 5-6 symbol=compute complete\ndef compute(x):\n    pass" in text
     assert "edit_target" not in text and "repo/" not in text and "signature=" not in text
 
 
-def test_search_only_compact_header_keeps_partial_coverage_and_related_files():
-    hit = _search_only_hit(coverage=dict(source_lines=[4, 6], truncated=False, read_lines=[],
+def test_search_edit_compact_header_keeps_partial_coverage_and_related_files():
+    hit = _search_edit_hit(coverage=dict(source_lines=[4, 6], truncated=False, read_lines=[],
                                          implementation_complete=True),
                            graph_context=[{"target_locator": "repo/pkg/b.py"}])
-    service = _CodeAdapterService(cfg=OgMemConfig(mcp_default_toolset="search-only"),
+    service = _CodeAdapterService(cfg=OgMemConfig(mcp_default_toolset="search-edit"),
                                   result={"status": "ok", "evidence": [hit]})
     header = next(line for line in search_code(service, query="compute").splitlines()
                   if line.startswith("# hit 1: "))
-    assert header.startswith("# hit 1: pkg/a.py lines 5-6 symbol=compute ")
+    assert header.startswith("# hit 1: pkg/a.py root=repo lines 5-6 symbol=compute ")
     assert "related=pkg/b.py" in header and 'coverage={"truncated":false' in header
+
+
+def _search_edit_service(*hits, edit=False):
+    cfg = OgMemConfig(mcp_default_toolset="search-edit", mcp_enable_code_edit_tools=edit)
+    return _CodeAdapterService(cfg=cfg, result={"status": "ok", "evidence": list(hits)})
+
+
+def test_search_edit_elides_hits_already_shown_in_the_same_session():
+    service = _search_edit_service(_search_edit_hit(), _search_edit_hit(relative_path="pkg/b.py"))
+    first = search_code(service, query="compute", transport_headers={"Mcp-Session-Id": "elide-1"})
+    assert first.count("def compute(x):\n    pass") == 2
+    service.code_search_result["evidence"].reverse()
+    again = search_code(service, query="compute", transport_headers={"mcp-session-id": "elide-1"})
+    assert "def compute(x)" not in again and "# hit_count: 2\n" in again
+    assert "\n# hit 1: pkg/b.py root=repo lines 5-6 symbol=compute (unchanged, shown earlier)" in again
+    assert "\n# hit 2: pkg/a.py root=repo lines 5-6 symbol=compute (unchanged, shown earlier)" in again
+    recovered = search_code(service, query="compute", include_seen=True,
+                            transport_headers={"mcp-session-id": "elide-1"})
+    assert recovered.count("def compute(x):\n    pass") == 2
+    assert search_code(service, query="compute", transport_headers={"mcp-session-id": "elide-1"}) == again
+    other = search_code(service, query="compute", transport_headers={"mcp-session-id": "elide-2"})
+    assert other.count("def compute(x):\n    pass") == 2
+
+
+def test_search_edit_keeps_roots_apart_for_the_same_relative_path():
+    service = _search_edit_service(_search_edit_hit(root_slug="alpha"), _search_edit_hit(root_slug="beta"))
+    text = search_code(service, query="compute", transport_headers={"mcp-session-id": "roots-1"})
+    assert "\n# hit 1: pkg/a.py root=alpha lines 5-6" in text
+    assert "\n# hit 2: pkg/a.py root=beta lines 5-6" in text
+    assert text.count("def compute(x):\n    pass") == 2 and "shown earlier" not in text
+
+
+def test_search_edit_reshows_hit_when_its_source_changed_or_session_is_unknown():
+    service = _search_edit_service(_search_edit_hit())
+    search_code(service, query="compute", transport_headers={"mcp-session-id": "elide-3"})
+    service.code_search_result["evidence"][0]["excerpt"] = "def compute(x):\n    return x"
+    changed = search_code(service, query="compute", transport_headers={"mcp-session-id": "elide-3"})
+    assert "def compute(x):\n    return x" in changed and "shown earlier" not in changed
+    for _ in range(2):
+        assert "shown earlier" not in search_code(service, query="compute")
+
+
+def test_non_compact_search_never_elides_repeated_hits():
+    service = _CodeAdapterService(result={"status": "ok", "evidence": [_search_edit_hit()]})
+    for _ in range(2):
+        text = search_code(service, query="compute", transport_headers={"mcp-session-id": "elide-4"})
+        assert "def compute(x):\n    pass" in text and "shown earlier" not in text
+
+
+@pytest.mark.parametrize("edit", [False, True])
+def test_search_edit_results_carry_no_per_result_edit_hint(edit):
+    # Edit guidance lives once in the tool descriptions, not in every result.
+    text = search_code(_search_edit_service(_search_edit_hit(), edit=edit), query="compute")
+    assert "ogm_edit_file" not in text and text.endswith("def compute(x):\n    pass")
+
+
+def test_edit_workspace_file_uses_default_workspace_and_returns_short_text():
+    service = _CodeAdapterService(cfg=OgMemConfig(mcp_default_toolset="search-edit",
+                                                  mcp_enable_code_edit_tools=True))
+    text = edit_workspace_file(service, path="src/service.py", old_string="a", new_string="b")
+    assert text.startswith("edited src/service.py: 1 replacement (applied; index refresh pending")
+    params = service.edit_params
+    assert params["file_path"] == "src/service.py" and params["root_slug"] is None
+    assert (params["old_string"], params["new_string"], params["replace_all"]) == ("a", "b", False)
+
+
+@pytest.mark.parametrize("state, note", [
+    ("request_local", None), ("visible", None),
+    ("accepted", "applied; index refresh pending"),
+    ("failed", "applied; index refresh failed, searches may show old source; do not repeat this edit"),
+])
+def test_edit_workspace_file_keeps_index_refresh_feedback(state, note):
+    class RefreshService(_CodeAdapterService):
+        def edit_code_file(self, params):
+            return {**super().edit_code_file(params), "refresh_state": state}
+
+    text = edit_workspace_file(RefreshService(), path="src/service.py", old_string="a", new_string="b")
+    if note is None:
+        assert text == "edited src/service.py: 1 replacement"
+    else:
+        assert text.startswith("edited src/service.py: 1 replacement (" + note)
+
+
+def test_edit_workspace_file_reports_an_unchanged_file():
+    class UnchangedService(_CodeAdapterService):
+        def edit_code_file(self, params):
+            return {**super().edit_code_file(params), "edit_state": "unchanged", "refresh_state": "not_needed"}
+
+    text = edit_workspace_file(UnchangedService(), path="src/service.py", old_string="a", new_string="b")
+    assert text == "unchanged src/service.py: new_string matches the current text"
+
+
+def test_edit_workspace_file_resolves_the_root_shown_in_the_hit():
+    service = _CodeAdapterService(cfg=OgMemConfig(mcp_default_toolset="search-edit"))
+    edit_workspace_file(service, path="src/service.py", old_string="a", new_string="b", root="beta")
+    assert service.edit_params["root_slug"] == "beta"
+
+
+@pytest.mark.parametrize("root", ["", "a/b", "..", 7])
+def test_edit_workspace_file_rejects_unsafe_roots_before_editing(root):
+    service = _CodeAdapterService()
+    with pytest.raises(ValueError, match="root must be a workspace root slug"):
+        edit_workspace_file(service, path="src/service.py", old_string="a", new_string="b", root=root)
+    assert service.edit_params is None
+
+
+@pytest.mark.parametrize("path", ["/workspace/src/service.py", "../x.py", "src\\service.py", ""])
+def test_edit_workspace_file_rejects_unsafe_paths_before_editing(path):
+    service = _CodeAdapterService()
+    with pytest.raises(ValueError, match="workspace-relative file path"):
+        edit_workspace_file(service, path=path, old_string="a", new_string="b")
+    assert service.edit_params is None
 
 
 @pytest.mark.parametrize("cfg", [OgMemConfig(mcp_default_toolset="code"),
                                  OgMemConfig(mcp_default_toolset="code", mcp_enable_code_edit_tools=True)])
-def test_non_search_only_toolsets_keep_edit_locator(cfg):
-    service = _CodeAdapterService(cfg=cfg, result={"status": "ok", "evidence": [_search_only_hit()]})
+def test_non_search_edit_toolsets_keep_edit_locator(cfg):
+    service = _CodeAdapterService(cfg=cfg, result={"status": "ok", "evidence": [_search_edit_hit()]})
     assert 'edit_target: {"locator": "repo/pkg/a.py"}' in search_code(service, query="compute")
 
 

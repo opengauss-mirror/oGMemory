@@ -19,7 +19,7 @@ TOKEN_FIELDS = (
 )
 
 
-def session_metrics(path, search_only=False):
+def session_metrics(path, search_edit=False):
     events, malformed = [], False
     for line in Path(path).read_text(encoding="utf-8", errors="replace").splitlines():
         if not line.strip():
@@ -73,16 +73,20 @@ def session_metrics(path, search_only=False):
         (connected and plugin_names == ["og-memory"] and len(servers) == 1)
         or (not servers and not plugins)
     )
-    if search_only:
-        search = "mcp__ogmemory__ogm_search_code"
+    if search_edit:
+        expected = {"mcp__ogmemory__ogm_search_code", "mcp__ogmemory__ogm_edit_file"}
         tools = {name for name in init.get("tools", []) if name.startswith("mcp__")}
-        isolation = connected and len(servers) == 1 and not plugins and tools == {search}
+        isolation = connected and len(servers) == 1 and not plugins and tools == expected
     return {
         "agent_completed": end.get("subtype") == "success" and end.get("is_error") is False,
         "isolation_valid": isolation,
         "sql_connected": connected,
         "sql_tool_succeeded": any(
             calls.get(i, "").startswith("mcp__ogmemory__") for i in succeeded
+        ),
+        # A successful edit does not show that search worked.
+        "sql_search_succeeded": any(
+            calls.get(i) == "mcp__ogmemory__ogm_search_code" for i in succeeded
         ),
         "usage": {
             "evidence_status": "COMPLETE" if complete_usage else "PARTIAL",
