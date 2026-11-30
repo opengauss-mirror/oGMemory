@@ -86,7 +86,9 @@ class ContextWriter:
                 "pass schema_registry to MemoryWriteAPI"
             )
         self._policy_router = policy_router
-        self._archive_builder = archive_builder or ArchiveBuilder(llm=llm)
+        self._archive_builder = archive_builder or ArchiveBuilder(
+            llm=llm, dreaming_enabled=getattr(fs, "dreaming_enabled", False) is True,
+        )
         self._outbox_store = outbox_store
         self._directory_summary_enabled = directory_summary_enabled
         self._executed_ops: set[str] = set()

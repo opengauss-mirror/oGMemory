@@ -1,10 +1,10 @@
 """Background maintenance of committed memory nodes."""
 
 import json
+from contextlib import nullcontext
 from dataclasses import asdict, replace
 from datetime import UTC, date, datetime
 from hashlib import sha256
-from itertools import chain
 from time import perf_counter
 
 from commit.dreaming_facts import assess_facts, correction_plan, same_correction_scope
@@ -12,7 +12,9 @@ from commit.dreaming_policy import Claim, Lifecycle, advance_lifecycle, equivale
 from core.dreaming_evidence import (
     EVIDENCE_KEY,
     archive_evidence_ref,
+    has_temporal_bounds,
     matches_node_version,
+    memory_qualifiers,
     node_created_at,
     timestamp,
 )
@@ -27,6 +29,7 @@ logger = get_logger(__name__)
 MANAGED_CATEGORIES = frozenset({
     "case", "entity", "event", "experience", "pattern", "preference", "profile", "skill", "tool",
 })
+MERGE_CATEGORIES = frozenset({"entity", "preference", "pattern", "event", "case"})
 _PENDING_VISIBILITY = "dreaming_pending_visibility"
 
 
@@ -83,12 +86,14 @@ def _occurrence(node):
 
 def _claim(node):
     meta = node.metadata
+    qualifiers = memory_qualifiers(node)
     return Claim(
-        subject=str(meta.get("object_name") or meta.get("who") or _id(node)),
+        subject=str(meta.get("object_name") or (qualifiers[2] if node.category == "preference"
+                                               else meta.get("who")) or _id(node)),
         predicate=f"{node.category}:{_id(node)}",
         value=node.content,
         scope=str(meta.get("scope_ref") or ""),
-        qualifiers=tuple(str(meta.get(key) or "") for key in ("when", "where", "who")),
+        qualifiers=qualifiers,
         occurrence_id=str(_occurrence(node)),
     )
 
@@ -99,16 +104,6 @@ def _can_merge(node, other):
     if node.category in {"event", "case"} and not _occurrence(node):
         return False
     return node.owner_space == other.owner_space and equivalent(_claim(node), _claim(other))
-
-
-def _has_temporal_bounds(node):
-    metadata = node.metadata
-    assessment = metadata.get("dreaming_review", {})
-    evidence = metadata.get(EVIDENCE_KEY)
-    records = chain((metadata, assessment), assessment.get("facts", {}).values(),
-                    evidence if isinstance(evidence, list) else ())
-    return any(isinstance(record, dict) and (record.get("valid_from") or record.get("valid_to"))
-               for record in records)
 
 
 _MERGE_SCHEMA = {
@@ -260,6 +255,11 @@ def projection_hidden(metadata, when):
 
 
 def review(node, now, *, restore=False, read_source=None, access=None, active_correction_created_at=None):
+    assessment = assess_facts(node, read_source=read_source, active_correction_created_at=active_correction_created_at)
+    return _review_assessment(node, now, assessment, restore=restore, access=access)
+
+
+def _review_assessment(node, now, assessment, *, restore=False, access=None):
     meta = node.metadata
     previous_review = meta.get("dreaming_review", {})
     created_at = node_created_at(meta)
@@ -274,7 +274,6 @@ def review(node, now, *, restore=False, read_source=None, access=None, active_co
         last_heat_day=date.fromisoformat(previous["last_heat_day"]) if previous.get("last_heat_day") else None,
         low_windows=previous.get("low_windows", 0),
     )
-    assessment = assess_facts(node, read_source=read_source, active_correction_created_at=active_correction_created_at)
     access = access or {}
     last_access = max(filter(None, (timestamp(access.get("last_accessed_at")),
                                     timestamp(meta.get("last_accessed_at")))), default=None)
@@ -299,7 +298,7 @@ def review(node, now, *, restore=False, read_source=None, access=None, active_co
 
 class Dreaming:
     def __init__(self, fs, *, enqueue_after_projection=False, llm=None, outbox=None, allow_merge=True,
-                 read_source=None, access_stats=None):
+                 read_source=None, access_stats=None, access_guard=None):
         self._fs = fs
         self._enqueue_after_projection = enqueue_after_projection
         self._llm = llm
@@ -307,10 +306,11 @@ class Dreaming:
         self._allow_merge = allow_merge
         self._read_source = read_source
         self._access_stats = access_stats
+        self._access_guard = access_guard
         self._swept = {}
 
     def sweep(self, accounts):
-        if not self._enqueue_after_projection:
+        if self._outbox is None:
             return
         today = datetime.now(UTC).date()
         for account in accounts:
@@ -389,11 +389,11 @@ class Dreaming:
         review_only = (not self._allow_merge or not callable(merge_duplicate)
                        or event.payload.get("review_only") or event.payload.get("restore"))
         candidates = []
-        if (not review_only and node.category in {"entity", "preference", "pattern", "event", "case"}
-                and not _has_temporal_bounds(node)):
+        if (not review_only and node.category in MERGE_CATEGORIES
+                and not has_temporal_bounds(node)):
             peers = (self._fs.dreaming_candidates(node, ctx) if self._enqueue_after_projection
                      else self._fs.dreaming_duplicates(node, ctx))
-            candidates = [candidate for candidate in peers if not _has_temporal_bounds(candidate)]
+            candidates = [candidate for candidate in peers if not has_temporal_bounds(candidate)]
         duplicate = next((candidate for candidate in candidates if _can_merge(node, candidate)), None)
         pair = None
         if duplicate is not None:
@@ -413,19 +413,24 @@ class Dreaming:
             else:
                 merged = merge_duplicate(canonical, source, ctx)
         if not merged:
-            now = datetime.now(UTC)
-            assessment = review(
-                node, now, restore=event.payload.get("restore") is True, read_source=read_evidence,
-                access=self._access_stats(node.uri) if self._access_stats is not None else None,
+            facts = assess_facts(
+                node, read_source=read_evidence,
                 active_correction_created_at=lambda uri: self._active_correction_created_at(uri, ctx),
             )
-            reopened = promote = False
-            if self._enqueue_after_projection:
-                from commit.dreaming_promotion import plan_promotion
+            guard = self._access_guard(node.uri, ctx) if self._access_guard is not None else nullcontext()
+            with guard:
+                now = datetime.now(UTC)
+                assessment = _review_assessment(
+                    node, now, facts, restore=event.payload.get("restore") is True,
+                    access=self._access_stats(node.uri, ctx) if self._access_stats is not None else None,
+                )
+                reopened = promote = False
+                if self._enqueue_after_projection:
+                    from commit.dreaming_promotion import plan_promotion
 
-                reopened = self._plan_visibility(node, assessment, event)
-                promote = plan_promotion(self._fs, self._outbox, node, ctx, assessment, now, event)
-            self._fs.record_dreaming_review(node, ctx, assessment)
+                    reopened = self._plan_visibility(node, assessment, event)
+                    promote = plan_promotion(self._fs, self._outbox, node, ctx, assessment, now, event)
+                self._fs.record_dreaming_review(node, ctx, assessment)
             if self._enqueue_after_projection:
                 self._apply_review(node, ctx, assessment, read_evidence, event, reopened=reopened, promote=promote)
         logger.info("DREAMING event=%s merged=%s elapsed_ms=%.3f",

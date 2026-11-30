@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import threading
 import unicodedata
 from contextlib import ExitStack, contextmanager
@@ -63,7 +64,9 @@ def occurrence_replay_id(candidate: CandidateMemory) -> str:
     This is deliberately stricter than semantic occurrence matching. Even identical
     evidence is a replay only when every incoming source was recorded for it.
     """
-    payload = occurrence_replay_fields(candidate)
+    metadata = {key: value for key, value in candidate.metadata.items()
+                if key not in {"dreaming_deferred", "dreaming_evidence_verified"}}
+    payload = occurrence_replay_fields(replace(candidate, metadata=metadata))
     return hashlib.sha256(json.dumps(payload, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
 
 
@@ -368,11 +371,22 @@ class MemoryIdentityResolver:
                         projected.setdefault(node.uri, node)
                     loaded_directories.add(directory)
                 nodes = list(projected.values())
-                existing = self._match(candidate, self._candidate_nodes(candidate, directory, ctx, nodes=nodes), directory, ctx)
+                existing = (self._deferred_replay(candidate, nodes, ctx) if self._deferred(candidate)
+                            else self._match(candidate, self._candidate_nodes(
+                                candidate, directory, ctx, nodes=nodes), directory, ctx))
                 uri = existing.uri if existing else self._new_uri(candidate, nodes, ctx)
             except ValueError as exc:
                 raise ExtractionIncompleteError("Memory batch identity needs re-extraction: " + str(exc)) from exc
             metadata = self._name_metadata(candidate, existing, uri, ctx)
+            if self._deferred(candidate):
+                metadata = {**(existing.metadata if existing else {}), **metadata}
+                observation = observation_id(candidate)
+                metadata["memory_observations"] = [observation]
+                sources = dict(metadata.get("memory_observation_sources", {}))
+                sources[observation] = list(dict.fromkeys([
+                    *sources.get(observation, []), *candidate.provenance_ids,
+                ]))
+                metadata["memory_observation_sources"] = sources
             if candidate.who:
                 metadata["who"] = candidate.who
             elif existing:
@@ -403,12 +417,33 @@ class MemoryIdentityResolver:
     def _uri_for_key(self, candidate, key, ctx):
         return self.uris.resolve(candidate.category, {"routing_key": key}, ctx)
 
+    @staticmethod
+    def _deferred(candidate):
+        return (candidate.metadata.get("dreaming_deferred") is True
+                and not candidate.target_uri and bool(candidate.provenance_ids))
+
+    def _deferred_replay(self, candidate, nodes, ctx):
+        observation = observation_id(candidate)
+        sources = set(candidate.provenance_ids)
+        matches = (node for node in nodes if self._in_scope(node, candidate, ctx)
+                   and self._names_match(node, candidate)
+                   and sources <= set(node.metadata.get("memory_observation_sources", {}).get(observation, [])))
+        return min(matches, key=lambda node: node.uri, default=None)
+
     def _new_uri(self, candidate, nodes, ctx):
         if candidate.category in OCCURRENCE_CATEGORIES:
             uri = AppendOnlyPolicy(self.fs, self.uris).plan(candidate, ctx).target_uri
         else:
             proposed = self._proposed_key(candidate, ctx)
-            if (candidate.category == "entity" and candidate.object_name
+            if self._deferred(candidate):
+                initial_uri = self._uri_for_key(candidate, proposed, ctx)
+                if (any(node.uri == initial_uri for node in nodes)
+                        or self._archived_version(initial_uri, ctx) is not None):
+                    fingerprint = json.dumps([observation_id(candidate), sorted(candidate.provenance_ids)])
+                    suffix = "_" + hashlib.sha256(fingerprint.encode()).hexdigest()[:16]
+                    budget = MAX_MEMORY_KEY_BYTES - len(suffix)
+                    proposed = proposed.encode()[:budget].decode(errors="ignore").rstrip("_") + suffix
+            elif (candidate.category == "entity" and candidate.object_name
                     and any(node.uri == self._uri_for_key(candidate, proposed, ctx) for node in nodes)):
                 proposed = qualify_memory_key(normalize_routing_key(
                     canonical_memory_key(candidate.routing_key), candidate.category),
@@ -468,6 +503,8 @@ class MemoryIdentityResolver:
             *meta.get("routing_key_aliases", []),
             *candidate.verified_routing_aliases,
             candidate.routing_key if candidate.routing_key != allocated_key else routing_key,
+            self._proposed_key(candidate, ctx) if self._deferred(candidate)
+            and candidate.category in MEMORY_CATEGORIES else "",
         ])))
         object_names = [meta.get("object_name", ""), *meta.get("object_name_aliases", [])]
         object_names.extend(candidate.verified_object_aliases)
@@ -484,6 +521,13 @@ class MemoryIdentityResolver:
         archived_version = (self._archived_version(uri, ctx) if not existing
                             and candidate.category not in OCCURRENCE_CATEGORIES else None)
         meta = dict(existing.metadata) if existing else {}
+        if self._deferred(candidate) and not existing:
+            meta["dreaming_deferred"] = True
+        if not existing and candidate.category in OCCURRENCE_CATEGORIES and candidate.source_occurrence_id:
+            occurrence = candidate.source_occurrence_id
+            if not isinstance(occurrence, str) or re.fullmatch(r"[0-9a-f]{64}", occurrence) is None:
+                raise ValidationError("source_occurrence_id", "Must be an internal source partition digest")
+            meta["source_occurrence_id"] = occurrence
         for transient in ("expected_version", "_expected_version", "has_content"):
             meta.pop(transient, None)
         observation = observation_id(candidate)
@@ -560,6 +604,8 @@ class MemoryIdentityResolver:
             # Read pre-fix replay hashes using the descriptor stored on that
             # node. New writes use descriptor-independent factual identity.
             metadata = dict(candidate.metadata)
+            for key in ("dreaming_deferred", "dreaming_evidence_verified"):
+                metadata.pop(key, None)
             for key in ("update_activation", "update_activation_version"):
                 metadata.pop(key, None)
                 if key in node.metadata:
@@ -597,19 +643,24 @@ class MemoryIdentityResolver:
             return self._write_occurrence(candidate, ctx, commit)
         directory = self._directory(candidate, ctx)
         observation = observation_id(candidate)
-        nodes = self._candidate_nodes(candidate, directory, ctx)
-        matched = self._match(candidate, nodes, directory, ctx)
+        deferred = self._deferred(candidate)
+        nodes = self._nodes(directory, ctx) if deferred else self._candidate_nodes(candidate, directory, ctx)
+        matched = None if deferred else self._match(candidate, nodes, directory, ctx)
         # Explicit updates must validate the extracted revision even when only
         # graph annotations changed or the content is an exact replay.
         if matched and candidate.target_uri and candidate.expected_version != matched.metadata.get("version", 0):
             raise ValueError("memory changed since extraction; refresh and re-extract the update")
         if matched and not candidate.target_uri:
             matched = self.fs.read_node(matched.uri, ctx)
-        repeats = [node for node in nodes if self._in_scope(node, candidate, ctx)
-                   and (node.uri == matched.uri if matched else
-                        self._names_match(node, candidate))
-                   and not self._is_changed_current_update(node, candidate)
-                   and self._replays_observation(node, candidate, observation)]
+        if deferred:
+            replay = self._deferred_replay(candidate, nodes, ctx)
+            repeats = [replay] if replay else []
+        else:
+            repeats = [node for node in nodes if self._in_scope(node, candidate, ctx)
+                       and (node.uri == matched.uri if matched else
+                            self._names_match(node, candidate))
+                       and not self._is_changed_current_update(node, candidate)
+                       and self._replays_observation(node, candidate, observation)]
         if len(repeats) > 1 and candidate.category not in OCCURRENCE_CATEGORIES:
             raise ValueError("duplicate content has ambiguous identities; select a read target explicitly")
         if repeats:

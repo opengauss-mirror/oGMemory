@@ -753,7 +753,15 @@ class MemoryService:
         self._llm = None
         self._decision_client = None
         self._write_api = None
+        self._journal_write_apis = {}
         self._read_api = None
+        from retrieval.access_tracker import AccessTracker
+        from core.dreaming_evidence import enabled
+
+        self._dreaming_access = AccessTracker(
+            fs_factory=self._get_context_fs if enabled() else None,
+            default_context=RequestContext(cfg.account_id, cfg.user_id, cfg.agent_id, "", "dreaming-access"),
+        )
         self._agfs_fts = None
         self._code_resource_lifecycle_service: CodeResourceLifecycleService | None = None
         self._code_workspace_sync_service: CodeWorkspaceSyncService | None = None
@@ -883,12 +891,14 @@ class MemoryService:
     def _get_space_content_store(self):
         if self._cfg.shared_spaces_enabled and self._cfg.storage_backend == "agfs":
             if self._space_content_store is None:
+                from core.dreaming_evidence import enabled
                 from fs.agfs_adapter.space_bridge import AGFSSpaceBridge
 
                 self._space_content_store = AGFSSpaceBridge(
                     pool=self._get_shared_sql_pool(),
                     client=self._get_agfs_client(),
                     mount_prefix=self._mount_prefix,
+                    dreaming_enabled=enabled(),
                 )
             return self._space_content_store
         return None
@@ -1018,14 +1028,20 @@ class MemoryService:
         content_store = self._get_space_content_store()
         if content_store is not None:
             return content_store
+        from core.dreaming_evidence import enabled
+
+        dreaming_enabled = enabled()
         if self._use_sql:
-            return SQLContextFS(pool=self._get_shared_sql_pool())
+            return SQLContextFS(
+                pool=self._get_shared_sql_pool(),
+                dreaming_enabled=dreaming_enabled,
+            )
         if _HAS_AGFS:
             client = self._get_agfs_client()
-            if self._cfg.retrieval_uses_agfs_fts:
-                return AGFSContextFS(client=client, mount_prefix=self._mount_prefix,
-                                     on_node_change=self._on_agfs_node_change)
-            return AGFSContextFS(client=client, mount_prefix=self._mount_prefix)
+            return AGFSContextFS(
+                client=client, mount_prefix=self._mount_prefix, dreaming_enabled=dreaming_enabled,
+                on_node_change=self._on_agfs_node_change if self._cfg.retrieval_uses_agfs_fts else None,
+            )
         return None
 
     def _on_agfs_node_change(self, uri: str, *, subtree: bool = False) -> None:
@@ -1075,7 +1091,7 @@ class MemoryService:
                 ))
         if _HAS_AGFS:
             client = self._get_agfs_client()
-            return AGFSRelationStore(client=client, mount_prefix=self._mount_prefix)
+            return AGFSRelationStore(client=client, mount_prefix=self._mount_prefix, fs=self._get_context_fs())
         return None
 
     @property
@@ -1721,7 +1737,12 @@ class MemoryService:
             ),
         }
 
-    def _get_chunker(self) -> ConversationChunker | None:
+    def _fast_extraction_enabled(self) -> bool:
+        config = getattr(self, "_cfg", None)
+        return (getattr(config, "extraction_engine", "llm") == "llm"
+                and getattr(config, "extraction_mode", None) == "fast")
+
+    def _get_chunker(self, *, fast=None) -> ConversationChunker | None:
         """Create a ConversationChunker if chunking is enabled.
 
         Returns None if chunking is disabled or not configured.
@@ -1729,8 +1750,10 @@ class MemoryService:
         if not getattr(self._cfg, "chunking_enabled", False):
             return None
 
+        if fast is None:
+            fast = self._fast_extraction_enabled()
         return ConversationChunker(
-            llm=self.get_llm(),
+            llm=None if fast else self.get_llm(),
             max_tokens=getattr(self._cfg, "chunk_max_segment_tokens", 8000),
             max_messages=getattr(self._cfg, "chunk_max_messages", 500),
             min_chunk_tokens=getattr(self._cfg, "chunk_min_tokens", 300),
@@ -1796,6 +1819,11 @@ class MemoryService:
                                               accepted_candidates=restored[0],
                                               publication_scope=publication_scope)
             yield lambda: None
+            return
+        fast = (candidate_checkpoint.journal.fast_extraction if candidate_checkpoint is not None
+                else getattr(write_api, "_fast_extraction", False))
+        if fast is True:
+            yield None
             return
         llm = self.get_llm()
         inputs = (self._summary_stage_inputs(messages, session_time, session_id, llm)
@@ -2109,6 +2137,7 @@ class MemoryService:
 
     def _chunk_and_extract_recoverable(self, write_api, ctx, session_id, journal, *, publication_scope=None,
                                        summary_future=None):
+        write_api = self._write_api_for_journal(write_api, journal)
         batch = journal.batch
         messages = batch["messages"]
         session_time = _parse_session_time(batch.get("session_time"))
@@ -2116,7 +2145,10 @@ class MemoryService:
         def make_chunks():
             if journal.extraction_engine == "deterministic":
                 return [messages]
-            chunker = self._get_chunker()
+            if journal.fast_extraction == self._fast_extraction_enabled():
+                chunker = self._get_chunker()
+            else:
+                chunker = self._get_chunker(fast=journal.fast_extraction)
             return chunker.chunk_messages(messages, flush=True).chunks if chunker else [messages]
 
         chunks = journal.chunks(make_chunks)
@@ -2179,6 +2211,11 @@ class MemoryService:
                             "writes_skipped", "writes_failed"):
                     aggregated[key] += result.get(key, 0)
                 aggregated["plans"].extend(result.get("plans", []))
+                if journal.fast_extraction and result.get("degraded"):
+                    aggregated.update(degraded=True, recovery_mode=result.get("recovery_mode", "partial"),
+                                      reason=result.get("reason", "Fast extraction returned partial results"))
+                    aggregated.setdefault("failed_nodes", []).extend(
+                        {"slot": f"chunk:{index}", **failure} for failure in result.get("failed_nodes", []))
         if failures:
             raise NodeProcessingPartialError([], failures)
         return aggregated
@@ -3012,10 +3049,18 @@ class MemoryService:
 
                 fs = self._get_context_fs()
                 scanner = AGFSCanonicalNodeScanner(fs, outbox=self._get_outbox_store(fs))
+            builder = build_agfs_lexical_records if self._agfs_retrieval_enabled else build_index_records
+            record_builder = builder
+            if not self._use_sql_metadata and getattr(fs, "dreaming_enabled", False) is True:
+                from commit.dreaming import projection_hidden
+
+                def record_builder(node):
+                    return [] if projection_hidden(node.metadata, _dt.now(UTC)) else builder(node)
+
             self._lexical_backfill = LexicalBackfill(
                 scanner,
                 self._lexical_index,
-                record_builder=build_agfs_lexical_records if self._agfs_retrieval_enabled else build_index_records,
+                record_builder=record_builder,
                 page_size=getattr(self._cfg, "retrieval_backfill_page_size", 500),
             )
         return self._lexical_backfill
@@ -3055,7 +3100,63 @@ class MemoryService:
                 logger.info("Shared BM25 index ready")
             return bm25_index
 
+    def _dreaming_source(self, source_ref, ctx):
+        from core.errors import NodeBrokenError, NodeNotFoundError
+
+        trace_uri, _, ordinal = source_ref.partition("#event-")
+        if trace_uri.startswith(f"ctx://{ctx.account_id}/traces/"):
+            store = self._get_trace_event_store()
+            if store is None or not store.dreaming_trace_is_visible(trace_uri, ctx):
+                return None
+            events, cursor = [], 0
+            while True:
+                page = store.read_skill_trace_event_page(
+                    account_id=ctx.account_id, evidence_uri=trace_uri, after_ordinal=cursor, limit=128,
+                )
+                events.extend(page["events"])
+                if page["done"]:
+                    break
+                if page["next_ordinal"] <= cursor:
+                    raise ValueError("trace paging did not advance")
+                cursor = page["next_ordinal"]
+            if not ordinal:
+                return events
+            from extraction.agent_memory import agent_source_body, project_trace
+
+            for lane in project_trace(events).values():
+                for event in lane:
+                    if str(event["ordinal"]) == ordinal:
+                        return agent_source_body(event)
+            return None
+        fs = self._get_context_fs()
+        path = source_ref.removeprefix("ctx://").split("/")
+        archive_uri = (source_ref.startswith("ctx://") and len(path) == 5
+                       and path[1] == "sessions" and path[3] == "history")
+        if source_ref.startswith("ctx://") and not archive_uri:
+            try:
+                return fs.read_node(source_ref, ctx)
+            except (AccessDeniedError, NodeNotFoundError, NodeBrokenError):
+                return None
+        archive_id = path[-1] if archive_uri else source_ref
+        if not _re.fullmatch(r"[A-Za-z0-9_-]+", archive_id):
+            return None
+        store = self._get_archive_store()
+        if store is None:
+            return None
+        locate = getattr(fs, "find_dreaming_archive_uri", None)
+        if callable(locate):
+            uri = locate(archive_id, ctx)
+            if not uri or (archive_uri and uri != source_ref):
+                return None
+            return store.read_archive(uri.split("/")[-3], archive_id, ctx)
+        if archive_uri:
+            return None
+        if ctx.agent_id == "outbox-worker":
+            ctx = replace(ctx, agent_id="")
+        return store.read_archive_by_id(archive_id, ctx)
+
     def _create_outbox_worker(self, fs):
+        from commit.dreaming import Dreaming
         from index.outbox_worker import OutboxWorker
 
         agfs_retrieval = self._agfs_retrieval_enabled
@@ -3065,6 +3166,14 @@ class MemoryService:
                           if not agfs_retrieval or self._cfg.retrieval_uses_lexical_projection else None),
             embedder=None if agfs_retrieval else self._get_shared_embedder(),
             fs=fs,
+            dreaming=Dreaming(
+                fs, enqueue_after_projection=not self._use_sql_metadata,
+                llm=self.get_llm(), outbox=self._get_outbox_store(fs),
+                allow_merge=self._cfg.storage_backend != "agfs" or not self._graph_enabled(),
+                read_source=self._dreaming_source, access_stats=self._dreaming_access.get_stats,
+                access_guard=self._dreaming_access.guard,
+            )
+                if getattr(fs, "dreaming_enabled", False) is True else None,
             llm=self.get_llm() if directory_summary_enabled else None,
             directory_summary_enabled=directory_summary_enabled,
             agent_memory_handler=self._process_agent_memory,
@@ -3103,11 +3212,15 @@ class MemoryService:
             if self._supports_batch_claim(outbox_store):
                 from index.sql_notify_listener import SQLNotifyListener
 
+                def sweep_dreaming():
+                    worker.sweep_dreaming(self._extraction_recovery_account_ids())
+
                 worker_id = f"sql-listener-{uuid4().hex[:8]}"
                 listener = SQLNotifyListener(
                     outbox_store=outbox_store,
                     worker=worker,
                     worker_id=worker_id,
+                    maintenance=sweep_dreaming if getattr(fs, "dreaming_enabled", False) is True else None,
                 )
                 self._outbox_listener = listener
                 self._outbox_thread = threading.Thread(
@@ -3133,6 +3246,8 @@ class MemoryService:
                         except Exception as exc:
                             logger.warning("Failed to list accounts for outbox scan: %s", exc)
                     try:
+                        if getattr(fs, "dreaming_enabled", False) is True:
+                            worker.sweep_dreaming(account_ids)
                         stats = worker.run_once(
                             outbox_store=outbox_store,
                             account_ids=account_ids,
@@ -3487,78 +3602,147 @@ class MemoryService:
     @_serialize_lazy_initialization("_write_api")
     def get_write_api(self):
         if self._write_api is None:
-            fs = self._get_context_fs()
-            if fs is None:
-                return None
-            outbox = self._get_outbox_store(fs)
-            if outbox is None:
-                return None
-            # Create SchemaRegistry for dynamic tool generation
-            schema_registry = None
-            try:
-                from extraction.schemas.registry import SchemaRegistry
-                schema_registry = SchemaRegistry()
-                if self._cfg.agent_memory_enabled:
-                    for category in ("case", "tool", "skill"):
-                        schema_registry.register(replace(schema_registry.get(category), enabled=False))
-                if self._cfg.skill_sedimentation_enabled:
-                    schema_registry.unregister("skill")
-                logger.info("SchemaRegistry initialized for dynamic tool generation")
-            except Exception as exc:
-                logger.warning("SchemaRegistry initialization failed; write API unavailable: %s", exc)
-                return None
-
-            # Create URIResolver for prefetch
-            uri_resolver = None
-            try:
-                from core.uri_resolver import URIResolver
-                if schema_registry:
-                    uri_resolver = URIResolver(schema_registry)
-                    logger.info("URIResolver initialized for prefetch")
-            except Exception as exc:
-                logger.warning("URIResolver initialization failed, prefetch disabled: %s", exc)
-
-            vector_index = None
-            embedder = None
-            if not self._agfs_retrieval_enabled:
-                vector_index = self._get_shared_vector_index()
-                embedder = self._get_shared_embedder()
-                self._ensure_scene_runtime()
-
-            graph_kwargs = {}
-            if self._graph_enabled():
-                from retrieval.authorized_vector_search import AuthorizedVectorSearch
-                from service.relation_candidate_service import RelationCandidateService
-                graph_kwargs = dict(graph_enabled=True,relation_store=self._get_relation_store(),
-                    relation_candidate_service=RelationCandidateService(AuthorizedVectorSearch(
-                        vector_index,embedder,ContextReader(fs=fs,storage_backend=self._cfg.storage_backend))))
-
-            self._write_api = MemoryWriteAPI(
-                fs=fs,
-                llm=self.get_llm(),
-                outbox_store=outbox,
-                schema_registry=schema_registry,
-                vector_index=vector_index,
-                embedder=embedder,
-                uri_resolver=uri_resolver,
-internal_tool_usage_tracker=self._internal_tool_usage,
-                extraction_mode=self._cfg.extraction_mode,
-                extraction_engine=self._cfg.extraction_engine,
-                deterministic_config=self._cfg.deterministic_config(),
-                decision_client=(self.get_decision_client()
-                                 if self._cfg.extraction_mode == "lazy" else None),
-                read_probability_threshold=self._cfg.read_probability_threshold,
-                source_occurrence_reconciliation_enabled=self._cfg.source_occurrence_reconciliation_enabled,
-                card_format_enabled=self._cfg.card_format_enabled,
-                dual_pass_enabled=self._cfg.dual_pass_enabled,
-                node_processing_enabled=self._cfg.node_processing_enabled,
-                directory_summary_enabled=self._cfg.directory_summary_enabled,
-                **graph_kwargs,
-            )
-            logger.info("WriteAPI ready (backend=%s, extraction_mode=%s)", self._cfg.storage_backend, self._cfg.extraction_mode)
-            # Start outbox worker so written memories get indexed
-            self._start_outbox_worker()
+            self._write_api = self._create_write_api(self._cfg.extraction_mode, self._cfg.extraction_engine)
+            if self._write_api is not None:
+                self._start_outbox_worker()
         return self._write_api
+
+    def _write_api_for_journal(self, api, journal):
+        from service.api import MemoryWriteAPI
+
+        if not isinstance(api, MemoryWriteAPI):
+            return api
+        frozen = frozen_extraction_config(journal.batch)
+        if frozen["engine"] != "llm":
+            return api
+        default_mode = "eager" if api._extraction_mode == "fast" else api._extraction_mode
+        mode = frozen.get("mode", default_mode)
+        if mode == api._extraction_mode and (mode != "fast" or api._fast_extraction):
+            return api
+        with self._init_lock:
+            key = (mode, "llm")
+            writer = self._journal_write_apis.get(key)
+            if writer is None:
+                writer = self._create_write_api(mode, "llm")
+                if writer is None:
+                    raise RecoveryPersistenceError("frozen extraction writer is unavailable")
+                for context_writer in (writer._writer, writer._session_writer):
+                    context_writer._uri_locks = api._writer._uri_locks
+                    context_writer._uri_locks_guard = api._writer._uri_locks_guard
+                self._journal_write_apis[key] = writer
+        return writer
+
+    def _create_write_api(self, extraction_mode, extraction_engine):
+        fs = self._get_context_fs()
+        if fs is None:
+            return None
+        outbox = self._get_outbox_store(fs)
+        if outbox is None:
+            return None
+        # Create SchemaRegistry for dynamic tool generation
+        schema_registry = None
+        try:
+            from extraction.schemas.registry import SchemaRegistry
+            schema_registry = SchemaRegistry()
+            if self._cfg.agent_memory_enabled:
+                for category in ("case", "tool", "skill"):
+                    schema_registry.register(replace(schema_registry.get(category), enabled=False))
+            if self._cfg.skill_sedimentation_enabled:
+                schema_registry.unregister("skill")
+            logger.info("SchemaRegistry initialized for dynamic tool generation")
+        except Exception as exc:
+            logger.warning("SchemaRegistry initialization failed; write API unavailable: %s", exc)
+            return None
+
+        # Create URIResolver for prefetch
+        uri_resolver = None
+        try:
+            from core.uri_resolver import URIResolver
+            if schema_registry:
+                uri_resolver = URIResolver(schema_registry)
+                logger.info("URIResolver initialized for prefetch")
+        except Exception as exc:
+            logger.warning("URIResolver initialization failed, prefetch disabled: %s", exc)
+
+        vector_index = None
+        embedder = None
+        if not self._agfs_retrieval_enabled:
+            vector_index = self._get_shared_vector_index()
+            embedder = self._get_shared_embedder()
+            self._ensure_scene_runtime()
+
+        graph_kwargs = {}
+        if self._graph_enabled():
+            from retrieval.authorized_vector_search import AuthorizedVectorSearch
+            from service.relation_candidate_service import RelationCandidateService
+            graph_kwargs = dict(graph_enabled=True,relation_store=self._get_relation_store(),
+                relation_candidate_service=RelationCandidateService(AuthorizedVectorSearch(
+                    vector_index,embedder,ContextReader(fs=fs,storage_backend=self._cfg.storage_backend))))
+
+        write_api = MemoryWriteAPI(
+            fs=fs,
+            llm=self.get_llm(),
+            outbox_store=outbox,
+            schema_registry=schema_registry,
+            vector_index=vector_index,
+            embedder=embedder,
+            uri_resolver=uri_resolver,
+            internal_tool_usage_tracker=self._internal_tool_usage,
+            extraction_mode=extraction_mode,
+            extraction_engine=extraction_engine,
+            deterministic_config=self._cfg.deterministic_config(),
+            decision_client=(self.get_decision_client()
+                             if extraction_mode == "lazy" else None),
+            read_probability_threshold=self._cfg.read_probability_threshold,
+            source_occurrence_reconciliation_enabled=self._cfg.source_occurrence_reconciliation_enabled,
+            card_format_enabled=self._cfg.card_format_enabled,
+            dual_pass_enabled=self._cfg.dual_pass_enabled,
+            node_processing_enabled=self._cfg.node_processing_enabled,
+            directory_summary_enabled=self._cfg.directory_summary_enabled,
+            **graph_kwargs,
+        )
+        logger.info("WriteAPI ready (backend=%s, extraction_mode=%s)", self._cfg.storage_backend, extraction_mode)
+        return write_api
+    def read_dreaming_memory(self, params: dict) -> dict:
+        """Read authorized atomic facts valid at the requested point in time."""
+        from commit.dreaming_facts import timestamp, visible_facts
+        from service.evidence_lifecycle import ensure_sources_active
+
+        ctx = params.get("_ctx") or self.build_context(params)
+        uri, when = params.get("uri"), timestamp(params.get("as_of"))
+        if not isinstance(uri, str) or not uri or when is None:
+            raise ValueError("Memory URI and ISO as_of are required")
+        fs = self._get_context_fs()
+        node = ensure_sources_active(fs.read_node(uri, ctx), fs, ctx)
+        facts = visible_facts(node, when)
+        return {"uri": node.uri, "version": node.metadata["version"], "as_of": when.isoformat(),
+                "facts": facts}
+
+    def restore_dreaming_memory(self, params: dict) -> dict:
+        """Queue restoration of a retired memory in the requesting owner's space."""
+        from datetime import UTC, datetime
+
+        from commit.dreaming import eligible, maintenance_event
+        from core.dreaming_evidence import node_created_at
+
+        ctx = params.get("_ctx") or self.build_context(params)
+        fs = self._get_context_fs()
+        if getattr(fs, "dreaming_enabled", False) is not True:
+            raise ValueError("Dreaming is disabled")
+        uri = params.get("uri")
+        if not isinstance(uri, str) or not uri:
+            raise ValueError("Memory URI is required")
+        node = fs.read_node(uri, ctx)
+        if node.owner_space not in {ctx.user_space_name(), ctx.agent_space_name()} or not eligible(node):
+            raise AuthorizationError("Memory restoration requires the node's owner space")
+        lifecycle = node.metadata.get("dreaming_review", {}).get("lifecycle", {})
+        if lifecycle.get("eligibility") != "retired":
+            return {"uri": uri, "status": "active"}
+        event = maintenance_event(uri, node.metadata["version"], day=datetime.now(UTC).date(),
+                                  restore=True, created_at=node_created_at(node.metadata))
+        self._get_outbox_store(fs).register_once(event, ctx)
+        self._start_outbox_worker()
+        return {"uri": uri, "event_id": event.event_id, "status": "queued"}
 
     def forget_memory(
         self,
@@ -3679,6 +3863,8 @@ internal_tool_usage_tracker=self._internal_tool_usage,
                 fs, cfg, fts_enabled=self._cfg.retrieval_uses_agfs_fts,
                 fts_ranker=self._cfg.retrieval_agfs_fts_ranker,
                 lexical_index=self._lexical_index, lexical_backfill=lexical_backfill,
+                access_tracker=(self._dreaming_access if getattr(fs, "dreaming_enabled", False)
+                                is True else None),
             )
             self._agfs_fts = pipeline.fts
             self._read_api = ReadAPI(
@@ -3778,6 +3964,8 @@ internal_tool_usage_tracker=self._internal_tool_usage,
                 assembly=ResultRanker(cfg, relation_store=relation_store),
                 config=cfg,
                 context_reader=context_reader,
+                access_tracker=(self._dreaming_access if getattr(fs, "dreaming_enabled", False)
+                                is True else None),
                 **graph_kwargs,
                 scene_ranker=self._scene_ranker,
                 scene_source=self._scene_source,
@@ -4224,6 +4412,7 @@ internal_tool_usage_tracker=self._internal_tool_usage,
             )
             self._session_mgr = SessionManager(
                 get_llm=self.get_llm,
+                fast_archive=self._fast_extraction_enabled(),
                 get_write_api=self.get_write_api,
                 get_agfs=self._get_context_fs,
                 get_archive_store=self._get_archive_store,
@@ -5835,6 +6024,8 @@ internal_tool_usage_tracker=self._internal_tool_usage,
         return outcome
 
     def _agent_turn_summary_request(self, ctx, journal, snapshot):
+        if journal.fast_extraction:
+            return None
         from extraction.summary_generator import SUMMARY_PROMPT, SUMMARY_SCHEMA
         from service.extraction_retry import source_only_reason
         from session.compressor import SessionCompressor
@@ -5858,7 +6049,7 @@ internal_tool_usage_tracker=self._internal_tool_usage,
                      or "summary" in batch["slots"])):
             return None
         manager = journal.manager
-        llm = manager._archive_compression_llm()
+        llm = manager._archive_compression_llm(journal)
         if llm is None or llm is not self.get_llm():
             return None
         archive_inputs = manager._archive_compression_inputs(archived, ctx.session_id, ctx, llm, batch["archive_id"])

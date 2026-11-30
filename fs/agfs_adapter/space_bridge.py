@@ -26,8 +26,8 @@ logger = logging.getLogger(__name__)
 class AGFSSpaceBridge(SQLContextFS):
     """Publish immutable AGFS bodies through the existing SQL node transaction."""
 
-    def __init__(self, pool, client, mount_prefix="/local"):
-        super().__init__(pool=pool)
+    def __init__(self, pool, client, mount_prefix="/local", *, dreaming_enabled=False):
+        super().__init__(pool=pool, dreaming_enabled=dreaming_enabled)
         self._agfs = AGFSContextFS(client=client, mount_prefix=mount_prefix)
         self._stage_pool = SharedConnectionPool(pool.connection_string, pool_size=1)
         self._content_reads = ThreadPoolExecutor(max_workers=8, thread_name_prefix="space-agfs")
@@ -240,9 +240,9 @@ class AGFSSpaceBridge(SQLContextFS):
                 AND (metadata->'agfs_content'->>'uri')=%s LIMIT 1""", (account, origin))
             if cur.fetchone() is None:
                 self.cleanup_shared(origin)
-                cur.execute("""UPDATE context_nodes SET metadata=metadata || %s::jsonb
+                cur.execute("""UPDATE context_nodes SET metadata=jsonb_set(metadata, '{agfs_purged}', 'true'::jsonb, true)
                     WHERE account_id=%s AND uri=%s AND metadata->>'state'='PURGED'""",
-                    (Json({"agfs_purged": True}), account, origin))
+                    (account, origin))
             return
         digest = event["payload"]["sha256"]
         path = f"{self._content_directory(origin)}/{digest}.json"

@@ -39,11 +39,12 @@ class NodeLLM:
         return [{"tool": "process_memory_nodes", "input": node_response(kwargs, self.decide(kwargs))}]
 
 
-def setup(decide, mode="eager"):
+def setup(decide, mode="eager", *, dreaming=False):
     from core.uri_resolver import URIResolver
     from extraction.schemas.registry import SchemaRegistry
     ctx = RequestContext(account_id="node-test", user_id="reader", agent_id="locomo", session_id="s", trace_id="t")
     fs = MemoryFS()
+    fs.dreaming_enabled = dreaming
     llm = NodeLLM(decide)
     registry = SchemaRegistry()
     api = MemoryWriteAPI(fs, llm, directory_summary_enabled=False, card_format_enabled=True,
@@ -134,6 +135,65 @@ def test_node_rendering_preserves_fact_prefixes():
     stored = next(iter(fs.nodes.values()))
     for fact in facts:
         assert "- " + fact in stored.content
+
+
+def test_dreaming_formats_new_fact_as_its_own_entity_card(monkeypatch):
+    monkeypatch.setattr(MemoryFS, "dreaming_candidates", lambda *_: [], raising=False)
+    fact = "Caroline's necklace has a heart charm."
+    ctx, fs, _, api = setup(lambda _: [operation([0], fact=fact)], dreaming=True)
+    previous = api.write_memory(card(), ctx)["target_uri"]
+    new_draft = replace(card(), content=fact, provenance_ids=["new-conversation"])
+    api._pipeline.extract = lambda *args, **kwargs: [new_draft]
+
+    api.commit_session([{"role": "user", "content": fact}], ctx)
+
+    original, observation = fs.nodes.values()
+    assert original.uri == previous
+    assert original.content == card().content
+    assert observation.content == "# necklace\n\n## Features\n- " + fact
+    assert observation.metadata["dreaming_deferred"] is True
+
+
+@pytest.mark.parametrize("category", ["entity", "preference"])
+@pytest.mark.parametrize("mode", ["eager", "lazy"])
+def test_dreaming_node_processing_keeps_verified_topic_aliases(monkeypatch, category, mode):
+    monkeypatch.setattr(MemoryFS, "dreaming_candidates", lambda *_: [], raising=False)
+    ctx, fs, llm, api = setup(lambda _: [], mode=mode, dreaming=True)
+    first = card()
+    second = replace(first, routing_key="grandmas_necklace", object_name="Grandma's necklace",
+                     content="The necklace has a heart charm.", provenance_ids=["new-conversation"])
+    if category == "preference":
+        first = replace(first, category=category, routing_key="unsweetened_drinks", object_name="",
+                        abstract="Prefers tea without sugar.", overview="- Prefers tea without sugar.",
+                        content="# Drink preferences\n\n- Prefers tea without sugar.", who=ctx.user_id)
+        second = replace(first, routing_key="sugar_free_beverages",
+                         content="Orders coffee without sugar.", provenance_ids=["new-conversation"])
+    previous = api.write_memory(first, ctx)["target_uri"]
+
+    def identities(prompt, schema):
+        if "groups" in schema["properties"]:
+            return {"groups": [[0, 1]]}
+        if "valid" in schema["properties"]:
+            return {"valid": True}
+        return NodeLLM.complete_json(llm, prompt, schema)
+
+    def format_node(call):
+        draft, = node_payload(call)["drafts"]
+        op = operation([0], fact=second.content)
+        op.update(routing_key=draft["routing_key"], object_name=draft["object_name"],
+                  abstract=second.content, overview=[second.content])
+        return [op]
+
+    llm.complete_json, llm.decide = identities, format_node
+    api._pipeline.extract = lambda *args, **kwargs: [second]
+    api.commit_session([{"role": "user", "content": second.content}], ctx)
+
+    original, observation = fs.nodes.values()
+    assert original.uri == previous and original.content == first.content
+    assert second.content in observation.content
+    assert observation.metadata["dreaming_deferred"] is True
+    assert set(original.metadata["routing_key_aliases"]) & set(observation.metadata["routing_key_aliases"])
+    assert second.routing_key in observation.metadata["routing_key_aliases"]
 
 
 @pytest.mark.parametrize("category,holders", [("entity", (None, None)), ("preference", (None, "user"))])

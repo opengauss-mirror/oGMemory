@@ -11,12 +11,12 @@ from urllib.parse import quote, unquote, urlparse
 from core.errors import NodeNotFoundError
 from core.memory_names import is_safe_memory_key
 from core.models import ContextNode, RequestContext
+from retrieval.context_reader import project_active_memory
 from server.mcp_security import (
     UNTRUSTED_DATA_NOTICE,
     is_not_found_or_not_visible_error,
     raise_not_found_or_not_visible,
 )
-from service.evidence_lifecycle import ensure_sources_active
 
 
 @dataclass(frozen=True)
@@ -58,7 +58,7 @@ _HIDDEN_RESOURCE_TYPES = {"session_summary", "session_archive"}
 _WRITE_TOOLSETS = {"read-write", "read_write", "readwrite", "all", "full"}
 _DELETE_TOOLSETS = {"all", "full"}
 _READ_ONLY_TOOLSETS = {"read-only", "read_only", "readonly"}
-_CODE_TOOLSETS = {"code"}
+_CODE_TOOLSETS = {"code", "search-only"}
 
 
 @dataclass(frozen=True)
@@ -239,7 +239,14 @@ def _owner_candidates(base_uri, owner_candidates, memory_id, ctx, context_fs, *,
     yield from matches
 
 
-def read_case_node(uri, ctx, context_fs, read_node, *, owner_agent_id=None, owner_scope=None):
+def read_projected_node(context_fs, read_node, uri, ctx, *, unit_key=None):
+    resolve_alias = (getattr(type(context_fs), "read_dreaming_alias", None)
+                     if getattr(context_fs, "dreaming_enabled", False) is True else None)
+    node = resolve_alias(context_fs, uri, ctx) if resolve_alias else read_node(uri, ctx)
+    return project_active_memory(node, context_fs, ctx, unit_key=unit_key)
+
+
+def read_case_node(uri, ctx, context_fs, read_node, *, owner_agent_id=None, owner_scope=None, unit_key=None):
     """Use the existing name lookup in each authorized case directory."""
     from retrieval.owner_scope import visible_agent_ids
 
@@ -262,7 +269,7 @@ def read_case_node(uri, ctx, context_fs, read_node, *, owner_agent_id=None, owne
         exact = [f"{directory}/{name}" for name in names]
         for candidate in _owner_candidates(directory, exact, memory_id, ctx, context_fs, list_physical=list_physical):
             try:
-                node = ensure_sources_active(read_node(candidate, ctx), context_fs, ctx)
+                node = read_projected_node(context_fs, read_node, candidate, ctx, unit_key=unit_key)
             except Exception as exc:
                 if not is_not_found_or_not_visible_error(exc):
                     raise
@@ -443,7 +450,7 @@ def render_collection_resource(
                 internal_uri = f"ctx://{ctx.account_id}/users/{ctx.user_id}/memories/profile"
                 if context_fs.exists(internal_uri, ctx):
                     try:
-                        node = ensure_sources_active(context_fs.read_node(internal_uri, ctx), context_fs, ctx)
+                        node = project_active_memory(context_fs.read_node(internal_uri, ctx), context_fs, ctx)
                     except NodeNotFoundError:
                         pass
                     else:
@@ -501,7 +508,7 @@ def render_item_resource(service: Any, uri: str, ctx: RequestContext) -> dict[st
             return _truncate_payload(_node_detail(node), _configured_max_response_chars(service))
         for internal_uri in iter_internal_uri_candidates(uri, ctx, context_fs):
             try:
-                node = ensure_sources_active(context_fs.read_node(internal_uri, ctx), context_fs, ctx)
+                node = read_projected_node(context_fs, context_fs.read_node, internal_uri, ctx)
                 return _truncate_payload(
                     _node_detail(node),
                     _configured_max_response_chars(service),
@@ -553,7 +560,7 @@ def visible_memory_nodes(context_fs, base_uri, ctx, limit, *, after_uri=None):
             if cursor is not None and order_key(node.uri) <= cursor:
                 continue
             try:
-                visible.append(ensure_sources_active(node, context_fs, ctx))
+                visible.append(project_active_memory(node, context_fs, ctx))
             except NodeNotFoundError:
                 pass
         if len(nodes) < remaining:
@@ -634,6 +641,10 @@ def mcp_code_edit_tools_enabled(cfg: Any) -> bool:
     return bool(getattr(cfg, "mcp_enable_code_edit_tools", False))
 
 
+def mcp_search_only(cfg: Any) -> bool:
+    return _normalized_toolset(cfg) == "search-only"
+
+
 def mcp_code_toolset_enabled(cfg: Any) -> bool:
     """Return whether MCP exposes the isolated code-oriented tool surface."""
 
@@ -644,7 +655,7 @@ def _normalized_toolset(cfg: Any) -> str:
     toolset = str(getattr(cfg, "mcp_default_toolset", "read-only") or "read-only").strip().lower()
     if toolset in _READ_ONLY_TOOLSETS | _WRITE_TOOLSETS | _DELETE_TOOLSETS | _CODE_TOOLSETS:
         return toolset
-    raise ValueError("mcp_default_toolset must be read-only, read-write, all, full, or code")
+    raise ValueError("mcp_default_toolset must be read-only, read-write, all, full, code, or search-only")
 
 
 def _configured_max_response_chars(service: Any) -> int:

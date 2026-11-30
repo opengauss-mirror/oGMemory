@@ -223,7 +223,7 @@ def _resolve_optional_bool(yaml_val: Any, env_name: str) -> bool | None:
     raise ValueError(f"{env_name} must be a boolean")
 
 
-def _resolve_filter_int(yaml_val: Any, env_name: str, default: int) -> int:
+def _resolve_filter_int(yaml_val: Any, env_name: str, default: int | None) -> int | None:
     """Resolve a filter integer without silently truncating YAML numbers."""
 
     value = yaml_val if yaml_val is not None else os.environ.get(env_name)
@@ -470,6 +470,105 @@ def _run_secret_command(command_spec: SecretCommandSpec, *, label: str) -> str:
     return value
 
 
+@dataclass(frozen=True)
+class ExternalKnowledgeBaseConfig:
+    provider: str
+    base_url: str
+    api_key: str = field(repr=False)
+    account_namespaces: dict[str, str]
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.provider, str) or not self.provider.strip():
+            raise ValueError("knowledge_base.external.provider must be a nonempty string")
+        _validate_knowledge_base_url(self.base_url)
+        if not isinstance(self.api_key, str) or not self.api_key.strip():
+            raise ValueError("knowledge_base.external.api_key must be a nonempty string")
+        namespaces = self.account_namespaces
+        if not isinstance(namespaces, dict) or not all(
+            isinstance(value, str) and 1 <= len(value) <= 128 and value.strip() == value
+            for pair in namespaces.items()
+            for value in pair
+        ):
+            raise ValueError(
+                "knowledge_base.external.account_namespaces requires nonempty account and "
+                "namespace strings up to 128 characters"
+            )
+        if len(set(namespaces.values())) != len(namespaces):
+            raise ValueError("knowledge_base.external.account_namespaces must be one-to-one")
+
+
+def _validate_knowledge_base_url(base_url: str) -> None:
+    error = "knowledge_base.external.base_url must be an HTTP(S) URL without credentials, query or fragment"
+    if (
+        not isinstance(base_url, str)
+        or any(char.isspace() or not char.isprintable() for char in base_url)
+        or any(char in base_url for char in "\\?#")
+    ):
+        raise ValueError(error)
+    try:
+        url = urlsplit(base_url)
+        port = url.port
+    except ValueError:
+        raise ValueError(error) from None
+    if (
+        url.scheme not in {"http", "https"}
+        or not url.hostname
+        or "%" in url.hostname
+        or url.username is not None
+        or url.netloc.endswith(":")
+        or port == 0
+    ):
+        raise ValueError(error)
+
+
+@dataclass(frozen=True)
+class KnowledgeBaseConfig:
+    mode: str = "local"
+    external: ExternalKnowledgeBaseConfig | None = None
+
+    def __post_init__(self) -> None:
+        if self.mode not in ("local", "external"):
+            raise ValueError("knowledge_base.mode must be local or external")
+        if self.mode == "external" and not isinstance(self.external, ExternalKnowledgeBaseConfig):
+            raise ValueError("knowledge_base.external must be configured in external mode")
+
+    @classmethod
+    def from_mapping(cls, raw: Any) -> KnowledgeBaseConfig:
+        if raw is None:
+            raw = {}
+        if not isinstance(raw, dict):
+            raise ValueError("knowledge_base must be a mapping")
+        mode = _resolve(raw.get("mode"), "OGMEM_KNOWLEDGE_BASE_MODE", "local")
+        if mode != "external":
+            return cls(mode=mode)
+
+        external = raw.get("external")
+        if external is None:
+            external = {}
+        if not isinstance(external, dict):
+            raise ValueError("knowledge_base.external must be a mapping")
+
+        env_prefix = "OGMEM_KNOWLEDGE_BASE_EXTERNAL_"
+        strings = {}
+        for name in ("provider", "base_url", "api_key"):
+            value = external.get(name)
+            if value is not None and not isinstance(value, str):
+                raise ValueError(f"knowledge_base.external.{name} must be a string")
+            strings[name] = _resolve(value, env_prefix + name.upper(), "")
+        namespaces = _resolve_json_object(
+            external.get("account_namespaces"), env_prefix + "ACCOUNT_NAMESPACES"
+        )
+        return cls(
+            mode=mode,
+            external=ExternalKnowledgeBaseConfig(
+                provider=strings["provider"],
+                base_url=strings["base_url"],
+                api_key=strings["api_key"],
+                account_namespaces=namespaces,
+            ),
+        )
+
+
 @dataclass
 class OgMemConfig:
     """All ogmemory configuration in one place."""
@@ -602,6 +701,7 @@ class OgMemConfig:
     mcp_max_request_bytes: int = 1048576
     mcp_max_sse_connections: int = 64
     mcp_max_response_chars: int = 50000
+    mcp_candidate_search_default_deadline_ms: int | None = None
     mcp_collection_limit: int = 50
     mcp_allowed_origins: list[str] = field(default_factory=list)
     mcp_allowed_hosts: list[str] = field(default_factory=lambda: ["127.0.0.1", "localhost"])
@@ -679,7 +779,7 @@ class OgMemConfig:
     agent_shared_list: list[str] = field(default_factory=list)
 
     # -- Memory extraction -----------------------------------------------------
-    extraction_mode: str = "eager"  # "eager" (prefetch + single-shot) or "lazy" (ReAct loop)
+    extraction_mode: str | None = None
     after_turn_threshold: int = 400
     agent_turn_workers: int = DEFAULT_AGENT_TURN_WORKERS
     agent_turn_scheduler_owner: bool = True
@@ -778,6 +878,7 @@ class OgMemConfig:
     deterministic_spacy_model_en: str = DeterministicConfig.spacy_model_en
     deterministic_spacy_model_zh: str = DeterministicConfig.spacy_model_zh
     deterministic_on_model_missing: str = DeterministicConfig.on_model_missing
+    knowledge_base: KnowledgeBaseConfig = field(default_factory=KnowledgeBaseConfig)
 
     @property
     def evidence_enabled(self) -> bool:
@@ -828,6 +929,14 @@ class OgMemConfig:
             raise ValueError("dual_pass_enabled must be a boolean")
         if type(self.node_processing_enabled) is not bool:
             raise ValueError("node_processing_enabled must be a boolean")
+        if self.extraction_mode is None:
+            eager_options_enabled = (
+                self.source_occurrence_reconciliation_enabled
+                or self.dual_pass_enabled
+                or self.node_processing_enabled
+                or self.directory_summary_enabled
+            )
+            self.extraction_mode = "eager" if eager_options_enabled else "fast"
         if self.graph_backend not in {"none", "sql"}:
             raise ValueError("graph.backend must be none or sql")
         if self.graph_backend == "sql" and self.storage_backend != "sql":
@@ -1005,6 +1114,9 @@ class OgMemConfig:
             raise ValueError("code_retrieval_snippet_chars cannot exceed batch chars")
         if self.code_retrieval_route_deadline_ms > 60000:
             raise ValueError("code_retrieval_route_deadline_ms must not exceed 60000")
+        deadline = self.mcp_candidate_search_default_deadline_ms
+        if deadline is not None and (type(deadline) is not int or not 1 <= deadline <= 360_000):
+            raise ValueError("mcp_candidate_search_default_deadline_ms must be an integer from 1 to 360000")
         candidate_local_limits = (
             "code_retrieval_candidate_discovery_pool_limit",
             "code_retrieval_candidate_file_limit",
@@ -1344,6 +1456,7 @@ class OgMemConfig:
 
         cfg = cls(
             decision=decision_config,
+            knowledge_base=KnowledgeBaseConfig.from_mapping(raw.get("knowledge_base")),
             # LLM
             provider=_resolve(llm.get("provider"), "CONTEXTENGINE_PROVIDER", "mock"),
             openai_api_key=llm_api_key,
@@ -2043,6 +2156,11 @@ class OgMemConfig:
                 50000,
                 int,
             ),
+            mcp_candidate_search_default_deadline_ms=_resolve_filter_int(
+                mcp.get("candidate_search_default_deadline_ms"),
+                "OGMEM_MCP_CANDIDATE_SEARCH_DEFAULT_DEADLINE_MS",
+                None,
+            ),
             mcp_collection_limit=_resolve(
                 mcp.get("collection_limit"),
                 "OGMEM_MCP_COLLECTION_LIMIT",
@@ -2247,7 +2365,7 @@ class OgMemConfig:
             extraction_mode=_resolve(
                 memory.get("extraction", {}).get("mode"),
                 "OGMEM_EXTRACTION_MODE",
-                "eager",
+                None,
             ),
             read_probability_threshold=memory.get("extraction", {}).get("read_probability_threshold", 0.70),
             dual_pass_enabled=_resolve_bool(
@@ -2713,6 +2831,8 @@ class OgMemConfig:
                 return "<configured>"
             if "command" in lowered and value is not None:
                 return "<configured>"
+            if isinstance(value, (KnowledgeBaseConfig, ExternalKnowledgeBaseConfig)):
+                return {f.name: sanitize(f.name, getattr(value, f.name)) for f in fields(value)}
             if isinstance(value, dict):
                 return {str(key): sanitize(str(key), item) for key, item in value.items()}
             if isinstance(value, (list, tuple)):

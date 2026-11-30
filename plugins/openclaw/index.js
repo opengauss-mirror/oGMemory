@@ -1361,8 +1361,10 @@ function requireSuccessfulTransportResult(method, result) {
   if (!result) {
     throw new Error(`og-memory ${method} failed: empty transport response`);
   }
-  if (result.error && !degradedWriteSettled(result)) {
-    throw new Error(`og-memory ${method} failed: ${result.error}`);
+  if ((result.error || result.httpStatus >= 400 || result.status === "transport_error")
+      && !degradedWriteSettled(result)) {
+    const reason = result.error || result.error_code || result.error_type || `HTTP ${result.httpStatus}`;
+    throw new Error(`og-memory ${method} failed: ${reason}`, { cause: result });
   }
   return result;
 }
@@ -1421,18 +1423,28 @@ export async function runCompactControlFlow({
     return delegateCompactionToRuntimeOrThrow({ params, runtimeDelegate, loadDelegate });
   }
   if ((successfulResult.ok || degraded) && successfulResult.compacted) {
-    const boundary = await persistTakeoverCompactionBoundary({
-      sessionFile: params?.sessionFile,
-      summary: successfulResult.result?.summary,
-      tokensBefore: successfulResult.result?.tokensBefore,
-      details: successfulResult.result?.details,
-      params,
-      upstreamFirstKeptEntryId: successfulResult.result?.firstKeptEntryId,
-    });
-    if (boundary?.firstKeptEntryId) {
+    try {
+      const boundary = await persistTakeoverCompactionBoundary({
+        sessionFile: params?.sessionFile,
+        summary: successfulResult.result?.summary,
+        tokensBefore: successfulResult.result?.tokensBefore,
+        details: successfulResult.result?.details,
+        params,
+        upstreamFirstKeptEntryId: successfulResult.result?.firstKeptEntryId,
+      });
+      if (!boundary?.firstKeptEntryId || !boundary?.compactionEntryId) {
+        throw new Error("Compaction boundary persistence was not confirmed");
+      }
       successfulResult.result = {
         ...(successfulResult.result ?? {}),
         firstKeptEntryId: boundary.firstKeptEntryId,
+      };
+    } catch (error) {
+      console.error("[og-memory] takeover compaction boundary failed:", error);
+      return {
+        ok: false,
+        compacted: false,
+        reason: `oGMemory backend compact completed; local compaction boundary failed: ${error.message}`,
       };
     }
   }
@@ -1795,7 +1807,10 @@ export default {
     };
 
     function call(method, params) {
-      return callHttp(ogmemUrl, method, params, authCfg);
+      return callHttp(ogmemUrl, method, params, {
+        ...authCfg,
+        structuredFailures: method === "prepare_compaction" || method === "compact",
+      });
     }
 
     function callAsync(method, params, requestTimeoutMs) {

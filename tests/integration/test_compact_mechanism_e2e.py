@@ -117,6 +117,7 @@ def _service(
         account_id="acct-e2e",
         user_id="user-e2e",
         agent_id="agent-e2e",
+        extraction_mode="eager",
         rolling_compress_enabled=True,
         rolling_compress_fallback_enabled=False,
         after_turn_threshold=after_turn_threshold,

@@ -349,6 +349,16 @@ def _sensitive_candidate_has_direct_user_support(
     return False
 
 
+def _has_selected_span_user_support(candidate: CandidateMemory, user_text: str) -> bool:
+    if candidate.category not in {"profile", "preference"}:
+        return True
+    return all(
+        (str(step.evidence_quote or "").strip() or step.category == "preference")
+        and _sensitive_candidate_has_direct_user_support(step, user_text, step.evidence_quote)
+        for step in incremental_source_steps(candidate)
+    )
+
+
 def _get_default_schema_registry() -> SchemaRegistry:
     global _DEFAULT_SCHEMA_REGISTRY, EXTRACTION_TOOLS, TOOL_TO_CATEGORY
     if _DEFAULT_SCHEMA_REGISTRY is None:
@@ -557,6 +567,7 @@ class Extractor:
         source_occurrence_reconciliation_enabled: bool = False,
         dual_pass_enabled: bool = True,
         node_processing_enabled: bool = False,
+        defer_semantic: bool = False,
         activation_enabled: bool = False,
         decision_client=None,
         read_probability_threshold: float = 0.70,
@@ -621,6 +632,7 @@ class Extractor:
             raise ValueError("dual_pass_enabled must be a boolean")
         self._dual_pass_enabled = dual_pass_enabled
         self._node_processing_enabled = node_processing_enabled
+        self._defer_semantic = defer_semantic
         if node_processing_enabled:
             self._dual_pass_enabled = False
         self._activation_enabled = activation_enabled
@@ -630,7 +642,7 @@ class Extractor:
         validate_prompt_manager(self._prompt_manager, self._extraction_template)
         self._prefetcher: MemoryPrefetcher | None = None
         if (fs and uri_resolver and self._schema_registry
-                and ((vector_index is not None and embedder is not None)
+                and (mode == "fast" or (vector_index is not None and embedder is not None)
                      or (mode == "lazy" and decision_client is not None))):
             self._prefetcher = MemoryPrefetcher(fs, vector_index, embedder, self._schema_registry, uri_resolver)
             logger.info(f"Extractor: prefetcher enabled ({mode} mode)")
@@ -1035,6 +1047,8 @@ class Extractor:
                         # contract) — not be degraded to a dropped span.
                         raise
                     except Exception as exc:
+                        if temperature is None and isinstance(exc, LLMTransientError):
+                            raise
                         # Transient failure that exhausted its per-pass retry
                         # budget inside the worker. Same degradation
                         # semantics as _structure_prepared_span_dual: default
@@ -1078,7 +1092,7 @@ class Extractor:
                 # propagates them, and the finalize path must not become a
                 # hole that masks an internal fault as graceful degradation.
                 raise
-            except (OperationDeadlineExceededError, UsagePersistenceError, UnsupportedAssemblyTemplateError):
+            except (LLMTransientError, OperationDeadlineExceededError, UsagePersistenceError, UnsupportedAssemblyTemplateError):
                 raise
             except Exception as exc:
                 # Partial-chunk resilience: one span's total failure (all
@@ -1163,14 +1177,18 @@ class Extractor:
                     additions.append(candidate)
         if self._reconcile_source_occurrences_enabled():
             occurrence_entries = [(span, [candidate for candidate in batch if not candidate.target_uri
+                                         and not self._defer_occurrence(candidate)
                                          and not (getattr(self, "_node_processing_enabled", False)
                                                   and candidate.category in {"entity", "preference"})
                                          and not (profile_target and user_profile(candidate))
                                          and candidate.confidence >= _CONFIDENCE_THRESHOLD])
                                   for span, batch in sorted(span_results, key=lambda item: (item[0].start, item[0].end))]
-            additions = (reconcile_source_occurrences(occurrence_entries, ctx, archive_id, self._llm,
-                                                       **({"checkpoint": runtime.checkpoint} if runtime else {}))
-                         if reconcile_additions else additions)
+            if reconcile_additions:
+                deferred = [candidate for candidate in additions if self._defer_occurrence(candidate)]
+                additions = [*deferred, *reconcile_source_occurrences(
+                    occurrence_entries, ctx, archive_id, self._llm,
+                    **({"checkpoint": runtime.checkpoint} if runtime else {}),
+                )]
             result = self._merge_preserving_new_occurrences(additions)
         else:
             result = self._merge_drafts(additions)
@@ -1433,6 +1451,8 @@ class Extractor:
                         check_deadline()
                         continue
                     if temperature is None:
+                        if isinstance(exc, LLMTransientError):
+                            raise
                         logger.error(
                             "Span %d-%d extraction failed after %d attempts "
                             "(%s: %s) — dropping the span, keeping others",
@@ -1466,17 +1486,26 @@ class Extractor:
         # occurrence wording, then reattach after all span reconciliation.
         proposals = take(candidates)
         if None in outcome.native_runs and 0 in outcome.native_runs:
-            normalizer = (normalize_same_span_occurrence_runs if self._reconcile_source_occurrences_enabled()
+            normalizer = (normalize_same_span_occurrence_runs if (
+                          self._reconcile_source_occurrences_enabled() or getattr(self, "_defer_semantic", False))
                           else normalize_same_span_case_runs)
             candidates = normalizer(outcome.native_runs[None], outcome.native_runs[0])
-        candidates = (self._merge_preserving_new_occurrences(candidates)
-                      if self._reconcile_source_occurrences_enabled() else self._merge_drafts(candidates))
         prepared = outcome.prepared
         source = prepared.source_context or prepared.span.safe_user_text
+        if self._reconcile_source_occurrences_enabled():
+            candidates = self._merge_preserving_new_occurrences(candidates)
+        else:
+            candidates = self._merge_drafts(candidates)
         if getattr(self, "_node_processing_enabled", False):
             candidates = [replace(c, source_contexts=[source])
                           if validate_attribution(c, user_id=ctx.user_id if ctx else None).category
                           in {"entity", "preference"} else c for c in candidates]
+        if getattr(self, "_defer_semantic", False):
+            evidence = " ".join(source.split())
+            for candidate in candidates:
+                quote = " ".join((candidate.evidence_quote or "").split())
+                if quote and quote in evidence:
+                    candidate.metadata = {**candidate.metadata, "dreaming_evidence_verified": True}
         read_versions = dict(prepared.span.prefetch_result.read_versions) if prepared.span.prefetch_result else {}
         if prepared.span.successful_read_versions:
             successful = prepared.span.successful_read_versions
@@ -1493,17 +1522,22 @@ class Extractor:
         from extraction.relation_proposals import attach, take
         proposals = take(candidates)
         runtime = _EXTRACTION_RUNTIME.get()
-        candidates = qualify_occurrence_drafts(
-            candidates, source, prepared.span.safe_user_text, read_versions,
+        qualified = qualify_occurrence_drafts(
+            candidates,
+            source, prepared.span.safe_user_text, read_versions,
             self._fs, self._uri_resolver, self._schema_registry, ctx, self._llm,
             self._occurrence_update_eligible,
             **({"checkpoint": runtime.checkpoint} if runtime else {}),
         )
+        deferred, candidates = [], []
+        for candidate in qualified:
+            (deferred if self._defer_occurrence(candidate) else candidates).append(candidate)
         # Bound revisions have already verified their retained facts against stored
         # evidence. Source-only event reconciliation applies to remaining additions.
         if not self._reconcile_source_occurrences_enabled():
             candidates = reconcile_event_drafts(candidates, source, self._llm,
                                                 **({"checkpoint": runtime.checkpoint} if runtime else {}))
+        candidates = [*deferred, *candidates]
         targets = [candidate.target_uri for candidate in candidates
                    if candidate.category in {"event", "case"} and candidate.target_uri]
         profiles = [candidate for candidate in candidates
@@ -1518,6 +1552,17 @@ class Extractor:
         attach(candidates, proposals)
         return candidates
 
+    def _defer_occurrence(self, candidate):
+        return candidate.category in {"event", "case"} and self._defer_addition(candidate)
+
+    def _defer_addition(self, candidate):
+        return (
+            getattr(self, "_defer_semantic", False) and not candidate.target_uri
+            and candidate.category in {"entity", "preference", "pattern", "event", "case"}
+            and bool(candidate.provenance_ids)
+            and (self._occurrence_update_eligible is None or self._occurrence_update_eligible(candidate))
+        )
+
     def _reconcile_source_occurrences_enabled(self):
         """Declared lazy mode never incurs the opt-in extra occurrence calls."""
         return (getattr(self, "_mode", "eager") == "eager"
@@ -1531,11 +1576,14 @@ class Extractor:
         return [*occurrences, *self._merge_drafts(others)]
 
     def _merge_drafts(self, candidates):
+        deferred, inline = [], []
+        for candidate in candidates:
+            (deferred if self._defer_addition(candidate) else inline).append(candidate)
         if getattr(self, "_node_processing_enabled", False):
-            topics = [c for c in candidates if c.category in {"entity", "preference"}]
-            others = [c for c in candidates if c.category not in {"entity", "preference"}]
-            return [*topics, *self._merge_dual_run(others)]
-        return self._merge_dual_run(candidates)
+            topics = [c for c in inline if c.category in {"entity", "preference"}]
+            others = [c for c in inline if c.category not in {"entity", "preference"}]
+            return [*deferred, *topics, *self._merge_dual_run(others)]
+        return [*deferred, *self._merge_dual_run(inline)]
 
     def _resolve_native_span_outcome(
         self,
@@ -2503,6 +2551,12 @@ class Extractor:
         if self._activation_enabled:
             prefix += self._prompt_manager.render(
                 self._extraction_template, "lazy_tools_instruction") + "\n\n"
+        if getattr(self, "_defer_semantic", False):
+            prefix += (
+                "For entity, preference, pattern, event and case, publish each source-supported "
+                "observation. Use a read-bound update when the source explicitly corrects or changes "
+                "an identified memory. Use existing context to resolve references.\n\n"
+            )
         identity_prefix = prefix
         if session_summary:
             # Incremental batches often omit the earlier turn naming the project.
@@ -2646,21 +2700,10 @@ class Extractor:
         """Assign provenance ID to all candidates from a single span."""
         if not span:
             return
-        filter_sensitive = span.had_externalized_stub
-        if filter_sensitive:
+        if span.had_externalized_stub:
             retained = []
             for candidate in candidates:
-                if candidate.category not in {"profile", "preference"}:
-                    retained.append(candidate)
-                    continue
-                supported_by_user = all(
-                    (str(step.evidence_quote or "").strip() or step.category == "preference")
-                    and _sensitive_candidate_has_direct_user_support(
-                        step, span.safe_user_text, step.evidence_quote,
-                    )
-                    for step in incremental_source_steps(candidate)
-                )
-                if supported_by_user:
+                if _has_selected_span_user_support(candidate, span.safe_user_text):
                     retained.append(candidate)
                     continue
                 logger.warning(
@@ -2670,6 +2713,11 @@ class Extractor:
                     candidate.routing_key,
                 )
             candidates[:] = retained
+        self._bind_provenance(candidates, span, archive_id)
+
+    @staticmethod
+    def _bind_provenance(candidates: list[CandidateMemory], span: _Span, archive_id: str | None) -> None:
+        """Attach source IDs and assertions to validated candidates."""
         prov_id = None
         if archive_id and span.message_ids:
             from core.provenance_resolver import ProvenanceResolver
@@ -2689,10 +2737,11 @@ class Extractor:
                 if bound:
                     candidate.metadata[EVIDENCE_KEY] = merge_evidence(candidate.metadata.get(EVIDENCE_KEY), bound)
 
-    def _parse_candidate_calls(self, calls, prefetch_result, ctx, *, output_label="native tool calls"):
+    def _parse_candidate_calls(self, calls, prefetch_result, ctx, *, output_label="native tool calls",
+                               prior_contents=None):
         try:
             return self._parse_candidate_calls_checked(
-                calls, prefetch_result, ctx, output_label=output_label,
+                calls, prefetch_result, ctx, output_label=output_label, prior_contents=prior_contents,
             )
         except (ToolCallProtocolError, ValidationError, ValueError, TypeError) as exc:
             # LLM-output problems: keep the existing protocol / repair flow.
@@ -2702,8 +2751,10 @@ class Extractor:
             # output-repair paths — surface it immediately.
             raise _SpanProgrammingError(f"{type(exc).__name__}: {exc}") from exc
 
-    def _parse_candidate_calls_checked(self, calls, prefetch_result, ctx, *, output_label="native tool calls"):
+    def _parse_candidate_calls_checked(self, calls, prefetch_result, ctx, *, output_label="native tool calls",
+                                       prior_contents=None):
         from extraction.relation_proposals import attach, parse_proposal
+        prior_contents = prior_contents or {}
         contents = {}
         entries = []
         proposals = []
@@ -2720,7 +2771,7 @@ class Extractor:
                 parsed = parse_tool_call(
                     call["tool"], inputs, self._schema_registry,
                     read_nodes=prefetch_result.read_nodes if prefetch_result else None, ctx=ctx,
-                    current_content=contents.get(key),
+                    current_content=contents.get(key, prior_contents.get(key)),
                     **({"activation_enabled": True} if self._activation_enabled else {}),
                 )
                 candidate = parsed[2]

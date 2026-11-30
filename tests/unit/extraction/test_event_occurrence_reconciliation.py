@@ -44,6 +44,21 @@ def test_dual_run_rephrasing_keeps_one_complete_event_and_all_sources():
     assert "Nora inspected Atlas once" in llm.complete_json.call_args_list[0].args[0]
 
 
+def test_dreaming_preserves_sourced_event_observations_across_native_runs():
+    quote = "Nora inspected Atlas once."
+    drafts = [event(evidence_quote=quote), event(content="The gauge measured 5 bar.",
+                                                provenance_ids=["archive:2"])]
+    extractor, _, prepared = setup(drafts, [])
+    extractor._defer_semantic = True
+    ctx = RequestContext("a", "u", "g", "s", "t")
+
+    result = extractor._structure_prepared_span_dual(prepared, ctx, None)
+
+    assert [candidate.content for candidate in result] == [candidate.content for candidate in drafts]
+    assert [candidate.provenance_ids for candidate in result] == [["archive:1"], ["archive:2"]]
+    assert result[0].metadata["dreaming_evidence_verified"] is True
+
+
 @pytest.mark.parametrize("changes", [{"owner_scope": "agent"},
     {"attributed_speaker": "Ellis"}, {"target_uri": "memory://events/existing"}])
 def test_incompatible_occurrences_never_reach_semantic_merge(changes):

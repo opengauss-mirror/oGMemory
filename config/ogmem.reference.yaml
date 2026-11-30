@@ -25,7 +25,7 @@ llm:
   base_url: "https://api.openai.com/v1"  # [local] your endpoint; [docker] use "${LLM_BASE_URL}"
   model: "gpt-4o-mini"           # [local] your model; [docker] use "${LLM_MODEL}"
   temperature: 0.7               # [all] LLM sampling temperature
-  max_tokens: 4096               # [all]
+  max_tokens: 4096               # [all] Fast combines cards and summary. Allow more output for long batches if supported.
   json_mode: false               # [all]
   # is_reasoning_model: true     # [all] optional override; null means auto-detect
   #
@@ -95,6 +95,18 @@ service:
   # http_ip_allowlist: ["127.0.0.1", "10.0.0.0/8"]  # [all]
   # http_ip_allowlist_trust_proxy: false              # [all]
   # http_trusted_proxies: ["127.0.0.1"]               # [all]
+
+# ---- Knowledge Base [all] ----
+# Default mode: local. Set OGMEM_KNOWLEDGE_BASE_MODE=external or uncomment below.
+# The mode selects one backend for both document resource writes and search.
+# knowledge_base:
+#   mode: external
+#   external:
+#     provider: ragflow                       # OGMEM_KNOWLEDGE_BASE_EXTERNAL_PROVIDER
+#     base_url: "https://ragflow.example.com"  # OGMEM_KNOWLEDGE_BASE_EXTERNAL_BASE_URL
+#     # Supply the token through OGMEM_KNOWLEDGE_BASE_EXTERNAL_API_KEY.
+#     account_namespaces:                    # OGMEM_KNOWLEDGE_BASE_EXTERNAL_ACCOUNT_NAMESPACES (JSON)
+#       acme: "private-dataset-id"
 
 # ---- Code Memory Features [all, opt-in] ----
 features:
@@ -179,6 +191,8 @@ mcp:
   max_request_bytes: 1048576
   max_sse_connections: 64
   max_response_chars: 50000
+  # Default for candidate_local searches over MCP. Keep below the client timeout.
+  # candidate_search_default_deadline_ms: 90000
   collection_limit: 50
   allowed_origins: []
   allowed_hosts: ["127.0.0.1", "localhost"]
@@ -187,6 +201,7 @@ mcp:
 storage:
   backend: sql                   # [all] canonical memory store: sql / agfs
   dialect: opengauss             # [all] opengauss / postgresql
+  # Bot state uses this SQL connection with either canonical memory backend.
   connection_string: "host=127.0.0.1 port=15432 dbname=ogmemory user=gaussdb password=CHANGE_ME"  # [local]
   pool_size: 5                   # [all]
   trace_max_turn_events: 128     # [all] first + newest events retained per finalized turn (2-1024)
@@ -233,7 +248,7 @@ sharing:
 memory:
   extraction:
     card_format_enabled: false  # Validate entity/preference cards and recover malformed output in background.
-    mode: eager                   # [all] eager / lazy (lazy = ReAct loop with read tools)
+    mode: fast                    # [all] fast (one extraction and decision call per batch) / eager / lazy
     node_processing_enabled: false # [all] eager or lazy extraction followed by topic node processing
     read_probability_threshold: 0.70  # [all] Minimum JEV probability required for an old-memory read
     dual_pass_enabled: false      # [all] Set true to run two native extraction passes per span

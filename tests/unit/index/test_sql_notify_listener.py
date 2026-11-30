@@ -21,6 +21,26 @@ class FakeConn:
         self.closed = True
 
 
+def test_listener_runs_maintenance_before_draining_and_on_interval(monkeypatch):
+    store, worker, maintenance = Mock(), Mock(), Mock()
+    now = 10.0
+    monkeypatch.setattr("index.sql_notify_listener.time.monotonic", lambda: now)
+    listener = SQLNotifyListener(store, worker, maintenance=maintenance)
+
+    def drain(**kwargs):
+        maintenance.assert_called()
+        return _stats()
+
+    worker.run_once.side_effect = drain
+
+    listener._drain_ready_events()
+    listener._drain_ready_events()
+    assert maintenance.call_count == 1
+    now += 30
+    listener._drain_ready_events()
+    assert maintenance.call_count == 2
+
+
 def _stats(processed=0, succeeded=0, failed=0, moved_to_dlq=0, skipped=0):
     return {
         "processed": processed,

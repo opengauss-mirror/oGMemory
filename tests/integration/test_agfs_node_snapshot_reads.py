@@ -151,6 +151,72 @@ def native_agfs(tmp_path, request):
             print("AGFS_EXIT " + json.dumps(evidence))
 
 
+@pytest.mark.parametrize("mode", ["vector", "graph", "scene"])
+def test_dreaming_recall_recovers_after_server_restart(native_agfs, mode):
+    import errno
+    import signal
+    from urllib.parse import urlsplit
+
+    from core.models import LeafHit, TypedQuery
+    from pyagfs.exceptions import AGFSClientError
+    from retrieval.context_reader import ContextReader
+    from retrieval.result_ranker import ResultRanker
+
+    address, directory, pid = native_agfs
+    client, fs, ctx = _runtime(address, "recall-recovery")
+    fs.dreaming_enabled = True
+    restarted = None
+    try:
+        node = _preference(ctx, 1)
+        fs.write_node(node, ctx)
+        metadata = {"graph": {"retrieval_origin": "graph_neighbor"},
+                    "scene": {"scene_expanded": True}}.get(mode, {})
+        hit = LeafHit(node.uri + "/content.md", 1., 2, category=node.category,
+                      owner_space=node.owner_space, abstract=node.abstract, metadata=metadata)
+        reader = ContextReader(fs)
+
+        def assemble():
+            return ResultRanker().assemble(TypedQuery("Atlas release", "MEMORY", [], top_k=1),
+                [hit], None, ctx, fill_content_for_top_k=1, context_reader=reader,
+                direct_evidence_reserve=.5 if mode == "scene" else None)
+
+        assert [block.content_excerpt for block in assemble()] == [node.content]
+        os.kill(pid, signal.SIGTERM)
+        endpoint = urlsplit(address)
+        deadline = time.monotonic() + 10
+        while True:
+            with socket.socket() as probe:
+                probe.settimeout(.25)
+                if probe.connect_ex((endpoint.hostname, endpoint.port)) == errno.ECONNREFUSED:
+                    break
+            assert time.monotonic() < deadline
+            time.sleep(.01)
+        with pytest.raises(AGFSClientError):
+            assemble()
+
+        log_path = directory / "restart.log"
+        with log_path.open("w", encoding="utf-8") as log:
+            restarted = subprocess.Popen([os.environ["OGMEM_TEST_AGFS_BINARY"], "-c", str(directory / "agfs.yaml")],
+                                         stdout=log, stderr=log)
+        deadline = time.monotonic() + 15
+        while True:
+            assert restarted.poll() is None, log_path.read_text(encoding="utf-8")
+            try:
+                if client.session.get(address + "/api/v1/stat", params={"path": "/local"}, timeout=.25).ok:
+                    break
+            except requests.RequestException:
+                pass
+            assert time.monotonic() < deadline
+            time.sleep(.05)
+        assert [block.content_excerpt for block in assemble()] == [node.content]
+    finally:
+        if restarted is not None:
+            if restarted.poll() is None:
+                restarted.terminate()
+            restarted.wait(timeout=10)
+        client.session.close()
+
+
 @pytest.mark.parametrize("native_agfs", ["sqlfs"], indirect=True)
 def test_sqlfs_registration_overwrites_binding_and_workspace_state(native_agfs):
     import sqlite3

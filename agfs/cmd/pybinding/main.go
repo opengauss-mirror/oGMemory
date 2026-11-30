@@ -290,6 +290,32 @@ func AGFS_Write(clientID int64, path *C.char, data unsafe.Pointer, dataSize C.in
 	return C.CString(fmt.Sprintf(`{"message": "Written %d bytes"}`, n))
 }
 
+const maxWriteChunkSize int64 = 1024 * 1024
+
+//export AGFS_MaxWriteChunkSize
+func AGFS_MaxWriteChunkSize() C.int64_t { return C.int64_t(maxWriteChunkSize) }
+
+//export AGFS_WriteChunk
+func AGFS_WriteChunk(clientID int64, path *C.char, data unsafe.Pointer, dataSize C.int64_t, offset C.int64_t, truncate C.int) *C.char {
+	if dataSize < 0 || dataSize > C.int64_t(maxWriteChunkSize) || offset < 0 {
+		return C.CString(fmt.Sprintf(`{"error_id": %d}`, storeError(fmt.Errorf("invalid write chunk bounds"))))
+	}
+	fs, done, sessionErr := clientFilesystem(clientID)
+	if sessionErr != nil {
+		return C.CString(fmt.Sprintf(`{"error_id": %d}`, storeError(sessionErr)))
+	}
+	defer done()
+	flags := filesystem.WriteFlagCreate | filesystem.WriteFlagSync
+	if truncate != 0 {
+		flags |= filesystem.WriteFlagTruncate
+	}
+	n, err := fs.Write(C.GoString(path), C.GoBytes(data, C.int(dataSize)), int64(offset), flags)
+	if err != nil {
+		return C.CString(fmt.Sprintf(`{"error_id": %d}`, storeError(err)))
+	}
+	return C.CString(fmt.Sprintf(`{"bytes_written": %d}`, n))
+}
+
 //export AGFS_Create
 func AGFS_Create(clientID int64, path *C.char) *C.char {
 	p := C.GoString(path)
@@ -406,9 +432,11 @@ func AGFS_Mv(clientID int64, oldPath *C.char, newPath *C.char) *C.char {
 func AGFS_Chmod(clientID int64, path *C.char, mode C.uint) *C.char {
 	p := C.GoString(path)
 
-	globalFSMu.RLock()
-	fs := globalFS
-	globalFSMu.RUnlock()
+	fs, done, sessionErr := clientFilesystem(clientID)
+	if sessionErr != nil {
+		return C.CString(fmt.Sprintf(`{"error_id":%d}`, storeError(sessionErr)))
+	}
+	defer done()
 
 	err := fs.Chmod(p, uint32(mode))
 	if err != nil {
