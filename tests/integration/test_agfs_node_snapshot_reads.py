@@ -600,3 +600,65 @@ def test_durable_update_cannot_confirm_lost_publication_and_lock_release(native_
         assert lost == ["publication", "release"]
         assert isinstance(caught.value.__cause__, AGFSWriteCompletionUnconfirmedError)
         assert fs.read_node(uri, ctx).metadata["version"] == version + 1
+
+
+@pytest.mark.parametrize("entrypoint", ["http", "mcp"])
+@pytest.mark.parametrize("stage", ["acquire", "release"])
+def test_session_lock_uncertainty_reports_acknowledged_write(native_agfs, monkeypatch, entrypoint, stage):
+    from pyagfs.exceptions import AGFSClientError
+
+    import server.app as app_module
+    from server.mcp_tools import write_memory
+    from tests.unit.server.test_extraction_batch_recovery import setup_service
+
+    address, _, _ = native_agfs
+    client, fs, ctx = _runtime(address, "write-receipt")
+    with client.session:
+        service, _, manager = setup_service(fs, ctx)
+        manager._get_context_fs = lambda: fs
+        service._cfg.after_turn_threshold = 100000
+        monkeypatch.setattr(service, "_flush_session_tool_usage_async", lambda *args: None)
+        monkeypatch.setattr(app_module, "_get_service", lambda: service)
+        monkeypatch.setattr(app_module, "_build_authenticated_context", lambda params: ctx)
+        remove = client.rm
+        mkdir = client.mkdir
+        lost = []
+
+        def lose_candidate_creation(path):
+            result = mkdir(path)
+            if ".state.json.resource-mutation-lock-" in path:
+                lost.append(path)
+                raise AGFSClientError("session lock staging response lost")
+            return result
+
+        def lose_release(path, **kwargs):
+            result = remove(path, **kwargs)
+            if path.endswith(".state.json.resource-mutation-lock"):
+                lost.append(path)
+                raise AGFSClientError("session lock release response lost")
+            return result
+
+        if stage == "acquire":
+            monkeypatch.setattr(client, "mkdir", lose_candidate_creation)
+        else:
+            monkeypatch.setattr(client, "rm", lose_release)
+        http = app_module.app.test_client()
+        if entrypoint == "http":
+            response = http.post("/api/v1/after_turn", json={
+                "sessionId": ctx.session_id, "clientRequestId": "probe", "wait": True,
+                "messages": [{"id": "m1", "role": "user", "content": "The request was buffered."}],
+            })
+            assert response.status_code == 409
+            receipt = response.json
+        else:
+            receipt = write_memory(service, text="The request was buffered.", session_id=ctx.session_id,
+                                   client_request_id="probe", wait=True, request_context=ctx)
+        assert lost
+        observed = http.get(f"/api/v1/sessions/{ctx.session_id}/write-requests/probe")
+        accepted = stage == "release"
+        assert observed.json["request_status"] == ("ACCEPTED" if accepted else "UNKNOWN")
+        assert receipt["request_status"] == "NEEDS_CONFIRMATION"
+        assert receipt["accepted"] is observed.json["accepted"] is accepted
+        assert receipt["source_status"] == observed.json["source_status"]
+        assert receipt["retryable"] is False and receipt["retry_action"] == "manual_review"
+        assert receipt["error_detail"]["code"] == "WRITE_CONFIRMATION_REQUIRED"
