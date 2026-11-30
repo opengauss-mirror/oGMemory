@@ -144,7 +144,7 @@ window.sharedSpaces = (() => {
       SPACE_ACCESS_DENIED: '团队成员资格已变更，请选择可访问的团队空间。',
       SPACE_NOT_FOUND: '团队空间已更新或删除，请重新选择。',
     }[error.code] || error.message;
-    message(`${text}${error.requestId ? ` · 请求 ${error.requestId}` : ''}`, true);
+    message(text, true);
   }
 
   async function read(path, values = {}) {

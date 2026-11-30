@@ -27,7 +27,7 @@
     tasks: new Map(), drafts: new Map(), progress: new Map(), streams: new Map(),
     attachments: new Map(), historyCursor: null, previewTask: null, sendRequest: null, sessionRequest: null,
     draftTitle: "", draftScope: null, sending: false, pendingSend: null, sessionListRequest: 0,
-    workspaceVersion: 0, connectionVersion: 0, renderScheduled: false, followBottom: true, workspaceLoading: false, sessionLoading: false, templateUnavailable: false,
+    workspaceVersion: 0, connectionVersion: 0, connectionError: null, renderScheduled: false, followBottom: true, workspaceLoading: false, sessionLoading: false, templateUnavailable: false,
   };
   const iconPaths = {
     plus: "M12 5v14M5 12h14", close: "m6 6 12 12M6 18 18 6", up: "M12 19V5m-6 6 6-6 6 6",
@@ -175,10 +175,12 @@
   }
   function report(error) {
     if (error.name === "AbortError") return;
-    const message = error.message || String(error);
+    const current = state.connectionError || error;
+    const message = current.message || String(current);
     const banner = $("#status-banner");
     banner.replaceChildren(el("span", message));
-    if (embedded) banner.append(button("身份与 API Key", "connect"));
+    if (current === state.connectionError && current.status !== 401) banner.append(button("重新检查", "reconnect"));
+    else if (embedded) banner.append(button("身份与 API Key", "connect"));
     banner.hidden = false;
   }
   function requestId() {
@@ -199,10 +201,10 @@
     error.status = response.status;
     error.details = body.error?.details || {};
     error.code = body.error?.code;
-    if (body.request_id) error.message += ` · 请求 ${body.request_id}`;
+    error.requestId = body.request_id;
     return error;
   }
-  async function api(path, {method = "GET", body, key, signal, timeout = 60000} = {}) {
+  async function api(path, {method = "GET", body, key, signal, timeout = 60000, session = state.session, bindingId = session?.binding_id || identity.selected()} = {}) {
     const connection = state.connectionVersion;
     const controller = signal ? null : new AbortController();
     const timer = controller ? setTimeout(() => controller.abort(), timeout) : null;
@@ -211,9 +213,9 @@
     if (body !== undefined && !form) auth.set("Content-Type", "application/json");
     try {
       const explicitBinding = Boolean(body?.binding_id || /[?&]binding_id=/.test(path));
-      const bindingId = body?.binding_id || state.session?.binding_id || identity.selected();
-      if (bindingId && !/[?&]binding_id=/.test(path) && !/^\/(identities|context)(?:[/?-]|$)/.test(path)) path += (path.includes("?") ? "&" : "?") + "binding_id=" + id(bindingId);
-      if (state.session && !explicitBinding && /^\/(templates|memories|files|memory-actions)(?:[/?]|$)/.test(path)) path += (path.includes("?") ? "&" : "?") + "context_session_id=" + id(state.session.session_id);
+      const requestBinding = body?.binding_id || bindingId;
+      if (requestBinding && !/[?&]binding_id=/.test(path) && !/^\/(identities|context)(?:[/?-]|$)/.test(path)) path += (path.includes("?") ? "&" : "?") + "binding_id=" + id(requestBinding);
+      if (session && !explicitBinding && /^\/(templates|memories|files|memory-actions)(?:[/?]|$)/.test(path)) path += (path.includes("?") ? "&" : "?") + "context_session_id=" + id(session.session_id);
       const response = await fetch(API + path, {method, headers: auth, signal: signal || controller.signal,
         body: body === undefined ? undefined : form ? body : JSON.stringify(body), credentials: "same-origin"});
       if (!response.ok) throw await decodeError(response);
@@ -222,6 +224,11 @@
       return result.data;
     } catch (error) {
       if (connection !== state.connectionVersion) throw new DOMException("连接已更新", "AbortError");
+      if (controller?.signal.aborted) {
+        const timeoutError = new Error("请求超时，请稍后重试。");
+        timeoutError.name = "TimeoutError";
+        throw timeoutError;
+      }
       throw error;
     } finally { if (timer) clearTimeout(timer); }
   }
@@ -355,25 +362,67 @@
     form.elements.api_key.value = state.key;
     if (state.key) $(".form-actions", form).prepend(button("清除连接", "disconnect"));
   }
-  async function connect() {
+  let connectionAttempt = null;
+  function connect() {
+    const version = state.connectionVersion;
+    if (connectionAttempt?.version === version) return connectionAttempt.promise;
+    const attempt = {version};
+    connectionAttempt = attempt;
+    attempt.promise = connectWorkspace().finally(() => {
+      if (connectionAttempt === attempt) connectionAttempt = null;
+    });
+    return attempt.promise;
+  }
+  async function connectWorkspace() {
     const version = state.workspaceVersion, connection = state.connectionVersion;
-    state.workspaceLoading = true; updateComposer();
+    state.connectionError = null; state.workspaceLoading = true; updateComposer();
     try {
       const hasTarget = await identity.initialize();
-      if (hasTarget) {
-        state.config = await api("/config");
+      const binding = identity.binding();
+      const canLoadWorkspace = hasTarget && (!binding || binding.state === "ready");
+      if (canLoadWorkspace) {
+        state.config = await api("/config", {session: null});
         state.agents = identity.bindings().map(item => ({...item, owner_user_id: item.user_id}));
-        await Promise.all([loadSessions(), loadCollection("templates"), loadCollection("files")]);
+        await Promise.all([loadSessions(false, null), loadCollection("templates", false, null), loadCollection("files", false, null)]);
       }
       if (version !== state.workspaceVersion) return;
       $("#connection-dot").classList.add("connected");
       $("#connection-label").textContent = "工作空间已连接";
       $("#status-banner").hidden = true;
-      if (hasTarget && state.page !== "chat") await loadPage();
+      if (canLoadWorkspace && state.page !== "chat") await loadCollection(state.page, false, null);
       const selected = hasTarget && identity.restoredSession();
-      if (selected) await openSession(selected);
+      if (selected) {
+        try { await openSession(selected); }
+        catch (error) {
+          if (connection !== state.connectionVersion || error.name === "AbortError" || error.status === 401) throw error;
+          if ([403, 404].includes(error.status)) {
+            newSession();
+            error.message = "历史会话已失效，已切换到新会话。";
+          }
+          report(error);
+        }
+      }
       else renderConversation();
       if (!hasTarget || !identity.selected()) await identity.configure();
+    } catch (error) {
+      if (connection !== state.connectionVersion || error.name === "AbortError") throw error;
+      if (error.code === "DEPENDENCY_UNAVAILABLE" && error.details?.reason === "BOT_DISABLED") {
+        error.connectionTitle = "MemoryBot 未启用";
+        error.message = "当前部署未启用 MemoryBot，请联系管理员开启";
+      } else if (error.status === 401) {
+        error.connectionTitle = "API Key 无效";
+        error.message = "API Key 无效或已失效，请更新连接设置。";
+      } else if (error.status === 403) {
+        error.connectionTitle = "无权访问 MemoryBot";
+      } else {
+        error.connectionTitle = "MemoryBot 暂时不可用";
+        error.message = "memoryBot 服务暂时不可用，请稍后重试。";
+      }
+      state.connectionError = error;
+      $("#connection-dot").classList.remove("connected");
+      $("#connection-label").textContent = error.connectionTitle;
+      report(error);
+      throw error;
     } finally {
       if (connection === state.connectionVersion) { state.workspaceLoading = false; updateComposer(); }
     }
@@ -391,6 +440,7 @@
   function clearWorkspace(keepIdentity = false) {
     state.workspaceVersion += 1;
     state.connectionVersion += 1;
+    state.connectionError = null;
     if (!keepIdentity) identity.reset();
     sessionStorage.removeItem("memorybot.session");
     state.session = null;
@@ -426,7 +476,7 @@
     state.cursors[name] = null;
     if (moreButton) moreButton.hidden = true;
   }
-  async function loadSessions(more = false) {
+  async function loadSessions(more = false, session = state.session) {
     const moreButton = $("#session-more"), cursor = more ? state.cursors.sessions : null;
     if (more && (!cursor || moreButton.disabled)) return;
     if (!more) {
@@ -436,7 +486,7 @@
     const request = ++state.sessionListRequest;
     moreButton.disabled = true;
     try {
-      const result = await api("/sessions" + query({...state.collectionParams.sessions, cursor}));
+      const result = await api("/sessions" + query({...state.collectionParams.sessions, cursor}), {session});
       if (request !== state.sessionListRequest) return;
       state.sessions = more ? [...new Map([...state.sessions, ...result.items].map(item => [item.session_id, item])).values()] : result.items;
       state.cursors.sessions = result.next_cursor;
@@ -482,7 +532,7 @@
     if (!more) { stopStreams(); state.sessionLoading = true; updateComposer(); }
     try {
       const result = await api(`/sessions/${id(sessionId)}` + query({limit: 100, history_order: "desc", cursor: more ? state.historyCursor : null}));
-      if (version !== state.workspaceVersion) return;
+      if (version !== state.workspaceVersion) throw new DOMException("会话已切换", "AbortError");
       if (!more) {
         state.tasks.clear(); state.drafts.clear(); state.progress.clear();
         state.pendingSend = null; state.sending = false; state.followBottom = true;
@@ -498,7 +548,12 @@
       if (more) { scroll.scrollTop = beforeTop + scroll.scrollHeight - beforeHeight; state.followBottom = nearBottom(); }
       else scrollBottom();
       for (const task of result.messages) if (!settled(task)) watchTask(task);
-      await Promise.all([loadCollection("templates"), identity.refresh()]);
+      await Promise.all([loadCollection("templates"), identity.refresh()]).catch(error => {
+        if (version === state.workspaceVersion) report(error);
+      });
+    } catch (error) {
+      if (version !== state.workspaceVersion) throw new DOMException("会话已切换", "AbortError");
+      throw error;
     } finally {
       if (version === state.workspaceVersion) { state.sessionLoading = false; updateComposer(); }
     }
@@ -730,6 +785,10 @@
   function activeTask() { return [...state.tasks.values()].find(task => task.kind === "chat" && task.session_id === state.session?.session_id && !terminal.has(task.state)); }
   function updateComposer() {
     const active = activeTask();
+    for (const control of document.querySelectorAll('[data-action="new-session"]')) control.disabled = !identity.canCreateSession();
+    $("#welcome h2").textContent = state.connectionError?.connectionTitle || (state.workspaceLoading ? "正在连接 MemoryBot" : "开始一段对话");
+    $("#welcome p").textContent = state.connectionError?.message || "检索记忆、整理资料，或安排下一步。";
+    $("#welcome .suggestions").hidden = Boolean(state.connectionError);
     $("#stop-button").hidden = !active; $("#stop-button").disabled = Boolean(active?.cancel_requested);
     $("#send-button").hidden = Boolean(active);
     $("#send-button").disabled = state.sending || !identity.ready() || state.templateUnavailable || !($("#message").value.trim() || state.attachments.size || $("#chat-template").value);
@@ -937,7 +996,7 @@
   }
 
   const collectionPaths = {files: "/files", plans: "/schedules", memories: "/memories", templates: "/templates"};
-  async function loadCollection(name, more = false) {
+  async function loadCollection(name, more = false, session = state.session) {
     const moreButton = $(`#${name}-more`);
     const cursor = more ? state.cursors[name] : null;
     if (more && (!cursor || moreButton?.disabled)) return;
@@ -951,9 +1010,10 @@
         params.memory_scope = $("#memory-scope").value;
       }
       if (name === "templates") {
-        if (!currentAgentId()) { state.templates = []; renderCollection(name); return; }
-        params.agent_id = currentAgentId();
-        const scope = state.session?.scope || state.draftScope || defaultScope();
+        const agentId = session?.agent_id || identity.binding()?.agent_id;
+        if (!agentId) { state.templates = []; renderCollection(name); return; }
+        params.agent_id = agentId;
+        const scope = session?.scope || state.draftScope || defaultScope();
         params.memory_scope = scope.memory_scope; params.memory_owner = scope.memory_owners || []; params.resource_uri = scope.resource_ids || [];
         params.knowledge_base_id = scope.knowledge_base_ids || [];
       }
@@ -965,12 +1025,12 @@
     if (moreButton) moreButton.disabled = true;
     list.setAttribute("aria-busy", "true");
     try {
-      const result = await api(collectionPaths[name] + query({...state.collectionParams[name], cursor}));
+      const result = await api(collectionPaths[name] + query({...state.collectionParams[name], cursor}), {session});
       if (request !== state.collectionRequests[name]) return;
       state[name] = more ? [...state[name], ...result.items] : result.items;
       state.cursors[name] = result.next_cursor;
       renderCollection(name);
-      if (name === "templates" && result.next_cursor) return loadCollection(name, true);
+      if (name === "templates" && result.next_cursor) return loadCollection(name, true, session);
     } catch (error) {
       if (request === state.collectionRequests[name]) throw error;
     } finally {
@@ -1323,6 +1383,7 @@
     event.preventDefault();
     if (state.sending || activeTask()) return;
     if (!state.key) { connectDialog(); return; }
+    if (state.connectionError) { report(state.connectionError); return; }
     if (!identity.ready() || state.templateUnavailable) { report(new Error(state.templateUnavailable ? "请选择可用模板。" : identity.reason())); return; }
     const submittedText = $("#message").value;
     const submittedAttachments = new Map(state.attachments);
@@ -1383,7 +1444,8 @@
     if (name === "copy-code") return copyText($("code", target.closest("pre"))?.textContent);
     if (name === "copy-input") return copyText(state.tasks.get(value)?.input?.text);
     if (name === "copy-answer") return copyText(state.tasks.get(value)?.result?.text || state.drafts.get(value)?.text);
-    if (name === "new-session") return newSession();
+    if (name === "new-session" && identity.canCreateSession()) return newSession();
+    if (name === "reconnect") return connect();
     if (!state.key) return connectDialog();
     if (name === "configure-identity") return identity.configure();
     if (name === "session-settings") return sessionSettings();
@@ -1502,10 +1564,11 @@
       document.documentElement.dataset.theme = event.data.theme;
     }
     if (event.data?.type === "memorybot:refresh") {
-      Promise.resolve(state.key ? loadPage() : connectDialog()).catch(report);
+      const refresh = state.connectionError ? connect : loadPage;
+      Promise.resolve(state.key ? refresh() : connectDialog()).catch(report);
     }
   });
-  if (state.key) connect().catch(error => { report(error); if (!embedded) connectDialog(); });
+  if (state.key) connect().catch(error => { report(error); if (!embedded && error.status === 401) connectDialog(); });
   else {
     renderConversation();
     for (const name of Object.keys(collectionPaths)) renderCollection(name);
