@@ -70,7 +70,7 @@ def test_http_memory_list_returns_native_category_owner_and_actions(client, monk
     for scope in ("user", "authorized"):
         result = http.get(f"/api/v1/bot/memories?memory_scope={scope}", headers=headers("memories"))
         assert result.status_code == 200
-        assert result.json["data"]["items"] == [{**entry, "can_forget": True}]
+        assert result.json["data"]["items"] == [{**entry, "can_correct": True, "can_forget": True}]
     assert scopes == ["user", "authorized"]
 
 

@@ -99,6 +99,8 @@ class ConversationResult:
                                 "uri": source["uri"],
                                 "node_version": source.get("node_version"),
                                 "indexed_version": source.get("node_version"),
+                                **({"document_revision": source["document_revision"]}
+                                   if source.get("document_revision") else {}),
                             }
                             for source in self.context.sources
                             if source["citation_id"] in cited_ids

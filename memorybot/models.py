@@ -6,7 +6,7 @@ import hashlib
 import json
 from datetime import UTC, datetime
 from typing import Annotated, Literal
-from uuid import uuid4
+from uuid import UUID, uuid4
 from zoneinfo import ZoneInfo
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
@@ -33,7 +33,33 @@ URI = Annotated[str, Field(min_length=1, max_length=2048)]
 
 class Scope(Contract):
     memory_scope: Literal["user", "authorized"] = "user"
+    memory_owners: list[Annotated[str, Field(min_length=1, max_length=134)]] | None = Field(
+        default=None, max_length=100
+    )
     resource_ids: list[URI] = Field(default_factory=list, max_length=100)
+    knowledge_base_ids: list[str] = Field(default_factory=list, max_length=100)
+
+    @field_validator("knowledge_base_ids")
+    @classmethod
+    def normalize_knowledge_bases(cls, value):
+        return sorted({str(UUID(identifier)) for identifier in value})
+
+    @field_validator("memory_owners")
+    @classmethod
+    def normalize_memory_owners(cls, value):
+        from retrieval.owner_scope import canonical_owner_space
+
+        if value is None:
+            return None
+        owners = sorted({canonical_owner_space(owner.strip()) for owner in value})
+        if any(
+            not owner.startswith(("user:", "agent:"))
+            or not owner.split(":", 1)[1]
+            or any(character in owner for character in "/\\?#")
+            for owner in owners
+        ):
+            raise ValueError("memory_owners must contain user or agent owner spaces")
+        return owners
 
     @field_validator("resource_ids")
     @classmethod
@@ -66,8 +92,9 @@ class ChatInput(Contract):
 
 class SessionCreate(Contract):
     title: str = Field(min_length=1, max_length=128)
-    scope: Scope = Field(default_factory=Scope)
+    scope: Scope | None = Field(default_factory=Scope)
     agent_id: str = Field(default="memorybot", min_length=1, max_length=128)
+    binding_id: Identifier | None = None
 
 
 class SessionUpdate(Contract):
@@ -110,12 +137,16 @@ class SourceRef(Contract):
         return self
 
 
+class MemoryFactScope(Contract):
+    mode: Literal["entry"] = "entry"
+
+
 class MemoryAction(Contract):
     action: Literal["correct", "forget", "remember"]
     memory_uri: URI | None = None
     new_text: str | None = None
     source_refs: list[SourceRef] = Field(default_factory=list, max_length=100)
-    fact_scope: dict = Field(default_factory=lambda: {"mode": "entry"})
+    fact_scope: MemoryFactScope = Field(default_factory=MemoryFactScope)
 
     @model_validator(mode="after")
     def check_action(self):
@@ -125,8 +156,6 @@ class MemoryAction(Contract):
             raise ValueError("new_text is required")
         if self.new_text and len(self.new_text.encode("utf-8")) > 32768:
             raise ValueError("new_text must be at most 32768 UTF-8 bytes")
-        if self.fact_scope != {"mode": "entry"}:
-            raise ValueError("fact_scope must be {mode: entry}")
         return self
 
 
@@ -230,7 +259,7 @@ def digest(value) -> str:
 
 
 PUBLIC_FIELDS = {
-    "session": "session_id title scope agent_id archived session_generation next_seq revision created_at updated_at",
+    "session": "session_id title scope agent_id binding_id archived session_generation next_seq revision created_at updated_at",
     "task": "task_id request_id kind session_id parent_task_id seq input state result memory_status memory_operation_id schedule_id scheduled_at cancel_requested error created_at updated_at finished_at",
     "file": "file_id purpose source_kind task_id previous_file_id name mime_type size_bytes sha256 source_url scope state metadata created_at updated_at",
     "schedule": "schedule_id session_id name task_input rule timezone state next_run_at revision created_at updated_at",
@@ -255,4 +284,8 @@ def public(kind: str, row: dict) -> dict:
             "memory_scope": scope.get("memory_scope", "user"),
             "resource_ids": scope.get("resource_ids", []),
         }
+        if scope.get("memory_owners") is not None:
+            result["scope"]["memory_owners"] = scope["memory_owners"]
+        if "knowledge_base_ids" in scope:
+            result["scope"]["knowledge_base_ids"] = scope["knowledge_base_ids"]
     return dict(jsonable(result))

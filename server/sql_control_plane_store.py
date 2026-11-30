@@ -343,7 +343,7 @@ class SQLControlPlaneStore(PoolAdapterMixin):
     ) -> list[dict]:
         table, id_field, fields = {
             "users": ("cp_users", "user_id", "user_id, role, status, created_at"),
-            "agents": ("cp_agents", "agent_id", "agent_id, owner_user_id, status, created_at"),
+            "agents": ("cp_agents", "agent_id", "agent_id, owner_user_id, status, created_at, purpose, provisioning_operation_id, display_name, description"),
         }[kind]
         params = [account_id, after, query]
         owner_filter = ""
@@ -363,6 +363,64 @@ class SQLControlPlaneStore(PoolAdapterMixin):
                 return [dict(zip(columns, row, strict=True)) for row in cur.fetchall()]
         finally:
             conn.rollback()
+            self._return_connection(conn)
+
+    def ensure_memorybot_agent(
+        self, account_id: str, user_id: str, user_created_at, agent_id: str,
+        operation_id: str, display_name: str, description: str,
+    ) -> dict:
+        """Register a fixed dedicated Agent for one current user generation."""
+        conn = self._get_connection()
+        fields = ("agent_id", "owner_user_id", "created_at", "status", "purpose",
+                  "provisioning_operation_id", "display_name", "description")
+        try:
+            with conn.cursor() as cur:
+                lock_space_account(cur, account_id)
+                cur.execute(
+                    "SELECT 1 FROM cp_accounts WHERE account_id=%s AND status='active'",
+                    (account_id,),
+                )
+                if not cur.fetchone():
+                    raise PermissionError("account is inactive or missing")
+                cur.execute(
+                    "SELECT 1 FROM cp_users WHERE account_id=%s AND user_id=%s "
+                    "AND status='active' AND created_at=%s FOR UPDATE",
+                    (account_id, user_id, user_created_at),
+                )
+                if not cur.fetchone():
+                    raise PermissionError("user identity has changed")
+                cur.execute(
+                    "SELECT " + ", ".join(fields) + " FROM cp_agents "
+                    "WHERE account_id=%s AND agent_id=%s FOR UPDATE",
+                    (account_id, agent_id),
+                )
+                existing = cur.fetchone()
+                if existing:
+                    agent = dict(zip(fields, existing, strict=True))
+                    if (agent["owner_user_id"], agent["purpose"],
+                        agent["provisioning_operation_id"], agent["status"]) != (
+                            user_id, "memorybot", operation_id, "active"
+                        ):
+                        raise PermissionError("dedicated Agent registration differs from its reservation")
+                else:
+                    cur.execute(
+                        "INSERT INTO cp_agents(account_id,agent_id,owner_user_id,purpose,"
+                        "provisioning_operation_id,display_name,description) "
+                        "VALUES (%s,%s,%s,'memorybot',%s,%s,%s) RETURNING " + ", ".join(fields),
+                        (account_id, agent_id, user_id, operation_id, display_name, description),
+                    )
+                    agent = dict(zip(fields, cur.fetchone(), strict=True))
+                    cur.execute(
+                        "UPDATE cp_accounts SET authz_rev=authz_rev+1 WHERE account_id=%s",
+                        (account_id,),
+                    )
+            conn.commit()
+            agent["created_at"] = agent["created_at"].isoformat()
+            return agent
+        except BaseException:
+            conn.rollback()
+            raise
+        finally:
             self._return_connection(conn)
 
     def create_account_with_admin(self, account_id: str, user_id: str, key: str) -> None:
@@ -469,7 +527,8 @@ class SQLControlPlaneStore(PoolAdapterMixin):
 
                 elif entity == "agents":
                     cur.execute(
-                        "SELECT agent_id, owner_user_id, created_at, status "
+                        "SELECT agent_id, owner_user_id, created_at, status, purpose, "
+                        "provisioning_operation_id, display_name, description "
                         "FROM cp_agents WHERE account_id = %s AND status = 'active'",
                         (account_id,),
                     )
@@ -482,6 +541,10 @@ class SQLControlPlaneStore(PoolAdapterMixin):
                                 "owner_user_id": r[1],
                                 "created_at": r[2].isoformat() if r[2] else "",
                                 "status": r[3],
+                                "purpose": r[4],
+                                "provisioning_operation_id": r[5],
+                                "display_name": r[6],
+                                "description": r[7],
                             }
                             for r in rows
                         }
@@ -537,9 +600,10 @@ class SQLControlPlaneStore(PoolAdapterMixin):
         table, id_column, fields = {
             "accounts": ("cp_accounts", "account_id", ("status", "created_at")),
             "users": ("cp_users", "user_id", ("role", "key", "status", "created_at")),
-            "agents": ("cp_agents", "agent_id", ("owner_user_id", "created_at", "status")),
+            "agents": ("cp_agents", "agent_id", ("owner_user_id", "created_at", "status", "purpose", "provisioning_operation_id", "display_name", "description")),
         }[entity]
-        defaults = {"role": "user", "key": "", "status": "active", "owner_user_id": "", "created_at": None}
+        defaults = {"role": "user", "key": "", "status": "active", "owner_user_id": "", "created_at": None,
+                    "purpose": "", "provisioning_operation_id": "", "display_name": "", "description": ""}
         conn = self._get_connection()
         try:
             with conn.cursor() as cur:

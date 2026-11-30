@@ -81,6 +81,12 @@ class RagFlowDocumentBackend:
         except RagFlowError as exc:
             raise DocumentBackendError("document download failed") from exc
 
+    def read_chunks(self, ref: DocumentRef, *, limit: int) -> list[ResourceChunk]:
+        try:
+            return self._adapter.list_chunks(self._native_ref(ref), limit=limit)
+        except RagFlowError as exc:
+            raise DocumentBackendError("document chunks unavailable") from exc
+
     def delete(self, ref: DocumentRef) -> None:
         native = self._native_ref(ref)
         try:

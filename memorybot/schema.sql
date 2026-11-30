@@ -1,3 +1,30 @@
+CREATE TABLE IF NOT EXISTS bot_identity (
+ account_id VARCHAR(128) NOT NULL, user_id VARCHAR(128) NOT NULL,
+ binding_id VARCHAR(64) NOT NULL, user_created_at TIMESTAMPTZ NOT NULL,
+ agent_id VARCHAR(128) NOT NULL, is_default BOOLEAN NOT NULL DEFAULT FALSE,
+ state VARCHAR(24) NOT NULL DEFAULT 'provisioning', default_scope JSONB NOT NULL,
+ operation_id VARCHAR(64) NOT NULL, request_digest VARCHAR(64) NOT NULL,
+ display_name VARCHAR(64) NOT NULL DEFAULT '', description VARCHAR(240) NOT NULL DEFAULT '',
+ configured_by JSONB NOT NULL, error JSONB, revision BIGINT NOT NULL DEFAULT 1,
+ created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+ updated_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+ PRIMARY KEY(account_id,binding_id), UNIQUE(account_id,agent_id),
+ UNIQUE(account_id,operation_id),
+ CHECK(state IN ('provisioning','ready','action_required')), CHECK(revision>=1)
+);
+CREATE UNIQUE INDEX IF NOT EXISTS bot_identity_default
+ ON bot_identity(account_id,user_id,user_created_at) WHERE is_default;
+CREATE INDEX IF NOT EXISTS bot_identity_user
+ ON bot_identity(account_id,user_id,user_created_at,created_at,binding_id);
+ALTER TABLE bot_identity ENABLE ROW LEVEL SECURITY;
+ALTER TABLE bot_identity FORCE ROW LEVEL SECURITY;
+DO $$ BEGIN
+ CREATE POLICY bot_tenant_isolation ON bot_identity
+ USING (account_id = current_setting('app.account_id', true) OR current_setting('app.bot_worker') = 'on')
+ WITH CHECK (account_id = current_setting('app.account_id', true));
+EXCEPTION WHEN duplicate_object THEN NULL;
+END $$;
+
 CREATE TABLE IF NOT EXISTS bot_session (
  account_id VARCHAR(128) NOT NULL, user_id VARCHAR(128) NOT NULL,
  session_id VARCHAR(64) NOT NULL, title VARCHAR(128) NOT NULL,
@@ -11,6 +38,7 @@ CREATE TABLE IF NOT EXISTS bot_session (
  CHECK(next_seq>=1 AND revision>=1 AND session_generation>=1)
 );
 ALTER TABLE bot_session ADD COLUMN IF NOT EXISTS archived BOOLEAN NOT NULL DEFAULT FALSE;
+ALTER TABLE bot_session ADD COLUMN IF NOT EXISTS binding_id VARCHAR(64);
 CREATE INDEX IF NOT EXISTS bot_session_recent ON bot_session
  (account_id,user_id,archived,updated_at DESC,session_id DESC);
 CREATE TABLE IF NOT EXISTS bot_schedule (

@@ -104,6 +104,7 @@ service:
 #   external:
 #     provider: ragflow                       # OGMEM_KNOWLEDGE_BASE_EXTERNAL_PROVIDER
 #     base_url: "https://ragflow.example.com"  # OGMEM_KNOWLEDGE_BASE_EXTERNAL_BASE_URL
+#     request_timeout_seconds: 10.0          # OGMEM_KNOWLEDGE_BASE_EXTERNAL_REQUEST_TIMEOUT_SECONDS; positive HTTP timeout
 #     # Supply the token through OGMEM_KNOWLEDGE_BASE_EXTERNAL_API_KEY.
 #     account_namespaces:                    # OGMEM_KNOWLEDGE_BASE_EXTERNAL_ACCOUNT_NAMESPACES (JSON)
 #       acme: "private-dataset-id"

@@ -92,6 +92,49 @@ main {display:flex;flex:1;flex-direction:column;min-width:0;min-height:0;height:
 .topbar-actions {display:flex;align-items:center;gap:10px;margin-left:auto;flex-shrink:0}
 .agent-picker {display:flex;align-items:center;gap:8px;font-size:10px;color:var(--muted)}
 .agent-picker select {max-width:160px;padding:5px 8px;font-size:11px;border-color:var(--line);background:var(--surface-soft)}
+.identity-summary {display:none}
+.identity-read-write {white-space:pre-wrap;color:var(--muted);line-height:1.75;overflow-wrap:anywhere}
+.identity-config {display:grid;min-width:0;font-size:14px;line-height:1.7}
+.settings-tabs {display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:4px;border-bottom:1px solid var(--line);margin-bottom:20px}
+.settings-tab {border:0;border-bottom:2px solid transparent;background:transparent;min-height:44px;padding:8px 6px;font-size:14px;color:var(--muted);border-radius:0}
+.settings-tab[aria-selected="true"] {color:var(--ink);border-bottom-color:var(--accent);font-weight:600}
+.settings-tab:hover {background:var(--soft)}
+.identity-config input,.identity-config select {min-width:0;width:100%;font-size:14px;padding:10px 12px}
+.identity-config .form-actions button,.settings-create-agent>button {font-size:14px;min-height:38px}
+.identity-config .form-grid>label,.settings-section>label,.settings-create-agent>label {display:grid;gap:8px;font-size:14px;color:var(--ink);min-width:0}
+.settings-section {display:grid;gap:14px;padding:0;min-width:0}
+.settings-section:first-of-type {padding-top:0}
+.settings-section h3 {font-size:16px;font-weight:650;margin:0;color:var(--ink)}
+.settings-user {color:var(--muted);margin:0}
+.settings-notice {font-size:14px;line-height:1.7;color:var(--muted);margin:0;overflow-wrap:anywhere}
+.identity-owner {overflow-wrap:anywhere}
+.settings-create-agent {border:1px solid var(--line);border-radius:var(--radius-control);padding:12px 14px}
+.settings-create-agent>summary {cursor:pointer;font-size:14px;color:var(--muted);font-weight:500}
+.settings-create-agent[open]>summary {margin-bottom:16px}
+.settings-create-agent>button {margin-top:14px}
+.settings-create-agent>.settings-notice {margin-top:12px}
+.memory-source-group {display:grid;gap:12px;min-width:0}
+.memory-source-group+.memory-source-group {border-top:1px solid var(--line);padding-top:18px}
+.memory-source-group h4 {font-size:14px;font-weight:600;margin:0;color:var(--ink)}
+.identity-search {display:flex;align-items:center;gap:6px}
+.identity-search input {flex:1;min-width:0}
+.identity-source-list {display:grid;max-height:210px;overflow:auto;scrollbar-gutter:stable;border:1px solid var(--line);border-radius:var(--radius-control)}
+.identity-source-list:empty {display:none}
+.identity-source {display:flex;align-items:center;gap:12px;padding:12px 14px;border-bottom:1px solid var(--line);cursor:pointer}
+.identity-source:last-child {border-bottom:0}
+.identity-source:hover {background:var(--soft)}
+.identity-config .identity-source>input {width:18px;height:18px;flex:0 0 18px;margin:0;padding:0;accent-color:var(--accent);cursor:pointer}
+.identity-source>span {display:flex;align-items:center;justify-content:space-between;gap:12px;flex:1;min-width:0;font-size:14px;overflow-wrap:anywhere}
+.settings-source-kind {font-size:13px;color:var(--muted);flex-shrink:0}
+.composer-reason {max-width:868px;min-height:20px;margin:8px auto 0;font-size:13px;color:var(--muted);overflow-wrap:anywhere}
+dialog:has(.identity-config) {width:min(640px,calc(100vw - 32px));padding:26px}
+#identity-configure {font-size:13px;min-height:36px}
+@media(max-width:700px) {
+  .topbar #identity-configure {font-size:13px;padding:7px 10px}
+  dialog:has(.identity-config) {padding:20px;width:calc(100vw - 24px)}
+  .settings-section {padding:0}
+  .identity-source>span {gap:8px}
+}
 .page {flex:1;min-height:0;min-width:0;overflow:auto;padding:34px 36px 40px}
 .chat-page {display:flex;flex-direction:column;padding:0;overflow:hidden}
 .chat-scroll {flex:1;min-height:0;overflow:auto;overscroll-behavior:contain;scrollbar-gutter:stable}
@@ -116,7 +159,7 @@ main {display:flex;flex:1;flex-direction:column;min-width:0;min-height:0;height:
 .assistant-avatar {width:24px;height:28px;display:grid;place-items:center;color:var(--accent);flex-shrink:0;margin-top:2px}
 .assistant-avatar .icon {width:18px;height:18px}
 .assistant-message {min-width:0;flex:1;padding:4px 0 0}
-.answer-text {font-size:14px;line-height:1.85;overflow-wrap:anywhere}
+.answer-text {font-size:15px;line-height:1.85;overflow-wrap:anywhere}
 .markdown-body>:first-child {margin-top:0}
 .markdown-body>:last-child {margin-bottom:0}
 .markdown-body p,.markdown-body ul,.markdown-body ol,.markdown-body blockquote,.markdown-body pre,.markdown-body table {margin:14px 0}
@@ -129,7 +172,7 @@ main {display:flex;flex:1;flex-direction:column;min-width:0;min-height:0;height:
 .markdown-body pre code {padding:0;background:transparent;border:0;white-space:pre}
 .markdown-body pre .icon-button {position:absolute;top:5px;right:5px;background:var(--surface-solid)}
 .markdown-body blockquote {padding:3px 0 3px 14px;border-left:2px solid var(--cyan);color:var(--muted)}
-.markdown-body table {border-collapse:collapse;width:100%;font-size:12px}
+.markdown-body table {border-collapse:collapse;width:100%;font-size:inherit}
 .markdown-body th,.markdown-body td {border-bottom:1px solid var(--line);padding:9px 10px;text-align:left}
 .markdown-body th {background:var(--surface-soft);font-weight:600;border-top:1px solid var(--line)}
 .table-scroll {max-width:100%;overflow:auto}
@@ -146,9 +189,9 @@ main {display:flex;flex:1;flex-direction:column;min-width:0;min-height:0;height:
 .task-details summary::after {content:"";position:absolute;right:4px;top:6px;width:5px;height:5px;border-right:1px solid var(--muted);border-bottom:1px solid var(--muted);transform:rotate(45deg);transition:transform var(--motion-fast)}
 .task-details[open] summary::after {transform:rotate(225deg);top:9px}
 .execution-title {font-weight:600;color:var(--ink);margin-right:10px}
-.execution-phase {font-size:10px;color:var(--muted)}
-.execution-path {display:block;margin:7px 0 0;font-size:11px;line-height:1.8;color:var(--muted)}
-.execution-memory {display:block;margin:7px 0 0;font-size:11px;color:var(--cyan)}
+.execution-phase {font-size:12px;color:var(--muted)}
+.execution-path {display:block;margin:7px 0 0;font-size:13px;line-height:1.8;color:var(--muted)}
+.execution-memory {display:block;margin:7px 0 0;font-size:13px;color:var(--cyan)}
 .execution-steps {padding:12px 0 0;list-style:none;margin:0}
 .execution-step {position:relative;padding:2px 0 18px 22px;border-left:1px solid var(--line-strong);margin-left:4px}
 .execution-step:last-child {padding-bottom:4px;border-color:transparent}
@@ -278,7 +321,7 @@ dialog::backdrop {background:color-mix(in srgb,var(--ink) 30%,transparent);backd
   .suggestions {flex-direction:column;align-items:flex-start;margin-top:22px}.suggestions button {min-width:210px;justify-content:flex-start;padding:11px 13px}
   .user-message {max-width:calc(100% - 35px);padding:10px 12px}.user-turn>.icon-button {flex:0 0 30px;width:30px;height:30px}
   .assistant-turn {gap:10px}.assistant-avatar {width:18px;height:25px}.assistant-avatar .icon {width:16px;height:16px}
-  .assistant-message {padding:2px 0 0}.answer-text {font-size:13px}.markdown-body h1 {font-size:20px}
+  .assistant-message {padding:2px 0 0}.answer-text {font-size:14px}.markdown-body h1 {font-size:20px}
   .page {padding:26px 22px}.chat-page {padding:0}
   .section-head {flex-direction:column;align-items:flex-start;gap:16px;margin-bottom:25px}.section-head .actions {flex-wrap:wrap}
   .section-head h2 {font-size:23px}.section-head p {font-size:12px}

@@ -6,6 +6,7 @@ from typing import Literal
 
 from pydantic import Field
 
+from memorybot.authorization import request_authorization
 from memorybot.models import BotError, Contract, MemoryAction, ScheduleCreate, SchedulePatch
 
 
@@ -73,6 +74,17 @@ def action_tools(text):
 
 
 def managed_tool(execution, value, operation_id, waiting, tx, allowed):
+    authorization = dict(execution.task.get("accepted_authz") or {})
+    if (scope := getattr(execution, "template_scope", None)) is not None:
+        authorization["scope"] = scope
+    token = request_authorization.set(authorization)
+    try:
+        return _dispatch_managed_tool(execution, value, operation_id, waiting, tx, allowed)
+    finally:
+        request_authorization.reset(token)
+
+
+def _dispatch_managed_tool(execution, value, operation_id, waiting, tx, allowed):
     from memorybot.service import BotService
 
     name, arguments = value["tool"], dict(value["input"])

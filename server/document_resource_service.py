@@ -85,6 +85,17 @@ class DocumentResourceService:
         ref = self._active(resource_id).ref
         return ref.resource, self._backend.download(ref)
 
+    def describe(self, resource_id: UUID) -> DocumentResource:
+        return self.reference(resource_id).resource
+
+    def reference(self, resource_id: UUID) -> DocumentRef:
+        return self._active(resource_id).ref
+
+    def read_chunks(self, resource_id: UUID, *, limit: int) -> tuple[DocumentRef, list[ResourceChunk]]:
+        """Read indexed text while retaining the current document namespace boundary."""
+        ref = self.reference(resource_id)
+        return ref, self._backend.read_chunks(ref, limit=limit)
+
     def list_documents(self, *, page: int, page_size: int) -> tuple[list[DocumentResource], int]:
         return self._store.list_page(
             self._account_id,
@@ -95,17 +106,29 @@ class DocumentResourceService:
         )
 
     def search(self, query: str, *, limit: int) -> list[ResourceChunk]:
+        return [chunk for _, chunk in self.search_with_references(query, limit=limit)]
+
+    def search_with_references(
+        self, query: str, *, limit: int
+    ) -> list[tuple[DocumentRef, ResourceChunk]]:
+        """Keep each ranked chunk paired with the reference used to resolve its provider ID."""
         scope = self._account_id, self._backend.name, self._backend.namespace
+        references: dict[str, DocumentRef] = {}
         search_catalog = getattr(self._backend, "search_catalog", None)
         if search_catalog is not None:
             def resolve(ids: list[str]) -> dict[str, DocumentResource]:
-                return {ref.object_id: ref.resource for ref in self._store.list_active(*scope, object_ids=ids)}
+                refs = self._store.list_active(*scope, object_ids=ids)
+                references.update((ref.resource.uri, ref) for ref in refs)
+                return {ref.object_id: ref.resource for ref in refs}
 
-            return search_catalog(query, resolve, limit=limit)
-        refs = self._store.list_active(*scope)
-        if not refs:
-            return []
-        return self._backend.search(query, refs, limit=limit)
+            hits = search_catalog(query, resolve, limit=limit)
+        else:
+            refs = self._store.list_active(*scope)
+            if not refs:
+                return []
+            references = {ref.resource.uri: ref for ref in refs}
+            hits = self._backend.search(query, refs, limit=limit)
+        return [(references[hit.uri], hit) for hit in hits if hit.uri in references]
 
     def _active(self, resource_id: UUID) -> DocumentBinding:
         binding = self._binding(resource_id)

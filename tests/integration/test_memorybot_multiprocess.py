@@ -76,7 +76,16 @@ def _worker_process(mode, account, report):
             agent_id="memorybot",
         )
     )
-    llm = DeterministicLLM()
+    class ConversationLLM(DeterministicLLM):
+        def complete_with_tools(self, prompt, tools, **kwargs):
+            if any(tool.get("name") == "summarize_session" for tool in tools):
+                return [{"tool": "summarize_session", "input": {
+                    "events_with_dates": "", "facts_and_details": "", "preferences": "",
+                    "plans_and_intentions": "用户请求整理本周进展并说明下一步。",
+                }}]
+            return super().complete_with_tools(prompt, tools, **kwargs)
+
+    llm = ConversationLLM()
     memory._llm = llm
     gateway = MemoryGateway(
         memory,
