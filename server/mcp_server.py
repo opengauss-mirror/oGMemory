@@ -23,7 +23,7 @@ from pydantic import (
     ValidationInfo,
 )
 
-from core.write_contract import error_fields, normalize_write_result, write_http_status
+from core.write_contract import error_fields, normalize_write_result, public_write_result, write_http_status
 from features.tool_result_externalization.store_base import (
     ArtifactStoreUnavailableError,
 )
@@ -1402,14 +1402,14 @@ def create_mcp_http_app(mcp: Any, service: MemoryService):
             )
             params["_ctx"] = ctx
             result = await anyio.to_thread.run_sync(service.dispose, params)
-            return JSONResponse(result, status_code=write_http_status(result))
+            return JSONResponse(public_write_result(result), status_code=write_http_status(result))
         except Exception as exc:
             fields = error_fields(exc, str(params.get("clientRequestId") or params.get("client_request_id") or ""))
             if fields["error_detail"]["code"] == "WRITE_INTERNAL_ERROR":
                 return _mcp_http_error_response(exc)
             result = normalize_write_result({"ok": False, "accepted": False, **fields},
                                             fields["error_detail"]["request_id"])
-            return JSONResponse(result, status_code=write_http_status(result))
+            return JSONResponse(public_write_result(result), status_code=write_http_status(result))
 
     async def idle(request):
         try:
@@ -1442,7 +1442,7 @@ def create_mcp_http_app(mcp: Any, service: MemoryService):
             params["_ctx"] = build_mcp_context(service, params, transport_headers=dict(request.headers),
                                                 allow_stdio_env_auth=False)
             result = await anyio.to_thread.run_sync(service.get_write_request_status, params)
-            return JSONResponse(result)
+            return JSONResponse(public_write_result(result))
         except Exception as exc:
             return _mcp_http_error_response(exc)
     app.add_route("/api/v1/sessions/{session_id}/write-requests",

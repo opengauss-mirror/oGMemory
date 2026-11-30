@@ -260,6 +260,18 @@ class _AtomicMemoryAGFSClient:
             for name, is_dir in sorted(entries.items())
         ]
 
+    @staticmethod
+    def _reject(status, message):
+        from requests import Response
+        from requests.exceptions import HTTPError
+
+        response = Response()
+        response.status_code = status
+        try:
+            response.raise_for_status()
+        except HTTPError as exc:
+            raise AGFSClientError(message) from exc
+
     def mv(self, source, destination):
         source_key = self._normalize(source)
         destination_key = self._normalize(destination)
@@ -268,7 +280,7 @@ class _AtomicMemoryAGFSClient:
         with self._lock:
             if source_key in self.directories:
                 if destination_key in self.directories or destination_key in self.files:
-                    raise AGFSClientError("already exists")
+                    self._reject(409, "already exists")
                 source_prefix = source_key + "/"
                 destination_prefix = destination_key + "/"
                 moved_dirs = {
@@ -298,7 +310,7 @@ class _AtomicMemoryAGFSClient:
             elif source_key in self.files:
                 self.files[destination_key] = self.files.pop(source_key)
             else:
-                raise AGFSClientError("No such file")
+                self._reject(404, "No such file")
             self.operations.append(("mv", source_key, destination_key))
         if self.after_mv is not None:
             self.after_mv(source_key, destination_key)
@@ -313,7 +325,7 @@ class _AtomicMemoryAGFSClient:
                     for item in (*self.directories, *self.files)
                 )
                 if not found:
-                    raise AGFSClientError("No such file")
+                    self._reject(404, "No such file")
                 self.directories = {
                     item
                     for item in self.directories
@@ -329,7 +341,7 @@ class _AtomicMemoryAGFSClient:
             elif target in self.directories:
                 self.directories.remove(target)
             else:
-                raise AGFSClientError("No such file")
+                self._reject(404, "No such file")
             self.operations.append(("rm", target, recursive))
 
 
@@ -1799,7 +1811,7 @@ class TestWriteNode:
     def test_versioned_update_rejects_concurrent_agfs_writer(self):
         def move(source, destination):
             if destination.endswith(".demo.update-lock"):
-                raise AGFSClientError("already exists")
+                _AtomicMemoryAGFSClient._reject(409, "already exists")
 
         self.mock_client.mv.side_effect = move
         self.mock_client.read.side_effect = AGFSClientError("File not found")
@@ -1843,7 +1855,7 @@ class TestWriteNode:
             if destination.endswith(".demo.update-lock"):
                 lock_attempts += 1
                 if lock_attempts == 1:
-                    raise AGFSClientError("already exists")
+                    _AtomicMemoryAGFSClient._reject(409, "already exists")
                 acquired = True
 
         def read(path):
@@ -1969,10 +1981,9 @@ class TestWriteNode:
         self.mock_client.read.side_effect = read
         self.mock_client.rm.side_effect = remove
 
-        assert not self.fs._recover_update_lock(node_path, lock_path, marker_path)
-        assert [call.args[0] for call in self.mock_client.rm.call_args_list] == [
-            temporary_meta_path
-        ]
+        with pytest.raises(AGFSClientError, match="injected network failure"):
+            self.fs._recover_update_lock(node_path, lock_path, marker_path)
+        assert [call.args[0] for call in self.mock_client.rm.call_args_list] == [temporary_meta_path]
 
     def test_versioned_update_does_not_publish_after_losing_lease(self):
         acquired = False
@@ -2003,7 +2014,7 @@ class TestWriteNode:
             metadata={"_expected_version": 1},
         )
 
-        with pytest.raises(ConcurrentModificationError):
+        with pytest.raises(AGFSClientError, match="ownership is unconfirmed"):
             self.fs.write_node(node, self.ctx)
 
         final_meta = "/local/accounts/acme/agents/gpt-4/skills/imported/demo/.meta.json"
@@ -2017,6 +2028,22 @@ class TestWriteNode:
 
 
 class TestAtomicCodeResourceWrite:
+    def test_contended_session_lock_reports_confirmed_cleanup(self):
+        from fs.sql_adapter.session_mutation import SessionMutationBusyError
+
+        client = _AtomicMemoryAGFSClient()
+        owner = AGFSContextFS(client, mount_prefix="/local")
+        contender = AGFSContextFS(client, mount_prefix="/local")
+        ctx = _atomic_code_context()
+        uri = f"ctx://{ctx.account_id}/sessions/{ctx.session_id}/state.json"
+        with owner.resource_mutation_lock(uri, ctx):
+            with pytest.raises(SessionMutationBusyError):
+                with contender.session_recovery_lock(uri, ctx, timeout_seconds=0):
+                    pytest.fail("contender acquired the held lock")
+        with contender.session_recovery_lock(uri, ctx) as lease:
+            lease.ensure_owned()
+
+
     @pytest.mark.parametrize("failure_point", ["payload", "event", "publish"])
     def test_new_node_failure_never_exposes_node_without_event(self, failure_point):
         client, fs, outbox = _atomic_code_stack()
@@ -2269,6 +2296,40 @@ class TestAtomicCodeResourceWrite:
             fs.write_node_with_outbox(stale, ctx, outbox.build_write_event(stale))
         assert fs.read_node(node.uri, ctx).metadata["description"] == "updated"
 
+    @pytest.mark.parametrize("existing", [False, True])
+    @pytest.mark.parametrize("lost_cleanup", [None, "candidate", "lock"])
+    def test_atomic_version_conflict_only_settles_after_cleanup(self, monkeypatch, existing, lost_cleanup):
+        client, fs, outbox = _atomic_code_stack()
+        ctx = _atomic_code_context()
+        node = _atomic_code_node(description="original")
+        if existing:
+            fs.write_node_with_outbox(node, ctx, outbox.build_write_event(node))
+
+        stale = _atomic_code_node(description="stale", expected_version=2)
+        lock_path = fs._resource_mutation_lock_path(fs._uri_to_agfs_path(node.uri))
+        original_remove = client.rm
+
+        def remove(path, recursive=False):
+            matches = (lost_cleanup == "lock" and path == lock_path
+                       or lost_cleanup == "candidate" and path.startswith(lock_path + "-"))
+            if matches:
+                if path == lock_path:
+                    original_remove(path, recursive)
+                raise AGFSClientError("cleanup response lost")
+            return original_remove(path, recursive)
+
+        monkeypatch.setattr(client, "rm", remove)
+        from fs.agfs_adapter.agfs_context_fs import AGFSWriteCompletionUnconfirmedError
+
+        error_type = AGFSWriteCompletionUnconfirmedError if lost_cleanup else ConcurrentModificationError
+        with pytest.raises(error_type):
+            fs.write_node_with_outbox(stale, ctx, outbox.build_write_event(stale))
+        if existing:
+            current = fs.read_node(node.uri, ctx)
+            assert current.metadata["version"] == 1 and current.metadata["description"] == "original"
+        else:
+            assert not fs.exists(node.uri, ctx)
+
     def test_existing_different_records_fail_before_node_or_event_mutation(self):
         client, fs, outbox = _atomic_code_stack()
         ctx = _atomic_code_context()
@@ -2407,7 +2468,9 @@ class TestAtomicCodeResourceWrite:
 
         client.after_write = after_write
 
-        with pytest.raises(RuntimeError, match="lost AGFS code-resource mutation lock"):
+        from fs.agfs_adapter.agfs_context_fs import AGFSWriteCompletionUnconfirmedError
+
+        with pytest.raises(AGFSWriteCompletionUnconfirmedError, match="lost AGFS code-resource mutation lock"):
             fs.write_node_with_outbox(node, _atomic_code_context(), event)
 
         assert node_path.rstrip("/") not in client.directories
@@ -3296,3 +3359,50 @@ class TestDurableDeleteTombstone:
 
         assert self.mock_client.read.call_count == 5
         self.mock_client.rm.assert_not_called()
+
+
+@pytest.mark.parametrize("atomic", [False, True])
+def test_version_conflict_preserves_unconfirmed_lease_renewal(monkeypatch, atomic):
+    from fs.agfs_adapter import agfs_context_fs as adapter
+
+    _, fs, outbox = _atomic_code_stack()
+    ctx = _atomic_code_context()
+    node = _atomic_code_node()
+    if atomic:
+        def write(record):
+            fs.write_node_with_outbox(record, ctx, outbox.build_write_event(record))
+
+        renew_name = "_write_resource_mutation_lease"
+        interval = "_RESOURCE_MUTATION_LOCK_RENEW_INTERVAL_SECONDS"
+        read_name = "_read_optional_raw"
+    else:
+        def write(record):
+            fs.write_node(record, ctx)
+
+        renew_name = "_write_update_lease"
+        interval = "_UPDATE_LOCK_RENEW_INTERVAL_SECONDS"
+        read_name = "_read_node_version"
+    write(node)
+    response_lost = Event()
+    renew = getattr(fs, renew_name)
+    read = getattr(fs, read_name)
+
+    def renew_lease(path, token):
+        renew(path, token)
+        if not path.endswith(token):
+            response_lost.set()
+            raise AGFSClientError("lease renewal response lost")
+
+    def read_version(path):
+        if not atomic or path.endswith("/.meta.json"):
+            assert response_lost.wait(2)
+        return read(path)
+
+    monkeypatch.setattr(adapter, interval, .01)
+    monkeypatch.setattr(fs, renew_name, renew_lease)
+    monkeypatch.setattr(fs, read_name, read_version)
+    stale = replace(node, metadata={**node.metadata, "_expected_version": 99})
+
+    with pytest.raises(adapter.AGFSWriteCompletionUnconfirmedError) as caught:
+        write(stale)
+    assert isinstance(caught.value.__cause__, ConcurrentModificationError)

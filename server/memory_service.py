@@ -36,6 +36,7 @@ from core.errors import (
     OperationDeadlineExceededError,
     ToolCallProtocolError,
     ValidationError,
+    WriteCompletionUnconfirmedError,
 )
 from core.models import (
     ArchiveRef,
@@ -219,6 +220,7 @@ def _guard_session_mutation(function):
             return function(self, params)
         from fs.sql_adapter.session_mutation import SessionMutationLostError
         ctx = params.get("_ctx") or self.build_context(params)
+        acknowledged = None
         try:
             with self._session_mutation_scope(ctx, refresh=function.__name__ != "delete_session") as guard:
                 if (guard is not None and function.__name__ == "after_turn"
@@ -231,12 +233,16 @@ def _guard_session_mutation(function):
                 if guard is not None and function.__name__ == "commit_session_buffer":
                     params = {**params, "wait": True}
                 result = function(self, {**params, "_ctx": ctx})
+                # A durable receipt may already acknowledge the request.
+                if result.get("accepted") is True:
+                    acknowledged = result
                 if guard is not None:
                     guard.ensure_owned()
                     if (function.__name__ not in ("dispose", "delete_session")
                             and result.get("ok", True)
                             and not self.get_session_manager().save_session_state(ctx.session_id, ctx)):
                         raise RecoveryNeedsConfirmationError("session source checkpoint was not acknowledged")
+                acknowledged = result
             if guard is not None and guard.post_commit_drain:
                 drain = self.drain_outbox_sync(account_id=ctx.account_id)
                 if "drain" in result:
@@ -245,6 +251,15 @@ def _guard_session_mutation(function):
         except SessionMutationBusyError as exc:
             return {"ok": False, "status": "processing", "retryable": True,
                     "accepted": False, **error_fields(exc)}
+        except WriteCompletionUnconfirmedError as exc:
+            request_id = str(params.get("clientRequestId") or params.get("client_request_id") or "").strip()
+            proof = normalize_write_result(acknowledged or {}, request_id)
+            return {
+                "ok": False, "status": "needs_confirmation", "request_status": "NEEDS_CONFIRMATION",
+                "retryable": False, "error": str(exc), "accepted": proof["accepted"],
+                "source_status": proof["source_status"], "semantic_status": proof["semantic_status"],
+                "projection_status": proof["projection_status"], **error_fields(exc, proof["request_id"]),
+            }
         except (SessionMutationLostError, RecoveryNeedsConfirmationError) as exc:
             return {"ok": False, "status": "needs_confirmation", "retryable": False, "error": str(exc)}
     return guarded

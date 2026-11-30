@@ -2318,7 +2318,7 @@ def write_memory(
         result = normalize_write_result({"ok": False, "accepted": False,
                                          "status": "failed", **fields}, client_request_id)
 
-    from core.write_contract import PUBLIC_FIELDS
+    from core.write_contract import PUBLIC_FIELDS, public_write_result
     raw_status = result.get("status")
     accepted = bool(result.get("accepted")) if "accepted" in result else not (
         result.get("ok") is False
@@ -2347,6 +2347,7 @@ def write_memory(
             service, ctx, messages or normalized_messages,
             session_id=session_id, client_request_id=client_request_id,
         )
+    result = public_write_result(result)
     return {
         "ok": result.get("ok", accepted),
         "status": result.get("status", "accepted"),
@@ -2368,8 +2369,11 @@ def get_write_request_status(service, *, session_id, client_request_id, agent_id
         service, {"session_id": session_id, "agent_id": agent_id},
         transport_headers=transport_headers, allow_stdio_env_auth=allow_stdio_env_auth,
         resolved_identity=resolved_identity)
-    return service.get_write_request_status({"sessionId": session_id,
-        "clientRequestId": client_request_id, "_ctx": ctx})
+    from core.write_contract import public_write_result
+
+    return public_write_result(service.get_write_request_status({
+        "sessionId": session_id, "clientRequestId": client_request_id, "_ctx": ctx,
+    }))
 
 
 def validate_write_arguments(arguments: Mapping[str, Any]) -> None:
