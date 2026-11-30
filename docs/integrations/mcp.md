@@ -54,7 +54,7 @@ mcp:
 `search-edit` 只提供 `ogm_search_code` 与按工作区相对路径和 `root` 修改的 `ogm_edit_file`
 （可用 `edits` 一次提交多处修改，修改前无需 Read），选择该工具集即开启源码编辑，
 不再读取 `enable_code_edit_tools`；修改范围仍受工作区注册和
-`code_workspace_allowed_roots` 限制；注册了多个工作区时，每项修改须带上命中头部 `root=` 给出的工作区。搜索命中以单行头部显示，同一 MCP 会话中未变化的命中只显示
+`code_workspace_allowed_roots` 限制；注册了多个工作区时，每项修改须带上命中头部 `root=` 给出的工作区（`edits` 中未带 root 的项使用顶层 `root`）。搜索命中以单行头部显示，同一 MCP 会话中未变化的命中只显示
 `(unchanged, shown earlier)`。需要再次查看原文时，在本次搜索中传入
 `include_seen: true`，命中片段仍受正常响应长度限制。多行原文精确匹配不到时，按目标文件统一的 LF 或 CRLF 换行风格重试匹配和写入；替换后内容不变时返回 unchanged。
 

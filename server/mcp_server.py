@@ -585,7 +585,10 @@ def create_mcp_server(
             old_string: Annotated[StrictStr | None, Field(description=_EDIT_OLD_DESCRIPTION)] = None,
             new_string: Annotated[StrictStr | None, Field(description=_EDIT_NEW_DESCRIPTION)] = None,
             replace_all: bool = False,
-            root: Annotated[StrictStr | None, Field(description=_EDIT_ROOT_DESCRIPTION)] = None,
+            root: Annotated[
+                StrictStr | None,
+                Field(description=_EDIT_ROOT_DESCRIPTION + " Also used for edits items without a root."),
+            ] = None,
             edits: Annotated[
                 list[WorkspaceFileEditInput] | None,
                 Field(
@@ -605,12 +608,14 @@ def create_mcp_server(
 
             single = (path, old_string, new_string)
             if edits is not None:
-                if any(value is not None for value in single) or replace_all or root is not None:
+                if any(value is not None for value in single) or replace_all:
                     raise ToolError(
-                        "invalid_arguments: No edit was applied. Pass either edits (each with its "
-                        "own root) or path/old_string/new_string/root, not both."
+                        "invalid_arguments: No edit was applied. Pass either edits or "
+                        "path/old_string/new_string, not both."
                     )
-                items = [edit.model_dump() for edit in edits]
+                # Agents often pass the hit root once for the whole batch; an item's own root wins.
+                items = [{**item, "root": root if item["root"] is None else item["root"]}
+                         for item in (edit.model_dump() for edit in edits)]
             elif any(value is None for value in single):
                 raise ToolError(
                     "invalid_arguments: No edit was applied. Pass path, old_string and new_string, "
