@@ -168,6 +168,9 @@ class NativeAGFSClient:
             self.lib.AGFS_LockRegistration.restype = c.c_void_p
             self.lib.AGFS_UnlockRegistration.argtypes = [c.c_int64]
             self.lib.AGFS_UnlockRegistration.restype = None
+        if hasattr(self.lib, "AGFS_PathLock"):
+            self.lib.AGFS_PathLock.argtypes = [c.c_int64, c.c_char_p]
+            self.lib.AGFS_PathLock.restype = c.c_void_p
         self._id = self.lib.AGFS_NewClient()
         settings = yaml.safe_load(Path(config_path).read_text(encoding="utf-8"))
         volumes = {}
@@ -179,7 +182,7 @@ class NativeAGFSClient:
                     if _consumer_configs[key] != identity:
                         raise AGFSClientError("Conflicting native cache consumer configuration")
                 else:
-                    if not hasattr(self.lib, "AGFS_ConfigureCache"):
+                    if not all(hasattr(self.lib, name) for name in ("AGFS_ConfigureCache", "AGFS_PathLock")):
                         raise AGFSClientError("native AGFS lacks cache pathlock support")
                     configure = self.lib.AGFS_ConfigureCache
                     configure.argtypes, configure.restype = [c.c_char_p], c.c_void_p
@@ -187,8 +190,6 @@ class NativeAGFSClient:
                     if error:
                         raise AGFSClientError(self._string(error))
                     _consumer_configs[key] = identity
-                self.lib.AGFS_PathLock.argtypes = [c.c_int64, c.c_char_p]
-                self.lib.AGFS_PathLock.restype = c.c_void_p
 
             mounted = _mounts.setdefault((os.getpid(), library_path), {})
             for kind, entries in settings["plugins"].items():

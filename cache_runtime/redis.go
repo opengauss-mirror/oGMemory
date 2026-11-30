@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"github.com/ogmemory/cache-runtime/internal/programs"
 	"github.com/redis/go-redis/v9"
 	"os"
 	"time"
@@ -111,11 +112,19 @@ func (r *redisProvider) Close() error                 { return r.client.Close() 
 // ExecuteProgram uses the Redis script cache. Only an explicit NOSCRIPT permits
 // fallback to EVAL; timeouts and unknown mutation results are never retried.
 func (r *redisProvider) ExecuteProgram(ctx context.Context, p Program) ([]byte, error) {
-	args := make([]interface{}, len(p.Args))
-	for i, value := range p.Args {
+	source, ok := programs.RedisSource(p.ID)
+	if !ok {
+		return nil, fmt.Errorf("%w: atomic program %s", ErrUnsupported, p.ID)
+	}
+	return r.executeScript(ctx, redis.NewScript(source), p.Keys, p.Args)
+}
+
+func (r *redisProvider) executeScript(ctx context.Context, script *redis.Script, keys, values []string) ([]byte, error) {
+	args := make([]interface{}, len(values))
+	for i, value := range values {
 		args[i] = value
 	}
-	value, err := redis.NewScript(p.Source).Run(ctx, r.client, p.Keys, args...).Text()
+	value, err := script.Run(ctx, r.client, keys, args...).Text()
 	return []byte(value), err
 }
 

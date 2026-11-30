@@ -477,3 +477,29 @@ def test_shared_batch_renewal_keeps_survivors_owned(stack, transport, monkeypatc
             assert retired._lost.wait(3)
             for lease in leases[1:]:
                 lease.ensure_owned()
+
+
+def test_native_cache_probe_with_disabled_native_backend_fails_without_crash(stack, tmp_path):
+    import sys
+
+    config = tmp_path / "disabled-native.yaml"
+    config.write_text("plugins: {}\n")
+    # A fresh process is essential: the module fixture may already have enabled
+    # the process-global native Runtime. Never load a second Go image to isolate it.
+    code = """
+import sys
+from types import SimpleNamespace
+from pyagfs.exceptions import AGFSClientError
+from fs.agfs_adapter.client import create_agfs_client
+try:
+    create_agfs_client(SimpleNamespace(
+        agfs_transport='native', agfs_native_library=sys.argv[1],
+        agfs_native_config=sys.argv[2], pathlock_backend='cache'))
+except AGFSClientError as error:
+    assert 'ownership is not confirmed' in str(error), str(error)
+else:
+    raise AssertionError('disabled backend accepted')
+"""
+    result = subprocess.run([sys.executable, "-c", code, stack["native"]["agfs_native_library"], str(config)],
+                            capture_output=True, text=True, timeout=20)
+    assert result.returncode == 0, (result.returncode, result.stdout, result.stderr)

@@ -1,10 +1,11 @@
 """One renewal worker per authority; account scopes and owner results stay separate."""
 
-import json
 import os
 import time
 from dataclasses import dataclass, field
 from threading import Condition, Event, Thread
+
+from .pathlock_request import encode_request, refresh_request
 
 
 @dataclass
@@ -60,20 +61,18 @@ class _Renewals:
 
     @staticmethod
     def batches(entries):
-        batch = []
-        paths = set()
-        base_size = len(json.dumps({"op": "refresh_batch", "scope": entries[0].scope, "leases": []}))
-        size = base_size
+        batch, leases, paths = [], [], set()
         for entry in entries:
-            item_size = len(json.dumps({"path": entry.path, "owner": entry.owner})) + 2
-            # An expired local owner may still overlap its successor's registration.
-            # Keep duplicate paths out of one server request so healthy owners renew.
-            if batch and (len(batch) == 64 or size + item_size > 15000 or entry.path in paths):
+            item = {"path": entry.path, "owner": entry.owner}
+            # Use the actual HTTP encoder; duplicate paths must stay in separate
+            # requests while expired and successor owners overlap locally.
+            if batch and (len(batch) == 64 or entry.path in paths or
+                          len(encode_request(refresh_request(entry.scope, [*leases, item]))) > 15000):
                 yield batch
-                batch, paths, size = [], set(), base_size
+                batch, leases, paths = [], [], set()
             batch.append(entry)
+            leases.append(item)
             paths.add(entry.path)
-            size += item_size
         if batch:
             yield batch
 

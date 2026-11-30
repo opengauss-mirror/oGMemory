@@ -13,6 +13,7 @@ from contextlib import contextmanager
 from threading import Event
 
 from . import pathlock_renewal
+from .pathlock_request import encode_request, refresh_request
 
 logger = logging.getLogger(__name__)
 
@@ -39,7 +40,8 @@ class CachePathLocks:
         else:
             response = self.client.session.post(
                 self.client.api_base + "/pathlocks",
-                json=request,
+                data=encode_request(request),
+                headers={"Content-Type": "application/json"},
                 timeout=self.client.timeout,
                 allow_redirects=False,
             )
@@ -80,7 +82,7 @@ class CachePathLocks:
         return result
 
     def refresh_many(self, scope, leases):
-        result = self._request({"op": "refresh_batch", "scope": scope, "leases": leases})
+        result = self._request(refresh_request(scope, leases))
         if (not isinstance(result, dict)
                 or result.get("contract") != "ogmemory.pathlock.refresh_batch.v1"
                 or result.get("status") != "refreshed"
@@ -135,8 +137,7 @@ class CachePathLocks:
             # usable. A crashed recovery leaves its retired chain for the next
             # owner; the authority never expires this recovery evidence.
             for retired in result.get("retired", []):
-                for source in fs._resource_mutation_publish_paths(node, retired):
-                    remove_source(source, recursive=source.endswith(retired))
+                fs._revoke_resource_mutation_sources(node, retired)
                 remove_source(canonical + "-" + retired, recursive=True)
             fs._mkdir_p(staging)
             if lost.is_set():

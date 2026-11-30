@@ -4,10 +4,26 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"github.com/c4pt0r/agfs/agfs-server/pkg/cachefs"
 	cache "github.com/ogmemory/cache-runtime"
 	"github.com/ogmemory/cache-runtime/pathlock"
 	"time"
 )
+
+// ConfigureCacheConsumers is the shared startup order for HTTP and native.
+// Validate both consumers before either can create the owned runtime.
+func (mfs *MountableFS) ConfigureCacheConsumers(files cachefs.Config, locks pathlock.Config, rc cache.Config) error {
+	if err := files.Validate(); err != nil {
+		return err
+	}
+	if err := locks.Validate(); err != nil {
+		return err
+	}
+	if err := mfs.ConfigurePathLock(locks, rc); err != nil {
+		return err
+	}
+	return mfs.ConfigureCache(files, rc)
+}
 
 // ConfigurePathLock is called before CacheFS configuration and mounts. Both
 // consumers use one runtime; Close remains the mount assembly owner's job.

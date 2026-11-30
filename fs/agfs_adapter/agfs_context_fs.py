@@ -1278,6 +1278,15 @@ class AGFSContextFS:
             node_path + f".delete_tombstone.mutation-{owner_token}.json",
         )
 
+    def _revoke_resource_mutation_sources(self, node_path: str, owner_token: str) -> None:
+        """Revoke only this owner's publication sources; propagate uncertain cleanup."""
+        for path in self._resource_mutation_publish_paths(node_path, owner_token):
+            try:
+                self._client.rm(path, recursive=path.endswith(owner_token))
+            except Exception as exc:
+                if not self._is_not_found_error(exc):
+                    raise
+
     @contextmanager
     def resource_mutation_lock(
         self,
@@ -1557,12 +1566,10 @@ class AGFSContextFS:
         # Invalidate every source from which the retired writer could still
         # publish after losing the lock.  The paths are token-derived so a
         # successor never removes another owner's candidate.
-        for path in self._resource_mutation_publish_paths(node_path, owner_token):
-            try:
-                self._client.rm(path, recursive=path.endswith(owner_token))
-            except Exception as exc:
-                if not self._is_not_found_error(exc):
-                    return False
+        try:
+            self._revoke_resource_mutation_sources(node_path, owner_token)
+        except Exception:
+            return False
 
         final_confirmation = self._read_resource_mutation_marker(
             lock_path + "/transaction.json"

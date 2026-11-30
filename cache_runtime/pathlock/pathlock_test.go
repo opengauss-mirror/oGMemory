@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"github.com/alicebob/miniredis/v2"
 	cache "github.com/ogmemory/cache-runtime"
+	"github.com/ogmemory/cache-runtime/internal/programs"
 	"github.com/redis/go-redis/v9"
 	"reflect"
 	"sync"
@@ -26,7 +27,11 @@ func (p *scriptProvider) ExecuteProgram(ctx context.Context, q cache.Program) ([
 	for i, a := range q.Args {
 		args[i] = a
 	}
-	text, err := p.client.Eval(ctx, q.Source, q.Keys, args...).Text()
+	source, ok := programs.RedisSource(q.ID)
+	if !ok {
+		return nil, cache.ErrUnsupported
+	}
+	text, err := p.client.Eval(ctx, source, q.Keys, args...).Text()
 	return []byte(text), err
 }
 func setup(t *testing.T) (*Engine, *miniredis.Miniredis) {
@@ -232,4 +237,49 @@ func TestBatchValidatesAllInputsBeforeMutationAndNeverResurrects(t *testing.T) {
 		t.Fatalf("%+v %v", result, err)
 	}
 	execute(t, e, request(owner, "activate"), "lost")
+}
+
+func TestSingleAndBatchRefreshShareLeaseRules(t *testing.T) {
+	owner := fmt.Sprintf("%032x", 1)
+	for _, tc := range []struct {
+		name, record, status string
+		invalid              bool
+	}{
+		{name: "pending", record: `{"owner":"` + owner + `","expires":1001000,"retired":["bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"],"active":false}`, status: "pending"},
+		{name: "active", record: `{"owner":"` + owner + `","expires":1001000,"retired":[],"active":true}`, status: "acquired"},
+		{name: "expired boundary", record: `{"owner":"` + owner + `","expires":1000000,"retired":[],"active":true}`, status: "lost"},
+		{name: "wrong owner", record: `{"owner":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","expires":1001000,"retired":[],"active":true}`, status: "lost"},
+		{name: "corrupt JSON", record: `{broken`, invalid: true},
+		{name: "scalar JSON", record: `true`, invalid: true},
+		{name: "bad active", record: `{"owner":"` + owner + `","expires":1001000,"retired":[],"active":"true"}`, invalid: true},
+		{name: "missing retired", record: `{"owner":"` + owner + `","expires":1001000,"active":true}`, invalid: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e, s := setup(t)
+			q := request(owner, "refresh")
+			key, err := e.key(q.Scope, q.Path, q.Owner)
+			if err != nil {
+				t.Fatal(err)
+			}
+			s.Set(key, tc.record)
+			single, singleErr := e.Execute(context.Background(), q)
+			singleRecord, _ := s.Get(key)
+			s.Set(key, tc.record)
+			batch, batchErr := e.Execute(context.Background(), Request{Op: "refresh_batch", Scope: q.Scope, Leases: []LeaseRef{{Path: q.Path, Owner: q.Owner}}})
+			batchRecord, _ := s.Get(key)
+			if batchErr != nil || singleRecord != batchRecord {
+				t.Fatalf("single=%s batch=%s error=%v", singleRecord, batchRecord, batchErr)
+			}
+			if tc.invalid {
+				if singleErr == nil || !reflect.DeepEqual(batch.Statuses, []string{"error"}) {
+					t.Fatalf("%+v %v %+v", single, singleErr, batch)
+				}
+				if batchRecord != tc.record {
+					t.Fatal("invalid record mutated")
+				}
+			} else if singleErr != nil || single.Status != tc.status || !reflect.DeepEqual(batch.Statuses, []string{tc.status}) {
+				t.Fatalf("%+v %v %+v want %s", single, singleErr, batch, tc.status)
+			}
+		})
+	}
 }

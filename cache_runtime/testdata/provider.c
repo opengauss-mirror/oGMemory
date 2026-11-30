@@ -162,7 +162,8 @@ static int del(void *p, const OvCacheByteSliceV1 *k, size_t count,
 static int execute(void *p, OvCacheByteSliceV1 id, OvCacheByteSliceV1 source,
     const OvCacheByteSliceV1 *keys, size_t nk, const OvCacheByteSliceV1 *args,
     size_t na, OvCacheScriptValueV1 *out, OvCacheOwnedBufferV1 *error) {
-  (void)source; (void)keys; (void)nk;
+  (void)keys; (void)nk;
+  if (source.data || source.len) return OV_CACHE_STATUS_INVALID_ARGUMENT;
   const char expected[] = "fixture.echo.v1";
   if (id.len != sizeof(expected)-1 || memcmp(id.data, expected, id.len))
     return OV_CACHE_STATUS_UNSUPPORTED_OPERATION;

@@ -5,10 +5,11 @@ import (
 	"fmt"
 )
 
-// Program is a versioned atomic operation. Consumers own its result schema.
+// Program selects a versioned atomic operation by ID. Providers own the
+// implementation; consumers own keys, arguments and the result schema.
 // It is optional: KV-only providers remain valid CacheFS backends.
 type Program struct {
-	ID, Source string
+	ID         string
 	Keys, Args []string
 }
 type ProgramProvider interface {
@@ -23,7 +24,7 @@ func ExecuteProgram(ctx context.Context, r Runtime, p Program) ([]byte, error) {
 	return executor.ExecuteProgram(ctx, p)
 }
 func (r *managed) ExecuteProgram(ctx context.Context, p Program) ([]byte, error) {
-	if p.ID == "" || p.Source == "" || len(p.Keys) > 256 || len(p.Args) > 256 {
+	if p.ID == "" || len(p.Keys) > 256 || len(p.Args) > 256 {
 		return nil, ErrInvalidArgument
 	}
 	p.Keys = append([]string(nil), p.Keys...)

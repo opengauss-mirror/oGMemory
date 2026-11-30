@@ -69,7 +69,7 @@ def test_recovery_cleanup_failure_never_activates_new_owner():
     fs = SimpleNamespace(
         _uri_to_agfs_path=lambda _: "/local/accounts/acme/node/",
         _resource_mutation_lock_path=lambda _: "/local/accounts/acme/.node.resource-mutation-lock",
-        _resource_mutation_publish_paths=lambda *_: ("old-publication",),
+        _revoke_resource_mutation_sources=lambda *_: remove("old-publication"),
         _client=SimpleNamespace(rm=remove),
         _is_not_found_error=lambda error: "not found" in str(error),
     )
@@ -93,7 +93,7 @@ def lease_stack():
     fs = SimpleNamespace(
         _uri_to_agfs_path=lambda _: "/local/accounts/acme/node/",
         _resource_mutation_lock_path=lambda _: "/local/accounts/acme/.node.resource-mutation-lock",
-        _resource_mutation_publish_paths=lambda *_: (),
+        _revoke_resource_mutation_sources=Mock(),
         _mkdir_p=Mock(), _client=SimpleNamespace(rm=Mock()),
         _is_not_found_error=lambda error: "not found" in str(error),
     )
@@ -224,3 +224,58 @@ def test_lost_owner_at_exit_is_still_an_error(lease_stack):
     with pytest.raises(RuntimeError, match="lost"):
         with backend.acquire(fs, "uri", ctx, 0):
             lost = True
+
+
+@pytest.mark.parametrize("missing", [False, True])
+def test_native_pathlock_signature_is_declared_even_when_disabled(tmp_path, monkeypatch, missing):
+    import ctypes
+
+    from fs.agfs_adapter import client as clients
+
+    library = Mock()
+    if missing:
+        del library.AGFS_PathLock
+    monkeypatch.setattr(clients.c, "CDLL", lambda _: library)
+    config = tmp_path / "disabled.yaml"
+    config.write_text("plugins: {}\n")
+    client = clients.NativeAGFSClient(tmp_path / "library.so", config)
+    if missing:
+        from pyagfs.exceptions import AGFSClientError
+
+        with pytest.raises(AGFSClientError, match="lacks cache pathlock support"):
+            client.pathlock_execute({"op": "probe"})
+    else:
+        assert library.AGFS_PathLock.argtypes == [ctypes.c_int64, ctypes.c_char_p]
+        assert library.AGFS_PathLock.restype is ctypes.c_void_p
+    library.AGFS_ConfigureCache.assert_not_called()
+
+
+def test_publication_revocation_removes_only_owner_sources():
+    from pyagfs.exceptions import AGFSClientError
+
+    from fs.agfs_adapter.agfs_context_fs import AGFSContextFS
+
+    node, owner = "/local/accounts/acme/node/", "a" * 32
+    removed = []
+    fs = SimpleNamespace(
+        _resource_mutation_publish_paths=lambda *args: AGFSContextFS._resource_mutation_publish_paths(fs, *args),
+        DIR_OUTBOX=".outbox", _is_not_found_error=lambda exc: "not found" in str(exc),
+    )
+    paths = fs._resource_mutation_publish_paths(node, owner)
+
+    def remove(path, recursive):
+        removed.append((path, recursive))
+        if path == paths[1]:
+            raise AGFSClientError("not found")
+
+    fs._client = SimpleNamespace(rm=remove)
+    AGFSContextFS._revoke_resource_mutation_sources(fs, node, owner)
+    assert removed == [(path, i == 0) for i, path in enumerate(paths)]
+    assert all(owner in path for path, _ in removed)
+
+    def fail(path, recursive):
+        raise AGFSClientError("permission denied")
+
+    fs._client.rm = fail
+    with pytest.raises(AGFSClientError, match="permission denied"):
+        AGFSContextFS._revoke_resource_mutation_sources(fs, node, owner)

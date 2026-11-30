@@ -888,13 +888,7 @@ func AGFS_ConfigureCache(configJSON *C.char) *C.char {
 	}
 	globalFSMu.Lock()
 	defer globalFSMu.Unlock()
-	if err := cfg.CacheFS.Validate(); err != nil {
-		return C.CString(err.Error())
-	}
-	if err := globalFS.ConfigurePathLock(cfg.PathLock, cfg.Cache); err != nil {
-		return C.CString(err.Error())
-	}
-	if err := globalFS.ConfigureCache(cfg.CacheFS, cfg.Cache); err != nil {
+	if err := globalFS.ConfigureCacheConsumers(cfg.CacheFS, cfg.PathLock, cfg.Cache); err != nil {
 		return C.CString(err.Error())
 	}
 	return nil

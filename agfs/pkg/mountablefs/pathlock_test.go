@@ -52,3 +52,28 @@ func TestNonCachePathLockDoesNotCreateRuntime(t *testing.T) {
 		t.Fatal("disabled lock accepted")
 	}
 }
+
+func TestConsumerAssemblyValidatesBeforeCreatingRuntime(t *testing.T) {
+	for _, tc := range []struct {
+		files cachefs.Config
+		locks pathlock.Config
+	}{
+		{files: cachefs.Config{Enabled: true}, locks: pathlock.Config{Backend: "cache", Namespace: "valid"}},
+		{files: cachefs.Config{Enabled: true, Namespace: "files", Mounts: []string{"/local"}}, locks: pathlock.Config{Backend: "cache", Namespace: ""}},
+	} {
+		m := NewMountableFS(api.PoolConfig{})
+		if err := m.ConfigureCacheConsumers(tc.files, tc.locks, cache.Config{}); err == nil {
+			t.Fatal("invalid config accepted")
+		}
+		if m.cacheRuntime != nil || m.pathLocks != nil || m.cacheConfig.Enabled {
+			t.Fatal("invalid config partially initialized consumers")
+		}
+	}
+	m := NewMountableFS(api.PoolConfig{})
+	if err := m.ConfigureCacheConsumers(cachefs.Config{}, pathlock.Config{}, cache.Config{}); err != nil {
+		t.Fatal(err)
+	}
+	if m.cacheRuntime != nil {
+		t.Fatal("disabled consumers created runtime")
+	}
+}

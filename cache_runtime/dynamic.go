@@ -150,7 +150,9 @@ func (p *dynamicProvider) ExecuteProgram(ctx context.Context, program Program) (
 		allocations = append(allocations, ptr)
 		return C.OvCacheByteSliceV1{data: (*C.uint8_t)(ptr), len: C.size_t(len(value))}
 	}
-	id, source := slice(program.ID), slice(program.Source)
+	id := slice(program.ID)
+	// Keep the v1 ABI layout, but choose implementations exclusively by ID.
+	var source C.OvCacheByteSliceV1
 	keys := make([]C.OvCacheByteSliceV1, len(program.Keys))
 	args := make([]C.OvCacheByteSliceV1, len(program.Args))
 	for i, value := range program.Keys {

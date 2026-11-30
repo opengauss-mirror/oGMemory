@@ -1,6 +1,7 @@
 """Batch renewal isolation, bounded requests, lifecycle, and failure semantics."""
 
 import json
+import os
 from threading import Event
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -83,9 +84,19 @@ def test_batches_bound_count_and_encoded_http_body():
     batches = list(_Renewals.batches(long))
     assert len(batches) > 1
     for batch in batches:
-        request = {"op": "refresh_batch", "scope": batch[0].scope,
-                   "leases": [{"path": item.path, "owner": item.owner} for item in batch]}
-        assert len(json.dumps(request).encode()) <= 15000
+        backend = CachePathLocks.__new__(CachePathLocks)
+        backend.client = Mock(api_base="http://test/api/v1", timeout=3)
+        backend.pid = os.getpid()
+        backend.lease_ms = 60000
+        backend.client.session.post.return_value.json.return_value = {
+            "contract": "ogmemory.pathlock.refresh_batch.v1", "status": "refreshed",
+            "lease_ms": 60000, "statuses": ["acquired"] * len(batch),
+        }
+        backend.refresh_many(batch[0].scope, [{"path": item.path, "owner": item.owner} for item in batch])
+        sent = backend.client.session.post.call_args.kwargs
+        assert sent["headers"]["Content-Type"] == "application/json"
+        assert len(sent["data"]) <= 15000
+        assert len(json.loads(sent["data"])["leases"]) == len(batch)
     assert sum(map(len, batches)) == len(long)
 
 

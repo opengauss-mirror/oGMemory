@@ -42,9 +42,10 @@ func TestRedisProgramsUseSHAAndReloadOnlyOnNoScript(t *testing.T) {
 	client.AddHook(hook)
 	r := &redisProvider{client: client}
 	ctx := context.Background()
-	program := Program{ID: "counter", Source: `return tostring(redis.call('INCR', KEYS[1]))`, Keys: []string{"counter"}}
+	script := redis.NewScript(`return tostring(redis.call('INCR', KEYS[1]))`)
+	keys := []string{"counter"}
 	for _, want := range []string{"1", "2"} {
-		got, err := r.ExecuteProgram(ctx, program)
+		got, err := r.executeScript(ctx, script, keys, nil)
 		if err != nil || string(got) != want {
 			t.Fatalf("%s %v", got, err)
 		}
@@ -56,7 +57,7 @@ func TestRedisProgramsUseSHAAndReloadOnlyOnNoScript(t *testing.T) {
 		t.Fatal(err)
 	}
 	hook.commands = nil
-	if got, err := r.ExecuteProgram(ctx, program); err != nil || string(got) != "3" {
+	if got, err := r.executeScript(ctx, script, keys, nil); err != nil || string(got) != "3" {
 		t.Fatalf("%s %v", got, err)
 	}
 	if want := []string{"evalsha", "eval"}; !reflect.DeepEqual(hook.commands, want) {
@@ -64,7 +65,7 @@ func TestRedisProgramsUseSHAAndReloadOnlyOnNoScript(t *testing.T) {
 	}
 	// A mutation happened but its response was lost: do not execute it twice.
 	hook.commands, hook.loseReply = nil, true
-	if _, err := r.ExecuteProgram(ctx, program); !errors.Is(err, context.DeadlineExceeded) {
+	if _, err := r.executeScript(ctx, script, keys, nil); !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatal(err)
 	}
 	if !reflect.DeepEqual(hook.commands, []string{"evalsha"}) {
@@ -75,9 +76,9 @@ func TestRedisProgramsUseSHAAndReloadOnlyOnNoScript(t *testing.T) {
 	}
 	// Ordinary Redis script errors must not trigger EVAL either.
 	hook.loseReply, hook.commands = false, nil
-	program.Source = `return redis.error_reply('ERR rejected')`
+	script = redis.NewScript(`return redis.error_reply('ERR rejected')`)
 	for i := 0; i < 2; i++ {
-		if _, err := r.ExecuteProgram(context.Background(), program); err == nil {
+		if _, err := r.executeScript(context.Background(), script, keys, nil); err == nil {
 			t.Fatal("error accepted")
 		}
 	}
@@ -93,10 +94,23 @@ func TestRedisProgramCancelledBeforeExecution(t *testing.T) {
 	r := &redisProvider{client: client}
 	ctx, cancel := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
 	defer cancel()
-	if _, err := r.ExecuteProgram(ctx, Program{Source: `redis.call('SET', KEYS[1], '1')`, Keys: []string{"unused"}}); err == nil {
+	if _, err := r.executeScript(ctx, redis.NewScript(`redis.call('SET', KEYS[1], '1')`), []string{"unused"}, nil); err == nil {
 		t.Fatal("cancelled mutation accepted")
 	}
 	if s.Exists("unused") {
 		t.Fatal("cancelled call mutated data")
+	}
+}
+
+func TestRedisUnknownProgramCannotExecuteOrMutate(t *testing.T) {
+	s := miniredis.RunT(t)
+	client := redis.NewClient(&redis.Options{Addr: s.Addr(), MaxRetries: -1})
+	defer client.Close()
+	r := &redisProvider{client: client}
+	if _, err := r.ExecuteProgram(context.Background(), Program{ID: "unregistered.v1", Keys: []string{"untouched"}, Args: []string{"value"}}); !errors.Is(err, ErrUnsupported) {
+		t.Fatal(err)
+	}
+	if s.CommandCount() != 0 || s.Exists("untouched") {
+		t.Fatal("unknown ID reached Redis")
 	}
 }
