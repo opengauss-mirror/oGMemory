@@ -374,6 +374,7 @@ def test_parallel_atlas_preference_reads_keep_one_committed_revision(native_agfs
 def test_session_lock_contention_reports_confirmed_rejection(native_agfs, monkeypatch, fault):
     from pyagfs.exceptions import AGFSClientError
 
+    from fs.agfs_adapter.agfs_context_fs import AGFSWriteCompletionUnconfirmedError
     from fs.agfs_adapter.client import rejection_status
     from fs.sql_adapter.session_mutation import SessionMutationBusyError
 
@@ -410,11 +411,12 @@ def test_session_lock_contention_reports_confirmed_rejection(native_agfs, monkey
         with owner.resource_mutation_lock(uri, ctx), monkeypatch.context() as patch:
             patch.setattr(contender_client, "mv", move)
             patch.setattr(contender_client, "rm", remove)
-            with pytest.raises(SessionMutationBusyError) as failure:
+            error_type = SessionMutationBusyError if fault == "none" else AGFSWriteCompletionUnconfirmedError
+            with pytest.raises(error_type) as failure:
                 with contender.session_recovery_lock(uri, ctx, timeout_seconds=.3):
                     pytest.fail("contender acquired the held lock")
             assert 409 in outcomes
-            assert failure.value.agfs_rejection_settled is (fault == "none")
+            assert getattr(failure.value, "agfs_rejection_settled", False) is (fault == "none")
 
         with contender.session_recovery_lock(uri, ctx) as lease:
             lease.ensure_owned()
@@ -550,3 +552,51 @@ def test_identity_lock_lost_release_keeps_result_unconfirmed(native_agfs, monkey
             cause = NodeNotFoundError if operation == "delete" else ConcurrentModificationError
             assert isinstance(caught.value.__cause__, cause)
         assert len(lost) == 1
+
+
+def test_durable_update_cannot_confirm_lost_publication_and_lock_release(native_agfs, monkeypatch):
+    from pyagfs.exceptions import AGFSClientError
+
+    from commit.write_receipts import WriteOutcomeUnknownError
+    from fs.agfs_adapter.agfs_context_fs import AGFSWriteCompletionUnconfirmedError
+    from service.api import MemoryWriteAPI
+    from tests.unit.commit.test_memory_identity import memory
+    from tests.unit.server.test_extraction_batch_recovery import NoModel
+
+    address, _, _ = native_agfs
+    ctx = RequestContext("acme", "alice", "main", "session", "lock-test")
+    client = AGFSClient(address)
+    with client.session:
+        client.session.trust_env = False
+        fs = AGFSContextFS(client, mount_prefix="/local")
+        writer = MemoryWriteAPI(fs, NoModel(), directory_summary_enabled=False)
+        uri = writer.write_memory(memory("demo", category="preference", content="Likes milk."), ctx)["target_uri"]
+        version = fs.read_node(uri, ctx).metadata["version"]
+        update = memory("demo", category="preference", content="Also likes coffee.", target_uri=uri,
+                        expected_version=version, write_operation_id="durable-update")
+        meta_path = fs._uri_to_agfs_path(uri) + fs.FILE_META
+        move, remove = client.mv, client.rm
+        lost = []
+
+        def lose_publication(source, destination):
+            result = move(source, destination)
+            if destination == meta_path and ".meta.update-" in source:
+                lost.append("publication")
+                raise AGFSClientError("publication response lost")
+            return result
+
+        def lose_release(path, **kwargs):
+            result = remove(path, **kwargs)
+            if path.endswith(".update-lock"):
+                lost.append("release")
+                raise AGFSClientError("update lock release response lost")
+            return result
+
+        monkeypatch.setattr(client, "mv", lose_publication)
+        monkeypatch.setattr(client, "rm", lose_release)
+        with pytest.raises(WriteOutcomeUnknownError) as caught:
+            writer.write_memory(update, ctx)
+
+        assert lost == ["publication", "release"]
+        assert isinstance(caught.value.__cause__, AGFSWriteCompletionUnconfirmedError)
+        assert fs.read_node(uri, ctx).metadata["version"] == version + 1
