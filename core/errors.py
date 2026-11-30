@@ -10,6 +10,10 @@ class ContextEngineError(Exception):
     pass
 
 
+class WriteCompletionUnconfirmedError(RuntimeError):
+    """A storage request or its cleanup has no confirmed outcome."""
+
+
 class WriteRejectedBeforePersistenceError(RuntimeError):
     """A temporary rejection before submitting the candidate's durable write."""
 

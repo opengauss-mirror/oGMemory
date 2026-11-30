@@ -24,7 +24,7 @@ from commit.write_receipts import (
 )
 from core.errors import (
     ConcurrentModificationError, NodeNotFoundError, OperationDeadlineExceededError,
-    ValidationError, WriteRejectedBeforePersistenceError,
+    ValidationError, WriteCompletionUnconfirmedError, WriteRejectedBeforePersistenceError,
 )
 from core.evidence import DETERMINISTIC_MEMORY_TYPES
 from core.interfaces import LLM, ContextFS
@@ -241,6 +241,8 @@ class ContextWriter:
             if not persistence_started:
                 raise WriteDeadlineExceededError(str(exc)) from exc
             raise
+        except WriteCompletionUnconfirmedError as exc:
+            raise WriteOutcomeUnknownError(str(exc)) from exc
         except Exception as exc:
             if not candidate.write_operation_id or (
                 isinstance(exc, WriteRejectedBeforePersistenceError) and not persistence_started
@@ -506,6 +508,8 @@ class ContextWriter:
                     except (ConcurrentModificationError, WriteRejectedBeforePersistenceError):
                         if on_persistence is not None:
                             on_persistence(False)
+                        raise
+                    except WriteCompletionUnconfirmedError:
                         raise
                     except Exception as exc:
                         if candidate.write_operation_id:

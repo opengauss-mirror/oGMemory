@@ -480,7 +480,7 @@ def test_ordinary_node_mutation_failure_confirmation(native_agfs, monkeypatch, o
         elif failure == "response_lost":
             monkeypatch.setattr(client, "mv", lose_move)
 
-        error_type = AGFSClientError if failure == "response_lost" else (
+        error_type = AGFSClientError if failure != "rejected" else (
             NodeNotFoundError if operation == "delete" else ConcurrentModificationError
         )
         with pytest.raises(error_type) as caught:
@@ -495,3 +495,58 @@ def test_ordinary_node_mutation_failure_confirmation(native_agfs, monkeypatch, o
         else:
             node = fs.read_node(uri, ctx)
             assert node.content == ("# Replacement" if failure == "response_lost" else "# Original")
+
+
+@pytest.mark.parametrize("operation", ["create", "update", "delete", "durable_write"])
+def test_identity_lock_lost_release_keeps_result_unconfirmed(native_agfs, monkeypatch, operation):
+    from dataclasses import replace
+
+    from pyagfs.exceptions import AGFSClientError
+
+    from commit.write_receipts import WriteOutcomeUnknownError
+    from core.errors import ConcurrentModificationError, NodeNotFoundError
+    from fs.agfs_adapter.agfs_context_fs import AGFSWriteCompletionUnconfirmedError
+    from service.api import MemoryWriteAPI
+    from tests.unit.commit.test_memory_identity import memory
+    from tests.unit.server.test_extraction_batch_recovery import NoModel
+
+    address, _, _ = native_agfs
+    directory = "ctx://acme/users/alice/memories/preferences"
+    ctx = RequestContext("acme", "alice", "main", "session", "lock-test")
+    uri = directory + "/demo"
+    node = ContextNode(uri, "MEMORY", "preference", 0, "user:alice", "Demo", "Demo",
+                       "Original", {"_expected_version": 0})
+    client = AGFSClient(address)
+    with client.session:
+        client.session.trust_env = False
+        fs = AGFSContextFS(client, mount_prefix="/local")
+        if operation in {"create", "update"}:
+            fs.write_node(node, ctx)
+        remove = client.rm
+        lost = []
+
+        def lose_lock_release(path, **kwargs):
+            result = remove(path, **kwargs)
+            if path.endswith(".preferences.resource-mutation-lock"):
+                lost.append(path)
+                raise AGFSClientError("identity lock release response lost")
+            return result
+
+        monkeypatch.setattr(client, "rm", lose_lock_release)
+        if operation == "durable_write":
+            writer = MemoryWriteAPI(fs, NoModel(), directory_summary_enabled=False)
+            candidate = replace(memory("demo", category="preference"), write_operation_id="durable-op")
+            with pytest.raises(WriteOutcomeUnknownError) as caught:
+                writer.write_memory(candidate, ctx)
+            assert isinstance(caught.value.__cause__, AGFSWriteCompletionUnconfirmedError)
+        else:
+            with pytest.raises(AGFSWriteCompletionUnconfirmedError) as caught:
+                if operation == "delete":
+                    fs.delete_node(uri, ctx)
+                else:
+                    expected = 0 if operation == "create" else 99
+                    with fs.memory_identity_lock(directory, ctx):
+                        fs.write_node(replace(node, metadata={"_expected_version": expected}), ctx)
+            cause = NodeNotFoundError if operation == "delete" else ConcurrentModificationError
+            assert isinstance(caught.value.__cause__, cause)
+        assert len(lost) == 1

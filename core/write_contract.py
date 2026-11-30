@@ -6,7 +6,7 @@ from functools import wraps
 from core.errors import (
     ConcurrentModificationError, EmbeddingError, ExtractionBudgetError,
     ExtractionIncompleteError, ExtractionOutputError, LLMTransientError, OperationDeadlineExceededError,
-    ValidationError, VectorIndexError, WriteRejectedBeforePersistenceError,
+    ValidationError, VectorIndexError, WriteCompletionUnconfirmedError, WriteRejectedBeforePersistenceError,
 )
 
 OUTCOMES_KEY = "memory_write_outcomes"
@@ -51,8 +51,9 @@ def error_fields(exc, request_id=""):
         code, status, action = "WRITE_VERSION_CONFLICT", 409, "retry_same_request"
     elif name == "UsagePersistenceError":
         code, component = "MODEL_USAGE_PERSISTENCE_FAILED", "model_usage"
-    elif name in {"RecoveryNeedsConfirmationError", "RecoveryPersistenceError",
-                  "WriteOutcomeUnknownError", "SessionMutationLostError"}:
+    elif isinstance(exc, WriteCompletionUnconfirmedError) or name in {
+        "RecoveryNeedsConfirmationError", "RecoveryPersistenceError", "WriteOutcomeUnknownError", "SessionMutationLostError",
+    }:
         code, component, status = "WRITE_CONFIRMATION_REQUIRED", "persistence", 409
     elif isinstance(exc, (ValueError, ValidationError)):
         code, status = "WRITE_INVALID_ARGUMENT", 400

@@ -41,6 +41,7 @@ from core.errors import (
     NodeBrokenError,
     NodeNotFoundError,
     OperationDeadlineExceededError,
+    WriteCompletionUnconfirmedError,
 )
 from core.memory_names import is_safe_memory_key
 from core.models import ContextNode, OutboxEvent, RelationEdge, RequestContext
@@ -71,6 +72,10 @@ _WORKSPACE_BINDING_MUTEX_TIMEOUT_SECONDS = 10.0
 _WORKSPACE_BINDING_MUTEX_POLL_SECONDS = 0.05
 _SESSION_RECOVERY = ContextVar("agfs_session_recovery", default=None)
 _NODE_READS = ThreadPoolExecutor(max_workers=8, thread_name_prefix="agfs-node-read")
+
+
+class AGFSWriteCompletionUnconfirmedError(AGFSClientError, WriteCompletionUnconfirmedError):
+    """An AGFS write or lock request could still be in flight."""
 
 
 class _ResourceMutationLease:
@@ -1302,6 +1307,8 @@ class AGFSContextFS:
         acquired = False
         moves_settled = True
         rejection = None
+        entered = False
+        body_error = None
         lease_stop = Event()
         lease_lost = Event()
         lease_thread = None
@@ -1350,13 +1357,15 @@ class AGFSContextFS:
                 lost=lease_lost,
             )
             lease.ensure_owned()
+            entered = True
             try:
                 yield lease
-            except ConcurrentModificationError as exc:
-                if moves_settled and getattr(exc, "agfs_write_not_started", False) is True:
+                lease.ensure_owned()
+            except BaseException as exc:
+                body_error = exc
+                if isinstance(exc, ConcurrentModificationError) and getattr(exc, "agfs_write_not_started", False):
                     rejection = exc
                 raise
-            lease.ensure_owned()
         finally:
             lease_stop.set()
             if lease_thread is not None:
@@ -1373,8 +1382,11 @@ class AGFSContextFS:
                         "Failed to release AGFS code-resource mutation lock: %s",
                         lock_path,
                     )
-            if rejection is not None and cleaned and released:
+            settled = moves_settled and cleaned and released and not lease_lost.is_set()
+            if settled and rejection is not None:
                 rejection.agfs_rejection_settled = True
+            if entered and not settled and (body_error is None or isinstance(body_error, Exception)):
+                raise AGFSWriteCompletionUnconfirmedError("AGFS resource lock completion is unconfirmed") from body_error
 
     @contextmanager
     def session_recovery_lock(self, uri: str, ctx: RequestContext, *, timeout_seconds=1.0):
@@ -2354,7 +2366,9 @@ class AGFSContextFS:
         finally:
             if staging_path:
                 cleaned = self._remove_tree_if_present(staging_path)
-                if rejection is not None and cleaned:
+                if rejection is not None:
+                    if not cleaned:
+                        raise AGFSWriteCompletionUnconfirmedError("AGFS create staging cleanup is unconfirmed") from rejection
                     rejection.agfs_rejection_settled = True
         if self._on_node_change is not None:
             self._on_node_change(node.uri)
@@ -2383,6 +2397,7 @@ class AGFSContextFS:
         }
         lock_acquired = False
         rejection = None
+        published = False
         lease_stop = Event()
         lease_lost = Event()
         lease_thread = None
@@ -2456,12 +2471,9 @@ class AGFSContextFS:
                 update_metadata(metadata)
                 self._write_file(temporary_meta_path, json.dumps(metadata, ensure_ascii=False))
             if lease_lost.is_set() or not self._owns_update_lock(lock_path, token):
-                raise ConcurrentModificationError(
-                    node.uri,
-                    expected_version,
-                    self._read_node_version(final_node_path),
-                )
+                raise AGFSWriteCompletionUnconfirmedError("AGFS update lock ownership is unconfirmed")
             publish_staged_file(self._client, temporary_meta_path, final_node_path + self.FILE_META)
+            published = True
         finally:
             lease_stop.set()
             if lease_thread is not None:
@@ -2475,7 +2487,10 @@ class AGFSContextFS:
                     released = True
                 except AGFSClientError:
                     logger.warning("Failed to release AGFS update lock: %s", lock_path)
-            if rejection is not None and metadata_cleaned and candidate_cleaned and released:
+            settled = metadata_cleaned and candidate_cleaned and released and not lease_lost.is_set()
+            if not settled and (rejection is not None or published):
+                raise AGFSWriteCompletionUnconfirmedError("AGFS update lock completion is unconfirmed") from rejection
+            if rejection is not None:
                 rejection.agfs_rejection_settled = True
 
     def _write_update_marker(
@@ -2513,7 +2528,7 @@ class AGFSContextFS:
                     lost.set()
                     return
                 self._write_update_lease(lock_path, owner_token)
-            except AGFSClientError:
+            except Exception:
                 lost.set()
                 return
 

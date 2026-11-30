@@ -2014,7 +2014,7 @@ class TestWriteNode:
             metadata={"_expected_version": 1},
         )
 
-        with pytest.raises(ConcurrentModificationError):
+        with pytest.raises(AGFSClientError, match="ownership is unconfirmed"):
             self.fs.write_node(node, self.ctx)
 
         final_meta = "/local/accounts/acme/agents/gpt-4/skills/imported/demo/.meta.json"
@@ -2318,7 +2318,8 @@ class TestAtomicCodeResourceWrite:
             return original_remove(path, recursive)
 
         monkeypatch.setattr(client, "rm", remove)
-        with pytest.raises(ConcurrentModificationError) as failure:
+        error_type = AGFSClientError if lost_cleanup else ConcurrentModificationError
+        with pytest.raises(error_type) as failure:
             fs.write_node_with_outbox(stale, ctx, outbox.build_write_event(stale))
 
         assert getattr(failure.value, "agfs_rejection_settled", False) is (lost_cleanup is None)
@@ -2466,8 +2467,9 @@ class TestAtomicCodeResourceWrite:
 
         client.after_write = after_write
 
-        with pytest.raises(RuntimeError, match="lost AGFS code-resource mutation lock"):
+        with pytest.raises(AGFSClientError, match="lock completion is unconfirmed") as caught:
             fs.write_node_with_outbox(node, _atomic_code_context(), event)
+        assert "lost AGFS code-resource mutation lock" in str(caught.value.__cause__)
 
         assert node_path.rstrip("/") not in client.directories
         assert json.loads(client.files[marker_path])["owner_token"] == "successor"
@@ -3355,3 +3357,50 @@ class TestDurableDeleteTombstone:
 
         assert self.mock_client.read.call_count == 5
         self.mock_client.rm.assert_not_called()
+
+
+@pytest.mark.parametrize("atomic", [False, True])
+def test_version_conflict_preserves_unconfirmed_lease_renewal(monkeypatch, atomic):
+    from fs.agfs_adapter import agfs_context_fs as adapter
+
+    _, fs, outbox = _atomic_code_stack()
+    ctx = _atomic_code_context()
+    node = _atomic_code_node()
+    if atomic:
+        def write(record):
+            fs.write_node_with_outbox(record, ctx, outbox.build_write_event(record))
+
+        renew_name = "_write_resource_mutation_lease"
+        interval = "_RESOURCE_MUTATION_LOCK_RENEW_INTERVAL_SECONDS"
+        read_name = "_read_optional_raw"
+    else:
+        def write(record):
+            fs.write_node(record, ctx)
+
+        renew_name = "_write_update_lease"
+        interval = "_UPDATE_LOCK_RENEW_INTERVAL_SECONDS"
+        read_name = "_read_node_version"
+    write(node)
+    response_lost = Event()
+    renew = getattr(fs, renew_name)
+    read = getattr(fs, read_name)
+
+    def renew_lease(path, token):
+        renew(path, token)
+        if not path.endswith(token):
+            response_lost.set()
+            raise AGFSClientError("lease renewal response lost")
+
+    def read_version(path):
+        if not atomic or path.endswith("/.meta.json"):
+            assert response_lost.wait(2)
+        return read(path)
+
+    monkeypatch.setattr(adapter, interval, .01)
+    monkeypatch.setattr(fs, renew_name, renew_lease)
+    monkeypatch.setattr(fs, read_name, read_version)
+    stale = replace(node, metadata={**node.metadata, "_expected_version": 99})
+
+    with pytest.raises(adapter.AGFSWriteCompletionUnconfirmedError) as caught:
+        write(stale)
+    assert isinstance(caught.value.__cause__, ConcurrentModificationError)
