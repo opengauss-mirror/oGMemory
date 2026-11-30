@@ -292,6 +292,7 @@ def test_cache_failure_does_not_fall_back_to_file_lock(stack, transport):
 
 @pytest.mark.parametrize("transport", ["http", "native"])
 def test_outbox_nonblocking_claim_and_projection(stack, transport):
+    from concurrent.futures import ThreadPoolExecutor
     from copy import deepcopy
     from dataclasses import replace
 
@@ -309,19 +310,19 @@ def test_outbox_nonblocking_claim_and_projection(stack, transport):
     fs.write_node_with_outbox(node, ctx, event)
     other_client, other_fs = _connect(stack[transport])
     other = OutboxStore(other_client, other_fs, mount_prefix="/local")
-    # Default zero timeout must attempt once, succeed if free, and report conflict
-    # through the existing TimeoutError path instead of rejecting the argument.
-    with store.processing_lock(node.uri):
-        from concurrent.futures import ThreadPoolExecutor
 
-        def competing_claim():
-            try:
-                with other.claim_processing_event(deepcopy(event), node.uri, "second") as acquired:
-                    return acquired
-            except TimeoutError:
-                return "lock_conflict"
+    def competing_claim():
+        try:
+            with other.claim_processing_event(deepcopy(event), node.uri, "second") as acquired:
+                return acquired
+        except TimeoutError:
+            return "lock_conflict"
 
-        with ThreadPoolExecutor(max_workers=1) as pool:
+    # Release the held lock before joining the worker, including on wait timeout.
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        # Default zero timeout must attempt once, succeed if free, and report conflict
+        # through the existing TimeoutError path instead of rejecting the argument.
+        with store.processing_lock(node.uri):
             # Future.result's own TimeoutError must fail the test, rather than
             # masquerading as the business call's nonblocking lock conflict.
             assert pool.submit(competing_claim).result(timeout=5) == "lock_conflict"
