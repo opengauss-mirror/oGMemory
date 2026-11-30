@@ -2468,9 +2468,10 @@ class TestAtomicCodeResourceWrite:
 
         client.after_write = after_write
 
-        with pytest.raises(AGFSClientError, match="lock completion is unconfirmed") as caught:
+        from fs.agfs_adapter.agfs_context_fs import AGFSWriteCompletionUnconfirmedError
+
+        with pytest.raises(AGFSWriteCompletionUnconfirmedError, match="lost AGFS code-resource mutation lock"):
             fs.write_node_with_outbox(node, _atomic_code_context(), event)
-        assert "lost AGFS code-resource mutation lock" in str(caught.value.__cause__)
 
         assert node_path.rstrip("/") not in client.directories
         assert json.loads(client.files[marker_path])["owner_token"] == "successor"

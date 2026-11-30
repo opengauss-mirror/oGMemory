@@ -112,11 +112,18 @@ class _ResourceMutationLease:
     def ensure_owned(self) -> None:
         """Fail closed once the lease or canonical lock ownership is lost."""
 
-        if self._lost.is_set() or not self._fs._owns_resource_mutation_lock(
-            self.lock_path,
-            self.owner_token,
-        ):
-            raise RuntimeError(
+        try:
+            owned = not self._lost.is_set() and self._fs._owns_resource_mutation_lock(
+                self.lock_path, self.owner_token,
+            )
+        except WriteCompletionUnconfirmedError:
+            raise
+        except Exception as exc:
+            raise AGFSWriteCompletionUnconfirmedError(
+                f"AGFS resource lock ownership is unconfirmed for {self.uri}"
+            ) from exc
+        if not owned:
+            raise AGFSWriteCompletionUnconfirmedError(
                 f"lost AGFS code-resource mutation lock for {self.uri}"
             )
 

@@ -664,7 +664,7 @@ def test_malformed_cleanup_response_keeps_durable_update_unconfirmed(native_agfs
 
 
 @pytest.mark.parametrize("entrypoint", ["http", "mcp"])
-@pytest.mark.parametrize("stage", ["acquire", "final_ownership_check", "release"])
+@pytest.mark.parametrize("stage", ["acquire", "final_ownership_check", "final_ownership_read", "release"])
 def test_session_lock_uncertainty_reports_acknowledged_write(native_agfs, monkeypatch, entrypoint, stage):
     from pyagfs.exceptions import AGFSClientError
 
@@ -685,16 +685,28 @@ def test_session_lock_uncertainty_reports_acknowledged_write(native_agfs, monkey
         remove = client.rm
         mkdir = client.mkdir
         save = manager.save_session_state
+        read = client.read
+        acknowledged = False
+        released = []
         lost = []
 
-        def lose_renewal_after_acknowledgement(session_id, request_ctx):
+        def record_acknowledgement(session_id, request_ctx):
+            nonlocal acknowledged
             saved = save(session_id, request_ctx)
             outcomes = manager.get_or_create(session_id, request_ctx).runtime_extensions.get(OUTCOMES_KEY, {})
-            if saved and not lost and "probe" in outcomes.get("entries", {}):
-                lease, _ = fs.active_session_recovery()
-                lease._lost.set()
-                lost.append("final ownership check")
+            if saved and not acknowledged and "probe" in outcomes.get("entries", {}):
+                acknowledged = True
+                if stage == "final_ownership_check":
+                    lease, _ = fs.active_session_recovery()
+                    lease._lost.set()
+                    lost.append("final ownership check")
             return saved
+
+        def lose_final_read(path, **kwargs):
+            if acknowledged and not lost and path.endswith(".state.json.resource-mutation-lock/transaction.json"):
+                lost.append(path)
+                raise AGFSClientError("ownership read response lost")
+            return read(path, **kwargs)
 
         def lose_candidate_creation(path):
             result = mkdir(path)
@@ -706,14 +718,19 @@ def test_session_lock_uncertainty_reports_acknowledged_write(native_agfs, monkey
         def lose_release(path, **kwargs):
             result = remove(path, **kwargs)
             if path.endswith(".state.json.resource-mutation-lock"):
-                lost.append(path)
-                raise AGFSClientError("session lock release response lost")
+                released.append(path)
+                if stage == "release":
+                    lost.append(path)
+                    raise AGFSClientError("session lock release response lost")
             return result
 
         if stage == "acquire":
             monkeypatch.setattr(client, "mkdir", lose_candidate_creation)
-        elif stage == "final_ownership_check":
-            monkeypatch.setattr(manager, "save_session_state", lose_renewal_after_acknowledgement)
+        elif stage in {"final_ownership_check", "final_ownership_read"}:
+            monkeypatch.setattr(manager, "save_session_state", record_acknowledgement)
+            if stage == "final_ownership_read":
+                monkeypatch.setattr(client, "read", lose_final_read)
+                monkeypatch.setattr(client, "rm", lose_release)
         else:
             monkeypatch.setattr(client, "rm", lose_release)
         http = app_module.app.test_client()
@@ -728,6 +745,8 @@ def test_session_lock_uncertainty_reports_acknowledged_write(native_agfs, monkey
             receipt = write_memory(service, text="The request was buffered.", session_id=ctx.session_id,
                                    client_request_id="probe", wait=True, request_context=ctx)
         assert lost
+        if stage == "final_ownership_read":
+            assert len(lost) == len(released) == 1
         observed = http.get(f"/api/v1/sessions/{ctx.session_id}/write-requests/probe")
         accepted = stage != "acquire"
         assert observed.json["request_status"] == ("ACCEPTED" if accepted else "UNKNOWN")
