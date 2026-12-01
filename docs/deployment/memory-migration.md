@@ -27,7 +27,7 @@ ogmem migration --base-url http://127.0.0.1:8090 export --output ./ogmemory-snap
 
 在线预检和导入会拒绝启用独立 SQLite 词法投影的目标。AGFS 无向量检索的全文缓存可在导入后重建。
 
-目标使用 Chroma 向量后端时，在线预检和导入要求目标服务安装 `chromadb>=1.5.2`，以便预检读取集合维度并在导入维护期间释放客户端缓存。
+目标使用 Chroma 向量后端时，在线预检和导入要求目标服务安装 `chromadb>=1.5.2`，以便预检读取集合维度并在导入维护期间释放客户端缓存。从项目目录安装时可使用 `pip install ".[chroma-migration]"`。
 
 在管理员环境设置 `OGMEM_ROOT_API_KEY`，使用目标服务的地址执行预检、导入或恢复。
 

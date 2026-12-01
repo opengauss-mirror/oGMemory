@@ -241,20 +241,41 @@ def test_single_segment_resource_directory_is_rebuilt_on_child_insert(tmp_path):
         assert first['abstract'] in directory['overview'] and second['abstract'] in directory['overview']
 
 
-def test_directory_counts_eligible_children_beyond_summary_limit(tmp_path):
+def test_migration_and_live_index_use_the_same_bounded_directory_children(tmp_path):
+    from core.models import OutboxEvent, RequestContext
+    from index.directory_event_handler import DirectoryEventHandler
+    from service.migration.merge import DirectorySources
+
     parent = node()
     parent.update(uri='ctx://acme/users/alice/memories/preferences/', category='preferences', content='')
     children = [{**node(), 'uri': parent['uri'] + f'item-{index:03}',
-                 'abstract': '' if index == 50 else f'Preference {index}'} for index in range(52)]
+                 'abstract': '' if index == 0 else f'Preference {index}'} for index in range(52)]
+    children[1]['metadata'] = {'indexing_disabled': True}
     stack, target, source = inventories(tmp_path, {}, {'nodes': [parent, *children]})
     with stack:
         plan = MergePlan(tmp_path / 'plan.db', target, source, PolicyConflictResolver(target, llm=None))
-        try:
-            directory = next(r for r in plan.changes('nodes') if r['uri'].endswith('/'))
-            assert directory['metadata']['child_count'] == 51
-            assert directory['metadata']['categories'] == ['preference']
-        finally:
-            plan.close()
+        stack.callback(plan.close)
+        directory = next(r for r in plan.changes('nodes') if r['uri'].endswith('/'))
+
+        class LiveFS(DirectorySources):
+            def list_children(self, uri, ctx):
+                return list(reversed(list(super().list_children(uri, ctx, include_indexing_disabled=True))))
+
+            def write_node(self, record, ctx):
+                self.published = record
+
+        live = LiveFS(plan.inventory)
+        handler = DirectoryEventHandler(live, None, None, None)
+        event = OutboxEvent(event_id='directory-refresh', event_type='UPSERT_DIRECTORY',
+                            uri=parent['uri'], payload={}, status='PENDING')
+        result = handler.process_directory_event(event, RequestContext('acme', 'alice', '', 'test', 'test'))
+
+        assert result.success
+        assert live.published.metadata == {
+            'node_type': 'directory', 'child_count': 48, 'categories': ['preference'], 'evidence_source_refs': [],
+        }
+        assert all(directory['metadata'][key] == value for key, value in live.published.metadata.items())
+        assert directory['overview'] == live.published.overview
 
 
 def test_public_write_identity_history_survives_migration_conflict(tmp_path):

@@ -19,6 +19,7 @@ from core.errors import NodeNotFoundError
 from core.interfaces import LLM, ContextFS, Embedder, VectorIndex
 from core.models import ContextNode, IndexRecord, OutboxEvent, RequestContext
 from index.directory_summarizer import (
+    DEFAULT_MAX_DIRECTORY_CHILDREN,
     ChildSummary,
     DirectorySummarizer,
     is_directory_uri,
@@ -91,7 +92,7 @@ class DirectoryEventHandler:
         llm: LLM,
         embedder: Embedder | None,
         vector_index: VectorIndex | None,
-        max_children: int = 50,
+        max_children: int = DEFAULT_MAX_DIRECTORY_CHILDREN,
         max_concurrent_llm: int = 10,
         dag_timeout_seconds: float = 300.0,
     ):
@@ -240,7 +241,7 @@ class DirectoryEventHandler:
                     "Directory %s has %d children, limiting to %d",
                     dir_uri, len(children), self._max_children
                 )
-                children = children[:self._max_children]
+            children = self._summarizer.select_child_uris(children)
 
             children_dirs: list[str] = []
             file_children: list[str] = []
@@ -366,7 +367,7 @@ class DirectoryEventHandler:
         for file_uri in node.file_children:
             try:
                 file_node = self._fs.read_node(file_uri, ctx)
-                if file_node and file_node.abstract:
+                if file_node and file_node.abstract and not file_node.metadata.get("indexing_disabled"):
                     summaries.append(ChildSummary(
                         uri=file_uri,
                         name=file_uri.split("/")[-1],

@@ -6,18 +6,13 @@ import time
 import uuid
 
 from service.migration.durability import sync_directory_and_parent
-from service.migration.executor import target_job_result
+from service.migration.executor import job_binding, target_job_result
 from service.migration.maintenance import MaintenanceError
 from service.migration.package import PackageError
 
 logger = logging.getLogger(__name__)
 
 MAX_UPLOAD_BYTES = 10 * 1024**3
-
-
-def _job_binding(kind, artifact, recover_task):
-    return (None if kind == 'export' else artifact,
-            recover_task if kind == 'recover' else None)
 
 
 class InstanceJobs:
@@ -83,7 +78,7 @@ class InstanceJobs:
         identity = str(uuid.UUID(identity))
         if kind not in {'export', 'preflight', 'import', 'recover'}:
             raise PackageError('unknown migration operation')
-        artifact, recover_task = _job_binding(kind, artifact, recover_task)
+        artifact, recover_task = job_binding(kind, artifact, recover_task)
         source = self.artifact(artifact) if kind in {'preflight', 'import'} else None
         if kind == 'recover':
             original = self.get(recover_task)

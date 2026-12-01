@@ -38,6 +38,11 @@ _WRITE_LABELS = {
 }
 
 
+def job_binding(kind, artifact, recover_task):
+    return (None if kind == 'export' else artifact,
+            recover_task if kind == 'recover' else None)
+
+
 def target_job_result(outcome):
     return {'outcome': outcome['phase'], **(json.loads(outcome['result'] or 'null') or {})}
 
@@ -93,8 +98,8 @@ class ExecutorStore(MaintenanceStore):
             for field in ('artifact_id', 'recover_task', 'expected_sha256', 'cleanup_complete'):
                 job.pop(field, None)
         else:
-            job.setdefault('artifact_id', None)
-            job['recover_task'] = job.get('recover_task') if job['kind'] == 'recover' else None
+            job['artifact_id'], job['recover_task'] = job_binding(
+                job['kind'], job.get('artifact_id'), job.get('recover_task'))
         return job
 
     @staticmethod

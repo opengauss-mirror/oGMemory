@@ -185,19 +185,18 @@ class DirectorySources:
             raise NodeNotFoundError(uri)
         return node_object(record)
 
-    def children(self, directory):
-        prefix = directory.rstrip('/') + '/'
+    def list_children(self, uri, ctx, *, include_indexing_disabled=False):
+        parent = self.read_node(uri, ctx)
+        prefix = uri.rstrip('/') + '/'
         rows = self.inventory.db.execute(
             "SELECT body FROM records WHERE kind='nodes' AND key>=? AND key<? "
             "AND instr(substr(key,?),'/')=0 ORDER BY key", (prefix, prefix[:-1] + '0', len(prefix) + 1))
         for (body,) in rows:
             child = json.loads(body)
-            if child['status'] == 'ACTIVE' and not child['metadata'].get('indexing_disabled'):
-                yield child
-
-    def list_children(self, uri, ctx):
-        parent = self.read_node(uri, ctx)
-        for child in self.children(uri):
+            if child['status'] != 'ACTIVE' or (
+                not include_indexing_disabled and child['metadata'].get('indexing_disabled')
+            ):
+                continue
             if child['account_id'] != ctx.account_id or child['owner_space'] != parent.owner_space:
                 raise PackageError('directory children cross owner boundary')
             yield child['uri']
@@ -483,22 +482,23 @@ class MergePlan:
             owner_type, _, owner = record['owner_space'].partition(':')
             ctx = RequestContext(record['account_id'], owner if owner_type == 'user' else '',
                                  owner if owner_type == 'agent' else '', '', 'migration')
+            selected = summarizer.select_child_uris(
+                staged.list_children(record['uri'], ctx, include_indexing_disabled=True))
+
             def children():
-                for child in staged.children(key):
-                    if child['account_id'] != record['account_id'] or child['owner_space'] != record['owner_space']:
-                        raise PackageError('directory children cross owner boundary')
-                    if not child['abstract']:
+                for uri in selected:
+                    child = staged.read_node(uri, ctx)
+                    if not child.abstract or child.metadata.get('indexing_disabled'):
                         continue
                     try:
-                        refs = summary_source_refs(staged, node_object(child), ctx)
+                        refs = summary_source_refs(staged, child, ctx)
                     except NodeNotFoundError:
                         continue
-                    uri = child['uri']
                     yield ChildSummary(uri=uri, name=uri.rstrip('/').rsplit('/', 1)[-1],
-                                       abstract=child['abstract'], category=child['category'] or 'unknown',
+                                       abstract=child.abstract, category=child.category or 'unknown',
                                        is_directory=uri.endswith('/'), has_abstract=True, source_refs=refs)
 
-            summary, metadata = summarizer.summarize_children(record['uri'], children(), max_examples=50)
+            summary, metadata = summarizer.summarize_children(record['uri'], children())
             record.update(abstract=summary.abstract, overview=summary.overview, content='',
                           version=record['version'] + 1, updated_at=datetime.now(UTC).isoformat())
             record['metadata'].update(metadata)

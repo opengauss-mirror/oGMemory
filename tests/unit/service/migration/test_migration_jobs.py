@@ -26,6 +26,23 @@ def test_unicode_report_survives_restart_and_polling(queue):
     assert InstanceJobs(queue.migration).get(job['id']) == state
 
 
+@pytest.mark.parametrize('kind', ['export', 'preflight'])
+def test_same_id_retry_normalizes_legacy_job_binding(queue, kind):
+    identity = str(uuid.uuid4())
+    artifact = queue.upload(io.BytesIO(b'package'))['artifact_id']
+    queue.gate.save_job(dict(id=identity, kind=kind, status='succeeded', created_at=time.time(),
+                            artifact_id=artifact, recover_task=str(uuid.uuid4())))
+
+    retried = queue.submit(kind, identity=identity, artifact=artifact, recover_task=str(uuid.uuid4()))
+
+    assert retried['id'] == identity and retried['status'] == 'succeeded'
+    assert retried.get('recover_task') is None
+    if kind == 'export':
+        assert 'artifact_id' not in retried and 'recover_task' not in retried
+    else:
+        assert retried['artifact_id'] == artifact
+
+
 @pytest.mark.parametrize('kind', ['export', 'preflight', 'import'])
 def test_failure_persists_redacted_cause_and_call_sites(queue, kind, caplog):
     cfg = queue.migration.cfg

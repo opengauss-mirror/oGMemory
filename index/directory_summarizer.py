@@ -7,11 +7,14 @@ Generates L0 (abstract) and L1 (overview) summaries from children.
 import logging
 from collections.abc import Iterable
 from dataclasses import dataclass, field
+from heapq import nsmallest
 
 from core.interfaces import ContextFS, LLM
 from core.language import detect_language
 
 logger = logging.getLogger(__name__)
+
+DEFAULT_MAX_DIRECTORY_CHILDREN = 50
 
 
 SUMMARY_PROMPT = """You are a knowledge management assistant. Aggregate child node summaries into a directory-level summary.
@@ -82,7 +85,7 @@ class DirectorySummarizer:
         self,
         fs: ContextFS,
         llm: LLM,
-        max_children: int = 50,
+        max_children: int = DEFAULT_MAX_DIRECTORY_CHILDREN,
     ):
         """Initialize DirectorySummarizer.
 
@@ -95,27 +98,24 @@ class DirectorySummarizer:
         self._llm = llm
         self._max_children = max_children
 
+    def select_child_uris(self, child_uris: Iterable[str]) -> list[str]:
+        """Select the same bounded children regardless of storage listing order."""
+        return nsmallest(self._max_children, child_uris, key=lambda uri: uri.rstrip("/"))
+
     def summarize_children(
-        self, directory_uri: str, children: Iterable[ChildSummary], *, max_examples: int | None = None
+        self, directory_uri: str, children: Iterable[ChildSummary]
     ) -> tuple[DirectorySummary, dict]:
         """Summarize eligible children and build canonical directory metadata."""
-        examples, references, categories = [], [], set()
-        count = 0
-        for child in children:
-            if not child.has_abstract:
-                continue
-            count += 1
-            categories.add(child.category)
-            references.extend(child.source_refs)
-            if max_examples is None or len(examples) < max_examples:
-                examples.append({"uri": child.uri, "abstract": child.abstract, "category": child.category})
+        eligible = sorted((child for child in children if child.has_abstract),
+                          key=lambda child: child.uri.rstrip("/"))
+        examples = [{"uri": child.uri, "abstract": child.abstract, "category": child.category}
+                    for child in eligible]
         summary = (self._generate_summary(directory_uri, examples) if examples
                    else DirectorySummary("空目录", "", 0))
-        summary.child_count = count
-        summary.categories = sorted(categories)
         return summary, {
-            "node_type": "directory", "child_count": count, "categories": summary.categories,
-            "evidence_source_refs": references,
+            "node_type": "directory", "child_count": summary.child_count,
+            "categories": summary.categories,
+            "evidence_source_refs": [ref for child in eligible for ref in child.source_refs],
         }
 
     def _generate_summary(
@@ -166,7 +166,7 @@ class DirectorySummarizer:
             abstract = self._fallback_abstract(child_summaries)
             overview = self._fallback_overview(child_summaries)
 
-        categories = list(set(s["category"] for s in child_summaries))
+        categories = sorted({s["category"] for s in child_summaries})
 
         return DirectorySummary(
             abstract=abstract[:100],

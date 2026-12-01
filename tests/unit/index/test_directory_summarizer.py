@@ -14,21 +14,6 @@ from index.directory_summarizer import (
 )
 
 
-def test_bounded_summary_retains_the_same_metadata_as_live_summary():
-    children = [
-        ChildSummary(str(i), str(i), abstract, category, False, bool(abstract), [{"id": i}])
-        for i, (abstract, category) in enumerate([("first", "topic"), ("", "ignored"), ("last", "event")])
-    ]
-    summarizer = DirectorySummarizer(None, None)
-    _, live = summarizer.summarize_children("test_directory/", children)
-    sampled, migration = summarizer.summarize_children("test_directory/", iter(children), max_examples=1)
-    assert sampled.child_count == 2
-    assert live == migration == {
-        "node_type": "directory", "child_count": 2, "categories": ["event", "topic"],
-        "evidence_source_refs": [{"id": 0}, {"id": 2}],
-    }
-
-
 class MockContextFS:
     """Mock ContextFS for testing."""
 
