@@ -7,6 +7,7 @@ import json
 import logging
 from datetime import UTC, datetime
 
+from core.errors import before_persistent_write
 from fs.sql_adapter.pool import PoolAdapterMixin, sql_transaction_outcome
 from fs.trace_contract import TRACE_READ_METHODS, TRACE_RUNTIME_WRITES
 from skills.artifact import validate_skill_publication
@@ -165,25 +166,26 @@ class SQLTraceEventStore(PoolAdapterMixin):
         event_time: datetime | None = None,
     ) -> dict:
         """Persist one hook event idempotently by ``event_id``."""
-        if not event_id:
-            raise ValueError("event_id is required")
-        if len(event_id) > 64:
-            raise ValueError("event_id exceeds 64 characters")
-        if not account_id:
-            raise ValueError("account_id is required")
-        if not session_id or session_id == "unknown":
-            raise ValueError("valid session_id is required")
-        if len(session_id) > 128:
-            raise ValueError("session_id exceeds 128 characters")
-        if len(hook_type) > 64:
-            raise ValueError("hook_type exceeds 64 characters")
-        if not isinstance(content, dict):
-            raise ValueError("trace content must be an object")
+        with before_persistent_write():
+            if not event_id:
+                raise ValueError("event_id is required")
+            if len(event_id) > 64:
+                raise ValueError("event_id exceeds 64 characters")
+            if not account_id:
+                raise ValueError("account_id is required")
+            if not session_id or session_id == "unknown":
+                raise ValueError("valid session_id is required")
+            if len(session_id) > 128:
+                raise ValueError("session_id exceeds 128 characters")
+            if len(hook_type) > 64:
+                raise ValueError("hook_type exceeds 64 characters")
+            if not isinstance(content, dict):
+                raise ValueError("trace content must be an object")
 
-        event_time = event_time or datetime.now(UTC)
-        uri = _event_uri(account_id, session_id, event_id)
-        abstract = _event_preview(content, 200)
-        overview = _event_preview(content, 500)
+            event_time = event_time or datetime.now(UTC)
+            uri = _event_uri(account_id, session_id, event_id)
+            abstract = _event_preview(content, 200)
+            overview = _event_preview(content, 500)
 
         with self._connection_transaction() as conn:
             self.bind_tenant(conn, account_id)

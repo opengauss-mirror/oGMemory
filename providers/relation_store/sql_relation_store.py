@@ -10,7 +10,7 @@ import json
 import logging
 
 from commit.outbox_scope import record_persisted_event
-from core.errors import AccessDeniedError
+from core.errors import AccessDeniedError, before_persistent_write
 from core.models import RelationEdge, RelationNeighbor, RequestContext
 from fs.sql_adapter.pool import PoolAdapterMixin
 from fs.sql_adapter.relation_endpoints import lock_relation_endpoints
@@ -470,10 +470,11 @@ class SQLRelationStore(PoolAdapterMixin):
         if not edges:
             return
 
-        for edge in edges:
-            self._ensure_accessible(edge.from_uri, ctx)
-            if self._edge_projection_profile_id:
-                self._ensure_accessible(edge.to_uri, ctx)
+        with before_persistent_write():
+            for edge in edges:
+                self._ensure_accessible(edge.from_uri, ctx)
+                if self._edge_projection_profile_id:
+                    self._ensure_accessible(edge.to_uri, ctx)
 
         events = []
         with self._connection_transaction() as conn:

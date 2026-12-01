@@ -1,5 +1,6 @@
 """The SQL adapter reports only confirmed write outcomes."""
 
+from contextlib import nullcontext
 from unittest.mock import MagicMock, Mock
 
 import pytest
@@ -112,8 +113,9 @@ def test_archive_result_preserves_uncertain_commit(make_admission, tmp_path, set
 
 
 @pytest.mark.parametrize('adapter', ['relations', 'trace', 'vector'])
-@pytest.mark.parametrize('stage', ['statement', 'commit', 'rollback'])
+@pytest.mark.parametrize('stage', ['validation', 'statement', 'commit', 'rollback'])
 def test_sql_adapter_guard_retains_only_unconfirmed_writes(make_admission, tmp_path, adapter, stage):
+    from core.errors import AccessDeniedError
     from core.models import IndexRecord, RelationEdge, RequestContext
     from core.projection_ownership import projection_owner
     from fs.sql_adapter.sql_trace_store import SQLTraceEventStore
@@ -128,7 +130,7 @@ def test_sql_adapter_guard_retains_only_unconfirmed_writes(make_admission, tmp_p
     statement_error = SerializationFailure('statement rolled back')
     if stage == 'commit':
         conn.commit.side_effect = TimeoutError('commit response lost')
-    else:
+    elif stage != 'validation':
         conn.cursor.return_value.__enter__.return_value.execute.side_effect = statement_error
         if stage == 'rollback':
             conn.rollback.side_effect = ConnectionError('rollback response lost')
@@ -145,27 +147,42 @@ def test_sql_adapter_guard_retains_only_unconfirmed_writes(make_admission, tmp_p
 
     ctx = RequestContext('acme', 'alice', 'agent', 'session', 'test')
     uri = 'ctx://acme/users/alice/memories/example'
-    error = {'statement': SerializationFailure, 'commit': TimeoutError, 'rollback': ConnectionError}[stage]
-    with pytest.raises(error) as failure, projection_owner(lambda: None):
+    error = {
+        'validation': AccessDeniedError if adapter == 'relations' else ValueError,
+        'statement': SerializationFailure,
+        'commit': TimeoutError,
+        'rollback': ConnectionError,
+    }[stage]
+    projection = projection_owner(lambda: None) if stage != 'commit' else nullcontext()
+    with pytest.raises(error) as failure, projection:
         if adapter == 'relations':
-            store.upsert_edges([RelationEdge(uri, uri, 'SEQUENCE', 1, 'test')], ctx)
+            source = uri.replace('/alice/', '/other/') if stage == 'validation' else uri
+            store.upsert_edges([RelationEdge(source, uri, 'SEQUENCE', 1, 'test')], ctx)
         elif adapter == 'trace':
             pool.sql_dialect.insert_trace_event.side_effect = (
                 None if stage == 'commit' else statement_error
             )
             pool.sql_dialect.insert_trace_event.return_value = (True, ('event', uri, None, None, None, None, None, 1))
-            store.insert(event_id='event', account_id='acme', owner_space='user:alice',
+            store.insert(event_id='' if stage == 'validation' else 'event', account_id='acme', owner_space='user:alice',
                          agent_id='agent', session_id='session', hook_type='turn_end', content={})
         else:
-            store.upsert([IndexRecord('example', uri, 0, 'text', {}, {'_embedding': [0.1]})])
+            vector = ['invalid'] if stage == 'validation' else [0.1]
+            store.upsert([IndexRecord('example', uri, 0, 'text', {}, {'_embedding': vector})])
 
-    assert sql_write_settled(failure.value) is (stage == 'statement')
-    conn.rollback.assert_called_once_with()
+    assert sql_write_settled(failure.value) is (stage in {'validation', 'statement'})
+    if stage == 'validation':
+        conn.rollback.assert_not_called()
+        conn.commit.assert_not_called()
+    else:
+        conn.rollback.assert_called_once_with()
     if stage == 'rollback':
         pool.discard_connection.assert_called_once_with(conn)
         pool.return_connection.assert_not_called()
     else:
         pool.discard_connection.assert_not_called()
-        pool.return_connection.assert_called_once_with(conn)
+        if stage == 'validation' and adapter != 'vector':
+            pool.get_connection.assert_not_called()
+        else:
+            pool.return_connection.assert_called_once_with(conn)
     with gate._connection() as db:
-        assert db.execute('SELECT count(*) FROM operations').fetchone()[0] == int(stage != 'statement')
+        assert db.execute('SELECT count(*) FROM operations').fetchone()[0] == int(stage in {'commit', 'rollback'})

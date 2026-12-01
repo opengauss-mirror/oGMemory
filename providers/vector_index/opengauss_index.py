@@ -489,33 +489,34 @@ class OpenGaussVectorIndex(PoolAdapterMixin, VectorIndex):
 
         with self._borrowed_connection() as conn:
             for record in records:
-                embedding = record.metadata.get("_embedding")
-                if embedding is None:
-                    logger.warning("Skipping record %s: missing '_embedding'", record.id)
-                    continue
+                with before_persistent_write():
+                    embedding = record.metadata.get("_embedding")
+                    if embedding is None:
+                        logger.warning("Skipping record %s: missing '_embedding'", record.id)
+                        continue
 
-                embedding_str = _vec_literal(embedding)
-                filters_json = Json(record.filters)
-                metadata_json = Json(self._stored_metadata(record))
+                    embedding_str = _vec_literal(embedding)
+                    filters_json = Json(record.filters)
+                    metadata_json = Json(self._stored_metadata(record))
 
-                # Extract explicit security columns from filters
-                acct = record.filters.get("account_id")
-                owner = record.filters.get("owner_space")
-                kind = record.metadata.get("record_kind", "node_content")
-                space_id = record.filters.get("space_id")
-                node_id = record.metadata.get("node_id")
-                # M3 scope columns. Prefer the record's scope filters,
-                # with metadata as a fallback for older writers.
-                # Mirror them to dedicated SQL columns so
-                # the WHERE clause can index-scan instead of doing
-                # ``metadata @> '{"video_id": ...}'::jsonb`` for every
-                # call. None is preserved (NOT coerced to empty string)
-                # so partial indexes still cover the populated rows.
-                video_id = record.filters.get("video_id", record.metadata.get("video_id"))
-                extractor_type = record.filters.get(
-                    "extractor_type", record.metadata.get("extractor_type")
-                )
-                before_clip = record.metadata.get("before_clip")
+                    # Extract explicit security columns from filters
+                    acct = record.filters.get("account_id")
+                    owner = record.filters.get("owner_space")
+                    kind = record.metadata.get("record_kind", "node_content")
+                    space_id = record.filters.get("space_id")
+                    node_id = record.metadata.get("node_id")
+                    # M3 scope columns. Prefer the record's scope filters,
+                    # with metadata as a fallback for older writers.
+                    # Mirror them to dedicated SQL columns so
+                    # the WHERE clause can index-scan instead of doing
+                    # ``metadata @> '{"video_id": ...}'::jsonb`` for every
+                    # call. None is preserved (NOT coerced to empty string)
+                    # so partial indexes still cover the populated rows.
+                    video_id = record.filters.get("video_id", record.metadata.get("video_id"))
+                    extractor_type = record.filters.get(
+                        "extractor_type", record.metadata.get("extractor_type")
+                    )
+                    before_clip = record.metadata.get("before_clip")
 
                 try:
                     with sql_transaction_outcome(conn), conn.cursor() as cur:
