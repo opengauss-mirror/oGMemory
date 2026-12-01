@@ -488,8 +488,9 @@ class SQLTraceEventStore(PoolAdapterMixin):
         limit: int,
     ) -> dict:
         """Read one bounded, ordered page from a candidate's finalized trace."""
-        if after_ordinal < 0 or limit < 1:
-            raise ValueError("after_ordinal must be non-negative and limit must be positive")
+        with before_persistent_write():
+            if after_ordinal < 0 or limit < 1:
+                raise ValueError("after_ordinal must be non-negative and limit must be positive")
         backfilled = False
         with self._borrowed_connection() as conn, sql_transaction_outcome(conn, commit_if=lambda: backfilled):
             self.bind_tenant(conn, account_id)
@@ -1632,11 +1633,16 @@ class SQLTraceEventStore(PoolAdapterMixin):
         plane. Each probe binds RLS independently and rolls the transaction
         back before the connection is reused, avoiding any tenant-wide bypass.
         """
-        if limit < 1 or limit > 10000:
-            raise ValueError("limit must be between 1 and 10000")
+        with before_persistent_write():
+            if limit < 1 or limit > 10000:
+                raise ValueError("limit must be between 1 and 10000")
+            unique_accounts = (
+                None if account_ids is None
+                else list(dict.fromkeys(str(item) for item in account_ids if item))[:limit]
+            )
         pending: list[str] = []
         with self._borrowed_connection() as conn:
-            if account_ids is None:
+            if unique_accounts is None:
                 with sql_transaction_outcome(conn, write=False):
                     with conn.cursor() as cur:
                         cur.execute(
@@ -1644,8 +1650,6 @@ class SQLTraceEventStore(PoolAdapterMixin):
                             (limit,),
                         )
                         unique_accounts = [str(row[0]) for row in cur.fetchall()]
-            else:
-                unique_accounts = list(dict.fromkeys(str(item) for item in account_ids if item))[:limit]
             for account_id in unique_accounts:
                 owned = False
                 with sql_transaction_outcome(conn, commit_if=lambda: owned):

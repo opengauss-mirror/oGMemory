@@ -57,8 +57,7 @@ def sql_transaction_outcome(connection, *, write=True, commit_if=None):
         yield commit
         if write and (commit_if is None or commit_if()):
             commit()
-        else:
-            connection.rollback()
+            return
     except BaseException as exc:
         if committing:
             exc.sql_commit_failed = True
@@ -70,8 +69,14 @@ def sql_transaction_outcome(connection, *, write=True, commit_if=None):
                 raise exc from rollback_error
             rollback_error.sql_rollback_failed = True
             raise rollback_error from exc
-        if not committing and write:
+        if not committing:
             exc.sql_rollback_confirmed = True
+        raise
+
+    try:
+        connection.rollback()
+    except BaseException as exc:
+        exc.sql_rollback_failed = True
         raise
 
 

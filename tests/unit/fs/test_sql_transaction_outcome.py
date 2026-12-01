@@ -6,8 +6,14 @@ from unittest.mock import MagicMock, Mock
 import pytest
 from psycopg2 import Error
 
-from core.errors import before_persistent_write
+from core.errors import AccessDeniedError, before_persistent_write
+from core.models import IndexRecord, RelationEdge, RequestContext
+from core.projection_ownership import projection_owner
 from fs.sql_adapter.pool import sql_transaction_outcome, sql_write_settled
+from fs.sql_adapter.sql_trace_store import SQLTraceEventStore
+from providers.relation_store.sql_relation_store import SQLRelationStore
+from providers.vector_index.opengauss_index import OpenGaussVectorIndex
+from service.migration.executor import ExecutorStore
 
 
 class SerializationFailure(Error):
@@ -112,62 +118,69 @@ def test_archive_result_preserves_uncertain_commit(make_admission, tmp_path, set
             gate.wait_drained('snapshot', 0)
 
 
-@pytest.mark.parametrize('adapter', ['relations', 'trace', 'vector'])
-@pytest.mark.parametrize('stage', ['validation', 'statement', 'commit', 'rollback'])
-def test_sql_adapter_guard_retains_only_unconfirmed_writes(make_admission, tmp_path, adapter, stage):
-    from core.errors import AccessDeniedError
-    from core.models import IndexRecord, RelationEdge, RequestContext
-    from core.projection_ownership import projection_owner
-    from fs.sql_adapter.sql_trace_store import SQLTraceEventStore
-    from providers.relation_store.sql_relation_store import SQLRelationStore
-    from providers.vector_index.opengauss_index import OpenGaussVectorIndex
-    from service.migration.executor import ExecutorStore
+_TEST_URI = 'ctx://acme/users/alice/memories/example'
 
+
+def _upsert_edge(store, invalid):
+    source = _TEST_URI.replace('/alice/', '/other/') if invalid else _TEST_URI
+    ctx = RequestContext('acme', 'alice', 'agent', 'session', 'test')
+    store.upsert_edges([RelationEdge(source, _TEST_URI, 'SEQUENCE', 1, 'test')], ctx)
+
+
+def _insert_trace(store, invalid):
+    dialect = store.sql_dialect
+    def insert(cur, params):
+        cur.execute('INSERT INTO trace_events')
+        return True, ('event', _TEST_URI, None, None, None, None, None, 1)
+
+    dialect.insert_trace_event.side_effect = insert
+    store.insert(event_id='' if invalid else 'event', account_id='acme', owner_space='user:alice',
+                 agent_id='agent', session_id='session', hook_type='turn_end', content={})
+
+
+def _upsert_vector(store, invalid):
+    store._table_name = 'vectors'
+    vector = ['invalid'] if invalid else [0.1]
+    store.upsert([IndexRecord('example', _TEST_URI, 0, 'text', {}, {'_embedding': vector})])
+
+
+@pytest.mark.parametrize(
+    ('adapter', 'operation', 'validation_error', 'borrows_on_rejection'),
+    [
+        pytest.param(SQLRelationStore, _upsert_edge, AccessDeniedError, False, id='relations'),
+        pytest.param(SQLTraceEventStore, _insert_trace, ValueError, False, id='trace'),
+        pytest.param(OpenGaussVectorIndex, _upsert_vector, ValueError, True, id='vector'),
+    ],
+)
+@pytest.mark.parametrize('stage', ['validation', 'statement', 'commit', 'rollback'])
+def test_sql_adapter_guard_retains_only_unconfirmed_writes(
+    make_admission, tmp_path, adapter, operation, validation_error, borrows_on_rejection, stage,
+):
     gate = ExecutorStore.for_workspace(tmp_path)
     admission = make_admission(gate)
     pool = MagicMock()
     conn = pool.get_connection.return_value
-    statement_error = SerializationFailure('statement rolled back')
+    cursor = conn.cursor.return_value.__enter__.return_value
     if stage == 'commit':
         conn.commit.side_effect = TimeoutError('commit response lost')
     elif stage != 'validation':
-        conn.cursor.return_value.__enter__.return_value.execute.side_effect = statement_error
+        cursor.execute.side_effect = SerializationFailure('statement rolled back')
         if stage == 'rollback':
             conn.rollback.side_effect = ConnectionError('rollback response lost')
 
-    if adapter == 'relations':
-        store = object.__new__(SQLRelationStore)
-    elif adapter == 'trace':
-        store = object.__new__(SQLTraceEventStore)
-    else:
-        store = object.__new__(OpenGaussVectorIndex)
-        store._table_name = 'vectors'
+    store = object.__new__(adapter)
     store._init_pool(pool, None, 1)
     admission.guard(store)
 
-    ctx = RequestContext('acme', 'alice', 'agent', 'session', 'test')
-    uri = 'ctx://acme/users/alice/memories/example'
     error = {
-        'validation': AccessDeniedError if adapter == 'relations' else ValueError,
+        'validation': validation_error,
         'statement': SerializationFailure,
         'commit': TimeoutError,
         'rollback': ConnectionError,
     }[stage]
     projection = projection_owner(lambda: None) if stage != 'commit' else nullcontext()
     with pytest.raises(error) as failure, projection:
-        if adapter == 'relations':
-            source = uri.replace('/alice/', '/other/') if stage == 'validation' else uri
-            store.upsert_edges([RelationEdge(source, uri, 'SEQUENCE', 1, 'test')], ctx)
-        elif adapter == 'trace':
-            pool.sql_dialect.insert_trace_event.side_effect = (
-                None if stage == 'commit' else statement_error
-            )
-            pool.sql_dialect.insert_trace_event.return_value = (True, ('event', uri, None, None, None, None, None, 1))
-            store.insert(event_id='' if stage == 'validation' else 'event', account_id='acme', owner_space='user:alice',
-                         agent_id='agent', session_id='session', hook_type='turn_end', content={})
-        else:
-            vector = ['invalid'] if stage == 'validation' else [0.1]
-            store.upsert([IndexRecord('example', uri, 0, 'text', {}, {'_embedding': vector})])
+        operation(store, stage == 'validation')
 
     assert sql_write_settled(failure.value) is (stage in {'validation', 'statement'})
     if stage == 'validation':
@@ -180,9 +193,67 @@ def test_sql_adapter_guard_retains_only_unconfirmed_writes(make_admission, tmp_p
         pool.return_connection.assert_not_called()
     else:
         pool.discard_connection.assert_not_called()
-        if stage == 'validation' and adapter != 'vector':
+        if stage == 'validation' and not borrows_on_rejection:
             pool.get_connection.assert_not_called()
         else:
             pool.return_connection.assert_called_once_with(conn)
     with gate._connection() as db:
         assert db.execute('SELECT count(*) FROM operations').fetchone()[0] == int(stage in {'commit', 'rollback'})
+
+
+@pytest.fixture
+def guarded_trace(make_admission, tmp_path):
+    gate = ExecutorStore.for_workspace(tmp_path)
+    pool = MagicMock()
+    store = object.__new__(SQLTraceEventStore)
+    store._init_pool(pool, None, 1)
+    return gate, make_admission(gate).guard(store), pool
+
+
+@pytest.mark.parametrize(
+    ('method', 'params'),
+    [
+        ('list_pending_skill_accounts', {'limit': 0}),
+        ('read_skill_trace_event_page',
+         {'account_id': 'acme', 'evidence_uri': _TEST_URI, 'after_ordinal': -1, 'limit': 1}),
+    ],
+)
+def test_trace_query_rejects_invalid_arguments_before_borrowing(guarded_trace, method, params):
+    gate, store, pool = guarded_trace
+
+    with pytest.raises(ValueError):
+        getattr(store, method)(**params)
+
+    pool.get_connection.assert_not_called()
+    with gate._connection() as db:
+        assert db.execute('SELECT count(*) FROM operations').fetchone()[0] == 0
+
+
+@pytest.mark.parametrize(
+    ('query_fails', 'rollback_fails'),
+    [(True, False), (True, True), (False, True)],
+)
+def test_trace_discovery_releases_permit_only_after_confirmed_rollback(guarded_trace, query_fails, rollback_fails):
+    gate, store, pool = guarded_trace
+    conn = pool.get_connection.return_value
+    cursor = conn.cursor.return_value.__enter__.return_value
+    if query_fails:
+        cursor.execute.side_effect = TimeoutError('account discovery timed out')
+    if rollback_fails:
+        conn.rollback.side_effect = ConnectionError('rollback disconnected')
+
+    with pytest.raises(ConnectionError if rollback_fails else TimeoutError):
+        store.list_pending_skill_accounts()
+
+    assert cursor.execute.call_count == 1
+    assert cursor.execute.call_args.args[0].startswith('SELECT account_id FROM skill_work_accounts')
+    conn.commit.assert_not_called()
+    conn.rollback.assert_called_once_with()
+    if rollback_fails:
+        pool.discard_connection.assert_called_once_with(conn)
+        pool.return_connection.assert_not_called()
+    else:
+        pool.return_connection.assert_called_once_with(conn)
+        pool.discard_connection.assert_not_called()
+    with gate._connection() as db:
+        assert db.execute('SELECT count(*) FROM operations').fetchone()[0] == int(rollback_fails)
