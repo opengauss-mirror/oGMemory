@@ -209,7 +209,7 @@ def test_codex_runtime_reads_export(tmp_path, monkeypatch):
     args = args_for(tmp_path, "codex", "--ogmem-url", "https://memory.example",
                     "--ogmem-api-key", "key", "--account-id", "a", "--user-id", "u", "--agent-id", "g")
     assert onboard.run(args) == 0
-    spec = importlib.util.spec_from_file_location("export_codex_hook", ROOT / "plugins/ogmemory/scripts/ogmemory_codex_hook.py")
+    spec = importlib.util.spec_from_file_location("export_codex_hook", ROOT / "plugins/codex/scripts/ogmemory_codex_hook.py")
     hook = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(hook)
     monkeypatch.setenv("OG_MEMORY_CODEX_CONFIG", str(tmp_path / "export/codex-plugin.json"))

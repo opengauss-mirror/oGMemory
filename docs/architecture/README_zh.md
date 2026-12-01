@@ -85,7 +85,7 @@ flowchart TB
 | `TypedQuery` / `TokenBudget` / `ComposedContext` | `core/models.py` | 查询规划、四级优先级 Token 预算分配（`identity`/`session_state`/`archive`/`working_set`）与面向模型提示词槽位的组装结果。 |
 | `SceneSnapshot` / `SceneRecord` | `scene/models.py` | 按 `(account_id, owner_space)` 维护的场景记忆快照，通过单调递增的 `revision` 实施乐观并发控制，记录 `SceneCluster` 质心、边界、时间跨度与 `SceneMember` 成员版本。 |
 
-### 1.3 仓库顶层目录结构（30 个顶层目录）
+### 1.3 仓库顶层目录结构（29 个顶层目录）
 
 | 分类 | 目录 | 职责说明 |
 | --- | --- | --- |
@@ -107,8 +107,7 @@ flowchart TB
 | **基础设施与客户端** | `agfs/` | Go 实现的 AGFS 服务、插件体系（`localfs`/`s3fs`/`sqlfs`/`queuefs`）、CacheFS 包装与 `libagfsbinding` 原生绑定 |
 | | `cache_runtime/` | 独立 Go 缓存运行时模块：统一 KV 契约、内置 `RedisProvider` 与 C ABI v1 `DynamicProvider` |
 | | `cli/` | `ogmem` 统一命令行（12 个子命令：部署向导、启停、MCP、Skill、Migration、Bot 等） |
-| | `plugins/` | 9 个可独立安装的 Agent 宿主插件与通用包（`openclaw`、`claude-code`、`ogmemory`[Codex]、`zcode`、`opencode`、`deepseek-harness`、`hermes`、`qwenpaw`、`agent-plugins`） |
-| | `integrations/` | 进程内 Python 框架集成（如 `integrations/deepagents/` LangChain Deep Agents 中间件） |
+| | `plugins/` | 10 个客户端宿主插件、通用包与框架中间件（`openclaw`、`claude-code`、`codex`、`zcode`、`opencode`、`deepseek-harness`、`hermes`、`qwenpaw`、`deepagents`、`agent-plugins`） |
 | **配置、部署与验证** | `config/` | 统一配置模板（`ogmem.reference.yaml`、`agfs/config.reference.yaml`、`operators.reference.yaml`、`m3/pipelines/*.yaml`） |
 | | `deploy/` | Compose 栈、ARM64 一键部署脚本、openGauss 部署指南与独立升级脚本 |
 | | `docker/` | 容器镜像构建文件（Compose / Standalone / CV）与入口脚本 |

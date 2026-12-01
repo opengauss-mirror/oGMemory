@@ -154,7 +154,7 @@ approval_mode = "approve"
 approval_mode = "approve"
 ```
 
-本包与仓库 `plugins/ogmemory/` 的原生 Hooks 插件属于两种不同接入方式，请勿混用安装命令。
+本包与仓库 `plugins/codex/` 的原生 Hooks 插件属于两种不同接入方式，请勿混用安装命令。
 
 ### 2.4 OpenClaw
 

@@ -136,7 +136,7 @@ Repository = "https://gitcode.com/opengauss/oGMemory.git"
 Issues = "https://gitcode.com/opengauss/oGMemory/issues"
 
 [tool.hatch.build.targets.wheel]
-packages = [
+only-include = [
     "memorybot",
     "cli",
     "core",
@@ -152,9 +152,18 @@ packages = [
     "skills",
     "features",
     "scene",
-    "integrations",
+    "plugins/__init__.py",
+    "plugins/deepagents",
     "m3",
 ]
+exclude = [
+    "plugins/deepagents/_compat",
+]
+
+[tool.hatch.build.targets.wheel.force-include]
+"plugins/deepagents/_compat/integrations_init.py" = "integrations/__init__.py"
+"plugins/deepagents/_compat/deepagents_init.py" = "integrations/deepagents/__init__.py"
+"plugins/deepagents/_compat/deepagents_middleware.py" = "integrations/deepagents/middleware.py"
 
 [tool.hatch.build.targets.sdist]
 include = [
@@ -175,7 +184,8 @@ include = [
     "/skills",
     "/features",
     "/scene",
-    "/integrations",
+    "/plugins/__init__.py",
+    "/plugins/deepagents",
     "/m3",
 ]
 
@@ -201,7 +211,7 @@ select = ["E", "F", "I", "N", "W", "UP"]
 ignore = ["E501"]  # line-length handled by formatter
 
 [tool.ruff.lint.isort]
-known-first-party = ["core", "fs", "extraction", "commit", "index", "retrieval", "providers", "service", "server", "integrations"]
+known-first-party = ["core", "fs", "extraction", "commit", "index", "retrieval", "providers", "service", "server", "plugins"]
 
 # MyPy configuration
 [tool.mypy]

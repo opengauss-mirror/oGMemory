@@ -22,7 +22,7 @@ from langchain.agents.middleware import AgentMiddleware
 from langchain_openai import ChatOpenAI
 from langgraph.checkpoint.memory import InMemorySaver
 
-from integrations.deepagents import OGMemoryMiddleware
+from plugins.deepagents import OGMemoryMiddleware
 
 
 class ObservedMemory(OGMemoryMiddleware):

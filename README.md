@@ -601,7 +601,7 @@ For portable memory retrieval and writing across clients, see the
 [Agent Plugin package](plugins/agent-plugins/README.md) and
 [client tutorial](docs/integrations/agents/agent-plugins_en.md).
 
-The repository-local [`ogmemory` Codex plugin](plugins/ogmemory/) connects supported Codex lifecycle hooks to a local or remote oGMemory HTTP service. It captures sessions, prompts, tools, permissions, compaction, subagents, completed turns, and session shutdown. See the [Codex integration guide](docs/integrations/agents/codex_en.md).
+The repository-local [`plugins/codex`](plugins/codex/) plugin (`ogmemory@ogmemory`) connects supported Codex lifecycle hooks to a local or remote oGMemory HTTP service. It captures sessions, prompts, tools, permissions, compaction, subagents, completed turns, and session shutdown. See the [Codex integration guide](docs/integrations/agents/codex_en.md).
 
 ---
 
@@ -626,7 +626,7 @@ See the [DeepSeek Harness integration guide](docs/integrations/agents/deepseek-h
 ## LangChain Deep Agents Integration
 
 Install `python -m pip install '.[deepagents]'` and pass
-`OGMemoryMiddleware` from `integrations.deepagents` to
+`OGMemoryMiddleware` from [`plugins.deepagents`](plugins/deepagents/) to
 `create_deep_agent(middleware=[...])` for automatic recall and turn capture.
 Both sync and async execution are supported, with `configurable.thread_id`
 isolating sessions. See the [Deep Agents integration guide](docs/integrations/apis/deepagents.md)

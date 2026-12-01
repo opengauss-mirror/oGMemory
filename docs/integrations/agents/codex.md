@@ -2,7 +2,7 @@
 
 [外部集成总览](../README_zh.md) · [Agent 插件目录](README_zh.md) · [English](codex_en.md) | 中文
 
-Codex 原生插件（`plugins/ogmemory/`）通过全部 11 个 Codex 生命周期 Hooks 对接远端或本机 oGMemory HTTP 服务。
+Codex 原生插件（`plugins/codex/`）通过全部 11 个 Codex 生命周期 Hooks 对接远端或本机 oGMemory HTTP 服务。
 
 ## 1. 前置条件与安装
 
@@ -32,14 +32,26 @@ ogmem status
 通用安装命令：
 
 ```bash
-codex plugin marketplace add https://gitcode.com/opengauss/oGMemory.git --ref dev --sparse .agents/plugins --sparse plugins/ogmemory
+codex plugin marketplace add https://gitcode.com/opengauss/oGMemory.git --ref dev --sparse .agents/plugins --sparse plugins/codex
 codex plugin add ogmemory@ogmemory
 codex plugin list
 ```
 
 预期列表包含 `ogmemory@ogmemory`。重启 Codex 后打开 `/hooks`，检查并信任 `ogmemory` 的 **11 个生命周期 Hook**。
 
-若 Windows PowerShell 提示找不到 `codex`，可使用 App 随附的 `codex.exe` 安装（CLI 与 App 须共用同一 Windows 用户及 `CODEX_HOME`，默认 `%USERPROFILE%\.codex`）：
+> **从旧路径（`plugins/ogmemory`）升级的用户**：Codex 升级 marketplace 时会沿用最初保存的 `--sparse` 路径，不会自动检出重命名后的 `plugins/codex`。请先移除旧插件和旧 marketplace，再按新路径重新添加（该操作不会覆盖 `~/.ogmemory/codex-plugin.json`）：
+>
+> ```bash
+> codex plugin remove ogmemory@ogmemory
+> codex plugin marketplace remove ogmemory
+> codex plugin marketplace add https://gitcode.com/opengauss/oGMemory.git --ref dev --sparse .agents/plugins --sparse plugins/codex
+> codex plugin add ogmemory@ogmemory
+> codex plugin list
+> ```
+>
+> 完成后重启 Codex，并在 `/hooks` 中重新确认信任 11 个 Hook。
+
+若 Windows PowerShell 提示找不到 `codex`，可使用 App 随附的 `codex.exe` 安装（CLI 与 App 须共用同一 Windows 用户及 `CODEX_HOME`，默认 `%USERPROFILE%\.codex`；若曾按旧路径 `plugins/ogmemory` 安装，先对 `$codexExe` 执行 `plugin remove ogmemory@ogmemory` 和 `plugin marketplace remove ogmemory`）：
 
 ```powershell
 $codexBinRoot = Join-Path $env:LOCALAPPDATA 'OpenAI\Codex\bin'
@@ -47,7 +59,7 @@ $codexExe = Get-ChildItem -LiteralPath $codexBinRoot -Filter codex.exe -Recurse 
     Sort-Object LastWriteTime -Descending |
     Select-Object -First 1 -ExpandProperty FullName
 if (-not $codexExe) { throw '未找到 App 随附的 codex.exe，请安装 Codex CLI。' }
-& $codexExe plugin marketplace add https://gitcode.com/opengauss/oGMemory.git --ref dev --sparse .agents/plugins --sparse plugins/ogmemory
+& $codexExe plugin marketplace add https://gitcode.com/opengauss/oGMemory.git --ref dev --sparse .agents/plugins --sparse plugins/codex
 & $codexExe plugin add ogmemory@ogmemory
 & $codexExe plugin list
 ```
@@ -122,7 +134,7 @@ Codex 插件验收码是什么？只回复验收码。
 
 ## 4. 生命周期与运行机制
 
-插件通过 [`plugins/ogmemory/hooks/hooks.json`](../../../plugins/ogmemory/hooks/hooks.json) 接入全部 **11 个生命周期阶段**：
+插件通过 [`plugins/codex/hooks/hooks.json`](../../../plugins/codex/hooks/hooks.json) 接入全部 **11 个生命周期阶段**：
 
 | Codex Hook | oGMemory 接口 | 超时 / 上下文上限 | 用途 |
 | --- | --- | --- | --- |
@@ -144,4 +156,5 @@ Codex 插件验收码是什么？只回复验收码。
 
 - **跨会话未召回**：依次检查 `/hooks` 中 11 个 Hook 是否均已信任、配置文件路径（Windows 侧为 `%USERPROFILE%\.ogmemory\codex-plugin.json`）、服务日志（`ogmem logs --service ogmem`）以及 `account_id`/`user_id`/`agent_id` 身份字段是否一致。
 - **Windows App 修改配置未生效**：确认未使用仅存在于当前终端的环境变量，将开关写入 `codex-plugin.json` 后**完全退出并重开** Codex App。
+- **升级 marketplace 后找不到 `ogmemory@ogmemory` 或提示缺少插件清单**：旧版本保存的 sparse 路径为 `plugins/ogmemory`，直接执行 `codex plugin marketplace upgrade` 不会检出 `plugins/codex`。请按第 1.2 节先执行 `codex plugin remove ogmemory@ogmemory` 和 `codex plugin marketplace remove ogmemory`，再以 `--sparse plugins/codex` 重新添加 marketplace 并安装插件。
 - **服务不可达**：在 Windows 侧使用 `Test-NetConnection 127.0.0.1 -Port 8090` 或 `curl -fsS <url>/api/v1/health` 确认端口与 HTTPS 证书可访问。

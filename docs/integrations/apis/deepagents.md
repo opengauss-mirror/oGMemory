@@ -2,7 +2,7 @@
 
 [外部集成总览](../README_zh.md) · [API、协议与开发框架](README_zh.md) · [English Hub](README.md)
 
-oGMemory 提供进程内 Python 中间件 `OGMemoryMiddleware`（位于 `integrations/deepagents/`），直接接入 Python `deepagents` 的 `create_deep_agent(middleware=[...])`。支持同步 `invoke/stream` 和异步 `ainvoke/astream`，自动召回长期记忆、完成轮次写回、上传 Agent 执行轨迹，以及跨会话召回。
+oGMemory 提供进程内 Python 中间件 `OGMemoryMiddleware`（位于 `plugins/deepagents/`），直接接入 Python `deepagents` 的 `create_deep_agent(middleware=[...])`。支持同步 `invoke/stream` 和异步 `ainvoke/astream`，自动召回长期记忆、完成轮次写回、上传 Agent 执行轨迹，以及跨会话召回。
 
 已验证 Deep Agents 0.7.23、LangChain 1.4.4、LangGraph 1.2.14。
 
@@ -31,7 +31,7 @@ agent_memory:
 import os
 from deepagents import create_deep_agent
 from langgraph.checkpoint.memory import InMemorySaver
-from integrations.deepagents import OGMemoryMiddleware
+from plugins.deepagents import OGMemoryMiddleware
 
 memory = OGMemoryMiddleware(
     endpoint="https://memory.example.com",  # 不含 /api/v1

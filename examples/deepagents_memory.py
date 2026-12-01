@@ -10,7 +10,7 @@ from uuid import uuid4
 from deepagents import create_deep_agent
 from langgraph.checkpoint.memory import InMemorySaver
 
-from integrations.deepagents import OGMemoryMiddleware
+from plugins.deepagents import OGMemoryMiddleware
 
 
 def main() -> None:

@@ -20,8 +20,8 @@ from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.types import Command
 from pydantic import Field
 
-from integrations.deepagents import OGMemoryMiddleware
-from integrations.deepagents.middleware import _serialize
+from plugins.deepagents import OGMemoryMiddleware
+from plugins.deepagents.middleware import _serialize
 
 
 class RecordingModel(FakeMessagesListChatModel):
@@ -542,7 +542,7 @@ async def test_trace_upload_preserves_parallel_calls(asynchronous):
 
 
 def test_trace_serializer_excludes_private_blocks_and_preserves_empty_errors():
-    from integrations.deepagents.middleware import _serialize_trace
+    from plugins.deepagents.middleware import _serialize_trace
 
     trace = _serialize_trace([
         SystemMessage(content="private system"),
@@ -602,7 +602,7 @@ def test_unresolved_call_followed_by_final_text_is_not_complete():
 def test_trace_checkpoint_payload_is_stable_and_turns_are_distinct(monkeypatch):
     import copy
 
-    import integrations.deepagents.middleware as module
+    import plugins.deepagents.middleware as module
 
     monkeypatch.setattr(module, "get_config", lambda: config())
     memory = MemoryServer().middleware(auto_recall=False)
@@ -663,7 +663,7 @@ async def test_compaction_keeps_original_tool_trace_and_excludes_summary(asynchr
 
 
 def test_trace_observations_do_not_replace_original_with_offloaded_result():
-    from integrations.deepagents.middleware import _merge_trace
+    from plugins.deepagents.middleware import _merge_trace
 
     assert _merge_trace([{"id": "t", "role": "tool", "content": "original"}],
                         [{"id": "t", "role": "tool", "content": "offloaded pointer"}]) == [
@@ -671,7 +671,7 @@ def test_trace_observations_do_not_replace_original_with_offloaded_result():
 
 
 def test_trace_tool_args_filter_raw_media_without_dropping_visible_parameters():
-    from integrations.deepagents.middleware import _serialize_trace
+    from plugins.deepagents.middleware import _serialize_trace
 
     trace = _serialize_trace([AIMessage(content="", tool_calls=[{"id": "c", "name": "analyze",
         "args": {"query": "visible", "image": "data:image/png;base64,secret",
@@ -748,7 +748,7 @@ def test_unconfirmed_trace_responses_fail_strict_without_retry(data):
 
 
 def test_raw_data_uri_text_is_not_uploaded_in_either_message_format():
-    from integrations.deepagents.middleware import _serialize_trace
+    from plugins.deepagents.middleware import _serialize_trace
 
     messages = [HumanMessage(content="data:audio/wav;base64,secret"),
                 ToolMessage(content="data:image/png;base64,secret", tool_call_id="c")]
@@ -806,7 +806,7 @@ def test_tool_dictionary_result_does_not_upload_embedded_media():
 
 
 def test_visible_json_configuration_is_not_mistaken_for_media_payload():
-    from integrations.deepagents.middleware import _serialize_trace
+    from plugins.deepagents.middleware import _serialize_trace
 
     content = '{"type": "file", "path": "/workspace/report.txt"}'
     messages = [HumanMessage(content=content)]
@@ -852,7 +852,7 @@ async def test_business_json_is_preserved_at_every_entry(asynchronous, entry, ki
 async def test_conversion_failure_obeys_fail_open_without_partial_capture(
     asynchronous, fail_open, entry, monkeypatch, caplog
 ):
-    import integrations.deepagents.middleware as module
+    import plugins.deepagents.middleware as module
     original = module._serialize_trace
     def serialize(messages):
         if ((entry == "user" and messages[0].type == "human")
@@ -889,7 +889,7 @@ async def test_conversion_failure_obeys_fail_open_without_partial_capture(
         assert "continuing agent" in caplog.text
         assert "private-key" not in caplog.text and "secret input" not in caplog.text
     else:
-        from integrations.deepagents.middleware import TraceCaptureError
+        from plugins.deepagents.middleware import TraceCaptureError
         if entry == "user":
             with pytest.raises(TypeError, match="private-key"):
                 await run()
@@ -904,7 +904,7 @@ async def test_conversion_failure_obeys_fail_open_without_partial_capture(
 @pytest.mark.asyncio
 @pytest.mark.parametrize("asynchronous", [False, True])
 async def test_failed_parallel_observation_preserves_messages_and_next_trace_recovers(asynchronous, monkeypatch):
-    import integrations.deepagents.middleware as module
+    import plugins.deepagents.middleware as module
     original = module._serialize_trace
     def serialize(messages):
         if any(m.type == "tool" and m.content == "bad" for m in messages):
@@ -950,7 +950,7 @@ async def test_tool_exception_is_not_swallowed_by_memory_fail_open(asynchronous)
 
 
 def test_non_string_content_block_types_are_ignored_without_reinterpreting_text():
-    from integrations.deepagents.middleware import _serialize_trace
+    from plugins.deepagents.middleware import _serialize_trace
     message = HumanMessage(content=[{"type": ["text"], "text": "hidden"},
         {"type": {"category": "text"}, "text": "hidden"},
         {"type": "thinking", "text": "private"},
@@ -966,7 +966,7 @@ def test_non_string_content_block_types_are_ignored_without_reinterpreting_text(
 async def test_command_normalization_failure_obeys_fail_open(
     asynchronous, fail_open, monkeypatch
 ):
-    import integrations.deepagents.middleware as module
+    import plugins.deepagents.middleware as module
     def fail(messages):
         raise TypeError("normalization failed")
     monkeypatch.setattr(module, "convert_to_messages", fail)
@@ -989,7 +989,7 @@ async def test_command_normalization_failure_obeys_fail_open(
         assert len(writes) == 1 and "traceMessages" not in writes[0]
         assert [m["content"] for m in writes[0]["messages"]] == ["find", "original", "done"]
     else:
-        from integrations.deepagents.middleware import TraceCaptureError
+        from plugins.deepagents.middleware import TraceCaptureError
         with pytest.raises(TraceCaptureError, match="TypeError"):
             await run()
         writes = [body for path, body, _ in server.calls if path.endswith("after_turn")]
@@ -1014,7 +1014,7 @@ async def test_model_exception_is_not_swallowed_by_memory_fail_open(asynchronous
 
 
 def test_trace_merge_deduplicates_ids_and_unidentified_content():
-    from integrations.deepagents.middleware import _merge_trace
+    from plugins.deepagents.middleware import _merge_trace
     plain = {"role": "assistant", "content": "visible"}
     new = {"role": "assistant", "content": "new"}
     assert _merge_trace([plain], [plain, new, new,
@@ -1060,7 +1060,7 @@ async def test_command_replayed_history_is_state_only_not_current_trace(asynchro
     "data:orders", "data:orders,active", "metadata:image/png;base64,Zm9v",
 ])
 def test_business_data_labels_are_not_data_uris(text):
-    from integrations.deepagents.middleware import _sanitize_trace_args, _visible_text
+    from plugins.deepagents.middleware import _sanitize_trace_args, _visible_text
     assert _visible_text(text) == text
     assert _sanitize_trace_args({"label": text}) == {"label": text}
 
@@ -1071,7 +1071,7 @@ def test_business_data_labels_are_not_data_uris(text):
     "DATA:text/plain;charset=utf-8;name=a%22b;base64,cHJpdmF0ZQ==",
 ])
 def test_data_uri_boundaries_preserve_surrounding_business_text(uri):
-    from integrations.deepagents.middleware import _sanitize_trace_args, _visible_text
+    from plugins.deepagents.middleware import _sanitize_trace_args, _visible_text
     assert _visible_text(uri) == ""
     assert _sanitize_trace_args({"raw": uri}) == {}
     for prefix, suffix in [("", " visible suffix"), ("prefix ", " suffix"),
@@ -1156,7 +1156,7 @@ async def test_mixed_data_uri_text_is_removed_without_losing_business_context(as
     (True, True, 1), (True, False, 1), (False, True, 1), (False, False, 0),
 ])
 def test_turn_preparation_resolves_identity_once_when_enabled(recall, capture, expected, monkeypatch):
-    import integrations.deepagents.middleware as module
+    import plugins.deepagents.middleware as module
     monkeypatch.setattr(module, "get_config", lambda: config())
     memory = MemoryServer().middleware(auto_recall=recall, auto_capture=capture)
     original = memory._payload
@@ -1177,7 +1177,7 @@ def test_turn_preparation_resolves_identity_once_when_enabled(recall, capture, e
 @pytest.mark.parametrize("recall,capture", [(True, True), (True, False), (False, True)])
 @pytest.mark.parametrize("fail_open", [False, True])
 def test_turn_preparation_keeps_session_validation_outside_fail_open(recall, capture, fail_open, monkeypatch):
-    import integrations.deepagents.middleware as module
+    import plugins.deepagents.middleware as module
     monkeypatch.setattr(module, "get_config", lambda: {})
     memory = MemoryServer().middleware(auto_recall=recall, auto_capture=capture, fail_open=fail_open)
     with pytest.raises(ValueError, match="thread_id"):

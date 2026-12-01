@@ -524,7 +524,7 @@ def test_codex_skill_authentication_diagnostic(monkeypatch, capsys, enabled, sou
     auth = AuthService(config, None)
     monkeypatch.setattr(service, "get_auth_service", lambda: auth)
     monkeypatch.setattr(app_module, "_service", service)
-    path = Path(__file__).resolve().parents[3] / "plugins/ogmemory/scripts/ogmemory_codex_hook.py"
+    path = Path(__file__).resolve().parents[3] / "plugins/codex/scripts/ogmemory_codex_hook.py"
     spec = importlib.util.spec_from_file_location("codex_hook_auth_test", path)
     hook = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(hook)

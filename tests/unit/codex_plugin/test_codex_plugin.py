@@ -14,7 +14,7 @@ from urllib.parse import parse_qs, unquote, urlsplit
 import pytest
 
 ROOT = Path(__file__).resolve().parents[3]
-PLUGIN = ROOT / "plugins" / "ogmemory"
+PLUGIN = ROOT / "plugins" / "codex"
 SCRIPT = PLUGIN / "scripts" / "ogmemory_codex_hook.py"
 
 HOOK_EVENTS = {
@@ -185,7 +185,7 @@ def test_plugin_package_contract():
     assert (
         module.TRACE_TIMEOUT_SECONDS + module.RECALL_TIMEOUT_SECONDS + module.SKILL_CONTEXT_TIMEOUT_SECONDS
     ) < _hook_timeout(hooks, "UserPromptSubmit")
-    assert marketplace["plugins"][0]["source"]["path"] == "./plugins/ogmemory"
+    assert marketplace["plugins"][0]["source"]["path"] == "./plugins/codex"
 
 
 def test_user_prompt_traces_recalls_and_caches_turn(monkeypatch, tmp_path):

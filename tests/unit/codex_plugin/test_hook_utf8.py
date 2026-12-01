@@ -8,7 +8,7 @@ from pathlib import Path
 
 import pytest
 
-SCRIPT = Path(__file__).resolve().parents[3] / "plugins/ogmemory/scripts/ogmemory_codex_hook.py"
+SCRIPT = Path(__file__).resolve().parents[3] / "plugins/codex/scripts/ogmemory_codex_hook.py"
 RUNNER = """
 import json, runpy, sys
 module = runpy.run_path(sys.argv[1])
