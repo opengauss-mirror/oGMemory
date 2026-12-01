@@ -54,3 +54,35 @@ class InMemoryContextFS:
 def memory_fs():
     """Provide an InMemoryContextFS for integration tests."""
     return InMemoryContextFS()
+
+
+@pytest.fixture
+def native(tmp_path):
+    import os
+    import yaml
+    from uuid import uuid4
+    from fs.agfs_adapter.client import NativeAGFSClient
+
+    library = os.environ.get("AGFS_NATIVE_LIBRARY")
+    if not library:
+        pytest.skip("AGFS_NATIVE_LIBRARY supplies the integration library")
+    mount = "/native-" + uuid4().hex
+    config = tmp_path / "agfs.yaml"
+    config.write_text(
+        yaml.safe_dump(
+            {
+                "plugins": {
+                    "localfs": {
+                        "enabled": True,
+                        "path": mount,
+                        "config": {"local_dir": str(tmp_path)},
+                    }
+                }
+            }
+        )
+    )
+    client = NativeAGFSClient(library, config)
+    try:
+        yield client, mount, config
+    finally:
+        client.close()

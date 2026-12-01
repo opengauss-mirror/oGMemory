@@ -81,6 +81,12 @@ class AGFSWriteCompletionUnconfirmedError(AGFSClientError, WriteCompletionUnconf
     """An AGFS write or lock request could still be in flight."""
 
 
+def _settled_agfs_rejection(error):
+    """Mark a definite rejection for the migration gate."""
+    error.agfs_rejection_settled = True
+    return error
+
+
 def _raise_for_unconfirmed_completion(settled, error, message, *, cleanup_error=None):
     if settled or isinstance(error, WriteCompletionUnconfirmedError):
         return
@@ -132,6 +138,24 @@ class _ResourceMutationLease:
             raise AGFSWriteCompletionUnconfirmedError(
                 f"lost AGFS code-resource mutation lock for {self.uri}"
             )
+
+
+RESOURCE_LOCK_SUFFIX = ".resource-mutation-lock"
+RESOURCE_LOCK_MARKER = "transaction.json"
+RESOURCE_LOCK_KIND = "CODE_RESOURCE_MUTATION_LOCK"
+
+
+def resource_lock_temporary_marker(owner_token):
+    return f".transaction-{owner_token}.json"
+
+
+def is_resource_lock_name(name):
+    return re.fullmatch(r"\..+" + re.escape(RESOURCE_LOCK_SUFFIX) + r"(?:-[0-9a-f]{32})?", name) is not None
+
+
+def resource_mutation_lock_path(node_path):
+    final_path = PurePosixPath(node_path.rstrip('/'))
+    return str(final_path.parent) + f'/.{final_path.name}{RESOURCE_LOCK_SUFFIX}'
 
 
 def _is_not_found_error(exc: AGFSClientError) -> bool:
@@ -606,6 +630,19 @@ class AGFSContextFS:
         fs.write_node(node, context)
     """
 
+    migration_private_writes = frozenset({"_recover_acknowledging_delete", "_mkdir_p"})
+    migration_runtime_writes = frozenset({'memory_identity_lock', 'resource_mutation_lock', 'session_recovery_lock'})
+
+    migration_read_methods = frozenset({
+        'exists', 'read_node', 'find_archive_uri', 'find_dreaming_archive_uri',
+        'resolve_dreaming_relation_target',
+        'is_tombstoned', 'iter_dreaming_nodes', 'list_children', 'list_children_including_inactive',
+        'list_identity_node_summaries_page', 'list_node_order_key', 'list_node_summaries',
+        'list_node_summaries_page', 'read_code_workspace_root_binding', 'read_dreaming_alias',
+        'read_node_fields', 'read_node_metadata_including_inactive', 'read_nodes',
+        'read_search_node', 'scan_session_recovery'
+    })
+
     # File names within a node directory
     FILE_CONTENT = "content.md"
     FILE_RELATIONS = ".relations.json"
@@ -810,6 +847,14 @@ class AGFSContextFS:
             return check_uri_access(ctx, components, strict_mode=True)
         except ValueError:
             return False
+
+    def _validate_write_access(self, uri: str, ctx: RequestContext) -> None:
+        """Mark deterministic access rejection before starting a mutation."""
+        try:
+            self._ensure_accessible(uri, ctx)
+        except AccessDeniedError as exc:
+            _settled_agfs_rejection(exc)
+            raise
 
     def _ensure_accessible(self, uri: str, ctx: RequestContext) -> None:
         """Raise AccessDeniedError if URI is not accessible.
@@ -1289,8 +1334,7 @@ class AGFSContextFS:
         return _is_not_found_error(exc)
 
     def _resource_mutation_lock_path(self, node_path: str) -> str:
-        final_path = PurePosixPath(node_path.rstrip("/"))
-        return str(final_path.parent) + f"/.{final_path.name}.resource-mutation-lock"
+        return resource_mutation_lock_path(node_path)
 
     def _resource_mutation_publish_paths(
         self,
@@ -1325,7 +1369,7 @@ class AGFSContextFS:
     ) -> Iterator[_ResourceMutationLease]:
         """Serialize code-resource writes and deletes across AGFS processes."""
 
-        self._ensure_accessible(uri, ctx)
+        self._validate_write_access(uri, ctx)
         backend = vars(self._client).get("_pathlock_backend")
         if backend is not None:
             with backend.acquire(self, uri, ctx, timeout_seconds) as lease:
@@ -1373,12 +1417,12 @@ class AGFSContextFS:
                             f"timed out acquiring AGFS code-resource mutation lock: {uri}"
                         )
                         if moves_settled:
-                            rejection = timeout
+                            rejection = _settled_agfs_rejection(timeout)
                         raise timeout from exc
                     time.sleep(_RESOURCE_MUTATION_LOCK_POLL_SECONDS)
 
             lease_thread = Thread(
-                target=self._renew_resource_mutation_lease,
+                target=self._bind_lease_worker(self._renew_resource_mutation_lease),
                 args=(lock_path, owner_token, lease_stop, lease_lost),
                 daemon=True,
             )
@@ -1432,7 +1476,9 @@ class AGFSContextFS:
             try:
                 lease = stack.enter_context(self.resource_mutation_lock(uri, ctx, timeout_seconds=timeout_seconds))
             except TimeoutError as exc:
-                raise SessionMutationBusyError("AGFS session recovery is busy") from exc
+                busy = SessionMutationBusyError("AGFS session recovery is busy")
+                busy.agfs_rejection_settled = getattr(exc, "agfs_rejection_settled", False)
+                raise busy from exc
             token = _SESSION_RECOVERY.set((lease, (ctx.account_id, ctx.user_id, ctx.agent_id, ctx.session_id)))
             try:
                 yield lease
@@ -1468,10 +1514,10 @@ class AGFSContextFS:
         uri: str,
         owner_token: str,
     ) -> None:
-        marker_path = lock_path + "/transaction.json"
-        temporary_path = lock_path + f"/.transaction-{owner_token}.json"
+        marker_path = lock_path + '/' + RESOURCE_LOCK_MARKER
+        temporary_path = lock_path + '/' + resource_lock_temporary_marker(owner_token)
         marker = {
-            "kind": "CODE_RESOURCE_MUTATION_LOCK",
+            "kind": RESOURCE_LOCK_KIND,
             "uri": uri,
             "owner_token": owner_token,
         }
@@ -1728,7 +1774,7 @@ class AGFSContextFS:
     ) -> None:
         """Atomically persist the durable-delete marker for a node."""
 
-        self._ensure_accessible(uri, ctx)
+        self._validate_write_access(uri, ctx)
         if mutation_lease is not None:
             if mutation_lease.uri != uri:
                 raise ValueError("mutation lease URI does not match tombstone URI")
@@ -1784,7 +1830,7 @@ class AGFSContextFS:
     ) -> None:
         """Remove a tombstone when deletion has not yet been durably accepted."""
 
-        self._ensure_accessible(uri, ctx)
+        self._validate_write_access(uri, ctx)
         if mutation_lease is not None:
             if mutation_lease.uri != uri:
                 raise ValueError("mutation lease URI does not match tombstone URI")
@@ -1807,7 +1853,7 @@ class AGFSContextFS:
     ) -> None:
         """Delete node payload files while preserving tombstone and Outbox."""
 
-        self._ensure_accessible(uri, ctx)
+        self._validate_write_access(uri, ctx)
         if mutation_lease is not None:
             if mutation_lease.uri != uri:
                 raise ValueError("mutation lease URI does not match payload URI")
@@ -1988,7 +2034,7 @@ class AGFSContextFS:
     ) -> None:
         """Atomically publish a deterministic code node with its UPSERT event."""
 
-        self._ensure_accessible(node.uri, ctx)
+        self._validate_write_access(node.uri, ctx)
         expected_version = node.metadata.get("_expected_version")
         if (
             isinstance(expected_version, bool)
@@ -2010,7 +2056,7 @@ class AGFSContextFS:
             existing_meta_raw = self._read_optional_raw(meta_path)
             if existing_meta_raw is None:
                 if expected_version != 0:
-                    raise ConcurrentModificationError(node.uri, expected_version, 0)
+                    raise _settled_agfs_rejection(ConcurrentModificationError(node.uri, expected_version, 0))
                 self._remove_empty_code_resource_destination(
                     final_node_path,
                     lease,
@@ -2041,7 +2087,7 @@ class AGFSContextFS:
             ):
                 raise RuntimeError("invalid committed AGFS code-resource version")
             if expected_version != actual_version:
-                raise ConcurrentModificationError(node.uri, expected_version, actual_version)
+                raise _settled_agfs_rejection(ConcurrentModificationError(node.uri, expected_version, actual_version))
 
             existing = self.read_node(node.uri, ctx)
             if self._canonical_node_index_records(existing) != event_records:
@@ -2320,7 +2366,7 @@ class AGFSContextFS:
             AccessDeniedError: If account_id doesn't match URI prefix
         """
         # Step 0: Access control check
-        self._ensure_accessible(node.uri, ctx)
+        self._validate_write_access(node.uri, ctx)
         if self.dreaming_enabled and (relations := node.metadata.get("_relations")):
             from fs.agfs_adapter.dreaming import bind_relation_target
 
@@ -2378,7 +2424,7 @@ class AGFSContextFS:
                         )
                     except (NodeNotFoundError, json.JSONDecodeError):
                         raise exc
-                    raise ConcurrentModificationError(node.uri, 0, existing.get("version", 1)) from exc
+                    raise _settled_agfs_rejection(ConcurrentModificationError(node.uri, 0, existing.get("version", 1))) from exc
         except BaseException as exc:
             body_error = exc
             raise
@@ -2446,7 +2492,7 @@ class AGFSContextFS:
                 lock_acquired = True
 
             lease_thread = Thread(
-                target=self._renew_update_lease,
+                target=self._bind_lease_worker(self._renew_update_lease),
                 args=(lock_path, token, lease_stop, lease_lost),
                 daemon=True,
             )
@@ -2512,6 +2558,12 @@ class AGFSContextFS:
             _raise_for_unconfirmed_completion(
                 settled, body_error, "AGFS update lock completion is unconfirmed", cleanup_error=cleanup_error,
             )
+            if settled and rejection is not None:
+                _settled_agfs_rejection(rejection)
+
+    def _bind_lease_worker(self, target):
+        admission = getattr(self, "_migration_guard", None) or getattr(self._client, "__dict__", {}).get("_migration_guard")
+        return admission.bind_operation_worker(target) if admission is not None else target
 
     def _write_update_marker(
         self,
@@ -3383,7 +3435,7 @@ class AGFSContextFS:
 
     def archive_node(self, uri: str, ctx: RequestContext) -> None:
         """Archive a node from AGFS by marking its metadata status ARCHIVED."""
-        self._ensure_accessible(uri, ctx)
+        self._validate_write_access(uri, ctx)
 
         node_path = self._uri_to_agfs_path(uri)
         meta_path = node_path + self.FILE_META
@@ -3395,10 +3447,10 @@ class AGFSContextFS:
         try:
             meta = json.loads(self._read_file(meta_path))
         except NodeNotFoundError:
-            raise NodeNotFoundError(uri)
+            raise _settled_agfs_rejection(NodeNotFoundError(uri))
 
         if meta.get("status") != NodeStatus.ACTIVE.value:
-            raise NodeNotFoundError(uri)
+            raise _settled_agfs_rejection(NodeNotFoundError(uri))
 
         meta["status"] = NodeStatus.ARCHIVED.value
         meta["archived_at"] = now
@@ -3434,7 +3486,7 @@ class AGFSContextFS:
             NodeNotFoundError: If node doesn't exist
         """
         # Access control check
-        self._ensure_accessible(uri, ctx)
+        self._validate_write_access(uri, ctx)
 
         memory_node = _MEMORY_URI_PATTERN.fullmatch(uri) is not None
         lock = self.memory_identity_lock(uri.rsplit("/", 1)[0], ctx) if memory_node else nullcontext()
@@ -3449,7 +3501,7 @@ class AGFSContextFS:
                 self._client.rm(self._uri_to_agfs_path(uri), recursive=True)
             except AGFSClientError as e:
                 if rejection_status(e) == 404:
-                    raise NodeNotFoundError(uri) from e
+                    raise _settled_agfs_rejection(NodeNotFoundError(uri)) from e
                 raise
         if self._on_node_change is not None:
             self._on_node_change(uri, subtree=True)
@@ -3467,15 +3519,15 @@ class AGFSContextFS:
             NodeNotFoundError: If source node doesn't exist
         """
         # Access control check for both URIs
-        self._ensure_accessible(from_uri, ctx)
-        self._ensure_accessible(to_uri, ctx)
+        self._validate_write_access(from_uri, ctx)
+        self._validate_write_access(to_uri, ctx)
 
         from_path = self._uri_to_agfs_path(from_uri)
         to_path = self._uri_to_agfs_path(to_uri)
 
         # Ensure source exists
         if not self.exists(from_uri, ctx):
-            raise NodeNotFoundError(from_uri)
+            raise _settled_agfs_rejection(NodeNotFoundError(from_uri))
 
         # Move the directory
         self._client.mv(from_path, to_path)

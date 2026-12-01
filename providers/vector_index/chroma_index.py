@@ -15,16 +15,18 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
-from core.interfaces import VectorIndex
+from core.errors import before_persistent_write
+from core.interfaces import VECTOR_MIGRATION_READ_METHODS, VECTOR_MIGRATION_RUNTIME_WRITES, VectorIndex
 from core.memory_names import memory_directory
-from core.models import IndexRecord, SeedHit
+from core.models import SHARED_VECTOR_FILTER_FIELDS, IndexRecord, SeedHit
 from core.projection_ownership import check_projection_owner
 from core.resource_identity import CODE_INDEX_METADATA_FIELDS
 from core.vector_math import cosine_similarity
 
 logger = logging.getLogger(__name__)
 
-_RECORD_FILTER_FIELDS = ("account_id", "owner_space", "category", "context_type", "resource_type")
+_RECORD_FILTER_FIELDS = ("account_id", "owner_space", "category", "context_type", "resource_type",
+                         *SHARED_VECTOR_FILTER_FIELDS)
 
 DEFAULT_CHROMA_BATCH_SIZE = 5_000
 _CHROMA_LOCKS: dict[str, threading.RLock] = {}
@@ -93,18 +95,26 @@ def _chroma_directory_lock(lock_path: str):
 class ChromaVectorIndex(VectorIndex):
     """Persistent vector index backed by ChromaDB."""
 
+    migration_runtime_writes = VECTOR_MIGRATION_RUNTIME_WRITES | {'migration_identity', 'release_for_migration'}
+
+    migration_read_methods = VECTOR_MIGRATION_READ_METHODS | {
+        'iter_backup_records', 'iter_records',
+        'validate_recovery_record'
+    }
+
     def __init__(
         self,
         collection_name: str = "contextengine",
         persist_directory: str = ".chroma_data",
         dimension: int = 1536,
     ):
-        import chromadb
+        with before_persistent_write():
+            import chromadb
 
-        if not persist_directory:
-            raise ValueError("Chroma persist_directory is required")
+            if not persist_directory:
+                raise ValueError("Chroma persist_directory is required")
+            self._persist_directory = str(Path(persist_directory))
         self._dimension = dimension
-        self._persist_directory = str(Path(persist_directory))
         Path(self._persist_directory).mkdir(parents=True, exist_ok=True)
         self._lock_path = str(Path(self._persist_directory) / ".ogmemory-chroma.lock")
         with self._locked():
@@ -385,7 +395,7 @@ class ChromaVectorIndex(VectorIndex):
                     conditions.append({key: {"$in": expected}})
                 else:
                     conditions.append({key: expected})
-            elif key in ("context_type", "category", "record_kind", "representation_version",
+            elif key in (*_RECORD_FILTER_FIELDS, "record_kind", "representation_version",
                          "embedding_model", "embedding_dimension", "memory_revision", "canonical_revision"):
                 if isinstance(expected, list):
                     conditions.append({key: {"$in": expected}})
@@ -425,6 +435,14 @@ class ChromaVectorIndex(VectorIndex):
                 return self._collection.count()
             result = self._collection.get(where=self._build_where(filters), include=[])
             return len(result.get("ids") or [])
+
+    def release_for_migration(self) -> None:
+        """Release this client's SDK cache while all instance accesses are paused."""
+        close = getattr(self._client, "close", None)
+        if not callable(close):
+            raise ValueError("online migration requires a Chroma client with close() support")
+        with self._locked():
+            close()
 
     def migration_identity(self) -> dict:
         # Resolve by name again, rather than trusting the cached collection ID.

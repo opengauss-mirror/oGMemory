@@ -352,7 +352,8 @@ def test_shutdown_stops_listener_and_joins_thread():
     service.shutdown(join_timeout=0.25)
 
     listener.stop.assert_called_once_with()
-    thread.join.assert_called_once_with(timeout=0.25)
+    thread.join.assert_called_once()
+    assert 0 < thread.join.call_args.kwargs['timeout'] <= 0.25
     assert service._outbox_listener is None
     assert service._outbox_thread is None
 
@@ -372,7 +373,8 @@ def test_shutdown_retains_resources_when_outbox_thread_does_not_stop():
     service.shutdown(join_timeout=0.01)
 
     listener.stop.assert_called_once_with()
-    thread.join.assert_called_once_with(timeout=0.01)
+    thread.join.assert_called_once()
+    assert 0 <= thread.join.call_args.kwargs['timeout'] <= 0.01
     projection.close.assert_not_called()
     assert service._outbox_listener is listener
     assert service._outbox_thread is thread
@@ -400,7 +402,8 @@ def test_shutdown_retains_hybrid_resources_when_backfill_does_not_stop():
 
     service.shutdown(join_timeout=0.01)
 
-    backfill.close.assert_called_once_with(timeout=0.01)
+    backfill.close.assert_called_once()
+    assert 0 <= backfill.close.call_args.kwargs['timeout'] <= 0.01
     projection.close.assert_not_called()
     assert service._lexical_backfill is backfill
     assert service._projection_index is projection
@@ -420,7 +423,8 @@ def test_successful_hybrid_shutdown_stops_backfill_before_projection():
 
     service.shutdown(join_timeout=0.25)
 
-    assert calls == [("backfill", 0.25), ("projection", 0.25)]
+    assert [name for name, _ in calls] == ["backfill", "projection"]
+    assert 0 <= calls[1][1] <= calls[0][1] <= 0.25
     assert service._lexical_backfill is None
     assert service._projection_index is None
     assert service._lexical_index is None

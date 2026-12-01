@@ -16,7 +16,13 @@ from typing import Any
 
 from core.default_lexical_analyzer import DefaultLexicalAnalyzer
 from core.errors import OperationDeadlineExceededError
-from core.lexical import DEFAULT_MAX_QUERY_TERMS, LexicalHit, LexicalRecord
+from core.lexical import (
+    DEFAULT_MAX_QUERY_TERMS,
+    LEXICAL_MIGRATION_READ_METHODS,
+    LEXICAL_MIGRATION_RUNTIME_WRITES,
+    LexicalHit,
+    LexicalRecord,
+)
 from core.memory_names import memory_directory
 from core.operation_deadline import check_deadline, operation_deadline, remaining_seconds
 from core.projection_ownership import check_projection_owner
@@ -82,6 +88,9 @@ _SCHEMA = """
 
 class SQLiteLexicalIndex:
     """Shared local BM25 index with transactional projection checkpoints."""
+
+    migration_runtime_writes = LEXICAL_MIGRATION_RUNTIME_WRITES
+    migration_read_methods = LEXICAL_MIGRATION_READ_METHODS
 
     supported_filters = frozenset(
         {

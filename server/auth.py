@@ -63,6 +63,12 @@ def build_admin_target_context(service, actor, *, account_id, user_id, agent_id=
     )
 
 
+def matches_root_key(cfg, api_key):
+    import hmac
+    return bool(cfg.role_control_enabled and cfg.root_api_key and api_key and
+                hmac.compare_digest(cfg.root_api_key.encode(), api_key.encode()))
+
+
 class AuthService:
     def __init__(self, cfg, key_manager: APIKeyManager):
         self._cfg = cfg
@@ -94,11 +100,11 @@ class AuthService:
         if not self.role_control_active():
             return None
         headers = {str(k).lower(): v for k, v in (headers or {}).items()}
-        api_key = self._extract_api_key(headers)
+        api_key = self.extract_api_key(headers)
         if not api_key:
             raise AuthenticationError("Missing API Key")
 
-        if self._cfg.root_api_key and api_key == self._cfg.root_api_key:
+        if matches_root_key(self._cfg, api_key):
             return ResolvedIdentity(
                 role=Role.ROOT,
                 account_id=headers.get("x-account-id") or self._cfg.account_id,
@@ -169,7 +175,7 @@ class AuthService:
             )
 
     @staticmethod
-    def _extract_api_key(headers: dict) -> str | None:
+    def extract_api_key(headers: dict) -> str | None:
         api_key = headers.get("x-api-key")
         if api_key:
             return api_key.strip()

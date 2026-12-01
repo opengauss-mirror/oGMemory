@@ -6,6 +6,7 @@ from contextlib import contextmanager
 from enum import Enum, auto
 from pathlib import Path
 
+from core.errors import MaintenanceError, SourceContentPaused
 from service.migration.file_lock import exclusive_file
 
 
@@ -18,8 +19,9 @@ class OperationKind(Enum):
 _PENDING_ACK = "(participants.stage IS NOT tasks.phase OR participants.error IS NOT NULL)"
 
 
-class MaintenanceError(RuntimeError):
-    """Business operation is blocked by migration maintenance."""
+def sqlite_lock_contended(error):
+    # SQLite encodes the primary result in the low byte of extended codes.
+    return (getattr(error, 'sqlite_errorcode', 0) & 0xff) in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED)
 
 
 class MaintenanceStore:
@@ -27,6 +29,18 @@ class MaintenanceStore:
     def __init__(self, path, instance_id):
         self.path = Path(path)
         self.path.parent.mkdir(parents=True, exist_ok=True)
+        # Status readers share a committed snapshot with in-flight progress writes.
+        deadline = time.monotonic() + 5
+        with self._connection() as db:
+            while True:
+                try:
+                    db.execute("PRAGMA journal_mode=WAL").fetchone()
+                    break
+                except sqlite3.OperationalError as exc:
+                    # Concurrent cold starts can race the journal transition.
+                    if not sqlite_lock_contended(exc) or time.monotonic() >= deadline:
+                        raise
+                    time.sleep(.02)
         with self._transaction() as db:
             db.execute("CREATE TABLE IF NOT EXISTS instance (id INTEGER PRIMARY KEY CHECK(id=1), identity TEXT NOT NULL)")
             row = db.execute("SELECT identity FROM instance").fetchone()
@@ -51,19 +65,20 @@ class MaintenanceStore:
         return cls(root / "maintenance.sqlite", str(root))
 
     @contextmanager
-    def _transaction(self):
-        db = sqlite3.connect(self.path, timeout=5, isolation_level=None)
+    def _connection(self, timeout=5):
+        db = sqlite3.connect(self.path, timeout=timeout, isolation_level=None)
         db.row_factory = sqlite3.Row
         try:
+            yield db
+        finally:
+            db.close()
+
+    @contextmanager
+    def _transaction(self, timeout=5):
+        with self._connection(timeout) as db, db:
             db.execute("PRAGMA synchronous=FULL")
             db.execute("BEGIN IMMEDIATE")
             yield db
-            db.commit()
-        except BaseException:
-            db.rollback()
-            raise
-        finally:
-            db.close()
 
     def _active(self, db):
         return db.execute("SELECT tasks.* FROM gate JOIN tasks ON tasks.id=gate.task").fetchone()
@@ -78,8 +93,11 @@ class MaintenanceStore:
                 "SELECT 1 FROM participants WHERE id=?", (participant_id,),
             ).fetchone() is None:
                 raise MaintenanceError("participant is not registered")
-            if self._blocks(db, kind):
+            active = self._active(db)
+            if active and active["mode"] == "import":
                 raise MaintenanceError("instance is in migration maintenance")
+            if active and kind is OperationKind.CONTENT_WRITE:
+                raise SourceContentPaused("instance is in migration maintenance")
             token = uuid.uuid4().hex
             db.execute(
                 "INSERT INTO operations(token,writing,content,participant) VALUES(?,?,?,?)",
@@ -98,6 +116,13 @@ class MaintenanceStore:
         with self._transaction() as db:
             db.execute("DELETE FROM operations WHERE token=?", (token,))
 
+    def has_other_operations(self, participant, token, *, timeout):
+        with self._connection(timeout=timeout) as db:
+            return db.execute(
+                "SELECT 1 FROM operations WHERE participant=? AND token<>? LIMIT 1",
+                (participant, token),
+            ).fetchone() is not None
+
     def enter(self, task_id, *, mode):
         if mode not in {"export", "import"}:
             raise ValueError("invalid maintenance mode")
@@ -113,7 +138,7 @@ class MaintenanceStore:
                 db.execute("UPDATE participants SET task=?,stage=NULL,error=NULL", (task_id,))
 
     def status(self, task_id=None):
-        with self._transaction() as db:
+        with self._connection() as db:
             task = self._active(db)
             if task is not None and (task_id is None or task["id"] == task_id):
                 return dict(task)
@@ -149,18 +174,21 @@ class MaintenanceStore:
                 raise TimeoutError("maintenance has not drained")
             time.sleep(min(.05, remaining))
 
-    def reopen(self, task_id):
-        with self._transaction() as db:
-            task = self._owned(db, task_id)
-            if task["mode"] == "import" and (
-                task["phase"] != "refresh"
-                or not self._reap_and_check_import_ready(db, task_id)
-            ):
-                raise MaintenanceError("target has not finished refreshing")
-            db.execute("UPDATE participants SET task=NULL,stage=NULL,error=NULL WHERE task=?", (task_id,))
-            db.execute("UPDATE gate SET task=NULL WHERE id=1")
-            db.execute("DELETE FROM backup_digests WHERE task=?", (task_id,))
-            db.execute("DELETE FROM tasks WHERE id=?", (task_id,))
+    def reopen(self, task_id, *, timeout=5):
+        with self._transaction(timeout) as db:
+            self._reopen(db, task_id)
+
+    def _reopen(self, db, task_id):
+        task = self._owned(db, task_id)
+        if task["mode"] == "import" and (
+            task["phase"] != "refresh"
+            or not self._reap_and_check_import_ready(db, task_id)
+        ):
+            raise MaintenanceError("target has not finished refreshing")
+        db.execute("UPDATE participants SET task=NULL,stage=NULL,error=NULL WHERE task=?", (task_id,))
+        db.execute("UPDATE gate SET task=NULL WHERE id=1")
+        db.execute("DELETE FROM backup_digests WHERE task=?", (task_id,))
+        db.execute("DELETE FROM tasks WHERE id=?", (task_id,))
 
     def record_backup_digest(self, task_id, digest):
         with self._transaction() as db:
@@ -250,3 +278,7 @@ class MaintenanceStore:
     def execution_lock(self):
         """Acquire the executor lock or immediately raise BlockingIOError if held."""
         return exclusive_file(self.path.with_suffix(".executor.lock"))
+
+    @property
+    def snapshot_reader_path(self):
+        return self.path.with_suffix('.snapshot-reader.lock')

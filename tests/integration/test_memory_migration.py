@@ -9,7 +9,7 @@ from dataclasses import fields
 
 import pytest
 
-from providers.unified_config import OgMemConfig
+from providers.unified_config import KnowledgeBaseConfig, OgMemConfig
 from service.migration.engine import MigrationService
 from service.migration.storage import storage
 
@@ -73,6 +73,15 @@ def new_config(backend, suffix):
         opengauss_table_name="migration_vectors",
     )
     return cfg
+
+
+def write_consumer_config(path, config):
+    # These migration consumers use the default knowledge-base settings.
+    # Let the child construct the typed default from its own config class.
+    assert config.knowledge_base == KnowledgeBaseConfig()
+    values = {field.name: getattr(config, field.name) for field in fields(config)
+              if field.init and field.name != "knowledge_base"}
+    path.write_text(json.dumps(values), encoding="utf-8")
 
 
 def fixtures():
@@ -230,9 +239,7 @@ def test_four_way_migration_and_new_process_retrieval(
     assert restored["index_records"] == 13
     # A fresh interpreter uses the application's normal storage/provider readers.
     cfg_file = tmp_path / "cfg.json"
-    cfg_file.write_text(
-        json.dumps({f.name: getattr(target, f.name) for f in fields(target) if f.init})
-    )
+    write_consumer_config(cfg_file, target)
     check = r"""
 import json,sys
 from providers.unified_config import OgMemConfig
@@ -545,9 +552,7 @@ def test_completed_write_receipts_are_excluded(tmp_path, source_backend, target_
         assert "memory_write_receipts" not in nodes[0]["metadata"]
         # New process opens normal providers, then uses public business readers.
         cfg_file = tmp_path / "consumer.json"
-        cfg_file.write_text(
-            json.dumps({f.name: getattr(target, f.name) for f in fields(target) if f.init})
-        )
+        write_consumer_config(cfg_file, target)
         checked = subprocess.run(
             [
                 sys.executable,

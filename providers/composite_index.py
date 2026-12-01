@@ -55,6 +55,10 @@ def create_projection_writer(config, vector_index):
 class CompositeProjectionWriter:
     """Write independent projections from the same durable outbox event."""
 
+    migration_runtime_writes = frozenset({
+        'delete', 'delete_account_data', 'delete_by_owner_space', 'set_failure_callbacks', 'upsert'
+    })
+
     def __init__(
         self,
         vector: VectorIndex | None,

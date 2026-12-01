@@ -7,7 +7,7 @@ from uuid import uuid4
 
 from psycopg2.extras import Json
 
-from fs.sql_adapter.pool import PoolAdapterMixin
+from fs.sql_adapter.pool import PoolAdapterMixin, sql_transaction_outcome
 from fs.sql_adapter.schema import ensure_schema
 from index.edge_projection import (
     AcceptedEdgeProjectionInput,
@@ -19,6 +19,10 @@ from index.edge_projection import (
 
 class SQLEdgeProjectionStore(PoolAdapterMixin):
     """Persists projections on canonical relation rows and owns retry jobs."""
+
+    migration_read_methods = frozenset({
+        'has_due_work'
+    })
 
     @staticmethod
     def _claimable_sql() -> str:
@@ -66,9 +70,8 @@ class SQLEdgeProjectionStore(PoolAdapterMixin):
     def put_many(self, projections: list[EdgeProjection]) -> None:
         if not projections:
             return
-        conn = self._get_connection()
         completed = []
-        try:
+        with self._connection_transaction() as conn:
             with conn.cursor() as cur:
                 accounts = {}
                 for item in projections:
@@ -112,24 +115,18 @@ class SQLEdgeProjectionStore(PoolAdapterMixin):
                         (account_id,item.edge_id,item.claim_token),
                     )
                     completed.append((item.edge_id,item.claim_token))
-            conn.commit()
-            for edge_id, token in completed:
-                if self._claimed_tokens.get(edge_id) == token:
-                    self._claimed_accounts.pop(edge_id, None)
-                    self._claimed_tokens.pop(edge_id, None)
-        except Exception:
-            conn.rollback()
-            raise
-        finally:
-            self._return_connection(conn)
+        for edge_id, token in completed:
+            if self._claimed_tokens.get(edge_id) == token:
+                self._claimed_accounts.pop(edge_id, None)
+                self._claimed_tokens.pop(edge_id, None)
 
     def delete(self, edge_id: str) -> None:
         account_id = self._claimed_accounts.get(edge_id)
         token = self._claimed_tokens.get(edge_id)
         if account_id is None or token is None:
             return
-        conn = self._get_connection()
-        try:
+        owned = False
+        with self._borrowed_connection() as conn, sql_transaction_outcome(conn, commit_if=lambda: owned):
             self.bind_tenant(conn, account_id)
             with conn.cursor() as cur:
                 self._lock_endpoints(cur, account_id, [edge_id])
@@ -137,21 +134,14 @@ class SQLEdgeProjectionStore(PoolAdapterMixin):
                             (account_id,edge_id,token))
                 owned = cur.rowcount
                 if not owned:
-                    conn.rollback()
                     return
                 cur.execute(
                     "UPDATE relation_edges SET edge_projection = NULL WHERE account_id=%s AND projection_edge_id = %s",
                     (account_id,edge_id),
                 )
-            conn.commit()
-            if self._claimed_tokens.get(edge_id) == token:
-                self._claimed_accounts.pop(edge_id, None)
-                self._claimed_tokens.pop(edge_id, None)
-        except Exception:
-            conn.rollback()
-            raise
-        finally:
-            self._return_connection(conn)
+        if self._claimed_tokens.get(edge_id) == token:
+            self._claimed_accounts.pop(edge_id, None)
+            self._claimed_tokens.pop(edge_id, None)
 
     @staticmethod
     def _profile_filter(profile: dict | None) -> tuple[str, tuple]:
@@ -164,8 +154,7 @@ class SQLEdgeProjectionStore(PoolAdapterMixin):
     def claim_pending(self, account_id: str, limit: int = 128, *,
                       profile: dict | None = None) -> list[AcceptedEdgeProjectionInput]:
         profile_sql, profile_params = self._profile_filter(profile)
-        conn = self._get_connection()
-        try:
+        with self._connection_transaction() as conn:
             self.bind_tenant(conn, account_id)
             with conn.cursor() as cur:
                 # Scrub only unfinished pre-upgrade orphan payloads. Completed
@@ -224,12 +213,6 @@ class SQLEdgeProjectionStore(PoolAdapterMixin):
                         """,
                         (token, account_id, ids),
                     )
-            conn.commit()
-        except Exception:
-            conn.rollback()
-            raise
-        finally:
-            self._return_connection(conn)
         return [
             AcceptedEdgeProjectionInput(
                 edge_id=row[0], source_uri=row[1], target_uri=row[2], relation=row[3],
@@ -242,8 +225,7 @@ class SQLEdgeProjectionStore(PoolAdapterMixin):
     def mark_failed(self, edge_ids: list[str], error: str, *, claims=None) -> None:
         if not edge_ids:
             return
-        conn = self._get_connection()
-        try:
+        with self._connection_transaction() as conn:
             with conn.cursor() as cur:
                 tokens = ({item.edge_id:item.claim_token for item in claims}
                           if claims is not None else dict(self._claimed_tokens))
@@ -268,16 +250,10 @@ class SQLEdgeProjectionStore(PoolAdapterMixin):
                             edge_id, token,
                         ),
                     )
-            conn.commit()
-            for edge_id in edge_ids:
-                if self._claimed_tokens.get(edge_id) == tokens.get(edge_id):
-                    self._claimed_accounts.pop(edge_id, None)
-                    self._claimed_tokens.pop(edge_id, None)
-        except Exception:
-            conn.rollback()
-            raise
-        finally:
-            self._return_connection(conn)
+        for edge_id in edge_ids:
+            if self._claimed_tokens.get(edge_id) == tokens.get(edge_id):
+                self._claimed_accounts.pop(edge_id, None)
+                self._claimed_tokens.pop(edge_id, None)
 
     def reconcile_profile(self, account_id: str, profile: dict, limit: int = 128) -> int:
         """Explicitly queue a bounded profile migration after old workers stop."""
@@ -286,9 +262,8 @@ class SQLEdgeProjectionStore(PoolAdapterMixin):
         if not 1 <= limit <= 128:
             raise ValueError("Projection migration batch must contain 1..128 jobs")
         _, identity = self._profile_filter(profile)
-        conn = self._get_connection()
         migrated = []
-        try:
+        with self._connection_transaction() as conn:
             self.bind_tenant(conn, account_id)
             with conn.cursor() as cur:
                 cur.execute("""SELECT j.edge_id FROM edge_projection_jobs j
@@ -335,15 +310,9 @@ class SQLEdgeProjectionStore(PoolAdapterMixin):
                         self.sql_dialect.notify_outbox(cur,"ogmem_outbox",json.dumps(
                             dict(event_id=event_id,account_id=account_id,event_type="PROJECT_GRAPH")))
                         migrated.append(edge_id)
-            conn.commit()
-            for edge_id in migrated:
-                self._claimed_accounts.pop(edge_id, None)
-                self._claimed_tokens.pop(edge_id, None)
-        except Exception:
-            conn.rollback()
-            raise
-        finally:
-            self._return_connection(conn)
+        for edge_id in migrated:
+            self._claimed_accounts.pop(edge_id, None)
+            self._claimed_tokens.pop(edge_id, None)
         return len(migrated)
 
     def has_due_work(self, account_id: str, *, profile: dict | None = None) -> bool:

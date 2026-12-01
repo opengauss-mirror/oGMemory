@@ -6,20 +6,36 @@ Migrate persisted memories between machines using a unified archive package acro
 
 ---
 
+## Export from the Running Service
+
+All HTTP, MCP, and standalone indexing processes for the instance must use the same persistent `storage.migration_workspace`. Configure the ROOT API key and, when exporting local attachments, set `storage.migration_asset_root`. Set `OGMEM_ROOT_API_KEY` in the administrator's environment, then run:
+
+```bash
+ogmem migration --base-url http://127.0.0.1:8090 export --output ./ogmemory-snapshot.tar.gz
+```
+
+The service briefly pauses writes to persisted business content while capturing the snapshot. Reads continue, and writes resume before the archive is compressed and published. If the export process exits unexpectedly, a surviving or restarted service participant identifies the interrupted job and reopens writes. Use `ogmem migration status <job-id>` to check progress. The CLI downloads only completed exports and verifies their checksum.
+
+Allow pending business operations such as Agent memory extraction to finish before retrying a rejected export. With AGFS, the snapshot also pauses persistence of session state so it cannot read partially written extraction state.
+
+The online API supports export and status queries. Use the offline workflow below to import into an empty target. If you already have an online export, prepare and start the offline migration service on the target only.
+
+---
+
 ## 1. Preparation
 
-1. Allow in-flight writes, archives, and flushes on the source to finish, then **stop all business HTTP, MCP, management gateway, and background worker processes** (`IndexService`, `ogmem bot worker`) on both source and target.
+1. On each machine that needs to run the offline migration service, allow in-flight writes, archives, and flushes to finish, then stop the business HTTP, MCP, management gateway, and background worker processes (including `IndexService` and `ogmem bot worker`). Stop source services for an offline export and target services for an offline import.
 2. Prepare an **empty** target canonical store and persistent vector database, and configure target models. Every path component of AGFS nodes and archives is capped at **255 UTF-8 bytes** (verified during preflight and import). Existing vector tables or collections must match the target embedding dimension; the in-memory `memory` vector backend cannot be used as an import target.
 3. Configure target identity and access control. Migration preserves account, user, and agent identifiers, but **never copies credentials or database connection strings**.
 4. Full-instance SQL migration requires a role that bypasses tenant RLS: PostgreSQL `superuser` or openGauss `SYSADMIN`. Target openGauss databases must be created with `DBCOMPATIBILITY 'PG'` and `ENCODING 'UTF8'`.
 
-Keep business writers stopped throughout migration; do not re-enable source writes until target verification and client cutover are complete.
+The archive includes data only up to the snapshot. For a full cutover, stop source business writes before taking the final snapshot and keep them stopped until target verification and the client cutover are complete.
 
 ---
 
 ## 2. Launch the Offline Migration Service
 
-Start the migration-only service on both source and target with their respective configuration files:
+Start the offline migration service with the local configuration file on each machine that needs it:
 
 ```bash
 ogmem migration \

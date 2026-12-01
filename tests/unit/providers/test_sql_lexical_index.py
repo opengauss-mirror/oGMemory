@@ -4,6 +4,7 @@ from unittest.mock import MagicMock
 
 from core.lexical import LexicalRecord
 from providers.lexical_index import sql_index as module
+from providers.lexical_index.connection_pool import LexicalConnectionPool
 from providers.lexical_index.sql_index import (
     PreparedSQLLexicalRecord,
     SQLNativeProjectionStore,
@@ -17,6 +18,7 @@ class DuplicateKeyError(Exception):
 def _index() -> SQLNativeProjectionStore:
     index = SQLNativeProjectionStore.__new__(SQLNativeProjectionStore)
     index._table = "lex"
+    index._shared_pool = MagicMock(spec=LexicalConnectionPool)
     return index
 
 

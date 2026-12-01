@@ -659,15 +659,17 @@ class TestSQLContextFSReadNode:
             "## Overview",
             "Profile content",
             [],  # relations
-            {"tags": ["test"], "version": 1},  # metadata
+            {"tags": ["test"], "version": 1, "expected_version": 0},  # metadata
             "ACTIVE",
             datetime.now(UTC),
             datetime.now(UTC),
-            1,
+            2,
         )
 
         node = fs.read_node("ctx://acme/users/alice/memories/profile", ctx)
         assert node.uri == "ctx://acme/users/alice/memories/profile"
+        assert node.metadata["version"] == 2
+        assert "expected_version" not in node.metadata
         assert node.content == "Profile content"
         assert node.abstract == "Short abstract"
 

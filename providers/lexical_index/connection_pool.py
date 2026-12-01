@@ -98,13 +98,19 @@ class LexicalConnectionPool:
             raise
 
     def return_connection(self, conn) -> None:
+        self._release_connection(conn, discard=False)
+
+    def discard_connection(self, conn) -> None:
+        self._release_connection(conn, discard=True)
+
+    def _release_connection(self, conn, *, discard: bool) -> None:
         with self._condition:
             if id(conn) not in self._borrowed:
                 self._close(conn)
                 return
             self._borrowed.remove(id(conn))
             self._active -= 1
-            if self._closing or getattr(conn, "closed", 1) != 0:
+            if discard or self._closing or getattr(conn, "closed", 1) != 0:
                 self._close(conn)
             else:
                 self._idle.append(conn)

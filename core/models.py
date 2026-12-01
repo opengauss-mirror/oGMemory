@@ -222,6 +222,9 @@ class WritePlan:
     relation_edges: list[RelationEdge] = field(default_factory=list)
 
 
+SHARED_VECTOR_FILTER_FIELDS = ("space_key", "authorization_resource_id", "content_rev", "state")
+
+
 @dataclass
 class IndexRecord:
     """A record in the vector index.

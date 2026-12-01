@@ -127,6 +127,8 @@ def ensure_schema(conn, dialect: str | SQLDialect = "postgresql") -> None:
             with conn.cursor() as cur:
                 adapter.validate_connection(cur)
                 ddl = adapter.prepare_schema(_SCHEMA_SQL)
+                # In a caller transaction the later commit owns the write. Idle
+                # initialization executes DDL in autocommit on this connection.
                 try:
                     cur.execute(ddl)
                 except (DuplicateObject, DuplicateTable, UniqueViolation):

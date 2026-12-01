@@ -10,7 +10,7 @@ import json
 import logging
 
 from commit.outbox_scope import record_persisted_event
-from core.errors import AccessDeniedError
+from core.errors import AccessDeniedError, before_persistent_write
 from core.models import RelationEdge, RelationNeighbor, RequestContext
 from fs.sql_adapter.pool import PoolAdapterMixin
 from fs.sql_adapter.relation_endpoints import lock_relation_endpoints
@@ -33,6 +33,10 @@ class SQLRelationStore(PoolAdapterMixin):
     primary key ``(from_uri, to_uri, relation_type)`` for idempotent
     upsert.
     """
+
+    migration_read_methods = frozenset({
+        'get_edges', 'get_one_hop', 'get_relation_neighbors', 'get_traversal_neighbors'
+    })
 
     def __init__(
         self,
@@ -466,14 +470,14 @@ class SQLRelationStore(PoolAdapterMixin):
         if not edges:
             return
 
-        for edge in edges:
-            self._ensure_accessible(edge.from_uri, ctx)
-            if self._edge_projection_profile_id:
-                self._ensure_accessible(edge.to_uri, ctx)
+        with before_persistent_write():
+            for edge in edges:
+                self._ensure_accessible(edge.from_uri, ctx)
+                if self._edge_projection_profile_id:
+                    self._ensure_accessible(edge.to_uri, ctx)
 
-        conn = self._get_connection()
         events = []
-        try:
+        with self._connection_transaction() as conn:
             self.bind_tenant(conn, ctx.account_id)
             with conn.cursor() as cur:
                 uris = {uri for edge in edges for uri in (edge.from_uri, edge.to_uri)}
@@ -495,14 +499,8 @@ class SQLRelationStore(PoolAdapterMixin):
                             events.append(event)
                     else:
                         self.sql_dialect.upsert_relation_edge(cur, params)
-            conn.commit()
-            for node_uri, event_id in events:
-                record_persisted_event(node_uri, event_id)
-        except Exception:
-            conn.rollback()
-            raise
-        finally:
-            self._return_connection(conn)
+        for node_uri, event_id in events:
+            record_persisted_event(node_uri, event_id)
 
     def get_one_hop(self, uri: str, ctx: RequestContext, limit: int = 3) -> list[RelationEdge]:
         self._ensure_accessible(uri, ctx)

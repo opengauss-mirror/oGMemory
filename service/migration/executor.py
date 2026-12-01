@@ -1,0 +1,230 @@
+"""Online export jobs and service participation in migration maintenance."""
+import json
+import logging
+import sqlite3
+import threading
+import time
+import uuid
+
+from service.migration.durability import discard_export_artifacts
+from service.migration.file_lock import exclusive_file
+from service.migration.maintenance import MaintenanceError, MaintenanceStore, sqlite_lock_contended
+from service.migration.participants import Participant
+from service.migration.service_admission import ServiceAdmission
+
+logger = logging.getLogger(__name__)
+
+
+class ExecutorStore(MaintenanceStore):
+    _active_export_job = (
+        "SELECT tasks.id FROM gate JOIN tasks ON tasks.id=gate.task "
+        "JOIN migration_jobs ON migration_jobs.id=tasks.id "
+        "WHERE tasks.mode='export' AND json_extract(migration_jobs.body,'$.kind')='export'"
+    )
+    _running_exports = (
+        "SELECT id,body FROM migration_jobs WHERE json_extract(body,'$.status')='running'"
+        " AND json_extract(body,'$.kind')='export'"
+    )
+    _export_cleanup_pending = (
+        "json_extract(body,'$.kind')='export' AND json_extract(body,'$.status')='failed'"
+        " AND COALESCE(json_extract(body,'$.cleanup_complete'),0)=0"
+    )
+    _exports_to_clean = "SELECT id FROM migration_jobs WHERE " + _export_cleanup_pending
+
+    def __init__(self, path, instance_id):
+        super().__init__(path, instance_id)
+        with self._transaction() as db:
+            db.execute("CREATE TABLE IF NOT EXISTS migration_jobs(id TEXT PRIMARY KEY, body TEXT NOT NULL)")
+            db.execute("CREATE INDEX IF NOT EXISTS running_jobs ON migration_jobs(id) "
+                       "WHERE json_extract(body,'$.status')='running'")
+            db.execute("CREATE INDEX IF NOT EXISTS failed_exports_to_clean ON migration_jobs(id) WHERE "
+                       + self._export_cleanup_pending)
+            db.execute("CREATE INDEX IF NOT EXISTS recent_jobs ON migration_jobs(json_extract(body,'$.created_at') DESC)")
+
+    @staticmethod
+    def _decode_job(body):
+        job = json.loads(body)
+        if job['kind'] == 'export':
+            for field in ('artifact_id', 'recover_task', 'expected_sha256', 'cleanup_complete'):
+                job.pop(field, None)
+        return job
+
+    @staticmethod
+    def _write_job(db, job):
+        job['updated_at'] = time.time()
+        db.execute('INSERT OR REPLACE INTO migration_jobs(id,body) VALUES(?,?)',
+                   (job['id'], json.dumps(job)))
+
+    def save_job(self, job):
+        with self._transaction() as db:
+            self._write_job(db, job)
+
+    def get_job(self, identity):
+        with self._connection() as db:
+            row = db.execute('SELECT body FROM migration_jobs WHERE id=?', (identity,)).fetchone()
+        if row is None:
+            raise FileNotFoundError('migration task does not exist')
+        return self._decode_job(row[0])
+
+    def recent_jobs(self):
+        with self._connection() as db:
+            return [self._decode_job(row[0]) for row in db.execute(
+                "SELECT body FROM migration_jobs ORDER BY json_extract(body,'$.created_at') DESC LIMIT 20")]
+
+    @property
+    def workspace(self):
+        return self.path.parent
+
+    @property
+    def jobs_path(self):
+        return self.workspace / 'jobs'
+
+    def export_path(self, task):
+        return self.jobs_path / f'export-{uuid.UUID(task)}.tar.gz'
+
+    def job_execution_lock(self):
+        return exclusive_file(self.jobs_path / 'execution.lock')
+
+    def has_failed_exports_to_clean(self):
+        return bool(self._pending_export_cleanup(limit=1))
+
+    def clean_failed_exports(self):
+        for row in self._pending_export_cleanup():
+            self._clean_failed_export(row['id'])
+
+    def _pending_export_cleanup(self, *, limit=-1):
+        try:
+            with self._connection(timeout=0) as db:
+                return db.execute(self._exports_to_clean + ' LIMIT ?', (limit,)).fetchall()
+        except sqlite3.OperationalError as exc:
+            if not sqlite_lock_contended(exc):
+                raise
+            return []
+
+    def retire_interrupted_exports(self):
+        """Release abandoned execution leases without doing filesystem cleanup."""
+        with self._connection() as db:
+            abandoned = (db.execute(self._active_export_job).fetchone()
+                         or db.execute(self._running_exports + ' LIMIT 1').fetchone())
+        if not abandoned:
+            return
+
+        try:
+            with self.job_execution_lock(), self.execution_lock(), exclusive_file(self.snapshot_reader_path):
+                with self._transaction(timeout=0) as db:
+                    active = db.execute(self._active_export_job).fetchone()
+                    interrupted = db.execute(self._running_exports).fetchall()
+                    for row in interrupted:
+                        job = self._decode_job(row['body'])
+                        job.update(status='failed', phase='interrupted', error='导出进程已退出，请重新导出。')
+                        self._write_job(db, job)
+                    if active:
+                        self._reopen(db, active['id'])
+        except BlockingIOError:
+            pass  # A live executor or another participant still owns the job.
+        except sqlite3.OperationalError as exc:
+            if not sqlite_lock_contended(exc):
+                raise
+
+    def _clean_failed_export(self, task):
+        try:
+            with exclusive_file(self.jobs_path / 'cleanup-locks' / uuid.uuid5(uuid.NAMESPACE_OID, task).hex):
+                with self._connection() as db:
+                    pending = db.execute(self._exports_to_clean + ' AND id=?', (task,)).fetchone()
+                if pending is None:
+                    return
+                try:
+                    destination = self.export_path(task)
+                except ValueError:
+                    pass  # Older internal records may lack a UUID artifact name.
+                else:
+                    discard_export_artifacts(destination)
+                with self._transaction(timeout=0) as db:
+                    db.execute("UPDATE migration_jobs SET body=json_set(body,'$.cleanup_complete',json('true')) "
+                               "WHERE id=?", (task,))
+        except BlockingIOError:
+            pass  # Another participant owns this cleanup.
+        except sqlite3.OperationalError as exc:
+            if not sqlite_lock_contended(exc):
+                raise
+        except OSError:
+            logger.exception('Unable to clean failed export %s', task)
+
+    def callback_operation(self, task, participant):
+        with self._transaction() as db:
+            state = self._owned(db, task)
+            if state["mode"] != "import" or not db.execute(
+                "SELECT 1 FROM participants WHERE id=? AND task=?", (participant, task)
+            ).fetchone():
+                raise MaintenanceError("unregistered maintenance callback")
+            token = uuid.uuid4().hex
+            db.execute("INSERT INTO operations(token,writing,content,participant) VALUES(?,1,1,?)",
+                       (token, participant))
+            return token
+
+
+class ServiceParticipant(Participant):
+    def __init__(self, store, *, pause, refresh, resume, interval=.1):
+        self._step_lock = threading.Lock()
+        self._export_cleaner = None
+
+        def callback(function):
+            def run():
+                with self.admission.maintenance_scope(store.status()["id"]):
+                    return function()
+            return run
+        super().__init__(store, pause=callback(pause), refresh=callback(refresh), resume=resume, interval=interval)
+        self.admission = ServiceAdmission(store, self.id)
+
+    def start_service(self):
+        self.store.retire_interrupted_exports()
+        super().start_service()
+
+    def step(self):
+        self.store.retire_interrupted_exports()
+        with self._step_lock:
+            self._start_export_cleanup()
+            super().step()
+
+    def _start_export_cleanup(self):
+        # A slow filesystem must not delay recovery of newer exports or
+        # lifecycle acknowledgements. Pending jobs survive process exit.
+        if self._export_cleaner is not None and self._export_cleaner.is_alive():
+            return
+        if self.store.has_failed_exports_to_clean():
+            self._export_cleaner = threading.Thread(
+                target=self.store.clean_failed_exports, name='migration-export-cleanup', daemon=True,
+            )
+            self._export_cleaner.start()
+
+    def wait_for_other_operations(self, deadline):
+        own = self.admission._operation.get().token
+        while self.store.has_other_operations(self.id, own, timeout=max(0, deadline - time.monotonic())):
+            delay = min(.05, deadline - time.monotonic())
+            if delay <= 0:
+                raise MaintenanceError('business operations have not stopped')
+            time.sleep(delay)
+
+    def shutdown(self, close_resources, timeout):
+        deadline = time.monotonic() + timeout
+
+        def remaining():
+            return max(0, deadline - time.monotonic())
+
+        try:
+            with self.admission.scope(write=True, _shutdown=True):
+                self.stop.set()
+                if self._thread is not None:
+                    self._thread.join(remaining())
+                    if self._thread.is_alive():
+                        raise MaintenanceError("maintenance callback is still running")
+                with self.admission._lock:
+                    self.admission._closing = True
+                close_resources(deadline)
+        except BaseException:
+            self.stop.clear()
+            if self._thread is not None and not self._thread.is_alive():
+                self._thread = None
+                self.start()
+            raise
+        self.close()

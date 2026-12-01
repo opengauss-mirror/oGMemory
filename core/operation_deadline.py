@@ -6,6 +6,7 @@ after expiry, but callers must check before starting new work.
 """
 
 import math
+from concurrent.futures import wait
 from contextlib import contextmanager
 from contextvars import ContextVar
 from time import monotonic
@@ -13,6 +14,21 @@ from time import monotonic
 from core.errors import OperationDeadlineExceededError
 
 _deadline = ContextVar("operation_deadline", default=None)
+
+
+class FutureWaitTimeout(TimeoutError):
+    """The caller ran out of time while the background operation was pending."""
+
+
+def wait_for_future(future, *, deadline, block_without_deadline):
+    """Wait for completion, preserving any exception from the operation itself."""
+    if deadline is None:
+        budget = None if block_without_deadline else 0
+    else:
+        budget = max(0, deadline - monotonic())
+    if not wait((future,), timeout=budget).done:
+        raise FutureWaitTimeout("background operation has not completed")
+    return future.result()
 
 
 def deadline_expired(deadline: float | None) -> bool:

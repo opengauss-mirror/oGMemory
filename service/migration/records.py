@@ -198,8 +198,10 @@ def write_operation_path(parts):
     )
 
 
-def runtime_node(r):
+def runtime_node(r, *, inspect_session_state=False):
     _, parts = identity(r["uri"])
+    if inspect_session_state and len(parts) == 3 and parts[0] == "sessions" and parts[2] in {"state", "state.json"}:
+        return False
     return write_operation_path(parts) or (
         parts[0] == "sessions" and (len(parts) < 3 or parts[2] != "history")
     )
@@ -207,6 +209,10 @@ def runtime_node(r):
 
 def validate_record(kind, r):
     fields = {"nodes": NODE_FIELDS, "archives": ARCHIVE_FIELDS, "relations": EDGE_FIELDS}[kind]
+    if kind == "relations" and "target_created_at" in r:
+        fields = (*fields, "target_created_at")
+        if not isinstance(r["target_created_at"], str):
+            raise PackageError("invalid relation target incarnation")
     if set(r) != set(fields):
         raise PackageError(f"{kind}: unsupported or missing record fields")
     if kind == "relations":

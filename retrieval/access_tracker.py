@@ -26,7 +26,7 @@ class _Bucket:
 class AccessTracker:
     """Keep recent authorized retrieval hits in bounded UTC-day buckets."""
 
-    def __init__(self, window_days: int = 30, *, max_uris: int = 20_000, fs_factory=None, default_context=None):
+    def __init__(self, window_days: int = 30, *, max_uris: int = 20_000, fs_factory=None, default_context=None, record_scope=None):
         self._hits: OrderedDict[str, dict[int, _Bucket]] = OrderedDict()
         self._window_seconds = window_days * _BUCKET_SECONDS
         self._bucket_count = window_days + 1
@@ -36,6 +36,7 @@ class AccessTracker:
         self._fs_factory = fs_factory
         self._fs = None
         self._default_context = default_context
+        self._record_scope = record_scope
 
     def _shared_fs(self):
         with self._lock:
@@ -57,23 +58,9 @@ class AccessTracker:
     def record_hits(self, uris: Iterable[str], ctx=None) -> None:
         """Count each canonical node once per authorized retrieval."""
         if self._fs_factory is not None:
-            from core.dreaming_access import record_access
-            from core.errors import ConcurrentModificationError, NodeNotFoundError
-
-            fs, ctx = self._shared_fs(), ctx or self._default_context
-            for uri in sorted(set(canonical_uri(uri) for uri in uris)):
-                with self.guard(uri, ctx):
-                    for attempt in range(3):
-                        try:
-                            node = fs.read_node(uri, ctx)
-                            fs.record_dreaming_access(node, ctx, record_access(node.metadata, time.time(), self._window_seconds))
-                            break
-                        except NodeNotFoundError:
-                            break
-                        except ConcurrentModificationError:
-                            if attempt == 2:
-                                raise
-                            time.sleep(.01 * (attempt + 1))
+            with self._record_scope() if self._record_scope else nullcontext(True) as admitted:
+                if admitted:
+                    self._record_shared_hits(uris, ctx)
             return
         with self._lock:
             now = time.time()
@@ -90,6 +77,25 @@ class AccessTracker:
                 bucket.last = max(bucket.last, now)
                 if len(self._hits) > self._max_uris:
                     self._hits.popitem(last=False)
+
+    def _record_shared_hits(self, uris, ctx):
+        from core.dreaming_access import record_access
+        from core.errors import ConcurrentModificationError, NodeNotFoundError
+
+        fs, ctx = self._shared_fs(), ctx or self._default_context
+        for uri in sorted(set(canonical_uri(uri) for uri in uris)):
+            with self.guard(uri, ctx):
+                for attempt in range(3):
+                    try:
+                        node = fs.read_node(uri, ctx)
+                        fs.record_dreaming_access(node, ctx, record_access(node.metadata, time.time(), self._window_seconds))
+                        break
+                    except NodeNotFoundError:
+                        break
+                    except ConcurrentModificationError:
+                        if attempt == 2:
+                            raise
+                        time.sleep(.01 * (attempt + 1))
 
     def flush_to_metadata(self, fs, ctx) -> int:
         """Publish pending hits for callers that opt into metadata writes."""

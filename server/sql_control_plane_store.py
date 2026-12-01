@@ -70,18 +70,8 @@ class SQLControlPlaneStore(PoolAdapterMixin):
         if active is not None and active[0] is self:
             yield active[1]
             return
-        conn = self._get_connection()
-        try:
+        with self._connection_transaction(write=write) as conn:
             yield conn
-            if write:
-                conn.commit()
-            else:
-                conn.rollback()
-        except Exception:
-            conn.rollback()
-            raise
-        finally:
-            self._return_connection(conn)
 
     def __init__(
         self,
@@ -370,10 +360,9 @@ class SQLControlPlaneStore(PoolAdapterMixin):
         operation_id: str, display_name: str, description: str,
     ) -> dict:
         """Register a fixed dedicated Agent for one current user generation."""
-        conn = self._get_connection()
         fields = ("agent_id", "owner_user_id", "created_at", "status", "purpose",
                   "provisioning_operation_id", "display_name", "description")
-        try:
+        with self._connection_transaction() as conn:
             with conn.cursor() as cur:
                 lock_space_account(cur, account_id)
                 cur.execute(
@@ -414,14 +403,8 @@ class SQLControlPlaneStore(PoolAdapterMixin):
                         "UPDATE cp_accounts SET authz_rev=authz_rev+1 WHERE account_id=%s",
                         (account_id,),
                     )
-            conn.commit()
-            agent["created_at"] = agent["created_at"].isoformat()
-            return agent
-        except BaseException:
-            conn.rollback()
-            raise
-        finally:
-            self._return_connection(conn)
+        agent["created_at"] = agent["created_at"].isoformat()
+        return agent
 
     def create_account_with_admin(self, account_id: str, user_id: str, key: str) -> None:
         conn = self._get_connection()
@@ -602,10 +585,11 @@ class SQLControlPlaneStore(PoolAdapterMixin):
             "users": ("cp_users", "user_id", ("role", "key", "status", "created_at")),
             "agents": ("cp_agents", "agent_id", ("owner_user_id", "created_at", "status", "purpose", "provisioning_operation_id", "display_name", "description")),
         }[entity]
-        defaults = {"role": "user", "key": "", "status": "active", "owner_user_id": "", "created_at": None,
-                    "purpose": "", "provisioning_operation_id": "", "display_name": "", "description": ""}
-        conn = self._get_connection()
-        try:
+        defaults = {
+            "role": "user", "key": "", "status": "active", "owner_user_id": "", "created_at": None,
+            "purpose": "", "provisioning_operation_id": "", "display_name": "", "description": "",
+        }
+        with self._connection_transaction() as conn:
             with conn.cursor() as cur:
                 lock_space_account(cur, account_id or "__accounts__")
                 had_admin = False
@@ -697,12 +681,6 @@ class SQLControlPlaneStore(PoolAdapterMixin):
                         raise ValueError("Keep at least one tenant administrator")
                 if entity in ("users", "agents"):
                     cur.execute("UPDATE cp_accounts SET authz_rev=authz_rev+1 WHERE account_id=%s", (account_id,))
-            conn.commit()
-        except Exception:
-            conn.rollback()
-            raise
-        finally:
-            self._return_connection(conn)
 
     @staticmethod
     def _delete_user_row(cur, account_id, user_id):
@@ -723,8 +701,7 @@ class SQLControlPlaneStore(PoolAdapterMixin):
         entity, account_id = self._parse_path(path)
         if entity != 'audit_logs':
             raise ValueError(f'Unknown control-plane entity: {entity}')
-        conn = self._get_connection()
-        try:
+        with self._connection_transaction() as conn:
             with conn.cursor() as cur:
                 for event in data.get('events', []):
                     self.sql_dialect.insert_audit_log(cur, (
@@ -733,9 +710,3 @@ class SQLControlPlaneStore(PoolAdapterMixin):
                         event.get('timestamp') or None, event.get('result', ''),
                         event.get('trace_id', ''), Json(event.get('details', {})),
                     ))
-            conn.commit()
-        except Exception:
-            conn.rollback()
-            raise
-        finally:
-            self._return_connection(conn)

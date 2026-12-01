@@ -9,9 +9,12 @@ import signal
 import sys
 import threading
 import uuid
+from concurrent.futures import Future
 from typing import Callable, Optional
 
 from commit.outbox_store import OutboxStore
+from core.errors import MaintenanceError
+from core.operation_deadline import FutureWaitTimeout, wait_for_future
 from index.outbox_worker import OutboxWorker
 from index.scheduler import OutboxScheduler, SchedulerMetrics
 
@@ -59,6 +62,7 @@ class IndexService:
         fs=None,
         llm=None,
         directory_summary_enabled: bool = False,
+        admission=None,
     ):
         """Initialize the index service.
 
@@ -82,12 +86,14 @@ class IndexService:
         self._fs = fs
         self._llm = llm
         self._directory_summary_enabled = directory_summary_enabled
+        self._admission = admission
         
         self._worker: Optional[OutboxWorker] = None
         self._schedulers: list[OutboxScheduler] = []
         self._threads: list[threading.Thread] = []
         self._running = False
         self._lock = threading.Lock()
+        self._stopping = None
     
     @property
     def is_running(self) -> bool:
@@ -106,7 +112,7 @@ class IndexService:
             worker_count: Number of workers (uses constructor value if None)
         """
         with self._lock:
-            if self._running:
+            if self._running or self._stopping is not None:
                 logger.warning("IndexService already running")
                 return
 
@@ -120,6 +126,11 @@ class IndexService:
                 directory_summary_enabled=self._directory_summary_enabled,
             )
             
+            if self._admission is not None:
+                self._worker.run_once = self._admission.wrap(self._worker.run_once, write=True)
+
+            # A partial startup must remain stoppable if a later thread fails.
+            self._running = True
             for i in range(worker_count):
                 worker_id = f"worker-{uuid.uuid4().hex[:8]}"
                 
@@ -131,39 +142,63 @@ class IndexService:
                     interval_seconds=self._interval_seconds,
                 )
                 
-                def make_scheduler_starter(scheduler: OutboxScheduler):
-                    def starter():
-                        scheduler.start()
-                        self._schedulers.append(scheduler)
-                    return starter
-
                 t = threading.Thread(
-                    target=make_scheduler_starter(scheduler),
+                    target=scheduler.start,
                     name=f"index-worker-{i+1}",
                     daemon=True,
                 )
                 t.start()
                 self._threads.append(t)
+                self._schedulers.append(scheduler)
             
             self._running = True
             logger.info(f"IndexService started with {worker_count} workers")
     
-    def stop(self, wait: bool = True) -> None:
-        """Stop the index service.
-        
-        Args:
-            wait: Whether to wait for current jobs to complete
-        """
+    def stop(self, wait: bool = True, *, deadline=None) -> None:
+        """Stop dispatching and keep ownership of workers until they exit."""
         with self._lock:
-            if not self._running:
-                return
-            
+            start_stop = self._stopping is None
+            if start_stop:
+                if not self._running:
+                    return
+                for scheduler in self._schedulers:
+                    scheduler.request_stop()
+                self._stopping = Future()
+            stopped = self._stopping
+        if start_stop and deadline is None:
+            self._stop_workers(stopped, wait)
+        elif start_stop:
+            stopper = threading.Thread(target=self._stop_workers, args=(stopped, wait),
+                                       name='index-stop', daemon=True)
+            try:
+                stopper.start()
+            except BaseException as exc:
+                with self._lock:
+                    self._stopping = None
+                    stopped.set_exception(exc)
+                raise
+        try:
+            wait_for_future(stopped, deadline=deadline, block_without_deadline=True)
+        except FutureWaitTimeout as exc:
+            raise MaintenanceError('index workers have not stopped') from exc
+
+    def _stop_workers(self, stopped, wait):
+        try:
+            for thread in self._threads:
+                thread.join()
             for scheduler in self._schedulers:
                 scheduler.stop(wait=wait)
-            
-            self._schedulers.clear()
-            self._threads.clear()
-            self._running = False
+        except BaseException as exc:
+            with self._lock:
+                self._stopping = None
+                stopped.set_exception(exc)
+        else:
+            with self._lock:
+                self._schedulers.clear()
+                self._threads.clear()
+                self._running = False
+                self._stopping = None
+                stopped.set_result(None)
             logger.info("IndexService stopped")
     
     def get_metrics(self) -> list[SchedulerMetrics]:

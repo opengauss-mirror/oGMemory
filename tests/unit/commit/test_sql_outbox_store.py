@@ -362,6 +362,58 @@ def test_processing_lock_times_out_without_unlocking_unowned_lock(
     lock_conn.close.assert_called_once()
 
 
+@pytest.mark.parametrize('lost_response', [False, True])
+def test_processing_lock_retains_only_unconfirmed_permits(
+    mock_sql_outbox_store, make_admission, tmp_path, lost_response,
+):
+    from service.migration.executor import ExecutorStore
+
+    store, _, conn, cursor = mock_sql_outbox_store
+    conn.closed = 0
+    if lost_response:
+        cursor.execute.side_effect = TimeoutError('lock response lost')
+    else:
+        cursor.fetchone.return_value = (False,)
+    gate = ExecutorStore.for_workspace(tmp_path)
+    admission = make_admission(gate)
+    admission.guard(store)
+    event = OutboxEvent('job-1', 'EXTRACT_AGENT_MEMORY', 'ctx://acme/agents/a/memories/job-1', {}, 'PENDING')
+
+    with store.claim_agent_event(event, 'worker') as claimed:
+        assert claimed is False
+
+    assert gate.has_other_operations(admission.participant_id, '', timeout=0) is lost_response
+
+
+@pytest.mark.parametrize('failure', ['statement', 'commit', 'rollback'])
+def test_guarded_outbox_write_retires_only_unsettled_permits(
+    mock_sql_outbox_store, make_admission, tmp_path, failure,
+):
+    from service.migration.executor import ExecutorStore
+
+    store, _, conn, cursor = mock_sql_outbox_store
+    store._discard_connection = MagicMock()
+    gate = ExecutorStore.for_workspace(tmp_path)
+    admission = make_admission(gate)
+    admission.guard(store)
+    event = OutboxEvent('job-1', 'UPSERT_CONTEXT', 'ctx://acme/users/alice/memories/profile', {}, 'PENDING')
+    if failure == 'commit':
+        conn.commit.side_effect = TimeoutError('commit response lost')
+    else:
+        cursor.execute.side_effect = RuntimeError('statement failed')
+        if failure == 'rollback':
+            conn.rollback.side_effect = TimeoutError('rollback response lost')
+    with pytest.raises((RuntimeError, TimeoutError)):
+        store.mark_done(event, event.uri)
+
+    conn.rollback.assert_called_once_with()
+    assert store._discard_connection.called is (failure == 'rollback')
+    assert gate.has_other_operations(admission.participant_id, '', timeout=0) is (failure != 'statement')
+    conn.commit.side_effect = conn.rollback.side_effect = cursor.execute.side_effect = None
+    store.mark_done(event, event.uri)
+    assert gate.has_other_operations(admission.participant_id, '', timeout=0) is (failure != 'statement')
+
+
 def test_is_event_current_commits_read_transaction(mock_sql_outbox_store):
     store, _, conn, cursor = mock_sql_outbox_store
     cursor.fetchone.return_value = (1,)

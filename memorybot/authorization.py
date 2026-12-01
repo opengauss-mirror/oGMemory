@@ -49,7 +49,7 @@ def resolve_request_identity(memory, headers, *, agent_id="", session_id="memory
     if not auth.role_control_active():
         raise BotError("DEPENDENCY_UNAVAILABLE", "请先启用用户 API Key 鉴权", 503)
     normalized = {str(k).lower(): str(v) for k, v in headers.items()}
-    key = auth._extract_api_key(normalized)
+    key = auth.extract_api_key(normalized)
     bearer = normalized.get("authorization", "")
     if normalized.get("x-api-key") and bearer.lower().startswith("bearer "):
         if normalized["x-api-key"] != bearer[7:].strip():
