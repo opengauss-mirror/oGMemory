@@ -8,33 +8,11 @@ import uuid
 
 from service.migration.durability import discard_export_artifacts
 from service.migration.file_lock import exclusive_file
-from service.migration.maintenance import MaintenanceError, MaintenanceStore, ResourceClosePending, sqlite_lock_contended
+from service.migration.maintenance import MaintenanceError, MaintenanceStore, sqlite_lock_contended
 from service.migration.participants import Participant
 from service.migration.service_admission import ServiceAdmission
 
 logger = logging.getLogger(__name__)
-
-
-_WRITE_LABELS = {
-    "agfs-restore": "AGFS restore write",
-    "agfs-restore:rm": "AGFS restore delete",
-    "agfs-restore:mkdir": "AGFS restore mkdir",
-    "agfs-restore:chmod": "AGFS restore chmod",
-    "agfs-restore:write": "AGFS restore file write",
-    "agfs-import": "AGFS import write",
-    "graph-sql": "graph SQL commit",
-    "sql-content:merge_nodes": "SQL content merge_nodes",
-    "sql-content:restore": "SQL content restore",
-    "sql-content:replace_relations": "SQL content replace_relations",
-    "sql-restore:content": "SQL content recovery",
-    "sql-restore:vectors": "SQL vector recovery",
-    "sql-restore:lexical": "SQL lexical recovery",
-    "vector:upsert": "vector upsert",
-    "vector:delete": "vector delete",
-    "lexical:begin_rebuild": "lexical begin_rebuild",
-    "lexical:replace_scopes": "lexical replace_scopes",
-    "lexical:abort_rebuild": "lexical abort_rebuild",
-}
 
 
 class ExecutorStore(MaintenanceStore):
@@ -171,27 +149,6 @@ class ExecutorStore(MaintenanceStore):
                 raise
         except OSError:
             logger.exception('Unable to clean failed export %s', task)
-
-    def wait_drained(self, task_id, timeout):
-        try:
-            super().wait_drained(task_id, timeout)
-        except TimeoutError as exc:
-            with self._transaction() as db:
-                prefix = f"executor:{task_id}:"
-                pending = {row[0][len(prefix):] for row in db.execute(
-                    "SELECT DISTINCT participant FROM operations WHERE substr(participant,1,?)=?",
-                    (len(prefix), prefix),
-                )}
-                errors = {row[0] for row in db.execute(
-                    "SELECT DISTINCT error FROM participants WHERE task=? AND error IS NOT NULL", (task_id,))}
-            reasons = list(ResourceClosePending.diagnostics(errors))
-            reasons.extend(
-                f"{label} has no completion acknowledgement"
-                for operation, label in _WRITE_LABELS.items() if operation in pending
-            )
-            if reasons:
-                raise TimeoutError("; ".join(reasons)) from exc
-            raise
 
     def callback_operation(self, task, participant):
         with self._transaction() as db:
