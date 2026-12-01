@@ -107,8 +107,6 @@ curl http://127.0.0.1:1833/api/v1/cachefs/stats
 
 ## 性能工具与组件实验记录（2026-11-30）
 
-以下原始数据尚未发布到团队可访问的持久制品库，当前仅能定位实验服务器的临时留存目录；这些数值暂不作为可复核的回归验收基线。共享归档补齐后，才能按逐请求数据复核分位数及运行配置。
-
 本轮使用独立实验驱动，通过实际 MountableFS/LocalFS 和 Redis 运行文件、目录、writer、挂载拓扑及公共 KV 批读场景，不经过 HTTP、MemoryService 或模型。驱动源码暂不纳入仓库。实验只使用新建临时目录和独占 namespace，不执行 FLUSHDB；公共 KV 测试键按自己的前缀删除，CacheFS 键按 TTL 回收。
 
 输出包括 `run_config.json`、`request_events.jsonl` 和 `summary.json`。逐请求行携带唯一 `request_id`、API 耗时、Runtime/后端调用耗时及未归因余量；校验返回内容、实际回源次数与 Provider 错误。实验分别关闭和开启 CacheFS 聚合 Ns，驱动的逐请求 trace 始终记录。公共 MGet 不伪造内部 stage，其内部耗时全部标记为未归因。原始结果保留失败请求；一旦错误或预期回源次数不符，该轮不作为成功基准。
@@ -164,8 +162,6 @@ Redis 批读按输入顺序拆分，每个 pipeline 最多 1024 个 key，GET �
 另用真实 LocalFS 路径校验、内存 Provider 的固定工作集微基准排除 Redis 干扰：早期始终计时版在固定 CPU、5 次交替 2 秒测量中，`GOMAXPROCS=1/4` 的 warm 文件中位耗时增加约 7.97%/7.59%。因此耗时时钟改为显式启用，默认只保留计数。最终同一二进制 off/on 的短测没有稳定的开关差异趋势，仍不能宣称默认计数零开销；微基准的两版均为 39 allocs/op。
 
 这轮不放宽三项一致性策略，也不增加目录预取。热 LocalFS 应继续按 mount 选择关闭缓存；真实 S3/SQLFS、更多并发、HTTP/native 端到端和读写混合容量仍需各自验收。本结果仅为组件实验记录，不表示 P5 全部完成。
-
-已核实的最终原始归档位于实验服务器 `openGauss237` 的 `/tmp/ogmemory-cache-perf-20261130-PANtxX/cachefs-performance-result-raw.tar.gz`，SHA256：`b75bb03b850b0f0aeb926abba343cc1ed5d350849e1ffdcad46740aabb98537e`。这是临时留存位置，不保证长期保留，也不是团队共享制品地址。候选 Go 源文件清单指纹为 `1f365547f084b1ca1f6ea3c2950fa8718a9eafb4caebe847912b8494c48215f4`；性能对照版本为 `573863d0`，其后 `edef63bc` 仅调整既有 Python 测试代码组织。归档包含各轮配置、逐请求数据、Redis INFO、PMU、环境、二进制和源码校验和；试运行和修改前的测量不在最终归档中。观测成本微基准的 `optin-evidence.tar.gz` 尚未核实留存位置与校验和，相关数值不作为回归验收依据。待确定持久制品库后，需补齐可访问的链接及两份归档各自的校验和。
 
 ## 回归命令
 
