@@ -626,9 +626,8 @@ class AGFSContextFS:
         fs.write_node(node, context)
     """
 
-    migration_private_writes = frozenset({"_recover_acknowledging_delete", "_mkdir_p", "_renew_resource_mutation_lease"})
-    migration_runtime_writes = frozenset({'memory_identity_lock', 'resource_mutation_lock', 'session_recovery_lock',
-                                         '_renew_resource_mutation_lease'})
+    migration_private_writes = frozenset({"_recover_acknowledging_delete", "_mkdir_p"})
+    migration_runtime_writes = frozenset({'memory_identity_lock', 'resource_mutation_lock', 'session_recovery_lock'})
 
     migration_read_methods = frozenset({
         'exists', 'read_node', 'find_archive_uri', 'find_dreaming_archive_uri',
@@ -1419,8 +1418,8 @@ class AGFSContextFS:
                     time.sleep(_RESOURCE_MUTATION_LOCK_POLL_SECONDS)
 
             lease_thread = Thread(
-                target=self._renew_resource_mutation_lease,
-                args=(lock_path, owner_token, lease_stop, lease_lost),
+                target=copy_context().run,
+                args=(self._renew_resource_mutation_lease, lock_path, owner_token, lease_stop, lease_lost),
                 daemon=True,
             )
             lease_thread.start()

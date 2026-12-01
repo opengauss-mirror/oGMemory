@@ -197,7 +197,9 @@ def test_online_export_includes_agfs_node_with_a_lock_shaped_name(tmp_path):
 
     cfg = new_config('agfs', 'lock-shaped-node')
     original = fixtures()['nodes'][0]
-    node = {**original, 'uri': original['uri'].rsplit('/', 1)[0] + '/.record.resource-mutation-lock'}
+    category = '.record.resource-mutation-lock'
+    node = {**original, 'category': category,
+            'uri': 'ctx://acme/users/alice/memories/' + category + '/record'}
     with storage(cfg) as adapter:
         adapter.restore('nodes', [node])
     gate = ExecutorStore.for_workspace(tmp_path / 'gate')

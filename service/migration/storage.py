@@ -363,10 +363,9 @@ class AGFSStorage:
                 if entry.get('isDir') and isinstance(name, str) and '/' not in name and '\\' not in name and is_resource_lock_name(name):
                     child = path + '/' + name
                     names = {item['name'] for item in self._ls(child)}
-                    if '.meta.json' in names:
-                        lock_named_nodes.add(name)
-                    elif not names or self._is_coordination_directory(child, names):
+                    if not names or ('.meta.json' not in names and self._is_coordination_directory(child, names)):
                         continue
+                    lock_named_nodes.add(name)
                 visible.append(entry)
             entries = visible
         names = {e["name"] for e in entries}

@@ -78,8 +78,8 @@ def test_lexical_failed_statement_releases_or_retires_connection(make_admission,
     else:
         index._shared_pool.discard_connection.assert_not_called()
         index._shared_pool.return_connection.assert_called_once_with(conn)
-        gate.enter('drain', mode='import')
-        gate.wait_drained('drain', 0)
+    with gate._connection() as db:
+        assert db.execute('SELECT count(*) FROM operations').fetchone()[0] == int(rollback_fails)
 
 
 @pytest.mark.parametrize('settled', [False, True])

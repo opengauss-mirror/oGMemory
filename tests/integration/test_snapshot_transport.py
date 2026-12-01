@@ -145,4 +145,3 @@ with exclusive_file(queue.root / 'execution.lock'):
             time.sleep(.01)
     finally:
         participant.close()
-
