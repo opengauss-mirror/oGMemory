@@ -683,4 +683,4 @@ Redis 使用 EVALSHA 和 NOSCRIPT 后的 EVAL 回退复用脚本缓存，仅在�
 
 公共 Runtime 可选择 Provider 的批读能力；Redis 使用 GET 流水线保留空值、miss、顺序、重复项及 WRONGTYPE 错误，整个调用继续共享同一预算和关闭所有权。其他 Provider 保留顺序回退。该批读当前没有 CacheFS 消费者，不代表文件读路径提速。
 
-实测确认了慢读增加写等待、writer 导致整 mount 回源和多个 LocalFS 导致停用的成本，也发现热 LocalFS 的文件/目录命中比直接读更慢。因此本轮保留现有一致性策略，不据此增加预取、缩小 writer bypass 或恢复未知别名挂载的缓存。测量配置、分位数、观测成本及适用边界见 [CacheFS 使用与验证](cachefs-usage.md#性能工具与组件基线2026-11-30)。真实远端 backend 和业务端到端性能验收仍未完成。
+实测确认了慢读增加写等待、writer 导致整 mount 回源和多个 LocalFS 导致停用的成本，也发现热 LocalFS 的文件/目录命中比直接读更慢。因此本轮保留现有一致性策略，不据此增加预取、缩小 writer bypass 或恢复未知别名挂载的缓存。测量配置、分位数、观测成本及适用边界见 [CacheFS 使用与验证](cachefs-usage.md#性能工具与组件实验记录2026-11-30)。真实远端 backend 和业务端到端性能验收仍未完成。

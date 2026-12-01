@@ -346,7 +346,9 @@ func TestMGetCancellationRetainsSlotAndCloseWaits(t *testing.T) {
 	if err := r.Ping(pingCtx); !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("cancelled batch released slot: %v", err)
 	}
-	if err := r.Close(ctx); !errors.Is(err, context.Canceled) {
+	closeCtx, cancelClose := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer cancelClose()
+	if err := r.Close(closeCtx); !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("close: %v", err)
 	}
 	if p.closed.Load() != 0 {

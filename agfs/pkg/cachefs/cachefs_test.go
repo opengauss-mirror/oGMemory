@@ -109,10 +109,25 @@ func fixture(t *testing.T) (*FS, *counted, *store, string) {
 		t.Fatal(e)
 	}
 	t.Cleanup(func() {
-		if e := f.Close(); e != nil {
-			t.Error(e)
+		// A stuck read can retain ops.RLock even after a test's wait times out.
+		// Bound Close without allowing its goroutine to report after cleanup.
+		closed := make(chan error, 1)
+		go func() { closed <- f.Close() }()
+		timer := time.NewTimer(5 * time.Second)
+		defer timer.Stop()
+		select {
+		case e := <-closed:
+			if e != nil {
+				t.Error(e)
+			}
+		case <-timer.C:
+			t.Error("cachefs fixture Close timed out after 5s")
 		}
-		_ = r.Close(context.Background())
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if e := r.Close(ctx); e != nil {
+			t.Errorf("cache runtime fixture Close: %v", e)
+		}
 	})
 	return f, b, s, root
 }
