@@ -8,7 +8,7 @@
 
 | Domain / scope | Authoritative source | Source type | Reviewed date |
 |---|---|---|---|
-| 功能与流程 | `docs/memorybot-design.md`、`docs/memorybot.md` | 产品与设计 | 2026-11-18 |
+| 功能与流程 | `docs/architecture/workspaces-and-spaces.md`、`docs/features.md` | 产品与设计 | 2026-11-18 |
 | 身份、Agent 与作用域 | `memorybot/http.py`、`memorybot/service.py` | API | 2026-11-18 |
 | 任务、确认、记忆动作 | `memorybot/models.py`、`memorybot/service.py` | 生命周期 | 2026-11-18 |
 | 查看器导航与团队空间 | `server/memory_viewer_static/app.js`、`spaces.js` | 现有行为 | 2026-11-18 |
@@ -53,7 +53,7 @@
 
 ## Interaction and recovery
 
-memoryBot 会话身份与读取范围以 `docs/memorybot-agent-selection-design.md` 为业务来源。首次在对话页创建专用身份，后续新会话沿用所选专用身份。ROOT在同一配置中选择租户和执行用户，ADMIN选择本租户用户，MEMBER展示本人归属。身份、会话指针按目标租户和用户保存在当前标签页；切换目标清理旧任务流、草稿、资料选择及列表。
+memoryBot 会话身份与读取范围以 `docs/architecture/workspaces-and-spaces.md` 为业务来源。首次在对话页创建专用身份，后续新会话沿用所选专用身份。ROOT在同一配置中选择租户和执行用户，ADMIN选择本租户用户，MEMBER展示本人归属。身份、会话指针按目标租户和用户保存在当前标签页；切换目标清理旧任务流、草稿、资料选择及列表。
 
 “会话设置”按身份、记忆来源、知识库编排。记忆来源使用 `memory_owners`，知识库使用 `knowledge_base_ids`；库内资料随原生目录与权限动态读取。本条消息选择的附件独立参与取材。来源搜索支持输入法、300ms延迟、即时清除及最新请求校验，分页保留已选来源且每项仅呈现一次。独立Agent可切回已有专用身份。保存默认范围后用于新会话，历史会话沿用原绑定。来源按“用户记忆”“Agent 记忆”分组。用户组明确执行租户、用户及记忆页 users 下的归属，包含事实、偏好与会话归档；Agent 组说明 agents 下的执行经验，并区分当前专用 Agent 与其他只读来源。两组使用常规字号说明。
 

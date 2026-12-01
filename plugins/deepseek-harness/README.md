@@ -4,7 +4,7 @@ This plugin connects a user's DeepSeek Harness installation to an available
 oGMemory HTTP service and enables automatic cross-session memory recall.
 
 The walkthrough below uses the `web` profile. For one-shot command-line tasks,
-follow the [headless installation and verification guide](../../docs/integrations/deepseek-harness.md#headless).
+follow the [headless installation and verification guide](../../docs/integrations/agents/deepseek-harness.md#headless).
 
 Prerequisites:
 

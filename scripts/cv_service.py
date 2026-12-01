@@ -300,7 +300,7 @@ def build_app(backend: FaceBackend | None = None) -> FastAPI:
         """Object detection stub.
 
         For the real path, pair this service with a YOLOv8 inference
-        stack (see ``docs/operator_service.md`` § 场景 3). The stub
+        stack (see ``docs/architecture/multimodal-and-m3.md``). The stub
         returns an empty list so a production oG-Memory can keep
         pulling without 5xx'ing while you wire up a heavier backend.
         """

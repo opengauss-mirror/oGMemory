@@ -241,7 +241,7 @@ agent_memory:
 m3:
   # Opt-in bounded QA context. Output reservation comes from qa_llm.max_tokens.
   # Default counter: UTF-8 bytes + framing. Optional local tokenizer needs m3-budget.
-  # See docs/m3_bounded_context.md for source-preserving excerpt semantics.
+  # See docs/architecture/README_zh.md for source-preserving excerpt semantics.
   qa_context:
     enabled: false
     context_window: 32768
