@@ -7,6 +7,7 @@ import (
 	"github.com/ogmemory/cache-runtime/internal/programs"
 	"github.com/redis/go-redis/v9"
 	"os"
+	"strconv"
 	"time"
 )
 
@@ -89,13 +90,40 @@ func (r *redisProvider) Get(c context.Context, k string) (Value, error) {
 }
 func (r *redisProvider) MGet(c context.Context, keys []string) ([]Value, error) {
 	values := make([]Value, len(keys))
-	if len(keys) == 0 {
-		return values, nil
+	for start := 0; start < len(keys); {
+		if err := c.Err(); err != nil {
+			return nil, err
+		}
+		end, requestBytes := start, 0
+		for end < len(keys) && end-start < maxRedisBatchKeys {
+			// RESP: *2\r\n$3\r\nGET\r\n$<length>\r\n<key>\r\n.
+			size := 18 + len(strconv.Itoa(len(keys[end]))) + len(keys[end])
+			if size > maxRedisBatchBytes-requestBytes {
+				break
+			}
+			requestBytes += size
+			end++
+		}
+		if end == start {
+			// Preserve Get compatibility for a key larger than the pipeline budget.
+			end++
+		}
+		if err := r.mgetBatch(c, keys[start:end], values[start:end]); err != nil {
+			return nil, err
+		}
+		start = end
 	}
+	return values, nil
+}
+
+const maxRedisBatchKeys = 1024
+const maxRedisBatchBytes = 1 << 20
+
+func (r *redisProvider) mgetBatch(c context.Context, keys []string, values []Value) error {
 	if len(keys) == 1 {
 		value, err := r.Get(c, keys[0])
 		values[0] = value
-		return values, err
+		return err
 	}
 	// Pipeline GETs to preserve wrong-type errors, which Redis MGET treats as misses.
 	pipe := r.client.Pipeline()
@@ -103,20 +131,21 @@ func (r *redisProvider) MGet(c context.Context, keys []string) ([]Value, error) 
 	for i, key := range keys {
 		commands[i] = pipe.Get(c, key)
 	}
-	if _, err := pipe.Exec(c); err != nil && err != redis.Nil {
-		return nil, err
-	}
+	_, execErr := pipe.Exec(c)
 	for i, command := range commands {
 		data, err := command.Bytes()
 		if err == redis.Nil {
 			continue
 		}
 		if err != nil {
-			return nil, err
+			return err
 		}
 		values[i] = Value{Data: data, Found: true}
 	}
-	return values, nil
+	if execErr != nil && execErr != redis.Nil {
+		return execErr
+	}
+	return nil
 }
 func (r *redisProvider) getNonEmpty(c context.Context, k string, maxBytes int) (Value, error) {
 	// Redis range endpoints are inclusive. One extra byte detects an

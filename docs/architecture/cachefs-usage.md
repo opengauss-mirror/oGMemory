@@ -105,7 +105,9 @@ curl http://127.0.0.1:1833/api/v1/cachefs/stats
 
 将 `cachefs.enabled` 改回 false 后重启 AGFS 即回滚。持久化格式不变，不清空共享 Redis；若有其他 Go consumer，共享 Runtime 仍由其应用 owner 管理。
 
-## 性能工具与组件基线（2026-11-30）
+## 性能工具与组件实验记录（2026-11-30）
+
+以下原始数据尚未发布到团队可访问的持久制品库，当前仅能定位实验服务器的临时留存目录；这些数值暂不作为可复核的回归验收基线。共享归档补齐后，才能按逐请求数据复核分位数及运行配置。
 
 本轮使用独立实验驱动，通过实际 MountableFS/LocalFS 和 Redis 运行文件、目录、writer、挂载拓扑及公共 KV 批读场景，不经过 HTTP、MemoryService 或模型。驱动源码暂不纳入仓库。实验只使用新建临时目录和独占 namespace，不执行 FLUSHDB；公共 KV 测试键按自己的前缀删除，CacheFS 键按 TTL 回收。
 
@@ -118,6 +120,8 @@ curl http://127.0.0.1:1833/api/v1/cachefs/stats
 ### 公共 Runtime 批读
 
 RedisProvider 对多个 key 使用流水线发送 GET，单 key 直接调用 Get，减少逐 key 等待响应的往返；四 key 契约测试观察到网络 Write 从 4 次变为 1 次。大批次可能分多次 socket Write，不承诺任意批次只有一次 Write。选择 GET 流水线是为了保留错误类型 key 的报错，原生 Redis MGET 会把它当作空值。其他 Provider 仍按同一个总 deadline 顺序回退，没有增加连接池、受控并发回退或 Dynamic ABI。
+
+Redis 批读按输入顺序拆分，每个 pipeline 最多 1024 个 key，GET 请求的 RESP 编码总量最多 1 MiB；所有批次共享原调用的总 deadline。单键编码已超过该预算时沿用单次 Get，不新增 key 大小限制。逐命令按 key 顺序保留已收到的错误，后续断连不能覆盖先前已确认的 WRONGTYPE；失败不返回部分结果，也不重试整批。
 
 以下为每种模式三轮共 1,500 个请求的分位数，新版使用默认 timing off；单位均为微秒，每个 key 的值为 128 B：
 
@@ -159,9 +163,9 @@ RedisProvider 对多个 key 使用流水线发送 GET，单 key 直接调用 Get
 
 另用真实 LocalFS 路径校验、内存 Provider 的固定工作集微基准排除 Redis 干扰：早期始终计时版在固定 CPU、5 次交替 2 秒测量中，`GOMAXPROCS=1/4` 的 warm 文件中位耗时增加约 7.97%/7.59%。因此耗时时钟改为显式启用，默认只保留计数。最终同一二进制 off/on 的短测没有稳定的开关差异趋势，仍不能宣称默认计数零开销；微基准的两版均为 39 allocs/op。
 
-这轮不放宽三项一致性策略，也不增加目录预取。热 LocalFS 应继续按 mount 选择关闭缓存；真实 S3/SQLFS、更多并发、HTTP/native 端到端和读写混合容量仍需各自验收。本结果属于组件基线，不表示 P5 全部完成。
+这轮不放宽三项一致性策略，也不增加目录预取。热 LocalFS 应继续按 mount 选择关闭缓存；真实 S3/SQLFS、更多并发、HTTP/native 端到端和读写混合容量仍需各自验收。本结果仅为组件实验记录，不表示 P5 全部完成。
 
-本次最终原始归档为 `cachefs-performance-result-raw.tar.gz`，SHA256：`b75bb03b850b0f0aeb926abba343cc1ed5d350849e1ffdcad46740aabb98537e`。候选 Go 源文件清单指纹为 `1f365547f084b1ca1f6ea3c2950fa8718a9eafb4caebe847912b8494c48215f4`；性能基线为 `573863d0`，其后 `edef63bc` 仅调整既有 Python 测试代码组织。归档包含各轮配置、逐请求数据、Redis INFO、PMU、环境、二进制和源码校验和；试运行和修改前的测量不在最终归档中。观测成本微基准另存 `optin-evidence.tar.gz`。
+已核实的最终原始归档位于实验服务器 `openGauss237` 的 `/tmp/ogmemory-cache-perf-20261130-PANtxX/cachefs-performance-result-raw.tar.gz`，SHA256：`b75bb03b850b0f0aeb926abba343cc1ed5d350849e1ffdcad46740aabb98537e`。这是临时留存位置，不保证长期保留，也不是团队共享制品地址。候选 Go 源文件清单指纹为 `1f365547f084b1ca1f6ea3c2950fa8718a9eafb4caebe847912b8494c48215f4`；性能对照版本为 `573863d0`，其后 `edef63bc` 仅调整既有 Python 测试代码组织。归档包含各轮配置、逐请求数据、Redis INFO、PMU、环境、二进制和源码校验和；试运行和修改前的测量不在最终归档中。观测成本微基准的 `optin-evidence.tar.gz` 尚未核实留存位置与校验和，相关数值不作为回归验收依据。待确定持久制品库后，需补齐可访问的链接及两份归档各自的校验和。
 
 ## 回归命令
 

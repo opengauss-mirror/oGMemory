@@ -202,6 +202,15 @@ func waitObservation(t *testing.T, f *FS, key string, want uint64) {
 	}
 }
 
+func waitObservationSignal(t *testing.T, f *FS, signal <-chan struct{}, description string) {
+	t.Helper()
+	select {
+	case <-signal:
+	case <-time.After(5 * time.Second):
+		t.Fatalf("waiting for %s: %+v", description, f.Stats())
+	}
+}
+
 func TestObservationContendedLocks(t *testing.T) {
 	f, _, _, _ := fixture(t)
 	enableObservationTiming(t, f)
@@ -219,7 +228,7 @@ func TestObservationContendedLocks(t *testing.T) {
 			t.Fatalf("blocked read recorded backend work or completed wait: %+v", blocked)
 		}
 	}()
-	<-done
+	waitObservationSignal(t, f, done, "contended read completion")
 	afterRead := observations(t, f)
 	if afterRead["ReadLockWaitNs"] <= before["ReadLockWaitNs"] {
 		t.Fatal("completed read wait was not recorded")
@@ -234,7 +243,7 @@ func TestObservationContendedLocks(t *testing.T) {
 			t.Fatal("blocked mutation recorded completed wait")
 		}
 	}()
-	<-done
+	waitObservationSignal(t, f, done, "contended mutation completion")
 	if observations(t, f)["MutationLockWaitNs"] <= afterRead["MutationLockWaitNs"] {
 		t.Fatal("completed mutation wait was not recorded")
 	}
@@ -252,20 +261,20 @@ func TestObservationCoalescedBackendCalls(t *testing.T) {
 			write(t, f, "/x", "data")
 			b.block, b.started = make(chan struct{}), make(chan struct{})
 			release := sync.OnceFunc(func() { close(b.block) })
-			t.Cleanup(release)
+			t.Cleanup(release) // Unblock reads before fixture cleanup closes f.
 			done := make(chan struct{}, 2)
 			for i := 0; i < 2; i++ {
 				go func() { read(t, f, "/x", "data"); done <- struct{}{} }()
 			}
-			<-b.started
+			waitObservationSignal(t, f, b.started, "backend read start")
 			waitObservation(t, f, "Coalesced", 1)
 			blocked := observations(t, f)
 			if blocked["BackendReadCalls"] != 1 || blocked["BackendReadNs"] != 0 {
 				t.Fatalf("blocked backend operation miscounted: %+v", blocked)
 			}
 			release()
-			<-done
-			<-done
+			waitObservationSignal(t, f, done, "first coalesced read completion")
+			waitObservationSignal(t, f, done, "second coalesced read completion")
 			want := uint64(1)
 			if oversized {
 				want = 2
