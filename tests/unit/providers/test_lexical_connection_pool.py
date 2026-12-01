@@ -81,3 +81,15 @@ def test_failed_acquisition_does_not_decrement_another_borrower():
     assert pool.close_all(timeout=0) is False
     pool.return_connection(borrowed)
     assert pool.close_all(timeout=0) is True
+
+
+def test_discard_releases_slot_without_reusing_connection():
+    pool = LexicalConnectionPool("host=gauss", 1, lambda _dsn: _Connection())
+    discarded = pool.get_connection()
+    pool.discard_connection(discarded)
+
+    replacement = pool.get_connection(timeout=0)
+    assert discarded.closed == 1
+    assert replacement is not discarded
+    pool.return_connection(replacement)
+    assert pool.close_all(timeout=0) is True
