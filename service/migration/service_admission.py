@@ -330,7 +330,7 @@ def install(service, admission):
             # schema or a directory before its returned methods can be guarded.
             constructing = _cached is None or getattr(service, _cached, None) is None
             with admission.backend(write=constructing, content=False):
-                return admission.guard(_original(*args, **kwargs))
+                return service._guard_storage(_original(*args, **kwargs))
         setattr(service, name, wraps(original)(factory))
     control = {
         "shutdown", "health", "build_context", "get_auth_service", "get_key_manager",
