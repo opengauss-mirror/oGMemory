@@ -20,7 +20,7 @@ import socket
 import threading
 import time
 from concurrent.futures import Future
-from contextlib import contextmanager, nullcontext
+from contextlib import contextmanager
 
 from fs.sql_adapter.dialect import SQLDialect, normalize_sql_dialect, resolve_sql_dialect
 
@@ -38,11 +38,12 @@ DEFAULT_SESSION_MUTATION_LIMIT = 8
 
 
 @contextmanager
-def sql_transaction_outcome(connection, *, write=True):
+def sql_transaction_outcome(connection, *, write=True, commit_if=None):
     """Report rollback before COMMIT separately from a failed COMMIT.
 
     The yielded callback lets batch writers commit intermediate transactions
-    using the same result tracking as the final commit.
+    using the same result tracking as the final commit. For a write-capable
+    read, commit_if can skip committing when no changes were made.
     """
     committing = False
 
@@ -54,7 +55,7 @@ def sql_transaction_outcome(connection, *, write=True):
 
     try:
         yield commit
-        if write:
+        if write and (commit_if is None or commit_if()):
             commit()
         else:
             connection.rollback()
@@ -95,20 +96,26 @@ def sql_connection_reusable(error):
 
 
 @contextmanager
-def pooled_sql_transaction(borrow, release, discard, *, write=True):
+def pooled_sql_connection(borrow, release, discard):
     from core.errors import before_persistent_write
 
     with before_persistent_write():
         connection = borrow()
     reusable = True
     try:
-        with sql_transaction_outcome(connection, write=write):
-            yield connection
+        yield connection
     except BaseException as exc:
         reusable = sql_connection_reusable(exc)
         raise
     finally:
         (release if reusable else discard)(connection)
+
+
+@contextmanager
+def pooled_sql_transaction(borrow, release, discard, *, write=True):
+    with pooled_sql_connection(borrow, release, discard) as connection:
+        with sql_transaction_outcome(connection, write=write):
+            yield connection
 
 
 def sql_connection_identity(dsn):
@@ -441,12 +448,6 @@ class PoolAdapterMixin:
     must not hang should pass an explicit ``timeout=``.
     """
 
-    _commit_scope = staticmethod(nullcontext)
-
-    def _commit(self, conn):
-        with self._commit_scope():
-            conn.commit()
-
     def _init_pool(
         self,
         pool,
@@ -493,6 +494,9 @@ class PoolAdapterMixin:
         finally:
             if (slot := getattr(self, '_semaphore', None)) is not None:
                 slot.release()
+
+    def _borrowed_connection(self):
+        return pooled_sql_connection(self._get_connection, self._return_connection, self._discard_connection)
 
     def _connection_transaction(self, *, write=True):
         return pooled_sql_transaction(self._get_connection, self._return_connection,

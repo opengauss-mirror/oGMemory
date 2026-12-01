@@ -7,7 +7,7 @@ import json
 import logging
 from datetime import UTC, datetime
 
-from fs.sql_adapter.pool import PoolAdapterMixin
+from fs.sql_adapter.pool import PoolAdapterMixin, sql_transaction_outcome
 from fs.trace_contract import TRACE_READ_METHODS, TRACE_RUNTIME_WRITES
 from skills.artifact import validate_skill_publication
 
@@ -110,8 +110,11 @@ def _event_preview(content: dict, limit: int) -> str:
 class SQLTraceEventStore(PoolAdapterMixin):
     """Store individual hook events and finalized per-turn aggregates."""
 
-    migration_runtime_writes = TRACE_RUNTIME_WRITES
-    migration_read_methods = TRACE_READ_METHODS
+    # These SQL lookups may backfill events or retire completed scheduler entries.
+    migration_runtime_writes = TRACE_RUNTIME_WRITES | {
+        'list_pending_skill_accounts', 'read_skill_trace_event_page',
+    }
+    migration_read_methods = TRACE_READ_METHODS - migration_runtime_writes
 
     def __init__(
         self,
@@ -182,8 +185,7 @@ class SQLTraceEventStore(PoolAdapterMixin):
         abstract = _event_preview(content, 200)
         overview = _event_preview(content, 500)
 
-        conn = self._get_connection()
-        try:
+        with self._connection_transaction() as conn:
             self.bind_tenant(conn, account_id)
             with conn.cursor() as cur:
                 inserted, row = self.sql_dialect.insert_trace_event(
@@ -211,12 +213,6 @@ class SQLTraceEventStore(PoolAdapterMixin):
                     row = cur.fetchone()
                 if row is None:
                     raise RuntimeError("trace event was not persisted")
-            conn.commit()
-        except Exception:
-            conn.rollback()
-            raise
-        finally:
-            self._return_connection(conn)
 
         return {
             "ok": True,
@@ -241,8 +237,7 @@ class SQLTraceEventStore(PoolAdapterMixin):
         if stop_event_index <= 0:
             raise ValueError("stop_event_index must be positive")
 
-        conn = self._get_connection()
-        try:
+        with self._connection_transaction() as conn:
             self.bind_tenant(conn, account_id)
             with conn.cursor() as cur:
                 cur.execute(
@@ -351,12 +346,6 @@ class SQLTraceEventStore(PoolAdapterMixin):
                     stop_event_index=stop_event_index,
                     write_batch_id=write_batch_id,
                 )
-            conn.commit()
-        except Exception:
-            conn.rollback()
-            raise
-        finally:
-            self._return_connection(conn)
 
         return {
             "ok": True,
@@ -380,8 +369,7 @@ class SQLTraceEventStore(PoolAdapterMixin):
     ) -> dict:
         """Idempotently make one finalized trace available to skill sedimentation."""
         candidate_id = f"ctx://{account_id}/skills/candidates/{turn_id}"
-        conn = self._get_connection()
-        try:
+        with self._connection_transaction() as conn:
             self.bind_tenant(conn, account_id)
             with conn.cursor() as cur:
                 self.sql_dialect.ensure_skill_candidate(
@@ -393,12 +381,6 @@ class SQLTraceEventStore(PoolAdapterMixin):
                     (account_id, candidate_id, trace_uri, session_id),
                 )
                 self.sql_dialect.touch_skill_work_account(cur, account_id)
-            conn.commit()
-        except Exception:
-            conn.rollback()
-            raise
-        finally:
-            self._return_connection(conn)
         return {"ok": True, "candidate_id": candidate_id}
 
     def claim_skill_candidates(
@@ -414,8 +396,7 @@ class SQLTraceEventStore(PoolAdapterMixin):
             raise ValueError("valid worker_id is required")
         if min(limit, lease_seconds) < 1:
             raise ValueError("limit and lease_seconds must be positive")
-        conn = self._get_connection()
-        try:
+        with self._connection_transaction() as conn:
             self.bind_tenant(conn, account_id)
             with conn.cursor() as cur:
                 cur.execute(
@@ -464,12 +445,6 @@ class SQLTraceEventStore(PoolAdapterMixin):
                     (account_id, limit, worker_id, lease_seconds),
                 )
                 rows = cur.fetchall()
-            conn.commit()
-        except Exception:
-            conn.rollback()
-            raise
-        finally:
-            self._return_connection(conn)
         return [
             {
                 "turn_id": row[0],
@@ -513,9 +488,8 @@ class SQLTraceEventStore(PoolAdapterMixin):
         """Read one bounded, ordered page from a candidate's finalized trace."""
         if after_ordinal < 0 or limit < 1:
             raise ValueError("after_ordinal must be non-negative and limit must be positive")
-        conn = self._get_connection()
         backfilled = False
-        try:
+        with self._borrowed_connection() as conn, sql_transaction_outcome(conn, commit_if=lambda: backfilled):
             self.bind_tenant(conn, account_id)
             with conn.cursor() as cur:
                 cur.execute(
@@ -599,15 +573,6 @@ class SQLTraceEventStore(PoolAdapterMixin):
                     (account_id, evidence_uri, after_ordinal, limit + 1),
                 )
                 rows = cur.fetchall()
-            if backfilled:
-                conn.commit()
-            else:
-                conn.rollback()
-        except Exception:
-            conn.rollback()
-            raise
-        finally:
-            self._return_connection(conn)
         visible = rows[:limit]
         events = [
             {"ordinal": int(row[1]), "event": row[0] if isinstance(row[0], dict) else {}}
@@ -629,8 +594,7 @@ class SQLTraceEventStore(PoolAdapterMixin):
         lease_seconds: int,
     ) -> bool:
         """Persist a bounded sanitized compaction cursor under the active lease."""
-        conn = self._get_connection()
-        try:
+        with self._connection_transaction() as conn:
             self.bind_tenant(conn, account_id)
             with conn.cursor() as cur:
                 cur.execute(
@@ -651,12 +615,6 @@ class SQLTraceEventStore(PoolAdapterMixin):
                     (json.dumps(checkpoint), lease_seconds, account_id, worker_id, uri),
                 )
                 updated = cur.rowcount == 1
-            conn.commit()
-        except Exception:
-            conn.rollback()
-            raise
-        finally:
-            self._return_connection(conn)
         return updated
 
     def renew_skill_leases(
@@ -672,8 +630,7 @@ class SQLTraceEventStore(PoolAdapterMixin):
             return 0
         if not worker_id or len(worker_id) > 128 or lease_seconds < 1:
             raise ValueError("valid worker_id and positive lease_seconds are required")
-        conn = self._get_connection()
-        try:
+        with self._connection_transaction() as conn:
             self.bind_tenant(conn, account_id)
             with conn.cursor() as cur:
                 cur.execute(
@@ -692,12 +649,6 @@ class SQLTraceEventStore(PoolAdapterMixin):
                     (lease_seconds, account_id, uris, worker_id),
                 )
                 changed = cur.rowcount
-            conn.commit()
-        except Exception:
-            conn.rollback()
-            raise
-        finally:
-            self._return_connection(conn)
         return int(changed)
 
     def mark_skill_assessed(
@@ -730,8 +681,7 @@ class SQLTraceEventStore(PoolAdapterMixin):
         """Reject only a turn still owned by the caller's active lease."""
         if state not in {"skipped", "held"}:
             raise ValueError("rejected candidate state must be skipped or held")
-        conn = self._get_connection()
-        try:
+        with self._connection_transaction() as conn:
             self.bind_tenant(conn, account_id)
             with conn.cursor() as cur:
                 cur.execute(
@@ -751,12 +701,6 @@ class SQLTraceEventStore(PoolAdapterMixin):
                     (state, error[:2000], account_id, uri, worker_id),
                 )
                 changed = cur.rowcount == 1
-            conn.commit()
-        except Exception:
-            conn.rollback()
-            raise
-        finally:
-            self._return_connection(conn)
         return changed
 
     def mark_skill_terminal(
@@ -774,8 +718,7 @@ class SQLTraceEventStore(PoolAdapterMixin):
             raise ValueError("invalid terminal skill state")
         if not uris:
             return 0
-        conn = self._get_connection()
-        try:
+        with self._connection_transaction() as conn:
             self.bind_tenant(conn, account_id)
             with conn.cursor() as cur:
                 if state == "consumed":
@@ -810,12 +753,6 @@ class SQLTraceEventStore(PoolAdapterMixin):
                     ),
                 )
                 changed = cur.rowcount
-            conn.commit()
-        except Exception:
-            conn.rollback()
-            raise
-        finally:
-            self._return_connection(conn)
         return int(changed)
 
     def claim_skill_evidence(
@@ -850,8 +787,8 @@ class SQLTraceEventStore(PoolAdapterMixin):
 
         lock_digest = hashlib.sha256("\0".join((account_id, agent_id)).encode()).digest()
         lock_key = int.from_bytes(lock_digest[:8], "big", signed=True)
-        conn = self._get_connection()
-        try:
+        claiming = False
+        with self._borrowed_connection() as conn, sql_transaction_outcome(conn, commit_if=lambda: claiming):
             self.bind_tenant(conn, account_id)
             with conn.cursor() as cur:
                 cur.execute(
@@ -859,7 +796,6 @@ class SQLTraceEventStore(PoolAdapterMixin):
                     (lock_key,),
                 )
                 if not bool((cur.fetchone() or (False,))[0]):
-                    conn.rollback()
                     return []
                 cur.execute(
                     """
@@ -877,7 +813,6 @@ class SQLTraceEventStore(PoolAdapterMixin):
                 )
                 staged_row = cur.fetchone()
                 if staged_row is not None and str(staged_row[0]) != capability_key:
-                    conn.rollback()
                     return []
                 # The advisory lock only serializes claim transactions.  A
                 # compilation lease outlives that transaction, so refuse to
@@ -899,7 +834,6 @@ class SQLTraceEventStore(PoolAdapterMixin):
                     (account_id, agent_id),
                 )
                 if bool((cur.fetchone() or (False,))[0]):
-                    conn.rollback()
                     return []
                 eligible = """
                     c.account_id = %s AND c.agent_id = %s
@@ -944,8 +878,8 @@ class SQLTraceEventStore(PoolAdapterMixin):
                         (account_id, agent_id, capability_key),
                     )
                     if not bool((cur.fetchone() or (False,))[0]):
-                        conn.rollback()
                         return []
+                claiming = True
                 cur.execute(
                     f"""
                     WITH ranked AS (
@@ -1005,12 +939,6 @@ class SQLTraceEventStore(PoolAdapterMixin):
                     ),
                 )
                 rows = cur.fetchall()
-            conn.commit()
-        except Exception:
-            conn.rollback()
-            raise
-        finally:
-            self._return_connection(conn)
         return [
             {
                 "uri": row[0],
@@ -1045,8 +973,7 @@ class SQLTraceEventStore(PoolAdapterMixin):
             return "assessed"
         if min(max_attempts, backoff_base_seconds, backoff_cap_seconds) < 1:
             raise ValueError("retry limits must be positive")
-        conn = self._get_connection()
-        try:
+        with self._connection_transaction() as conn:
             self.bind_tenant(conn, account_id)
             with conn.cursor() as cur:
                 cur.execute(
@@ -1121,12 +1048,6 @@ class SQLTraceEventStore(PoolAdapterMixin):
                         worker_id,
                     ),
                 )
-            conn.commit()
-        except Exception:
-            conn.rollback()
-            raise
-        finally:
-            self._return_connection(conn)
         return state
 
     def release_cancelled_skill_evidence(
@@ -1139,8 +1060,7 @@ class SQLTraceEventStore(PoolAdapterMixin):
         """Release a cancelled compile claim without consuming a retry attempt."""
         if not uris:
             return 0
-        conn = self._get_connection()
-        try:
+        with self._connection_transaction() as conn:
             self.bind_tenant(conn, account_id)
             with conn.cursor() as cur:
                 cur.execute(
@@ -1162,12 +1082,6 @@ class SQLTraceEventStore(PoolAdapterMixin):
                     (account_id, uris, worker_id),
                 )
                 changed = cur.rowcount
-            conn.commit()
-        except Exception:
-            conn.rollback()
-            raise
-        finally:
-            self._return_connection(conn)
         return int(changed)
 
     def retry_skill_candidate(
@@ -1185,8 +1099,7 @@ class SQLTraceEventStore(PoolAdapterMixin):
         """Release a candidate with separately bounded staged-write recovery."""
         if min(max_attempts, backoff_base_seconds, backoff_cap_seconds) < 1:
             raise ValueError("retry limits must be positive")
-        conn = self._get_connection()
-        try:
+        with self._connection_transaction() as conn:
             self.bind_tenant(conn, account_id)
             with conn.cursor() as cur:
                 cur.execute(
@@ -1254,12 +1167,6 @@ class SQLTraceEventStore(PoolAdapterMixin):
                         worker_id,
                     ),
                 )
-            conn.commit()
-        except Exception:
-            conn.rollback()
-            raise
-        finally:
-            self._return_connection(conn)
         return state
 
     def reset_stale_skill_publication(
@@ -1279,8 +1186,7 @@ class SQLTraceEventStore(PoolAdapterMixin):
             return "lost"
         if min(max_attempts, backoff_base_seconds, backoff_cap_seconds) < 1:
             raise ValueError("retry limits must be positive")
-        conn = self._get_connection()
-        try:
+        with self._connection_transaction() as conn:
             self.bind_tenant(conn, account_id)
             with conn.cursor() as cur:
                 cur.execute(
@@ -1332,12 +1238,6 @@ class SQLTraceEventStore(PoolAdapterMixin):
                     ),
                 )
                 changed = cur.rowcount
-            conn.commit()
-        except Exception:
-            conn.rollback()
-            raise
-        finally:
-            self._return_connection(conn)
         return state if changed == len(uris) else "lost"
 
     def release_cancelled_skill_candidate(
@@ -1348,8 +1248,7 @@ class SQLTraceEventStore(PoolAdapterMixin):
         worker_id: str,
     ) -> bool:
         """Release a cancelled assessment claim without consuming a retry attempt."""
-        conn = self._get_connection()
-        try:
+        with self._connection_transaction() as conn:
             self.bind_tenant(conn, account_id)
             with conn.cursor() as cur:
                 cur.execute(
@@ -1378,12 +1277,6 @@ class SQLTraceEventStore(PoolAdapterMixin):
                     (account_id, uri, worker_id),
                 )
                 changed = cur.rowcount == 1
-            conn.commit()
-        except Exception:
-            conn.rollback()
-            raise
-        finally:
-            self._return_connection(conn)
         return changed
 
     def list_ready_skill_capabilities(
@@ -1614,8 +1507,7 @@ class SQLTraceEventStore(PoolAdapterMixin):
             raise ValueError("valid worker_id is required")
         publication = validate_skill_publication(publication)
         capability_key = publication.get("capability_key")
-        conn = self._get_connection()
-        try:
+        with self._connection_transaction() as conn:
             self.bind_tenant(conn, account_id)
             with conn.cursor() as cur:
                 cur.execute(
@@ -1639,12 +1531,6 @@ class SQLTraceEventStore(PoolAdapterMixin):
                     (capability_key, _json_value(publication), account_id, uris, worker_id),
                 )
                 changed = cur.rowcount
-            conn.commit()
-        except Exception:
-            conn.rollback()
-            raise
-        finally:
-            self._return_connection(conn)
         return int(changed)
 
     def release_unstaged_skill_evidence(
@@ -1654,8 +1540,7 @@ class SQLTraceEventStore(PoolAdapterMixin):
 
         if not uris:
             return 0
-        conn = self._get_connection()
-        try:
+        with self._connection_transaction() as conn:
             self.bind_tenant(conn, account_id)
             with conn.cursor() as cur:
                 cur.execute(
@@ -1675,12 +1560,6 @@ class SQLTraceEventStore(PoolAdapterMixin):
                     (account_id, uris, worker_id),
                 )
                 changed = cur.rowcount
-            conn.commit()
-        except Exception:
-            conn.rollback()
-            raise
-        finally:
-            self._return_connection(conn)
         return int(changed)
 
     def list_skill_candidates(
@@ -1754,73 +1633,66 @@ class SQLTraceEventStore(PoolAdapterMixin):
         if limit < 1 or limit > 10000:
             raise ValueError("limit must be between 1 and 10000")
         pending: list[str] = []
-        conn = self._get_connection()
-        try:
+        with self._borrowed_connection() as conn:
             if account_ids is None:
-                with conn.cursor() as cur:
-                    cur.execute(
-                        "SELECT account_id FROM skill_work_accounts ORDER BY updated_at ASC LIMIT %s",
-                        (limit,),
-                    )
-                    unique_accounts = [str(row[0]) for row in cur.fetchall()]
-                conn.rollback()
+                with sql_transaction_outcome(conn, write=False):
+                    with conn.cursor() as cur:
+                        cur.execute(
+                            "SELECT account_id FROM skill_work_accounts ORDER BY updated_at ASC LIMIT %s",
+                            (limit,),
+                        )
+                        unique_accounts = [str(row[0]) for row in cur.fetchall()]
             else:
-                unique_accounts = list(dict.fromkeys(str(item) for item in account_ids if item))[
-                    :limit
-                ]
+                unique_accounts = list(dict.fromkeys(str(item) for item in account_ids if item))[:limit]
             for account_id in unique_accounts:
-                self.bind_tenant(conn, account_id)
-                with conn.cursor() as cur:
-                    cur.execute(
-                        "SELECT account_id FROM skill_work_accounts "
-                        "WHERE account_id = %s FOR UPDATE",
-                        (account_id,),
-                    )
-                    if cur.fetchone() is None:
-                        conn.rollback()
-                        continue
-                    cur.execute(
-                        """
-                        SELECT
-                            EXISTS (
-                                SELECT 1 FROM skill_candidates
-                                WHERE account_id = %s
-                                  AND next_attempt_at <= NOW()
-                                  AND (
-                                      state IN ('pending', 'assessed')
-                                      OR (
-                                          state = 'processing'
-                                          AND lease_until <= NOW()
+                owned = False
+                with sql_transaction_outcome(conn, commit_if=lambda: owned):
+                    self.bind_tenant(conn, account_id)
+                    with conn.cursor() as cur:
+                        cur.execute(
+                            "SELECT account_id FROM skill_work_accounts "
+                            "WHERE account_id = %s FOR UPDATE",
+                            (account_id,),
+                        )
+                        if cur.fetchone() is None:
+                            continue
+                        owned = True
+                        cur.execute(
+                            """
+                            SELECT
+                                EXISTS (
+                                    SELECT 1 FROM skill_candidates
+                                    WHERE account_id = %s
+                                      AND next_attempt_at <= NOW()
+                                      AND (
+                                          state IN ('pending', 'assessed')
+                                          OR (
+                                              state = 'processing'
+                                              AND lease_until <= NOW()
+                                          )
                                       )
-                                  )
-                            ),
-                            EXISTS (
-                                SELECT 1 FROM skill_candidates
-                                WHERE account_id = %s
-                                  AND state IN ('pending', 'assessed', 'processing')
+                                ),
+                                EXISTS (
+                                    SELECT 1 FROM skill_candidates
+                                    WHERE account_id = %s
+                                      AND state IN ('pending', 'assessed', 'processing')
+                                )
+                            """,
+                            (account_id, account_id),
+                        )
+                        has_work, has_nonterminal = cur.fetchone() or (False, False)
+                        if bool(has_work):
+                            pending.append(account_id)
+                        if bool(has_nonterminal):
+                            cur.execute(
+                                "UPDATE skill_work_accounts SET updated_at = NOW() WHERE account_id = %s",
+                                (account_id,),
                             )
-                        """,
-                        (account_id, account_id),
-                    )
-                    has_work, has_nonterminal = cur.fetchone() or (False, False)
-                    if bool(has_work):
-                        pending.append(account_id)
-                    if bool(has_nonterminal):
-                        cur.execute(
-                            "UPDATE skill_work_accounts SET updated_at = NOW() WHERE account_id = %s",
-                            (account_id,),
-                        )
-                    else:
-                        cur.execute(
-                            "DELETE FROM skill_work_accounts WHERE account_id = %s",
-                            (account_id,),
-                        )
-                conn.commit()
-        except Exception:
-            conn.rollback()
-            raise
-        finally:
-            self._return_connection(conn)
+                        else:
+                            cur.execute(
+                                "DELETE FROM skill_work_accounts WHERE account_id = %s",
+                                (account_id,),
+                            )
         return pending
 
     def count_skill_work_accounts(self) -> int:
@@ -1848,8 +1720,7 @@ class SQLTraceEventStore(PoolAdapterMixin):
         capability_key: str | None = None,
         assessment: dict | None = None,
     ) -> bool:
-        conn = self._get_connection()
-        try:
+        with self._connection_transaction() as conn:
             self.bind_tenant(conn, account_id)
             with conn.cursor() as cur:
                 cur.execute(
@@ -1878,12 +1749,6 @@ class SQLTraceEventStore(PoolAdapterMixin):
                     ),
                 )
                 changed = cur.rowcount == 1
-            conn.commit()
-        except Exception:
-            conn.rollback()
-            raise
-        finally:
-            self._return_connection(conn)
         return changed
 
     def _fetch_turn_events(

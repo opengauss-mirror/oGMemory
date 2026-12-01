@@ -61,12 +61,9 @@ def create_migration_blueprint(get_service):
     def http_error(exc):
         return jsonify(error=exc.description), exc.code
 
-    def public_state(state, outcome):
-        if not state:
-            return None
-        outcome = outcome or {}
-        return dict(id=state['id'], mode=state['mode'], phase=state['phase'],
-                    data_phase=outcome.get('phase'), modified=outcome.get('phase') in {'modifying', 'succeeded', 'restored'})
+    def public_state(state):
+        if state:
+            return dict(id=state['id'], mode=state['mode'], phase=state['phase'])
 
     @api.get('/status')
     def status():
@@ -76,7 +73,7 @@ def create_migration_blueprint(get_service):
         active = queue.gate.status()
         return jsonify(mode='online', storage=cfg.storage_backend,
                        vector='none' if getattr(cfg, 'agfs_retrieval_enabled', False) else cfg.vector_db_type,
-                       maintenance=public_state(active, queue.gate.outcome(active['id']) if active else None), jobs=recent)
+                       maintenance=public_state(active), jobs=recent)
 
     @api.post('/jobs')
     def submit():
@@ -106,7 +103,7 @@ def create_migration_blueprint(get_service):
         result = queue.get_after_recovery(identity)
         if result['kind'] != 'export':
             raise FileNotFoundError('export task does not exist')
-        result['maintenance'] = public_state(queue.gate.status(result['id']), None)
+        result['maintenance'] = public_state(queue.gate.status(result['id']))
         return jsonify(result)
 
     @api.get('/jobs/<identity>/download')

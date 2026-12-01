@@ -62,7 +62,6 @@ class ExecutorStore(MaintenanceStore):
             db.execute("CREATE INDEX IF NOT EXISTS failed_exports_to_clean ON migration_jobs(id) WHERE "
                        + self._export_cleanup_pending)
             db.execute("CREATE INDEX IF NOT EXISTS recent_jobs ON migration_jobs(json_extract(body,'$.created_at') DESC)")
-            db.execute("CREATE TABLE IF NOT EXISTS imports (id TEXT PRIMARY KEY, binding TEXT NOT NULL, phase TEXT NOT NULL, result TEXT)")
 
     @staticmethod
     def _decode_job(body):
@@ -172,11 +171,6 @@ class ExecutorStore(MaintenanceStore):
                 raise
         except OSError:
             logger.exception('Unable to clean failed export %s', task)
-
-    def outcome(self, task):
-        with self._connection() as db:
-            row = db.execute("SELECT * FROM imports WHERE id=?", (task,)).fetchone()
-            return dict(row) if row else None
 
     def wait_drained(self, task_id, timeout):
         try:

@@ -15,7 +15,7 @@ from session.session_manager import SessionManager
 from tests.integration.conftest import InMemoryContextFS
 
 
-def test_real_session_checkpoint_precedes_cache_discard(tmp_path, monkeypatch):
+def test_maintenance_checkpoints_and_retains_live_session(tmp_path, monkeypatch):
     store = MaintenanceStore(tmp_path / 'gate.db', 'instance')
     service = MemoryService(OgMemConfig(skill_sedimentation_enabled=False))
     lifecycle = ServiceLifecycle(service)
@@ -33,11 +33,9 @@ def test_real_session_checkpoint_precedes_cache_discard(tmp_path, monkeypatch):
         store.wait_drained('task', 0)
         durable = next(iter(fs._store.values()))
         assert json.loads(durable.content)['buffer_messages'][0]['content'] == 'accepted message'
-        with store._transaction() as db:
-            db.execute("INSERT INTO imports(id,binding,phase) VALUES(?,?,'succeeded')", ('task', '{}'))
         store.request_refresh('task')
         participant.step()
-        assert service._session_mgr is None
+        assert service._session_mgr is manager
         assert json.loads(durable.content)['buffer_messages'][0]['content'] == 'accepted message'
         store.reopen('task')
     finally:

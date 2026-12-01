@@ -276,8 +276,6 @@ def supports_native_bm25(cursor) -> bool:
 class OpenGaussLexicalIndex(DatabaseNativeLexicalIndex):
     """openGauss BM25 provider backed by the native BM25 access method."""
 
-    migration_read_methods = frozenset({'search'})
-
     _schema_dialect = OpenGaussDialect()
 
     supported_filters = DatabaseNativeLexicalIndex.supported_filters | {"agfs_leaves_only"}

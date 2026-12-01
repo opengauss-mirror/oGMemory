@@ -71,6 +71,13 @@ class LexicalAnalyzer(Protocol):
     def analyze_query(self, text: str) -> list[str]: ...
 
 
+LEXICAL_MIGRATION_READ_METHODS = frozenset({'dirty_generations', 'health', 'ready_scopes', 'search'})
+LEXICAL_MIGRATION_RUNTIME_WRITES = frozenset({
+    'abort_rebuild', 'begin_rebuild', 'delete', 'delete_scope', 'mark_all_scopes_dirty',
+    'mark_scopes_dirty', 'replace_scopes', 'upsert_many',
+})
+
+
 @runtime_checkable
 class LexicalIndex(Protocol):
     """Small capability contract shared by lexical providers."""

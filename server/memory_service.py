@@ -32,6 +32,7 @@ from core.errors import (
     AccessDeniedError,
     ExtractionIncompleteError,
     LLMTransientError,
+    MaintenanceError,
     MemoryCardFormatError,
     OperationDeadlineExceededError,
     ToolCallProtocolError,
@@ -827,6 +828,7 @@ class MemoryService:
         self._configured_tool_result_store = tool_result_store
         self._tool_result_source_attestation_key = os.urandom(32)
         self._admission = admission
+        self._restart_migration_workers = set()
         self._reset_business_resources(scene_manager=scene_manager, scene_ranker=scene_ranker, scene_source=scene_source)
         if admission is not None:
             from service.migration.service_admission import install
@@ -884,13 +886,51 @@ class MemoryService:
         self._tool_result_io_runner = None
         self._tool_result_governance = None
 
-    def _refresh_migration_resources(self, *, data_changed):
-        """Reopen business adapters lazily while preserving control-plane clients."""
+    def _pause_for_migration(self, deadline):
+        def remaining():
+            return max(0, deadline - monotonic())
+
+        workers = self._restart_migration_workers
+        if self._outbox_thread is not None:
+            workers.add('outbox')
+        if self._scene_manager is not None and self._scene_manager.running:
+            workers.add('scene')
+        if getattr(self._code_workspace_sync_service, '_scheduler', None) is not None:
+            workers.add('code_sync')
+        if not self._drain_service_resources(remaining):
+            return False
+        self._checkpoint_sessions_for_maintenance()
+        return self._close_retrieval_resources(remaining, for_migration=True) and monotonic() <= deadline
+
+    def _refresh_after_migration(self):
+        """Reopen business adapters lazily after maintenance."""
+        if self._admission.store.status() is None:
+            raise MaintenanceError('cache refresh requires active maintenance')
         self._reset_business_resources()
-        if data_changed:
-            self._session_mgr = None
-            self._extraction_retry = ExtractionRetryWorker(self)
-            self._extraction_discovery = None
+
+    def _resume_after_migration(self):
+        self._outbox_stop.clear()
+        self._extraction_retry._stop.clear()
+        if self._extraction_discovery is not None:
+            self._extraction_retry.start_discovery(self._extraction_discovery)
+        if self._cfg.tool_result_externalization_enabled:
+            self._initialize_tool_result_externalization(self._configured_tool_result_store)
+        if self._cfg.shared_spaces_enabled:
+            self._start_space_worker()
+        if self._cfg.skill_sedimentation_enabled:
+            self._start_skill_sedimentation_worker()
+        self.start_extraction_recovery()
+        workers = self._restart_migration_workers
+        if 'code_sync' in workers:
+            self._get_code_workspace_sync_service().start()
+            workers.remove('code_sync')
+        if 'scene' in workers:
+            self._ensure_scene_runtime()
+            self._scene_manager.start()
+            workers.remove('scene')
+        if 'outbox' in workers:
+            self._start_outbox_worker()
+            workers.remove('outbox')
 
     def _launch_migration_background(self, target, *, args=(), name=None):
         admission = getattr(self, "_admission", None)

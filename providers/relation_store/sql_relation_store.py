@@ -8,7 +8,6 @@ from __future__ import annotations
 
 import json
 import logging
-from contextlib import nullcontext
 
 from commit.outbox_scope import record_persisted_event
 from core.errors import AccessDeniedError
@@ -47,14 +46,12 @@ class SQLRelationStore(PoolAdapterMixin):
         dialect: str = "postgresql",
         edge_projection_profile_id: str | None = None,
         edge_projection_representation: str = "relation-target-v2",
-        *, commit_scope=nullcontext,
     ):
         if not _HAS_PSYCOPG2:
             raise ImportError(
                 "psycopg2 is required for SQLRelationStore. "
                 "Install with: pip install psycopg2-binary"
             )
-        self._commit_scope = commit_scope
         self._init_pool(pool, connection_string, pool_size, dialect)
         self._ensure_table()
         self._edge_projection_profile_id = edge_projection_profile_id
@@ -81,7 +78,7 @@ class SQLRelationStore(PoolAdapterMixin):
 
         conn = self._get_connection()
         try:
-            ensure_schema(conn, self.sql_dialect, ddl_scope=self._commit_scope)
+            ensure_schema(conn, self.sql_dialect)
         except Exception as exc:
             conn.rollback()
             raise RuntimeError(f"Failed to ensure schema: {exc}") from exc
@@ -478,9 +475,8 @@ class SQLRelationStore(PoolAdapterMixin):
             if self._edge_projection_profile_id:
                 self._ensure_accessible(edge.to_uri, ctx)
 
-        conn = self._get_connection()
         events = []
-        try:
+        with self._connection_transaction() as conn:
             self.bind_tenant(conn, ctx.account_id)
             with conn.cursor() as cur:
                 uris = {uri for edge in edges for uri in (edge.from_uri, edge.to_uri)}
@@ -502,14 +498,8 @@ class SQLRelationStore(PoolAdapterMixin):
                             events.append(event)
                     else:
                         self.sql_dialect.upsert_relation_edge(cur, params)
-            self._commit(conn)
-            for node_uri, event_id in events:
-                record_persisted_event(node_uri, event_id)
-        except Exception:
-            conn.rollback()
-            raise
-        finally:
-            self._return_connection(conn)
+        for node_uri, event_id in events:
+            record_persisted_event(node_uri, event_id)
 
     def get_one_hop(self, uri: str, ctx: RequestContext, limit: int = 3) -> list[RelationEdge]:
         self._ensure_accessible(uri, ctx)

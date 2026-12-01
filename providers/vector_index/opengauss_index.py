@@ -16,7 +16,13 @@ from core.projection_ownership import current_projection_owner
 from core.temporal import contains_time, seconds
 from core.transcript_lexical import SEARCH_FIELD, indexed_metadata, validate_transcript_request
 from fs.sql_adapter.dialect import normalize_sql_dialect
-from fs.sql_adapter.pool import PoolAdapterMixin, is_connection_alive, resolve_connection_dialect
+from fs.sql_adapter.pool import (
+    PoolAdapterMixin,
+    is_connection_alive,
+    resolve_connection_dialect,
+    sql_transaction_outcome,
+    sql_write_settled,
+)
 
 try:
     import psycopg2
@@ -330,8 +336,7 @@ class OpenGaussVectorIndex(PoolAdapterMixin, VectorIndex):
         migration rolls back both the data changes and the completion marker.
         """
         tbl = self._table_name
-        conn = self._get_connection()
-        try:
+        with self._connection_transaction() as conn:
             with conn.cursor() as cur:
                 cur.execute("""CREATE TABLE IF NOT EXISTS ogmem_vector_migrations (
                     table_name TEXT NOT NULL, migration TEXT NOT NULL,
@@ -342,7 +347,6 @@ class OpenGaussVectorIndex(PoolAdapterMixin, VectorIndex):
                 cur.execute("""SELECT 1 FROM ogmem_vector_migrations
                     WHERE table_name = %s AND migration = %s""", key)
                 if cur.fetchone() is not None:
-                    conn.commit()
                     return False
                 cur.execute(f"""
                     UPDATE {tbl} SET
@@ -380,18 +384,11 @@ class OpenGaussVectorIndex(PoolAdapterMixin, VectorIndex):
                         """, (account_id,))
                 cur.execute("""INSERT INTO ogmem_vector_migrations (table_name, migration)
                     VALUES (%s, %s)""", key)
-            conn.commit()
             return True
-        except Exception:
-            conn.rollback()
-            raise
-        finally:
-            self._return_connection(conn)
 
     def trim_duplicate_embeddings(self) -> int:
         """Compact existing metadata using the stored vector as the source."""
-        conn = self._get_connection()
-        try:
+        with self._connection_transaction() as conn:
             with conn.cursor() as cur:
                 cur.execute(f"""
                     UPDATE {self._table_name}
@@ -399,10 +396,7 @@ class OpenGaussVectorIndex(PoolAdapterMixin, VectorIndex):
                     WHERE metadata ? '_embedding' AND embedding IS NOT NULL
                 """)
                 changed = cur.rowcount
-            conn.commit()
             return changed
-        finally:
-            self._return_connection(conn)
 
     def _create_connection(self):
         """Open a connection using this module's psycopg2 reference.
@@ -488,13 +482,12 @@ class OpenGaussVectorIndex(PoolAdapterMixin, VectorIndex):
         """Add or update records in the index.
 
         Uses MERGE INTO for openGauss compatibility (ON CONFLICT not supported).
-        Per-record errors are logged and skipped to avoid poisoning the connection.
+        Confirmed failures are skipped only outside strict outbox projection.
         """
         if not records:
             return
 
-        conn = self._get_connection()
-        try:
+        with self._borrowed_connection() as conn:
             for record in records:
                 embedding = record.metadata.get("_embedding")
                 if embedding is None:
@@ -525,7 +518,7 @@ class OpenGaussVectorIndex(PoolAdapterMixin, VectorIndex):
                 before_clip = record.metadata.get("before_clip")
 
                 try:
-                    with conn.cursor() as cur:
+                    with sql_transaction_outcome(conn), conn.cursor() as cur:
                         self._lock_projection(cur, [record.id])
                         # IDs should already be account-scoped. Fail closed on
                         # a legacy/global ID collision: it must hit the unique
@@ -571,17 +564,13 @@ class OpenGaussVectorIndex(PoolAdapterMixin, VectorIndex):
                             acct, owner, record.uri, node_id, kind, space_id,
                             video_id, extractor_type, before_clip,
                         ))
-                    conn.commit()
                 except Exception as exc:
                     logger.warning(
-                        "Upsert failed for record %s (uri=%s), rolling back: %s",
+                        "Upsert failed for record %s (uri=%s), transaction failed: %s",
                         record.id, record.uri, exc,
                     )
-                    conn.rollback()
-                    if current_projection_owner() is not None:
+                    if current_projection_owner() is not None or not sql_write_settled(exc):
                         raise
-        finally:
-            self._return_connection(conn)
 
     def get_records_by_clips(self, filters: dict[str, Any], clip_ids: list[int]) -> list[IndexRecord]:
         clips = validate_clip_lookup(filters, clip_ids)
@@ -803,17 +792,13 @@ class OpenGaussVectorIndex(PoolAdapterMixin, VectorIndex):
         if not ids:
             return
 
-        conn = self._get_connection()
-        try:
+        with self._connection_transaction() as conn:
             with conn.cursor() as cur:
                 self._lock_projection(cur, ids)
                 cur.execute(
                     f"DELETE FROM {self._table_name} WHERE id = ANY(%s)",
                     (ids,)
                 )
-                conn.commit()
-        finally:
-            self._return_connection(conn)
 
     def search_by_vector(
         self,
@@ -1118,17 +1103,13 @@ class OpenGaussVectorIndex(PoolAdapterMixin, VectorIndex):
         Returns:
             Count of deleted records
         """
-        conn = self._get_connection()
-        try:
+        with self._connection_transaction() as conn:
             with conn.cursor() as cur:
                 cur.execute(
                     f"DELETE FROM {self._table_name} WHERE filters->>'account_id' = %(account_id)s",
                     {"account_id": account_id}
                 )
-                conn.commit()
                 return cur.rowcount
-        finally:
-            self._return_connection(conn)
 
     def count(self, filters: dict[str, Any] | None = None) -> int:
         """Count index records, optionally constrained by filters."""
@@ -1154,8 +1135,7 @@ class OpenGaussVectorIndex(PoolAdapterMixin, VectorIndex):
         Returns:
             Count of deleted records
         """
-        conn = self._get_connection()
-        try:
+        with self._connection_transaction() as conn:
             with conn.cursor() as cur:
                 cur.execute(
                     f"DELETE FROM {self._table_name} "
@@ -1163,10 +1143,7 @@ class OpenGaussVectorIndex(PoolAdapterMixin, VectorIndex):
                     "  AND filters->>'owner_space' = %(owner_space)s",
                     {"account_id": account_id, "owner_space": owner_space}
                 )
-                conn.commit()
                 return cur.rowcount
-        finally:
-            self._return_connection(conn)
 
     def close(self) -> None:
         """Close owned connections, leaving a shared pool to its owner."""

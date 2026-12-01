@@ -96,7 +96,7 @@ def ensure_control_plane_schema(conn, dialect: str | SQLDialect) -> None:
     conn.commit()
 
 
-def ensure_schema(conn, dialect: str | SQLDialect = "postgresql", *, ddl_scope=nullcontext) -> None:
+def ensure_schema(conn, dialect: str | SQLDialect = "postgresql") -> None:
     """Apply the canonical schema (idempotent).
 
     Cache only complete, durable initialization of a resolved server/database,
@@ -129,15 +129,14 @@ def ensure_schema(conn, dialect: str | SQLDialect = "postgresql", *, ddl_scope=n
                 ddl = adapter.prepare_schema(_SCHEMA_SQL)
                 # In a caller transaction the later commit owns the write. Idle
                 # initialization executes DDL in autocommit on this connection.
-                with ddl_scope() if idle else nullcontext():
-                    try:
-                        cur.execute(ddl)
-                    except (DuplicateObject, DuplicateTable, UniqueViolation):
-                        if not idle:
-                            raise
-                        # A transactional initializer may have committed while this
-                        # autocommit DDL waited on its newly created catalog rows.
-                        cur.execute(ddl)
+                try:
+                    cur.execute(ddl)
+                except (DuplicateObject, DuplicateTable, UniqueViolation):
+                    if not idle:
+                        raise
+                    # A transactional initializer may have committed while this
+                    # autocommit DDL waited on its newly created catalog rows.
+                    cur.execute(ddl)
             if idle and target is not None:
                 _schema_ensured.add(target)
             logger.info("Schema ensured from db_schema.sql (dialect=%s)", adapter.name)

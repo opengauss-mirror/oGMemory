@@ -16,6 +16,8 @@ from core.errors import before_persistent_write
 from fs.sql_adapter.pool import pooled_sql_transaction
 
 from core.lexical import (
+    LEXICAL_MIGRATION_READ_METHODS,
+    LEXICAL_MIGRATION_RUNTIME_WRITES,
     DEFAULT_MAX_QUERY_TERMS,
     LexicalAnalyzer,
     LexicalRecord,
@@ -94,15 +96,8 @@ class PreparedSQLLexicalRecord:
 class SQLNativeProjectionStore:
     """Persistent lifecycle and rebuild store for a native lexical engine."""
 
-    migration_runtime_writes = frozenset({
-        'abort_rebuild', 'begin_rebuild', 'delete', 'delete_scope', 'mark_all_scopes_dirty',
-        'mark_scopes_dirty', 'replace_scopes', 'upsert_many'
-    })
-
-    migration_read_methods = frozenset({
-        'health',
-        'dirty_generations', 'ready_scopes'
-    })
+    migration_runtime_writes = LEXICAL_MIGRATION_RUNTIME_WRITES
+    migration_read_methods = LEXICAL_MIGRATION_READ_METHODS
 
     supported_filters = _FILTER_COLUMNS
     _schema_version = _SCHEMA_VERSION
