@@ -8,18 +8,21 @@ import csv
 import hashlib
 import os
 import tempfile
+from contextlib import nullcontext
 from itertools import groupby
 from pathlib import Path
 
 from psycopg2 import extensions, sql
 
-from service.migration.durability import file_digest, sync_directory_and_parent
+from fs.sql_adapter.pool import sql_transaction_outcome
 from fs.sql_adapter.resource_identity import sql_resource_identity
+from service.migration.durability import file_digest, sync_directory_and_parent
 from service.migration.package import PackageError
 
 
 # Format 3 only includes rows physically owned by each selected table.
 _COPY_FORMAT = 3
+_EXPLICIT_SEQUENCE_FORMAT = 4
 
 
 def _columns_by_table(layout):
@@ -27,15 +30,18 @@ def _columns_by_table(layout):
 
 
 class SQLBackup:
-    def __init__(self, connection, schema, tables):
+    def __init__(self, connection, schema, tables, *, sequences=(), recovery_write_scope=nullcontext):
         self.conn = connection
         self.schema = schema
         self.tables = tuple(tables)
+        self.sequences = tuple(sequences)
+        self._recovery_write_scope = recovery_write_scope
         if not tables or len(set(tables)) != len(tables):
             raise ValueError("distinct owned tables are required")
 
-    def _identity(self):
-        return sql_resource_identity(self.conn, [(self.schema, table) for table in self.tables])
+    def _identity(self, *, include_sequences):
+        objects = self.tables + self.sequences if include_sequences else self.tables
+        return sql_resource_identity(self.conn, [(self.schema, name) for name in objects])
 
     def _table(self, name):
         return sql.Identifier(self.schema, name)
@@ -118,7 +124,10 @@ class SQLBackup:
             raise PackageError("SQL client encoding differs from the connection driver")
         return encoding
 
-    def _owned_sequences(self, layout):
+    def _owned_sequences(self, layout, *, include_sequences):
+        if include_sequences:
+            for name in self.sequences:
+                yield None, None, self._table(name).as_string(self.conn)
         with self.conn.cursor() as cur:
             for table in layout:
                 name = table["table"]
@@ -142,7 +151,7 @@ class SQLBackup:
     def capture(self, destination):
         destination = Path(destination)
         destination.mkdir(mode=0o700)
-        resource = self._identity()
+        resource = self._identity(include_sequences=True)
         layout = self._layout()
         ordered = self._order(layout)
         columns = _columns_by_table(layout)
@@ -158,7 +167,7 @@ class SQLBackup:
                     os.fsync(stream.fileno())
                 files[name] = {"file": filename, "sha256": file_digest(destination / filename)}
             with self.conn.cursor() as cur:
-                for name, column, sequence in self._owned_sequences(layout):
+                for name, column, sequence in self._owned_sequences(layout, include_sequences=True):
                     value, called = self._sequence_state(cur, sequence)
                     sequences.append({"table": name, "column": column, "sequence": sequence,
                                       "value": value, "called": called})
@@ -169,7 +178,7 @@ class SQLBackup:
         sync_directory_and_parent(destination)
         manifest = {"resource": resource, "schema": self.schema, "layout": layout,
                     "order": ordered, "files": files, "sequences": sequences,
-                    "copy_format": _COPY_FORMAT, "client_encoding": encoding}
+                    "copy_format": _EXPLICIT_SEQUENCE_FORMAT if self.sequences else _COPY_FORMAT, "client_encoding": encoding}
         self.verify_live(destination, manifest)
         return manifest
 
@@ -180,11 +189,14 @@ class SQLBackup:
             self.conn.rollback()
 
     def _validate(self, destination, manifest):
-        if manifest.get("copy_format") != _COPY_FORMAT:
+        # Older recovery points captured table-owned sequences only. Their lexical
+        # generation sequence remains monotonic when restoring those points.
+        include_sequences = manifest.get("copy_format") == _EXPLICIT_SEQUENCE_FORMAT
+        if (include_sequences and not self.sequences) or (not include_sequences and manifest.get("copy_format") != _COPY_FORMAT):
             raise PackageError("unsupported SQL backup COPY format")
         if self._client_encoding() != manifest.get("client_encoding"):
             raise PackageError("SQL client encoding differs from backup")
-        if self._identity() != manifest["resource"] or manifest["schema"] != self.schema or self._layout() != manifest["layout"]:
+        if self._identity(include_sequences=include_sequences) != manifest["resource"] or manifest["schema"] != self.schema or self._layout() != manifest["layout"]:
             raise PackageError("SQL recovery target or table layout differs from backup")
         if self._order(manifest["layout"]) != manifest["order"] or set(manifest["files"]) != set(self.tables):
             raise PackageError("SQL recovery table scope differs from backup")
@@ -192,7 +204,7 @@ class SQLBackup:
             entry = manifest["files"][name]
             if entry["file"] != f"table-{number}.csv" or file_digest(Path(destination) / entry["file"]) != entry["sha256"]:
                 raise PackageError("SQL backup checksum mismatch")
-        expected = set(self._owned_sequences(manifest["layout"]))
+        expected = set(self._owned_sequences(manifest["layout"], include_sequences=include_sequences))
         found = set()
         for entry in manifest["sequences"]:
             key = (entry["table"], entry["column"], entry["sequence"])
@@ -238,7 +250,7 @@ class SQLBackup:
         return self._restore_prevalidated(destination, manifest)
 
     def _restore_prevalidated(self, destination, manifest):
-        try:
+        with self._recovery_write_scope(), sql_transaction_outcome(self.conn):
             columns = _columns_by_table(manifest["layout"])
             triggers = [
                 (self._table(table["table"]), sql.Identifier(trigger))
@@ -259,11 +271,7 @@ class SQLBackup:
                     cur.execute("SELECT setval(%s::regclass,%s,%s)", (entry["sequence"], entry["value"], entry["called"]))
                 for table, trigger in triggers:
                     cur.execute(sql.SQL('ALTER TABLE {} ENABLE TRIGGER {}').format(table, trigger))
-            self.conn.commit()
-            self._verify_live(manifest)
-        except BaseException:
-            self.conn.rollback()
-            raise
+        self._verify_live(manifest)
 
     def verify_live(self, destination, manifest):
         self.validate(destination, manifest)

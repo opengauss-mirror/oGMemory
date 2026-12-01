@@ -1,0 +1,276 @@
+"""SQL-specific migration constraints and relation mirror write cost."""
+
+from contextlib import contextmanager
+from unittest.mock import MagicMock
+
+import pytest
+from tests.migration_support import write_described_package as write_package
+
+from service.migration.package import PackageError
+from service.migration.storage import SQLStorage
+from tests.unit.service.migration.test_engine import Files, archive, node, service
+
+
+def sql_target():
+    target = service(Files())
+    target.cfg.storage_backend = 'sql'
+    adapter = SQLStorage.__new__(SQLStorage)
+    adapter.conn = MagicMock()
+    adapter.check = lambda **kwargs: None
+    adapter.records = lambda kind: iter(())
+    adapter.description = lambda: {
+        'backend': 'sql', 'database_type': 'postgresql', 'database_version': '16',
+    }
+
+    @contextmanager
+    def factory(cfg):
+        yield adapter
+
+    target.adapter_factory = factory
+    return target, adapter
+
+
+def package(tmp_path, field, value, backend="sql"):
+    r, a = node(), archive()
+    edge = dict(from_uri=r['uri'], to_uri=r['uri'], relation_type='related_to',
+                reason='reason', weight=1.0)
+    if field == 'text':
+        r['content'] = value
+    elif field == 'metadata_value':
+        r['metadata']['nested'] = [{'value': value}]
+    elif field == 'metadata_key':
+        r['metadata']['nested'] = [{value: 'value'}]
+    elif field == 'message':
+        a['messages'] = [{'content': value}]
+    elif field == 'archive_metadata':
+        a['metadata']['nested'] = [{'value': value}]
+    else:
+        edge['reason'] = value
+    path = tmp_path / 'source.tar.gz'
+    write_package(path, {'nodes': [r], 'archives': [a], 'relations': [edge]},
+                  source_backend=backend, source_version='test')
+    return path
+
+
+@pytest.mark.parametrize('field', ['text', 'metadata_value', 'metadata_key', 'message',
+                                   'archive_metadata', 'reason'])
+def test_sql_nul_rejected_before_any_write(tmp_path, field):
+    path = package(tmp_path, field, 'a\x00b')
+    target, adapter = sql_target()
+    for operation in (target.preview, target.import_package):
+        with pytest.raises(PackageError, match='SQL target cannot store NUL'):
+            operation(path)
+        adapter.conn.cursor.assert_not_called()
+        adapter.conn.commit.assert_not_called()
+
+
+@pytest.mark.parametrize('field', ['text', 'metadata_value', 'metadata_key', 'message',
+                                   'archive_metadata', 'reason'])
+def test_sql_accepts_literal_escape(tmp_path, field):
+    path = package(tmp_path, field, r'a\u0000b')
+    target, _ = sql_target()
+    target.preview(path)
+
+
+@pytest.mark.parametrize("field", ["content", "overview"])
+def test_vector_free_preview_rejects_nul_in_sql_lexical_projection(tmp_path, field):
+    target = service(Files())
+    target.cfg.agfs_retrieval_enabled = True
+    target.cfg.retrieval_lexical_provider = "opengauss_native"
+    record = node()
+    record[field] = "visible\x00text"
+    path = tmp_path / "lexical.tar.gz"
+    write_package(path, {"nodes": [record], "archives": [], "relations": []},
+                  source_backend="agfs", source_version="test", vector_backend="none")
+    for operation in (target.preview, target.import_package):
+        with pytest.raises(PackageError, match="SQL lexical projection: SQL target cannot store NUL"):
+            operation(path)
+
+
+def test_agfs_preserves_nul_archive(tmp_path):
+    path = package(tmp_path, 'message', 'a\x00b', backend='agfs')
+    target = service(Files())
+    target.preview(path)
+    assert target.import_package(path)['data']['archives']['count'] == 1
+
+
+def test_relation_mirrors_once_per_source_across_commits():
+    sql = SQLStorage.__new__(SQLStorage)
+    sql.conn = MagicMock()
+    cursor = sql.conn.cursor.return_value.__enter__.return_value
+    tenant = None
+    mirrors = {}
+    inserts = []
+
+    def commit():
+        nonlocal tenant
+        tenant = None
+
+    def execute(query, params):
+        nonlocal tenant
+        if query.startswith('SELECT set_config'):
+            tenant = params[0]
+        elif query.startswith('INSERT'):
+            assert params[-1] == tenant
+            inserts.append(params)
+        else:
+            assert query == 'UPDATE context_nodes SET relations=%s::jsonb WHERE uri=%s AND account_id=%s'
+            payload, uri, account = params
+            assert tenant == account
+            assert uri not in mirrors
+            mirrors[uri] = payload.adapted
+
+    sql.conn.commit.side_effect = commit
+    cursor.execute.side_effect = execute
+    records = []
+    for account, name, count in [('a', 'first', 256), ('a', 'second', 257), ('b', 'third', 1000)]:
+        uri = f'ctx://{account}/users/u/memories/preferences/{name}'
+        records.extend(dict(from_uri=uri, to_uri=uri, relation_type=f'rel{i:04}',
+                            reason='reason', weight=1.0) for i in range(count))
+    sql.restore('relations', iter(records))
+    assert len(inserts) == len(records)
+    assert list(mirrors.values()) == [records[:256], records[256:513], records[513:]]
+    assert sql.conn.commit.call_count == len(records) // 256 + 1
+
+
+@pytest.mark.parametrize('payload', ['text', 'filters', 'metadata', 'model', 'archived',
+                                   'disabled', 'unprojected', 'archive'])
+def test_agfs_sql_vector_checks_only_projected_strings(tmp_path, payload):
+    from types import SimpleNamespace
+
+    from providers.vector_index.opengauss_index import OpenGaussVectorIndex
+    from service.migration.rebuild import Rebuilder
+    from tests.unit.service.migration.test_engine import Indexes
+
+    row, archived = node(), archive()
+    value = 'before\x00after'
+    if payload in {'text', 'archived', 'disabled'}:
+        row['content'] = value
+    if payload == 'filters':
+        row['category'] = value
+    if payload == 'metadata':
+        row['metadata']['who'] = value
+    if payload == 'archived':
+        row['status'] = 'ARCHIVED'
+    if payload == 'disabled':
+        row['metadata']['indexing_disabled'] = True
+    if payload == 'unprojected':
+        row['metadata']['custom'] = value
+    if payload == 'archive':
+        archived['messages'] = [{'content': value}]
+    path = tmp_path / 'source.tar.gz'
+    write_package(path, {'nodes': [row], 'archives': [archived], 'relations': []},
+                  source_backend='agfs', source_version='test')
+
+    class CheckedIndexes(Indexes):
+        validate_records = Rebuilder.validate_records
+        _records = Rebuilder._records
+
+        def __init__(self, cfg):
+            super().__init__(cfg)
+            self.vector = OpenGaussVectorIndex.__new__(OpenGaussVectorIndex)
+            self.vector.count = lambda: 0
+            self.vector.check_migration_target = lambda **kw: None
+            self.embedder = SimpleNamespace(model=value if payload == 'model' else 'mock')
+            self.provider = SimpleNamespace(embedding_dimension=8)
+
+    files = Files()
+    target = service(files)
+    target.index_factory = CheckedIndexes
+    for operation in (target.preview, target.import_package):
+        if payload in {'text', 'filters', 'metadata', 'model'}:
+            with pytest.raises(PackageError, match='SQL target cannot store NUL'):
+                operation(path)
+            assert not files.files and not files.directories
+        else:
+            operation(path)
+
+
+@pytest.mark.parametrize("operation", ["restore", "merge_nodes", "replace_relations", "backup"])
+@pytest.mark.parametrize("failure_stage", ["before_commit", "rejected_commit", "unknown_commit"])
+def test_sql_mutations_keep_only_unconfirmed_write_permits(tmp_path, operation, failure_stage):
+    from psycopg2 import Error
+
+    from service.migration.executor import ExecutorStore
+    from fs.sql_adapter.pool import sql_write_settled
+    from service.migration.instance import InstanceMigration
+    from service.migration.sql_backup import SQLBackup
+
+    class RejectedCommit(Error):
+        pgcode = "23505"
+
+    conn = MagicMock()
+    cursor = conn.cursor.return_value.__enter__.return_value
+    cursor.rowcount = 0  # Exercise the merge-to-insert path.
+    if failure_stage == "before_commit":
+        failure = RuntimeError("statement failed")
+        cursor.execute.side_effect = failure
+    elif failure_stage == "rejected_commit":
+        failure = RejectedCommit("constraint failed at commit")
+        conn.commit.side_effect = failure
+    else:
+        failure = TimeoutError("commit response lost")
+        conn.commit.side_effect = failure
+
+    gate = ExecutorStore(tmp_path / "gate.sqlite", "instance")
+    gate.enter("task", mode="import")
+    gate.start_import("task", "binding")
+    gate.set_outcome("task", "modifying")
+    migration = InstanceMigration.__new__(InstanceMigration)
+    migration.gate = gate
+    adapter = SQLStorage.__new__(SQLStorage)
+    adapter.conn = conn
+    migration._track(adapter, ("merge_nodes", "restore", "replace_relations"), "task",
+                     component="sql-content", settled=sql_write_settled)
+    record = node()
+    with pytest.raises(type(failure)) as caught:
+        if operation == "backup":
+            scope = lambda: gate.mutation("task", component="sql-restore:content", settled=sql_write_settled)
+            backup = SQLBackup(conn, "public", ["context_nodes"], recovery_write_scope=scope)
+            backup._restore_prevalidated(tmp_path, {"layout": [], "order": [], "sequences": []})
+        elif operation == "restore":
+            adapter.restore("nodes", [record])
+        elif operation == "merge_nodes":
+            adapter.merge_nodes([record])
+        else:
+            adapter.replace_relations([dict(from_uri=record["uri"], to_uri=record["uri"],
+                                            relation_type="related_to", reason="", weight=1.0)])
+    assert caught.value is failure
+    assert getattr(failure, "sql_rollback_confirmed", False) is (failure_stage == "before_commit")
+    assert getattr(failure, "sql_commit_failed", False) is (failure_stage != "before_commit")
+    conn.rollback.assert_called_once()
+
+    if failure_stage == "unknown_commit":
+        label = "SQL content recovery" if operation == "backup" else f"SQL content {operation}"
+        with pytest.raises(TimeoutError) as diagnostic:
+            gate.wait_drained("task", 0)
+        assert str(diagnostic.value) == f"{label} has no completion acknowledgement"
+        with gate._connection() as db:
+            assert db.execute("SELECT COUNT(*) FROM operations").fetchone()[0] == 1
+        assert gate.status("task")["phase"] == "drain"
+    else:
+        gate.wait_drained("task", 0)
+
+
+def test_lexical_rebuild_connection_failure_does_not_fence_recovery(tmp_path):
+    from unittest.mock import Mock
+
+    from fs.sql_adapter.pool import sql_write_settled
+    from providers.lexical_index.sql_index import SQLNativeProjectionStore
+    from service.migration.executor import ExecutorStore
+    from service.migration.instance import InstanceMigration
+
+    gate = ExecutorStore(tmp_path / "gate.db", "instance")
+    gate.enter("import", mode="import")
+    gate.start_import("import", "binding")
+    gate.set_outcome("import", "modifying")
+    migration = InstanceMigration.__new__(InstanceMigration)
+    migration.gate = gate
+    lexical = SQLNativeProjectionStore.__new__(SQLNativeProjectionStore)
+    lexical._closed = lexical._closing = False
+    lexical._shared_pool = Mock(get_connection=Mock(side_effect=ConnectionError("unavailable")))
+    migration._track(lexical, ("begin_rebuild",), "import", component="lexical", settled=sql_write_settled)
+
+    with pytest.raises(ConnectionError, match="unavailable"):
+        lexical.begin_rebuild()
+    gate.wait_drained("import", 0)

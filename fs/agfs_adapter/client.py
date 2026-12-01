@@ -6,7 +6,7 @@ import math
 import os
 import posixpath
 import threading
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
 from pathlib import Path
 
@@ -30,23 +30,37 @@ _registration = ContextVar("agfs_registration", default=None)
 _REGISTRATION_HEADER = "X-AGFS-Registration"
 
 
-def write_recovery_file(client, path, data):
-    """Write one recovery file without retrying a consumed HTTP stream."""
+def write_recovery_file(client, path, data, *, write_scope=nullcontext):
+    """Track each submitted recovery request, leaving local preparation outside the permit."""
     write_stream = getattr(client, "write_stream", None)
     if callable(write_stream):
         from io import BytesIO
-        write_stream(path, BytesIO(data) if isinstance(data, bytes) else data)
+        stream = BytesIO(data) if isinstance(data, bytes) else data
+        if write_scope is nullcontext:
+            write_stream(path, stream)
+        elif isinstance(client, NativeAGFSClient):
+            write_stream(path, stream, write_scope=write_scope)
+        else:
+            # A third-party stream can issue multiple requests or retry internally.
+            with write_scope():
+                try:
+                    write_stream(path, stream)
+                except Exception as exc:
+                    raise RuntimeError("AGFS stream completion is unconfirmed") from exc
         return
     timeout = float(client.timeout)
     if not math.isfinite(timeout) or timeout <= 0:
         raise AGFSClientError("AGFS recovery requires a finite RPC timeout")
-    response = client.session.put(
-        f"{client.api_base}/files", params={"path": path}, data=data, timeout=timeout,
-    )
+    response = None
     try:
-        response.raise_for_status()
+        with write_scope():
+            response = client.session.put(
+                f"{client.api_base}/files", params={"path": path}, data=data, timeout=timeout,
+            )
+            response.raise_for_status()
     finally:
-        response.close()
+        if response is not None:
+            response.close()
 
 
 def enable_registration_fence(client):
@@ -349,7 +363,7 @@ class NativeAGFSClient:
     def write(self, path, data):
         return self._file_op("Write", path, data, len(data))["message"]
 
-    def write_stream(self, path, stream):
+    def write_stream(self, path, stream, *, write_scope=nullcontext):
         """Restore a file through the C ABI with bounded transfer buffers."""
         write = getattr(self.lib, "AGFS_WriteChunk", None)
         if write is None:
@@ -369,9 +383,10 @@ class NativeAGFSClient:
                 if not isinstance(chunk, bytes):
                     raise TypeError("AGFS recovery requires a binary stream")
                 length = len(chunk)
-                value = self._json("WriteChunk", encoded_path, chunk, length, offset, int(offset == 0))
-                if value.get('bytes_written') != length:
-                    raise AGFSClientError('incomplete AGFS recovery write')
+                with write_scope():
+                    value = self._json("WriteChunk", encoded_path, chunk, length, offset, int(offset == 0))
+                    if value.get('bytes_written') != length:
+                        raise AGFSClientError('incomplete AGFS recovery write')
                 offset += length
                 if not chunk:
                     break

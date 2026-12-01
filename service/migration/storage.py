@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import re
 from collections.abc import Iterable, Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from itertools import groupby
 from typing import Protocol
 
@@ -222,7 +222,37 @@ class SQLStorage:
                     yield _stored_edge(edge)
         self._finish_read()
 
-    def restore(self, kind, records):
+    def merge_nodes(self, records):
+        """Apply planned changes under exclusive maintenance; preserve runtime metadata."""
+        from psycopg2.extras import Json
+
+        with sql_transaction_outcome(self.conn) as commit:
+            columns = [key for key in NODE_FIELDS if key not in {'uri', 'account_id'}]
+            for record in records:
+                with self.conn.cursor() as cur:
+                    cur.execute("SELECT set_config('app.account_id', %s, true)", (record['account_id'],))
+                    assignments = ','.join(
+                        'metadata=metadata || %s::jsonb' if key == 'metadata' else f'{key}=%s'
+                        for key in columns)
+                    values = [Json(record[key]) if key == 'metadata' else record[key] for key in columns]
+                    cur.execute(f'UPDATE context_nodes SET {assignments} WHERE uri=%s AND account_id=%s',
+                                [*values, record['uri'], record['account_id']])
+                    updated = cur.rowcount
+                if not updated:
+                    self._restore('nodes', [record], commit=commit)
+                    commit()
+
+    def replace_relations(self, records):
+        # The merge plan is the union of existing and imported edges. Existing
+        # physical rows also own projections and must survive the mirror update.
+        with sql_transaction_outcome(self.conn) as commit:
+            self._restore("relations", records, commit=commit, preserve_existing_edges=True)
+
+    def restore(self, kind, records, *, preserve_existing_edges=False):
+        with sql_transaction_outcome(self.conn) as commit:
+            self._restore(kind, records, commit=commit, preserve_existing_edges=preserve_existing_edges)
+
+    def _restore(self, kind, records, *, commit, preserve_existing_edges=False):
         from psycopg2.extras import Json
 
         columns = {"nodes": NODE_FIELDS, "archives": ARCHIVE_FIELDS, "relations": EDGE_FIELDS}[kind]
@@ -233,15 +263,13 @@ class SQLStorage:
         }[kind]
         if kind == "relations":
             columns = (*columns, "account_id")
-        parameters = ','.join(['%s'] * len(columns))
-        insert = f"INSERT INTO {table} ({','.join(columns)}) VALUES ({parameters})"
         # Inventory orders relations by source URI; build each mirror only once.
         groups = (
             groupby(records, key=lambda r: r["from_uri"])
             if kind == "relations" else ((None, records),)
         )
         n = 0
-        with sql_transaction_outcome(self.conn) as commit, self.conn.cursor() as cur:
+        with self.conn.cursor() as cur:
             for source, group in groups:
                 edges = []
                 for record in group:
@@ -251,7 +279,16 @@ class SQLStorage:
                         edges.append(record)
                     cur.execute("SELECT set_config('app.account_id', %s, true)", (r["account_id"],))
                     values = [Json(r[k]) if k in {"metadata", "messages"} else r[k] for k in columns]
-                    cur.execute(insert, values)
+                    parameters = ','.join(['%s'] * len(columns))
+                    insert = f"INSERT INTO {table} ({','.join(columns)})"
+                    if preserve_existing_edges:
+                        cur.execute(
+                            f"{insert} SELECT {parameters} WHERE NOT EXISTS (SELECT 1 FROM relation_edges "
+                            "WHERE account_id=%s AND from_uri=%s AND to_uri=%s AND relation_type=%s)",
+                            [*values, r["account_id"], source, r["to_uri"], r["relation_type"]],
+                        )
+                    else:
+                        cur.execute(f"{insert} VALUES ({parameters})", values)
                     n += 1
                     if n % 256 == 0:
                         commit()
@@ -270,11 +307,12 @@ class AGFSStorage:
     FILES = {"content.md", ".abstract.md", ".overview.md", ".meta.json", ".relations.json"}
     RUNTIME_DIRS = {".outbox-done", LEXICAL_OUTBOX_DIR, "_system", ".trace"}
 
-    def __init__(self, cfg, client=None):
+    def __init__(self, cfg, client=None, *, write_scope=None):
         from fs.agfs_adapter.client import create_agfs_client
 
         self.cfg = cfg
         from pyagfs import AGFSClient
+        from pyagfs.client import AGFSClient as HTTPClient
 
         self._owns_client = client is None
         from service.migration.snapshot import source_snapshot_reader_path
@@ -285,6 +323,8 @@ class AGFSStorage:
             client = AGFSSnapshotReader(cfg, reader_path)
         self.client = client if client is not None else create_agfs_client(cfg, http_client_class=AGFSClient)
         self.prefix = cfg.agfs_mount_prefix.rstrip("/")
+        self._write_scope = write_scope or nullcontext
+        self._write_options = {"max_retries": 0} if write_scope and isinstance(self.client, HTTPClient) else {}
 
     def description(self):
         return {"backend": self.backend, "database_type": None, "database_version": None}
@@ -569,6 +609,10 @@ class AGFSStorage:
                             raise PackageError("relation source differs from owning node")
                         yield _stored_edge(edge)
 
+    def _write(self, path, data):
+        with self._write_scope():
+            self.client.write(path, data, **self._write_options)
+
     def _mkdir(self, path):
         current = ""
         for part in path.strip("/").split("/"):
@@ -581,7 +625,33 @@ class AGFSStorage:
 
                 if not _is_not_found_error(exc):
                     raise
-            self.client.mkdir(current)
+            with self._write_scope():
+                self.client.mkdir(current)
+
+    def merge_nodes(self, records):
+        from fs.agfs_adapter.agfs_context_fs import uri_to_path
+
+        for record in records:
+            path = self.prefix + uri_to_path(record['uri'])
+            names = {entry['name'] for entry in self._ls(path)}
+            if '.meta.json' not in names:
+                self.restore('nodes', [record])
+                continue
+            old = json.loads(self._read(path + '.meta.json'))
+            meta = {**old, **record['metadata'],
+                    **{key: record[key] for key in MIRRORS if key in record and key != 'account_id'}}
+            for name, text in [('content.md', record['content']), ('.abstract.md', record['abstract']),
+                               ('.overview.md', record['overview']),
+                               ('.meta.json', json.dumps(meta, ensure_ascii=False))]:
+                self._write(path + name, text.encode('utf-8'))
+
+    def replace_relations(self, records):
+        from fs.agfs_adapter.agfs_context_fs import uri_to_path
+
+        for source, group in groupby(records, key=lambda record: record['from_uri']):
+            path = self.prefix + uri_to_path(source) + '.relations.json'
+            # The plan supplies the complete edge set for each affected source.
+            self._write(path, json.dumps(list(group), ensure_ascii=False).encode('utf-8'))
 
     def restore(self, kind, records):
         from fs.agfs_adapter.agfs_context_fs import uri_to_path
@@ -592,7 +662,7 @@ class AGFSStorage:
                 path = self.prefix + uri_to_path(source_uri) + ".relations.json"
                 edges = json.loads(self._read(path))
                 edges.extend(group)
-                self.client.write(path, json.dumps(edges, ensure_ascii=False).encode())
+                self._write(path, json.dumps(edges, ensure_ascii=False).encode())
             return
         for r in records:
             if kind == "archives":
@@ -607,17 +677,17 @@ class AGFSStorage:
                 (".relations.json", "[]"),
                 (".meta.json", json.dumps(meta, ensure_ascii=False)),
             ]:
-                self.client.write(path + name, value.encode("utf-8"))
+                self._write(path + name, value.encode("utf-8"))
 
 
 @contextmanager
-def storage(cfg):
+def storage(cfg, *, agfs_write_scope=None):
     if getattr(cfg, 'shared_spaces_enabled', False):
         raise PackageError('shared-space migration is not supported')
     elif cfg.storage_backend == "sql":
         adapter = SQLStorage(cfg)
     elif cfg.storage_backend == "agfs":
-        adapter = AGFSStorage(cfg)
+        adapter = AGFSStorage(cfg, write_scope=agfs_write_scope)
     else:
         raise PackageError("unsupported storage.backend")
     try:

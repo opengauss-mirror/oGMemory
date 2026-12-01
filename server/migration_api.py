@@ -1,4 +1,6 @@
 """ROOT-only migration routes on the normal Memory Viewer server."""
+from uuid import UUID
+
 from flask import Blueprint, current_app, jsonify, request, send_file
 from werkzeug.exceptions import (
     BadRequest,
@@ -6,10 +8,11 @@ from werkzeug.exceptions import (
     RequestEntityTooLarge,
     UnsupportedMediaType,
 )
+from werkzeug.wsgi import get_input_stream
 
 from server.auth import AuthenticationError, AuthService, matches_root_key
 from service.migration.instance import InstanceMigration
-from service.migration.jobs import InstanceJobs
+from service.migration.jobs import MAX_UPLOAD_BYTES, InstanceJobs
 from service.migration.maintenance import MaintenanceError
 from service.migration.package import PackageError
 
@@ -61,9 +64,15 @@ def create_migration_blueprint(get_service):
     def http_error(exc):
         return jsonify(error=exc.description), exc.code
 
-    def public_state(state):
-        if state:
-            return dict(id=state['id'], mode=state['mode'], phase=state['phase'])
+    def public_state(gate, state):
+        if state is None:
+            return None
+        public = dict(id=state['id'], mode=state['mode'], phase=state['phase'])
+        if state['mode'] == 'import':
+            outcome = gate.outcome(state['id'])
+            data_phase = outcome['phase'] if outcome else None
+            public.update(data_phase=data_phase, modified=data_phase in {'modifying', 'succeeded', 'restored'})
+        return public
 
     @api.get('/status')
     def status():
@@ -73,7 +82,14 @@ def create_migration_blueprint(get_service):
         active = queue.gate.status()
         return jsonify(mode='online', storage=cfg.storage_backend,
                        vector='none' if getattr(cfg, 'agfs_retrieval_enabled', False) else cfg.vector_db_type,
-                       maintenance=public_state(active), jobs=recent)
+                       maintenance=public_state(queue.gate, active), jobs=recent)
+
+    @api.post('/uploads')
+    def upload():
+        if request.mimetype != 'application/octet-stream':
+            raise PackageError('请上传迁移包文件。')
+        stream = get_input_stream(request.environ, max_content_length=MAX_UPLOAD_BYTES)
+        return jsonify(jobs().upload(stream)), 201
 
     @api.post('/jobs')
     def submit():
@@ -88,22 +104,44 @@ def create_migration_blueprint(get_service):
             raise BadRequest('invalid migration control JSON') from exc
         if not isinstance(body, dict):
             raise PackageError('invalid migration request')
-        if body.get('kind') != 'export':
-            raise PackageError('当前在线接口仅支持导出。')
-        identity = body.get('request_id')
-        if not isinstance(identity, str):
-            raise PackageError('request_id must be a UUID string')
+        kind = body.get('kind')
+        if not isinstance(kind, str) or kind not in {'export', 'preflight', 'import', 'recover'}:
+            raise PackageError('unknown migration operation')
+        required = ['request_id']
+        if kind in {'preflight', 'import'}:
+            required.append('artifact_id')
+        if kind == 'import':
+            required.append('preflight_id')
+        if kind == 'recover':
+            required.append('recover_task')
+        for field in required:
+            if not isinstance(body.get(field), str):
+                raise PackageError(f'{field} must be a UUID string')
+            body[field] = str(UUID(body[field]))
+        queue = jobs()
+        expected_sha256 = None
+        if kind == 'import':
+            if body.get('maintenance_confirmed') is not True:
+                raise PackageError('请确认暂停目标业务并导入。')
+            preview = queue.get(body.get('preflight_id', ''))
+            if (preview['kind'] != 'preflight' or preview['status'] != 'succeeded'
+                    or preview['artifact_id'] != body.get('artifact_id')):
+                raise PackageError('请先对选中的迁移包完成预检。')
+            expected_sha256 = preview.get('result', {}).get('archive_sha256')
+            if not expected_sha256:
+                raise PackageError('请重新预检以确认迁移包摘要。')
         headers = dict(request.headers)
-        job = jobs().submit_export(identity=identity, authorize=lambda: authorize(headers))
+        job = queue.submit(kind, identity=body.get('request_id', ''), artifact=body.get('artifact_id'),
+                           recover_task=body.get('recover_task'), expected_sha256=expected_sha256,
+                           authorize=lambda: authorize(headers))
         return jsonify(job_id=job['id']), 202
 
     @api.get('/jobs/<identity>')
     def job(identity):
         queue = jobs()
         result = queue.get_after_recovery(identity)
-        if result['kind'] != 'export':
-            raise FileNotFoundError('export task does not exist')
-        result['maintenance'] = public_state(queue.gate.status(result['id']))
+        task = result.get('recover_task') or result['id']
+        result['maintenance'] = public_state(queue.gate, queue.gate.status(task))
         return jsonify(result)
 
     @api.get('/jobs/<identity>/download')

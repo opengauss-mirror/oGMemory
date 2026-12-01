@@ -3,7 +3,7 @@ import json
 import math
 import os
 import sqlite3
-from contextlib import closing, contextmanager
+from contextlib import closing, contextmanager, nullcontext
 from dataclasses import asdict
 from pathlib import Path
 
@@ -38,9 +38,9 @@ def _equivalent(stored, record):
 class VectorBackup:
     """Select the backup implementation once for the maintained vector target."""
 
-    def __init__(self, index: VectorRecoveryIndex):
+    def __init__(self, index: VectorRecoveryIndex, *, sql_recovery_write_scope=nullcontext):
         if callable(getattr(index, "recovery_table", None)):
-            self._adapter = _SQLVectorBackup(index)
+            self._adapter = _SQLVectorBackup(index, sql_recovery_write_scope)
         elif callable(getattr(index, "iter_backup_records", None)):
             self._adapter = _ChromaBackup(index)
         else:
@@ -64,15 +64,16 @@ class VectorBackup:
 
 
 class _SQLVectorBackup:
-    def __init__(self, index):
+    def __init__(self, index, recovery_write_scope):
         self.index = index
+        self._recovery_write_scope = recovery_write_scope
 
     @contextmanager
     def _table(self):
         from service.migration.sql_backup import SQLBackup
 
         with self.index.recovery_table() as (conn, schema, table):
-            yield SQLBackup(conn, schema, [table])
+            yield SQLBackup(conn, schema, [table], recovery_write_scope=self._recovery_write_scope)
 
     def capture(self, path):
         with self._table() as table:

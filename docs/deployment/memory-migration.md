@@ -19,7 +19,26 @@ ogmem migration --base-url http://127.0.0.1:8090 export --output ./ogmemory-snap
 如果源端还有需要处理的业务事件，例如待提取的 Agent 记忆，先让后台任务处理完成，再重新导出。
 使用 AGFS 时，固定副本期间也会暂停会话状态落盘，以免读取到尚未写完的提取状态。
 
-在线接口提供导出和状态查询。空目标导入继续使用下面的离线流程。使用在线导出的包时，直接准备目标端即可。
+---
+
+## 导入到正常运行的目标服务
+
+在线导入支持空目标和已有数据的目标。源、目标须使用相同的内容存储类型、SQL 数据库类型（如适用）和向量后端。允许更换模型，目标使用自己的配置重建受影响的索引。缺少来源环境描述的迁移包需要重新导出。启用共享空间的实例不支持在线导入。原有空目标离线流程见下一节。
+
+在线预检和导入会拒绝启用独立 SQLite 词法投影的目标。AGFS 无向量检索的全文缓存可在导入后重建。
+
+在管理员环境设置 `OGMEM_ROOT_API_KEY`，使用目标服务的地址执行预检、导入或恢复。
+
+```bash
+ogmem migration --base-url http://target:8090 preflight memories.tar.gz
+ogmem migration --base-url http://target:8090 import --preflight-id <预检任务ID> --yes
+ogmem migration --base-url http://target:8090 status <导入任务ID>
+ogmem migration --base-url http://target:8090 recover <中断的导入任务ID> --yes
+```
+
+预检报告新增、重复和冲突记录。导入会再次校验迁移包和目标状态，并在目标读写隔离期间完成备份、合并及索引校验。只有参与者刷新确认后，目标才恢复业务。等待超时或中断不会取消任务，可用原任务 ID 查询。恢复任务应使用原导入任务 ID；如果后端仍有结果未知的操作，目标会继续保持隔离。
+
+使用 openGauss 向量后端时，迁移前应在目标环境验证 HNSW 余弦索引可写。已在不支持 AVX-512DQ/VL 的 x86 主机上复现 openGauss 7.0.0-RC3（`01b7e318`）和 7.0.0 Lite（`2397a86f`）写入该索引时触发非法指令。受影响的环境应先更换与目标 CPU 兼容的数据库构建或运行环境。
 
 ---
 

@@ -6,10 +6,20 @@ import os
 import shutil
 import tempfile
 from pathlib import Path
+from contextlib import contextmanager
 
 from service.migration.durability import sync_directory_and_parent
 from service.migration.maintenance import MaintenanceError
 from service.migration.package import PackageError
+
+
+@contextmanager
+def _component_errors(operation, name):
+    try:
+        yield
+    except Exception as exc:
+        exc.add_note(f"backup component {name}: {operation}")
+        raise
 
 
 class BackupSet:
@@ -34,7 +44,7 @@ class BackupSet:
         self.gate.wait_drained(self.task, timeout)
         return state["generation"]
 
-    def _preflight(self, encoded, generation, *, allow_legacy=False):
+    def _preflight(self, encoded, generation, directory, *, allow_legacy=False):
         try:
             manifest = json.loads(encoded)
         except (UnicodeDecodeError, json.JSONDecodeError) as exc:
@@ -48,7 +58,8 @@ class BackupSet:
                     and not (allow_legacy and "generation" not in manifest))):
             raise PackageError("backup does not match the maintenance task or recovery scope")
         for name, adapter in self.components.items():
-            adapter.validate(self.directory / name, items[name])
+            with _component_errors("validate", name):
+                adapter.validate(directory / name, items[name])
         return items
 
     def _read_manifest(self):
@@ -68,7 +79,7 @@ class BackupSet:
             digest = hashlib.sha256(encoded).hexdigest()
             if expected is not None and expected != digest:
                 raise PackageError("backup manifest checksum mismatch")
-            self._preflight(encoded, generation, allow_legacy=expected is not None)
+            self._preflight(encoded, generation, self.directory, allow_legacy=expected is not None)
             if expected is None:
                 sync_directory_and_parent(self.directory)
                 self.gate.record_backup_digest(self.task, digest)
@@ -78,11 +89,15 @@ class BackupSet:
 
         staging = Path(tempfile.mkdtemp(prefix=".migration-backup-", dir=self.directory.parent))
         try:
-            items = {name: adapter.capture(staging / name) for name, adapter in self.components.items()}
+            items = {}
+            for name, adapter in self.components.items():
+                with _component_errors("capture", name):
+                    items[name] = adapter.capture(staging / name)
             encoded = json.dumps(
                 {"task": self.task, "generation": generation, "components": items},
                 sort_keys=True, allow_nan=False,
             ).encode("utf-8")
+            self._preflight(encoded, generation, staging)
             with (staging / "manifest.json").open("xb") as stream:
                 stream.write(encoded)
                 stream.flush()
@@ -101,10 +116,12 @@ class BackupSet:
         encoded = self._read_manifest()
         if hashlib.sha256(encoded).hexdigest() != self.gate.backup_digest(self.task):
             raise PackageError("backup manifest checksum mismatch")
-        items = self._preflight(encoded, generation, allow_legacy=True)
-        for adapter in self.components.values():
+        items = self._preflight(encoded, generation, self.directory, allow_legacy=True)
+        for name, adapter in self.components.items():
             probe = getattr(adapter, "probe_restore", None)
             if probe is not None:
-                probe()
+                with _component_errors("probe restore", name):
+                    probe()
         for name, adapter in self.components.items():
-            adapter._restore_prevalidated(self.directory / name, items[name])
+            with _component_errors("restore", name):
+                adapter._restore_prevalidated(self.directory / name, items[name])

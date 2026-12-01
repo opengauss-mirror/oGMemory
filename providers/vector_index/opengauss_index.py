@@ -87,7 +87,8 @@ def _ensure_dict(val: Any) -> dict:
     return {}
 
 
-_RECORD_COLUMNS = "id, uri, level, text, filters, metadata, node_id, embedding"
+_RECORD_METADATA_COLUMNS = "id, uri, level, text, filters, metadata, node_id"
+_RECORD_COLUMNS = _RECORD_METADATA_COLUMNS + ", embedding"
 
 
 class OpenGaussVectorIndex(PoolAdapterMixin, VectorIndex):
@@ -662,8 +663,8 @@ class OpenGaussVectorIndex(PoolAdapterMixin, VectorIndex):
         finally:
             self._return_connection(conn)
 
-    def check_migration_target(self) -> None:
-        if self.count():
+    def check_migration_target(self, *, empty=True, include_embedding=True) -> None:
+        if empty and self.count():
             raise ValueError("target vector index is not empty")
         conn = self._get_connection()
         try:
@@ -680,7 +681,7 @@ class OpenGaussVectorIndex(PoolAdapterMixin, VectorIndex):
             conn.rollback()
             self._return_connection(conn)
 
-    def get_record(self, record_id: str) -> IndexRecord | None:
+    def get_record(self, record_id: str, *, include_embedding: bool = True) -> IndexRecord | None:
         """Fetch one :class:`IndexRecord` by id.
 
         Returns ``None`` when no row matches. Used by
@@ -700,7 +701,7 @@ class OpenGaussVectorIndex(PoolAdapterMixin, VectorIndex):
             with conn.cursor(cursor_factory=RealDictCursor) as cur:
                 cur.execute(
                     f"""
-                    SELECT {_RECORD_COLUMNS}
+                    SELECT {_RECORD_COLUMNS if include_embedding else _RECORD_METADATA_COLUMNS}
                     FROM   {self._table_name}
                     WHERE  id = %(rid)s
                     """,

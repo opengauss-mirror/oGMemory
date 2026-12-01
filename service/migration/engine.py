@@ -18,11 +18,13 @@ from service.migration.description import (
     describe,
     model_dimension,
     validate_instance_features,
+    validate_migration_scope,
 )
 from service.migration.package import (
     DATASETS,
     PackageError,
     open_package,
+    package_identity,
     write_package,
 )
 from service.migration.records import (
@@ -203,6 +205,13 @@ def inventory(path, reader, *, validate_references=True):
         inv.close()
 
 
+def target_inventory(path, adapter, assets):
+    def read(kind):
+        for record in adapter.records(kind):
+            yield assets.capture(record, copy_bytes=False) if kind == 'nodes' else record
+    return inventory(path, read)
+
+
 class MigrationService:
     def __init__(self, cfg, *, adapter_factory=storage, index_factory=None, asset_root=None, snapshot_scope=None):
         self.cfg = cfg
@@ -265,16 +274,173 @@ class MigrationService:
                 destination.unlink(missing_ok=True)
                 raise
 
-    def _validate_source(self, package, inv):
-        assets = Assets(self.asset_root, package.root)
-        assets.validate(package, inv)
-        # Reject malformed typed Agent records before any target writes.
-        from service.migration.rebuild import records_for_node, validate_relation_endpoints
+    @contextmanager
+    def _validated_input(self, source, *, expected_sha256=None, online=True):
+        """Validate one package and keep its checked inventory alive for the caller."""
+        with open_package(source) as package:
+            if expected_sha256 is not None and package.archive_sha256 != expected_sha256:
+                raise PackageError("uploaded package differs from preflight")
+            with inventory(package.root / "incoming.sqlite", package.records) as inv:
+                if online:
+                    validate_migration_scope(package.manifest, self.cfg)
+                assets = Assets(self.asset_root, package.root)
+                assets.validate(package, inv, check_target=not online)
 
-        for node in inv.records("nodes"):
-            records_for_node(node)
-        validate_relation_endpoints(self.cfg, inv)
-        return assets
+                # Reject malformed typed Agent records and projections before target writes.
+                from service.migration.rebuild import records_for_node, validate_lexical_records, validate_relation_endpoints
+
+                for node in inv.records("nodes"):
+                    records_for_node(node)
+                validate_relation_endpoints(self.cfg, inv)
+                validate_lexical_records(self.cfg, inv)
+                yield package, inv, assets
+
+    def preview(self, source, *, indexes=None, applied=None):
+        from service.migration.merge import preview_counts
+        from service.migration.rebuild import (
+            validate_target_model,
+            validate_vector_records,
+            validate_vector_target,
+            verify_vector_inventory,
+        )
+
+        with self._validated_input(source) as (package, incoming, assets):
+            # Reuse this process's registered native client. Opening a second
+            # Chroma client before the drain would retain the old native cache.
+            with self.adapter_factory(self.cfg) as adapter, ExitStack() as lifetime:
+                adapter.check()
+                target = describe(self.cfg, adapter)
+                validate_target_model(self.cfg, target['embedding']['dimension'])
+                projection = lifetime.enter_context((indexes or self._indexes)())
+                vector_free = getattr(self.cfg, "agfs_retrieval_enabled", False)
+                if not vector_free and projection.embedder is None:
+                    projection.embedder = self.cfg.to_provider_config().create_embedder()
+                vector, embedder = projection.vector, projection.embedder
+                if not vector_free:
+                    validate_vector_target(vector, include_embedding=False)
+                with target_inventory(package.root / 'target.sqlite', adapter, assets) as existing:
+                    assets.validate(package, incoming, check_declared=False)
+                    adapter.validate_restore(incoming)
+                    if not vector_free:
+                        validate_vector_records(vector, embedder, self.cfg.to_provider_config().embedding_dimension, incoming)
+                        verify_vector_inventory(vector, existing, include_embedding=False)
+                    counts = preview_counts(incoming, existing, applied)
+            return {'archive_sha256': package.archive_sha256, 'data': incoming.summary(), 'counts': counts,
+                    'compatibility': compatibility(package.manifest.get('source_environment'), target)}
+
+    @contextmanager
+    def _indexes(self):
+        from service.migration.rebuild import Rebuilder
+
+        try:
+            obj = (self.index_factory or Rebuilder)(self.cfg)
+        except PackageError:
+            raise
+        except ValueError as exc:
+            raise PackageError(
+                "target vector configuration or stored index schema is invalid"
+            ) from exc
+        try:
+            yield obj
+        finally:
+            obj.close()
+
+    def merge(self, source, *, task, recovery_factory, llm, progress=lambda **kw: None,
+              expected_sha256=None, timeout=30):
+        """Merge into a backed-up, exclusively admitted target instance.
+
+        The instance controller supplies bound backup adapters and lifecycle
+        callbacks.
+        """
+        from service.migration.merge import MergePlan, PolicyConflictResolver, lookup
+        from service.migration.rebuild import (
+            records_for_node,
+            validate_lexical_records,
+            validate_relation_endpoints,
+            validate_target_model,
+            validate_vector_target,
+        )
+
+        with (
+            self._validated_input(source, expected_sha256=expected_sha256) as (package, incoming, assets),
+            ExitStack() as lifetime,
+        ):
+            request_identity = package_identity(package.manifest)
+            recovery = lifetime.enter_context(recovery_factory(request_identity, incoming))
+            if recovery.request_identity != request_identity:
+                raise PackageError('recovery task must be bound to the validated package')
+            plan = adapter = indexes = None
+            target = None
+            refresh = recovery.refresh
+
+            def release_and_refresh():
+                if indexes is not None:
+                    indexes.close()
+                refresh()
+
+            recovery.refresh = release_and_refresh
+
+            def prepare():
+                nonlocal adapter, indexes, target, plan
+                progress(phase='planning')
+                adapter = lifetime.enter_context(self.adapter_factory(self.cfg))
+                adapter.check()
+                target_description = describe(self.cfg, adapter)
+                validate_target_model(self.cfg, target_description['embedding']['dimension'])
+                indexes = lifetime.enter_context(self._indexes())
+                if indexes.vector is not None:
+                    validate_vector_target(indexes.vector)
+
+
+                target = lifetime.enter_context(target_inventory(package.root / 'target.sqlite', adapter, assets))
+                assets.validate(package, incoming, check_declared=False)
+                adapter.validate_restore(incoming)
+                indexes.validate_existing()
+                from service.migration.rebuild import verify_vector_inventory
+                if indexes.vector is not None:
+                    verify_vector_inventory(indexes.vector, target)
+                indexes.validate_records(incoming)
+
+            def apply():
+                nonlocal plan
+                # Conflict policies may invoke a model. Execute them only once
+                # the complete recovery point is durable, then validate outputs
+                # before their first business write.
+                resolver = PolicyConflictResolver(target, llm,
+                    card_format_enabled=bool(getattr(self.cfg, 'memory_card_format_enabled', False)))
+                with recovery.gate.receipt_lookup() as applied:
+                    plan = MergePlan(package.root / 'merged.sqlite', target, incoming, resolver, applied=applied)
+                lifetime.callback(plan.close)
+                adapter.validate_restore(plan.inventory)
+                validate_relation_endpoints(self.cfg, plan.inventory)
+                validate_lexical_records(self.cfg, plan.inventory)
+                indexes.validate_records(plan.inventory)
+                assets.validate_merged(package, plan.inventory.records('nodes'))
+                # Resolve attachments before entering the backend mutation scope;
+                # preparation failures must not become unknown remote writes.
+                adapter.merge_nodes(plan.prepared_nodes(lambda record: assets.restore(package, record)))
+                adapter.restore('archives', plan.changes('archives'))
+                adapter.replace_relations(plan.affected_relations())
+                # Delete only obsolete levels of changed nodes. Unchanged vectors
+                # retain their actual values; newly imported vectors use target models.
+                for record in plan.changes('nodes'):
+                    old = lookup(target, 'nodes', record_key('nodes', record))
+                    if old and indexes.vector is not None:
+                        new_ids = {item.id for item in records_for_node(record)}
+                        obsolete = [item.id for item in records_for_node(old) if item.id not in new_ids]
+                        if obsolete:
+                            indexes.vector.delete(obsolete)
+                count = indexes.rebuild(plan.inventory, progress, changed=lambda: plan.changes('nodes'))
+                return {'data': plan.inventory.summary(), 'changes': plan.counts, 'index_records': count}
+
+            def verify():
+                with target_inventory(package.root / 'verified.sqlite', adapter, assets) as actual:
+                    if actual.summary() != plan.inventory.summary():
+                        raise PackageError('merged data differs from the validated plan')
+                indexes.verify(plan.inventory)
+
+            return recovery.run(task, apply, verify, prepare=prepare, timeout=timeout,
+                                receipts=lambda: plan.receipts(), progress=progress)
 
     def _check_target(self, adapter, inv):
         from service.migration.rebuild import validate_target_model
@@ -286,11 +452,7 @@ class MigrationService:
         return target
 
     def preflight(self, source):
-        with (
-            open_package(source) as package,
-            inventory(package.root / "inventory.sqlite", package.records) as inv,
-        ):
-            self._validate_source(package, inv)
+        with self._validated_input(source, online=False) as (package, inv, _):
             with self.adapter_factory(self.cfg) as adapter:
                 target = self._check_target(adapter, inv)
             with self._indexes() as indexes:
@@ -304,30 +466,12 @@ class MigrationService:
                 "compatibility": compatibility(package.manifest.get("source_environment"), target),
             }
 
-    @contextmanager
-    def _indexes(self):
-        from service.migration.rebuild import Rebuilder
-
-        try:
-            obj = (self.index_factory or Rebuilder)(self.cfg)
-        except ValueError as exc:
-            raise PackageError(
-                "target vector configuration or stored index schema is invalid"
-            ) from exc
-        try:
-            yield obj
-        finally:
-            obj.close()
 
     def restore(self, source, progress=lambda **kw: None):
         progress(phase="validating")
         # A GUI preview is advisory. Revalidate the current package and target,
         # then retain this same validated staging area through restore/verify.
-        with (
-            open_package(source) as package,
-            inventory(package.root / "inventory.sqlite", package.records) as inv,
-        ):
-            assets = self._validate_source(package, inv)
+        with self._validated_input(source, online=False) as (package, inv, assets):
             expected = inv.summary()
             with self.adapter_factory(self.cfg) as adapter:
                 self._check_target(adapter, inv)

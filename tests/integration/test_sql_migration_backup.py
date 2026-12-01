@@ -37,6 +37,51 @@ from service.migration.sql_backup import SQLBackup
 pytestmark = pytest.mark.integration
 
 
+def test_lexical_generation_sequence_recovery(tmp_path):
+    import psycopg2
+    from psycopg2 import sql
+
+    dsn = os.environ.get("MIGRATION_TEST_ADMIN_DSN")
+    if not dsn:
+        pytest.skip("MIGRATION_TEST_ADMIN_DSN is required")
+    schema = "lexical_" + uuid.uuid4().hex
+    conn = psycopg2.connect(dsn)
+    try:
+        with conn.cursor() as cur:
+            cur.execute(sql.SQL("CREATE SCHEMA {}").format(sql.Identifier(schema)))
+            cur.execute(sql.SQL("SET search_path TO {}").format(sql.Identifier(schema)))
+            cur.execute("CREATE TABLE docs (id INTEGER)")
+            cur.execute("CREATE SEQUENCE generation_seq")
+        conn.commit()
+        legacy = SQLBackup(conn, schema, ["docs"])
+        backup = SQLBackup(conn, schema, ["docs"], sequences=["generation_seq"])
+        old, new = tmp_path / "legacy", tmp_path / "current"
+        old_manifest = legacy.capture(old)
+        manifest = backup.capture(new)
+        with conn.cursor() as cur:
+            cur.execute("SELECT nextval('generation_seq')")
+        backup.restore(old, old_manifest)
+        with pytest.raises(PackageError, match="sequence differs"):
+            backup.verify_live(new, manifest)
+        with pytest.raises(PackageError, match="sequence scope"):
+            backup.restore(new, {**manifest, "sequences": []})
+        backup.restore(new, manifest)
+        with conn.cursor() as cur:
+            cur.execute("SELECT nextval('generation_seq')")
+            assert cur.fetchone() == (1,)
+            cur.execute("DROP SEQUENCE generation_seq")
+            cur.execute("CREATE SEQUENCE generation_seq")
+        conn.commit()
+        with pytest.raises(PackageError, match="target"):
+            backup.restore(new, manifest)
+    finally:
+        conn.rollback()
+        with conn.cursor() as cur:
+            cur.execute(sql.SQL("DROP SCHEMA {} CASCADE").format(sql.Identifier(schema)))
+        conn.commit()
+        conn.close()
+
+
 def test_sql_recovery_preserves_types_sequences_and_neighbor(tmp_path):
     dsn = os.environ.get("MIGRATION_TEST_ADMIN_DSN")
     if not dsn:

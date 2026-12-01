@@ -81,6 +81,15 @@ def test_real_sql_and_agfs_recovery_preserves_target_gate(tmp_path, recovery_tar
     }
     backup_dir = tmp_path / "backup"
     backup = BackupSet(gate, "restore", backup_dir, components)
+
+    def assert_target(body, payload):
+        with conn.cursor() as cur:
+            cur.execute("SELECT body FROM memories")
+            assert cur.fetchone() == (body,)
+        conn.rollback()
+        assert client.read(live + "/body") == payload
+        assert gate.status()["id"] == "restore"
+
     with pytest.raises(MaintenanceError, match="active target"):
         backup.capture()
     with gate.execution_lock():
@@ -97,10 +106,7 @@ def test_real_sql_and_agfs_recovery_preserves_target_gate(tmp_path, recovery_tar
             unavailable.setattr(agfs, "probe_restore", reject_probe)
             with pytest.raises(PermissionError, match="read-only"):
                 backup.restore()
-        with conn.cursor() as cur:
-            cur.execute("SELECT body FROM memories")
-            assert cur.fetchone() == ("changed",)
-        conn.rollback()
+        assert_target("changed", b"changed")
 
         manifest_path = backup.directory / "manifest.json"
         original_manifest = manifest_path.read_bytes()
@@ -113,14 +119,11 @@ def test_real_sql_and_agfs_recovery_preserves_target_gate(tmp_path, recovery_tar
                              {"agfs": agfs, "sql": components["sql"]})
         with pytest.raises(PackageError, match="manifest checksum"):
             recovery.restore()
+        assert_target("changed", b"changed")
         with conn.cursor() as cur:
-            cur.execute("SELECT body FROM memories")
-            assert cur.fetchone() == ("changed",)
             cur.execute("SELECT is_called FROM memories_id_seq")
             assert cur.fetchone() == (True,)
         conn.rollback()
-        assert client.read(live + "/body") == b"changed"
-        assert gate.status()["id"] == "restore"
         manifest_path.write_bytes(original_manifest)
 
         blob = next(path for path in (backup.directory / "agfs").iterdir()
@@ -129,11 +132,7 @@ def test_real_sql_and_agfs_recovery_preserves_target_gate(tmp_path, recovery_tar
         blob.write_bytes(b"corrupt")
         with pytest.raises(PackageError, match="checksum"):
             backup.restore()
-        with conn.cursor() as cur:
-            cur.execute("SELECT body FROM memories")
-            assert cur.fetchone() == ("changed",)
-        assert client.read(live + "/body") == b"changed"
-        assert gate.status()["id"] == "restore"
+        assert_target("changed", b"changed")
         with pytest.raises(MaintenanceError, match="not finished refreshing"):
             gate.reopen("restore")
 
@@ -141,10 +140,10 @@ def test_real_sql_and_agfs_recovery_preserves_target_gate(tmp_path, recovery_tar
         from service.migration import tree_backup
         put = tree_backup.write_recovery_file
 
-        def stop_on_restore(client, path, data):
+        def stop_on_restore(client, path, data, **kwargs):
             if path == live + "/body":
                 raise OSError("AGFS restore interrupted")
-            return put(client, path, data)
+            return put(client, path, data, **kwargs)
 
         with monkeypatch.context() as interrupted:
             interrupted.setattr(tree_backup, "write_recovery_file", stop_on_restore)
@@ -154,12 +153,8 @@ def test_real_sql_and_agfs_recovery_preserves_target_gate(tmp_path, recovery_tar
         with pytest.raises(MaintenanceError, match="not finished refreshing"):
             gate.reopen("restore")
         backup.restore()
-        with conn.cursor() as cur:
-            cur.execute("SELECT body FROM memories")
-            assert cur.fetchone() == ("original",)
-        assert client.read(live + "/body") == b"original\x00"
+        assert_target("original", b"original\x00")
         assert client.read(live.rsplit("/", 1)[0] + "/neighbor") == b"untouched"
-        assert gate.status()["id"] == "restore"
         gate.request_refresh("restore")
         gate.reopen("restore")
 
@@ -183,3 +178,59 @@ def test_http_agfs_recovery_file_limit(tmp_path, agfs_target):
     client.write(path, b"changed")
     backup.restore(destination, manifest)
     assert client.read(path) == data
+
+
+@pytest.mark.parametrize("failure", ["reject_delete", "reject_put", "lost_delete_response", "lost_put_response"])
+def test_agfs_restore_retry_requires_settled_request(tmp_path, agfs_target, monkeypatch, failure):
+    import requests
+    from pyagfs.exceptions import AGFSClientError
+    from fs.agfs_adapter.client import confirmed_rejection
+    from service.migration.executor import ExecutorStore
+
+    client, root = agfs_target
+    live = root + "/owned"
+    client.mkdir(live)
+    client.write(live + "/body", b"original")
+    gate = ExecutorStore.for_workspace(tmp_path / "control")
+    task = "restore"
+    scope = lambda operation: gate.mutation(task, component=f"agfs-restore:{operation}", settled=confirmed_rejection)
+    component = AGFSTreeBackup(client, [live], lambda: {}, recovery_write_scope=scope)
+    point = BackupSet(gate, task, tmp_path / "point", {"agfs": component})
+    gate.enter(task, mode="import")
+    gate.start_import(task, "test")
+    point.capture()
+    gate.set_outcome(task, "modifying")
+    client.write(live + "/body", b"changed")
+    request = client.session.request
+    attempts = []
+    def response(method, url, **kwargs):
+        path = (kwargs.get("params") or {}).get("path")
+        target = ("DELETE", live) if "delete" in failure else ("PUT", live + "/body")
+        if (method.upper(), path) != target:
+            return request(method, url, **kwargs)
+        attempts.append(path)
+        if failure.startswith("lost_"):
+            request(method, url, **kwargs).raise_for_status()
+            raise requests.ReadTimeout("response lost after AGFS wrote the file")
+        denied = requests.Response()
+        denied.status_code = 403
+        denied._content = b'{"error":"denied"}'
+        denied._content_consumed = True
+        return denied
+
+    error = {"reject_delete": AGFSClientError, "reject_put": requests.HTTPError,
+             "lost_put_response": requests.ReadTimeout, "lost_delete_response": AGFSClientError}[failure]
+    with monkeypatch.context() as patch:
+        patch.setattr(client.session, "request", response)
+        with pytest.raises(error):
+            point.restore()
+    assert len(attempts) == 1
+    if failure.startswith("lost_"):
+        label = "AGFS restore delete" if failure == "lost_delete_response" else "AGFS restore file write"
+        with pytest.raises(TimeoutError, match=label):
+            point.restore(timeout=.05)
+        assert gate.status(task)["phase"] == "drain"
+    else:
+        point.restore(timeout=1)
+    if failure != "lost_delete_response":
+        assert client.read(live + "/body") == b"original"

@@ -24,6 +24,27 @@ def sqlite_lock_contended(error):
     return (getattr(error, 'sqlite_errorcode', 0) & 0xff) in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED)
 
 
+class ResourceClosePending(MaintenanceError):
+    _components = ('lexical', 'vector', 'embedder', 'pool')
+
+    def __init__(self, component):
+        if component not in self._components:
+            raise ValueError("unknown migration component")
+        self.code = f"close_pending:{component}"
+        super().__init__(f"migration {component} has not finished closing")
+
+    @classmethod
+    def diagnostics(cls, persisted):
+        for component in cls._components:
+            pending = cls(component)
+            # Pre-code SQLite records contained this exact English message.
+            legacy = f"migration {component} has not finished closing"
+            if pending.code in persisted or legacy in persisted:
+                yield str(pending)
+        if "migration resource still open" in persisted:
+            yield "migration resource still open"
+
+
 class MaintenanceStore:
     """Persist the maintenance gate shared by service processes."""
     def __init__(self, path, instance_id):

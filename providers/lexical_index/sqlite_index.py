@@ -90,7 +90,7 @@ class SQLiteLexicalIndex:
     """Shared local BM25 index with transactional projection checkpoints."""
 
     migration_runtime_writes = LEXICAL_MIGRATION_RUNTIME_WRITES
-    migration_read_methods = LEXICAL_MIGRATION_READ_METHODS
+    migration_read_methods = LEXICAL_MIGRATION_READ_METHODS | {"migration_record_count", "matches_scope"}
 
     supported_filters = frozenset(
         {
@@ -416,6 +416,27 @@ class SQLiteLexicalIndex:
                 "UPDATE projection_state SET all_scopes_dirty=? WHERE id=1",
                 (self._next_generation(db),),
             )
+
+    def migration_record_count(self):
+        with self._lock:
+            return self._db.execute("SELECT COUNT(*) FROM documents").fetchone()[0]
+
+    def matches_scope(self, account_id, owner_space, records):
+        if owner_space not in self.ready_scopes(account_id, [owner_space]):
+            return False
+        with self._lock:
+            expected_count = 0
+            for record in records:
+                row = self._db.execute(
+                    f"SELECT {_DOCUMENT_COLUMNS} FROM documents WHERE record_id=? AND account_id=? AND owner_space=?",
+                    (record.id, account_id, owner_space),
+                ).fetchone()
+                if row is None or tuple(row) != self._document(record):
+                    return False
+                expected_count += 1
+            count, = self._db.execute("SELECT count(*) FROM documents WHERE account_id=? AND owner_space=?",
+                                      (account_id, owner_space)).fetchone()
+            return count == expected_count
 
     def health(self) -> dict[str, Any]:
         with self._lock:
