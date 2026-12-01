@@ -51,8 +51,12 @@ def test_sql_export_reads_all_datasets_from_one_transaction(tmp_path, monkeypatc
             from contextlib import closing
 
             with closing(psycopg2.connect(cfg.sql_connection_string)) as writer, writer, writer.cursor() as cur:
+                account = data['archives'][0]['account_id']
+                cur.execute("SELECT set_config('app.account_id', %s, true)", (account,))
                 cur.execute("UPDATE session_archives SET overview=%s", ('changed between datasets',))
+                assert cur.rowcount == 1
                 cur.execute("UPDATE relation_edges SET reason=%s", ('changed between datasets',))
+                assert cur.rowcount == 1
             committed.append(True)
 
     monkeypatch.setattr(SQLStorage, 'records', records)

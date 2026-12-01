@@ -3530,10 +3530,14 @@ class MemoryService:
     def _shutdown_resources(self, remaining) -> bool:
         if not self._close_retrieval_resources(remaining):
             return False
-        self._projection_index = None
-        self._lexical_index = None
-        self._lexical_backfill = None
-        self._vector_index = None
+        if self._lexical_index is not None and self._projection_index is not None:
+            self._projection_index = None
+            self._lexical_index = None
+            self._lexical_backfill = None
+            self._vector_index = None
+        elif callable(getattr(self._vector_index, 'close', None)):
+            self._projection_index = None
+            self._vector_index = None
         self._space_content_store = None
         with self._init_lock:
             if self._sql_pool is not None:
