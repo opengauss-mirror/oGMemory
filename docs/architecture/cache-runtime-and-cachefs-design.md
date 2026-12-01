@@ -679,7 +679,7 @@ Redis 使用 EVALSHA 和 NOSCRIPT 后的 EVAL 回退复用脚本缓存，仅在�
 
 ## 15. 性能观测与首轮组件测量
 
-2026-11-30 增加 CacheFS 的低基数 bypass 原因、读/变更锁获取耗时和完整文件/目录回源耗时，沿用 HTTP/native 的 CacheStats JSON；不增加生产逐请求日志。计数始终采集，`observe_timing` 默认 false，只有显式启用才读取时钟和更新 Ns；`TimingEnabled` 区分未采集与零耗时。`cmd/cachefsbench` 仅在显式运行时记录逐请求测量、分位数及资源数据，涵盖 off/cold/warm、活跃 writer、多个 LocalFS mount 和受控慢读。
+2026-11-30 增加 CacheFS 的低基数 bypass 原因、读/变更锁获取耗时和完整文件/目录回源耗时，沿用 HTTP/native 的 CacheStats JSON；不增加生产逐请求日志。计数始终采集，`observe_timing` 默认 false，只有显式启用才读取时钟和更新 Ns；`TimingEnabled` 区分未采集与零耗时。独立实验驱动记录逐请求测量、分位数及资源数据，涵盖 off/cold/warm、活跃 writer、多个 LocalFS mount 和受控慢读；驱动源码暂不纳入仓库。
 
 公共 Runtime 可选择 Provider 的批读能力；Redis 使用 GET 流水线保留空值、miss、顺序、重复项及 WRONGTYPE 错误，整个调用继续共享同一预算和关闭所有权。其他 Provider 保留顺序回退。该批读当前没有 CacheFS 消费者，不代表文件读路径提速。
 

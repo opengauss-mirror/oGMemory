@@ -107,19 +107,9 @@ curl http://127.0.0.1:1833/api/v1/cachefs/stats
 
 ## 性能工具与组件基线（2026-11-30）
 
-`cmd/cachefsbench` 通过实际 MountableFS/LocalFS 和 Redis 运行文件、目录、writer、挂载拓扑及公共 KV 批读场景，不经过 HTTP、MemoryService 或模型。工具只使用新建临时目录和独占 namespace，不执行 FLUSHDB；公共 KV 测试键按自己的前缀删除，CacheFS 键按 TTL 回收。
+本轮使用独立实验驱动，通过实际 MountableFS/LocalFS 和 Redis 运行文件、目录、writer、挂载拓扑及公共 KV 批读场景，不经过 HTTP、MemoryService 或模型。驱动源码暂不纳入仓库。实验只使用新建临时目录和独占 namespace，不执行 FLUSHDB；公共 KV 测试键按自己的前缀删除，CacheFS 键按 TTL 回收。
 
-```sh
-go -C agfs build -o /tmp/cachefsbench ./cmd/cachefsbench
-GOMAXPROCS=4 /tmp/cachefsbench \
-  -redis redis://127.0.0.1:6379/0 \
-  -out /tmp/cachefsbench-run \
-  -revision YOUR_COMMIT_AND_PATCH_ID \
-  -observe-timing=true \
-  -samples 500 -slow-samples 50 -warmup 20 -repeats 3
-```
-
-输出包括 `run_config.json`、`request_events.jsonl` 和 `summary.json`。逐请求行携带唯一 `request_id`、API 耗时、Runtime/后端调用耗时及未归因余量；校验返回内容、实际回源次数与 Provider 错误。`-observe-timing` 控制 CacheFS 的聚合 Ns，基准本身的逐请求 trace 总是记录。公共 MGet 不伪造内部 stage，其内部耗时全部标记为未归因。原始结果保留失败请求；一旦错误或预期回源次数不符，该轮不作为成功基准。
+输出包括 `run_config.json`、`request_events.jsonl` 和 `summary.json`。逐请求行携带唯一 `request_id`、API 耗时、Runtime/后端调用耗时及未归因余量；校验返回内容、实际回源次数与 Provider 错误。实验分别关闭和开启 CacheFS 聚合 Ns，驱动的逐请求 trace 始终记录。公共 MGet 不伪造内部 stage，其内部耗时全部标记为未归因。原始结果保留失败请求；一旦错误或预期回源次数不符，该轮不作为成功基准。
 
 本次在 openGauss237（Linux arm64、Go 1.24.2、256 CPU，共享主机）使用真实 Redis Unix socket，比较 `573863d0` 与本次修改。同一驱动比较旧版、新版默认计数（timing off）、新版开启计时三种模式；三轮顺序为旧→off→on、on→旧→off、off→on→旧，`GOMAXPROCS=4`。每轮每个普通场景 500 次，先预热 20 次。慢读为每轮 50 对并发读写，其余为单请求串行；文件 4 KiB，目录 129 项。这里的 cold 只指 CacheFS 被写入失效，未清空 OS page cache。
 
@@ -177,7 +167,7 @@ RedisProvider 对多个 key 使用流水线发送 GET，单 key 直接调用 Get
 
 ```sh
 go -C cache_runtime test -race ./...
-go -C agfs test -race ./cmd/cachefsbench ./pkg/cachefs ./pkg/mountablefs ./pkg/handlers ./pkg/config ./pkg/plugins/localfs ./pkg/plugins/sqlfs ./pkg/plugins/s3fs ./cmd/server ./cmd/pybinding
+go -C agfs test -race ./pkg/cachefs ./pkg/mountablefs ./pkg/handlers ./pkg/config ./pkg/plugins/localfs ./pkg/plugins/sqlfs ./pkg/plugins/s3fs ./cmd/server ./cmd/pybinding
 go -C agfs test ./...
 CGO_ENABLED=0 go -C cache_runtime test ./...
 python agfs/tests/cachefs_native_smoke.py /tmp/libagfsbinding.so redis://127.0.0.1:6379
@@ -191,7 +181,7 @@ Go Redis 契约和 HTTP 故障测试使用 miniredis；DynamicProvider 使用本
 
 - openGauss237，Linux arm64、Go 1.24.2：Runtime 全量 race 测试，CacheFS/挂载/HTTP handler/基准工具定向 race 测试，AGFS `go test ./...` 通过；server 与 c-shared 原生库重新构建成功。
 - 使用最新构建运行 native/HTTP CacheFS、PathLock、独立配置与 timing 开关、快照、Outbox、FS/server/write-contract 等相关 Python 回归：1,295 passed，2 skipped；跳过项不计为通过。
-- Runtime 的 `CGO_ENABLED=0` 回归通过；新增测试覆盖多 key 单次网络写、空值/二进制/miss/重复顺序/WRONGTYPE、共享预算及关闭所有权，观测默认关闭和显式启用，以及基准错误保留和耗时归因。
+- Runtime 的 `CGO_ENABLED=0` 回归通过；新增测试覆盖多 key 单次网络写、空值/二进制/miss/重复顺序/WRONGTYPE、共享预算及关闭所有权，观测默认关闭和显式启用；独立实验驱动另验证了错误保留和耗时归因。
 - Python 全仓测试此前在未修改的 M3 QA 用例因缺少 `opencv-python-headless`/`numpy` 停止，基线亦可复现；上述相关回归通过不代表全仓测试通过。真实 S3/MySQL、第三方 adapter 和业务端到端性能尚未验收。
 
 远端本轮隔离目录为 `/tmp/ogmemory-cache-perf-20261130-PANtxX`，测试与基准使用独立临时目录/Redis；不覆盖部署目录。
