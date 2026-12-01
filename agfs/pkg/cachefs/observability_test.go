@@ -2,7 +2,9 @@ package cachefs
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"runtime"
 	"strings"
 	"sync"
@@ -243,29 +245,53 @@ func waitObservationSignal(t *testing.T, f *FS, signal <-chan struct{}, descript
 	}
 }
 
+type observationReadResult struct {
+	data []byte
+	err  error
+}
+
+func waitObservationRead(t *testing.T, f *FS, results <-chan observationReadResult, description string) {
+	t.Helper()
+	select {
+	case result := <-results:
+		if result.err != nil && !errors.Is(result.err, io.EOF) {
+			t.Error(result.err)
+			return
+		}
+		if string(result.data) != "data" {
+			t.Errorf("/x: got %q want %q", result.data, "data")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatalf("waiting for %s: %+v", description, f.Stats())
+	}
+}
+
 func TestObservationContendedLocks(t *testing.T) {
 	f, _, _, _ := fixture(t)
 	enableObservationTiming(t, f)
 	expectObservationTiming(t, f, true)
 	write(t, f, "/x", "data")
 	before := observations(t, f)
-	done := make(chan struct{})
+	readDone := make(chan observationReadResult, 1)
 	func() {
 		f.ops.Lock()
 		defer f.ops.Unlock()
-		go func() { defer close(done); read(t, f, "/x", "data") }()
+		go func() {
+			data, err := f.Read("/x", 0, -1)
+			readDone <- observationReadResult{data: data, err: err}
+		}()
 		waitObservation(t, f, "ReadLockCalls", 1)
 		blocked := observations(t, f)
 		if blocked["BackendReadCalls"] != 0 || blocked["ReadLockWaitNs"] != before["ReadLockWaitNs"] {
 			t.Fatalf("blocked read recorded backend work or completed wait: %+v", blocked)
 		}
 	}()
-	waitObservationSignal(t, f, done, "contended read completion")
+	waitObservationRead(t, f, readDone, "contended read completion")
 	afterRead := observations(t, f)
 	if afterRead["ReadLockWaitNs"] <= before["ReadLockWaitNs"] {
 		t.Fatal("completed read wait was not recorded")
 	}
-	done = make(chan struct{})
+	done := make(chan struct{})
 	func() {
 		f.ops.RLock()
 		defer f.ops.RUnlock()
@@ -294,9 +320,12 @@ func TestObservationCoalescedBackendCalls(t *testing.T) {
 			b.block, b.started = make(chan struct{}), make(chan struct{})
 			release := sync.OnceFunc(func() { close(b.block) })
 			t.Cleanup(release) // Unblock reads before fixture cleanup closes f.
-			done := make(chan struct{}, 2)
+			done := make(chan observationReadResult, 2)
 			for i := 0; i < 2; i++ {
-				go func() { read(t, f, "/x", "data"); done <- struct{}{} }()
+				go func() {
+					data, err := f.Read("/x", 0, -1)
+					done <- observationReadResult{data: data, err: err}
+				}()
 			}
 			waitObservationSignal(t, f, b.started, "backend read start")
 			waitObservation(t, f, "Coalesced", 1)
@@ -305,8 +334,8 @@ func TestObservationCoalescedBackendCalls(t *testing.T) {
 				t.Fatalf("blocked backend operation miscounted: %+v", blocked)
 			}
 			release()
-			waitObservationSignal(t, f, done, "first coalesced read completion")
-			waitObservationSignal(t, f, done, "second coalesced read completion")
+			waitObservationRead(t, f, done, "first coalesced read completion")
+			waitObservationRead(t, f, done, "second coalesced read completion")
 			want := uint64(1)
 			if oversized {
 				want = 2

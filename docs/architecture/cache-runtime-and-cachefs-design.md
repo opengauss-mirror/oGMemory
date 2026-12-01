@@ -677,10 +677,10 @@ Python 每个进程按 AGFS authority 共享续租调度线程，再按 account�
 
 Redis 使用 EVALSHA 和 NOSCRIPT 后的 EVAL 回退复用脚本缓存，仅在确定脚本未执行时回退。超时、结果未知及普通脚本错误不重试。回归覆盖非阻塞业务 claim、慢恢复与恢复者崩溃、最终释放失败、批量续租隔离及脚本缓存清空/响应丢失。
 
-## 15. 性能观测与首轮组件测量
+## 15. 性能观测与 Redis 批读
 
-2026-11-30 增加 CacheFS 的低基数 bypass 原因、读/变更锁获取耗时和完整文件/目录回源耗时，沿用 HTTP/native 的 CacheStats JSON；不增加生产逐请求日志。计数始终采集，`observe_timing` 默认 false，只有显式启用才读取时钟和更新 Ns；`TimingEnabled` 区分未采集与零耗时。独立实验驱动记录逐请求测量、分位数及资源数据，涵盖 off/cold/warm、活跃 writer、多个 LocalFS mount 和受控慢读；驱动源码暂不纳入仓库。
+2026-11-30 增加 CacheFS 的低基数 bypass 原因、读/变更锁获取耗时和完整文件/目录回源耗时，沿用 HTTP/native 的 CacheStats JSON；不增加生产逐请求日志。计数始终采集，`observe_timing` 默认 false，只有显式启用才读取时钟和更新 Ns；`TimingEnabled` 区分未采集与零耗时。
 
 公共 Runtime 可选择 Provider 的批读能力；Redis 使用 GET 流水线保留空值、miss、顺序、重复项及 WRONGTYPE 错误，整个调用继续共享同一预算和关闭所有权。其他 Provider 保留顺序回退。该批读当前没有 CacheFS 消费者，不代表文件读路径提速。
 
-实测确认了慢读增加写等待、writer 导致整 mount 回源和多个 LocalFS 导致停用的成本，也发现热 LocalFS 的文件/目录命中比直接读更慢。因此本轮保留现有一致性策略，不据此增加预取、缩小 writer bypass 或恢复未知别名挂载的缓存。测量配置、分位数、观测成本及适用边界见 [CacheFS 使用与验证](cachefs-usage.md#性能工具与组件实验记录2026-11-30)。真实远端 backend 和业务端到端性能验收仍未完成。
+本轮保留现有一致性策略，不增加预取、缩小 writer bypass 或恢复未知别名挂载的缓存。真实远端 backend 和业务端到端性能验收仍未完成。
