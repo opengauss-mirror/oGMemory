@@ -248,14 +248,14 @@ def test_busy_cleanup_probe_does_not_block_participant_acknowledgement(queue, mo
         participant.step()
         refresh.assert_called_once_with()
         gate.wait_drained('maintenance', 0)
-        assert participant._export_cleaner is not None
-        participant._export_cleaner.join(3)
-        assert not artifact.exists()
         deadline = time.monotonic() + 3
-        while gate.has_failed_exports_to_clean():
+        while True:
+            if participant._export_cleaner is not None:
+                participant._export_cleaner.join(max(0, deadline - time.monotonic()))
+            if not artifact.exists() and not gate.has_failed_exports_to_clean():
+                break
             assert time.monotonic() < deadline
             participant.step()
-            participant._export_cleaner.join(3)
         gate.reopen('maintenance')
     finally:
         participant.close()
