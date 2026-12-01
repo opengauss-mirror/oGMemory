@@ -82,6 +82,7 @@ window.createBotIdentity = function ({api, adminApi, state, $, el, button, optio
   function reason() {
     if (!state.key) return "连接工作空间后配置会话身份。";
     if (state.workspaceLoading) return "正在恢复工作空间…";
+    if (state.connectionError) return state.connectionError.message;
     if (state.sessionLoading) return "正在打开会话并核对读取范围…";
     if (state.sending) return "正在提交消息…";
     if (!target?.user_id) return "请选择会话所属租户和执行用户。";
@@ -94,7 +95,10 @@ window.createBotIdentity = function ({api, adminApi, state, $, el, button, optio
     if (!$("#message").value.trim() && !state.attachments.size && !$("#chat-template").value) return "输入消息，或选择资料、模板后发送。";
     return "可以发送";
   }
-  function ready() { return Boolean(context?.conversation_ready && !busy && !error && !state.workspaceLoading && !state.sessionLoading && target?.user_id); }
+  function ready() { return Boolean(context?.conversation_ready && !busy && !error && !state.connectionError && !state.workspaceLoading && !state.sessionLoading && target?.user_id); }
+  function canCreateSession() {
+    return Boolean(initialized && target?.user_id && binding()?.state === "ready" && !state.connectionError && !state.workspaceLoading && !state.sending);
+  }
   function summary(current = context) {
     const identity = current?.execution_identity || target || {};
     const agent = current?.agent || (state.session ? {agent_id: state.session.agent_id, owner_user_id: identity.user_id} : binding()) || {};
@@ -115,7 +119,7 @@ window.createBotIdentity = function ({api, adminApi, state, $, el, button, optio
     hint.textContent = message;
     hint.hidden = ["可以发送", "输入消息，或选择资料、模板后发送。"].includes(message);
     $("#identity-status").textContent = busy ? "核对中" : context?.conversation_ready ? "身份就绪" : "需要配置";
-    $("#identity-configure").disabled = !initialized || state.workspaceLoading || state.sending || Boolean(state.sessionLoading);
+    $("#identity-configure").disabled = !initialized || Boolean(state.connectionError) || state.workspaceLoading || state.sending || Boolean(state.sessionLoading);
   }
   function currentAgent() { return state.session?.agent_id || binding()?.agent_id || ""; }
   async function selectTarget(next) {
@@ -130,6 +134,10 @@ window.createBotIdentity = function ({api, adminApi, state, $, el, button, optio
     const pane = el("div", null, "identity-config");
     const feedback = el("p", "", "form-error"); feedback.setAttribute("role", "alert"); feedback.hidden = true;
     let dialogVersion = 0, pending = false, activeScope = cloneScope(scope()), activeBinding = selected;
+    const catalogContext = () => {
+      const active = bindings.find(item => item.binding_id === activeBinding);
+      return {session: null, bindingId: active?.state === "ready" ? active.binding_id : null};
+    };
     const showError = failure => { feedback.textContent = failure.message || String(failure); feedback.hidden = false; };
     const run = async callback => {
       if (pending) return;
@@ -274,7 +282,7 @@ window.createBotIdentity = function ({api, adminApi, state, $, el, button, optio
       if (!target?.user_id) { sourcesStatus.textContent = "选择执行用户后加载记忆来源。"; return; }
       const request = ++sourceRequest, current = dialogVersion;
       sourcesStatus.textContent = "正在加载…";
-      const result = await api("/memory-sources" + query({q: sourceQuery.value.trim(), limit: 30, after: more ? sourceAfter : null, selected_owner_space: activeScope.memory_owners}));
+      const result = await api("/memory-sources" + query({q: sourceQuery.value.trim(), limit: 30, after: more ? sourceAfter : null, selected_owner_space: activeScope.memory_owners}), catalogContext());
       if (request !== sourceRequest || current !== dialogVersion || !pane.isConnected) return;
       if (!more) sourceRows.clear();
       for (const item of [...(result.selected || []), ...(result.items || [])]) {
@@ -300,7 +308,7 @@ window.createBotIdentity = function ({api, adminApi, state, $, el, button, optio
       if (!target?.user_id) { knowledgeStatus.textContent = "选择执行用户后加载知识库。"; return; }
       const current = dialogVersion;
       knowledgeStatus.textContent = "正在加载…";
-      const result = await api("/knowledge-bases");
+      const result = await api("/knowledge-bases", catalogContext());
       if (current !== dialogVersion || !pane.isConnected) return;
       knowledgeRows.clear();
       for (const item of result.items || []) knowledgeRows.set(item.id, item);
@@ -356,5 +364,5 @@ window.createBotIdentity = function ({api, adminApi, state, $, el, button, optio
   }
   function operationSummary(form) { form.prepend(el("p", `执行用户：${target?.user_id || "待选择"}`, "settings-user")); }
   function sessionPointer(value) { if (value) sessionStorage.setItem(storageKey("session"), value); else sessionStorage.removeItem(storageKey("session")); }
-  return {initialize, reset, headers, configure, refresh, queue, ready, reason, render, summary, detail, operationSummary, scope, currentAgent, targetKey, binding: () => binding(), bindings: () => bindings, selected: () => selected, sessionPointer, restoredSession: () => sessionStorage.getItem(storageKey("session")), hasTarget: () => Boolean(target?.user_id)};
+  return {initialize, reset, headers, configure, refresh, queue, ready, canCreateSession, reason, render, summary, detail, operationSummary, scope, currentAgent, targetKey, binding: () => binding(), bindings: () => bindings, selected: () => selected, sessionPointer, restoredSession: () => sessionStorage.getItem(storageKey("session")), hasTarget: () => Boolean(target?.user_id)};
 };
