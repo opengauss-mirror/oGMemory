@@ -5,6 +5,7 @@ Generates L0 (abstract) and L1 (overview) summaries from children.
 """
 
 import logging
+from collections.abc import Iterable
 from dataclasses import dataclass, field
 
 from core.interfaces import ContextFS, LLM
@@ -94,6 +95,29 @@ class DirectorySummarizer:
         self._llm = llm
         self._max_children = max_children
 
+    def summarize_children(
+        self, directory_uri: str, children: Iterable[ChildSummary], *, max_examples: int | None = None
+    ) -> tuple[DirectorySummary, dict]:
+        """Summarize eligible children and build canonical directory metadata."""
+        examples, references, categories = [], [], set()
+        count = 0
+        for child in children:
+            if not child.has_abstract:
+                continue
+            count += 1
+            categories.add(child.category)
+            references.extend(child.source_refs)
+            if max_examples is None or len(examples) < max_examples:
+                examples.append({"uri": child.uri, "abstract": child.abstract, "category": child.category})
+        summary = (self._generate_summary(directory_uri, examples) if examples
+                   else DirectorySummary("空目录", "", 0))
+        summary.child_count = count
+        summary.categories = sorted(categories)
+        return summary, {
+            "node_type": "directory", "child_count": count, "categories": summary.categories,
+            "evidence_source_refs": references,
+        }
+
     def _generate_summary(
         self,
         directory_uri: str,
@@ -135,6 +159,8 @@ class DirectorySummarizer:
             result = self._llm.complete_json(prompt, schema)
             abstract = result.get("abstract", "")
             overview = result.get("overview", "")
+            if not isinstance(abstract, str) or not isinstance(overview, str):
+                raise ValueError("directory summary fields must be text")
         except Exception as e:
             logger.warning("LLM summary generation failed: %s, using fallback", e)
             abstract = self._fallback_abstract(child_summaries)

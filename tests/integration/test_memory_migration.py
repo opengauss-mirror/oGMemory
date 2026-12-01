@@ -14,9 +14,10 @@ from providers.unified_config import KnowledgeBaseConfig, OgMemConfig
 from service.migration.storage import storage
 from tests.migration_support import MigrationHarness as MigrationService
 
-pytestmark = pytest.mark.skipif(
-    not os.environ.get("MIGRATION_TEST_ADMIN_DSN"), reason="isolated migration services required"
-)
+pytestmark = [
+    pytest.mark.integration,
+    pytest.mark.skipif(not os.environ.get("MIGRATION_TEST_ADMIN_DSN"), reason="isolated migration services required"),
+]
 
 
 _created_databases = []
@@ -182,13 +183,18 @@ def fixtures():
 
 
 @pytest.mark.parametrize(
-    "backend,vector_backend",
-    [(backend, vector) for vector in os.environ.get("MIGRATION_TEST_VECTOR_BACKENDS", "opengauss").split(",")
-     for backend in (("agfs", "sql") if vector == "opengauss" else ("agfs",))],
+    "source_backend,target_backend,vector_backend",
+    [pytest.param(backend, backend, vector, id=f"online-{backend}-{vector}")
+     for vector in os.environ.get("MIGRATION_TEST_VECTOR_BACKENDS", "opengauss").split(",")
+     for backend in (("agfs", "sql") if vector == "opengauss" else ("agfs",))]
+    + [pytest.param(source, target, "opengauss", id=f"offline-{source}-to-{target}")
+       for source, target in (("agfs", "sql"), ("sql", "agfs"))],
 )
-def test_same_storage_migration_and_new_process_retrieval(tmp_path, backend, vector_backend, request):
-    source, target = (new_config(backend, side) for side in ("source", "target"))
-    if backend == "sql":
+def test_migration_and_new_process_retrieval(tmp_path, source_backend, target_backend, vector_backend, request):
+    online = source_backend == target_backend
+    source = new_config(source_backend, "source")
+    target = new_config(target_backend, "target")
+    if target_backend == "sql":
         target.sql_dialect = "auto"
     target.opengauss_dimension = 16
     assert vector_backend in {"opengauss", "chroma", "milvus"}
@@ -225,7 +231,8 @@ def test_same_storage_migration_and_new_process_retrieval(tmp_path, backend, vec
             adapter.restore(kind, rows)
     package = tmp_path / "migration.tar.gz"
     exported = MigrationService(source, asset_root=source_assets).export(package)
-    preview = MigrationService(target, asset_root=target_assets).preview(package)
+    migration = MigrationService(target, asset_root=target_assets)
+    preview = migration.preview(package) if online else migration.preflight(package)
     assert preview["data"] == exported["data"]
     comparison = preview["compatibility"]
     assert comparison["source"]["embedding"]["dimension"] == 8
@@ -237,8 +244,12 @@ def test_same_storage_migration_and_new_process_retrieval(tmp_path, backend, vec
         if cfg.storage_backend == "sql":
             assert description["database_type"] == os.environ.get("MIGRATION_TEST_DIALECT", "postgresql")
             assert description["database_version"]
-    restored = MigrationService(target, asset_root=target_assets).import_package(package)
-    assert_merged_package(package, target, restored, exported["data"], target_assets)
+    if online:
+        restored = migration.import_package(package)
+        assert_merged_package(package, target, restored, exported["data"], target_assets)
+    else:
+        restored = migration.restore(package)
+        assert restored["data"] == exported["data"]
     assert restored["index_records"] == 13
     # A fresh interpreter uses the application's normal storage/provider readers.
     cfg_file = tmp_path / "cfg.json"
@@ -274,8 +285,11 @@ print('NEW_PROCESS_RETRIEVAL_OK',cfg.storage_backend)
     )
     assert result.returncode == 0, result.stdout + result.stderr
     assert "NEW_PROCESS_RETRIEVAL_OK" in result.stdout
-    repeated = MigrationService(target, asset_root=target_assets).preview(package)
-    assert repeated["counts"]["new"] == 0
+    if online:
+        assert migration.preview(package)["counts"]["new"] == 0
+    else:
+        with pytest.raises(ValueError, match="not empty"):
+            migration.preflight(package)
 
 
 def assert_merged_package(path, target, result, expected, asset_root=None):

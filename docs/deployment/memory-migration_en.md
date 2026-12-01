@@ -26,6 +26,8 @@ Online import supports empty and populated targets. The source and target must u
 
 Online preflight and import reject targets with a standalone SQLite lexical projection. AGFS vector-free retrieval can rebuild its full-text cache after import.
 
+For Chroma targets, online preflight and import require `chromadb>=1.5.2` on the target service to read the collection dimension and release client caches during maintenance.
+
 Set `OGMEM_ROOT_API_KEY` in your administrator environment and use the target service URL.
 
 ```bash

@@ -38,6 +38,10 @@ _WRITE_LABELS = {
 }
 
 
+def target_job_result(outcome):
+    return {'outcome': outcome['phase'], **(json.loads(outcome['result'] or 'null') or {})}
+
+
 class ExecutorStore(MaintenanceStore):
     _active_export_job = (
         "SELECT tasks.id FROM gate JOIN tasks ON tasks.id=gate.task "
@@ -47,6 +51,10 @@ class ExecutorStore(MaintenanceStore):
     _running_exports = (
         "SELECT id,body FROM migration_jobs WHERE json_extract(body,'$.status')='running'"
         " AND json_extract(body,'$.kind')='export'"
+    )
+    _running_target_jobs = (
+        "SELECT id,body FROM migration_jobs WHERE json_extract(body,'$.status')='running'"
+        " AND json_extract(body,'$.kind') IN ('preflight','import','recover')"
     )
     _export_cleanup_pending = (
         "json_extract(body,'$.kind')='export' AND json_extract(body,'$.status')='failed'"
@@ -84,6 +92,9 @@ class ExecutorStore(MaintenanceStore):
         if job['kind'] == 'export':
             for field in ('artifact_id', 'recover_task', 'expected_sha256', 'cleanup_complete'):
                 job.pop(field, None)
+        else:
+            job.setdefault('artifact_id', None)
+            job['recover_task'] = job.get('recover_task') if job['kind'] == 'recover' else None
         return job
 
     @staticmethod
@@ -159,6 +170,31 @@ class ExecutorStore(MaintenanceStore):
                         self._reopen(db, active['id'])
         except BlockingIOError:
             pass  # A live executor or another participant still owns the job.
+        except sqlite3.OperationalError as exc:
+            if not sqlite_lock_contended(exc):
+                raise
+
+    def repair_interrupted_target_jobs(self):
+        with self._connection() as db:
+            if not db.execute(self._running_target_jobs + " LIMIT 1").fetchone():
+                return
+        try:
+            with self.job_execution_lock(), self.execution_lock(), self._transaction(timeout=0) as db:
+                active = self._active(db)
+                for row in db.execute(self._running_target_jobs).fetchall():
+                    job = self._decode_job(row['body'])
+                    job.update(status='failed', phase='interrupted',
+                               error='任务执行进程已退出，请检查维护状态并恢复。')
+                    if job['kind'] in {'import', 'recover'}:
+                        task = job['recover_task'] or job['id']
+                        outcome = db.execute('SELECT phase,result FROM imports WHERE id=?', (task,)).fetchone()
+                        terminal = {'succeeded'} if job['kind'] == 'import' else {'restored', 'unchanged', 'succeeded'}
+                        if (not active or active['id'] != task) and outcome and outcome['phase'] in terminal:
+                            job.pop('error')
+                            job.update(status='succeeded', phase='complete', result=target_job_result(outcome))
+                    self._write_job(db, job)
+        except BlockingIOError:
+            pass  # The executor still owns an execution lock.
         except sqlite3.OperationalError as exc:
             if not sqlite_lock_contended(exc):
                 raise

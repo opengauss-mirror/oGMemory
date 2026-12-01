@@ -1,14 +1,13 @@
 """Durable migration jobs shared by the normal server's local worker processes."""
-import json
 import logging
 import os
-import sqlite3
 import threading
 import time
 import uuid
 
 from service.migration.durability import sync_directory_and_parent
-from service.migration.maintenance import MaintenanceError, sqlite_lock_contended
+from service.migration.executor import target_job_result
+from service.migration.maintenance import MaintenanceError
 from service.migration.package import PackageError
 
 logger = logging.getLogger(__name__)
@@ -19,14 +18,6 @@ MAX_UPLOAD_BYTES = 10 * 1024**3
 def _job_binding(kind, artifact, recover_task):
     return (None if kind == 'export' else artifact,
             recover_task if kind == 'recover' else None)
-
-
-def _load_job(body):
-    job = json.loads(body)
-    # Apply the same binding to historical rows and new idempotent requests.
-    job['artifact_id'], job['recover_task'] = _job_binding(
-        job['kind'], job.get('artifact_id'), job.get('recover_task'))
-    return job
 
 
 class InstanceJobs:
@@ -41,7 +32,7 @@ class InstanceJobs:
 
     def _refresh_interrupted_jobs(self):
         self.gate.retire_interrupted_exports()
-        self._repair_interrupted_target_jobs()
+        self.gate.repair_interrupted_target_jobs()
 
     def get_after_recovery(self, identity):
         self._refresh_interrupted_jobs()
@@ -50,34 +41,6 @@ class InstanceJobs:
     def recent(self):
         self._refresh_interrupted_jobs()
         return self.gate.recent_jobs()
-
-    def _repair_interrupted_target_jobs(self):
-        running = ("SELECT id,body FROM migration_jobs WHERE json_extract(body,'$.status')='running'"
-                   " AND json_extract(body,'$.kind') IN ('preflight','import','recover')")
-        with self.gate._connection() as db:
-            if not db.execute(running + " LIMIT 1").fetchone():
-                return
-        try:
-            with self.gate.job_execution_lock(), self.gate.execution_lock(), self.gate._transaction(timeout=0) as db:
-                active = self.gate._active(db)
-                for row in db.execute(running).fetchall():
-                    job = _load_job(row['body'])
-                    job.update(status='failed', phase='interrupted', error='任务执行进程已退出，请检查维护状态并恢复。')
-                    if job['kind'] in {'import', 'recover'}:
-                        task = job.get('recover_task') or job['id']
-                        outcome = db.execute('SELECT phase,result FROM imports WHERE id=?', (task,)).fetchone()
-                        terminal = {'succeeded'} if job['kind'] == 'import' else {'restored', 'unchanged', 'succeeded'}
-                        if (not active or active['id'] != task) and outcome and outcome['phase'] in terminal:
-                            job.pop('error')
-                            job.update(status='succeeded', phase='complete', result={
-                                'outcome': outcome['phase'], **(json.loads(outcome['result'] or 'null') or {})})
-                    job['updated_at'] = time.time()
-                    db.execute('UPDATE migration_jobs SET body=? WHERE id=?', (json.dumps(job), row['id']))
-        except BlockingIOError:
-            pass
-        except sqlite3.OperationalError as exc:
-            if not sqlite_lock_contended(exc):
-                raise
 
     def artifact(self, identity):
         path = self.root / f'upload-{uuid.UUID(identity)}.tar.gz'
@@ -182,7 +145,7 @@ class InstanceJobs:
             else:
                 result = self.migration.recover(source, task=job['recover_task'], progress=progress)
             if kind in {'import', 'recover'}:
-                result = {'outcome': result['phase'], **(json.loads(result['result'] or 'null') or {})}
+                result = target_job_result(result)
             job.update(status='succeeded', phase='complete', result=result)
             self.gate.save_job(job)
         except Exception as exc:

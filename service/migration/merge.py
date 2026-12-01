@@ -456,7 +456,7 @@ class MergePlan:
         return rewritten
 
     def _directories(self, resolve):
-        from index.directory_summarizer import DirectorySummarizer, DirectorySummary
+        from index.directory_summarizer import ChildSummary, DirectorySummarizer
 
         self.db.execute('CREATE TABLE directories(key TEXT PRIMARY KEY)')
         for record in self.changes('nodes'):
@@ -483,24 +483,25 @@ class MergePlan:
             owner_type, _, owner = record['owner_space'].partition(':')
             ctx = RequestContext(record['account_id'], owner if owner_type == 'user' else '',
                                  owner if owner_type == 'agent' else '', '', 'migration')
-            children, categories, refs, count = [], set(), [], 0
-            for child in staged.children(key):
-                if child['account_id'] != record['account_id'] or child['owner_space'] != record['owner_space']:
-                    raise PackageError('directory children cross owner boundary')
-                if child['abstract'] and len(children) < 50:
+            def children():
+                for child in staged.children(key):
+                    if child['account_id'] != record['account_id'] or child['owner_space'] != record['owner_space']:
+                        raise PackageError('directory children cross owner boundary')
+                    if not child['abstract']:
+                        continue
                     try:
-                        refs.extend(summary_source_refs(staged, node_object(child), ctx))
+                        refs = summary_source_refs(staged, node_object(child), ctx)
                     except NodeNotFoundError:
                         continue
-                    children.append({name: child[name] for name in ('uri', 'abstract', 'category')})
-                count += 1
-                categories.add(child['category'])
-            summary = (summarizer._generate_summary(record['uri'], children) if children
-                       else DirectorySummary('空目录', '', 0, []))
+                    uri = child['uri']
+                    yield ChildSummary(uri=uri, name=uri.rstrip('/').rsplit('/', 1)[-1],
+                                       abstract=child['abstract'], category=child['category'] or 'unknown',
+                                       is_directory=uri.endswith('/'), has_abstract=True, source_refs=refs)
+
+            summary, metadata = summarizer.summarize_children(record['uri'], children(), max_examples=50)
             record.update(abstract=summary.abstract, overview=summary.overview, content='',
                           version=record['version'] + 1, updated_at=datetime.now(UTC).isoformat())
-            record['metadata'].update(node_type='directory', child_count=count, categories=sorted(categories),
-                                      evidence_source_refs=refs)
+            record['metadata'].update(metadata)
             self._put('nodes', record, changed=True)
 
     def prepared_nodes(self, prepare):

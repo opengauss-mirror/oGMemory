@@ -19,6 +19,9 @@ from service.migration.storage import storage
 from tests.unit.commit.test_memory_identity import memory
 
 
+pytestmark = pytest.mark.integration
+
+
 @pytest.mark.parametrize('fts', ['literal', 'sqlite_bm25', 'disabled'])
 def test_vector_free_migration_and_recovery(tmp_path, monkeypatch, fts):
     monkeypatch.setattr(MemoryService, 'start_extraction_recovery', lambda s: None)

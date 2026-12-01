@@ -440,7 +440,7 @@ class ChromaVectorIndex(VectorIndex):
         """Release this client's SDK cache while all instance accesses are paused."""
         close = getattr(self._client, "close", None)
         if not callable(close):
-            raise ValueError("online migration requires a Chroma client with close() support")
+            raise ValueError("online migration requires chromadb>=1.5.2 with client close() support")
         with self._locked():
             close()
 
@@ -471,14 +471,19 @@ class ChromaVectorIndex(VectorIndex):
         with self._locked():
             if empty and self._collection.count():
                 raise ValueError("target vector index is not empty")
+            if not include_embedding and not callable(getattr(self._client, "close", None)):
+                raise ValueError("online migration requires chromadb>=1.5.2 with client close() support")
             # Fetch the persisted collection constraint, not this client's cached
             # model or HNSW reader (another process may have indexed new rows).
             try:
                 collection = self._client.get_collection(self._collection.name)
-                get_model = getattr(collection, "get_model", None)
+            except Exception as exc:
+                raise ValueError("target Chroma index dimension could not be validated") from exc
+            get_model = getattr(collection, "get_model", None)
+            if not include_embedding and not callable(get_model):
+                raise ValueError("online migration requires chromadb>=1.5.2 with metadata-only dimension validation")
+            try:
                 if not callable(get_model):
-                    if not include_embedding:
-                        raise ValueError("Chroma SDK lacks metadata-only dimension validation; upgrade chromadb")
                     # Older SDKs support the offline contract through a query.
                     # Use the freshly fetched collection, not a stale handle.
                     collection.query(query_embeddings=[[0.0] * self._dimension],

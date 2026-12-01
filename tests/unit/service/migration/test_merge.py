@@ -241,11 +241,11 @@ def test_single_segment_resource_directory_is_rebuilt_on_child_insert(tmp_path):
         assert first['abstract'] in directory['overview'] and second['abstract'] in directory['overview']
 
 
-def test_directory_counts_children_without_abstract_beyond_summary_limit(tmp_path):
+def test_directory_counts_eligible_children_beyond_summary_limit(tmp_path):
     parent = node()
     parent.update(uri='ctx://acme/users/alice/memories/preferences/', category='preferences', content='')
     children = [{**node(), 'uri': parent['uri'] + f'item-{index:03}',
-                 'abstract': '' if index == 50 else f'Preference {index}'} for index in range(51)]
+                 'abstract': '' if index == 50 else f'Preference {index}'} for index in range(52)]
     stack, target, source = inventories(tmp_path, {}, {'nodes': [parent, *children]})
     with stack:
         plan = MergePlan(tmp_path / 'plan.db', target, source, PolicyConflictResolver(target, llm=None))

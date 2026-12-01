@@ -635,15 +635,23 @@ class AGFSStorage:
             path = self.prefix + uri_to_path(record['uri'])
             names = {entry['name'] for entry in self._ls(path)}
             if '.meta.json' not in names:
-                self.restore('nodes', [record])
-                continue
-            old = json.loads(self._read(path + '.meta.json'))
-            meta = {**old, **record['metadata'],
+                self._mkdir(path)
+                self._write_node(path, record)
+            else:
+                existing = json.loads(self._read(path + '.meta.json'))
+                if not isinstance(existing, dict):
+                    raise PackageError('invalid AGFS node metadata')
+                self._write_node(path, record, existing)
+
+    def _write_node(self, path, record, existing_metadata=None):
+        metadata = {**(existing_metadata or {}), **record['metadata'],
                     **{key: record[key] for key in MIRRORS if key in record and key != 'account_id'}}
-            for name, text in [('content.md', record['content']), ('.abstract.md', record['abstract']),
-                               ('.overview.md', record['overview']),
-                               ('.meta.json', json.dumps(meta, ensure_ascii=False))]:
-                self._write(path + name, text.encode('utf-8'))
+        for name, field in [('content.md', 'content'), ('.abstract.md', 'abstract'),
+                            ('.overview.md', 'overview')]:
+            self._write(path + name, record[field].encode('utf-8'))
+        if existing_metadata is None:
+            self._write(path + '.relations.json', b'[]')
+        self._write(path + '.meta.json', json.dumps(metadata, ensure_ascii=False).encode('utf-8'))
 
     def replace_relations(self, records):
         from fs.agfs_adapter.agfs_context_fs import uri_to_path
@@ -669,15 +677,7 @@ class AGFSStorage:
                 r = archive_to_node(r)
             path = self.prefix + uri_to_path(r["uri"])
             self._mkdir(path)
-            meta = {**r["metadata"], **{k: r[k] for k in MIRRORS if k in r and k != "account_id"}}
-            for name, value in [
-                ("content.md", r["content"]),
-                (".abstract.md", r["abstract"]),
-                (".overview.md", r["overview"]),
-                (".relations.json", "[]"),
-                (".meta.json", json.dumps(meta, ensure_ascii=False)),
-            ]:
-                self._write(path + name, value.encode("utf-8"))
+            self._write_node(path, r)
 
 
 @contextmanager
