@@ -9,7 +9,7 @@ from contextlib import contextmanager
 
 from service.migration.durability import discard_export_artifacts
 from service.migration.file_lock import exclusive_file
-from service.migration.maintenance import MaintenanceError, MaintenanceStore, ResourceClosePending
+from service.migration.maintenance import MaintenanceError, MaintenanceStore, ResourceClosePending, sqlite_lock_contended
 from service.migration.participants import Participant
 from service.migration.service_admission import ServiceAdmission
 
@@ -130,8 +130,13 @@ class ExecutorStore(MaintenanceStore):
             return db.execute(self._exports_to_clean + ' LIMIT 1').fetchone() is not None
 
     def clean_failed_exports(self):
-        with self._connection() as db:
-            cleanup = db.execute(self._exports_to_clean).fetchall()
+        try:
+            with self._connection() as db:
+                cleanup = db.execute(self._exports_to_clean).fetchall()
+        except sqlite3.OperationalError as exc:
+            if not sqlite_lock_contended(exc):
+                raise
+            return
         for row in cleanup:
             self._clean_failed_export(row['id'])
 
@@ -157,7 +162,7 @@ class ExecutorStore(MaintenanceStore):
         except BlockingIOError:
             pass  # A live executor or another participant still owns the job.
         except sqlite3.OperationalError as exc:
-            if exc.sqlite_errorcode not in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
+            if not sqlite_lock_contended(exc):
                 raise
 
     def _clean_failed_export(self, task):
@@ -179,7 +184,7 @@ class ExecutorStore(MaintenanceStore):
         except BlockingIOError:
             pass  # Another participant owns this cleanup.
         except sqlite3.OperationalError as exc:
-            if exc.sqlite_errorcode not in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
+            if not sqlite_lock_contended(exc):
                 raise
         except OSError:
             logger.exception('Unable to clean failed export %s', task)

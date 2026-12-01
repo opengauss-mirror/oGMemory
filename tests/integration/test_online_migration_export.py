@@ -605,7 +605,15 @@ def test_snapshot_rejected_write_can_retry_same_request(tmp_path, monkeypatch, b
 
         retry = client.post("/api/v1/memories/write", json=payload)
         assert retry.status_code == 200
-        assert retry.json["request_status"] == "SUCCEEDED", retry.json
+        receipt = retry.json
+        assert receipt["accepted"] is True
+        deadline = time.monotonic() + 10
+        while receipt["request_status"] == "PROJECTING" and time.monotonic() < deadline:
+            time.sleep(.05)
+            status = client.get(f"/api/v1/sessions/{ctx.session_id}/write-requests/{request_id}")
+            assert status.status_code == 200
+            receipt = status.json
+        assert receipt["request_status"] == "SUCCEEDED", receipt
         with storage(cfg) as adapter:
             entities = [node for node in adapter.records("nodes") if node["category"] == "entity"]
         assert len(entities) == 1

@@ -178,6 +178,28 @@ def test_old_export_cleanup_does_not_block_a_new_export(queue, monkeypatch):
         repair.result(timeout=5)
 
 
+def test_export_cleanup_retries_after_extended_sqlite_busy(queue, monkeypatch):
+    import sqlite3
+
+    task = str(uuid.uuid4())
+    queue.gate.save_job(dict(id=task, kind='export', status='failed', phase='interrupted'))
+    artifact = queue.gate.export_path(task)
+    artifact.touch()
+    error = sqlite3.OperationalError('database is locked')
+    error.sqlite_errorcode = sqlite3.SQLITE_BUSY_RECOVERY
+
+    def locked(*args, **kwargs):
+        raise error
+
+    with monkeypatch.context() as patch:
+        patch.setattr(queue.gate, '_transaction', locked)
+        queue.gate.clean_failed_exports()
+    assert not artifact.exists()
+    assert queue.gate.has_failed_exports_to_clean()
+    queue.gate.clean_failed_exports()
+    assert not queue.gate.has_failed_exports_to_clean()
+
+
 @pytest.mark.parametrize('mode', ['export', 'import'])
 def test_job_recovery_leaves_unrelated_maintenance_alone(queue, mode):
     queue.gate.enter('separate-maintenance', mode=mode)

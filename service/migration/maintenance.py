@@ -19,6 +19,11 @@ class OperationKind(Enum):
 _PENDING_ACK = "(participants.stage IS NOT tasks.phase OR participants.error IS NOT NULL)"
 
 
+def sqlite_lock_contended(error):
+    # SQLite encodes the primary result in the low byte of extended codes.
+    return (getattr(error, 'sqlite_errorcode', 0) & 0xff) in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED)
+
+
 class ResourceClosePending(MaintenanceError):
     _components = ('lexical', 'vector', 'embedder', 'pool')
 
@@ -55,7 +60,7 @@ class MaintenanceStore:
                     break
                 except sqlite3.OperationalError as exc:
                     # Concurrent cold starts can race the journal transition.
-                    if exc.sqlite_errorcode not in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED) or time.monotonic() >= deadline:
+                    if not sqlite_lock_contended(exc) or time.monotonic() >= deadline:
                         raise
                     time.sleep(.02)
         with self._transaction() as db:
