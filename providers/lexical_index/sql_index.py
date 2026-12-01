@@ -19,7 +19,6 @@ from core.lexical import (
     DEFAULT_MAX_QUERY_TERMS,
     LexicalAnalyzer,
     LexicalRecord,
-    LexicalSQLResources,
 )
 from core.projection_ownership import check_projection_owner
 from fs.sql_adapter.postgresql_dialect import PostgreSQLDialect
@@ -102,7 +101,7 @@ class SQLNativeProjectionStore:
 
     migration_read_methods = frozenset({
         'health',
-        'dirty_generations', 'matches_scope', 'migration_record_count', 'migration_sql_resources', 'ready_scopes'
+        'dirty_generations', 'ready_scopes'
     })
 
     supported_filters = _FILTER_COLUMNS
@@ -218,13 +217,6 @@ class SQLNativeProjectionStore:
     @property
     def _scope_tombstones_table(self) -> str:
         return f"{self._table}_scope_tombstones"
-
-    def migration_sql_resources(self) -> LexicalSQLResources:
-        # DDL uses unquoted identifiers, so physical names are folded to lowercase.
-        tables = (self._metadata_table, self._docs_table, self._tombstones_table, self._rebuilds_table,
-                  self._rebuild_docs_table, self._scope_epochs_table, self._scope_tombstones_table)
-        return LexicalSQLResources(self._shared_pool.connection_string, tuple(name.lower() for name in tables),
-                                   (self._generation_sequence.lower(),))
 
     @property
     def _schema_identity(self) -> str:
@@ -358,42 +350,6 @@ class SQLNativeProjectionStore:
                     (account_id, *spaces),
                 )
                 return frozenset(str(row[0]) for row in cur.fetchall())
-        finally:
-            self._return(conn)
-
-    def migration_record_count(self):
-        conn = self._borrow()
-        try:
-            with conn.cursor() as cur:
-                cur.execute(f"SELECT COUNT(*) FROM {self._docs_table}")
-                return cur.fetchone()[0]
-        finally:
-            self._return(conn)
-
-    def matches_scope(self, account_id, owner_space, records):
-        """Compare the published scope with the expected records in bounded batches."""
-        from itertools import islice
-        if owner_space not in self.ready_scopes(account_id, [owner_space]):
-            return False
-        conn = self._borrow()
-        try:
-            with conn.cursor() as cur:
-                expected_count = 0
-                records = iter(records)
-                while batch := list(islice(records, self._max_write_batch_size)):
-                    expected = {}
-                    for record in batch:
-                        item = self._prepare_record(record)
-                        expected[record.id] = (record.uri, record.level, item.metadata_json, item.content)
-                    cur.execute(f"SELECT record_id, uri, level, metadata_json, content FROM {self._docs_table} "
-                                "WHERE account_id=%s AND owner_space=%s AND record_id=ANY(%s)",
-                                (account_id, owner_space, list(expected)))
-                    if {row[0]: tuple(row[1:]) for row in cur} != expected:
-                        return False
-                    expected_count += len(batch)
-                cur.execute(f"SELECT count(*) FROM {self._docs_table} WHERE account_id=%s AND owner_space=%s",
-                            (account_id, owner_space))
-                return cur.fetchone()[0] == expected_count
         finally:
             self._return(conn)
 

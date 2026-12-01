@@ -207,25 +207,6 @@ def test_online_export_includes_agfs_node_with_a_lock_shaped_name(tmp_path):
         assert [record['uri'] for record in package.records('nodes')] == [node['uri']]
 
 
-@pytest.mark.parametrize('backend', ['sql', 'agfs'])
-def test_relation_merge_keeps_existing_edges_and_read_mirror(backend):
-    cfg = new_config(backend, 'relation-merge')
-    data = fixtures()
-    first = data['relations'][0]
-    second = {**first, 'relation_type': 'supports'}
-    with storage(cfg) as adapter:
-        adapter.restore('nodes', data['nodes'])
-        adapter.restore('relations', [first])
-        adapter.replace_relations([second, second])
-        expected = [first, second]
-        assert sorted(adapter.records('relations'), key=lambda r: r['relation_type']) == sorted(expected, key=lambda r: r['relation_type'])
-        if backend == 'sql':
-            with adapter.conn.cursor() as cur:
-                cur.execute('SELECT relations FROM context_nodes WHERE uri=%s', (first['from_uri'],))
-                mirror = cur.fetchone()[0]
-            assert sorted(mirror, key=lambda r: r['relation_type']) == sorted(expected, key=lambda r: r['relation_type'])
-
-
 @pytest.mark.parametrize('method', ['write_node', 'write_node_with_outbox'])
 def test_review_sql_conflict_and_snapshot_read(tmp_path, monkeypatch, method):
     from dataclasses import replace

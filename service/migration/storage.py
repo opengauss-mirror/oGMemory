@@ -6,7 +6,7 @@ import json
 import re
 from collections.abc import Iterable, Iterator
 from contextlib import contextmanager, nullcontext
-from itertools import chain, groupby
+from itertools import groupby
 from typing import Protocol
 
 from core.agfs_layout import LEXICAL_OUTBOX_DIR
@@ -222,36 +222,11 @@ class SQLStorage:
                     yield _stored_edge(edge)
         self._finish_read()
 
-    def merge_nodes(self, records):
-        """Apply planned changes under exclusive maintenance; preserve runtime metadata."""
-        from psycopg2.extras import Json
-
+    def restore(self, kind, records):
         with sql_transaction_outcome(self.conn) as commit:
-            columns = [key for key in NODE_FIELDS if key not in {'uri', 'account_id'}]
-            for record in records:
-                with self.conn.cursor() as cur:
-                    cur.execute("SELECT set_config('app.account_id', %s, true)", (record['account_id'],))
-                    assignments = ','.join(
-                        'metadata=metadata || %s::jsonb' if key == 'metadata' else f'{key}=%s'
-                        for key in columns)
-                    values = [Json(record[key]) if key == 'metadata' else record[key] for key in columns]
-                    cur.execute(f'UPDATE context_nodes SET {assignments} WHERE uri=%s AND account_id=%s',
-                                [*values, record['uri'], record['account_id']])
-                    updated = cur.rowcount
-                if not updated:
-                    self._restore('nodes', [record], commit=commit)
-                    commit()
+            self._restore(kind, records, commit=commit)
 
-    def replace_relations(self, records):
-        # Existing rows own projections and must survive the mirror update.
-        with sql_transaction_outcome(self.conn) as commit:
-            self._restore("relations", records, commit=commit, preserve_existing_edges=True)
-
-    def restore(self, kind, records, *, preserve_existing_edges=False):
-        with sql_transaction_outcome(self.conn) as commit:
-            self._restore(kind, records, commit=commit, preserve_existing_edges=preserve_existing_edges)
-
-    def _restore(self, kind, records, *, commit, preserve_existing_edges=False):
+    def _restore(self, kind, records, *, commit):
         from psycopg2.extras import Json
 
         columns = {"nodes": NODE_FIELDS, "archives": ARCHIVE_FIELDS, "relations": EDGE_FIELDS}[kind]
@@ -271,33 +246,16 @@ class SQLStorage:
         with self.conn.cursor() as cur:
             for source, group in groups:
                 edges = []
-                if preserve_existing_edges:
-                    account = identity(source)[0]
-                    cur.execute("SELECT set_config('app.account_id', %s, true)", (account,))
-                    cur.execute("SELECT relations FROM context_nodes WHERE account_id=%s AND uri=%s "
-                                "AND NOT EXISTS (SELECT 1 FROM relation_edges WHERE account_id=%s AND from_uri=%s)",
-                                (account, source, account, source))
-                    legacy = cur.fetchone()
-                    if legacy and legacy[0]:
-                        group = chain((_stored_edge(edge) for edge in legacy[0]), group)
                 for record in group:
                     r = dict(record)
                     if kind == "relations":
                         r["account_id"] = identity(r["from_uri"])[0]
-                        if not preserve_existing_edges:
-                            edges.append(record)
+                        edges.append(record)
                     cur.execute("SELECT set_config('app.account_id', %s, true)", (r["account_id"],))
                     values = [Json(r[k]) if k in {"metadata", "messages"} else r[k] for k in columns]
                     parameters = ','.join(['%s'] * len(columns))
                     insert = f"INSERT INTO {table} ({','.join(columns)})"
-                    if preserve_existing_edges:
-                        cur.execute(
-                            f"{insert} SELECT {parameters} WHERE NOT EXISTS (SELECT 1 FROM relation_edges "
-                            "WHERE account_id=%s AND from_uri=%s AND to_uri=%s AND relation_type=%s)",
-                            [*values, r["account_id"], source, r["to_uri"], r["relation_type"]],
-                        )
-                    else:
-                        cur.execute(f"{insert} VALUES ({parameters})", values)
+                    cur.execute(f"{insert} VALUES ({parameters})", values)
                     n += 1
                     if n % 256 == 0:
                         commit()
@@ -305,11 +263,6 @@ class SQLStorage:
                     # The final insert may have committed and reset the tenant setting.
                     account = identity(source)[0]
                     cur.execute("SELECT set_config('app.account_id', %s, true)", (account,))
-                    if preserve_existing_edges:
-                        cur.execute(f"SELECT {','.join(EDGE_FIELDS)} FROM relation_edges "
-                                    "WHERE account_id=%s AND from_uri=%s ORDER BY to_uri,relation_type",
-                                    (account, source))
-                        edges = [dict(zip(EDGE_FIELDS, row, strict=True)) for row in cur.fetchall()]
                     cur.execute(
                         "UPDATE context_nodes SET relations=%s::jsonb WHERE uri=%s AND account_id=%s",
                         (Json(edges), source, account),
@@ -621,37 +574,6 @@ class AGFSStorage:
                     raise
             with self._write_scope():
                 self.client.mkdir(current)
-
-    def merge_nodes(self, records):
-        from fs.agfs_adapter.agfs_context_fs import uri_to_path
-
-        for record in records:
-            path = self.prefix + uri_to_path(record['uri'])
-            names = {entry['name'] for entry in self._ls(path)}
-            if '.meta.json' not in names:
-                self.restore('nodes', [record])
-                continue
-            old = json.loads(self._read(path + '.meta.json'))
-            meta = {**old, **record['metadata'],
-                    **{key: record[key] for key in MIRRORS if key in record and key != 'account_id'}}
-            for name, text in [('content.md', record['content']), ('.abstract.md', record['abstract']),
-                               ('.overview.md', record['overview']),
-                               ('.meta.json', json.dumps(meta, ensure_ascii=False))]:
-                self._write(path + name, text.encode('utf-8'))
-
-    def replace_relations(self, records):
-        from fs.agfs_adapter.agfs_context_fs import uri_to_path
-
-        for source, group in groupby(records, key=lambda record: record['from_uri']):
-            directory = self.prefix + uri_to_path(source)
-            path = directory + '.relations.json'
-            names = {entry['name'] for entry in self._ls(directory.rstrip('/'))}
-            existing = json.loads(self._read(path)) if '.relations.json' in names else ()
-            edges = {}
-            for edge in chain(existing, group):
-                key = (edge['to_uri'], edge['relation_type'], edge.get('target_created_at'))
-                edges.setdefault(key, edge)
-            self._write(path, json.dumps(list(edges.values()), ensure_ascii=False).encode('utf-8'))
 
     def restore(self, kind, records):
         from fs.agfs_adapter.agfs_context_fs import uri_to_path

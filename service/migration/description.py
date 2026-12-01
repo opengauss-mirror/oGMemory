@@ -108,23 +108,3 @@ def validate_instance_features(cfg):
         raise PackageError(
             "MemoryBot is enabled; stop its workers and disable it before migration"
         )
-
-
-def validate_migration_scope(manifest, cfg):
-    """Reject unsupported source transitions before opening target resources."""
-    validate_instance_features(cfg)
-    source = manifest.get("source_environment")
-    if source is None:
-        raise PackageError("迁移包缺少来源环境描述，无法确认同源迁移；请在源端重新导出。")
-    content = source["content_storage"]
-    if content["backend"] != cfg.storage_backend:
-        raise PackageError("当前仅支持同源迁移：内容存储类型必须一致。")
-    if cfg.storage_backend == "sql":
-        from fs.sql_adapter.pool import resolve_connection_dialect
-
-        dialect = resolve_connection_dialect(cfg.sql_dialect, getattr(cfg, "sql_connection_string", ""))
-        if content["database_type"] != dialect.name:
-            raise PackageError("当前仅支持同源迁移：SQL 数据库类型必须一致。")
-    vector = "none" if getattr(cfg, "agfs_retrieval_enabled", False) else cfg.vector_db_type
-    if source["vector_storage"]["backend"] != vector:
-        raise PackageError("当前仅支持同源迁移：向量后端必须一致。")
