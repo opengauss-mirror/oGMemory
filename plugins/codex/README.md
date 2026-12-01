@@ -60,11 +60,24 @@ authentication configuration needs attention; a 403 means access needs attention
 ## Install from this repository
 
 ```text
-codex plugin marketplace add https://gitcode.com/opengauss/oGMemory.git --ref dev --sparse .agents/plugins --sparse plugins/ogmemory
+codex plugin marketplace add https://gitcode.com/opengauss/oGMemory.git --ref dev --sparse .agents/plugins --sparse plugins/codex
 codex plugin add ogmemory@ogmemory
 ```
 
 Refresh Codex, install `ogmemory`, then open `/hooks` and trust its lifecycle hooks.
+
+### Upgrade from legacy `plugins/ogmemory` path
+
+Codex retains the original `--sparse` paths on `codex plugin marketplace upgrade`, so older installations configured with `--sparse plugins/ogmemory` will not check out `plugins/codex`. Remove the legacy plugin and marketplace before re-adding with the new path (your `~/.ogmemory/codex-plugin.json` is unaffected):
+
+```text
+codex plugin remove ogmemory@ogmemory
+codex plugin marketplace remove ogmemory
+codex plugin marketplace add https://gitcode.com/opengauss/oGMemory.git --ref dev --sparse .agents/plugins --sparse plugins/codex
+codex plugin add ogmemory@ogmemory
+```
+
+Restart Codex and confirm all 11 hooks remain trusted in `/hooks`.
 
 ## Verify
 

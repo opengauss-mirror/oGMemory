@@ -154,8 +154,11 @@ def build_artifacts(adapter: str, connection: Connection) -> dict[str, str]:
             "or set OG_MEMORY_CODEX_CONFIG to its path on the Agent machine.\n"
             "2. If needed, install the repository's Codex plugin:\n\n"
             "       codex plugin marketplace add https://gitcode.com/opengauss/oGMemory.git "
-            "--ref dev --sparse .agents/plugins --sparse plugins/ogmemory\n"
+            "--ref dev --sparse .agents/plugins --sparse plugins/codex\n"
             "       codex plugin add ogmemory@ogmemory\n\n"
+            "   If upgrading an existing install added with --sparse plugins/ogmemory, "
+            "run 'codex plugin remove ogmemory@ogmemory' and 'codex plugin marketplace "
+            "remove ogmemory' before running the two commands above.\n"
             "3. Refresh Codex and trust its hooks in /hooks. Hook scripts require Python 3.\n"
         )
     elif adapter == "zcode":
@@ -213,7 +216,7 @@ def build_artifacts(adapter: str, connection: Connection) -> dict[str, str]:
         })
         files["ogmemory_deepagents.py"] = (
             "from deepagents import create_deep_agent\n"
-            "from integrations.deepagents import OGMemoryMiddleware\n"
+            "from plugins.deepagents import OGMemoryMiddleware\n"
             "from langgraph.checkpoint.memory import InMemorySaver\n\n"
             "memory = OGMemoryMiddleware.from_env()\n"
             "agent = create_deep_agent(middleware=[memory], checkpointer=InMemorySaver())\n\n"

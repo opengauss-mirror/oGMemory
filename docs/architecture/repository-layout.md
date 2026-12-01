@@ -45,15 +45,15 @@
 | `plugins/agent-plugins/` | 通用跨客户端 Agent Plugins 1.0（零依赖 Node.js stdio MCP 代理、内置 Skill 与打包脚本） |
 | `plugins/openclaw/` | OpenClaw Context Engine 原生插件 |
 | `plugins/claude-code/` | Claude Code 原生 Hooks 插件 |
-| `plugins/ogmemory/` | Codex 11 阶段原生 Hooks 插件 |
+| `plugins/codex/` | Codex 11 阶段原生 Hooks 插件 |
 | `plugins/zcode/` | ZCode 原生 Hooks 插件与本地 SQLite 投递队列 |
 | `plugins/opencode/` | OpenCode 生命周期 Hooks 插件 |
 | `plugins/deepseek-harness/` | DeepSeek Harness 插件（支持 `0.1.5-rc.2` 与 `0.2.1-rc.2`） |
 | `plugins/hermes/` | Hermes Agent 原生 `MemoryProvider` |
 | `plugins/qwenpaw/` | QwenPaw `PluginApi` 与 AgentScope 中间件插件 |
-| `integrations/deepagents/` | LangChain Deep Agents 进程内 Python 中间件（导入路径 `integrations.deepagents`） |
+| `plugins/deepagents/` | LangChain Deep Agents 进程内 Python 中间件（导入路径 `plugins.deepagents`） |
 
-> `plugins/` 存放可独立分发的客户端宿主插件；`integrations/` 存放进程内 Python 框架中间件。各客户端安装与接入详见[外部集成总览](../integrations/README_zh.md)。
+> `plugins/` 统一存放客户端宿主插件与进程内框架中间件。各客户端安装与接入详见[外部集成总览](../integrations/README_zh.md)。
 
 ---
 

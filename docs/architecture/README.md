@@ -85,7 +85,7 @@ Core domain objects live in `core/models.py` and `scene/models.py` as lightweigh
 | `TypedQuery` / `TokenBudget` / `ComposedContext` | `core/models.py` | Scoped retrieval query, 4-tier priority token budget allocator (`identity`, `session_state`, `archive`, `working_set`), and prompt-slot assembly contract. |
 | `SceneSnapshot` / `SceneRecord` | `scene/models.py` | Per-`(account_id, owner_space)` scenario memory snapshot protected by monotonic `revision` CAS, holding `SceneCluster` centroids, boundaries, timestamps, and versioned `SceneMember` lists. |
 
-### 1.3 Repository Layout (30 Top-Level Directories)
+### 1.3 Repository Layout (29 Top-Level Directories)
 
 | Group | Directory | Responsibility |
 | --- | --- | --- |
@@ -107,8 +107,7 @@ Core domain objects live in `core/models.py` and `scene/models.py` as lightweigh
 | **Infrastructure & Clients** | `agfs/` | Go AGFS server, storage plugins (`localfs`/`s3fs`/`sqlfs`/`queuefs`), CacheFS wrapper, and `libagfsbinding` native library |
 | | `cache_runtime/` | Standalone Go cache runtime module: unified KV contract, `RedisProvider`, and C ABI v1 `DynamicProvider` |
 | | `cli/` | Unified `ogmem` CLI (12 subcommands: onboarding, lifecycle, MCP, skills, migration, bot, eval, diagnostics) |
-| | `plugins/` | 9 installable native host plugins & portable bundle (`openclaw`, `claude-code`, `ogmemory` [Codex], `zcode`, `opencode`, `deepseek-harness`, `hermes`, `qwenpaw`, `agent-plugins`) |
-| | `integrations/` | In-process Python framework integrations (`integrations/deepagents/` LangChain Deep Agents middleware) |
+| | `plugins/` | 10 native host plugins, portable bundle, and in-process framework middleware (`openclaw`, `claude-code`, `codex`, `zcode`, `opencode`, `deepseek-harness`, `hermes`, `qwenpaw`, `deepagents`, `agent-plugins`) |
 | **Config, Deploy & QA** | `config/` | Reference YAML templates (`ogmem.reference.yaml`, `agfs/config.reference.yaml`, `operators.reference.yaml`, `m3/pipelines/*.yaml`) |
 | | `deploy/` | Docker Compose stacks, ARM64 quickstart, openGauss setup guides, and standalone upgrade scripts |
 | | `docker/` | Container Dockerfiles (Compose / Standalone / CV) and entrypoints |

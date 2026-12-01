@@ -2,7 +2,7 @@
 
 [Integrations Hub](../README.md) · [Agent Plugins](README.md) · English | [中文](codex.md)
 
-The native Codex plugin (`plugins/ogmemory/`) connects all **11 Codex lifecycle hooks** to a remote or local oGMemory HTTP service.
+The native Codex plugin (`plugins/codex/`) connects all **11 Codex lifecycle hooks** to a remote or local oGMemory HTTP service.
 
 ## 1. Prerequisites & Installation
 
@@ -15,14 +15,26 @@ For Windows Codex App users: prepare a reachable oGMemory server → install the
 ### 1.1 Install the Plugin
 
 ```bash
-codex plugin marketplace add https://gitcode.com/opengauss/oGMemory.git --ref dev --sparse .agents/plugins --sparse plugins/ogmemory
+codex plugin marketplace add https://gitcode.com/opengauss/oGMemory.git --ref dev --sparse .agents/plugins --sparse plugins/codex
 codex plugin add ogmemory@ogmemory
 codex plugin list
 ```
 
 Verify `ogmemory@ogmemory` is listed, restart Codex, open `/hooks`, and trust all **11 lifecycle hooks**.
 
-On Windows, if `codex` is not on `PATH`, locate the bundled `codex.exe` under `$env:LOCALAPPDATA\OpenAI\Codex\bin` and run the same `plugin marketplace add` / `plugin add` commands using the same Windows user and `CODEX_HOME` (`%USERPROFILE%\.codex`), then fully restart Codex App.
+> **Upgrading from the legacy `plugins/ogmemory` sparse path**: `codex plugin marketplace upgrade` reuses the previously saved `--sparse` paths and will not check out `plugins/codex`. Remove the old plugin and marketplace first, then re-add with the new path (your `~/.ogmemory/codex-plugin.json` is preserved):
+>
+> ```bash
+> codex plugin remove ogmemory@ogmemory
+> codex plugin marketplace remove ogmemory
+> codex plugin marketplace add https://gitcode.com/opengauss/oGMemory.git --ref dev --sparse .agents/plugins --sparse plugins/codex
+> codex plugin add ogmemory@ogmemory
+> codex plugin list
+> ```
+>
+> Restart Codex and re-trust the 11 hooks in `/hooks`.
+
+On Windows, if `codex` is not on `PATH`, locate the bundled `codex.exe` under `$env:LOCALAPPDATA\OpenAI\Codex\bin` and run the same `plugin marketplace` / `plugin` commands using the same Windows user and `CODEX_HOME` (`%USERPROFILE%\.codex`), then fully restart Codex App.
 
 ## 2. Connection & Configuration
 
@@ -65,7 +77,7 @@ Environment overrides (higher priority than JSON):
 
 ## 4. Lifecycle & Runtime Behavior
 
-The plugin wires all **11 lifecycle hooks** via [`plugins/ogmemory/hooks/hooks.json`](../../../plugins/ogmemory/hooks/hooks.json):
+The plugin wires all **11 lifecycle hooks** via [`plugins/codex/hooks/hooks.json`](../../../plugins/codex/hooks/hooks.json):
 
 | Codex Hook | oGMemory Endpoint | Timeout / Context Limit | Purpose |
 | --- | --- | --- | --- |
@@ -87,4 +99,5 @@ Every stage posts redacted events to `/api/v1/trace/events`. Hook failures fail 
 
 - **Recall misses across tasks**: Verify all 11 hooks are trusted in `/hooks`, confirm the config file location (`%USERPROFILE%\.ogmemory\codex-plugin.json` on Windows, separate from WSL2 home), inspect server logs (`ogmem logs --service ogmem`), and verify `account_id` / `user_id` / `agent_id`.
 - **Windows App config not taking effect**: Store `auto_capture` / `auto_recall` and connection settings in `codex-plugin.json` instead of shell-only env vars, then fully quit and relaunch Codex App.
+- **Missing plugin manifest after `marketplace upgrade`**: Existing installations created with `--sparse plugins/ogmemory` retain that sparse filter during upgrades and will not check out `plugins/codex`. Run `codex plugin remove ogmemory@ogmemory` and `codex plugin marketplace remove ogmemory`, then re-add the marketplace with `--sparse plugins/codex` and reinstall `ogmemory@ogmemory`.
 - **Endpoint unreachable**: Verify `/api/v1/health` (or `Test-NetConnection 127.0.0.1 -Port 8090` for WSL2) before retrying.

@@ -616,7 +616,7 @@ OpenClaw、DSH、Claude Code、Codex 的操作步骤见
 
 ## Codex 集成
 
-仓库内的 [`ogmemory` Codex 插件](plugins/ogmemory/) 可连接本机或远端 oGMemory HTTP 服务，并接入全部 Codex 生命周期 Hook，覆盖会话、提示、工具、权限、压缩、子代理、轮次完成和会话结束。安装与配置见 [Codex 对接指南](docs/integrations/agents/codex.md)。
+仓库内的 [`plugins/codex`](plugins/codex/) Codex 插件（`ogmemory@ogmemory`）可连接本机或远端 oGMemory HTTP 服务，并接入全部 Codex 生命周期 Hook，覆盖会话、提示、工具、权限、压缩、子代理、轮次完成和会话结束。安装与配置见 [Codex 对接指南](docs/integrations/agents/codex.md)。
 
 ---
 
@@ -640,7 +640,7 @@ DeepSeek Harness 连接 oGMemory HTTP 服务，并提供自动跨会话记忆召
 ## LangChain Deep Agents 集成
 
 安装 `python -m pip install '.[deepagents]'`，将
-`integrations.deepagents.OGMemoryMiddleware` 传入
+[`plugins.deepagents.OGMemoryMiddleware`](plugins/deepagents/) 传入
 `create_deep_agent(middleware=[...])`，即可自动召回记忆和写回完成轮次。
 支持同步与异步调用，通过 `configurable.thread_id` 隔离会话。
 详见 [Deep Agents 对接指南](docs/integrations/apis/deepagents.md) 和
