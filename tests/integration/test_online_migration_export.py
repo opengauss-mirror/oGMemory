@@ -195,6 +195,65 @@ def test_online_snapshot_rejects_pending_session_extraction(tmp_path, monkeypatc
         close_service(service)
 
 
+def test_online_agfs_export_waits_for_session_state_publication(tmp_path, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    from server.memory_service import MemoryService
+    from service.migration.instance import InstanceMigration
+
+    monkeypatch.setattr(MemoryService, 'start_extraction_recovery', lambda service: None)
+    cfg = new_config('agfs', 'concurrent-session')
+    cfg.migration_workspace = str(tmp_path / 'workspace')
+    ctx = RequestContext('acme', 'alice', 'main', 'session', 'trace', Role.ROOT)
+    node = ContextNode(uri='ctx://acme/sessions/session/state.json', context_type='RESOURCE',
+                       category='state', level=0, owner_space='session:session', abstract='',
+                       overview='', content='{}', metadata={'owner_user_id': 'alice', 'owner_agent_id': 'main'})
+    service = create_service(cfg)
+    partial, finish, waiting = Event(), Event(), Event()
+    try:
+        fs = service._get_context_fs()
+        original_write = fs._client.write
+        migration = InstanceMigration(service)
+        original_wait = migration.gate.wait_drained
+        destination = tmp_path / 'export.tar.gz'
+
+        def hold_write(path, data, **kwargs):
+            result = original_write(path, data, **kwargs)
+            if path.endswith('/state.json/content.md'):
+                partial.set()
+                assert finish.wait(15)
+            return result
+
+        def wait_drained(task, timeout):
+            try:
+                original_wait(task, 0)
+            except TimeoutError:
+                waiting.set()
+                original_wait(task, timeout)
+
+        monkeypatch.setattr(fs._client, 'write', hold_write)
+        monkeypatch.setattr(migration.gate, 'wait_drained', wait_drained)
+        with ThreadPoolExecutor(max_workers=2) as workers:
+            writer = workers.submit(fs.write_node, node, ctx)
+            try:
+                assert partial.wait(5)
+                export = workers.submit(migration.export, destination, task=str(uuid.uuid4()))
+                assert waiting.wait(5), export.exception(timeout=5) if export.done() else 'export did not reach drain'
+                assert not destination.exists()
+                with pytest.raises(SourceContentPaused):
+                    fs.write_node(node, ctx)
+            finally:
+                finish.set()
+            writer.result(timeout=5)
+            export.result(timeout=15)
+        with open_package(destination) as package:
+            assert not list(package.records('nodes'))
+        assert migration.gate.status() is None
+    finally:
+        close_service(service)
+
+
 def test_online_export_includes_agfs_node_with_a_lock_shaped_name(tmp_path):
     from service.migration.executor import ExecutorStore
     from service.migration.snapshot import SourceSnapshot

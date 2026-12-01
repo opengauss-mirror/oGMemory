@@ -26,18 +26,18 @@ def _content_path(path, mount_prefix):
             return False
         if len(tail) >= 4 and tail[0] in {'users', 'agents'} and tail[2:4] == ('memories', '.write_operations'):
             return False
-        if len(tail) >= 3 and tail[0] == 'sessions' and tail[2] in {'state', 'state.json', 'stage_results'}:
+        if len(tail) >= 3 and tail[0] == 'sessions' and tail[2] == 'stage_results':
             return False
     return True
 
 
-def _content_arguments(mount_prefix, /, *args, **kwargs):
+def _content_arguments(mount_prefix, /, *args, inspect_session_state=False, **kwargs):
     values = list(args) + [kwargs[k] for k in ('node', 'uri', 'path', 'from_uri', 'to_uri') if k in kwargs]
     uris = [getattr(value, 'uri', value) for value in values]
     uris = [uri for uri in uris if isinstance(uri, str) and uri.startswith('ctx://')]
     if uris:
         from service.migration.records import runtime_node
-        return any(not runtime_node({'uri': uri}) for uri in uris)
+        return any(not runtime_node({'uri': uri}, inspect_session_state=inspect_session_state) for uri in uris)
     value = args[0] if args else kwargs.get('path')
     return _content_path(value, mount_prefix) if isinstance(value, str) else True
 
@@ -220,6 +220,7 @@ class ServiceAdmission(Admission):
             raise MaintenanceError("storage is already bound to another instance")
         skip = {"close", "close_all", "shutdown", "stop"}
         from pyagfs.client import AGFSClient
+        from fs.agfs_adapter.agfs_context_fs import AGFSContextFS
         from fs.agfs_adapter.client import AGFS_SDK_MIGRATION_READ_METHODS, NativeAGFSClient
 
         reads = set()
@@ -230,7 +231,10 @@ class ServiceAdmission(Admission):
             reads.update(vars(adapter_type).get('migration_read_methods', ()))
             runtime_writes.update(vars(adapter_type).get('migration_runtime_writes', ()))
             private_writes.update(vars(adapter_type).get('migration_private_writes', ()))
-        content_arguments = partial(_content_arguments, mount_prefix)
+        # AGFS publishes session state across several files. Its recovery hint
+        # must become visible in one operation before the source scan starts.
+        content_arguments = partial(_content_arguments, mount_prefix,
+                                    inspect_session_state=isinstance(storage, AGFSContextFS))
         for name in dir(type(storage)):
             if name.startswith("_") or name in skip:
                 continue

@@ -37,6 +37,7 @@ def discard_export_artifacts(destination):
             staging.unlink()
         elif staging.is_dir():
             shutil.rmtree(staging)
+    sync_directory_and_parent(destination.parent)
 
 
 def open_readonly_backup_db(path):

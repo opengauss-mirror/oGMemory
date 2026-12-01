@@ -145,3 +145,48 @@ with exclusive_file(queue.root / 'execution.lock'):
             time.sleep(.01)
     finally:
         participant.close()
+
+
+@pytest.mark.parametrize('partial_cleanup', [False, True])
+def test_interrupted_cleanup_resumes_after_recovery_process_exits(queue, partial_cleanup):
+    import subprocess
+    import sys
+
+    task = str(uuid.uuid4())
+    gate = queue.gate
+    gate.save_job(dict(id=task, kind='export', status='running', phase='exporting', created_at=time.time()))
+    gate.enter(task, mode='export')
+    archive = gate.export_path(task)
+    archive.write_bytes(b'interrupted export')
+    staging = archive.parent / f'.{archive.name}-partial'
+    staging.mkdir()
+
+    code = '''
+import os
+import sys
+
+from service.migration import executor
+
+def interrupt_cleanup(destination):
+    if sys.argv[3] == 'partial':
+        destination.unlink()
+    os._exit(17)
+
+executor.discard_export_artifacts = interrupt_cleanup
+executor.ExecutorStore(sys.argv[1], sys.argv[2]).repair_interrupted_exports()
+'''
+    result = subprocess.run(
+        [sys.executable, '-c', code, str(gate.path), 'test', 'partial' if partial_cleanup else 'before'],
+        timeout=15,
+    )
+    assert result.returncode == 17
+    assert gate.status() is None
+    assert gate.get_job(task)['phase'] == 'interrupted'
+    assert archive.exists() is not partial_cleanup
+    assert staging.is_dir()
+
+    restarted = MaintenanceStore(gate.path, 'test')
+    restarted.repair_interrupted_exports()
+    assert not archive.exists()
+    assert not staging.exists()
+    assert restarted.get_job(task)['status'] == 'failed'

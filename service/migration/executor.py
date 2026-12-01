@@ -48,6 +48,12 @@ class ExecutorStore(MaintenanceStore):
         "SELECT id,body FROM migration_jobs WHERE json_extract(body,'$.status')='running'"
         " AND json_extract(body,'$.kind')='export'"
     )
+    _export_cleanup_pending = (
+        "json_extract(body,'$.kind')='export' AND json_extract(body,'$.status')='failed'"
+        " AND json_extract(body,'$.phase')='interrupted'"
+        " AND COALESCE(json_extract(body,'$.cleanup_complete'),0)=0"
+    )
+    _exports_to_clean = "SELECT id FROM migration_jobs WHERE " + _export_cleanup_pending
 
     def __init__(self, path, instance_id):
         super().__init__(path, instance_id)
@@ -55,6 +61,8 @@ class ExecutorStore(MaintenanceStore):
             db.execute("CREATE TABLE IF NOT EXISTS migration_jobs(id TEXT PRIMARY KEY, body TEXT NOT NULL)")
             db.execute("CREATE INDEX IF NOT EXISTS running_jobs ON migration_jobs(id) "
                        "WHERE json_extract(body,'$.status')='running'")
+            db.execute("CREATE INDEX IF NOT EXISTS interrupted_exports_to_clean ON migration_jobs(id) WHERE "
+                       + self._export_cleanup_pending)
             db.execute("CREATE INDEX IF NOT EXISTS recent_jobs ON migration_jobs(json_extract(body,'$.created_at') DESC)")
             db.execute("CREATE TABLE IF NOT EXISTS imports (id TEXT PRIMARY KEY, binding TEXT NOT NULL, phase TEXT NOT NULL, result TEXT)")
             db.execute("CREATE TABLE IF NOT EXISTS migration_receipts (digest TEXT PRIMARY KEY, target TEXT NOT NULL)")
@@ -74,7 +82,7 @@ class ExecutorStore(MaintenanceStore):
     def _decode_job(body):
         job = json.loads(body)
         if job['kind'] == 'export':
-            for field in ('artifact_id', 'recover_task', 'expected_sha256'):
+            for field in ('artifact_id', 'recover_task', 'expected_sha256', 'cleanup_complete'):
                 job.pop(field, None)
         return job
 
@@ -118,7 +126,8 @@ class ExecutorStore(MaintenanceStore):
         """Retire abandoned exports once both process-owned leases are free."""
         with self._connection() as db:
             if (not db.execute(self._active_export_job).fetchone()
-                    and not db.execute(self._running_exports + ' LIMIT 1').fetchone()):
+                    and not db.execute(self._running_exports + ' LIMIT 1').fetchone()
+                    and not db.execute(self._exports_to_clean + ' LIMIT 1').fetchone()):
                 return
 
         try:
@@ -132,13 +141,18 @@ class ExecutorStore(MaintenanceStore):
                         self._write_job(db, job)
                     if active:
                         self._reopen(db, active['id'])
-                for row in interrupted:
+                    cleanup = db.execute(self._exports_to_clean).fetchall()
+                for row in cleanup:
                     try:
                         discard_export_artifacts(self.export_path(row['id']))
                     except ValueError:
-                        continue  # Older internal records may lack a UUID artifact name.
+                        pass  # Older internal records may lack a UUID artifact name.
                     except OSError:
                         logger.exception('Unable to clean interrupted export %s', row['id'])
+                        continue
+                    with self._transaction(timeout=0) as db:
+                        db.execute("UPDATE migration_jobs SET body=json_set(body,'$.cleanup_complete',json('true')) "
+                                   "WHERE id=?", (row['id'],))
         except BlockingIOError:
             pass  # A live executor or another participant still owns cleanup.
         except sqlite3.OperationalError as exc:

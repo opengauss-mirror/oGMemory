@@ -180,7 +180,10 @@ def test_runtime_and_projection_writes_do_not_block_snapshot(make_admission, tmp
     with SourceSnapshot(gate, 'runtime').scope():
         with admission.backend(write=True, content=False):
             client.write(f'{mount}/accounts/acme/users/u/memories/x/.outbox/e.json', b'{}')
-        client.write(f'{mount}/accounts/acme/sessions/s/state/content.md', b'{}')
+        client.write(f'{mount}/accounts/acme/sessions/s/stage_results/result/content.md', b'{}')
+        for state in ('state', 'state.json'):
+            with pytest.raises(MaintenanceError):
+                client.write(f'{mount}/accounts/acme/sessions/s/{state}/content.md', b'{}')
         with pytest.raises(MaintenanceError):
             client.write(f'{mount}/accounts/acme/users/u/memories/x/content.md', b'changed')
         with pytest.raises(MaintenanceError):

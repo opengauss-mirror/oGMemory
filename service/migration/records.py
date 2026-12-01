@@ -198,8 +198,10 @@ def write_operation_path(parts):
     )
 
 
-def runtime_node(r):
+def runtime_node(r, *, inspect_session_state=False):
     _, parts = identity(r["uri"])
+    if inspect_session_state and len(parts) == 3 and parts[0] == "sessions" and parts[2] in {"state", "state.json"}:
+        return False
     return write_operation_path(parts) or (
         parts[0] == "sessions" and (len(parts) < 3 or parts[2] != "history")
     )
