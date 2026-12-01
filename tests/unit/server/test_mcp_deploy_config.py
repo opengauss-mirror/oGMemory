@@ -249,7 +249,7 @@ def test_standalone_entrypoint_uses_one_process_with_threads():
 
 
 def test_mcp_integration_guide_uses_sdk_initialize_result_field():
-    guide = (ROOT / "docs" / "integrations" / "mcp.md").read_text(encoding="utf-8")
+    guide = (ROOT / "docs" / "integrations" / "apis" / "mcp.md").read_text(encoding="utf-8")
 
     assert "init.serverInfo.name" in guide
     assert "init.server_info" not in guide

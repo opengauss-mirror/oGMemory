@@ -94,6 +94,8 @@ const apiKeyChannel = typeof BroadcastChannel === 'function'
   : null;
 let initialTreeLoadPending = Boolean(apiKeyChannel && !state.apiKey);
 const KNOWLEDGE_SCOPE_URL = '/api/v1/resources/documents/scope';
+const KNOWLEDGE_NOT_CONFIGURED = 'KNOWLEDGE_BASE_NOT_CONFIGURED';
+const KNOWLEDGE_SETUP_MESSAGE = '知识库尚未配置。请联系管理员开启知识库配置。';
 let knowledgeScopeRequestId = 0;
 let knowledgeAccountId = localStorage.getItem('ogmemory-knowledge-account-id') || '';
 
@@ -102,6 +104,8 @@ const elements = {
   account: $('#account-select'), connection: $('#connection'), tree: $('#hierarchy-tree'),
   treeCount: $('#tree-count'), treeRoot: $('#tree-root'), search: $('#search-input'),
   refresh: $('#refresh-button'), settings: $('#settings-dialog'), detailView: $('#detail-view'),
+  knowledgeSetup: $('#knowledge-setup'), knowledgeSetupRetry: $('#knowledge-setup-retry'),
+  knowledgeSetupStatus: $('#knowledge-setup-status'),
   detailPlaceholder: $('#detail-placeholder'), shell: $('.app-shell'), pageTitle: $('#page-title'),
   memoryView: $('#memory-view'), dashboardView: $('#dashboard-view'),
   botView: $('#bot-view'), botFrame: $('#bot-frame'),
@@ -169,25 +173,38 @@ async function fetchJson(url, options = {}) {
   return body;
 }
 
-function viewerScopeUrl() {
-  return apiUrl('/api/v1/memory-viewer/scope', { includeAgents: state.view === 'tenants' ? 'false' : '' });
+function viewerScopeUrl(includeAgents = state.view !== 'tenants') {
+  return apiUrl('/api/v1/memory-viewer/scope', { includeAgents: includeAgents ? '' : 'false' });
 }
 
 function loadCurrentScope(verifiedScope = null) {
   return state.view === 'knowledge' ? loadKnowledgeScope(verifiedScope) : loadTree(verifiedScope);
 }
 
+function setKnowledgeSetupRequired(required) {
+  const restoreFocus = !required && state.view === 'knowledge'
+    && elements.knowledgeSetup.contains(document.activeElement);
+  elements.knowledgeSetup.hidden = !required;
+  elements.knowledgeSetupRetry.disabled = !required;
+  $('#knowledge-heading-actions').hidden = required;
+  $('#knowledge-content').hidden = required;
+  if (state.view === 'knowledge') elements.account.closest('.scope-switcher').hidden = required;
+  $('#knowledge-setup-announcement').textContent = required ? '知识库尚未配置。' : '';
+  if (!required) {
+    elements.knowledgeSetupStatus.textContent = '';
+    elements.knowledgeSetupRetry.removeAttribute('aria-disabled');
+  }
+  if (restoreFocus) $('#knowledge-heading').focus({ preventScroll: true });
+}
+
 async function loadKnowledgeScope(verifiedScope) {
   const requestId = ++knowledgeScopeRequestId;
   state.treeRequestId += 1;
   state.accountRequestId += 1;
-  if (!state.apiKey) {
-    renderAccounts([], '');
-    setLoading(false);
-    setConnection(false);
-    window.knowledgeLibrary?.connection('请在连接设置中填写 oGMemory API Key。');
-    openSettings();
-    return;
+  const checkingSetup = !elements.knowledgeSetup.hidden;
+  if (checkingSetup) {
+    elements.knowledgeSetupRetry.setAttribute('aria-disabled', 'true');
+    elements.knowledgeSetupStatus.textContent = '正在检查配置…';
   }
   setLoading(true);
   try {
@@ -195,6 +212,7 @@ async function loadKnowledgeScope(verifiedScope) {
       signal: AbortSignal.timeout(VIEWER_REQUEST_TIMEOUT_MS),
     });
     if (requestId !== knowledgeScopeRequestId || state.view !== 'knowledge') return;
+    setKnowledgeSetupRequired(false);
     if (!scope.accounts.some(({ account_id }) => account_id === knowledgeAccountId)) {
       knowledgeAccountId = scope.account_id;
     }
@@ -205,10 +223,21 @@ async function loadKnowledgeScope(verifiedScope) {
   } catch (error) {
     if (requestId !== knowledgeScopeRequestId || state.view !== 'knowledge') return;
     renderAccounts([], '');
+    if (error.code === KNOWLEDGE_NOT_CONFIGURED) {
+      if (!elements.connection.classList.contains('online')) setConnection(null);
+      window.knowledgeLibrary?.connection('');
+      if (checkingSetup) elements.knowledgeSetupStatus.textContent = '配置尚未生效。';
+      else setKnowledgeSetupRequired(true);
+      return;
+    }
+    setKnowledgeSetupRequired(false);
     setConnection(false);
     if (error.status === 401) {
-      window.knowledgeLibrary?.connection('API Key 无效，请在连接设置中重新填写。', true);
-      openSettings('API Key 无效，请重新填写。');
+      const message = state.apiKey
+        ? 'API Key 无效，请在连接设置中重新填写。'
+        : '请在连接设置中填写 oGMemory API Key。';
+      window.knowledgeLibrary?.connection(message, Boolean(state.apiKey));
+      openSettings(state.apiKey ? message : '');
     } else {
       const message = error.status === 403
         ? '当前账户无法访问知识库。请检查账户权限和知识库配置。'
@@ -216,7 +245,10 @@ async function loadKnowledgeScope(verifiedScope) {
       window.knowledgeLibrary?.connection(message, true);
     }
   } finally {
-    if (requestId === knowledgeScopeRequestId) setLoading(false);
+    if (requestId === knowledgeScopeRequestId) {
+      setLoading(false);
+      elements.knowledgeSetupRetry.removeAttribute('aria-disabled');
+    }
   }
 }
 
@@ -1407,6 +1439,7 @@ function switchView(view, loadContent = true) {
   }
   state.view = view;
   if (leavingKnowledge) {
+    setKnowledgeSetupRequired(false);
     const refreshDirectory = view !== 'tenants' && state.tenantDirectoryChanged;
     if (refreshDirectory || !state.tree || (view === 'tenants' && !state.tenantScope)) {
       if (refreshDirectory) state.tenantDirectoryChanged = false;
@@ -1499,8 +1532,10 @@ function showTreeError(message) {
 }
 function setLoading(loading) { elements.refresh.classList.toggle('loading', loading); }
 function setConnection(online) {
-  elements.connection.className = `connection sidebar-connection ${online ? 'online' : 'offline'}`;
-  elements.connection.innerHTML = `<span aria-hidden="true"></span>${online ? '已连接' : '连接失败'}`;
+  elements.connection.classList.toggle('online', online === true);
+  elements.connection.classList.toggle('offline', online === false);
+  const label = online === null ? '未连接' : online ? '已连接' : '连接失败';
+  elements.connection.innerHTML = `<span aria-hidden="true"></span>${label}`;
 }
 function displayValue(value, fallback) {
   if (value === null || value === undefined || value === '') return fallback;
@@ -1674,6 +1709,9 @@ async function refreshSpaces() {
     if (await window.sharedSpaces.load()) window.sharedSpaces.notify('团队空间已刷新。');
   } finally { setLoading(false); }
 }
+elements.knowledgeSetupRetry.addEventListener('click', () => {
+  if (!elements.knowledgeSetupRetry.hasAttribute('aria-disabled')) loadKnowledgeScope();
+});
 elements.refresh.addEventListener('click', () => {
   if (state.view === 'spaces') window.sharedSpaces.guardNavigation(refreshSpaces, elements.refresh);
   else if (state.view === 'bot') sendBotMessage('memorybot:refresh');
@@ -1808,15 +1846,23 @@ $('#settings-form').addEventListener('submit', async (event) => {
   saveSettings.textContent = '连接中';
   settingsFeedback.textContent = '';
   try {
-    const scopeUrl = state.view === 'knowledge' ? apiUrl(KNOWLEDGE_SCOPE_URL) : viewerScopeUrl();
-    const scope = await fetchJson(scopeUrl, {
+    const knowledgeView = state.view === 'knowledge';
+    const scopeUrl = knowledgeView ? apiUrl(KNOWLEDGE_SCOPE_URL) : viewerScopeUrl();
+    const options = {
       signal: AbortSignal.any([controller.signal, timeout]),
       headers: { 'X-API-Key': candidate },
+    };
+    const scope = await fetchJson(scopeUrl, options).catch(async (error) => {
+      if (!knowledgeView || error.code !== KNOWLEDGE_NOT_CONFIGURED) throw error;
+      const viewerScope = await fetchJson(viewerScopeUrl(false), options);
+      if (!viewerScope.role_control_active) throw error;
+      return null;
     });
     if (!elements.settings.open || controller.signal.aborted) return;
     const applySettings = () => {
       if (!elements.settings.open || controller.signal.aborted) return;
       setApiKey(candidate);
+      if (knowledgeView && !scope) setConnection(true);
       apiKeyChannel?.postMessage({ type: 'update', apiKey: state.apiKey });
       elements.settings.close();
       loadCurrentScope(scope);
@@ -1829,6 +1875,8 @@ $('#settings-form').addEventListener('submit', async (event) => {
     if (error.status === 401 || error.status === 403) {
       const message = candidate ? 'API Key 无效或没有访问权限，请核对后重试。' : '请输入 API Key。';
       showFieldProblem(apiKeyInput, settingsFeedback, message);
+    } else if (error.code === KNOWLEDGE_NOT_CONFIGURED) {
+      settingsFeedback.textContent = KNOWLEDGE_SETUP_MESSAGE;
     } else {
       settingsFeedback.textContent = timeout.aborted
         ? '连接超时，请检查服务状态后重试。'

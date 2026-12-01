@@ -211,7 +211,7 @@ docker restart ogmem
 
 在浏览器中访问 `http://<服务器IP>:8090/memory-viewer/`，将服务器 IP 和端口替换为实际部署值。在 **连接设置** 中填写部署时配置的 oGMemory API Key，点击 **连接**，即可通过左侧 **记忆** 查看目录和内容。
 
-页面操作和常见问题见 [管理界面使用指南](../docs/memory_viewer_guide.md)。
+页面操作和常见问题见 [特性使用与体验指南](../docs/features.md)。
 
 ## 第三部分：OpenClaw
 
@@ -556,7 +556,7 @@ curl -fsS "http://127.0.0.1:${GATEWAY_PORT}/health"
 | Context Engine | 短、长内容触发提取或 `/compact` 完成后，在 oGMemory 中核对写入的记忆；切换新会话后，正确召回短内容偏好和长内容中的各项事实。 |
 | MCP | 模型实际调用 oGMemory 工具完成写入，按检索返回的 URI 读取并核对内容；新会话正确召回，更新后再次读取和查询，得到更新后的要求。 |
 
-在[管理界面](../docs/memory_viewer_guide.md)中选择部署时的 Account、User 和 Agent，核对记忆内容；MCP 还可使用 `ogm_read_memory` 读取检索返回的 URI。保存工具返回和存储核对结果，作为部署验收记录。
+在[管理界面](../docs/features.md)中选择部署时的 Account、User 和 Agent，核对记忆内容；MCP 还可使用 `ogm_read_memory` 读取检索返回的 URI。保存工具返回和存储核对结果，作为部署验收记录。
 
 ### 6. 配置目录判断
 

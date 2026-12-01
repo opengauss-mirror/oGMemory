@@ -1,7 +1,7 @@
 # DeepSeek Harness 接入 oGMemory
 
 本文使用 `web` profile 连接已经运行的 oGMemory HTTP 服务，并在 Web UI 验证跨会话记忆。
-在命令行运行一次性任务，请参阅 [Headless 安装和验证步骤](../../docs/integrations/deepseek-harness.md#headless)。
+在命令行运行一次性任务，请参阅 [Headless 安装和验证步骤](../../docs/integrations/agents/deepseek-harness.md#headless)。
 
 开始前请确认：
 
