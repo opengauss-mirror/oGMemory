@@ -510,7 +510,7 @@ else:
     assert result.returncode == 0, (result.returncode, result.stdout, result.stderr)
 
 
-def _check_native_cache_consumers(library, config, cachefs_enabled, backend):
+def _check_native_cache_consumers(library, config, cachefs_enabled, backend, observe_timing):
     import ctypes as c
     import json
 
@@ -528,6 +528,8 @@ def _check_native_cache_consumers(library, config, cachefs_enabled, backend):
     try:
         stats = json.loads(client._string(lib.AGFS_CacheStats()))
         assert ("/local" in stats) == cachefs_enabled, stats
+        if cachefs_enabled:
+            assert stats["/local"].get("TimingEnabled") is observe_timing, stats
         assert hasattr(client, "_pathlock_backend") == (cfg.pathlock_backend == "cache")
         if cfg.pathlock_backend == "cache":
             assert client.pathlock_execute({"op": "probe"})["status"] == "ready"
@@ -554,6 +556,8 @@ def _check_native_cache_consumers(library, config, cachefs_enabled, backend):
         if cachefs_enabled:
             assert after["/local"]["Hits"] == before["/local"]["Hits"] + 1, (before, after)
             assert after["/local"]["Failures"] == 0, after
+            for field in ("ReadLockWaitNs", "MutationLockWaitNs", "BackendReadNs"):
+                assert (after["/local"][field] > 0) is observe_timing, (field, after)
         client.write("/local/body", b"new")
         assert second.read("/local/body") == b"new"
         client.ls("/local")
@@ -581,11 +585,13 @@ def _check_native_cache_consumers(library, config, cachefs_enabled, backend):
     (True, None), (True, "filesystem"), (True, "other"),
     (True, "cache"), (False, "cache"), (False, None),
 ])
-def test_native_cachefs_and_pathlock_configure_independently(stack, tmp_path, cachefs_enabled, backend):
+@pytest.mark.parametrize("observe_timing", [False, True])
+def test_native_cachefs_and_pathlock_configure_independently(stack, tmp_path, cachefs_enabled, backend, observe_timing):
     config = tmp_path / "native.yaml"
     settings = yaml.safe_load(Path(stack["native"]["agfs_native_config"]).read_text())
     settings["plugins"]["localfs"]["config"]["local_dir"] = str(tmp_path)
     settings["cachefs"]["enabled"] = cachefs_enabled
+    settings["cachefs"]["observe_timing"] = observe_timing
     if backend is None:
         del settings["pathlock"]
     else:
@@ -595,7 +601,7 @@ def test_native_cachefs_and_pathlock_configure_independently(stack, tmp_path, ca
     process = multiprocessing.get_context("spawn").Process(
         target=_check_native_cache_consumers,
         args=(stack["native"]["agfs_native_library"], str(config), cachefs_enabled,
-              backend or "filesystem"),
+              backend or "filesystem", observe_timing),
     )
     process.start()
     try:

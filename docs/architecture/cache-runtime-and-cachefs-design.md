@@ -658,7 +658,7 @@ P7 至少覆盖：
 
 首版接口与完整规划的差异：公共 Go Runtime 已可独立使用；Python 公共 KV consumer C ABI、Python 薄绑定和 `ogmem.yaml` 到 AGFS 的配置自动渲染尚未实现。现有 HTTP pyagfs 无需改动，不加载 native 库；native 调用方在 mount 前显式调用 ConfigureCache。不存在单独交付的 `libogmemory_cache_runtime`。P6 路径锁、P7 CacheQueueBackend 均未实施。
 
-性能与格式选择：采用 6.3 的 magic + JSON envelope 和 7.3 的本地 generation 表；尚无批量目录预取。Runtime MGet 当前通过有界调用预算内顺序 Get 实现，不承诺原子快照或单次网络往返。CacheFS 对每个 mount 使用一把读写操作锁保证失效顺序，写操作会等待同挂载的在途回源；正式性能验收需包含这一代价。DynamicProvider v1 的列表、集合、原子程序等可选扩展尚未开放，只有 KV 基础能力可用。
+性能与格式选择：采用 6.3 的 magic + JSON envelope 和 7.3 的本地 generation 表；尚无批量目录预取。首版 Runtime MGet 通过有界调用预算内顺序 Get 实现，后续 Redis 批读优化见第 15 节；不承诺原子快照。CacheFS 对每个 mount 使用一把读写操作锁保证失效顺序，写操作会等待同挂载的在途回源；正式性能验收需包含这一代价。DynamicProvider v1 的列表、集合、原子程序等可选扩展尚未开放，只有 KV 基础能力可用。
 
 使用与验证步骤见 [CacheFS 使用与验证](cachefs-usage.md)。真实 S3/MySQL、第三方 SDK adapter、Redis Cluster/Sentinel 及 Linux amd64 发布物仍需各自环境验收，不能由 fixture 和 SQLite 测试替代。
 
@@ -676,3 +676,11 @@ HTTP 模式由 AGFS 端执行协调，不要求 Python 公共 KV native consumer
 Python 每个进程按 AGFS authority 共享续租调度线程，再按 account、文件系统挂载前缀和租期合并；exact 与批量续租按显式 `mount_prefix` 定位账号根，含 `accounts` 目录的前缀不再歧义，锁 key 仍取完整物理路径；每个 authority 最多并行 4 个在途批次，慢 account/批次不串行阻塞其他到期批次，不使用无界任务队列。下次续租按派发开始时间加三分之一租期安排，避免响应耗时逐次推迟周期；续租预算取剩余有效期与三分之一租期的较小值，约束 HTTP 传输及 HTTP/native 共用的 Go consumer context；超时或晚到成功均失败关闭，容量耗尽时待派发租约仍按本地有效期失效。注销等待在途调用完成，租约清空后退出线程，fork 后重建调度器。新增 `ogmemory.pathlock.refresh_batch.v1`，每批最多 64 个同 account 的独立 owner，并按包含超时字段的实际 JSON 请求大小拆批；拆批及派发共用 lease 转换和直接 UTF-8 请求编码；单条报文也检查 15,000 字节预算，获取前确认该定位值的最大单租约续租报文可发送，超限条目失败关闭并与健康续租隔离；Go consumer、Provider 注册和 Lua 响应复用契约 ID 常量；输入先完整校验，结果逐项报告，不复活过期租约。该能力仅优化续租，不开放批量获取或 Tree API。
 
 Redis 使用 EVALSHA 和 NOSCRIPT 后的 EVAL 回退复用脚本缓存，仅在确定脚本未执行时回退。超时、结果未知及普通脚本错误不重试。回归覆盖非阻塞业务 claim、慢恢复与恢复者崩溃、最终释放失败、批量续租隔离及脚本缓存清空/响应丢失。
+
+## 15. 性能观测与首轮组件测量
+
+2026-11-30 增加 CacheFS 的低基数 bypass 原因、读/变更锁获取耗时和完整文件/目录回源耗时，沿用 HTTP/native 的 CacheStats JSON；不增加生产逐请求日志。计数始终采集，`observe_timing` 默认 false，只有显式启用才读取时钟和更新 Ns；`TimingEnabled` 区分未采集与零耗时。`cmd/cachefsbench` 仅在显式运行时记录逐请求测量、分位数及资源数据，涵盖 off/cold/warm、活跃 writer、多个 LocalFS mount 和受控慢读。
+
+公共 Runtime 可选择 Provider 的批读能力；Redis 使用 GET 流水线保留空值、miss、顺序、重复项及 WRONGTYPE 错误，整个调用继续共享同一预算和关闭所有权。其他 Provider 保留顺序回退。该批读当前没有 CacheFS 消费者，不代表文件读路径提速。
+
+实测确认了慢读增加写等待、writer 导致整 mount 回源和多个 LocalFS 导致停用的成本，也发现热 LocalFS 的文件/目录命中比直接读更慢。因此本轮保留现有一致性策略，不据此增加预取、缩小 writer bypass 或恢复未知别名挂载的缓存。测量配置、分位数、观测成本及适用边界见 [CacheFS 使用与验证](cachefs-usage.md#性能工具与组件基线2026-11-30)。真实远端 backend 和业务端到端性能验收仍未完成。

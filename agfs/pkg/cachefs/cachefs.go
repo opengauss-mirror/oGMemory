@@ -49,8 +49,34 @@ type flight struct {
 	waiters bool
 	share   bool
 }
-type Counters struct{ Hits, Misses, Bypasses, Failures, Fills, Coalesced, Epochs uint64 }
-type metrics struct{ hits, misses, bypasses, failures, fills, coalesced, epochs atomic.Uint64 }
+
+// Counters are mount-local cumulative observations with no path labels.
+// Bypass reasons partition Bypasses: disabled, active writer, unavailable, path
+// eligibility, policy (mandatory/default/user), capabilities/aliases, flight limit.
+// That order is the decision priority; ReadDirFresh is an explicit user bypass.
+// Ineligible includes path/capability/alias exclusions and flight saturation.
+// ReadLockCalls counts Read/ReadDir/ReadDirFresh lock attempts, including partial
+// reads. BackendReadCalls counts only full Read and directory backend calls,
+// including failures and unshared coalesced fallbacks. Cache hits add no calls.
+// MutationLockCalls counts mutation and writer/handle activation lock attempts.
+// Ns fields sum monotonic elapsed nanoseconds only when TimingEnabled is true.
+// Timing is opt-in through Config.ObserveTiming; shutdown/recovery are excluded.
+// Each field is atomic, but a snapshot can span concurrent observations.
+type Counters struct {
+	TimingEnabled                                                            bool
+	Hits, Misses, Bypasses, Failures, Fills, Coalesced, Epochs               uint64
+	BypassWriterActive, BypassDisabled, BypassUnavailable                    uint64
+	BypassPolicyMandatory, BypassPolicyDefault, BypassUser, BypassIneligible uint64
+	ReadLockWaitNs, ReadLockCalls, MutationLockWaitNs, MutationLockCalls     uint64
+	BackendReadNs, BackendReadCalls                                          uint64
+}
+type metrics struct {
+	hits, misses, bypasses, failures, fills, coalesced, epochs               atomic.Uint64
+	bypassWriterActive, bypassDisabled, bypassUnavailable                    atomic.Uint64
+	bypassPolicyMandatory, bypassPolicyDefault, bypassUser, bypassIneligible atomic.Uint64
+	readLockWaitNs, readLockCalls, mutationLockWaitNs, mutationLockCalls     atomic.Uint64
+	backendReadNs, backendReadCalls                                          atomic.Uint64
+}
 
 type invalidationMode uint8
 
@@ -115,7 +141,17 @@ func New(backend filesystem.FileSystem, r cache.Runtime, c Config, mount string)
 	return f, nil
 }
 func (f *FS) Stats() Counters {
-	return Counters{f.stats.hits.Load(), f.stats.misses.Load(), f.stats.bypasses.Load(), f.stats.failures.Load(), f.stats.fills.Load(), f.stats.coalesced.Load(), f.stats.epochs.Load()}
+	return Counters{
+		TimingEnabled: f.cfg.ObserveTiming,
+		Hits:          f.stats.hits.Load(), Misses: f.stats.misses.Load(), Bypasses: f.stats.bypasses.Load(),
+		Failures: f.stats.failures.Load(), Fills: f.stats.fills.Load(), Coalesced: f.stats.coalesced.Load(), Epochs: f.stats.epochs.Load(),
+		BypassWriterActive: f.stats.bypassWriterActive.Load(), BypassDisabled: f.stats.bypassDisabled.Load(),
+		BypassUnavailable: f.stats.bypassUnavailable.Load(), BypassPolicyMandatory: f.stats.bypassPolicyMandatory.Load(),
+		BypassPolicyDefault: f.stats.bypassPolicyDefault.Load(), BypassUser: f.stats.bypassUser.Load(), BypassIneligible: f.stats.bypassIneligible.Load(),
+		ReadLockWaitNs: f.stats.readLockWaitNs.Load(), ReadLockCalls: f.stats.readLockCalls.Load(),
+		MutationLockWaitNs: f.stats.mutationLockWaitNs.Load(), MutationLockCalls: f.stats.mutationLockCalls.Load(),
+		BackendReadNs: f.stats.backendReadNs.Load(), BackendReadCalls: f.stats.backendReadCalls.Load(),
+	}
 }
 func (f *FS) rotateLocked() {
 	f.epoch = token()
@@ -299,21 +335,29 @@ func (f *FS) invalidate(paths []string, subtree, rotate bool) {
 func (f *FS) keyLocked(kind, p string) string {
 	return f.prefix + f.epoch + ":" + kind + ":" + digest(p)
 }
-func (f *FS) allowed(kind, p string) bool {
+func (f *FS) bypassReason(kind, p string) *atomic.Uint64 {
 	if !trackablePath(p) || (f.local && !asciiPath(p)) ||
 		(f.sqlite && kind == "dir" && strings.ContainsAny(p, "%_")) {
-		return false
+		return &f.stats.bypassIneligible
 	}
-	if policy(p, f.mount, f.cfg.BypassPrefixes, f.local) != Cacheable {
-		return false
+	switch policy(p, f.mount, f.cfg.BypassPrefixes, f.local) {
+	case MandatoryBypass:
+		return &f.stats.bypassPolicyMandatory
+	case DefaultBypass:
+		return &f.stats.bypassPolicyDefault
+	case UserBypass:
+		return &f.stats.bypassUser
 	}
 	if c, ok := f.backend.(filesystem.CapabilityProvider); ok {
 		caps := c.GetPathCapabilities(p)
 		if caps.IsReadDestructive || caps.IsBroadcast {
-			return false
+			return &f.stats.bypassIneligible
 		}
 	}
-	return f.aliasSafe(p)
+	if !f.aliasSafe(p) {
+		return &f.stats.bypassIneligible
+	}
+	return nil
 }
 
 // Local aliases cannot have independently cached names: bypass symlinks and
@@ -364,17 +408,29 @@ func (f *FS) ResolvePath(p string) string {
 	return ""
 }
 func (f *FS) load(kind, p string, read func() (envelope, error)) (value envelope, err error) {
-	f.ops.RLock()
+	f.readLock()
 	defer f.ops.RUnlock()
 	f.mu.Lock()
 	closed := f.closed
-	unavailable := f.disabled || f.bypass || f.writers > 0 || f.uncertainWriter
+	var reason *atomic.Uint64
+	switch {
+	case f.disabled:
+		reason = &f.stats.bypassDisabled
+	case f.writers > 0:
+		reason = &f.stats.bypassWriterActive
+	case f.bypass || f.uncertainWriter:
+		reason = &f.stats.bypassUnavailable
+	}
 	f.mu.Unlock()
 	if closed {
 		return envelope{}, os.ErrClosed
 	}
-	if unavailable || !f.allowed(kind, p) {
+	if reason == nil {
+		reason = f.bypassReason(kind, p)
+	}
+	if reason != nil {
 		f.stats.bypasses.Add(1)
+		reason.Add(1)
 		return read()
 	}
 	f.mu.Lock()
@@ -382,6 +438,7 @@ func (f *FS) load(kind, p string, read func() (envelope, error)) (value envelope
 	if f.bypass || f.uncertainWriter {
 		f.mu.Unlock()
 		f.stats.bypasses.Add(1)
+		f.stats.bypassUnavailable.Add(1)
 		return read()
 	}
 	epoch := f.epoch
@@ -401,6 +458,7 @@ func (f *FS) load(kind, p string, read func() (envelope, error)) (value envelope
 	if len(f.flights) >= maxFlights {
 		f.mu.Unlock()
 		f.stats.bypasses.Add(1)
+		f.stats.bypassIneligible.Add(1)
 		return read()
 	}
 	pending := &flight{done: make(chan struct{})}
@@ -533,30 +591,52 @@ func validEntryEncoding(entry filesystem.FileInfo) bool {
 func (f *FS) Read(p string, offset, size int64) ([]byte, error) {
 	p = filesystem.NormalizePath(p)
 	if offset != 0 || size != -1 {
-		f.ops.RLock()
+		f.readLock()
 		defer f.ops.RUnlock()
 		if f.isClosed() {
 			return nil, os.ErrClosed
 		}
 		return f.backend.Read(p, offset, size)
 	}
-	v, e := f.load("file", p, func() (envelope, error) { b, e := f.backend.Read(p, offset, size); return envelope{Data: b}, e })
+	v, e := f.load("file", p, func() (envelope, error) {
+		f.stats.backendReadCalls.Add(1)
+		if f.cfg.ObserveTiming {
+			start := time.Now()
+			defer func() { f.stats.backendReadNs.Add(uint64(time.Since(start))) }()
+		}
+		b, e := f.backend.Read(p, offset, size)
+		return envelope{Data: b}, e
+	})
 	return v.Data, e
 }
 func (f *FS) ReadDir(p string) ([]filesystem.FileInfo, error) {
 	p = filesystem.NormalizePath(p)
-	v, e := f.load("dir", p, func() (envelope, error) { entries, e := f.backend.ReadDir(p); return envelope{Entries: entries}, e })
+	v, e := f.load("dir", p, func() (envelope, error) {
+		f.stats.backendReadCalls.Add(1)
+		if f.cfg.ObserveTiming {
+			start := time.Now()
+			defer func() { f.stats.backendReadNs.Add(uint64(time.Since(start))) }()
+		}
+		entries, e := f.backend.ReadDir(p)
+		return envelope{Entries: entries}, e
+	})
 	return v.Entries, e
 }
 
 // ReadDirFresh preserves the caller's request to bypass directory caches.
 func (f *FS) ReadDirFresh(p string) ([]filesystem.FileInfo, error) {
-	f.ops.RLock()
+	f.readLock()
 	defer f.ops.RUnlock()
 	if f.isClosed() {
 		return nil, os.ErrClosed
 	}
 	f.stats.bypasses.Add(1)
+	f.stats.bypassUser.Add(1)
+	f.stats.backendReadCalls.Add(1)
+	if f.cfg.ObserveTiming {
+		start := time.Now()
+		defer func() { f.stats.backendReadNs.Add(uint64(time.Since(start))) }()
+	}
 	if b, ok := f.backend.(interface {
 		ReadDirFresh(string) ([]filesystem.FileInfo, error)
 	}); ok {
@@ -564,8 +644,32 @@ func (f *FS) ReadDirFresh(p string) ([]filesystem.FileInfo, error) {
 	}
 	return f.backend.ReadDir(p)
 }
-func (f *FS) mutation(paths []string, mode invalidationMode, run func() error) error {
+func (f *FS) readLock() {
+	var start time.Time
+	if f.cfg.ObserveTiming {
+		start = time.Now()
+	}
+	f.stats.readLockCalls.Add(1)
+	f.ops.RLock()
+	if f.cfg.ObserveTiming {
+		f.stats.readLockWaitNs.Add(uint64(time.Since(start)))
+	}
+}
+
+func (f *FS) mutationLock() {
+	var start time.Time
+	if f.cfg.ObserveTiming {
+		start = time.Now()
+	}
+	f.stats.mutationLockCalls.Add(1)
 	f.ops.Lock()
+	if f.cfg.ObserveTiming {
+		f.stats.mutationLockWaitNs.Add(uint64(time.Since(start)))
+	}
+}
+
+func (f *FS) mutation(paths []string, mode invalidationMode, run func() error) error {
+	f.mutationLock()
 	defer f.ops.Unlock()
 	if f.isClosed() {
 		return os.ErrClosed
@@ -633,7 +737,7 @@ func (f *FS) startWriter() { f.mu.Lock(); f.writers++; f.rotateLocked(); f.mu.Un
 
 // BeginScopedWrite bypasses the cache while a pinned backend session can write.
 func (f *FS) BeginScopedWrite() (func(), error) {
-	f.ops.Lock()
+	f.mutationLock()
 	defer f.ops.Unlock()
 	if f.isClosed() {
 		return nil, os.ErrClosed
@@ -652,7 +756,7 @@ func (f *FS) endWriter(err error) {
 	f.rotateLocked()
 }
 func (f *FS) OpenWrite(p string) (io.WriteCloser, error) {
-	f.ops.Lock()
+	f.mutationLock()
 	defer f.ops.Unlock()
 	if f.isClosed() {
 		return nil, os.ErrClosed

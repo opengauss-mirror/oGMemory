@@ -87,6 +87,37 @@ func (r *redisProvider) Get(c context.Context, k string) (Value, error) {
 	}
 	return Value{v, true}, nil
 }
+func (r *redisProvider) MGet(c context.Context, keys []string) ([]Value, error) {
+	values := make([]Value, len(keys))
+	if len(keys) == 0 {
+		return values, nil
+	}
+	if len(keys) == 1 {
+		value, err := r.Get(c, keys[0])
+		values[0] = value
+		return values, err
+	}
+	// Pipeline GETs to preserve wrong-type errors, which Redis MGET treats as misses.
+	pipe := r.client.Pipeline()
+	commands := make([]*redis.StringCmd, len(keys))
+	for i, key := range keys {
+		commands[i] = pipe.Get(c, key)
+	}
+	if _, err := pipe.Exec(c); err != nil && err != redis.Nil {
+		return nil, err
+	}
+	for i, command := range commands {
+		data, err := command.Bytes()
+		if err == redis.Nil {
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+		values[i] = Value{Data: data, Found: true}
+	}
+	return values, nil
+}
 func (r *redisProvider) getNonEmpty(c context.Context, k string, maxBytes int) (Value, error) {
 	// Redis range endpoints are inclusive. One extra byte detects an
 	// oversized value without fetching or returning the complete value.

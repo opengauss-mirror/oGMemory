@@ -1,6 +1,11 @@
 package cachefs
 
-import "testing"
+import (
+	"encoding/json"
+	"testing"
+
+	"gopkg.in/yaml.v3"
+)
 
 func TestConfigRejectsUnsafePathsAndLimits(t *testing.T) {
 	base := Config{Enabled: true, Namespace: "test", Mounts: []string{"/local"}}
@@ -33,5 +38,37 @@ func TestConfigRejectsUnsafePathsAndLimits(t *testing.T) {
 	}
 	if e := (Config{}).Validate(); e != nil {
 		t.Fatal("disabled config must remain compatible", e)
+	}
+}
+
+func TestConfigObserveTimingOptIn(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		decode func(*Config) error
+		want   bool
+	}{
+		{"default", func(*Config) error { return nil }, false},
+		{"json", func(c *Config) error { return json.Unmarshal([]byte(`{"observe_timing":true}`), c) }, true},
+		{"yaml", func(c *Config) error { return yaml.Unmarshal([]byte("observe_timing: true\n"), c) }, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var cfg Config
+			if err := tc.decode(&cfg); err != nil {
+				t.Fatal(err)
+			}
+			b, err := json.Marshal(cfg.Defaults())
+			if err != nil {
+				t.Fatal(err)
+			}
+			var got struct {
+				ObserveTiming *bool `json:"observe_timing"`
+			}
+			if err := json.Unmarshal(b, &got); err != nil {
+				t.Fatal(err)
+			}
+			if got.ObserveTiming == nil || *got.ObserveTiming != tc.want {
+				t.Fatalf("observe_timing should be %t after defaults: %s", tc.want, b)
+			}
+		})
 	}
 }
