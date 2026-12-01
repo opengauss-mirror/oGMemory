@@ -200,6 +200,67 @@ def test_export_cleanup_retries_after_extended_sqlite_busy(queue, monkeypatch):
     assert not queue.gate.has_failed_exports_to_clean()
 
 
+def test_busy_cleanup_probe_does_not_block_participant_acknowledgement(queue, monkeypatch):
+    import sqlite3
+    from contextlib import contextmanager
+    from unittest.mock import MagicMock, Mock
+
+    from service.migration.executor import ServiceParticipant
+
+    gate = queue.gate
+    task = str(uuid.uuid4())
+    gate.save_job(dict(id=task, kind='export', status='failed', phase='interrupted'))
+    artifact = gate.export_path(task)
+    artifact.touch()
+    pause, refresh = Mock(), Mock()
+    participant = ServiceParticipant(gate, pause=pause, refresh=refresh, resume=lambda: None)
+    gate.enter('maintenance', mode='import')
+
+    error = sqlite3.OperationalError('database is locked')
+    error.sqlite_errorcode = sqlite3.SQLITE_BUSY_RECOVERY
+    original_connection = gate._connection
+    probe = Mock(side_effect=error)
+
+    @contextmanager
+    def locked_probe(*args, **kwargs):
+        with original_connection(*args, **kwargs) as db:
+            def execute(sql, *params):
+                if sql.startswith(gate._exports_to_clean) and 'LIMIT' in sql:
+                    return probe()
+                return db.execute(sql, *params)
+
+            connection = MagicMock(wraps=db)
+            connection.__enter__.side_effect = db.__enter__
+            connection.__exit__.side_effect = db.__exit__
+            connection.execute.side_effect = execute
+            yield connection
+
+    try:
+        with monkeypatch.context() as patch:
+            patch.setattr(gate, '_connection', locked_probe)
+            participant.step()
+        probe.assert_called_once_with()
+        pause.assert_called_once_with()
+        gate.wait_drained('maintenance', 0)
+        assert artifact.exists()
+
+        gate.request_refresh('maintenance')
+        participant.step()
+        refresh.assert_called_once_with()
+        gate.wait_drained('maintenance', 0)
+        assert participant._export_cleaner is not None
+        participant._export_cleaner.join(3)
+        assert not artifact.exists()
+        deadline = time.monotonic() + 3
+        while gate.has_failed_exports_to_clean():
+            assert time.monotonic() < deadline
+            participant.step()
+            participant._export_cleaner.join(3)
+        gate.reopen('maintenance')
+    finally:
+        participant.close()
+
+
 @pytest.mark.parametrize('mode', ['export', 'import'])
 def test_job_recovery_leaves_unrelated_maintenance_alone(queue, mode):
     queue.gate.enter('separate-maintenance', mode=mode)

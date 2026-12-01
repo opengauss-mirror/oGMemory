@@ -113,19 +113,20 @@ class ExecutorStore(MaintenanceStore):
         self.clean_failed_exports()
 
     def has_failed_exports_to_clean(self):
-        with self._connection() as db:
-            return db.execute(self._exports_to_clean + ' LIMIT 1').fetchone() is not None
+        return bool(self._pending_export_cleanup(limit=1))
 
     def clean_failed_exports(self):
+        for row in self._pending_export_cleanup():
+            self._clean_failed_export(row['id'])
+
+    def _pending_export_cleanup(self, *, limit=-1):
         try:
-            with self._connection() as db:
-                cleanup = db.execute(self._exports_to_clean).fetchall()
+            with self._connection(timeout=0) as db:
+                return db.execute(self._exports_to_clean + ' LIMIT ?', (limit,)).fetchall()
         except sqlite3.OperationalError as exc:
             if not sqlite_lock_contended(exc):
                 raise
-            return
-        for row in cleanup:
-            self._clean_failed_export(row['id'])
+            return []
 
     def retire_interrupted_exports(self):
         """Release abandoned execution leases without doing filesystem cleanup."""
