@@ -33,8 +33,8 @@ def test_real_session_checkpoint_precedes_cache_discard(tmp_path, monkeypatch):
         store.wait_drained('task', 0)
         durable = next(iter(fs._store.values()))
         assert json.loads(durable.content)['buffer_messages'][0]['content'] == 'accepted message'
-        store.start_import('task', '{}')
-        store.set_outcome('task', 'succeeded')
+        with store._transaction() as db:
+            db.execute("INSERT INTO imports(id,binding,phase) VALUES(?,?,'succeeded')", ('task', '{}'))
         store.request_refresh('task')
         participant.step()
         assert service._session_mgr is None

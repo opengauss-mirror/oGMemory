@@ -29,10 +29,8 @@ class MigrationClient:
     def __init__(self, client):
         self.client = client
 
-    def request(self, method, path, *, missing_ok=False, **kwargs):
+    def request(self, method, path, **kwargs):
         response = self.client.request(method, path, **kwargs)
-        if response.status_code == 404 and missing_ok:
-            return None
         if not response.is_success:
             try:
                 reason = response.json().get('error', 'request rejected')
@@ -44,14 +42,14 @@ class MigrationClient:
             raise ValueError('migration API returned a non-object response')
         return value
 
-    def job(self, identity, *, missing_ok=False):
-        return self.request('GET', 'jobs/' + str(uuid.UUID(identity)), missing_ok=missing_ok)
+    def job(self, identity):
+        return self.request('GET', 'jobs/' + str(uuid.UUID(identity)))
 
     def wait(self, identity, timeout):
         deadline, last = time.monotonic() + timeout, None
         while True:
             job = self.job(identity)
-            progress = (job.get('status'), job.get('phase'), job.get('index_records'))
+            progress = (job.get('status'), job.get('phase'))
             if progress != last:
                 print(f"{identity}: {job.get('phase')} ({job.get('status')})", file=sys.stderr)
                 last = progress
@@ -61,10 +59,10 @@ class MigrationClient:
                 raise TimeoutError(f'task {identity} is still running; use migration status {identity}')
             time.sleep(1)
 
-    def submit(self, kind, identity, **fields):
+    def submit_export(self, identity):
         # Print before sending: a lost response must not hide the task identity.
         print(f'task_id={identity}', file=sys.stderr, flush=True)
-        return self.request('POST', 'jobs', json={'kind': kind, 'request_id': identity, **fields})
+        return self.request('POST', 'jobs', json={'kind': 'export', 'request_id': identity})
 
     def download(self, job, output):
         if job.get('kind') != 'export' or job.get('status') != 'succeeded':
@@ -104,7 +102,7 @@ def execute(args, api):
         job = api.wait(args.job_id, args.wait_timeout) if args.wait else api.job(args.job_id)
     else:
         identity = str(uuid.UUID(args.request_id)) if args.request_id else str(uuid.uuid4())
-        submitted = api.submit('export', identity)
+        submitted = api.submit_export(identity)
         if args.no_wait:
             return submitted
         job = api.wait(submitted['job_id'], args.wait_timeout)

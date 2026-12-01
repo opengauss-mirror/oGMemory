@@ -1,6 +1,4 @@
 """Migration execution for services registered in the local instance gate."""
-from pathlib import Path
-
 from service.migration.engine import MigrationService
 from service.migration.maintenance import MaintenanceError
 from service.migration.snapshot import SourceSnapshot
@@ -11,10 +9,8 @@ class InstanceMigration:
         participant = getattr(service, '_migration_participant', None)
         if participant is None:
             raise MaintenanceError('server is not registered for coordinated migration')
-        self.service = service
         self.cfg = service._cfg
         self.gate = participant.store
-        self.workspace = Path(service._migration_workspace)
         self.asset_root = asset_root
         self.timeout = timeout
 

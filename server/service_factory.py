@@ -19,7 +19,6 @@ def create_service(config, *, service_factory=None):
         )
         lifecycle = ServiceLifecycle(service)
         service._migration_participant = participant
-        service._migration_workspace = gate.workspace
         # Construction is inert. Startup acquires admission atomically against
         # entering maintenance, including the first request in a new process.
         participant.start_service()
