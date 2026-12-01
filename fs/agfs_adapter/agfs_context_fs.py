@@ -145,6 +145,10 @@ RESOURCE_LOCK_MARKER = "transaction.json"
 RESOURCE_LOCK_KIND = "CODE_RESOURCE_MUTATION_LOCK"
 
 
+def resource_lock_temporary_marker(owner_token):
+    return f".transaction-{owner_token}.json"
+
+
 def is_resource_lock_name(name):
     return re.fullmatch(r"\..+" + re.escape(RESOURCE_LOCK_SUFFIX) + r"(?:-[0-9a-f]{32})?", name) is not None
 
@@ -1511,7 +1515,7 @@ class AGFSContextFS:
         owner_token: str,
     ) -> None:
         marker_path = lock_path + '/' + RESOURCE_LOCK_MARKER
-        temporary_path = lock_path + f"/.transaction-{owner_token}.json"
+        temporary_path = lock_path + '/' + resource_lock_temporary_marker(owner_token)
         marker = {
             "kind": RESOURCE_LOCK_KIND,
             "uri": uri,

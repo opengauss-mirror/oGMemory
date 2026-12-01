@@ -81,6 +81,77 @@ def test_close_deadline_retains_resources_until_scheduler_stops(tmp_path, monkey
     assert events[-1] == 'closed'
 
 
+def test_close_deadline_waits_for_running_index_job(tmp_path, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+
+    from index.outbox_worker import OutboxWorker
+
+    events = []
+    started, finish = threading.Event(), threading.Event()
+
+    def run_once(*_args, **_kwargs):
+        started.set()
+        assert finish.wait(5)
+        return {}
+
+    monkeypatch.setattr(OutboxWorker, 'run_once', run_once)
+    runner = CoordinatedIndexRunner(config(tmp_path), build_service=factory(events))
+    service = runner.service
+    cleanup = runner.cleanup
+    try:
+        scheduler = service.schedulers[0]
+        eventually(lambda: scheduler.is_running)
+        scheduler._scheduler.add_job(scheduler._run_once_wrapped)
+        assert started.wait(2)
+        with ThreadPoolExecutor(max_workers=1) as workers:
+            closing = workers.submit(runner.close, timeout=.5)
+            try:
+                with pytest.raises(MaintenanceError, match='index workers have not stopped'):
+                    closing.result(timeout=2)
+                assert runner.service is service and runner.cleanup is cleanup
+                assert 'closed' not in events
+                with runner.store._connection() as db:
+                    assert db.execute('SELECT id FROM participants').fetchone()[0] == runner.participant.id
+            finally:
+                finish.set()
+    finally:
+        finish.set()
+        if runner.service is not None:
+            runner.close()
+    assert events.count('closed') == 1
+    assert runner.service is None and runner.cleanup is None
+    with runner.store._connection() as db:
+        assert db.execute('SELECT id FROM participants').fetchone() is None
+
+
+@pytest.mark.parametrize('stage', ['workers', 'resources'])
+def test_shutdown_preserves_timeout_raised_by_completed_operation(tmp_path, monkeypatch, stage):
+    from index.scheduler import OutboxScheduler
+
+    error = TimeoutError(f'{stage} operation failed')
+    events = []
+    runner = CoordinatedIndexRunner(config(tmp_path), build_service=factory(events))
+    cleanup = runner.cleanup
+    try:
+        if stage == 'workers':
+            broken = Mock(side_effect=error)
+            with monkeypatch.context() as patch:
+                patch.setattr(OutboxScheduler, 'stop', broken)
+                with pytest.raises(TimeoutError) as caught:
+                    runner.close(timeout=2)
+        else:
+            runner.cleanup = Mock(side_effect=error)
+            with pytest.raises(TimeoutError) as caught:
+                runner.close(timeout=2)
+        assert caught.value is error
+        assert runner.service is events[0] and 'closed' not in events
+    finally:
+        runner.cleanup = cleanup
+        if runner.service is not None:
+            runner.close()
+    assert events[-1] == 'closed'
+
+
 def test_close_deadline_covers_resource_cleanup_and_retry(tmp_path):
     from concurrent.futures import ThreadPoolExecutor
 

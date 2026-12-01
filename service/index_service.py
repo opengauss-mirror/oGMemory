@@ -8,12 +8,13 @@ import logging
 import signal
 import sys
 import threading
-import time
 import uuid
 from concurrent.futures import Future
 from typing import Callable, Optional
 
 from commit.outbox_store import OutboxStore
+from core.errors import MaintenanceError
+from core.operation_deadline import FutureWaitTimeout, wait_for_future
 from index.outbox_worker import OutboxWorker
 from index.scheduler import OutboxScheduler, SchedulerMetrics
 
@@ -176,8 +177,10 @@ class IndexService:
                     self._stopping = None
                     stopped.set_exception(exc)
                 raise
-        remaining = None if deadline is None else max(0, deadline - time.monotonic())
-        stopped.result(timeout=remaining)
+        try:
+            wait_for_future(stopped, deadline=deadline, block_without_deadline=True)
+        except FutureWaitTimeout as exc:
+            raise MaintenanceError('index workers have not stopped') from exc
 
     def _stop_workers(self, stopped, wait):
         try:

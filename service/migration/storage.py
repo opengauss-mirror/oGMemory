@@ -418,7 +418,8 @@ class AGFSStorage:
 
     def _is_coordination_directory(self, path, names):
         from fs.agfs_adapter.agfs_context_fs import (
-            RESOURCE_LOCK_KIND, RESOURCE_LOCK_MARKER, resource_mutation_lock_path, uri_to_path,
+            RESOURCE_LOCK_KIND, RESOURCE_LOCK_MARKER, resource_lock_temporary_marker,
+            resource_mutation_lock_path, uri_to_path,
         )
 
         for _ in range(2):
@@ -429,7 +430,7 @@ class AGFSStorage:
                 candidate_token = path.rsplit('-', 1)[-1]
                 if not re.fullmatch('[0-9a-f]{32}', candidate_token):
                     return False
-                marker_name = f'.transaction-{candidate_token}.json'
+                marker_name = resource_lock_temporary_marker(candidate_token)
                 if names != {marker_name}:
                     return False
             try:
@@ -437,7 +438,7 @@ class AGFSStorage:
                 break
             except Exception as exc:
                 transient = self._missing(exc) or (
-                    marker_name != RESOURCE_LOCK_MARKER and isinstance(exc, (ValueError, UnicodeError))
+                    marker_name != RESOURCE_LOCK_MARKER and isinstance(exc, ValueError)
                 )
                 if not transient:
                     raise

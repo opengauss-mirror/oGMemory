@@ -258,6 +258,7 @@ def test_online_export_accepts_a_resource_lock_during_marker_publication(tmp_pat
     from concurrent.futures import ThreadPoolExecutor
     from threading import Event
 
+    from fs.agfs_adapter.agfs_context_fs import RESOURCE_LOCK_MARKER, resource_lock_temporary_marker
     from server.memory_service import MemoryService
     from service.migration.instance import InstanceMigration
 
@@ -272,7 +273,9 @@ def test_online_export_accepts_a_resource_lock_during_marker_publication(tmp_pat
         move = fs._client.mv
 
         def held_move(src, dst, **kwargs):
-            if '/.transaction-' in src and dst.endswith('/transaction.json'):
+            directory, name = src.rsplit('/', 1)
+            owner_token = directory.rsplit('-', 1)[-1]
+            if name == resource_lock_temporary_marker(owner_token) and dst == f'{directory}/{RESOURCE_LOCK_MARKER}':
                 published.set()
                 assert resume.wait(15)
             return move(src, dst, **kwargs)

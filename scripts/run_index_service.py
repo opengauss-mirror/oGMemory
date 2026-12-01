@@ -15,7 +15,7 @@ import signal
 import sys
 import threading
 import time
-from concurrent.futures import Future, wait
+from concurrent.futures import Future
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -25,6 +25,7 @@ logging.basicConfig(
     stream=sys.stderr,
 )
 from core.logging_config import configure_third_party_loggers
+from core.operation_deadline import FutureWaitTimeout, wait_for_future
 
 # APScheduler emits a start/finish pair for every interval job at INFO.  The
 # index scheduler reports the useful outcome itself, so keep the framework's
@@ -195,11 +196,7 @@ class CoordinatedIndexRunner:
             if deadline is None:
                 self.service.stop(wait=True)
             else:
-                try:
-                    self.service.stop(wait=True, deadline=deadline)
-                except TimeoutError as exc:
-                    from service.migration.maintenance import MaintenanceError
-                    raise MaintenanceError('index workers have not stopped') from exc
+                self.service.stop(wait=True, deadline=deadline)
         if self.cleanup is not None:
             self._close_resources(for_migration, deadline)
         else:
@@ -233,11 +230,10 @@ class CoordinatedIndexRunner:
                 threading.Thread(target=run, name='index-resource-close', daemon=True).start()
             except BaseException as exc:
                 result.set_exception(exc)
-        remaining = 0 if deadline is None else max(0, deadline - time.monotonic())
-        if not wait((result,), timeout=remaining).done:
-            raise MaintenanceError('index resources have not closed')
         try:
-            result.result()
+            wait_for_future(result, deadline=deadline, block_without_deadline=False)
+        except FutureWaitTimeout as exc:
+            raise MaintenanceError('index resources have not closed') from exc
         except BaseException:
             with self._cleanup_lock:
                 if self._cleanup_result is result:
