@@ -386,7 +386,6 @@ def render_collection_resource(
         else:
             collection_truncated = False
             next_cursor = None
-            fetch_limit = limit + 1
             context_fs = service._get_context_fs()
             if memory_type == "profile":
                 internal_uri = f"ctx://{ctx.account_id}/users/{ctx.user_id}/memories/profile"
@@ -394,20 +393,34 @@ def render_collection_resource(
                     memories.append(_node_summary(context_fs.read_node(internal_uri, ctx)))
             elif memory_type == "pattern":
                 user_base = f"ctx://{ctx.account_id}/users/{ctx.user_id}/memories/patterns"
-                memories.extend(_list_node_summaries(context_fs, user_base, ctx, fetch_limit))
-                if ctx.agent_id and len(memories) < fetch_limit:
+                user_rows, collection_truncated = _list_node_summaries(
+                    context_fs, user_base, ctx, limit
+                )
+                memories.extend(user_rows)
+                if not collection_truncated and ctx.agent_id:
                     agent_base = f"ctx://{ctx.account_id}/agents/{ctx.agent_id}/memories/patterns"
-                    memories.extend(
-                        _list_node_summaries(context_fs, agent_base, ctx, fetch_limit - len(memories))
-                    )
+                    remaining = limit - len(memories)
+                    if remaining > 0:
+                        agent_rows, agent_more = _list_node_summaries(
+                            context_fs, agent_base, ctx, remaining
+                        )
+                        memories.extend(agent_rows)
+                        collection_truncated = agent_more
+                    else:
+                        # The user page is full; probe whether the agent side has
+                        # any visible record so a merged collection never claims
+                        # it is complete when it is not.
+                        probe, _ = _list_node_summaries(context_fs, agent_base, ctx, 1)
+                        collection_truncated = bool(probe)
             else:
                 owner_path = "agents" if spec.owner == "agent" else "users"
                 owner_id = ctx.agent_id if spec.owner == "agent" else ctx.user_id
                 if owner_id:
                     base_uri = f"ctx://{ctx.account_id}/{owner_path}/{owner_id}/memories/{spec.directory}"
-                    memories.extend(_list_node_summaries(context_fs, base_uri, ctx, fetch_limit))
-            collection_truncated = len(memories) > limit
-            memories = memories[:limit]
+                    rows, collection_truncated = _list_node_summaries(
+                        context_fs, base_uri, ctx, limit
+                    )
+                    memories.extend(rows)
     except Exception as exc:
         raise_not_found_or_not_visible(exc)
 
@@ -472,16 +485,25 @@ def _node_summary(node: ContextNode) -> dict[str, Any]:
     }
 
 
-def _list_node_summaries(context_fs: Any, base_uri: str, ctx: RequestContext, limit: int) -> list[dict[str, Any]]:
+def _list_node_summaries(
+    context_fs: Any, base_uri: str, ctx: RequestContext, limit: int
+) -> tuple[list[dict[str, Any]], bool]:
+    """Return one page plus whether another child exists beyond ``limit``.
+
+    The extra child is fetched so a capped collection can report
+    ``truncated`` instead of presenting a partial list as complete.
+    """
+    if limit < 1:
+        return [], False
     if hasattr(context_fs, "list_node_summaries"):
-        return [
-            _node_summary(node)
-            for node in context_fs.list_node_summaries(base_uri, ctx, limit)
+        nodes = context_fs.list_node_summaries(base_uri, ctx, limit + 1)
+    else:
+        nodes = [
+            context_fs.read_node(child_uri, ctx)
+            for child_uri in context_fs.list_children(base_uri, ctx)[: limit + 1]
         ]
-    return [
-        _node_summary(context_fs.read_node(child_uri, ctx))
-        for child_uri in context_fs.list_children(base_uri, ctx)[:limit]
-    ]
+    rows = [_node_summary(node) for node in nodes]
+    return rows[:limit], len(rows) > limit
 
 
 def _node_detail(node: ContextNode) -> dict[str, Any]:
