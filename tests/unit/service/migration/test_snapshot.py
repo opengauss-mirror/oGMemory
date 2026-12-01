@@ -33,24 +33,32 @@ def test_snapshot_timeout_reopens_source_without_changing_writer(make_admission,
         pass
 
 
-def test_snapshot_checks_deadline_inside_agfs_scan(tmp_path):
-    import time
+def test_snapshot_checks_deadline_inside_agfs_scan(tmp_path, monkeypatch):
     from types import SimpleNamespace
 
     from core.errors import OperationDeadlineExceededError
     from service.migration.storage import AGFSStorage
+    current = 10
+
+    def monotonic():
+        return current
+
+    monkeypatch.setattr('service.migration.snapshot.time', SimpleNamespace(monotonic=monotonic))
+    monkeypatch.setattr('core.operation_deadline.monotonic', monotonic)
+
     class SlowClient:
         timeout = 10
         calls = 0
         def ls(self, path):
+            nonlocal current
             self.calls += 1
-            time.sleep(.03)
+            current += 2
             return [{'name': 'a', 'isDir': True}]
     client = SlowClient()
     adapter = AGFSStorage(SimpleNamespace(agfs_mount_prefix='/local'), client)
     gate = MaintenanceStore(tmp_path / 'gate.db', 'instance')
     with pytest.raises(OperationDeadlineExceededError):
-        with SourceSnapshot(gate, 'export', timeout=.02).scope():
+        with SourceSnapshot(gate, 'export', timeout=1).scope():
             adapter.check()
     assert client.calls == 1
     assert gate.status() is None
@@ -151,31 +159,33 @@ def test_snapshot_waits_for_whole_content_mutation_then_reopens(make_admission, 
         pass
 
 
-def test_runtime_and_projection_writes_do_not_block_snapshot(make_admission, tmp_path):
+@pytest.mark.parametrize('transport', ['http', 'native'])
+def test_runtime_and_projection_writes_do_not_block_snapshot(make_admission, tmp_path, transport):
     from fs.agfs_adapter.client import NativeAGFSClient
-    from service.migration.service_admission import _content_path
+    from pyagfs.client import AGFSClient
     gate = MaintenanceStore(tmp_path / 'gate.db', 'instance')
     admission = make_admission(gate)
-    client = object.__new__(NativeAGFSClient)
+    client = object.__new__(AGFSClient if transport == 'http' else NativeAGFSClient)
     # Preserve concrete transport type, replace actual I/O in this policy test.
     from types import MethodType
-    client.write = MethodType(lambda self, path, data: None, client)
-    admission.guard(client)
+    client.write = MethodType(lambda self, path, data, **kwargs: None, client)
+    mount = '/local/accounts/demo/_system'
+    admission.guard(client, mount_prefix=mount)
     with SourceSnapshot(gate, 'runtime').scope():
         with admission.backend(write=True, content=False):
-            client.write('/local/accounts/acme/users/u/memories/x/.outbox/e.json', b'{}')
-        client.write('/local/accounts/acme/sessions/s/state/content.md', b'{}')
+            client.write(f'{mount}/accounts/acme/users/u/memories/x/.outbox/e.json', b'{}')
+        client.write(f'{mount}/accounts/acme/sessions/s/state/content.md', b'{}')
         with pytest.raises(MaintenanceError):
-            client.write('/local/accounts/acme/users/u/memories/x/content.md', b'changed')
-    assert not _content_path('/local/accounts/acme/sessions/s/state/content.md')
-    assert _content_path('/local/accounts/acme/sessions/s/history/a/content.md')
+            client.write(f'{mount}/accounts/acme/users/u/memories/x/content.md', b'changed')
+        with pytest.raises(MaintenanceError):
+            client.write('/outside/accounts/acme/_system/control.json', b'{}')
 
 
 @pytest.mark.parametrize('name', ['_system', '.outbox', '.foo-lock', '.record.resource-mutation-lock', 'traces', 'tool-results'])
 def test_business_names_do_not_bypass_content_barrier(tmp_path, name):
     from service.migration.service_admission import _content_path
-    assert _content_path(f'/local/accounts/acme/users/alice/memories/preferences/{name}/content.md')
-    assert _content_path(f'/local/accounts/acme/users/alice/memories/preferences/{name}')
+    assert _content_path(f'/local/accounts/acme/users/alice/memories/preferences/{name}/content.md', '/local')
+    assert _content_path(f'/local/accounts/acme/users/alice/memories/preferences/{name}', '/local')
 
 
 @pytest.mark.parametrize('moved_to_dlq', [True, False])
@@ -207,7 +217,7 @@ def test_keyword_move_destination_is_checked(make_admission, tmp_path):
     calls = []
     client.mv = MethodType(lambda self, source, destination: calls.append(destination), client)
     gate = MaintenanceStore(tmp_path / 'gate.db', 'move')
-    make_admission(gate).guard(client)
+    make_admission(gate).guard(client, mount_prefix='/local')
     with SourceSnapshot(gate, 'snapshot').scope():
         with pytest.raises(MaintenanceError):
             client.mv('/local/accounts/acme/sessions/s/state/file',
@@ -217,7 +227,7 @@ def test_keyword_move_destination_is_checked(make_admission, tmp_path):
 
 def test_runtime_to_content_move_requires_content_permit():
     from service.migration.service_admission import _content_arguments
-    assert _content_arguments('ctx://acme/sessions/s/state',
+    assert _content_arguments('/local', 'ctx://acme/sessions/s/state',
                               'ctx://acme/users/alice/memories/preferences/x')
 
 
@@ -248,4 +258,37 @@ def test_shared_transaction_preserves_unknown_commit(make_admission, tmp_path, f
 
 def test_normalized_transport_path_cannot_escape_runtime():
     from service.migration.service_admission import _content_path
-    assert _content_path('/local/accounts/acme/_system/../users/alice/memories/preferences/x/content.md')
+    assert _content_path('/local/accounts/acme/_system/../users/alice/memories/preferences/x/content.md', '/local')
+    assert _content_path('/local/accounts/acme/sessions/s1', '/local')
+    assert _content_path('/local/accounts/acme/sessions/s1/history/a', '/local')
+
+
+def test_admitted_agfs_update_can_renew_while_snapshot_drains(make_admission, tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+    from types import MethodType
+
+    from fs.agfs_adapter.agfs_context_fs import AGFSContextFS
+    from fs.agfs_adapter.client import NativeAGFSClient
+
+    gate = MaintenanceStore(tmp_path / 'gate.db', 'instance')
+    admission = make_admission(gate)
+    client = object.__new__(NativeAGFSClient)
+    writes = []
+    client.write = MethodType(lambda self, path, data: writes.append(path), client)
+    admission.guard(client, mount_prefix='/local')
+    fs = object.__new__(AGFSContextFS)
+    fs._client = client
+    path = '/local/accounts/acme/users/alice/memories/preferences/x.update-lock/lease.json'
+
+    with ThreadPoolExecutor(max_workers=1) as workers, admission.content_scope():
+        renew = fs._bind_lease_worker(client.write)
+        gate.enter('snapshot', mode='export')
+        with pytest.raises(TimeoutError):
+            gate.wait_drained('snapshot', 0)
+        with pytest.raises(MaintenanceError):
+            workers.submit(client.write, path, b'{}').result(timeout=2)
+        workers.submit(renew, path, b'{}').result(timeout=2)
+
+    assert writes == [path]
+    gate.wait_drained('snapshot', 0)
+    gate.reopen('snapshot')

@@ -126,13 +126,13 @@ def _build_service(cfg, admission):
         if storage_pool is not None:
             remember(storage_pool)
         else:
-            admission.guard(remember(fs._client))
+            admission.guard(remember(fs._client), mount_prefix=cfg.agfs_mount_prefix)
         if cfg.shared_spaces_enabled and cfg.storage_backend == 'agfs':
             remember(fs._stage_pool)
-            admission.guard(remember(fs._agfs._client))
+            admission.guard(remember(fs._agfs._client), mount_prefix=cfg.agfs_mount_prefix)
             remember(fs)
-        fs = admission.guard(fs)
-        outbox_store = admission.guard(outbox_store)
+        fs = admission.guard(fs, mount_prefix=cfg.agfs_mount_prefix)
+        outbox_store = admission.guard(outbox_store, mount_prefix=cfg.agfs_mount_prefix)
         llm = remember(provider_cfg.create_llm())
         usage_pool = storage_pool
         if cfg.sql_connection_string:
@@ -204,7 +204,7 @@ class CoordinatedIndexRunner:
         return service.get_aggregated_stats() if service is not None else {}
 
     def close(self, timeout=30):
-        self.participant.shutdown(lambda: self.pause(for_migration=False), timeout)
+        self.participant.shutdown(lambda _deadline: self.pause(for_migration=False), timeout)
 
 
 def main():

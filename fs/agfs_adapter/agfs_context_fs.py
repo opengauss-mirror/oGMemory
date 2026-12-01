@@ -1418,8 +1418,8 @@ class AGFSContextFS:
                     time.sleep(_RESOURCE_MUTATION_LOCK_POLL_SECONDS)
 
             lease_thread = Thread(
-                target=copy_context().run,
-                args=(self._renew_resource_mutation_lease, lock_path, owner_token, lease_stop, lease_lost),
+                target=self._bind_lease_worker(self._renew_resource_mutation_lease),
+                args=(lock_path, owner_token, lease_stop, lease_lost),
                 daemon=True,
             )
             lease_thread.start()
@@ -2488,7 +2488,7 @@ class AGFSContextFS:
                 lock_acquired = True
 
             lease_thread = Thread(
-                target=self._renew_update_lease,
+                target=self._bind_lease_worker(self._renew_update_lease),
                 args=(lock_path, token, lease_stop, lease_lost),
                 daemon=True,
             )
@@ -2556,6 +2556,10 @@ class AGFSContextFS:
             )
             if settled and rejection is not None:
                 _settled_agfs_rejection(rejection)
+
+    def _bind_lease_worker(self, target):
+        admission = getattr(self, "_migration_guard", None) or getattr(self._client, "__dict__", {}).get("_migration_guard")
+        return admission.bind_operation_worker(target) if admission is not None else target
 
     def _write_update_marker(
         self,

@@ -274,17 +274,30 @@ class ServiceParticipant(Participant):
                 del self._pending_closes[release]
             super().step()
 
+    def wait_for_other_operations(self, deadline):
+        own = self.admission._operation.get().token
+        while self.store.has_other_operations(self.id, own, timeout=max(0, deadline - time.monotonic())):
+            delay = min(.05, deadline - time.monotonic())
+            if delay <= 0:
+                raise MaintenanceError('business operations have not stopped')
+            time.sleep(delay)
+
     def shutdown(self, close_resources, timeout):
+        deadline = time.monotonic() + timeout
+
+        def remaining():
+            return max(0, deadline - time.monotonic())
+
         try:
             with self.admission.scope(write=True, _shutdown=True):
                 self.stop.set()
                 if self._thread is not None:
-                    self._thread.join(timeout)
+                    self._thread.join(remaining())
                     if self._thread.is_alive():
                         raise MaintenanceError("maintenance callback is still running")
                 with self.admission._lock:
                     self.admission._closing = True
-                close_resources()
+                close_resources(deadline)
         except BaseException:
             self.stop.clear()
             if self._thread is not None and not self._thread.is_alive():

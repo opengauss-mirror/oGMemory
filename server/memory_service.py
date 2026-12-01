@@ -907,7 +907,7 @@ class MemoryService:
 
     def _guard_storage(self, value):
         admission = getattr(self, "_admission", None)
-        return admission.guard(value) if admission is not None else value
+        return admission.guard(value, mount_prefix=self._mount_prefix) if admission is not None else value
 
     @_serialize_lazy_initialization("_space_repository")
     def get_space_repository(self):

@@ -6,29 +6,32 @@ import threading
 from contextlib import ExitStack, contextmanager
 from contextvars import ContextVar
 from functools import partial, wraps
+from pathlib import PurePosixPath
 
 from core.agfs_layout import LEXICAL_OUTBOX_DIR
 from service.migration.admission import Admission, Operation
 from service.migration.maintenance import MaintenanceError, OperationKind, SourceContentPaused
 
 
-def _content_path(path):
+def _content_path(path, mount_prefix):
     """Conservative classification of AGFS payload mutations, excluding runtime trees."""
-    from pathlib import PurePosixPath
+    if mount_prefix is None:
+        return True
+    root = PurePosixPath(posixpath.normpath('/' + mount_prefix.strip('/'))).parts
     parts = PurePosixPath(posixpath.normpath(str(path))).parts
-    if 'accounts' in parts:
-        i = parts.index('accounts')
-        tail = parts[i + 2:]
+    relative = parts[len(root):]
+    if parts[:len(root)] == root and len(relative) >= 2 and relative[0] == 'accounts':
+        tail = relative[2:]
         if tail and tail[0] in {'_system', '.outbox', '.outbox-done', LEXICAL_OUTBOX_DIR, 'traces', 'tool-results'}:
             return False
         if len(tail) >= 4 and tail[0] in {'users', 'agents'} and tail[2:4] == ('memories', '.write_operations'):
             return False
-        if tail and tail[0] == 'sessions':
-            return len(tail) >= 3 and tail[2] == 'history'
+        if len(tail) >= 3 and tail[0] == 'sessions' and tail[2] in {'state', 'state.json', 'stage_results'}:
+            return False
     return True
 
 
-def _content_arguments(*args, **kwargs):
+def _content_arguments(mount_prefix, /, *args, **kwargs):
     values = list(args) + [kwargs[k] for k in ('node', 'uri', 'path', 'from_uri', 'to_uri') if k in kwargs]
     uris = [getattr(value, 'uri', value) for value in values]
     uris = [uri for uri in uris if isinstance(uri, str) and uri.startswith('ctx://')]
@@ -36,7 +39,7 @@ def _content_arguments(*args, **kwargs):
         from service.migration.records import runtime_node
         return any(not runtime_node({'uri': uri}) for uri in uris)
     value = args[0] if args else kwargs.get('path')
-    return _content_path(value) if isinstance(value, str) else True
+    return _content_path(value, mount_prefix) if isinstance(value, str) else True
 
 
 class ServiceAdmission(Admission):
@@ -205,7 +208,7 @@ class ServiceAdmission(Admission):
                 return function(*args, **kwargs)
         return call
 
-    def guard(self, storage):
+    def guard(self, storage, *, mount_prefix=None):
         """Keep concrete adapter types while guarding public backend methods.
 
         Unknown operations are mutations. Private transport members must not be
@@ -227,6 +230,7 @@ class ServiceAdmission(Admission):
             reads.update(vars(adapter_type).get('migration_read_methods', ()))
             runtime_writes.update(vars(adapter_type).get('migration_runtime_writes', ()))
             private_writes.update(vars(adapter_type).get('migration_private_writes', ()))
+        content_arguments = partial(_content_arguments, mount_prefix)
         for name in dir(type(storage)):
             if name.startswith("_") or name in skip:
                 continue
@@ -243,7 +247,7 @@ class ServiceAdmission(Admission):
                 def write_once(path, data, max_retries=0, _write=original_write):
                     return _write(path, data, max_retries=0)
                 function = write_once
-            content = False if name in runtime_writes else _content_arguments
+            content = False if name in runtime_writes else content_arguments
             if write and isinstance(storage, (AGFSClient, NativeAGFSClient)):
                 signature = inspect.signature(function)
                 @wraps(function)
@@ -252,7 +256,7 @@ class ServiceAdmission(Admission):
                     bound = _signature.bind(*args, **kwargs).arguments
                     paths = [value for key, value in bound.items()
                              if key in {'path', 'src', 'dst', 'source', 'destination'}]
-                    payload = any(_content_path(p) for p in paths) if paths else True
+                    payload = any(_content_path(p, mount_prefix) for p in paths) if paths else True
                     if self._runtime_backend.get():
                         payload = False  # Actual content adapters still acquire their own permit.
                     with self.backend(write=_write, http_rejections=_rejections, content=payload):
@@ -267,7 +271,7 @@ class ServiceAdmission(Admission):
             if callable(mutation):
                 setattr(storage, name, self.wrap(mutation, write=True, backend=True,
                                                   content=(lambda *a, **kw: not self._runtime_backend.get()
-                                                           and _content_arguments(*a, **kw))
+                                                           and content_arguments(*a, **kw))
                                                   if name not in runtime_writes else False))
         storage._migration_guard = self
         return storage
@@ -277,7 +281,7 @@ def control_client(client, admission, prefix):
     """Allow only control-namespace reads; every mutation retains admission."""
 
     readers = {name: getattr(client, name) for name in ('read', 'cat', 'ls') if callable(getattr(client, name, None))}
-    admission.guard(client)
+    admission.guard(client, mount_prefix=prefix)
     root = posixpath.normpath('/' + prefix.strip('/'))
     def control_path(path, *, parents=False, listing=False):
         normalized = posixpath.normpath(path)

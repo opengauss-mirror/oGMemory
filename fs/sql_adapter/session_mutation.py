@@ -144,6 +144,10 @@ class SQLSessionGuard:
             self.check_active()
         self.borrowed -= 1
 
+    def discard(self, conn):
+        self.give_back(conn)
+        self.poison("owning SQL transaction could not be rolled back")
+
     @contextmanager
     def identity_lock(self, key, ctx, timeout_seconds):
         self.check_context(ctx)
@@ -252,18 +256,26 @@ def session_mutation_scope(dsn, ctx, key, slots, timeout_seconds=1.0, *, dialect
 
 
 def guard_pool_methods(instance, dsn):
-    """Wrap both shared-pool aliases and subclass standalone pool methods."""
+    """Route borrowed session connections back to their owning mutation."""
     original_get, original_return = instance._get_connection, instance._return_connection
+    original_discard = getattr(instance, '_discard_connection', None)
 
     def get(*args, **kwargs):
         guard = active_session_guard()
         return guard.borrow(dsn, instance._sql_dialect) if guard is not None else original_get(*args, **kwargs)
 
     def give_back(conn):
-        guard = active_session_guard()
-        if guard is not None:
-            guard.give_back(conn)
+        if isinstance(conn, _Connection):
+            conn.guard.give_back(conn)
         else:
             original_return(conn)
 
     instance._get_connection, instance._return_connection = get, give_back
+    if original_discard is not None:
+        def discard(conn):
+            if isinstance(conn, _Connection):
+                conn.guard.discard(conn)
+            else:
+                original_discard(conn)
+
+        instance._discard_connection = discard

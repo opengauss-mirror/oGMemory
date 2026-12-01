@@ -733,7 +733,9 @@ class SQLOutboxStore(PoolAdapterMixin):
                         break
                     remaining = deadline - time.monotonic()
                     if remaining <= 0:
-                        raise TimeoutError("timed out acquiring URI processing lock")
+                        exc = TimeoutError("timed out acquiring URI processing lock")
+                        exc.write_not_started = True
+                        raise exc
                     time.sleep(min(_PROCESSING_LOCK_POLL_SECONDS, remaining))
             token = _PROCESSING_CONNECTIONS.set({**connections, (self._connection_string, node_uri): conn})
             try:

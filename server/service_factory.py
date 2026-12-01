@@ -41,19 +41,8 @@ def close_service(service, *, timeout=30):
         if callable(shutdown):
             shutdown()
         return
-    admission = participant.admission
-    def close_resources():
-        own = admission._operation.get().token
-        deadline = time.monotonic() + timeout
-        while True:
-            with participant.store._transaction() as db:
-                pending = db.execute('SELECT 1 FROM operations WHERE participant=? AND token<>?',
-                                     (participant.id, own)).fetchone()
-            if pending is None:
-                break
-            if time.monotonic() >= deadline:
-                raise MaintenanceError('business operations have not stopped')
-            time.sleep(.05)
+    def close_resources(deadline):
+        participant.wait_for_other_operations(deadline)
         if service.shutdown(join_timeout=max(0, deadline - time.monotonic()), checkpoint_sessions=True) is False:
             raise MaintenanceError('business workers have not stopped')
 

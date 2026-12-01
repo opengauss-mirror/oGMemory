@@ -133,6 +133,13 @@ class MaintenanceStore:
         with self._transaction() as db:
             db.execute("DELETE FROM operations WHERE token=?", (token,))
 
+    def has_other_operations(self, participant, token, *, timeout):
+        with self._connection(timeout=timeout) as db:
+            return db.execute(
+                "SELECT 1 FROM operations WHERE participant=? AND token<>? LIMIT 1",
+                (participant, token),
+            ).fetchone() is not None
+
     def enter(self, task_id, *, mode):
         if mode not in {"export", "import"}:
             raise ValueError("invalid maintenance mode")
