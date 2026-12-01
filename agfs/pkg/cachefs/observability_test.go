@@ -13,8 +13,19 @@ import (
 	"github.com/c4pt0r/agfs/agfs-server/pkg/plugins/memfs"
 )
 
-// Read the public JSON surface so missing observations fail as assertions.
-func observations(t *testing.T, f *FS) map[string]uint64 {
+type observationCounters map[string]uint64
+
+func (c observationCounters) require(t *testing.T, key string) uint64 {
+	t.Helper()
+	value, ok := c[key]
+	if !ok {
+		t.Fatalf("missing observation %s: %+v", key, c)
+	}
+	return value
+}
+
+// Read the public JSON surface; require distinguishes missing counters from zero.
+func observations(t *testing.T, f *FS) observationCounters {
 	t.Helper()
 	b, err := json.Marshal(f.Stats())
 	if err != nil {
@@ -24,7 +35,7 @@ func observations(t *testing.T, f *FS) map[string]uint64 {
 	if err := json.Unmarshal(b, &fields); err != nil {
 		t.Fatal(err)
 	}
-	got := make(map[string]uint64, len(fields))
+	got := make(observationCounters, len(fields))
 	for key, value := range fields {
 		if key == "TimingEnabled" {
 			continue
@@ -75,12 +86,12 @@ func TestObservationTimingDefaultsOff(t *testing.T) {
 		t.Fatal(err)
 	}
 	got := observations(t, f)
-	if got["ReadLockCalls"] != 4 || got["BackendReadCalls"] != 3 || got["MutationLockCalls"] != 2 || got["BypassUser"] != 1 {
+	if got.require(t, "ReadLockCalls") != 4 || got.require(t, "BackendReadCalls") != 3 || got.require(t, "MutationLockCalls") != 2 || got.require(t, "BypassUser") != 1 {
 		t.Fatalf("default call counters missing: %+v", got)
 	}
 	for _, key := range []string{"ReadLockWaitNs", "MutationLockWaitNs", "BackendReadNs"} {
-		if got[key] != 0 {
-			t.Errorf("default %s should remain zero: %d", key, got[key])
+		if value := got.require(t, key); value != 0 {
+			t.Errorf("default %s should remain zero: %d", key, value)
 		}
 	}
 	expectObservationTiming(t, f, false)
@@ -117,12 +128,12 @@ func TestObservationBypassReasons(t *testing.T) {
 			})
 			_, _ = f.Read(tc.path, 0, -1)
 			got := observations(t, f)
-			if got[tc.reason] != 1 || got["Bypasses"] != 1 {
+			if got.require(t, tc.reason) != 1 || got.require(t, "Bypasses") != 1 {
 				t.Fatalf("expected one %s bypass: %+v", tc.reason, got)
 			}
 			var reasons uint64
 			for _, key := range []string{"BypassWriterActive", "BypassDisabled", "BypassUnavailable", "BypassPolicyMandatory", "BypassPolicyDefault", "BypassUser", "BypassIneligible"} {
-				reasons += got[key]
+				reasons += got.require(t, key)
 			}
 			if reasons != 1 {
 				t.Fatalf("bypass reasons overlap: %+v", got)
@@ -141,7 +152,7 @@ func TestObservationPhysicalReads(t *testing.T) {
 	_, _ = f.Read("/x", 1, 2) // Partial reads never enter the full-read cache.
 	_, _ = f.ReadDirFresh("/")
 	got := observations(t, f)
-	if got["ReadLockCalls"] != 6 || got["BackendReadCalls"] != 3 || got["BypassUser"] != 1 {
+	if got.require(t, "ReadLockCalls") != 6 || got.require(t, "BackendReadCalls") != 3 || got.require(t, "BypassUser") != 1 {
 		t.Fatalf("cache hits, partial read, or explicit fresh read miscounted: %+v", got)
 	}
 	s.mu.Lock()
@@ -150,7 +161,7 @@ func TestObservationPhysicalReads(t *testing.T) {
 	_, _ = f.Read("/missing", 0, -1) // Runtime failure falls back to one physical read.
 	_, _ = f.ReadDir("/missing")     // Unavailable mount still observes backend calls.
 	after := observations(t, f)
-	if after["BackendReadCalls"]-got["BackendReadCalls"] != 2 || after["BypassUnavailable"] != 1 {
+	if after.require(t, "BackendReadCalls")-got.require(t, "BackendReadCalls") != 2 || after.require(t, "BypassUnavailable") != 1 {
 		t.Fatalf("fallback calls miscounted: %+v", after)
 	}
 }
@@ -212,13 +223,13 @@ func TestObservationHandleBypassAndMutationCalls(t *testing.T) {
 	}
 	end()
 	got := observations(t, f)
-	if got["MutationLockCalls"] != 4 || got["BypassWriterActive"] != 1 {
+	if got.require(t, "MutationLockCalls") != 4 || got.require(t, "BypassWriterActive") != 1 {
 		t.Fatalf("writer activation miscounted: %+v", got)
 	}
 	if err := f.Close(); err != nil {
 		t.Fatal(err)
 	}
-	if observations(t, f)["MutationLockCalls"] != 4 {
+	if observations(t, f).require(t, "MutationLockCalls") != 4 {
 		t.Fatal("shutdown counted as a mutation")
 	}
 }
@@ -226,7 +237,7 @@ func TestObservationHandleBypassAndMutationCalls(t *testing.T) {
 func waitObservation(t *testing.T, f *FS, key string, want uint64) {
 	t.Helper()
 	deadline := time.Now().Add(5 * time.Second)
-	for observations(t, f)[key] != want {
+	for observations(t, f).require(t, key) != want {
 		if time.Now().After(deadline) {
 			t.Fatalf("waiting for %s=%d: %+v", key, want, f.Stats())
 		}
@@ -274,13 +285,13 @@ func TestObservationContendedLocks(t *testing.T) {
 		}()
 		waitObservation(t, f, "ReadLockCalls", 1)
 		blocked := observations(t, f)
-		if blocked["BackendReadCalls"] != 0 || blocked["ReadLockWaitNs"] != before["ReadLockWaitNs"] {
+		if blocked.require(t, "BackendReadCalls") != 0 || blocked.require(t, "ReadLockWaitNs") != before.require(t, "ReadLockWaitNs") {
 			t.Fatalf("blocked read recorded backend work or completed wait: %+v", blocked)
 		}
 	}()
 	waitObservationRead(t, f, readDone, "/x", "data", "contended read completion")
 	afterRead := observations(t, f)
-	if afterRead["ReadLockWaitNs"] <= before["ReadLockWaitNs"] {
+	if afterRead.require(t, "ReadLockWaitNs") <= before.require(t, "ReadLockWaitNs") {
 		t.Fatal("completed read wait was not recorded")
 	}
 	done := make(chan struct{})
@@ -289,12 +300,12 @@ func TestObservationContendedLocks(t *testing.T) {
 		defer f.ops.RUnlock()
 		go func() { defer close(done); _ = f.Create("/y") }()
 		waitObservation(t, f, "MutationLockCalls", 2)
-		if observations(t, f)["MutationLockWaitNs"] != afterRead["MutationLockWaitNs"] {
+		if observations(t, f).require(t, "MutationLockWaitNs") != afterRead.require(t, "MutationLockWaitNs") {
 			t.Fatal("blocked mutation recorded completed wait")
 		}
 	}()
 	waitObservationSignal(t, f, done, "contended mutation completion")
-	if observations(t, f)["MutationLockWaitNs"] <= afterRead["MutationLockWaitNs"] {
+	if observations(t, f).require(t, "MutationLockWaitNs") <= afterRead.require(t, "MutationLockWaitNs") {
 		t.Fatal("completed mutation wait was not recorded")
 	}
 }
@@ -322,7 +333,7 @@ func TestObservationCoalescedBackendCalls(t *testing.T) {
 			waitObservationSignal(t, f, b.started, "backend read start")
 			waitObservation(t, f, "Coalesced", 1)
 			blocked := observations(t, f)
-			if blocked["BackendReadCalls"] != 1 || blocked["BackendReadNs"] != 0 {
+			if blocked.require(t, "BackendReadCalls") != 1 || blocked.require(t, "BackendReadNs") != 0 {
 				t.Fatalf("blocked backend operation miscounted: %+v", blocked)
 			}
 			release()
@@ -332,7 +343,7 @@ func TestObservationCoalescedBackendCalls(t *testing.T) {
 			if oversized {
 				want = 2
 			}
-			if got := observations(t, f); got["BackendReadCalls"] != want || got["ReadLockCalls"] != 2 || got["BackendReadNs"] <= blocked["BackendReadNs"] {
+			if got := observations(t, f); got.require(t, "BackendReadCalls") != want || got.require(t, "ReadLockCalls") != 2 || got.require(t, "BackendReadNs") <= blocked.require(t, "BackendReadNs") {
 				t.Fatalf("shared or unshared backend invocation count: %+v", got)
 			}
 		})
