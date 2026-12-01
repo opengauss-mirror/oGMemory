@@ -102,7 +102,10 @@ def _get_bot_service():
 
                 cfg = BotConfig.load(ogmem=get_config())
                 if not cfg.enabled:
-                    raise BotError("DEPENDENCY_UNAVAILABLE", "请配置 bot.enabled=true", 503)
+                    raise BotError(
+                        "DEPENDENCY_UNAVAILABLE", "请配置机器人开启", 503,
+                        {"reason": "BOT_DISABLED"},
+                    )
                 _bot_service = create_service(_get_service(), cfg)
     return _bot_service
 

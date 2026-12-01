@@ -17,7 +17,10 @@ def create_service(memory_service, config=None):
 
     config = config or BotConfig.load(ogmem=memory_service._cfg)
     if not config.enabled:
-        raise BotError("DEPENDENCY_UNAVAILABLE", "请配置 bot.enabled=true", 503)
+        raise BotError(
+            "DEPENDENCY_UNAVAILABLE", "请配置机器人开启", 503,
+            {"reason": "BOT_DISABLED"},
+        )
     if not memory_service.get_auth_service().role_control_active():
         raise BotError("DEPENDENCY_UNAVAILABLE", "memoryBot 需要启用用户 API Key 鉴权", 503)
     store = BotStore(
