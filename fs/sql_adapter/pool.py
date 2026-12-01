@@ -94,6 +94,23 @@ def sql_connection_reusable(error):
     return not getattr(error, 'sql_rollback_failed', False)
 
 
+@contextmanager
+def pooled_sql_transaction(borrow, release, discard, *, write=True):
+    from core.errors import before_persistent_write
+
+    with before_persistent_write():
+        connection = borrow()
+    reusable = True
+    try:
+        with sql_transaction_outcome(connection, write=write):
+            yield connection
+    except BaseException as exc:
+        reusable = sql_connection_reusable(exc)
+        raise
+    finally:
+        (release if reusable else discard)(connection)
+
+
 def sql_connection_identity(dsn):
     """Conservative identity for sharing an authenticated SQL session.
 
@@ -466,6 +483,20 @@ class PoolAdapterMixin:
 
     def _return_shared_connection(self, conn):
         self._shared_pool.return_connection(conn)
+
+    def _discard_connection(self, conn):
+        if getattr(self, '_shared_pool', None) is not None:
+            self._shared_pool.discard_connection(conn)
+            return
+        try:
+            conn.close()
+        finally:
+            if (slot := getattr(self, '_semaphore', None)) is not None:
+                slot.release()
+
+    def _connection_transaction(self, *, write=True):
+        return pooled_sql_transaction(self._get_connection, self._return_connection,
+                                      self._discard_connection, write=write)
 
     # ------------------------------------------------------------------
     # Standalone (no shared pool) connection management

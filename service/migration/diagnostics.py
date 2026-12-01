@@ -3,10 +3,10 @@ import re
 import traceback
 
 
-def _failure_diagnostic(error, cfg):
+def _failure_diagnostic(error, cfg, *, extra_secrets=()):
     from skills.sanitizer import sanitize_trace_text
 
-    secrets = set()
+    secrets = set(extra_secrets)
     for name, value in vars(cfg).items():
         if isinstance(value, str) and re.search(
             r"key|password|secret|token|connection_string", name, re.I

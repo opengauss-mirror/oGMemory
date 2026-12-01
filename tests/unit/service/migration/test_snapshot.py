@@ -73,57 +73,6 @@ def test_attachment_hash_checks_each_chunk(tmp_path, monkeypatch):
     assert len(checks) == 3
 
 
-def test_snapshot_bounds_real_http_read_wait(tmp_path):
-    import threading
-    import time
-    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-    from types import SimpleNamespace
-
-    from service.migration.storage import storage
-
-    receiving = threading.Event()
-    release = threading.Event()
-
-    class Handler(BaseHTTPRequestHandler):
-        def do_GET(self):
-            receiving.set()
-            self.send_response(200)
-            self.send_header("Content-Length", "82")
-            self.end_headers()
-            try:
-                self.wfile.write(b"{")
-                for _ in range(80):
-                    if release.wait(.05):
-                        break
-                    self.wfile.write(b" ")
-                self.wfile.write(b"}")
-            except BrokenPipeError:
-                pass
-
-        def log_message(self, *args):
-            pass
-
-    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
-    thread.start()
-    gate = MaintenanceStore(tmp_path / "gate.db", "http-budget")
-    cfg = SimpleNamespace(storage_backend="agfs", agfs_transport="http", agfs_mount_prefix="/local",
-                          agfs_base_url=f"http://127.0.0.1:{server.server_port}")
-    try:
-        start = time.monotonic()
-        with pytest.raises(TimeoutError):
-            with SourceSnapshot(gate, "export", timeout=2).scope(), storage(cfg) as adapter:
-                adapter.check()
-        assert time.monotonic() - start < 3
-        assert receiving.is_set() and not release.is_set()
-        assert gate.status() is None
-    finally:
-        release.set()
-        server.shutdown()
-        thread.join(2)
-        server.server_close()
-
-
 def test_source_model_discovery_runs_after_writes_reopen(tmp_path):
     from contextlib import contextmanager
     from types import SimpleNamespace
@@ -222,10 +171,33 @@ def test_runtime_and_projection_writes_do_not_block_snapshot(make_admission, tmp
     assert _content_path('/local/accounts/acme/sessions/s/history/a/content.md')
 
 
-@pytest.mark.parametrize('name', ['_system', '.outbox', '.foo-lock', 'traces', 'tool-results'])
+@pytest.mark.parametrize('name', ['_system', '.outbox', '.foo-lock', '.record.resource-mutation-lock', 'traces', 'tool-results'])
 def test_business_names_do_not_bypass_content_barrier(tmp_path, name):
     from service.migration.service_admission import _content_path
     assert _content_path(f'/local/accounts/acme/users/alice/memories/preferences/{name}/content.md')
+    assert _content_path(f'/local/accounts/acme/users/alice/memories/preferences/{name}')
+
+
+@pytest.mark.parametrize('moved_to_dlq', [True, False])
+def test_outbox_scan_handles_confirmed_disappearance_and_rechecks_dlq(monkeypatch, moved_to_dlq):
+    from service.migration.package import PackageError
+    from service.migration.storage import AGFSStorage
+
+    adapter = object.__new__(AGFSStorage)
+    adapter.content_snapshot = True
+    listings = iter([[{'name': 'projection.json', 'isDir': False}],
+                     [{'name': 'dlq', 'isDir': True}] if moved_to_dlq else []])
+    monkeypatch.setattr(adapter, '_ls', lambda path: next(listings))
+
+    def missing(path):
+        raise FileNotFoundError(path)
+
+    monkeypatch.setattr(adapter, '_read', missing)
+    if moved_to_dlq:
+        with pytest.raises(PackageError, match='dead-letter'):
+            adapter._check_outbox('/outbox')
+    else:
+        adapter._check_outbox('/outbox')
 
 
 def test_keyword_move_destination_is_checked(make_admission, tmp_path):

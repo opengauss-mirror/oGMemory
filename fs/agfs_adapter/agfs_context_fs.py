@@ -141,10 +141,17 @@ class _ResourceMutationLease:
 
 
 RESOURCE_LOCK_SUFFIX = ".resource-mutation-lock"
+RESOURCE_LOCK_MARKER = "transaction.json"
+RESOURCE_LOCK_KIND = "CODE_RESOURCE_MUTATION_LOCK"
 
 
 def is_resource_lock_name(name):
     return re.fullmatch(r"\..+" + re.escape(RESOURCE_LOCK_SUFFIX) + r"(?:-[0-9a-f]{32})?", name) is not None
+
+
+def resource_mutation_lock_path(node_path):
+    final_path = PurePosixPath(node_path.rstrip('/'))
+    return str(final_path.parent) + f'/.{final_path.name}{RESOURCE_LOCK_SUFFIX}'
 
 
 def _is_not_found_error(exc: AGFSClientError) -> bool:
@@ -619,8 +626,9 @@ class AGFSContextFS:
         fs.write_node(node, context)
     """
 
-    migration_private_writes = frozenset({"_recover_acknowledging_delete", "_mkdir_p"})
-    migration_runtime_writes = frozenset({'memory_identity_lock', 'resource_mutation_lock', 'session_recovery_lock'})
+    migration_private_writes = frozenset({"_recover_acknowledging_delete", "_mkdir_p", "_renew_resource_mutation_lease"})
+    migration_runtime_writes = frozenset({'memory_identity_lock', 'resource_mutation_lock', 'session_recovery_lock',
+                                         '_renew_resource_mutation_lease'})
 
     migration_read_methods = frozenset({
         'exists', 'read_node', 'find_archive_uri', 'find_dreaming_archive_uri',
@@ -1323,8 +1331,7 @@ class AGFSContextFS:
         return _is_not_found_error(exc)
 
     def _resource_mutation_lock_path(self, node_path: str) -> str:
-        final_path = PurePosixPath(node_path.rstrip("/"))
-        return str(final_path.parent) + f"/.{final_path.name}{RESOURCE_LOCK_SUFFIX}"
+        return resource_mutation_lock_path(node_path)
 
     def _resource_mutation_publish_paths(
         self,
@@ -1504,10 +1511,10 @@ class AGFSContextFS:
         uri: str,
         owner_token: str,
     ) -> None:
-        marker_path = lock_path + "/transaction.json"
+        marker_path = lock_path + '/' + RESOURCE_LOCK_MARKER
         temporary_path = lock_path + f"/.transaction-{owner_token}.json"
         marker = {
-            "kind": "CODE_RESOURCE_MUTATION_LOCK",
+            "kind": RESOURCE_LOCK_KIND,
             "uri": uri,
             "owner_token": owner_token,
         }

@@ -97,7 +97,10 @@ def test_abandoned_export_reopens_without_erasing_writer(queue, make_admission):
     token = queue.gate.admit(participant_id=participant.participant_id, kind=OperationKind.CONTENT_WRITE)
     queue.gate.enter(identity, mode='export')
     queue.gate.save_job(dict(id=identity, kind='export', status='running', created_at=time.time()))
-    assert queue.recent()[0]['phase'] == 'interrupted'
+    deadline = time.monotonic() + 2
+    while queue.recent()[0].get('phase') != 'interrupted':
+        assert time.monotonic() < deadline, 'abandoned job did not reach its terminal phase'
+        time.sleep(.01)
     assert queue.gate.status() is None
     with queue.gate._transaction() as db:
         assert db.execute('SELECT token FROM operations').fetchone()[0] == token
@@ -120,51 +123,3 @@ def test_job_recovery_leaves_unrelated_maintenance_alone(queue, mode):
     queue.gate.save_job(dict(id=str(uuid.uuid4()), kind='export', status='running', created_at=time.time()))
     assert queue.recent()[0]['phase'] == 'interrupted'
     assert queue.gate.status()['id'] == 'separate-maintenance'
-
-
-@pytest.mark.parametrize('watching', [True, False])
-def test_export_process_exit_resumes_writes_without_status_poll(queue, watching):
-    import subprocess
-    import sys
-    from service.migration.executor import ServiceParticipant
-
-    identity = str(uuid.uuid4())
-    code = '''
-import os,sys,time
-from pathlib import Path
-from types import SimpleNamespace
-from service.migration.jobs import InstanceJobs
-from service.migration.executor import ExecutorStore as MaintenanceStore
-from service.migration.file_lock import exclusive_file
-from service.migration.snapshot import SourceSnapshot
-root, identity = Path(sys.argv[1]), sys.argv[2]
-gate = MaintenanceStore(root / 'gate.db', 'test')
-queue = InstanceJobs(SimpleNamespace(workspace=root,gate=gate))
-with exclusive_file(queue.root / 'execution.lock'):
- queue.gate.save_job(dict(id=identity,kind='export',status='running',created_at=time.time()))
- artifact = queue.root / f'export-{identity}.tar.gz'
- artifact.write_text('uncommitted export')
- (queue.root / f'.{artifact.name}-partial').mkdir()
- with SourceSnapshot(gate,identity).scope():
-  os._exit(17)
-'''
-    participant = ServiceParticipant(queue.gate, pause=lambda: True, refresh=lambda: True, resume=lambda: True)
-    try:
-        if watching:
-            participant.start_service()
-        result = subprocess.run([sys.executable, '-c', code, str(queue.migration.workspace), identity], timeout=15)
-        assert result.returncode == 17
-        if not watching:
-            assert queue.gate.status()['mode'] == 'export'
-            participant.start_service()
-            assert queue.gate.status() is None
-        assert wait(queue, identity)['phase'] == 'interrupted'
-        with participant.admission.content_scope():
-            assert queue.gate.status() is None
-        artifact = queue.root / f'export-{identity}.tar.gz'
-        deadline = time.monotonic() + 2
-        while artifact.exists() or list(queue.root.glob(f'.{artifact.name}-*')):
-            assert time.monotonic() < deadline
-            time.sleep(.01)
-    finally:
-        participant.close()

@@ -100,8 +100,19 @@ class ExecutorStore(MaintenanceStore):
             return [self._decode_job(row[0]) for row in db.execute(
                 "SELECT body FROM migration_jobs ORDER BY json_extract(body,'$.created_at') DESC LIMIT 20")]
 
+    @property
+    def workspace(self):
+        return self.path.parent
+
+    @property
+    def jobs_path(self):
+        return self.workspace / 'jobs'
+
+    def export_path(self, task):
+        return self.jobs_path / f'export-{uuid.UUID(task)}.tar.gz'
+
     def job_execution_lock(self):
-        return exclusive_file(self.path.parent / 'jobs' / 'execution.lock')
+        return exclusive_file(self.jobs_path / 'execution.lock')
 
     def repair_interrupted_exports(self):
         """Retire abandoned exports once both process-owned leases are free."""
@@ -123,8 +134,7 @@ class ExecutorStore(MaintenanceStore):
                         self._reopen(db, active['id'])
                 for row in interrupted:
                     try:
-                        task = str(uuid.UUID(row['id']))
-                        discard_export_artifacts(self.path.parent / 'jobs' / f'export-{task}.tar.gz')
+                        discard_export_artifacts(self.export_path(row['id']))
                     except ValueError:
                         continue  # Older internal records may lack a UUID artifact name.
                     except OSError:

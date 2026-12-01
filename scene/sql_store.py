@@ -16,8 +16,7 @@ from threading import Lock
 
 from psycopg2.extras import Json
 
-from core.errors import before_persistent_write
-from fs.sql_adapter.pool import PoolAdapterMixin, sql_transaction_outcome
+from fs.sql_adapter.pool import PoolAdapterMixin, pooled_sql_transaction
 from fs.sql_adapter.sql_context_fs import SQLContextFS
 from retrieval.owner_scope import expand_owner_space_aliases
 from scene.config import ConfigRevisionConflict, SceneConfig, SceneConfigSnapshot
@@ -146,16 +145,12 @@ class _SQLStore:
     def _transaction(self, account_id: str):
         if not account_id:
             raise ValueError("account_id is required")
-        with before_persistent_write():
-            connection = self.pool.get_connection()
-        try:
-            with sql_transaction_outcome(connection):
-                PoolAdapterMixin.bind_tenant(connection, account_id)
-                with connection.cursor() as cursor:
-                    cursor.execute("SELECT set_config('statement_timeout', '30000', true)")
-                    yield cursor
-        finally:
-            self.pool.return_connection(connection)
+        with pooled_sql_transaction(self.pool.get_connection, self.pool.return_connection,
+                                    self.pool.discard_connection) as connection:
+            PoolAdapterMixin.bind_tenant(connection, account_id)
+            with connection.cursor() as cursor:
+                cursor.execute("SELECT set_config('statement_timeout', '30000', true)")
+                yield cursor
 
     @staticmethod
     def _lock(cursor, namespace: str, *, try_only=False) -> bool:

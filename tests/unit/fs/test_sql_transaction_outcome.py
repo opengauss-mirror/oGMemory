@@ -56,6 +56,32 @@ def test_intermediate_commit_does_not_obscure_confirmed_later_rollback():
     assert sql_write_settled(caught.value) is True
 
 
+@pytest.mark.parametrize('rollback_fails', [False, True])
+def test_lexical_failed_statement_releases_or_retires_connection(make_admission, tmp_path, rollback_fails):
+    from providers.lexical_index.sql_index import SQLNativeProjectionStore
+    from service.migration.executor import ExecutorStore
+
+    gate = ExecutorStore.for_workspace(tmp_path)
+    admission = make_admission(gate)
+    index = object.__new__(SQLNativeProjectionStore)
+    index._shared_pool = MagicMock()
+    index._closed = index._closing = False
+    conn = index._shared_pool.get_connection.return_value
+    index._ensure_compatible = Mock(side_effect=SerializationFailure('statement failed'))
+    if rollback_fails:
+        conn.rollback.side_effect = ConnectionError('rollback disconnected')
+    with pytest.raises(ConnectionError if rollback_fails else SerializationFailure):
+        admission.guard(index).mark_all_scopes_dirty()
+    if rollback_fails:
+        index._shared_pool.discard_connection.assert_called_once_with(conn)
+        index._shared_pool.return_connection.assert_not_called()
+    else:
+        index._shared_pool.discard_connection.assert_not_called()
+        index._shared_pool.return_connection.assert_called_once_with(conn)
+        gate.enter('drain', mode='import')
+        gate.wait_drained('drain', 0)
+
+
 @pytest.mark.parametrize('settled', [False, True])
 def test_archive_result_preserves_uncertain_commit(make_admission, tmp_path, settled):
     from core.models import RequestContext

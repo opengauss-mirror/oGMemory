@@ -161,15 +161,12 @@ def _build_service(cfg, admission):
 class CoordinatedIndexRunner:
     """Register the official standalone producer in the instance migration gate."""
     def __init__(self, cfg, *, build_service=_build_service):
-        from pathlib import Path
-
         from service.migration.maintenance import MaintenanceError
         from service.migration.executor import ExecutorStore, ServiceParticipant
 
         self.cfg, self.build_service = cfg, build_service
         self.service = self.cleanup = None
-        workspace = Path(cfg.migration_workspace).expanduser().resolve()
-        self.store = ExecutorStore(workspace / 'maintenance.sqlite', str(workspace))
+        self.store = ExecutorStore.for_workspace(cfg.migration_workspace)
         self.participant = ServiceParticipant(self.store, pause=self.pause, refresh=self.refresh, resume=self.resume)
         self.admission = self.participant.admission
         try:

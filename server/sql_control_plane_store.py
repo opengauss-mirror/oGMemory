@@ -16,7 +16,7 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from typing import Any
 
-from fs.sql_adapter.pool import PoolAdapterMixin, sql_transaction_outcome
+from fs.sql_adapter.pool import PoolAdapterMixin
 from server.control_plane_store import CODE_WORKSPACE_SYNC_BINDINGS_ROOT_ID
 from server.space_locks import lock_space_account
 
@@ -72,15 +72,6 @@ class SQLControlPlaneStore(PoolAdapterMixin):
             return
         with self._connection_transaction(write=write) as conn:
             yield conn
-
-    @contextmanager
-    def _connection_transaction(self, *, write=True):
-        conn = self._get_connection()
-        try:
-            with sql_transaction_outcome(conn, write=write):
-                yield conn
-        finally:
-            self._return_connection(conn)
 
     def __init__(
         self,

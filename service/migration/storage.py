@@ -56,7 +56,8 @@ def _check_session_state(content):
         hint = recovery_discovery_hint(json.loads(content))
     except (ValueError, TypeError, AttributeError) as exc:
         raise PackageError('cannot inspect session state for unfinished extraction') from exc
-    if hint.get('agent_turn_pending') or (hint.get('task') or {}).get('status') in {'queued', 'running', 'failed'}:
+    unfinished = {'queued', 'running', 'failed', 'needs_confirmation'}
+    if hint.get('agent_turn_pending') or (hint.get('task') or {}).get('status') in unfinished:
         raise PackageError('unfinished session extraction; finish or resolve it before migration')
 
 
@@ -74,14 +75,14 @@ class SQLStorage:
         from service.migration.sql_snapshot import SnapshotConnection
 
         deadline = source_snapshot_deadline.get()
-        snapshot = deadline is not None
-        self.conn = (SnapshotConnection(cfg.sql_connection_string, deadline) if snapshot
+        self._snapshot = deadline is not None
+        self.conn = (SnapshotConnection(cfg.sql_connection_string, deadline) if self._snapshot
                      else psycopg2.connect(cfg.sql_connection_string))
         from fs.sql_adapter.pool import dialect_from_server_version, resolve_connection_dialect
         from fs.sql_adapter.schema import ensure_schema
 
         try:
-            if snapshot and (cfg.sql_dialect or "auto") == "auto":
+            if self._snapshot and (cfg.sql_dialect or "auto") == "auto":
                 with self.conn.cursor() as cur:
                     cur.execute('SELECT version()')
                     self.dialect = dialect_from_server_version(cur.fetchone()[0])
@@ -97,7 +98,7 @@ class SQLStorage:
                     raise PackageError(
                         "all-account SQL migration requires a database administrator with RLS bypass"
                     )
-            if not snapshot:
+            if not self._snapshot:
                 # End the read-only privilege probe so concurrent initializers
                 # can use the idle-connection schema lock and retry path.
                 self.conn.rollback()
@@ -134,6 +135,12 @@ class SQLStorage:
 
     def close(self):
         self.conn.close()
+
+    def _finish_read(self):
+        # The online read-only transaction belongs to the entire export. An
+        # offline adapter ends its read before a later write on the same session.
+        if not self._snapshot:
+            self.conn.commit()
 
     def _rows(self, table, columns, where=""):
         # Identifiers and predicates are internal constants, never request input.
@@ -180,7 +187,7 @@ class SQLStorage:
                     cur.execute(f"SELECT 1 FROM {table} LIMIT 1")
                     if cur.fetchone():
                         raise PackageError("target storage is not empty")
-        self.conn.commit()
+        self._finish_read()
 
     def records(self, kind):
         if kind == "nodes":
@@ -213,7 +220,7 @@ class SQLStorage:
                     if edge["from_uri"] != row["uri"]:
                         raise PackageError("embedded relation source differs from node")
                     yield _stored_edge(edge)
-        self.conn.commit()
+        self._finish_read()
 
     def merge_nodes(self, records):
         """Apply planned changes under exclusive maintenance; preserve runtime metadata."""
@@ -393,16 +400,27 @@ class AGFSStorage:
 
     def _walk(self, path, *, include_runtime=False):
         entries = self._ls(path)
+        lock_named_nodes = set()
         if getattr(self, 'content_snapshot', False) and not include_runtime:
-            # A request may hold an identity lease while computing. Content
-            # writes have their own permits; lease files are outside the package.
             from fs.agfs_adapter.agfs_context_fs import is_resource_lock_name
-            entries = [e for e in entries if not (e.get('isDir') and is_resource_lock_name(str(e['name'])))]
+
+            visible = []
+            for entry in entries:
+                name = entry['name']
+                if entry.get('isDir') and isinstance(name, str) and '/' not in name and '\\' not in name and is_resource_lock_name(name):
+                    child = path + '/' + name
+                    names = {item['name'] for item in self._ls(child)}
+                    if '.meta.json' in names:
+                        lock_named_nodes.add(name)
+                    elif not names or self._is_coordination_directory(child, names):
+                        continue
+                visible.append(entry)
+            entries = visible
         names = {e["name"] for e in entries}
         if any(not isinstance(n, str) or n in {".", ".."} or "/" in n or "\\" in n for n in names):
             raise PackageError("invalid AGFS directory entry")
         if ".delete_tombstone.json" in names or any(
-            n.startswith(".") and (n.endswith("-lock") or n.endswith(".tmp")) for n in names
+            n.startswith(".") and (n.endswith("-lock") or n.endswith(".tmp")) for n in names - lock_named_nodes
         ):
             raise PackageError("unfinished AGFS mutation; recover before export")
         if ".meta.json" in names:
@@ -442,26 +460,62 @@ class AGFSStorage:
                                          or getattr(self, 'content_snapshot', False)):
                     self._check_outbox(path + "/" + name)
                     continue
-                if name.startswith("."):
+                if name.startswith(".") and name not in lock_named_nodes:
                     raise PackageError("unrecognized AGFS state directory")
                 yield from self._walk(path + "/" + name, include_runtime=include_runtime)
+
+    def _is_coordination_directory(self, path, names):
+        from fs.agfs_adapter.agfs_context_fs import (
+            RESOURCE_LOCK_KIND, RESOURCE_LOCK_MARKER, resource_mutation_lock_path, uri_to_path,
+        )
+
+        if RESOURCE_LOCK_MARKER not in names:
+            return False
+        try:
+            marker = json.loads(self._read(path + '/' + RESOURCE_LOCK_MARKER))
+        except Exception as exc:
+            if self._missing(exc):
+                return not self._ls(path)
+            raise
+        if not isinstance(marker, dict) or marker.get('kind') != RESOURCE_LOCK_KIND:
+            return False
+        token, uri = marker.get('owner_token'), marker.get('uri')
+        if not isinstance(token, str) or re.fullmatch('[0-9a-f]{32}', token) is None or not isinstance(uri, str):
+            return False
+        expected = resource_mutation_lock_path(self.prefix + uri_to_path(uri))
+        return path in {expected, f'{expected}-{token}'}
 
     def _check_outbox(self, path):
         from service.migration.tree_backup import _entry_name
 
         online = getattr(self, 'content_snapshot', False)
-        for e in self._ls(path):
-            if e.get("isDir"):
-                raise PackageError("outbox contains recovery/dead-letter state")
-            name = _entry_name(e)
-            if online and name.endswith('.processing'):
-                continue  # The matching event file carries the business operation.
-            event = json.loads(self._read(path + "/" + name))
-            if event.get("event_type") not in {
-                "UPSERT_CONTEXT",
-                "PROJECT_GRAPH",
-            }:
-                raise PackageError("unfinished business operation in AGFS outbox")
+        # A publisher can rename a temporary entry, and a worker can finish an
+        # event between list and read. Rescan to catch its replacement or DLQ.
+        for _ in range(2 if online else 1):
+            changed = False
+            for entry in self._ls(path):
+                if entry.get('isDir'):
+                    raise PackageError('outbox contains recovery/dead-letter state')
+                name = _entry_name(entry)
+                if online and name.endswith('.processing'):
+                    continue
+                try:
+                    event = json.loads(self._read(path + '/' + name))
+                except Exception as exc:
+                    if not online or not self._missing(exc):
+                        raise
+                    changed = True
+                    continue
+                if event.get('event_type') not in {'UPSERT_CONTEXT', 'PROJECT_GRAPH'}:
+                    raise PackageError('unfinished business operation in AGFS outbox')
+            if not changed:
+                break
+
+    @staticmethod
+    def _missing(exc):
+        from fs.agfs_adapter.client import rejection_status
+
+        return isinstance(exc, FileNotFoundError) or rejection_status(exc) == 404
 
     def _check_skill_data(self):
         root = self.prefix + "/.ogmemory/trace-store/accounts"

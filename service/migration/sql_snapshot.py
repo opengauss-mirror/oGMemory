@@ -13,7 +13,7 @@ class SnapshotConnection:
         self.raw = self._context.__enter__()
         try:
             with self.cursor() as cur:
-                cur.execute('BEGIN READ ONLY')
+                cur.execute('BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY')
         except BaseException:
             self.close()
             raise
@@ -30,17 +30,6 @@ class SnapshotConnection:
         except BaseException:
             self.close()
             raise
-
-    def commit(self):
-        with self.cursor() as cur:
-            cur.execute('COMMIT')
-            cur.execute('BEGIN READ ONLY')
-
-    def rollback(self):
-        if not self.raw.closed:
-            with self.cursor() as cur:
-                cur.execute('ROLLBACK')
-                cur.execute('BEGIN READ ONLY')
 
     def close(self):
         self.raw.close()

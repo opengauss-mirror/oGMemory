@@ -27,16 +27,7 @@ class ServiceLifecycle:
         if not service._drain_service_resources(remaining):
             return False
         service._checkpoint_sessions_for_maintenance()
-        # Migration needs to invalidate native clients before another process opens them.
-        if service._projection_index is not None and service._lexical_index is not None:
-            if not service._projection_index.close(timeout=remaining()):
-                return False
-        vector = service._vector_index
-        if vector is not None:
-            release = getattr(vector, 'release_for_migration', None) or getattr(vector, 'close', None)
-            if callable(release) and release() is False:
-                return False
-        return time.monotonic() <= deadline
+        return service._close_retrieval_resources(remaining, for_migration=True) and time.monotonic() <= deadline
 
     def refresh(self):
         service = self.service

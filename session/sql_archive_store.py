@@ -13,8 +13,7 @@ import uuid
 from datetime import UTC, datetime
 
 from core.models import RequestContext, Role
-from core.errors import before_persistent_write
-from fs.sql_adapter.pool import PoolAdapterMixin, sql_transaction_outcome
+from fs.sql_adapter.pool import PoolAdapterMixin
 from session.models import ArchiveEntry, ArchiveWriteResult
 
 try:
@@ -129,10 +128,8 @@ class SQLSessionArchiveStore(PoolAdapterMixin):
             }
         )
 
-        with before_persistent_write():
-            conn = self._get_connection()
         try:
-            self._persist_archive(conn, ctx.account_id, (
+            self._persist_archive(ctx.account_id, (
                 archive_id, session_id, ctx.account_id, abstract or '', overview or '',
                 Json(messages), Json(archive_metadata), now, ctx.user_id, ctx.agent_id,
             ))
@@ -144,6 +141,8 @@ class SQLSessionArchiveStore(PoolAdapterMixin):
                 created_at=now,
             )
         except Exception as exc:
+            if getattr(exc, "write_not_started", False):
+                raise
             return ArchiveWriteResult(
                 archive_id=archive_id,
                 session_id=session_id,
@@ -151,13 +150,11 @@ class SQLSessionArchiveStore(PoolAdapterMixin):
                 success=False,
                 error=str(exc),
             )
-        finally:
-            self._return_connection(conn)
 
-    def _persist_archive(self, conn, account_id, params):
+    def _persist_archive(self, account_id, params):
         # Let admission observe the transaction outcome before returning the
         # public ArchiveWriteResult to callers of write_archive.
-        with sql_transaction_outcome(conn), conn.cursor() as cur:
+        with self._connection_transaction() as conn, conn.cursor() as cur:
             self.bind_tenant(conn, account_id)
             self.sql_dialect.insert_session_archive(cur, params)
 

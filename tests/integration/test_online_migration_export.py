@@ -28,6 +28,45 @@ def new_config(backend, label):
     return cfg
 
 
+def test_sql_export_reads_all_datasets_from_one_transaction(tmp_path, monkeypatch):
+    import psycopg2
+
+    from service.migration.executor import ExecutorStore
+    from service.migration.snapshot import SourceSnapshot
+    from service.migration.storage import SQLStorage
+
+    cfg = new_config('sql', 'single-snapshot')
+    data = fixtures()
+    with storage(cfg) as adapter:
+        for kind, records in data.items():
+            adapter.restore(kind, records)
+
+    read = SQLStorage.records
+    committed = []
+
+    def records(adapter, kind):
+        yield from read(adapter, kind)
+        if kind == 'nodes':
+            # An independent SQL session is not coordinated by the app gate.
+            from contextlib import closing
+
+            with closing(psycopg2.connect(cfg.sql_connection_string)) as writer, writer, writer.cursor() as cur:
+                cur.execute("UPDATE session_archives SET overview=%s", ('changed between datasets',))
+                cur.execute("UPDATE relation_edges SET reason=%s", ('changed between datasets',))
+            committed.append(True)
+
+    monkeypatch.setattr(SQLStorage, 'records', records)
+    gate = ExecutorStore.for_workspace(tmp_path / 'gate')
+    snapshot = SourceSnapshot(gate, 'export')
+    destination = tmp_path / 'snapshot.tar.gz'
+    MigrationService(cfg, snapshot_scope=snapshot.scope).export(destination)
+    assert committed == [True]
+    with open_package(destination) as package:
+        assert list(package.records('archives')) == data['archives']
+        assert list(package.records('relations')) == data['relations']
+    assert gate.status() is None
+
+
 @pytest.mark.parametrize("backend", ["sql", "agfs"])
 def test_online_export_uses_one_snapshot_and_keeps_service_available(backend, tmp_path, monkeypatch):
     cfg = new_config(backend, "online-export")
@@ -118,7 +157,11 @@ def test_online_agfs_export_rejects_pending_content_events(tmp_path):
 
 
 @pytest.mark.parametrize('backend', ['sql', 'agfs'])
-def test_online_snapshot_rejects_pending_session_extraction(tmp_path, monkeypatch, backend):
+@pytest.mark.parametrize('extensions', [
+    {'memory_agent_turn_pending': True},
+    {'memory_extraction_recovery': {'version': 1, 'batch': {'retry_task': {'status': 'needs_confirmation'}}}},
+])
+def test_online_snapshot_rejects_pending_session_extraction(tmp_path, monkeypatch, backend, extensions):
     import json
     from dataclasses import replace
     from server.memory_service import MemoryService
@@ -130,7 +173,7 @@ def test_online_snapshot_rejects_pending_session_extraction(tmp_path, monkeypatc
     ctx = RequestContext('acme', 'alice', 'main', 'session', 'trace', Role.ROOT)
     node = ContextNode(uri='ctx://acme/sessions/session/state.json', context_type='SESSION', category='state',
                        level=2, owner_space='session:session', abstract='', overview='',
-                       content=json.dumps({'runtime_extensions': {'memory_agent_turn_pending': True}}))
+                       content=json.dumps({'runtime_extensions': extensions}))
     service = create_service(cfg)
     try:
         fs = service._get_context_fs()
@@ -146,6 +189,22 @@ def test_online_snapshot_rejects_pending_session_extraction(tmp_path, monkeypatc
             assert not list(package.records('nodes'))
     finally:
         close_service(service)
+
+
+def test_online_export_includes_agfs_node_with_a_lock_shaped_name(tmp_path):
+    from service.migration.executor import ExecutorStore
+    from service.migration.snapshot import SourceSnapshot
+
+    cfg = new_config('agfs', 'lock-shaped-node')
+    original = fixtures()['nodes'][0]
+    node = {**original, 'uri': original['uri'].rsplit('/', 1)[0] + '/.record.resource-mutation-lock'}
+    with storage(cfg) as adapter:
+        adapter.restore('nodes', [node])
+    gate = ExecutorStore.for_workspace(tmp_path / 'gate')
+    package_path = tmp_path / 'snapshot.tar.gz'
+    MigrationService(cfg, snapshot_scope=SourceSnapshot(gate, 'export').scope).export(package_path)
+    with open_package(package_path) as package:
+        assert [record['uri'] for record in package.records('nodes')] == [node['uri']]
 
 
 @pytest.mark.parametrize('backend', ['sql', 'agfs'])

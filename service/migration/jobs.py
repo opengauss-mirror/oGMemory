@@ -14,7 +14,7 @@ class InstanceJobs:
     def __init__(self, migration):
         self.migration = migration
         self.gate = migration.gate
-        self.root = migration.workspace / 'jobs'
+        self.root = self.gate.jobs_path
         self.root.mkdir(parents=True, exist_ok=True, mode=0o700)
 
     def get(self, identity):
@@ -67,7 +67,7 @@ class InstanceJobs:
             job.update(fields)
             self.gate.save_job(job)
 
-        destination = self.root / f"export-{job['id']}.tar.gz"
+        destination = self.gate.export_path(job['id'])
         try:
             authorize()
             task = job['id']

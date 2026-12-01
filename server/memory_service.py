@@ -3511,32 +3511,30 @@ class MemoryService:
                                   self._default_agent_id, '', 'migration', Role.ROOT)
         self._session_mgr.checkpoint_for_maintenance(fallback, self._session_mutation_scope)
 
-    def _shutdown_resources(self, remaining) -> bool:
-        if self._lexical_index is not None and self._projection_index is not None:
-            try:
-                if not self._projection_index.close(timeout=remaining()):
-                    logger.warning("Retrieval projections did not close before deadline")
-                    return False
-            except Exception as exc:
-                logger.warning("Failed to close retrieval projections: %s", exc)
+    def _close_retrieval_resources(self, remaining, *, for_migration=False):
+        has_projection = self._lexical_index is not None and self._projection_index is not None
+        try:
+            if has_projection and not self._projection_index.close(timeout=remaining()):
                 return False
-            self._projection_index = None
-            self._lexical_index = None
-            self._lexical_backfill = None
-            self._vector_index = None
-        self._space_content_store = None
-        if self._lexical_index is None and self._vector_index is not None:
-            close = getattr(self._vector_index, "close", None)
-            if callable(close):
-                try:
-                    if close() is False:
-                        logger.warning("Vector index is still closing; service resources retained")
-                        return False
-                except Exception as exc:
-                    logger.warning("Failed to close vector index: %s", exc)
+            if for_migration or not has_projection:
+                vector = self._vector_index
+                release = getattr(vector, 'release_for_migration', None) if for_migration else None
+                close = release or getattr(vector, 'close', None)
+                if callable(close) and close() is False:
                     return False
-                self._projection_index = None
-                self._vector_index = None
+        except Exception as exc:
+            logger.warning("Failed to close retrieval resources: %s", exc)
+            return False
+        return True
+
+    def _shutdown_resources(self, remaining) -> bool:
+        if not self._close_retrieval_resources(remaining):
+            return False
+        self._projection_index = None
+        self._lexical_index = None
+        self._lexical_backfill = None
+        self._vector_index = None
+        self._space_content_store = None
         with self._init_lock:
             if self._sql_pool is not None:
                 self._sql_pool.close_all()

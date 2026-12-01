@@ -43,7 +43,7 @@ from core.resource_identity import (
 )
 from fs.access_control import check_uri_access
 from fs.sql_adapter.outbox_receipt import PROJECTION_RECEIPT_SQL
-from fs.sql_adapter.pool import PoolAdapterMixin, SharedConnectionPool, sql_transaction_outcome
+from fs.sql_adapter.pool import PoolAdapterMixin, SharedConnectionPool
 from fs.sql_adapter.relation_endpoints import lock_relation_endpoints
 
 def _stored_node_metadata(raw, created_at, updated_at, version):
@@ -551,14 +551,9 @@ class SQLContextFS(PoolAdapterMixin):
 
     @contextmanager
     def _write_transaction(self, ctx):
-        with before_persistent_write():
-            conn = self._get_connection()
-        try:
-            with sql_transaction_outcome(conn):
-                self.bind_tenant(conn, ctx.account_id)
-                yield conn
-        finally:
-            self._return_connection(conn)
+        with self._connection_transaction() as conn:
+            self.bind_tenant(conn, ctx.account_id)
+            yield conn
 
     def _extract_account_id(self, uri: str) -> str:
         """Extract account_id from URI for row-level storage."""

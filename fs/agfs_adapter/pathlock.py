@@ -172,6 +172,7 @@ class CachePathLocks:
                 remove_source(canonical + "-" + retired, recursive=True)
             staging_attempted = True
             fs._mkdir_p(staging)
+            fs._write_resource_mutation_marker(staging, uri=uri, owner_token=owner)
             if lost.is_set():
                 raise RuntimeError("cache pathlock lost during recovery")
             if (

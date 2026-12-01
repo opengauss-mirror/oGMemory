@@ -16,10 +16,6 @@ def _content_path(path):
     """Conservative classification of AGFS payload mutations, excluding runtime trees."""
     from pathlib import PurePosixPath
     parts = PurePosixPath(posixpath.normpath(str(path))).parts
-    # Coordination files have an exact reserved layout, never a basename rule.
-    from fs.agfs_adapter.agfs_context_fs import is_resource_lock_name
-    if any(is_resource_lock_name(p) for p in parts):
-        return parts[-1] in {'content.md', '.meta.json', '.abstract.md', '.overview.md', '.relations.json'}
     if 'accounts' in parts:
         i = parts.index('accounts')
         tail = parts[i + 2:]

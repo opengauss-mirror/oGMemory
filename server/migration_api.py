@@ -107,13 +107,9 @@ def create_migration_blueprint(get_service):
         queue = jobs()
         queue.recent()
         result = queue.get(identity)
-        task = result.get('recover_task') or result['id']
-        active = queue.gate.status(task)
-        outcome = queue.gate.outcome(task)
-        result['maintenance'] = public_state(active, outcome)
-        if active is None and outcome is not None:
-            result['maintenance'] = dict(id=task, mode='import', phase=outcome['phase'],
-                                         modified=outcome['phase'] in {'succeeded', 'restored'})
+        if result['kind'] != 'export':
+            raise FileNotFoundError('export task does not exist')
+        result['maintenance'] = public_state(queue.gate.status(result['id']), None)
         return jsonify(result)
 
     @api.get('/jobs/<identity>/download')
@@ -122,7 +118,7 @@ def create_migration_blueprint(get_service):
         task = queue.get(identity)
         if task['kind'] != 'export' or task['status'] != 'succeeded':
             raise PackageError('导出任务尚未完成。')
-        path = queue.root / f'export-{UUID(identity)}.tar.gz'
+        path = queue.gate.export_path(task['id'])
         return send_file(path, as_attachment=True, download_name='ogmemory-snapshot.tar.gz')
 
     return api

@@ -1,6 +1,4 @@
 """Register server processes before initializing business storage or workers."""
-from pathlib import Path
-
 from service.migration.maintenance import MaintenanceError
 from service.migration.executor import ExecutorStore, ServiceParticipant
 
@@ -9,9 +7,7 @@ def create_service(config, *, service_factory=None):
     from server.memory_service import MemoryService
     from server.migration_lifecycle import ServiceLifecycle
 
-    workspace = Path(config.migration_workspace).expanduser().resolve()
-    workspace.mkdir(parents=True, exist_ok=True, mode=0o700)
-    gate = ExecutorStore(workspace / 'maintenance.sqlite', str(workspace))
+    gate = ExecutorStore.for_workspace(config.migration_workspace)
     lifecycle = None
     participant = ServiceParticipant(
         gate, pause=lambda: lifecycle.pause(), refresh=lambda: lifecycle.refresh(),
@@ -23,7 +19,7 @@ def create_service(config, *, service_factory=None):
         )
         lifecycle = ServiceLifecycle(service)
         service._migration_participant = participant
-        service._migration_workspace = workspace
+        service._migration_workspace = gate.workspace
         # Construction is inert. Startup acquires admission atomically against
         # entering maintenance, including the first request in a new process.
         participant.start_service()
