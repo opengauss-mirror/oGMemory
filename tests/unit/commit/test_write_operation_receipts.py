@@ -175,3 +175,26 @@ def test_custom_policy_durable_target_cannot_escape_category_receipt_scope(ctx):
     with pytest.raises(WriteNotStartedError, match="schema directory"):
         writer.write_memory(replace(memory("topic"), write_operation_id="custom-operation"), ctx)
     assert not fs.nodes
+
+
+@pytest.mark.parametrize("snapshot_paused", [True, False])
+def test_backend_write_outcome_at_snapshot_boundary(ctx, monkeypatch, snapshot_paused):
+    from commit.write_receipts import WriteOutcomeUnknownError
+    from core.errors import SourceContentPaused
+
+    fs = MemoryFS()
+    writer = MemoryWriteAPI(fs, NoModel(), directory_summary_enabled=False)
+    candidate = replace(memory("Atlas"), write_operation_id="accepted-operation")
+
+    def deny(node, request):
+        if snapshot_paused:
+            raise SourceContentPaused("source paused")
+        raise ConnectionError("lost response")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(fs, "write_node", deny)
+        with pytest.raises(SourceContentPaused if snapshot_paused else WriteOutcomeUnknownError):
+            writer.write_memory(candidate, ctx)
+    if snapshot_paused:
+        result = writer.write_memory(candidate, ctx)
+        assert result["target_uri"] in fs.nodes

@@ -66,6 +66,19 @@ class SQLOutboxStore(PoolAdapterMixin):
     Locking uses ``UPDATE … RETURNING`` for atomic batch claims.
     """
 
+    migration_runtime_writes = frozenset({
+        'build_write_event', 'claim_agent_event', 'claim_batch', 'claim_processing_event', 'defer',
+        'ensure_processing_owned', 'future_pending_delay', 'increment_retry', 'mark_done',
+        'mark_processing', 'move_to_dlq', 'open_listener_connection', 'processing_lock',
+        'register_archive', 'register_delete', 'register_directory', 'register_once',
+        'register_write', 'release', 'retry_failed', 'save_payload', 'try_acquire'
+    })
+
+    migration_read_methods = frozenset({
+        'count_unfinished', 'get_event', 'get_event_status', 'is_event_current', 'list_pending',
+        'list_pending_events', 'list_recent'
+    })
+
     supports_batch_claim = True
     notify_channel = "ogmem_outbox"
 

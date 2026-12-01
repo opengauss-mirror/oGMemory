@@ -1,0 +1,284 @@
+"""Import outcomes and idempotency receipts owned by the migration executor."""
+import json
+import logging
+import sqlite3
+import threading
+import time
+import uuid
+from contextlib import contextmanager
+
+from service.migration.durability import discard_export_artifacts
+from service.migration.file_lock import exclusive_file
+from service.migration.maintenance import MaintenanceError, MaintenanceStore, ResourceClosePending
+from service.migration.participants import Participant
+from service.migration.service_admission import ServiceAdmission
+
+logger = logging.getLogger(__name__)
+
+
+_WRITE_LABELS = {
+    "agfs-restore": "AGFS restore write",
+    "agfs-restore:rm": "AGFS restore delete",
+    "agfs-restore:mkdir": "AGFS restore mkdir",
+    "agfs-restore:chmod": "AGFS restore chmod",
+    "agfs-restore:write": "AGFS restore file write",
+    "agfs-import": "AGFS import write",
+    "graph-sql": "graph SQL commit",
+    "sql-content:merge_nodes": "SQL content merge_nodes",
+    "sql-content:restore": "SQL content restore",
+    "sql-content:replace_relations": "SQL content replace_relations",
+    "sql-restore:content": "SQL content recovery",
+    "sql-restore:vectors": "SQL vector recovery",
+    "sql-restore:lexical": "SQL lexical recovery",
+    "vector:upsert": "vector upsert",
+    "vector:delete": "vector delete",
+    "lexical:begin_rebuild": "lexical begin_rebuild",
+    "lexical:replace_scopes": "lexical replace_scopes",
+    "lexical:abort_rebuild": "lexical abort_rebuild",
+}
+
+
+class ExecutorStore(MaintenanceStore):
+    _active_export_job = (
+        "SELECT tasks.id FROM gate JOIN tasks ON tasks.id=gate.task "
+        "JOIN migration_jobs ON migration_jobs.id=tasks.id "
+        "WHERE tasks.mode='export' AND json_extract(migration_jobs.body,'$.kind')='export'"
+    )
+    _running_exports = (
+        "SELECT id,body FROM migration_jobs WHERE json_extract(body,'$.status')='running'"
+        " AND json_extract(body,'$.kind')='export'"
+    )
+
+    def __init__(self, path, instance_id):
+        super().__init__(path, instance_id)
+        with self._transaction() as db:
+            db.execute("CREATE TABLE IF NOT EXISTS migration_jobs(id TEXT PRIMARY KEY, body TEXT NOT NULL)")
+            db.execute("CREATE INDEX IF NOT EXISTS running_jobs ON migration_jobs(id) "
+                       "WHERE json_extract(body,'$.status')='running'")
+            db.execute("CREATE INDEX IF NOT EXISTS recent_jobs ON migration_jobs(json_extract(body,'$.created_at') DESC)")
+            db.execute("CREATE TABLE IF NOT EXISTS imports (id TEXT PRIMARY KEY, binding TEXT NOT NULL, phase TEXT NOT NULL, result TEXT)")
+            db.execute("CREATE TABLE IF NOT EXISTS migration_receipts (digest TEXT PRIMARY KEY, target TEXT NOT NULL)")
+            # Earlier workers insert two positional values. Keep that table's
+            # shape during rolling upgrades. Also read the short-lived inline format.
+            self._inline_incarnations = any(row['name'] == 'created_at'
+                                            for row in db.execute("PRAGMA table_info(migration_receipts)"))
+            if self._inline_incarnations:
+                self._lookup_receipt = "SELECT target,created_at FROM migration_receipts WHERE digest=?"
+            else:
+                db.execute("CREATE TABLE IF NOT EXISTS migration_receipt_incarnations "
+                           "(digest TEXT PRIMARY KEY, created_at TEXT NOT NULL)")
+                self._lookup_receipt = ("SELECT r.target,i.created_at FROM migration_receipts r "
+                                        "LEFT JOIN migration_receipt_incarnations i USING(digest) WHERE r.digest=?")
+
+    @staticmethod
+    def _decode_job(body):
+        job = json.loads(body)
+        if job['kind'] == 'export':
+            for field in ('artifact_id', 'recover_task', 'expected_sha256'):
+                job.pop(field, None)
+        return job
+
+    @staticmethod
+    def _write_job(db, job):
+        job['updated_at'] = time.time()
+        db.execute('INSERT OR REPLACE INTO migration_jobs(id,body) VALUES(?,?)',
+                   (job['id'], json.dumps(job)))
+
+    def save_job(self, job):
+        with self._transaction() as db:
+            self._write_job(db, job)
+
+    def get_job(self, identity):
+        with self._connection() as db:
+            row = db.execute('SELECT body FROM migration_jobs WHERE id=?', (identity,)).fetchone()
+        if row is None:
+            raise FileNotFoundError('migration task does not exist')
+        return self._decode_job(row[0])
+
+    def recent_jobs(self):
+        with self._connection() as db:
+            return [self._decode_job(row[0]) for row in db.execute(
+                "SELECT body FROM migration_jobs ORDER BY json_extract(body,'$.created_at') DESC LIMIT 20")]
+
+    def job_execution_lock(self):
+        return exclusive_file(self.path.parent / 'jobs' / 'execution.lock')
+
+    def repair_interrupted_exports(self):
+        """Retire abandoned exports once both process-owned leases are free."""
+        with self._connection() as db:
+            if (not db.execute(self._active_export_job).fetchone()
+                    and not db.execute(self._running_exports + ' LIMIT 1').fetchone()):
+                return
+
+        try:
+            with self.job_execution_lock(), self.execution_lock(), exclusive_file(self.snapshot_reader_path):
+                with self._transaction(timeout=0) as db:
+                    active = db.execute(self._active_export_job).fetchone()
+                    interrupted = db.execute(self._running_exports).fetchall()
+                    for row in interrupted:
+                        job = self._decode_job(row['body'])
+                        job.update(status='failed', phase='interrupted', error='导出进程已退出，请重新导出。')
+                        self._write_job(db, job)
+                    if active:
+                        self._reopen(db, active['id'])
+                for row in interrupted:
+                    try:
+                        task = str(uuid.UUID(row['id']))
+                        discard_export_artifacts(self.path.parent / 'jobs' / f'export-{task}.tar.gz')
+                    except ValueError:
+                        continue  # Older internal records may lack a UUID artifact name.
+                    except OSError:
+                        logger.exception('Unable to clean interrupted export %s', row['id'])
+        except BlockingIOError:
+            pass  # A live executor or another participant still owns cleanup.
+        except sqlite3.OperationalError as exc:
+            if exc.sqlite_errorcode not in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
+                raise
+
+    def outcome(self, task):
+        with self._connection() as db:
+            row = db.execute("SELECT * FROM imports WHERE id=?", (task,)).fetchone()
+            return dict(row) if row else None
+
+    def start_import(self, task, binding):
+        with self._transaction() as db:
+            self._owned(db, task)
+            db.execute("INSERT INTO imports(id,binding,phase) VALUES(?,?,'planning')", (task, binding))
+
+    def set_outcome(self, task, phase, result=None, receipts=()):
+        with self._transaction() as db:
+            self._owned(db, task)
+            if not db.execute("UPDATE imports SET phase=?,result=? WHERE id=?",
+                              (phase, json.dumps(result), task)).rowcount:
+                raise MaintenanceError("unknown import")
+            for digest, (target, created_at) in receipts:
+                previous = db.execute(self._lookup_receipt, (digest,)).fetchone()
+                if previous and (previous['target'] != target or previous['created_at'] not in (None, created_at)):
+                    raise MaintenanceError("source record already mapped to another target incarnation")
+                if self._inline_incarnations:
+                    db.execute("INSERT INTO migration_receipts(digest,target,created_at) VALUES(?,?,?) "
+                               "ON CONFLICT(digest) DO UPDATE SET created_at=excluded.created_at", (digest, target, created_at))
+                else:
+                    db.execute("INSERT OR IGNORE INTO migration_receipts(digest,target) VALUES(?,?)", (digest, target))
+                    db.execute("INSERT OR IGNORE INTO migration_receipt_incarnations VALUES(?,?)", (digest, created_at))
+
+    @contextmanager
+    def receipt_lookup(self):
+        # One read connection per plan/preview. Do not reserve the gate's
+        # SQLite writer while scanning a large package or calling a model.
+        with self._connection() as db:
+            def find(digest):
+                row = db.execute(self._lookup_receipt, (digest,)).fetchone()
+                return tuple(row) if row else None
+            yield find
+
+    def wait_drained(self, task_id, timeout):
+        try:
+            super().wait_drained(task_id, timeout)
+        except TimeoutError as exc:
+            with self._transaction() as db:
+                prefix = f"executor:{task_id}:"
+                pending = {row[0][len(prefix):] for row in db.execute(
+                    "SELECT DISTINCT participant FROM operations WHERE substr(participant,1,?)=?",
+                    (len(prefix), prefix),
+                )}
+                errors = {row[0] for row in db.execute(
+                    "SELECT DISTINCT error FROM participants WHERE task=? AND error IS NOT NULL", (task_id,))}
+            reasons = list(ResourceClosePending.diagnostics(errors))
+            reasons.extend(
+                f"{label} has no completion acknowledgement"
+                for operation, label in _WRITE_LABELS.items() if operation in pending
+            )
+            if reasons:
+                raise TimeoutError("; ".join(reasons)) from exc
+            raise
+
+    def _owned_write(self, db, owner):
+        token = uuid.uuid4().hex
+        db.execute("INSERT INTO operations(token,writing,content,participant) VALUES(?,1,1,?)", (token, owner))
+        return token
+
+    def callback_operation(self, task, participant):
+        with self._transaction() as db:
+            state = self._owned(db, task)
+            if state["mode"] != "import" or not db.execute(
+                "SELECT 1 FROM participants WHERE id=? AND task=?", (participant, task)
+            ).fetchone():
+                raise MaintenanceError("unregistered maintenance callback")
+            return self._owned_write(db, participant)
+
+    @contextmanager
+    def mutation(self, task, *, settled=lambda exc: False, component=None):
+        with self._transaction() as db:
+            self._owned(db, task)
+            row = db.execute("SELECT phase FROM imports WHERE id=?", (task,)).fetchone()
+            if not row or row[0] != "modifying":
+                raise MaintenanceError("migration write requires a backup")
+            owner = "executor:" + task
+            token = self._owned_write(db, owner if component is None else owner + ":" + component)
+        try:
+            yield
+        except BaseException as exc:
+            if settled(exc):
+                self.finish_operation(token)
+            raise
+        else:
+            self.finish_operation(token)
+
+
+class ServiceParticipant(Participant):
+    def __init__(self, store, *, pause, refresh, resume, interval=.1):
+        self._pending_closes = {}
+        self._close_retry_lock = threading.Lock()
+
+        def callback(function):
+            def run():
+                with self.admission.maintenance_scope(store.status()["id"]):
+                    return function()
+            return run
+        super().__init__(store, pause=callback(pause), refresh=callback(refresh), resume=resume, interval=interval)
+        self.admission = ServiceAdmission(store, self.id)
+
+    def start_service(self):
+        self.store.repair_interrupted_exports()
+        super().start_service()
+
+    def defer_close(self, task, release, pending):
+        # Keep the actual handle on its owning process. Revoking its stage
+        # acknowledgement fences a retry from any other migration controller.
+        with self._close_retry_lock:
+            self._pending_closes[release] = (task, pending.code)
+            self.store.acknowledge(self.id, task, 'drain', error=pending.code)
+
+    def step(self):
+        self.store.repair_interrupted_exports()
+        with self._close_retry_lock:
+            for release, (task, reason) in list(self._pending_closes.items()):
+                try:
+                    release()
+                except ResourceClosePending as pending:
+                    if pending.code != reason:
+                        self._pending_closes[release] = (task, pending.code)
+                        self.store.acknowledge(self.id, task, 'drain', error=pending.code)
+                    raise
+                del self._pending_closes[release]
+            super().step()
+
+    def shutdown(self, close_resources, timeout):
+        try:
+            with self.admission.scope(write=True, _shutdown=True):
+                self.stop.set()
+                if self._thread is not None:
+                    self._thread.join(timeout)
+                    if self._thread.is_alive():
+                        raise MaintenanceError("maintenance callback is still running")
+                with self.admission._lock:
+                    self.admission._closing = True
+                close_resources()
+        except BaseException:
+            self.stop.clear()
+            if self._thread is not None and not self._thread.is_alive():
+                self._thread = None
+                self.start()
+            raise
+        self.close()

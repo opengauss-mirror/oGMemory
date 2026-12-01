@@ -26,6 +26,7 @@ from core.dreaming_evidence import EVIDENCE_KEY, merge_evidence, node_created_at
 from core.memory_names import merge_name_aliases
 from core.enums import ContextType, EventType, NodeStatus
 from core.errors import (
+    before_persistent_write,
     AccessDeniedError,
     ConcurrentModificationError,
     NodeBrokenError,
@@ -42,8 +43,20 @@ from core.resource_identity import (
 )
 from fs.access_control import check_uri_access
 from fs.sql_adapter.outbox_receipt import PROJECTION_RECEIPT_SQL
-from fs.sql_adapter.pool import PoolAdapterMixin, SharedConnectionPool
+from fs.sql_adapter.pool import PoolAdapterMixin, SharedConnectionPool, sql_transaction_outcome
 from fs.sql_adapter.relation_endpoints import lock_relation_endpoints
+
+def _stored_node_metadata(raw, created_at, updated_at, version):
+    meta = json.loads(raw) if isinstance(raw, str) else dict(raw or {})
+    # A write precondition in legacy JSON does not describe the committed revision.
+    meta.pop("expected_version", None)
+    meta.pop("_expected_version", None)
+    meta["version"] = version
+    meta.setdefault("created_at", str(created_at) if created_at else "")
+    meta["_storage_created_at"] = str(created_at) if created_at else ""
+    meta.setdefault("updated_at", str(updated_at) if updated_at else "")
+    return meta
+
 
 # ---------------------------------------------------------------------------
 # URI parsing (independent copy — no dependency on agfs_adapter)
@@ -304,6 +317,15 @@ class SQLContextFS(PoolAdapterMixin):
         fs.write_node(node, ctx)
     """
 
+    migration_runtime_writes = frozenset({'memory_identity_lock'})
+
+    migration_read_methods = frozenset({
+        'exists', 'read_node', 'iter_dreaming_nodes',
+        'count_memory_children', 'list_children', 'list_node_summaries', 'list_node_summaries_page',
+        'list_node_uris_page', 'read_code_workspace_root_binding', 'read_dreaming_alias',
+        'read_node_fields', 'read_node_with_cursor', 'read_nodes', 'scan_session_recovery'
+    })
+
     def __init__(
         self,
         connection_string: str | None = None,
@@ -521,6 +543,23 @@ class SQLContextFS(PoolAdapterMixin):
             except ValueError:
                 raise AccessDeniedError(uri, ctx.account_id, "Invalid URI format")
 
+    def _validate_write_access(self, uris, ctx):
+        """Validate only before acquiring a write connection."""
+        with before_persistent_write():
+            for uri in uris:
+                self._ensure_accessible(uri, ctx)
+
+    @contextmanager
+    def _write_transaction(self, ctx):
+        with before_persistent_write():
+            conn = self._get_connection()
+        try:
+            with sql_transaction_outcome(conn):
+                self.bind_tenant(conn, ctx.account_id)
+                yield conn
+        finally:
+            self._return_connection(conn)
+
     def _extract_account_id(self, uri: str) -> str:
         """Extract account_id from URI for row-level storage."""
         components = parse_uri(uri)
@@ -545,7 +584,7 @@ class SQLContextFS(PoolAdapterMixin):
             for e in relations
         ]
 
-        extra_meta = {k: v for k, v in node.metadata.items() if not k.startswith("_")}
+        extra_meta = {k: v for k, v in node.metadata.items() if not k.startswith("_") and k != "expected_version"}
         extra_meta.setdefault("created_at", now)
         extra_meta["updated_at"] = now
 
@@ -1110,7 +1149,7 @@ class SQLContextFS(PoolAdapterMixin):
             ConcurrentModificationError: On optimistic lock failure.
             RuntimeError: If a code-resource DELETE remains unfinished.
         """
-        self._ensure_accessible(node.uri, ctx)
+        self._validate_write_access((node.uri,), ctx)
         if self._is_code_resource_node(node):
             raise RuntimeError("code resource writes require write_node_with_outbox")
         account_id = self._extract_account_id(node.uri)
@@ -1120,9 +1159,7 @@ class SQLContextFS(PoolAdapterMixin):
         create_only = node.metadata.get("_expected_version") == 0
         relations_json, extra_meta, new_version, now = self._build_row_data(node)
 
-        conn = self._get_connection()
-        try:
-            self.bind_tenant(conn, ctx.account_id)
+        with self._write_transaction(ctx) as conn:
             with (
                 conn.cursor() as cur,
                 self._capture_node_trigger_events(cur, node, create_only) as references,
@@ -1140,17 +1177,8 @@ class SQLContextFS(PoolAdapterMixin):
                     now,
                 )
                 self._enqueue_dreaming(cur, node, account_id)
-            conn.commit()
-            for uri, event_id in references:
-                record_persisted_event(uri, event_id)
-        except ConcurrentModificationError:
-            conn.rollback()
-            raise
-        except Exception:
-            conn.rollback()
-            raise
-        finally:
-            self._return_connection(conn)
+        for uri, event_id in references:
+            record_persisted_event(uri, event_id)
 
     def write_node_with_outbox(
         self, node: ContextNode, ctx: RequestContext, outbox_event: OutboxEvent | None = None
@@ -1175,7 +1203,7 @@ class SQLContextFS(PoolAdapterMixin):
         if outbox_event is None:
             return self.write_node(node, ctx)
 
-        self._ensure_accessible(node.uri, ctx)
+        self._validate_write_access((node.uri,), ctx)
         account_id = self._extract_account_id(node.uri)
         expected_version = node.metadata.get(
             "_expected_version", node.metadata.get("expected_version")
@@ -1183,9 +1211,7 @@ class SQLContextFS(PoolAdapterMixin):
         create_only = node.metadata.get("_expected_version") == 0
         relations_json, extra_meta, new_version, now = self._build_row_data(node)
 
-        conn = self._get_connection()
-        try:
-            self.bind_tenant(conn, ctx.account_id)
+        with self._write_transaction(ctx) as conn:
             with (
                 conn.cursor() as cur,
                 self._capture_node_trigger_events(cur, node, create_only) as references,
@@ -1238,17 +1264,8 @@ class SQLContextFS(PoolAdapterMixin):
                     ),
                 )
                 self._enqueue_dreaming(cur, node, account_id)
-            conn.commit()
-            for uri, event_id in references:
-                record_persisted_event(uri, event_id)
-        except ConcurrentModificationError:
-            conn.rollback()
-            raise
-        except Exception:
-            conn.rollback()
-            raise
-        finally:
-            self._return_connection(conn)
+        for uri, event_id in references:
+            record_persisted_event(uri, event_id)
 
     @contextmanager
     def _node_read_cursor(self, ctx: RequestContext):
@@ -1392,12 +1409,7 @@ class SQLContextFS(PoolAdapterMixin):
                 for r in rel_list
             ]
 
-        # Parse metadata
-        meta = json.loads(metadata_raw) if isinstance(metadata_raw, str) else dict(metadata_raw or {})
-        meta.setdefault("created_at", str(created_at) if created_at else "")
-        meta["_storage_created_at"] = str(created_at) if created_at else ""
-        meta.setdefault("updated_at", str(updated_at) if updated_at else "")
-        meta.setdefault("version", version)
+        meta = _stored_node_metadata(metadata_raw, created_at, updated_at, version)
         meta["_relations"] = relations
 
         return ContextNode(
@@ -1468,11 +1480,7 @@ class SQLContextFS(PoolAdapterMixin):
         if status != NodeStatus.ACTIVE.value:
             raise NodeNotFoundError(uri)
 
-        meta = dict(metadata_raw or {})
-        meta.setdefault("created_at", str(created_at) if created_at else "")
-        meta["_storage_created_at"] = str(created_at) if created_at else ""
-        meta.setdefault("updated_at", str(updated_at) if updated_at else "")
-        meta.setdefault("version", version)
+        meta = _stored_node_metadata(metadata_raw, created_at, updated_at, version)
         meta["has_content"] = bool(has_content)
 
         return ContextNode(
@@ -1547,11 +1555,9 @@ class SQLContextFS(PoolAdapterMixin):
             AccessDeniedError: If account_id doesn't match.
             NodeNotFoundError: If node doesn't exist.
         """
-        self._ensure_accessible(uri, ctx)
+        self._validate_write_access((uri,), ctx)
 
-        conn = self._get_connection()
-        try:
-            self.bind_tenant(conn, ctx.account_id)
+        with self._write_transaction(ctx) as conn:
             with conn.cursor() as cur:
                 normalized_uri = str(uri).rstrip("/")
                 if _RESOURCE_URI_PATTERN.fullmatch(normalized_uri) is not None:
@@ -1585,15 +1591,6 @@ class SQLContextFS(PoolAdapterMixin):
                 )
                 if cur.rowcount == 0:
                     raise NodeNotFoundError(uri)
-            conn.commit()
-        except NodeNotFoundError:
-            conn.rollback()
-            raise
-        except Exception:
-            conn.rollback()
-            raise
-        finally:
-            self._return_connection(conn)
 
     def delete_nodes_with_outbox(
         self,
@@ -1608,7 +1605,7 @@ class SQLContextFS(PoolAdapterMixin):
             return 0
 
         for uri in targets:
-            self._ensure_accessible(uri, ctx)
+            self._validate_write_access((uri,), ctx)
         account_ids = {self._extract_account_id(uri) for uri in targets}
         if account_ids != {ctx.account_id}:
             raise AccessDeniedError(
@@ -1631,9 +1628,7 @@ class SQLContextFS(PoolAdapterMixin):
         if set(events_by_uri) != set(targets):
             raise ValueError("DELETE Outbox events must match target URIs exactly")
 
-        conn = self._get_connection()
-        try:
-            self.bind_tenant(conn, ctx.account_id)
+        with self._write_transaction(ctx) as conn:
             with conn.cursor() as cur:
                 # Acquire deterministic locks in URI order.  Unlike row locks,
                 # advisory locks also cover targets that do not exist yet.
@@ -1708,13 +1703,7 @@ class SQLContextFS(PoolAdapterMixin):
                             ensure_ascii=False,
                         ),
                     )
-            conn.commit()
-            return deleted
-        except Exception:
-            conn.rollback()
-            raise
-        finally:
-            self._return_connection(conn)
+        return deleted
 
     def archive_node(self, uri: str, ctx: RequestContext) -> None:
         """Archive a node (soft delete). Marks status as ARCHIVED.
@@ -1727,11 +1716,9 @@ class SQLContextFS(PoolAdapterMixin):
             AccessDeniedError: If account_id doesn't match.
             NodeNotFoundError: If node doesn't exist.
         """
-        self._ensure_accessible(uri, ctx)
+        self._validate_write_access((uri,), ctx)
 
-        conn = self._get_connection()
-        try:
-            self.bind_tenant(conn, ctx.account_id)
+        with self._write_transaction(ctx) as conn:
             with conn.cursor() as cur:
                 cur.execute(
                     "UPDATE context_nodes SET status = 'ARCHIVED', "
@@ -1745,15 +1732,6 @@ class SQLContextFS(PoolAdapterMixin):
                 )
                 if cur.rowcount == 0:
                     raise NodeNotFoundError(uri)
-            conn.commit()
-        except NodeNotFoundError:
-            conn.rollback()
-            raise
-        except Exception:
-            conn.rollback()
-            raise
-        finally:
-            self._return_connection(conn)
 
     def list_children(self, uri: str, ctx: RequestContext) -> list[str]:
         """List immediate child URIs under a given parent URI.
@@ -1868,11 +1846,7 @@ class SQLContextFS(PoolAdapterMixin):
                 version,
                 has_content,
             ) = row
-            metadata = dict(metadata_raw or {})
-            metadata.setdefault("created_at", str(created_at) if created_at else "")
-            metadata["_storage_created_at"] = str(created_at) if created_at else ""
-            metadata.setdefault("updated_at", str(updated_at) if updated_at else "")
-            metadata.setdefault("version", version)
+            metadata = _stored_node_metadata(metadata_raw, created_at, updated_at, version)
             metadata["has_content"] = bool(has_content)
             summaries.append(
                 ContextNode(
@@ -1959,16 +1933,13 @@ class SQLContextFS(PoolAdapterMixin):
             AccessDeniedError: If either URI account doesn't match.
             NodeNotFoundError: If source node doesn't exist.
         """
-        self._ensure_accessible(from_uri, ctx)
-        self._ensure_accessible(to_uri, ctx)
+        self._validate_write_access((from_uri, to_uri), ctx)
         account_id = self._extract_account_id(from_uri)
 
         from_prefix = from_uri.rstrip("/") + "/"
         to_prefix = to_uri.rstrip("/") + "/"
 
-        conn = self._get_connection()
-        try:
-            self.bind_tenant(conn, ctx.account_id)
+        with self._write_transaction(ctx) as conn:
             with conn.cursor() as cur:
                 # Same write order as projection workers: nodes, jobs, edges.
                 cur.execute("""SELECT uri,version FROM context_nodes WHERE account_id=%s
@@ -2172,12 +2143,3 @@ class SQLContextFS(PoolAdapterMixin):
                                     Json({"records": records}),
                                 ),
                             )
-            conn.commit()
-        except NodeNotFoundError:
-            conn.rollback()
-            raise
-        except Exception:
-            conn.rollback()
-            raise
-        finally:
-            self._return_connection(conn)

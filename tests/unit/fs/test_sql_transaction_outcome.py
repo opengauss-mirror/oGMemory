@@ -1,0 +1,85 @@
+"""The SQL adapter reports only confirmed write outcomes."""
+
+from unittest.mock import MagicMock, Mock
+
+import pytest
+from psycopg2 import Error
+
+from core.errors import before_persistent_write
+from fs.sql_adapter.pool import sql_transaction_outcome, sql_write_settled
+
+
+class SerializationFailure(Error):
+    pgcode = "40001"
+
+
+@pytest.mark.parametrize(
+    ("stage", "error", "settled"),
+    [
+        ("before_write", OSError, True),
+        ("before_commit", ValueError, True),
+        ("commit", SerializationFailure, True),
+        ("commit", TimeoutError, False),
+    ],
+)
+def test_sql_write_settlement(stage, error, settled):
+    conn = Mock()
+    failure = error("injected transaction failure")
+    if stage == "commit":
+        conn.commit.side_effect = failure
+
+    with pytest.raises(error) as caught:
+        if stage == "before_write":
+            with before_persistent_write():
+                raise failure
+        else:
+            with sql_transaction_outcome(conn):
+                if stage == "before_commit":
+                    raise failure
+
+    assert caught.value is failure
+    assert sql_write_settled(caught.value) is settled
+    if stage == "before_write":
+        conn.rollback.assert_not_called()
+    else:
+        conn.rollback.assert_called_once_with()
+
+
+def test_intermediate_commit_does_not_obscure_confirmed_later_rollback():
+    conn = Mock()
+    with pytest.raises(ValueError) as caught, sql_transaction_outcome(conn) as commit:
+        commit()
+        raise ValueError("next batch failed")
+
+    conn.commit.assert_called_once_with()
+    conn.rollback.assert_called_once_with()
+    assert sql_write_settled(caught.value) is True
+
+
+@pytest.mark.parametrize('settled', [False, True])
+def test_archive_result_preserves_uncertain_commit(make_admission, tmp_path, settled):
+    from core.models import RequestContext
+    from service.migration.executor import ExecutorStore
+    from session.sql_archive_store import SQLSessionArchiveStore
+
+    class CompletionUnknown(Error):
+        pgcode = '40003'
+
+    gate = ExecutorStore(tmp_path / 'gate.db', 'archive')
+    admission = make_admission(gate)
+    archive = object.__new__(SQLSessionArchiveStore)
+    conn = MagicMock()
+    conn.commit.side_effect = (SerializationFailure if settled else CompletionUnknown)('commit response')
+    archive._get_connection = lambda: conn
+    archive._return_connection = Mock()
+    archive._dialect = Mock()
+    ctx = RequestContext('acme', 'alice', 'agent', 'session', 'trace')
+    result = admission.guard(archive).write_archive('session', 'overview', 'abstract', [], ctx)
+    assert not result.success and 'commit response' in result.error
+    conn.rollback.assert_called_once_with()
+    gate.enter('snapshot', mode='export')
+    if settled:
+        gate.wait_drained('snapshot', 0)
+    else:
+        with pytest.raises(TimeoutError):
+            gate.wait_drained('snapshot', 0)

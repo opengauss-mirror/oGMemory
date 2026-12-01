@@ -440,6 +440,7 @@ class CodeWorkspaceSyncService:
         self._monotonic = monotonic_clock
         self._lock = threading.RLock()
         self._scheduler = None
+        self._tick_lock = threading.Lock()
         self._known_contexts: dict[tuple[str, str], RequestContext] = {}
 
     def register(
@@ -729,8 +730,14 @@ class CodeWorkspaceSyncService:
                 int(getattr(self._cfg, "code_sync_reconcile_interval_seconds", 300)),
             )
             scheduler = BackgroundScheduler()
+            def run_tick():
+                # A job already submitted by a retired scheduler may start after a pause.
+                with self._tick_lock:
+                    if self._scheduler is scheduler:
+                        self._scheduled_tick()
+
             scheduler.add_job(
-                self._scheduled_tick,
+                run_tick,
                 "interval",
                 seconds=max(1, interval),
                 id=f"code-workspace-sync-{self._worker_id}",
@@ -741,14 +748,23 @@ class CodeWorkspaceSyncService:
             scheduler.start()
             self._scheduler = scheduler
 
-    def shutdown(self) -> None:
+    def shutdown(self, *, wait: bool = False) -> None:
         """Stop this process's scheduler without changing durable registry state."""
 
         with self._lock:
             scheduler = self._scheduler
             self._scheduler = None
         if scheduler is not None:
-            scheduler.shutdown(wait=False)
+            scheduler.shutdown(wait=wait)
+
+    def pause(self, timeout: float) -> bool:
+        """Retire the scheduler and drain any running tick within the pause budget."""
+        deadline = time.monotonic() + timeout
+        self.shutdown(wait=False)
+        if not self._tick_lock.acquire(timeout=max(0, deadline - time.monotonic())):
+            return False
+        self._tick_lock.release()
+        return True
 
     def _sync_root(
         self,

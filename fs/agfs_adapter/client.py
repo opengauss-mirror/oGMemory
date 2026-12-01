@@ -6,7 +6,7 @@ import math
 import os
 import posixpath
 import threading
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
 from pathlib import Path
 
@@ -18,6 +18,10 @@ from .pathlock_request import encode_bounded_request
 
 DEFAULT_WRITE_CHUNK_SIZE = 1024 * 1024
 
+_AGFS_READ_METHODS = frozenset({'ls', 'read', 'stat'})
+# Third-party SDK classes have no project-owned migration declarations.
+AGFS_SDK_MIGRATION_READ_METHODS = {AGFSClient: _AGFS_READ_METHODS | {'cat'}}
+
 # The C library shares one mount table among all clients in a process.
 _mount_lock = threading.Lock()
 _mounts = {}
@@ -26,23 +30,37 @@ _registration = ContextVar("agfs_registration", default=None)
 _REGISTRATION_HEADER = "X-AGFS-Registration"
 
 
-def write_recovery_file(client, path, data):
-    """Write one recovery file without retrying a consumed HTTP stream."""
+def write_recovery_file(client, path, data, *, write_scope=nullcontext):
+    """Track each submitted recovery request, leaving local preparation outside the permit."""
     write_stream = getattr(client, "write_stream", None)
     if callable(write_stream):
         from io import BytesIO
-        write_stream(path, BytesIO(data) if isinstance(data, bytes) else data)
+        stream = BytesIO(data) if isinstance(data, bytes) else data
+        if write_scope is nullcontext:
+            write_stream(path, stream)
+        elif isinstance(client, NativeAGFSClient):
+            write_stream(path, stream, write_scope=write_scope)
+        else:
+            # A third-party stream can issue multiple requests or retry internally.
+            with write_scope():
+                try:
+                    write_stream(path, stream)
+                except Exception as exc:
+                    raise RuntimeError("AGFS stream completion is unconfirmed") from exc
         return
     timeout = float(client.timeout)
     if not math.isfinite(timeout) or timeout <= 0:
         raise AGFSClientError("AGFS recovery requires a finite RPC timeout")
-    response = client.session.put(
-        f"{client.api_base}/files", params={"path": path}, data=data, timeout=timeout,
-    )
+    response = None
     try:
-        response.raise_for_status()
+        with write_scope():
+            response = client.session.put(
+                f"{client.api_base}/files", params={"path": path}, data=data, timeout=timeout,
+            )
+            response.raise_for_status()
     finally:
-        response.close()
+        if response is not None:
+            response.close()
 
 
 def enable_registration_fence(client):
@@ -171,6 +189,8 @@ def confirmed_rejection(exc):
 
 
 class NativeAGFSClient:
+
+    migration_read_methods = _AGFS_READ_METHODS
 
     def __init__(self, library_path, config_path):
         library_path = str(Path(library_path).resolve())
@@ -343,7 +363,7 @@ class NativeAGFSClient:
     def write(self, path, data):
         return self._file_op("Write", path, data, len(data))["message"]
 
-    def write_stream(self, path, stream):
+    def write_stream(self, path, stream, *, write_scope=nullcontext):
         """Restore a file through the C ABI with bounded transfer buffers."""
         write = getattr(self.lib, "AGFS_WriteChunk", None)
         if write is None:
@@ -355,14 +375,19 @@ class NativeAGFSClient:
         if get_limit is not None:
             get_limit.restype = c.c_int64
             max_chunk = int(get_limit())
+        encoded_path = path.encode()
         with self._volume_lock(path, shared=False):
             offset = 0
             while True:
                 chunk = stream.read(max_chunk)
-                value = self._json("WriteChunk", path.encode(), chunk, len(chunk), offset, int(offset == 0))
-                if value.get('bytes_written') != len(chunk):
-                    raise AGFSClientError('incomplete AGFS recovery write')
-                offset += len(chunk)
+                if not isinstance(chunk, bytes):
+                    raise TypeError("AGFS recovery requires a binary stream")
+                length = len(chunk)
+                with write_scope():
+                    value = self._json("WriteChunk", encoded_path, chunk, length, offset, int(offset == 0))
+                    if value.get('bytes_written') != length:
+                        raise AGFSClientError('incomplete AGFS recovery write')
+                offset += length
                 if not chunk:
                     break
 
@@ -402,7 +427,7 @@ class NativeAGFSClient:
         self.lib.AGFS_FreeClient(self.id)
 
 
-def create_agfs_client(config, *, http_client_class=AGFSClient):
+def create_agfs_client(config, *, http_client_class=AGFSClient, with_pathlock=True):
     from .pathlock import configure_pathlock
     if config.agfs_transport == "native":
         client = NativeAGFSClient(config.agfs_native_library, config.agfs_native_config)
@@ -410,4 +435,4 @@ def create_agfs_client(config, *, http_client_class=AGFSClient):
         client = http_client_class(api_base_url=config.agfs_base_url)
     else:
         raise ValueError("agfs.transport must be http or native")
-    return configure_pathlock(client, config)
+    return configure_pathlock(client, config) if with_pathlock else client

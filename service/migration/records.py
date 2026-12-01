@@ -207,6 +207,10 @@ def runtime_node(r):
 
 def validate_record(kind, r):
     fields = {"nodes": NODE_FIELDS, "archives": ARCHIVE_FIELDS, "relations": EDGE_FIELDS}[kind]
+    if kind == "relations" and "target_created_at" in r:
+        fields = (*fields, "target_created_at")
+        if not isinstance(r["target_created_at"], str):
+            raise PackageError("invalid relation target incarnation")
     if set(r) != set(fields):
         raise PackageError(f"{kind}: unsupported or missing record fields")
     if kind == "relations":

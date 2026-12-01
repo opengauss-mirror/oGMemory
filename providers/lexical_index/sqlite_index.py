@@ -83,6 +83,16 @@ _SCHEMA = """
 class SQLiteLexicalIndex:
     """Shared local BM25 index with transactional projection checkpoints."""
 
+    migration_runtime_writes = frozenset({
+        'abort_rebuild', 'begin_rebuild', 'delete', 'delete_scope',
+        'mark_all_scopes_dirty', 'mark_scopes_dirty', 'replace_scopes', 'upsert_many'
+    })
+
+    migration_read_methods = frozenset({
+        'health', 'search',
+        'dirty_generations', 'matches_scope', 'migration_record_count', 'ready_scopes'
+    })
+
     supported_filters = frozenset(
         {
             "account_id",
@@ -374,6 +384,27 @@ class SQLiteLexicalIndex:
                 args,
             ).fetchall()
         return frozenset(scope for (scope,) in rows)
+
+    def migration_record_count(self):
+        with self._lock:
+            return self._db.execute("SELECT COUNT(*) FROM documents").fetchone()[0]
+
+    def matches_scope(self, account_id, owner_space, records):
+        if owner_space not in self.ready_scopes(account_id, [owner_space]):
+            return False
+        with self._lock:
+            expected_count = 0
+            for record in records:
+                row = self._db.execute(
+                    f"SELECT {_DOCUMENT_COLUMNS} FROM documents WHERE record_id=? AND account_id=? AND owner_space=?",
+                    (record.id, account_id, owner_space),
+                ).fetchone()
+                if row is None or tuple(row) != self._document(record):
+                    return False
+                expected_count += 1
+            count, = self._db.execute("SELECT count(*) FROM documents WHERE account_id=? AND owner_space=?",
+                                      (account_id, owner_space)).fetchone()
+            return count == expected_count
 
     def dirty_generations(self, account_id: str, owner_spaces: Sequence[str]) -> dict[str, int]:
         if not account_id or not owner_spaces:

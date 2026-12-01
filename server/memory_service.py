@@ -22,7 +22,7 @@ from dataclasses import asdict, replace
 from datetime import UTC
 from datetime import datetime as _dt
 from functools import partial, wraps
-from time import time_ns
+from time import monotonic, time_ns
 from typing import Any
 from uuid import uuid4
 
@@ -119,6 +119,7 @@ from service.extraction_checkpoint import (
     request_message_id,
 )
 from service.extraction_receipts import read as read_extraction_receipt
+from service.extraction_recovery_discovery import AGENT_TURN_PENDING, AGENT_TURN_TASK
 from service.extraction_retry import (
     MAX_ATTEMPTS,
     ExtractionRetryWorker,
@@ -136,10 +137,10 @@ from session.topic_buffer import SlotContent
 
 try:
     from pyagfs import AGFSClient
-    from fs.agfs_adapter.client import create_agfs_client
 
     from commit.outbox_store import OutboxStore
     from fs.agfs_adapter import AGFSContextFS, AGFSTraceEventStore
+    from fs.agfs_adapter.client import create_agfs_client
     from providers.relation_store.agfs_relation_store import AGFSRelationStore
     from service.api import MemoryWriteAPI, ReadAPI
     _HAS_AGFS = True
@@ -354,9 +355,14 @@ def _serialize_lazy_initialization(attribute: str):
     def _decorate(method):
         @wraps(method)
         def _wrapped(self, *args, **kwargs):
-            if getattr(self, attribute) is not None:
+            if getattr(self, attribute, None) is not None:
                 return method(self, *args, **kwargs)
             with self._init_lock:
+                admission = getattr(self, "_admission", None)
+                if (admission is not None and getattr(self, attribute, None) is None
+                        and attribute in {"_sql_pool", "_vector_index", "_trace_event_store", "_scene_manager"}):
+                    with admission.scope(write=True):
+                        return method(self, *args, **kwargs)
                 return method(self, *args, **kwargs)
 
         return _wrapped
@@ -749,9 +755,27 @@ class MemoryService:
     Each handler method accepts a plain dict and returns a plain dict.
     """
 
+    # A cache here is initialized at service startup and invalidated after maintenance.
+    # None denotes a factory that constructs an adapter on every call.
+    _business_storage_factories = {
+        "_get_context_fs": "_migration_context_fs",
+        "_get_shared_vector_index": "_vector_index",
+        "_get_shared_projection_index": "_projection_index",
+        "_get_trace_event_store": "_trace_event_store",
+        "_get_archive_store": "_archive_store",
+        "_get_outbox_store": None,
+        "_get_relation_store": None,
+        "_create_tool_result_store": None,
+    }
+
+    def _admitted_storage_factories(self):
+        # The business-native transport is cached separately from control-plane access.
+        return {**self._business_storage_factories, "_get_agfs_client": "_native_agfs_client"}
+
     def __init__(
         self, config: OgMemConfig | None = None, tool_result_store=None,
-        *, scene_manager=None, scene_ranker=None, scene_source=None,
+        *, scene_manager=None, scene_ranker=None, scene_source=None, admission=None,
+        defer_start=False,
     ):
         cfg = config or get_config()
         _check_shared_agfs_storage(cfg)
@@ -767,52 +791,22 @@ class MemoryService:
 
         self._llm = None
         self._decision_client = None
-        self._write_api = None
-        self._journal_write_apis = {}
-        self._read_api = None
-        from retrieval.access_tracker import AccessTracker
-        from core.dreaming_evidence import enabled
-
-        self._dreaming_access = AccessTracker(
-            fs_factory=self._get_context_fs if enabled() else None,
-            default_context=RequestContext(cfg.account_id, cfg.user_id, cfg.agent_id, "", "dreaming-access"),
-        )
-        self._agfs_fts = None
-        self._code_resource_lifecycle_service: CodeResourceLifecycleService | None = None
-        self._code_workspace_sync_service: CodeWorkspaceSyncService | None = None
-        self._code_retrieval_service: CodeRetrievalService | None = None
-        self._code_file_edit_service: CodeFileEditService | None = None
-        self._tool_output_filter_service: ToolOutputFilterService | None = None
         self._session_mgr: SessionManager | None = None
-        self._archive_store = None
-        self._archive_store_failed = False
         self._sql_pool = None  # Shared pool for all SQL stores
-        self._trace_event_store = None
-        self._skill_sedimentation_service = None
-        self._skill_sedimentation_worker = None
-        self._skill_sedimentation_thread: threading.Thread | None = None
 
-        # Shared vector index + embedder (used by both read API and outbox worker)
-        self._vector_index = None
-        self._projection_index = None
-        self._lexical_index = None
-        self._lexical_backfill = None
+        # Shared embedding provider for the read API and outbox worker.
         self._embedder = None
-        self._graph_component_cache = None
         self._model_usage_store = None
         # Candidate-local retrieval owns a distinct provider client whose
         # embedding-result cache is disabled.  It deliberately shares no
         # vectors or corpus state with the durable read/outbox path.
         self._candidate_code_embedder = None
-        self._bm25_index: Bm25Index | None = None
         self._bm25_index_lock = threading.Lock()
-        self._outbox_thread: threading.Thread | None = None
         self._outbox_stop = threading.Event()
         self._outbox_wakeup = threading.Event()
         self._shutdown_lock = threading.Lock()
         self._extraction_retry = ExtractionRetryWorker(self)
         self._extraction_discovery = None
-        self._outbox_listener = None
         self._control_store = None
         self._key_manager = None
         self._auth = None
@@ -829,27 +823,91 @@ class MemoryService:
         self._pending_tool_usage_lock = threading.Lock()
         self._retrieval_monitoring: dict[tuple[str, str], dict[str, Any]] = {}
         self._retrieval_monitoring_lock = threading.Lock()
+        self._init_lock = threading.RLock()
+        self._configured_tool_result_store = tool_result_store
+        self._tool_result_source_attestation_key = os.urandom(32)
+        self._admission = admission
+        self._reset_business_resources(scene_manager=scene_manager, scene_ranker=scene_ranker, scene_source=scene_source)
+        if admission is not None:
+            from service.migration.service_admission import install
+            install(self, admission)
+        if not defer_start and (admission is None or admission.store.status() is None):
+            if getattr(self._cfg, "tool_result_externalization_enabled", False):
+                self._initialize_tool_result_externalization(tool_result_store)
+            if self._cfg.skill_sedimentation_enabled:
+                self._start_skill_sedimentation_worker()
+            if self._cfg.shared_spaces_enabled:
+                self._start_space_worker()
+
+    def _reset_business_resources(self, *, scene_manager=None, scene_ranker=None, scene_source=None):
+        from core.dreaming_evidence import enabled
+        from retrieval.access_tracker import AccessTracker
+
+        self._dreaming_access = AccessTracker(
+            fs_factory=(lambda: self._get_context_fs()) if enabled() else None,
+            record_scope=self._admission.access_stats_scope if self._admission is not None else None,
+            default_context=RequestContext(self._default_account_id, self._default_user_id,
+                                           self._default_agent_id, "", "dreaming-access"),
+        )
+        for attribute in self._business_storage_factories.values():
+            if attribute is not None:
+                setattr(self, attribute, None)
+        self._write_api = None
+        self._journal_write_apis = {}
+        self._read_api = None
+        self._agfs_fts = None
+        self._code_resource_lifecycle_service: CodeResourceLifecycleService | None = None
+        self._code_workspace_sync_service: CodeWorkspaceSyncService | None = None
+        self._code_retrieval_service: CodeRetrievalService | None = None
+        self._code_file_edit_service: CodeFileEditService | None = None
+        self._tool_output_filter_service: ToolOutputFilterService | None = None
+        self._archive_store_failed = False
+        self._skill_sedimentation_service = None
+        self._skill_sedimentation_worker = None
+        self._skill_sedimentation_thread: threading.Thread | None = None
+        self._lexical_index = None
+        self._lexical_backfill = None
+        self._graph_component_cache = None
+        self._bm25_index: Bm25Index | None = None
+        self._outbox_thread: threading.Thread | None = None
+        self._outbox_listener = None
         self._space_repository = None
         self._space_content_store = None
         self._space_worker = None
-        self._init_lock = threading.RLock()
         self._scene_manager = scene_manager
         self._scene_ranker = scene_ranker
         self._scene_source = scene_source
         self._scene_service = None
         self._tool_result_store = None
-        self._configured_tool_result_store = tool_result_store
         self._tool_result_externalizer = None
         self._tool_result_turn_ledger = None
         self._tool_result_io_runner = None
         self._tool_result_governance = None
-        self._tool_result_source_attestation_key = os.urandom(32)
-        if getattr(self._cfg, "tool_result_externalization_enabled", False):
-            self._initialize_tool_result_externalization(tool_result_store)
-        if self._cfg.skill_sedimentation_enabled:
-            self._start_skill_sedimentation_worker()
-        if self._cfg.shared_spaces_enabled:
-            self._start_space_worker()
+
+    def _refresh_migration_resources(self, *, data_changed):
+        """Reopen business adapters lazily while preserving control-plane clients."""
+        self._reset_business_resources()
+        if data_changed:
+            self._session_mgr = None
+            self._extraction_retry = ExtractionRetryWorker(self)
+            self._extraction_discovery = None
+
+    def _launch_migration_background(self, target, *, args=(), name=None):
+        admission = getattr(self, "_admission", None)
+        if admission is not None:
+            return admission.launch(target, args=args, name=name)
+        options = {"args": args} if args else {}
+        thread = threading.Thread(target=target, daemon=True, name=name, **options)
+        thread.start()
+        return thread
+
+    def _migration_background(self, function):
+        admission = getattr(self, "_admission", None)
+        return admission.wrap(function) if admission is not None else function
+
+    def _guard_storage(self, value):
+        admission = getattr(self, "_admission", None)
+        return admission.guard(value) if admission is not None else value
 
     @_serialize_lazy_initialization("_space_repository")
     def get_space_repository(self):
@@ -863,6 +921,7 @@ class MemoryService:
             self._space_repository = SpaceRepository(
                 self._get_shared_sql_pool(), content_store=self._get_space_content_store(),
             )
+            self._space_repository._migration_admission = getattr(self, '_admission', None)
         return self._space_repository
 
     @_serialize_lazy_initialization("_space_worker")
@@ -1039,6 +1098,14 @@ class MemoryService:
             self._init_lock.release()
 
     def _get_context_fs(self):
+        if getattr(self, '_admission', None) is None:
+            return self._create_context_fs()
+        with self._init_lock:
+            if self._migration_context_fs is None:
+                self._migration_context_fs = self._guard_storage(self._create_context_fs())
+            return self._migration_context_fs
+
+    def _create_context_fs(self):
         """Create the appropriate ContextFS implementation based on config."""
         content_store = self._get_space_content_store()
         if content_store is not None:
@@ -1152,7 +1219,7 @@ class MemoryService:
         if profile["representation_version"] == FACTORIZED_REPRESENTATION_VERSION:
             options["component_cache"] = self._get_graph_component_cache()
         # Workers own their claim bookkeeping; canonical jobs are shared SQL rows.
-        return SQLEdgeProjectionStore(pool=self._get_shared_sql_pool(), **options),profile
+        return self._guard_storage(SQLEdgeProjectionStore(pool=self._get_shared_sql_pool(), **options)),profile
 
     @_serialize_lazy_initialization("_trace_event_store")
     def _get_trace_event_store(self):
@@ -1226,6 +1293,9 @@ class MemoryService:
         skill_service = self._get_skill_sedimentation_service()
         if skill_service is None:
             return
+        if self._admission is not None and not getattr(skill_service, "_migration_batch_guarded", False):
+            skill_service.process_batch = self._admission.wrap(skill_service.process_batch, write=True)
+            skill_service._migration_batch_guarded = True
         self._skill_sedimentation_worker = SkillSedimentationWorker(
             skill_service,
             self._skill_account_ids,
@@ -2252,6 +2322,10 @@ class MemoryService:
         return result
 
     def start_extraction_recovery(self):
+        admission = getattr(self, "_admission", None)
+        active = admission.store.status() if admission is not None else None
+        if active and active['mode'] == 'import':
+            return
         from service.extraction_recovery_discovery import ExtractionRecoveryDiscovery
         with self._init_lock:
             if self._extraction_discovery is None:
@@ -2359,11 +2433,22 @@ class MemoryService:
         if self._control_store is None:
             if self._use_sql_metadata:
                 from server.sql_control_plane_store import SQLControlPlaneStore
-                self._control_store = SQLControlPlaneStore(
-                    pool=self._get_shared_sql_pool(),
-                )
+                admission = getattr(self, '_admission', None)
+                with admission.backend(write=True, content=False) if admission is not None else nullcontext():
+                    store = SQLControlPlaneStore(pool=self._get_shared_sql_pool())
+                if admission is not None:
+                    # Control reads remain available; only durable mutations
+                    # participate in business write admission.
+                    for name in ('write_json', 'write_code_workspace_sync_state',
+                                 'mutate_code_workspace_sync_state', 'ensure_memorybot_agent'):
+                        setattr(store, name, admission.wrap(getattr(store, name), write=True, backend=True, content=False))
+                self._control_store = store
             elif _HAS_AGFS:
-                client = self._get_agfs_client()
+                # Control reads remain available while business clients are drained.
+                client = create_agfs_client(self._cfg, http_client_class=AGFSClient, with_pathlock=False)
+                if getattr(self, '_admission', None) is not None:
+                    from service.migration.service_admission import control_client
+                    client = control_client(client, self._admission, self._mount_prefix)
                 self._control_store = ControlPlaneStore(
                     mount_prefix=self._mount_prefix,
                     client=client,
@@ -3025,11 +3110,11 @@ class MemoryService:
 
             projection_index = create_projection_writer(self._cfg, vector_index)
             if self._cfg.retrieval_uses_lexical_projection:
-                self._lexical_index = projection_index.lexical_index
+                self._lexical_index = self._guard_storage(projection_index.lexical_index)
             # Publish the resource tree only after required lexical
             # initialization succeeds, so transient failures remain retryable.
-            self._vector_index = vector_index
-            self._projection_index = projection_index
+            self._vector_index = self._guard_storage(vector_index)
+            self._projection_index = self._guard_storage(projection_index)
             logger.info("Retrieval projections ready: vector=%s lexical=%s",
                         type(vector_index).__name__, self._cfg.retrieval_lexical_provider)
         return self._projection_index
@@ -3223,6 +3308,11 @@ class MemoryService:
 
             worker = self._create_outbox_worker(fs)
 
+            if self._admission is not None:
+                worker.run_once = self._admission.wrap(worker.run_once, write=True)
+                if getattr(fs, "dreaming_enabled", False) is True:
+                    worker.sweep_dreaming = self._admission.wrap(worker.sweep_dreaming, write=True)
+
             # SQL backend: use notify-based listener for real-time processing
             if self._supports_batch_claim(outbox_store):
                 from index.sql_notify_listener import SQLNotifyListener
@@ -3364,92 +3454,87 @@ class MemoryService:
             logger.warning("drain_outbox_sync failed: %s", exc)
             return {"processed": 0, "succeeded": 0, "failed": 1, "error": str(exc)}
 
-    def shutdown(self, join_timeout: float = 1.0) -> None:
-        """Stop the outbox worker before closing its shared projections."""
+    def shutdown(self, join_timeout: float = 1.0, *, checkpoint_sessions=False) -> bool:
+        """Drain workers before closing resources owned by this process."""
         with self._shutdown_lock:
-            with self._init_lock:
-                self._outbox_stop.set()
-                self._outbox_wakeup.set()
-            self._shutdown_resources(join_timeout)
+            deadline = monotonic() + join_timeout
 
-    def _shutdown_resources(self, join_timeout: float) -> None:
-        if self._agfs_fts is not None and not self._agfs_fts.close(join_timeout):
-            logger.warning("AGFS FTS backfill is still draining")
-            return
+            def remaining():
+                return max(0, deadline - monotonic())
+
+            if not self._drain_service_resources(remaining):
+                return False
+            if checkpoint_sessions:
+                self._checkpoint_sessions_for_maintenance()
+            return self._shutdown_resources(remaining)
+
+    def _drain_service_resources(self, remaining) -> bool:
+        # Scene jobs can still use the outbox and provider clients while stopping.
+        if self._scene_manager is not None and not self._scene_manager.stop(timeout=remaining()):
+            return False
+        with self._init_lock:
+            self._outbox_stop.set()
+            self._outbox_wakeup.set()
         if self._space_worker is not None:
-            if not self._space_worker.stop(timeout=join_timeout):
-                logger.warning("Shared-space work is draining; service resources retained")
-                return
+            if not self._space_worker.stop(timeout=remaining()):
+                return False
             self._space_worker = None
-        if self._scene_manager is not None and not self._scene_manager.stop(timeout=join_timeout):
-            logger.warning("Scene worker is completing its current request")
-            return
-        if self._extraction_retry.close(join_timeout) is False:
-            logger.warning("Extraction retries are still draining; service resources retained")
-            return
-        scene_index = getattr(self._scene_source, "candidate_index", None)
-        if scene_index is not None and not scene_index.close(timeout=join_timeout):
-            logger.warning("Scene lexical index is still closing")
-            return
-        if self._code_workspace_sync_service is not None:
-            try:
-                self._code_workspace_sync_service.shutdown()
-            except Exception as exc:
-                logger.warning("Failed to stop code workspace sync scheduler: %s", exc)
-        if self.stop_skill_sedimentation(timeout=join_timeout) is False:
-            return
+        if self._extraction_retry.close(remaining()) is False:
+            return False
+        if self.stop_skill_sedimentation(timeout=remaining()) is False:
+            return False
         if self._outbox_listener is not None:
-            try:
-                self._outbox_listener.stop()
-            except Exception as exc:
-                logger.warning("Failed to stop outbox listener: %s", exc)
-
+            self._outbox_listener.stop()
         thread = self._outbox_thread
-        if (
-            thread is not None
-            and hasattr(thread, "is_alive")
-            and thread.is_alive()
-        ):
+        if thread is not None and thread.is_alive():
             if thread is not threading.current_thread():
-                try:
-                    thread.join(timeout=join_timeout)
-                except Exception as exc:
-                    logger.warning("Failed to join outbox thread: %s", exc)
+                thread.join(timeout=remaining())
             if thread.is_alive():
-                logger.warning("Outbox worker did not stop before shutdown deadline")
-                return
+                return False
+        scene_index = getattr(self._scene_source, 'candidate_index', None)
+        if scene_index is not None and not scene_index.close(timeout=remaining()):
+            return False
+        if self._code_workspace_sync_service is not None and not self._code_workspace_sync_service.pause(remaining()):
+            return False
+        if self._lexical_backfill is not None and not self._lexical_backfill.close(timeout=remaining()):
+            return False
+        if self._tool_result_io_runner is not None and not self._tool_result_io_runner.wait_idle(remaining()):
+            return False
+        if self._space_content_store is not None and not self._space_content_store.close(timeout=remaining()):
+            return False
+        return self._agfs_fts is None or self._agfs_fts.close(remaining())
 
-        if self._lexical_backfill is not None:
-            if not self._lexical_backfill.close(timeout=join_timeout):
-                logger.warning("Lexical backfill did not stop before shutdown deadline")
-                return
+    def _checkpoint_sessions_for_maintenance(self):
+        if self._session_mgr is None:
+            return
+        fallback = RequestContext(self._default_account_id, self._default_user_id,
+                                  self._default_agent_id, '', 'migration', Role.ROOT)
+        self._session_mgr.checkpoint_for_maintenance(fallback, self._session_mutation_scope)
+
+    def _shutdown_resources(self, remaining) -> bool:
         if self._lexical_index is not None and self._projection_index is not None:
             try:
-                if not self._projection_index.close(timeout=join_timeout):
+                if not self._projection_index.close(timeout=remaining()):
                     logger.warning("Retrieval projections did not close before deadline")
-                    return
+                    return False
             except Exception as exc:
                 logger.warning("Failed to close retrieval projections: %s", exc)
-                return
+                return False
             self._projection_index = None
             self._lexical_index = None
             self._lexical_backfill = None
             self._vector_index = None
-        if self._space_content_store is not None:
-            if not self._space_content_store.close(timeout=join_timeout):
-                logger.warning("Shared-space content reads are still draining")
-                return
-            self._space_content_store = None
+        self._space_content_store = None
         if self._lexical_index is None and self._vector_index is not None:
             close = getattr(self._vector_index, "close", None)
             if callable(close):
                 try:
                     if close() is False:
                         logger.warning("Vector index is still closing; service resources retained")
-                        return
+                        return False
                 except Exception as exc:
                     logger.warning("Failed to close vector index: %s", exc)
-                    return
+                    return False
                 self._projection_index = None
                 self._vector_index = None
         with self._init_lock:
@@ -3459,6 +3544,7 @@ class MemoryService:
             self._outbox_thread = None
             self._outbox_stop.clear()
             self._outbox_wakeup.clear()
+        return True
 
 
     @_serialize_lazy_initialization("_decision_client")
@@ -3520,6 +3606,7 @@ class MemoryService:
             logger.info("LLM ready: %s", type(self._llm).__name__)
         return self._llm
 
+    @_serialize_lazy_initialization("_scene_manager")
     def _ensure_scene_runtime(self):
         if not self._cfg.scene_enabled or self._scene_manager is not None:
             return
@@ -3538,8 +3625,8 @@ class MemoryService:
                 raise RuntimeError("scene memory requires a configured durable scene-store adapter")
             pool = self._get_shared_sql_pool()
             config = SceneConfig().merged(self._cfg.scene_options)
-            repository = SQLSceneRepository(pool)
-            provider = SQLSceneConfigProvider(pool, default=config)
+            repository = self._guard_storage(SQLSceneRepository(pool))
+            provider = self._guard_storage(SQLSceneConfigProvider(pool, default=config))
             from copy import copy
 
             from providers.lexical_index.factory import create_lexical_index
@@ -3549,8 +3636,13 @@ class MemoryService:
             lexical_config.retrieval_lexical_options = {
                 **self._cfg.retrieval_lexical_options, "table_name": "scene_lexical_v1",
             }
-            candidate_index = LazySceneIndex(lambda: create_lexical_index(lexical_config),
-                                             projection_queue=repository)
+            def create_scene_index():
+                return self._guard_storage(create_lexical_index(lexical_config))
+
+            factory = create_scene_index
+            if self._admission is not None:
+                factory = self._admission.wrap(factory, write=True, backend=True, content=False)
+            candidate_index = LazySceneIndex(factory, projection_queue=repository)
             refresh_projection = SceneIndexRefresh(repository, candidate_index)
 
             def projection_refresh():
@@ -3563,13 +3655,15 @@ class MemoryService:
                     archive_store=self._get_archive_store(), candidate_index=candidate_index,
                 )
                 manager = SceneMemoryManager(
-                    SQLSceneJobStore(pool), adapter,
+                    self._guard_storage(SQLSceneJobStore(pool)), adapter,
                     SceneDecisionEngine(self.get_llm(), config, evidence_reader=adapter),
                     config=config, config_provider=provider, projection_refresh=projection_refresh,
                 )
                 scene_service = SceneService(
                     repository, adapter, manager, provider, self._get_shared_embedder(),
                 )
+                if self._admission is not None:
+                    manager.process_next = self._admission.wrap(manager.process_next, write=True)
                 if self._cfg.scene_generation_enabled:
                     manager.start()
             except Exception:
@@ -4210,6 +4304,9 @@ class MemoryService:
                 is_index_visible=self._code_workspace_index_visible,
                 context_resolver=self._resolve_workspace_sync_context,
             )
+            if self._admission is not None:
+                sync = self._code_workspace_sync_service
+                sync._scheduled_tick = self._admission.wrap(sync._scheduled_tick, write=True)
             if self._cfg.code_sync_enabled:
                 self._code_workspace_sync_service.start()
         return self._code_workspace_sync_service
@@ -4446,15 +4543,16 @@ class MemoryService:
             logger.info("SessionManager ready")
         return self._session_mgr
 
+    @_serialize_lazy_initialization("_archive_store")
     def _get_archive_store(self):
         """Return an archive store instance.
 
         SQL mode: cached for service lifetime (shared connection pool).
-        AGFS mode: fresh instance each call (self-healing on transient failures).
+        AGFS mode: cache successful initialization; retry transient failures.
         """
+        if self._archive_store is not None:
+            return self._archive_store
         if self._use_sql_metadata:
-            if self._archive_store is not None:
-                return self._archive_store
             if self._archive_store_failed:
                 return None
             try:
@@ -4472,7 +4570,8 @@ class MemoryService:
                 from session import SessionArchiveStore
                 client = self._get_agfs_client()
                 agfs = AGFSContextFS(client=client, mount_prefix=self._mount_prefix)
-                return SessionArchiveStore(fs=agfs)
+                self._archive_store = SessionArchiveStore(fs=agfs)
+                return self._archive_store
             except Exception as exc:
                 logger.error("Failed to create AGFS archive store: %s", exc)
                 return None
@@ -4480,9 +4579,7 @@ class MemoryService:
 
     def _get_agfs_client(self):
         if self._cfg.agfs_transport == "http":
-            if self._cfg.pathlock_backend == "cache":
-                return create_agfs_client(self._cfg, http_client_class=AGFSClient)
-            return AGFSClient(api_base_url=self._agfs_base_url)
+            return create_agfs_client(self._cfg, http_client_class=AGFSClient)
         with self._init_lock:
             if self._native_agfs_client is None:
                 self._native_agfs_client = create_agfs_client(self._cfg)
@@ -6318,6 +6415,12 @@ class MemoryService:
         if not messages:
             return {"ok": True}
 
+        if self._admission is not None and self._param_bool(params, "forceExtract", "force_extract", default=False):
+            # Reject an explicit publication before checkpointing the request.
+            # Model work does not hold this permit; the backend checks again at write time.
+            with self._admission.content_scope():
+                pass
+
         ctx = params.get("_ctx") or self.build_context(params)
         try:
             self._load_extraction_recovery_before_accumulation(params.get("sessionId", "unknown"), ctx)
@@ -7020,6 +7123,7 @@ class MemoryService:
                 buf.end_extraction()
 
         @capture_outbox_events
+        @self._migration_background
         def _background_owned():
             """The child acquires its own connection after the HTTP handoff."""
             nonlocal extraction_journal
@@ -7194,12 +7298,10 @@ class MemoryService:
             return {"ok": False, "status": "failed", "retryable": True, "error": str(exc),
                     "extraction_archive_id": archive_id, "client_request_id": extraction_journal_request_id}
         try:
-            t = threading.Thread(
+            self._launch_migration_background(
                 target=lambda: _run_with_usage_scope(ctx, _background_owned),
-                daemon=True,
                 name=f"extract-{session_id[:8]}",
             )
-            t.start()
         except Exception as exc:
             logger.error(
                 "Failed to spawn background extract thread: run=%s session=%s %s",
@@ -8239,12 +8341,11 @@ class MemoryService:
         source_stack.close()
         try:
             operation.worker_owned = True
-            threading.Thread(
+            self._launch_migration_background(
                 target=self._run_dispose_background,
                 args=(mgr, session_id, params, ctx, buf, source_snapshot, operation),
-                daemon=True,
                 name=f"dispose-{session_id[:8]}",
-            ).start()
+            )
         except Exception as exc:
             operation.release()
             logger.error(
@@ -9073,7 +9174,7 @@ class MemoryService:
             finally:
                 self._internal_tool_usage.clear_session(session_id)
 
-        threading.Thread(target=_write_snapshot, daemon=True, name=f"tool-usage-{session_id[:8]}").start()
+        self._launch_migration_background(_write_snapshot, name=f"tool-usage-{session_id[:8]}")
 
     def get_tool_usage_stats(self, params: dict | None = None) -> dict:
         params = params or {}
@@ -9112,6 +9213,11 @@ class MemoryService:
         return stats
 
     def health(self) -> dict:
+        admission = getattr(self, "_admission", None)
+        active = admission.store.status() if admission is not None else None
+        if active and active['mode'] == 'import':
+            return {"backend": "og-memory", "storage_backend": self._cfg.storage_backend,
+                    "status": "maintenance", "migration_phase": active['phase']}
         agfs_required = self._cfg.storage_backend == "agfs"
         sql_required = self._cfg.storage_backend == "sql"
         info: dict = {

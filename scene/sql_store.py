@@ -16,7 +16,8 @@ from threading import Lock
 
 from psycopg2.extras import Json
 
-from fs.sql_adapter.pool import PoolAdapterMixin
+from core.errors import before_persistent_write
+from fs.sql_adapter.pool import PoolAdapterMixin, sql_transaction_outcome
 from fs.sql_adapter.sql_context_fs import SQLContextFS
 from retrieval.owner_scope import expand_owner_space_aliases
 from scene.config import ConfigRevisionConflict, SceneConfig, SceneConfigSnapshot
@@ -145,16 +146,14 @@ class _SQLStore:
     def _transaction(self, account_id: str):
         if not account_id:
             raise ValueError("account_id is required")
-        connection = self.pool.get_connection()
+        with before_persistent_write():
+            connection = self.pool.get_connection()
         try:
-            PoolAdapterMixin.bind_tenant(connection, account_id)
-            with connection.cursor() as cursor:
-                cursor.execute("SELECT set_config('statement_timeout', '30000', true)")
-                yield cursor
-            connection.commit()
-        except Exception:
-            connection.rollback()
-            raise
+            with sql_transaction_outcome(connection):
+                PoolAdapterMixin.bind_tenant(connection, account_id)
+                with connection.cursor() as cursor:
+                    cursor.execute("SELECT set_config('statement_timeout', '30000', true)")
+                    yield cursor
         finally:
             self.pool.return_connection(connection)
 
@@ -199,6 +198,14 @@ class _SQLStore:
 
 class SQLSceneRepository(_SQLStore):
     """Versioned scene snapshots with tenant isolation and optimistic publication."""
+
+    migration_runtime_writes = frozenset({
+        'compare_and_swap', 'compare_and_swap_checked', 'publish_projection'
+    })
+
+    migration_read_methods = frozenset({
+        'contributions', 'list_scopes', 'load_active', 'load_snapshot', 'pending_projections'
+    })
 
     def pending_projections(self, limit: int = 20):
         emitted = 0
@@ -352,6 +359,13 @@ class SQLSceneRepository(_SQLStore):
 class SQLSceneJobStore(_SQLStore):
     """Persist the shared queue state machine under one short scope transaction."""
 
+    migration_read_methods = frozenset({'get'})
+
+    migration_runtime_writes = frozenset({
+        'claim', 'enqueue', 'flush', 'mark_failed', 'mark_retry', 'mark_succeeded', 'mark_waiting',
+        'renew', 'summary'
+    })
+
     @staticmethod
     def _load(cursor, account_id, owner_space) -> InMemorySceneJobStore:
         cursor.execute("SELECT queue, clock_timestamp() FROM scene_scopes WHERE account_id=%s AND owner_space=%s",
@@ -486,6 +500,14 @@ class SQLSceneJobStore(_SQLStore):
 
 class SQLSceneConfigProvider(_SQLStore):
     """Append-only configuration revisions, merged and published with scope CAS."""
+
+    migration_runtime_writes = frozenset({
+        'publish', 'rollback', 'subscribe'
+    })
+
+    migration_read_methods = frozenset({
+        'export', 'get_effective'
+    })
 
     def __init__(self, pool, default: SceneConfig | None = None):
         self.default = default or SceneConfig()

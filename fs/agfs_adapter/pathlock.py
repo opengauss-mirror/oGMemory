@@ -114,7 +114,7 @@ class CachePathLocks:
 
     @contextmanager
     def acquire(self, fs, uri, ctx, timeout_seconds):
-        from .agfs_context_fs import _ResourceMutationLease
+        from .agfs_context_fs import _ResourceMutationLease, _settled_agfs_rejection
 
         if not math.isfinite(timeout_seconds) or timeout_seconds < 0:
             raise ValueError("pathlock timeout must be finite and nonnegative")
@@ -132,6 +132,7 @@ class CachePathLocks:
         lost = Event()
         renewal = None
         active = False
+        staging_attempted = False
 
         def owned():
             return (
@@ -155,7 +156,9 @@ class CachePathLocks:
                 if result["status"] != "conflict":
                     raise RuntimeError("cache pathlock acquisition lost ownership")
                 if time.monotonic() >= deadline:
-                    raise TimeoutError(f"timed out acquiring cache pathlock: {uri}")
+                    raise _settled_agfs_rejection(
+                        TimeoutError(f"timed out acquiring cache pathlock: {uri}")
+                    )
                 time.sleep(min(0.05, max(0, deadline - time.monotonic())))
             renewal = pathlock_renewal.renewals.add(
                 self, lost=lost, **location._asdict(),
@@ -167,6 +170,7 @@ class CachePathLocks:
             for retired in result.get("retired", []):
                 fs._revoke_resource_mutation_sources(node, retired)
                 remove_source(canonical + "-" + retired, recursive=True)
+            staging_attempted = True
             fs._mkdir_p(staging)
             if lost.is_set():
                 raise RuntimeError("cache pathlock lost during recovery")
@@ -194,7 +198,8 @@ class CachePathLocks:
             # Remove publication sources before release; never delete the next
             # owner's directory. Failure leaves the record to expire/recover.
             try:
-                remove_source(staging, recursive=True)
+                if staging_attempted:
+                    remove_source(staging, recursive=True)
                 if active:
                     self.execute("release", *location)
             except Exception:

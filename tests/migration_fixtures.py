@@ -2,6 +2,8 @@
 from core.models import IndexRecord
 
 class LocalClient:
+
+    migration_read_methods = frozenset({'ls', 'read', 'stat'})
     def __init__(self, root):
         self.root = root
         self.timeout = 5
@@ -37,12 +39,19 @@ class LocalClient:
                 for p in self._path(path).iterdir()]
 
     def read(self, path, offset=0, size=-1):
-        with self._path(path).open("rb") as f:
-            f.seek(offset)
-            return f.read(size)
+        from pyagfs.exceptions import AGFSClientError
+        try:
+            with self._path(path).open("rb") as f:
+                f.seek(offset)
+                return f.read(size)
+        except FileNotFoundError as exc:
+            raise AGFSClientError(f"file not found: {path}") from exc
 
     def write(self, path, data, max_retries=1):
         self._path(path).write_bytes(data)
+
+    def create(self, path):
+        self._path(path).touch(exist_ok=False)
 
     def mkdir(self, path, mode="755"):
         self._path(path).mkdir(mode=int(mode, 8))
@@ -52,7 +61,13 @@ class LocalClient:
 
     def rm(self, path, recursive=False):
         import shutil
-        shutil.rmtree(self._path(path))
+        target = self._path(path)
+        if target.is_dir() and recursive:
+            shutil.rmtree(target)
+        elif target.is_dir():
+            target.rmdir()
+        else:
+            target.unlink()
 
 
 

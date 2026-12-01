@@ -1,4 +1,4 @@
-"""Single-process, offline export/restore with preflight and full data verification."""
+"""Coordinated snapshot export and verified target merge."""
 
 from __future__ import annotations
 
@@ -7,14 +7,24 @@ import json
 import os
 import sqlite3
 import tempfile
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager, nullcontext
 from pathlib import Path
 from urllib.parse import unquote, urlsplit
 
 from cli import __version__
 from service.migration.assets import Assets
-from service.migration.description import compatibility, describe
-from service.migration.package import DATASETS, PackageError, open_package, write_package
+from service.migration.description import (
+    compatibility,
+    describe,
+    model_dimension,
+    validate_instance_features,
+)
+from service.migration.package import (
+    DATASETS,
+    PackageError,
+    open_package,
+    write_package,
+)
 from service.migration.records import (
     archive_uri,
     identity,
@@ -23,6 +33,7 @@ from service.migration.records import (
     normalize_relation,
     validate_record,
 )
+from service.migration.durability import export_staging_prefix, sync_directory_and_parent
 from service.migration.storage import storage
 
 
@@ -31,7 +42,10 @@ def record_key(kind, record):
         return record["uri"].rstrip("/")
     if kind == "archives":
         return archive_uri(record)
-    return json.dumps([record[k] for k in ("from_uri", "to_uri", "relation_type")])
+    key = [record[k] for k in ("from_uri", "to_uri", "relation_type")]
+    if "target_created_at" in record:
+        key.append(record["target_created_at"])
+    return json.dumps(key)
 
 
 class Inventory:
@@ -176,61 +190,80 @@ class Inventory:
 
 
 @contextmanager
-def inventory(path, reader):
+def inventory(path, reader, *, validate_references=True):
     inv = Inventory(path)
     try:
         for kind in DATASETS:
             for r in reader(kind):
                 inv.add(kind, r)
-        inv.finish()
+        if validate_references:
+            inv.finish()
         yield inv
     finally:
         inv.close()
 
 
 class MigrationService:
-    def __init__(self, cfg, *, adapter_factory=storage, index_factory=None, asset_root=None):
+    def __init__(self, cfg, *, adapter_factory=storage, index_factory=None, asset_root=None, snapshot_scope=None):
         self.cfg = cfg
         self.adapter_factory = adapter_factory
         self.index_factory = index_factory
         self.asset_root = asset_root
+        self.snapshot_scope = snapshot_scope or nullcontext
 
     def export(self, destination, progress=lambda **kw: None):
+        validate_instance_features(self.cfg)
         destination = Path(destination)
         progress(phase="validating")
-        with (
-            tempfile.TemporaryDirectory(dir=destination.parent) as tmp,
-            self.adapter_factory(self.cfg) as adapter,
-        ):
-            adapter.check()
+        with tempfile.TemporaryDirectory(dir=destination.parent, prefix=export_staging_prefix(destination)) as tmp, ExitStack() as lifetime:
             assets = Assets(self.asset_root, tmp)
+            with self.snapshot_scope() as check_snapshot, self.adapter_factory(self.cfg) as adapter:
+                adapter.content_snapshot = callable(check_snapshot)
+                adapter.check()
+                progress(phase="snapshotting")
+                source_backend = adapter.backend
+                environment = describe(self.cfg, adapter, load_model=False)
 
-            def read(kind):
-                for record in adapter.records(kind):
-                    yield assets.capture(record) if kind == "nodes" else record
+                def read(kind):
+                    for record in adapter.records(kind):
+                        if callable(check_snapshot):
+                            check_snapshot()
+                        yield assets.capture(record) if kind == "nodes" else record
 
-            with inventory(Path(tmp) / "source.sqlite", read) as inv:
-                progress(phase="exporting", counts=inv.summary())
-                staged = Path(tmp) / "package.tar.gz"
-                write_package(
-                    staged,
-                    {kind: inv.records(kind) for kind in DATASETS},
-                    source_backend=adapter.backend,
-                    source_version="ogmem/" + __version__,
-                    source_environment=describe(self.cfg, adapter),
-                    blobs=assets.files.values(),
-                )
-                with open_package(staged):
-                    pass
-                os.link(staged, destination)
-                with destination.open("rb") as stream:
-                    digest = hashlib.file_digest(stream, "sha256").hexdigest()
+                inv = lifetime.enter_context(inventory(Path(tmp) / "source.sqlite", read,
+                                                       validate_references=False))
+            # All records and attachment bytes are fixed. Release the source write
+            # barrier before compression; later source changes are not included.
+            inv.finish()
+            if environment["embedding"]["provider"] == "st":
+                environment["embedding"]["dimension"] = model_dimension(self.cfg, "st")
+            progress(phase="exporting", counts=inv.summary())
+            staged = Path(tmp) / "package.tar.gz"
+            datasets = {kind: inv.records(kind) for kind in DATASETS}
+            write_package(
+                staged,
+                datasets,
+                source_backend=source_backend,
+                source_version="ogmem/" + __version__,
+                source_environment=environment,
+                blobs=assets.files.values(),
+            )
+            with open_package(staged, staging_parent=Path(tmp)) as package:
+                digest = package.archive_sha256
+            with staged.open("rb+") as stream:
+                os.fsync(stream.fileno())
+            os.link(staged, destination)
+            try:
+                sync_directory_and_parent(destination.parent)
                 return {
                     "data": inv.summary(),
-                    "source_backend": adapter.backend,
+                    "source_backend": source_backend,
                     "archive_bytes": destination.stat().st_size,
                     "archive_sha256": digest,
                 }
+            except BaseException:
+                destination.unlink(missing_ok=True)
+                raise
 
     def _validate_source(self, package, inv):
         assets = Assets(self.asset_root, package.root)

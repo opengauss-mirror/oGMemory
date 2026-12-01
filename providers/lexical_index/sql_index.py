@@ -12,10 +12,14 @@ from dataclasses import dataclass
 from typing import Any
 
 from core.default_lexical_analyzer import DefaultLexicalAnalyzer
+from core.errors import before_persistent_write
+from fs.sql_adapter.pool import sql_transaction_outcome
+
 from core.lexical import (
     DEFAULT_MAX_QUERY_TERMS,
     LexicalAnalyzer,
     LexicalRecord,
+    LexicalSQLResources,
 )
 from core.projection_ownership import check_projection_owner
 from fs.sql_adapter.postgresql_dialect import PostgreSQLDialect
@@ -90,6 +94,16 @@ class PreparedSQLLexicalRecord:
 
 class SQLNativeProjectionStore:
     """Persistent lifecycle and rebuild store for a native lexical engine."""
+
+    migration_runtime_writes = frozenset({
+        'abort_rebuild', 'begin_rebuild', 'delete', 'delete_scope', 'mark_all_scopes_dirty',
+        'mark_scopes_dirty', 'replace_scopes', 'upsert_many'
+    })
+
+    migration_read_methods = frozenset({
+        'health',
+        'dirty_generations', 'matches_scope', 'migration_record_count', 'migration_sql_resources', 'ready_scopes'
+    })
 
     supported_filters = _FILTER_COLUMNS
     _schema_version = _SCHEMA_VERSION
@@ -204,6 +218,13 @@ class SQLNativeProjectionStore:
     @property
     def _scope_tombstones_table(self) -> str:
         return f"{self._table}_scope_tombstones"
+
+    def migration_sql_resources(self) -> LexicalSQLResources:
+        # DDL uses unquoted identifiers, so physical names are folded to lowercase.
+        tables = (self._metadata_table, self._docs_table, self._tombstones_table, self._rebuilds_table,
+                  self._rebuild_docs_table, self._scope_epochs_table, self._scope_tombstones_table)
+        return LexicalSQLResources(self._shared_pool.connection_string, tuple(name.lower() for name in tables),
+                                   (self._generation_sequence.lower(),))
 
     @property
     def _schema_identity(self) -> str:
@@ -322,7 +343,7 @@ class SQLNativeProjectionStore:
         rebuild_id = uuid.uuid4().hex
         conn = self._borrow()
         try:
-            with conn.cursor() as cur:
+            with sql_transaction_outcome(conn), conn.cursor() as cur:
                 self._ensure_compatible(cur)
                 self._expire_stale_rebuilds(cur)
                 snapshot_generation = self._next_generation(cur)
@@ -335,11 +356,7 @@ class SQLNativeProjectionStore:
                     """,
                     (rebuild_id, snapshot_generation, rebuild_generation),
                 )
-            conn.commit()
             return rebuild_id
-        except Exception:
-            self._rollback_preserving(conn)
-            raise
         finally:
             self._return(conn)
 
@@ -366,6 +383,42 @@ class SQLNativeProjectionStore:
                     (account_id, *spaces),
                 )
                 return frozenset(str(row[0]) for row in cur.fetchall())
+        finally:
+            self._return(conn)
+
+    def migration_record_count(self):
+        conn = self._borrow()
+        try:
+            with conn.cursor() as cur:
+                cur.execute(f"SELECT COUNT(*) FROM {self._docs_table}")
+                return cur.fetchone()[0]
+        finally:
+            self._return(conn)
+
+    def matches_scope(self, account_id, owner_space, records):
+        """Compare the published scope with the expected records in bounded batches."""
+        from itertools import islice
+        if owner_space not in self.ready_scopes(account_id, [owner_space]):
+            return False
+        conn = self._borrow()
+        try:
+            with conn.cursor() as cur:
+                expected_count = 0
+                records = iter(records)
+                while batch := list(islice(records, self._max_write_batch_size)):
+                    expected = {}
+                    for record in batch:
+                        item = self._prepare_record(record)
+                        expected[record.id] = (record.uri, record.level, item.metadata_json, item.content)
+                    cur.execute(f"SELECT record_id, uri, level, metadata_json, content FROM {self._docs_table} "
+                                "WHERE account_id=%s AND owner_space=%s AND record_id=ANY(%s)",
+                                (account_id, owner_space, list(expected)))
+                    if {row[0]: tuple(row[1:]) for row in cur} != expected:
+                        return False
+                    expected_count += len(batch)
+                cur.execute(f"SELECT count(*) FROM {self._docs_table} WHERE account_id=%s AND owner_space=%s",
+                            (account_id, owner_space))
+                return cur.fetchone()[0] == expected_count
         finally:
             self._return(conn)
 
@@ -504,7 +557,7 @@ class SQLNativeProjectionStore:
     def abort_rebuild(self, rebuild_id: str) -> None:
         conn = self._borrow()
         try:
-            with conn.cursor() as cur:
+            with sql_transaction_outcome(conn), conn.cursor() as cur:
                 cur.execute(
                     f"DELETE FROM {self._rebuild_docs_table} WHERE rebuild_id=%s",
                     (rebuild_id,),
@@ -514,10 +567,6 @@ class SQLNativeProjectionStore:
                     (rebuild_id,),
                 )
                 self._prune_tombstones(cur)
-            conn.commit()
-        except Exception:
-            self._rollback_preserving(conn)
-            raise
         finally:
             self._return(conn)
 
@@ -757,7 +806,7 @@ class SQLNativeProjectionStore:
     ) -> None:
         conn = self._borrow()
         try:
-            with conn.cursor() as cur:
+            with sql_transaction_outcome(conn), conn.cursor() as cur:
                 self._ensure_compatible(cur)
                 cur.execute(
                     f"SELECT 1 FROM {self._rebuilds_table} WHERE rebuild_id=%s",
@@ -797,10 +846,6 @@ class SQLNativeProjectionStore:
                     f"UPDATE {self._rebuilds_table} SET updated_at=CURRENT_TIMESTAMP WHERE rebuild_id=%s",
                     (rebuild_id,),
                 )
-            conn.commit()
-        except Exception:
-            self._rollback_preserving(conn)
-            raise
         finally:
             self._return(conn)
 
@@ -812,7 +857,7 @@ class SQLNativeProjectionStore:
     ) -> bool:
         conn = self._borrow()
         try:
-            with conn.cursor() as cur:
+            with sql_transaction_outcome(conn), conn.cursor() as cur:
                 self._ensure_compatible(cur)
                 self._acquire_mutation_locks(cur, account_ids=(account_id,))
                 cur.execute(
@@ -852,7 +897,6 @@ class SQLNativeProjectionStore:
                     raise RuntimeError("SQL lexical metadata row is missing")
                 if int(meta[0]) > snapshot_generation:
                     self._discard_rebuild(cur, rebuild_id)
-                    conn.commit()
                     return False
                 cur.execute(
                     f"""
@@ -864,7 +908,6 @@ class SQLNativeProjectionStore:
                 )
                 if cur.fetchone() is not None:
                     self._discard_rebuild(cur, rebuild_id)
-                    conn.commit()
                     return False
                 cur.execute(
                     f"""
@@ -922,11 +965,7 @@ class SQLNativeProjectionStore:
                 self._discard_rebuild(cur, rebuild_id)
                 self._adjust_record_count(cur, record_count_delta)
                 self._prune_tombstones(cur)
-            conn.commit()
             return True
-        except Exception:
-            self._rollback_preserving(conn)
-            raise
         finally:
             self._return(conn)
 
@@ -1393,9 +1432,10 @@ class SQLNativeProjectionStore:
         return parsed if isinstance(parsed, dict) else {}
 
     def _borrow(self):
-        if self._closed or self._closing:
-            raise RuntimeError("lexical index is closed")
-        return self._shared_pool.get_connection()
+        with before_persistent_write():
+            if self._closed or self._closing:
+                raise RuntimeError("lexical index is closed")
+            return self._shared_pool.get_connection()
 
     def _return(self, conn) -> None:
         try:

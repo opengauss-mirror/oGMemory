@@ -209,14 +209,16 @@ def build_parser() -> argparse.ArgumentParser:
     p_sync.add_argument("--dry-run", action="store_true")
     p_sync.add_argument("--prune", action="store_true")
 
-    p_migration = sub.add_parser("migration", help="Run the offline migration-only GUI/API")
-    p_migration.add_argument("--config", required=True)
-    p_migration.add_argument("--workspace", required=True)
+    from cli.commands.migration import add_arguments
+    p_migration = sub.add_parser("migration", help="Export from the running service or run the legacy offline GUI/API")
+    p_migration.add_argument("--config")
+    p_migration.add_argument("--workspace")
     p_migration.add_argument("--maintenance-confirmed", action="store_true")
     p_migration.add_argument("--asset-root", default=None)
     p_migration.add_argument("--max-upload-mib", type=int, default=10240)
     p_migration.add_argument("--host", default="127.0.0.1")
     p_migration.add_argument("--port", type=int, default=8091)
+    add_arguments(p_migration)
 
     from cli.bot import register_parser
 
@@ -242,7 +244,12 @@ def main(argv: list[str] | None = None) -> int:
     cmd = args.command
 
     if cmd == "migration":
-        from server.migration_server import run
+        if args.migration_action is None:
+            if not args.config or not args.workspace:
+                parser.error("use migration export/status, or provide --config and --workspace for offline migration")
+            from server.migration_server import run
+            return run(args)
+        from cli.commands.migration import run
         return run(args)
     elif cmd == "check":
         from cli.commands.check import run

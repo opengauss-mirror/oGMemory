@@ -14,6 +14,7 @@ from datetime import UTC, datetime
 from pyagfs import AGFSClient
 from pyagfs.exceptions import AGFSClientError
 
+from core.agfs_layout import LEXICAL_OUTBOX_DIR
 from commit.code_resource_events import (
     build_code_resource_delete_event,
     build_code_resource_write_event,
@@ -64,10 +65,23 @@ class OutboxStore:
     changes to the vector index.
     """
 
+    migration_runtime_writes = frozenset({
+        'build_write_event', 'cancel_pending_upserts', 'claim_agent_event',
+        'claim_processing_event', 'defer', 'ensure_processing_owned', 'increment_retry',
+        'mark_done', 'mark_processing', 'move_to_dlq', 'persist_event',
+        'prepare_lexical_projection', 'processing_lock', 'projection_is_quiescent',
+        'register_archive', 'register_delete', 'register_directory', 'register_once',
+        'register_relation', 'register_write', 'release', 'save_payload', 'try_acquire'
+    })
+
+    migration_read_methods = frozenset({
+        'count_unfinished', 'get_event_status', 'is_event_current', 'list_pending',
+        'list_pending_events'
+    })
+
     _DELETE_TOMBSTONE_NAME = ".delete_tombstone.json"
     _DELETE_TOMBSTONE_PENDING = "PENDING"
     _DELETE_TOMBSTONE_ACKNOWLEDGING = "ACKNOWLEDGING"
-    _LEXICAL_QUEUE = ".lexical-outbox"
     _NODE_PAYLOAD_NAMES = (
         "content.md",
         ".relations.json",
@@ -102,7 +116,7 @@ class OutboxStore:
 
     def _lexical_queue(self, account_id: str) -> str:
         self._validate_account_id(account_id)
-        return f"{self._mount_prefix}/accounts/{account_id}/{self._LEXICAL_QUEUE}"
+        return f"{self._mount_prefix}/accounts/{account_id}/{LEXICAL_OUTBOX_DIR}"
 
     def _lexical_queue_entries(self, account_id: str) -> set[str]:
         try:
@@ -1274,7 +1288,7 @@ class OutboxStore:
                 self._count_unfinished_outbox(child_path, counts, event_type)
             elif (
                 is_dir
-                and name not in {".outbox", ".outbox-done", ".write_operations", self._LEXICAL_QUEUE}
+                and name not in {".outbox", ".outbox-done", ".write_operations", LEXICAL_OUTBOX_DIR}
                 and not self._is_atomic_resource_staging_directory(name)
             ):
                 self._count_unfinished_recursive(child_path + "/", counts, event_type)
@@ -1341,7 +1355,7 @@ class OutboxStore:
                 self._collect_outbox_events(child_path, ev_entries, results)
             elif (
                 is_dir
-                and name not in (".outbox", ".outbox-done", "dlq", ".write_operations", self._LEXICAL_QUEUE)
+                and name not in (".outbox", ".outbox-done", "dlq", ".write_operations", LEXICAL_OUTBOX_DIR)
                 and not self._is_atomic_resource_staging_directory(str(name))
             ):
                 self._scan_outbox_recursive(child_path + "/", results)

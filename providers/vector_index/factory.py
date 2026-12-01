@@ -6,6 +6,7 @@ from collections.abc import Callable
 from threading import RLock
 from typing import Any
 
+from core.errors import WriteRejectedBeforePersistenceError
 from core.interfaces import VectorIndex
 
 VectorFactory = Callable[[Any], VectorIndex]
@@ -14,10 +15,14 @@ _PROVIDERS: dict[str, VectorFactory] = {}
 _PROVIDER_LOCK = RLock()
 
 
+class VectorProviderConfigurationError(ValueError, WriteRejectedBeforePersistenceError):
+    """Vector configuration rejected before constructing a provider."""
+
+
 def _normalize_provider_name(name: str) -> str:
     key = name.strip().casefold()
     if not key:
-        raise ValueError("vector provider name must not be empty")
+        raise VectorProviderConfigurationError("vector provider name must not be empty")
     return key
 
 
@@ -41,7 +46,7 @@ def _create_memory(config) -> VectorIndex:
 
 def _create_opengauss(config) -> VectorIndex:
     if not config.opengauss_connection_string:
-        raise ValueError(
+        raise VectorProviderConfigurationError(
             "OPENGAUSS_CONNECTION_STRING is required when vector_db_type='opengauss'"
         )
 
@@ -93,7 +98,7 @@ def create_vector_index(config) -> VectorIndex:
         provider_factory = _PROVIDERS.get(name)
         if provider_factory is None:
             available = ", ".join(sorted(_PROVIDERS))
-            raise ValueError(
+            raise VectorProviderConfigurationError(
                 f"Unknown vector_db_type: {name!r}; available providers: {available}"
             )
     return provider_factory(config)

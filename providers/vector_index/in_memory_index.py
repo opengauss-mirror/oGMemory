@@ -15,7 +15,7 @@ from dataclasses import replace
 from typing import Any
 
 from core.clip_lookup import clip_ordinal, validate_clip_lookup
-from core.interfaces import VectorIndex
+from core.interfaces import VECTOR_MIGRATION_READ_METHODS, VECTOR_MIGRATION_RUNTIME_WRITES, VectorIndex
 from core.memory_names import memory_directory
 from core.models import IndexRecord, SeedHit
 from core.temporal import contains_time, seconds, within_scope
@@ -31,6 +31,12 @@ class InMemoryVectorIndex(VectorIndex):
     This is a TEST implementation using simple cosine similarity.
     Production should use a proper vector database (Qdrant, Milvus, etc.).
     """
+
+    migration_runtime_writes = VECTOR_MIGRATION_RUNTIME_WRITES | {'clear'}
+
+    migration_read_methods = VECTOR_MIGRATION_READ_METHODS | {
+        'get_records_at_time', 'get_records_by_clips', 'search', 'search_by_transcript'
+    }
 
     def __init__(self, dimension: int = 384):
         """Initialize an empty in-memory index.
@@ -273,7 +279,7 @@ class InMemoryVectorIndex(VectorIndex):
             key=lambda record: record.uri,
         )
 
-    def get_record(self, record_id: str) -> IndexRecord | None:
+    def get_record(self, record_id: str, *, include_embedding: bool = True) -> IndexRecord | None:
         """Get a record by ID (for testing).
 
         Args:

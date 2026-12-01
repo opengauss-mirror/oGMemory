@@ -5,6 +5,9 @@ All errors inherit from standard Exception for compatibility.
 """
 
 
+from contextlib import contextmanager
+
+
 class ContextEngineError(Exception):
     """Base exception for all ContextEngine errors."""
     pass
@@ -16,6 +19,24 @@ class WriteCompletionUnconfirmedError(RuntimeError):
 
 class WriteRejectedBeforePersistenceError(RuntimeError):
     """A temporary rejection before submitting the candidate's durable write."""
+
+
+@contextmanager
+def before_persistent_write():
+    """Preserve exceptions from a region that cannot submit a persistent write."""
+    try:
+        yield
+    except Exception as exc:
+        exc.write_not_started = True
+        raise
+
+
+class MaintenanceError(RuntimeError):
+    """Business operation is blocked by migration maintenance."""
+
+
+class SourceContentPaused(MaintenanceError, WriteRejectedBeforePersistenceError):
+    """An export snapshot denied a content write before it began."""
 
 
 class AccessDeniedError(ContextEngineError):

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from contextlib import nullcontext
 from datetime import UTC, datetime, timedelta
 from uuid import uuid4
 
@@ -19,6 +20,10 @@ from index.edge_projection import (
 
 class SQLEdgeProjectionStore(PoolAdapterMixin):
     """Persists projections on canonical relation rows and owns retry jobs."""
+
+    migration_read_methods = frozenset({
+        'has_due_work'
+    })
 
     @staticmethod
     def _claimable_sql() -> str:
@@ -39,17 +44,18 @@ class SQLEdgeProjectionStore(PoolAdapterMixin):
         )"""
 
     def __init__(self, connection_string: str | None = None, pool_size: int = 5, pool=None,
-                 dialect="postgresql", component_cache=None):
+                 dialect="postgresql", component_cache=None, *, commit_scope=nullcontext):
         if pool is None:
             from fs.sql_adapter.pool import SharedConnectionPool
             pool = SharedConnectionPool(connection_string,pool_size=pool_size,dialect=dialect)
+        self._commit_scope = commit_scope
         self._init_pool(pool, connection_string, pool_size, dialect)
         self._claimed_accounts: dict[str, str] = {}
         self._claimed_tokens: dict[str, str] = {}
         self._component_cache = component_cache
         conn = self._get_connection()
         try:
-            ensure_schema(conn, self.sql_dialect)
+            ensure_schema(conn, self.sql_dialect, ddl_scope=self._commit_scope)
         finally:
             self._return_connection(conn)
 
@@ -112,7 +118,7 @@ class SQLEdgeProjectionStore(PoolAdapterMixin):
                         (account_id,item.edge_id,item.claim_token),
                     )
                     completed.append((item.edge_id,item.claim_token))
-            conn.commit()
+            self._commit(conn)
             for edge_id, token in completed:
                 if self._claimed_tokens.get(edge_id) == token:
                     self._claimed_accounts.pop(edge_id, None)
@@ -143,7 +149,7 @@ class SQLEdgeProjectionStore(PoolAdapterMixin):
                     "UPDATE relation_edges SET edge_projection = NULL WHERE account_id=%s AND projection_edge_id = %s",
                     (account_id,edge_id),
                 )
-            conn.commit()
+            self._commit(conn)
             if self._claimed_tokens.get(edge_id) == token:
                 self._claimed_accounts.pop(edge_id, None)
                 self._claimed_tokens.pop(edge_id, None)
@@ -224,7 +230,7 @@ class SQLEdgeProjectionStore(PoolAdapterMixin):
                         """,
                         (token, account_id, ids),
                     )
-            conn.commit()
+            self._commit(conn)
         except Exception:
             conn.rollback()
             raise
@@ -268,7 +274,7 @@ class SQLEdgeProjectionStore(PoolAdapterMixin):
                             edge_id, token,
                         ),
                     )
-            conn.commit()
+            self._commit(conn)
             for edge_id in edge_ids:
                 if self._claimed_tokens.get(edge_id) == tokens.get(edge_id):
                     self._claimed_accounts.pop(edge_id, None)
@@ -335,7 +341,7 @@ class SQLEdgeProjectionStore(PoolAdapterMixin):
                         self.sql_dialect.notify_outbox(cur,"ogmem_outbox",json.dumps(
                             dict(event_id=event_id,account_id=account_id,event_type="PROJECT_GRAPH")))
                         migrated.append(edge_id)
-            conn.commit()
+            self._commit(conn)
             for edge_id in migrated:
                 self._claimed_accounts.pop(edge_id, None)
                 self._claimed_tokens.pop(edge_id, None)

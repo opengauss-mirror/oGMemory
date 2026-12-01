@@ -43,6 +43,12 @@ class PackageLimits:
             raise ValueError("package limits must be positive integers")
 
 
+def package_identity(manifest):
+    """Bind import and recovery to the same validated manifest representation."""
+    return {'manifest_sha256': hashlib.sha256(json.dumps(
+        manifest, sort_keys=True, separators=(',', ':')).encode()).hexdigest()}
+
+
 def _unique_object(pairs):
     result = {}
     for key, value in pairs:
@@ -217,6 +223,7 @@ class ValidatedPackage:
     root: Path
     manifest: dict
     limits: PackageLimits
+    archive_sha256: str
 
     def records(self, kind: str) -> Iterator[dict]:
         if kind not in DATASETS:
@@ -303,6 +310,7 @@ class _BoundedTarStream:
 
     def __init__(self, stream, limit):
         self.stream, self.remaining = stream, limit
+        self.digest = hashlib.sha256()
         # Allow DEFLATE framing overhead even for incompressible valid input.
         self.input_remaining = limit + limit // 1000 + 1024
         self.decoder = zlib.decompressobj(16 + zlib.MAX_WBITS)
@@ -321,6 +329,7 @@ class _BoundedTarStream:
             data = self.pending
             if not data:
                 data = self.stream.read(min(64 * 1024, self.input_remaining + 1))
+                self.digest.update(data)
                 self.input_remaining -= len(data)
                 if self.input_remaining < 0:
                     raise PackageError("compressed archive exceeds resource limits")
@@ -406,4 +415,4 @@ def open_package(
             manifest = _validate(root, observed, limits)
         except (tarfile.TarError, EOFError, gzip.BadGzipFile, zlib.error) as exc:
             raise PackageError("invalid or truncated archive") from exc
-        yield ValidatedPackage(root, manifest, limits)
+        yield ValidatedPackage(root, manifest, limits, decompressed.digest.hexdigest())

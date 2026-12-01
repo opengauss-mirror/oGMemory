@@ -15,9 +15,10 @@ from array import array
 from itertools import islice
 from typing import Any
 
-from core.interfaces import VectorIndex
+from core.errors import before_persistent_write
+from core.interfaces import VECTOR_MIGRATION_READ_METHODS, VECTOR_MIGRATION_RUNTIME_WRITES, VectorIndex
 from core.memory_names import memory_directory
-from core.models import IndexRecord, SeedHit
+from core.models import SHARED_VECTOR_FILTER_FIELDS, IndexRecord, SeedHit
 from core.projection_ownership import check_projection_owner
 
 _SCOPE_FIELDS = (
@@ -33,7 +34,8 @@ _SCOPE_FIELDS = (
     "video_id",
     "extractor_type",
 )
-_JSON_FILTERS = {"node_status", "extracted_node_id", "clip_id"}
+_SHARED_FILTERS = frozenset(SHARED_VECTOR_FILTER_FIELDS)
+_JSON_FILTERS = {"node_status", "extracted_node_id", "clip_id"} | _SHARED_FILTERS
 _BATCH_SIZE = 32
 _URI_BATCH_SIZE = 128
 _QUERY_PAGE_SIZE = 256
@@ -46,6 +48,10 @@ _VARCHAR_LIMITS = {"id": 512, "text": 65535, **dict.fromkeys(_SCOPE_FIELDS, 8192
 class MilvusVectorIndex(VectorIndex):
     """Persistent COSINE/HNSW index using the synchronous MilvusClient API."""
 
+    migration_runtime_writes = VECTOR_MIGRATION_RUNTIME_WRITES | {'migration_identity'}
+
+    migration_read_methods = VECTOR_MIGRATION_READ_METHODS | {'iter_records', 'probe', 'validate_records'}
+
     def __init__(
         self,
         uri: str = "http://localhost:19530",
@@ -55,18 +61,21 @@ class MilvusVectorIndex(VectorIndex):
         db_name: str = "default",
         timeout: float = 30.0,
     ):
-        from pymilvus import DataType, MilvusClient
+        with before_persistent_write():
+            from pymilvus import DataType, MilvusClient
 
-        if dimension <= 0 or not math.isfinite(timeout) or timeout <= 0:
-            raise ValueError("Milvus dimension and timeout must be positive")
-        self._dimension = dimension
-        self._timeout = timeout
-        self._collection_name = collection_name
-        self._migration_database = db_name
-        self._migration_endpoint = uri
-        self._client = MilvusClient(uri=uri, token=token or "", db_name=db_name, timeout=timeout)
+            if dimension <= 0 or not math.isfinite(timeout) or timeout <= 0:
+                raise ValueError("Milvus dimension and timeout must be positive")
+            self._dimension = dimension
+            self._timeout = timeout
+            self._collection_name = collection_name
+            self._migration_database = db_name
+            self._migration_endpoint = uri
+            self._client = MilvusClient(uri=uri, token=token or "", db_name=db_name, timeout=timeout)
         try:
-            if not self._rpc("has_collection", collection_name=collection_name):
+            with before_persistent_write():
+                exists = self._rpc("has_collection", collection_name=collection_name)
+            if not exists:
                 schema = self._client.create_schema(auto_id=False, enable_dynamic_field=False)
                 schema.add_field(
                     "id", DataType.VARCHAR, is_primary=True, max_length=_VARCHAR_LIMITS["id"]
@@ -279,6 +288,7 @@ class MilvusVectorIndex(VectorIndex):
                 "abstract": record.text[:200],
                 **{key: value for key, value in record.metadata.items() if key != "_embedding"},
             }
+            metadata.update({key: record.filters[key] for key in _SHARED_FILTERS if key in record.filters})
             row: dict[str, Any] = {
                 key: str(record.filters.get(key, metadata.get(key, "")) or "")
                 for key in _SCOPE_FIELDS
@@ -635,14 +645,14 @@ class MilvusVectorIndex(VectorIndex):
                 "database": self._migration_database, "collection": self._collection_name,
                 "collection_id": str(collection_id), "dimension": self._dimension}
 
-    def check_migration_target(self) -> None:
+    def check_migration_target(self, *, empty=True, include_embedding=True) -> None:
         from pymilvus import DataType
 
         self._validate_schema(DataType)
-        if self.count():
+        if empty and self.count():
             raise ValueError("target vector index is not empty")
 
-    def get_record(self, record_id: str) -> IndexRecord | None:
+    def get_record(self, record_id: str, *, include_embedding: bool = True) -> IndexRecord | None:
         if not record_id:
             return None
         deadline = time.monotonic() + self._timeout
@@ -677,6 +687,7 @@ class MilvusVectorIndex(VectorIndex):
 
     def _row_to_record(self, row, record_id):
         scope = {key: row.get(key, "") for key in _SCOPE_FIELDS}
+        scope.update({key: row['metadata'][key] for key in _SHARED_FILTERS if key in row['metadata']})
         return IndexRecord(
             id=record_id,
             uri=row["uri"],

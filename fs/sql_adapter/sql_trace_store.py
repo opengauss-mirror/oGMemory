@@ -8,6 +8,7 @@ import logging
 from datetime import UTC, datetime
 
 from fs.sql_adapter.pool import PoolAdapterMixin
+from fs.trace_contract import TRACE_READ_METHODS, TRACE_RUNTIME_WRITES
 from skills.artifact import validate_skill_publication
 
 try:
@@ -108,6 +109,9 @@ def _event_preview(content: dict, limit: int) -> str:
 
 class SQLTraceEventStore(PoolAdapterMixin):
     """Store individual hook events and finalized per-turn aggregates."""
+
+    migration_runtime_writes = TRACE_RUNTIME_WRITES
+    migration_read_methods = TRACE_READ_METHODS
 
     def __init__(
         self,

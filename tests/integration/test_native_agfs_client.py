@@ -5,39 +5,14 @@ import os
 import subprocess
 import sys
 from concurrent.futures import ThreadPoolExecutor
-from uuid import uuid4
 
 import pytest
 
 pytestmark = pytest.mark.integration
-import yaml
 from pyagfs.exceptions import AGFSHTTPError
 
 from fs.agfs_adapter.client import DEFAULT_WRITE_CHUNK_SIZE, NativeAGFSClient, create_agfs_client
 from providers.unified_config import OgMemConfig
-
-
-@pytest.fixture
-def native(tmp_path):
-    library = os.environ.get("AGFS_NATIVE_LIBRARY")
-    if not library:
-        pytest.skip("AGFS_NATIVE_LIBRARY supplies the integration library")
-    mount = "/native-" + uuid4().hex
-    config = tmp_path / "agfs.yaml"
-    config.write_text(
-        yaml.safe_dump(
-            {
-                "plugins": {
-                    "localfs": {
-                        "enabled": True,
-                        "path": mount,
-                        "config": {"local_dir": str(tmp_path)},
-                    }
-                }
-            }
-        )
-    )
-    return NativeAGFSClient(library, config), mount, config
 
 
 def test_native_crud_binary_unicode_and_concurrency(native):
@@ -65,6 +40,120 @@ def test_native_crud_binary_unicode_and_concurrency(native):
     client.rm(path + "-renamed")
     client.mkdir(mount + "/empty")
     assert client.stat(mount + "/empty")["isDir"]
+
+
+def test_native_snapshot_releases_gate_before_volume_lock(tmp_path):
+    import fcntl
+    from threading import Timer
+
+    import yaml
+
+    from service.migration.executor import ExecutorStore
+    from service.migration.snapshot import SourceSnapshot
+    from service.migration.storage import storage
+
+    library = os.environ.get("AGFS_NATIVE_LIBRARY")
+    if not library:
+        pytest.skip("compiled Native AGFS client required")
+    volume = tmp_path / "local"
+    volume.mkdir()
+    conf = tmp_path / "agfs.yaml"
+    conf.write_text(yaml.safe_dump({"plugins": {"localfs": {
+        "enabled": True, "path": "/local", "config": {"local_dir": str(volume)},
+    }}}))
+    cfg = OgMemConfig(agfs_transport="native", agfs_native_library=library,
+                      agfs_native_config=str(conf), agfs_mount_prefix="/local")
+    gate = ExecutorStore(tmp_path / "gate.db", "native-budget")
+    fd = os.open(volume, os.O_RDONLY | os.O_DIRECTORY)
+    fcntl.flock(fd, fcntl.LOCK_EX)
+    fallback = Timer(5, fcntl.flock, args=(fd, fcntl.LOCK_UN))
+    fallback.start()
+    try:
+        with pytest.raises(TimeoutError):
+            with SourceSnapshot(gate, "export", timeout=2).scope(), storage(cfg) as adapter:
+                adapter._ls("/local")
+        assert not fallback.finished.is_set() and gate.status() is None
+    finally:
+        fallback.cancel()
+        fallback.join()
+        os.close(fd)
+
+    with SourceSnapshot(gate, "retry", timeout=5).scope(), storage(cfg) as adapter:
+        assert adapter._ls("/local") == []
+
+
+def _export_while_native_reader_is_blocked(cfg, workspace, task, ready):
+    import time
+
+    from service.migration.executor import ExecutorStore
+    from service.migration.snapshot import SourceSnapshot
+    from service.migration.storage import storage
+
+    gate = ExecutorStore.for_workspace(workspace)
+    with gate.job_execution_lock():
+        gate.save_job(dict(id=task, kind='export', status='running', created_at=time.time()))
+        with SourceSnapshot(gate, task, timeout=20).scope(), storage(cfg) as adapter:
+            ready.send(adapter.client._process.pid)
+            adapter._ls(cfg.agfs_mount_prefix)
+
+
+@pytest.mark.skipif(sys.platform != 'linux', reason='test observes the native reader waiting on a Linux volume lock')
+def test_native_export_reader_stops_when_owner_is_killed(native, tmp_path):
+    import fcntl
+    import multiprocessing
+    import signal
+    import time
+    import uuid
+    from pathlib import Path
+
+    from service.migration.executor import ExecutorStore
+
+    _, mount, config = native
+    cfg = OgMemConfig(agfs_transport='native', agfs_native_library=os.environ['AGFS_NATIVE_LIBRARY'],
+                      agfs_native_config=str(config), agfs_mount_prefix=mount)
+    workspace = tmp_path / 'job-state'
+    gate = ExecutorStore.for_workspace(workspace)
+    descriptor = os.open(tmp_path, os.O_RDONLY | os.O_DIRECTORY)
+    fcntl.flock(descriptor, fcntl.LOCK_EX)
+    ctx = multiprocessing.get_context('spawn')
+    receive, send = ctx.Pipe(duplex=False)
+    pid = None
+    process = ctx.Process(target=_export_while_native_reader_is_blocked,
+                          args=(cfg, workspace, str(uuid.uuid4()), send))
+    process.start()
+    send.close()
+    try:
+        assert receive.poll(10)
+        pid = receive.recv()
+        tasks = Path(f'/proc/{pid}/task')
+        deadline = time.monotonic() + 5
+        while not any('locks_lock_inode_wait' == wchan.read_text().strip() for wchan in tasks.glob('*/wchan')):
+            assert time.monotonic() < deadline, 'native reader did not block on the volume'
+            time.sleep(.02)
+        process.kill()
+        process.join(5)
+        assert process.exitcode == -signal.SIGKILL
+        deadline = time.monotonic() + 5
+        while gate.status() is not None:
+            gate.repair_interrupted_exports()
+            assert time.monotonic() < deadline, 'source writes did not reopen after the native reader stopped'
+            time.sleep(.02)
+        # init may keep the orphan as a zombie, which already released its locks.
+        status = Path(f'/proc/{pid}/status')
+        if status.exists():
+            assert any(line.startswith('State:\tZ') for line in status.read_text().splitlines())
+        pid = None
+    finally:
+        if process.is_alive():
+            process.kill()
+            process.join(5)
+        if pid is not None:
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+        receive.close()
+        os.close(descriptor)
 
 
 def test_native_stream_writes_binary_empty_and_truncates(native):

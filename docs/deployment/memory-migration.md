@@ -2,6 +2,20 @@
 
 通过统一迁移包在不同机器间迁移已持久化记忆，支持 AGFS／SQL 四种存储转换。目标按自身配置恢复数据，重新生成向量及已启用的词法、关系索引。数据范围与协议见[设计说明](/docs/architecture/memory-migration.md)。
 
+## 从正常服务导出
+
+同一实例的 HTTP、MCP 和独立索引进程须使用相同的持久化 `storage.migration_workspace`。配置 ROOT 密钥；导出本地附件时配置 `storage.migration_asset_root`。在管理员环境中设置 `OGMEM_ROOT_API_KEY`，再执行：
+
+```bash
+ogmem migration --base-url http://127.0.0.1:8090 export --output ./ogmemory-snapshot.tar.gz
+```
+
+导出只在固定副本时暂停持久化业务内容，正常读取继续。副本固定后会先恢复写入，再压缩和发布迁移包。若导出进程异常退出，仍在运行或随后重启的服务参与者会识别已中断的任务并自动恢复写入。使用 `ogmem migration status <任务 ID>` 查询任务。CLI 仅下载已完成且校验和匹配的迁移包。
+
+如果源端还有需要处理的业务事件，例如待提取的 Agent 记忆，先让后台任务处理完成，再重新导出。
+
+在线接口提供导出和状态查询。空目标导入继续使用下面的离线流程。使用在线导出的包时，直接准备目标端即可。
+
 ## 准备
 
 1. 源端完成在途写入、归档及落盘，停止源、目标业务 HTTP、MCP 和独立后台任务。

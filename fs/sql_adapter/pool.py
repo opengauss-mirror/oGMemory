@@ -20,7 +20,7 @@ import socket
 import threading
 import time
 from concurrent.futures import Future
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 
 from fs.sql_adapter.dialect import SQLDialect, normalize_sql_dialect, resolve_sql_dialect
 
@@ -35,6 +35,63 @@ except ImportError:
 logger = logging.getLogger(__name__)
 _dns_slots = threading.BoundedSemaphore(4)
 DEFAULT_SESSION_MUTATION_LIMIT = 8
+
+
+@contextmanager
+def sql_transaction_outcome(connection, *, write=True):
+    """Report rollback before COMMIT separately from a failed COMMIT.
+
+    The yielded callback lets batch writers commit intermediate transactions
+    using the same result tracking as the final commit.
+    """
+    committing = False
+
+    def commit():
+        nonlocal committing
+        committing = True
+        connection.commit()
+        committing = False
+
+    try:
+        yield commit
+        if write:
+            commit()
+        else:
+            connection.rollback()
+    except BaseException as exc:
+        if committing:
+            exc.sql_commit_failed = True
+        try:
+            connection.rollback()
+        except BaseException as rollback_error:
+            if not isinstance(exc, Exception):
+                exc.sql_rollback_failed = True
+                raise exc from rollback_error
+            rollback_error.sql_rollback_failed = True
+            raise rollback_error from exc
+        if not committing and write:
+            exc.sql_rollback_confirmed = True
+        raise
+
+
+def sql_write_rejected(error):
+    # A backend rejection settles a COMMIT or autocommit DDL. Transport and
+    # unknown completion errors (including 40003) must retain the permit.
+    code = (error.pgcode or '') if psycopg2 is not None and isinstance(error, psycopg2.Error) else ''
+    return code[:2] in {'0A', '22', '23', '42'} or code in {'40000', '40001', '40002', '40P01'}
+
+
+def sql_write_settled(error):
+    if not sql_connection_reusable(error):
+        return False
+    if getattr(error, "sql_commit_failed", False):
+        return sql_write_rejected(error)
+    return (getattr(error, "sql_rollback_confirmed", False) is True
+            or getattr(error, "write_not_started", False) is True)
+
+
+def sql_connection_reusable(error):
+    return not getattr(error, 'sql_rollback_failed', False)
 
 
 def sql_connection_identity(dsn):
@@ -162,6 +219,15 @@ def _deadline_connection(connection_string, deadline):
         conn.close()
 
 
+def dialect_from_server_version(version):
+    normalized = str(version).casefold()
+    if "opengauss" in normalized:
+        return resolve_sql_dialect("opengauss")
+    if "postgresql" in normalized:
+        return resolve_sql_dialect("postgresql")
+    raise ValueError("Unrecognized SQL server; configure its dialect explicitly")
+
+
 def resolve_connection_dialect(value, connection_string, connect_timeout_seconds=10, *, deadline=None):
     """Resolve an automatic dialect within one client-side connection/query budget."""
     if normalize_sql_dialect(value) != "auto":
@@ -172,12 +238,7 @@ def resolve_connection_dialect(value, connection_string, connect_timeout_seconds
         with conn.cursor() as cursor:
             cursor.execute("SELECT version()")
             wait_for_postgres(conn, deadline)
-            version = str(cursor.fetchone()[0]).casefold()
-        if "opengauss" in version:
-            return resolve_sql_dialect("opengauss")
-        if "postgresql" in version:
-            return resolve_sql_dialect("postgresql")
-        raise ValueError("Unrecognized SQL server; configure its dialect explicitly")
+            return dialect_from_server_version(cursor.fetchone()[0])
 
 
 class SharedConnectionPool:
@@ -302,6 +363,13 @@ class SharedConnectionPool:
             conn.close()
         self._semaphore.release()
 
+    def discard_connection(self, conn):
+        """Retire an unconfirmed session without returning it to idle reuse."""
+        try:
+            conn.close()
+        finally:
+            self._semaphore.release()
+
     @contextmanager
     def deadline_connection(self, deadline):
         """Use a bounded, nonblocking session within the shared connection limit."""
@@ -355,6 +423,12 @@ class PoolAdapterMixin:
     hang or raise depending on wiring; long-lived batch consumers that
     must not hang should pass an explicit ``timeout=``.
     """
+
+    _commit_scope = staticmethod(nullcontext)
+
+    def _commit(self, conn):
+        with self._commit_scope():
+            conn.commit()
 
     def _init_pool(
         self,
