@@ -198,7 +198,7 @@ def test_online_export_includes_agfs_node_with_a_lock_shaped_name(tmp_path):
     cfg = new_config('agfs', 'lock-shaped-node')
     original = fixtures()['nodes'][0]
     category = '.record.resource-mutation-lock'
-    node = {**original, 'category': category,
+    node = {**original, 'category': category, 'metadata': {},
             'uri': 'ctx://acme/users/alice/memories/' + category + '/record'}
     with storage(cfg) as adapter:
         adapter.restore('nodes', [node])
