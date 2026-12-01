@@ -1,505 +1,320 @@
-# oGMemory + OpenClaw 部署运维指南
+# oGMemory 生产部署与日常运维指南（Day-2 Operations）
 
-## 1. 架构总览
+[部署与运维总览](README_zh.md) · [English](deployment_operations_guide_en.md) | 中文
 
-```
-┌─────────────────────────────────┐
-│         用户浏览器 / API 调用     │
-│   http://<server-ip>:<port>     │
-└──────────┬──────────────────────┘
-           │ WebSocket / HTTP
-           ▼
-┌─────────────────────────────────┐
-│     OpenClaw 容器                │
-│     ogmem-openclaw:<tag>        │
-│     端口: 可配置(默认 18789)     │
-│                                 │
-│  ┌─────────────────────────┐    │
-│  │ og-memory-context-engine│    │
-│  │ (Node.js 插件，已内置)   │    │
-│  │  HTTP fetch ──────────────────┐
-│  └─────────────────────────┘    ││
-└─────────────────────────────────┘│
-                                   │
-┌──────────────────────────────────▼┐
-│     oGMemory 容器                │
-│     ogmem-server:<tag>            │
-│     端口: 8090                    │
-│                                   │
-│  ┌──────────┐ ┌──────────────┐   │
-│  │ Flask/   │ │ IndexService │   │
-│  │ Gunicorn │ │ (后台轮询)    │   │
-│  └────┬─────┘ └──────┬───────┘   │
-│       │              │           │
-│  ┌────▼──────────────▼────┐      │
-│  │    AGFS Server (:1833) │      │
-│  │    文件存储引擎          │      │
-│  └────────────────────────┘      │
-└───────────┬──────────────────────┘
-            │ volume mount
-            ▼
-┌───────────────────────┐
-│   宿主机磁盘           │
-│   /path/to/agfs-data   │
-└───────────────────────┘
-
-┌───────────────────────┐
-│   openGauss 数据库     │
-│   端口: 8799           │
-│   (外部依赖)           │
-└───────────────────────┘
-```
-
-**两个镜像，各司其职：**
-
-| 镜像 | 内置内容 | 职责 |
-|------|---------|------|
-| `ogmem-openclaw` | alpine/openclaw + oGMemory 插件 + 默认配置 + entrypoint | AI Agent 网关，提供前端 UI 和对话能力，插件已内置无需挂载 |
-| `ogmem-server` | Python 运行时 + 检索/写入引擎 + AGFS + IndexService | 长期记忆 HTTP 服务，提供语义检索和记忆写入 |
-
-> 外部依赖仅 **openGauss 数据库**（需提前部署）。
+> 本文面向已部署完成的 oGMemory 服务，覆盖 **统一运维 CLI、可观测性与 CacheFS 监控、安全加固、备份恢复、版本升级与故障排查**。
+> 架构拓扑、后端兼容矩阵与 5 步 RBAC 初始化见 [部署与运维总览](README_zh.md)；镜像构建与容器参数见 [Docker 镜像构建与部署指南](docker_deployment_guide.md)。
 
 ---
 
-## 2. 前置依赖
+## 1. 统一运维入口
 
-### 2.1 openGauss 数据库
+### 1.1 `ogmem` 统一管理 CLI
 
-oGMemory 需要 openGauss 作为向量数据库（已内置向量扩展，无需手动安装）。
+| 命令 | 说明 | 常用示例 |
+| --- | --- | --- |
+| `ogmem check` | 环境与依赖自检（Python、数据库、端口等） | `ogmem check` |
+| `ogmem status` | 查看本地托管服务运行状态 | `ogmem status` |
+| `ogmem config show` | 打印解析后的生效配置（自动遮蔽密钥） | `ogmem config show` |
+| `ogmem start` / `stop` | 启停本地服务（`local`、`headless`、`index`） | `ogmem start local -d -c ./ogmem.yaml`；`ogmem stop local` |
+| `ogmem logs` | 跟踪指定服务日志（`ogmem`、`agfs`、`openclaw`） | `ogmem logs --service ogmem -f` |
+| `ogmem skill` | 检查已发布/候选 Agent Skills 并同步到本地目录 | `ogmem skill list`；`ogmem skill candidates --state held`；`ogmem skill sync --dry-run` |
+| `ogmem bot worker` | 运行 memoryBot 后台任务与定时计划执行器 | `ogmem bot worker -c /etc/ogmemory/ogmem.yaml` |
+| `ogmem bot backup` | 导出、校验与释放 memoryBot 共享文件 SHA-256 备份清单 | `ogmem bot backup export\|verify\|release -c ./ogmem.yaml --manifest ./files.json` |
+| `ogmem migration` | 维护窗口内启动离线记忆导入导出页面与 API | `ogmem migration --config ./ogmem.yaml --workspace /var/lib/ogmem-mig --maintenance-confirmed` |
+
+### 1.2 标准生产 Compose 生命周期（`deploy/compose/deploy.sh`）
+
+在包含 `compose.yaml` 的部署目录执行（详情见 [Compose 部署指南](../../deploy/compose/README_zh.md)）：
 
 ```bash
-# 确认数据库可用
-gsql -U <user> -W <password> -d <dbname> -p <port> -r
-# 执行 \q 退出
+bash deploy/compose/deploy.sh status   # 检查容器健康与端口
+bash deploy/compose/deploy.sh logs     # 查看实例日志
+bash deploy/compose/deploy.sh stop     # 停止容器（保留宿主机数据）
+bash deploy/compose/deploy.sh start    # 启动或在修改 .env/YAML 后重建容器
+bash deploy/compose/deploy.sh down     # 移除容器和网络（保留宿主机数据）
 ```
 
-> 表 `vector_index` 会在 oGMemory 首次启动时自动创建，无需手动建表。
+> **运维注意**：
+> - 修改 `.env` 或挂载 YAML 后必须执行 `deploy.sh start`（或 `docker compose up -d`）以重建容器；`docker restart` 不会更新容器环境变量。
+> - `deploy.sh` 通过目录文件锁（`.ogmemory-deploy.lock`）与 Docker 项目互斥锁（`ogmemory-deploy-guard-<project>`）避免并发变更；异常断电遗留锁时，须先确认无在途部署再按确切容器 ID 清理。
 
-### 2.2 LLM API Key
+### 1.3 SQL 后端多 Worker 生产启动
 
-需要一个兼容 OpenAI 接口的 LLM 服务（如 DashScope / 智谱 / DeepSeek 等）。
-
-### 2.3 Docker 环境
+当 `storage.backend: sql` 且需要更高并发吞吐时，可直接使用 Gunicorn 多 Worker 启动（`server.gunicorn_config` 会在每个 Worker 启动时触发 `post_worker_init` 恢复持久化任务）：
 
 ```bash
-docker --version   # 确认 Docker 已安装
+export OGMEM_CONFIG=/etc/ogmemory/ogmem.yaml
+gunicorn -c python:server.gunicorn_config -w 2 --threads 16 --timeout 900 -b 0.0.0.0:8090 server.app:app
 ```
 
-### 2.4 镜像准备
-
-| 镜像 | 获取方式 |
-|------|---------|
-| `alpine/openclaw:latest` | `docker load < opencl.tar`（用于构建 ogmem-openclaw） |
-| `ogmem-server:<tag>` | 本地构建（见第 3 节） |
-| `ogmem-openclaw:<tag>` | 本地构建（见第 3 节） |
+> 若在 `storage.backend: agfs` 下开启了 `skills.sedimentation.enabled: true`，必须保持单进程（`-w 1` / `service.workers: 1`）。
 
 ---
 
-## 3. 构建镜像
+## 2. 健康检查、可观测性与 AGFS CacheFS
 
-### 3.1 源码目录结构
-
-```
-oGMemory/
-├── config/                           # 统一配置模板目录
-│   ├── ogmem.reference.yaml          # 统一参考模板（所有模式）
-│   ├── deploy.env.reference          # Docker 部署环境变量模板
-│   ├── agfs/config.reference.yaml    # AGFS 配置参考
-│   └── openclaw/ogmem.template.json  # OpenClaw 配置模板
-├── docker/
-│   ├── Dockerfile.standalone         # ogmem-server 镜像 Dockerfile
-│   ├── Dockerfile.openclaw           # ogmem-openclaw 镜像 Dockerfile
-│   ├── entrypoint-standalone.sh      # ogmem-server 容器入口脚本
-│   └── entrypoint-openclaw.sh        # ogmem-openclaw 容器入口脚本
-├── server/                          # HTTP API 服务
-├── core/                            # 数据模型
-├── retrieval/                       # 检索链路
-├── extraction/                      # 记忆提取
-├── commit/                          # 写入链路
-├── index/                           # 索引服务
-├── providers/                       # 外部服务适配
-├── fs/                              # AGFS 适配
-├── scripts/                         # 运维脚本
-├── agfs/                            # AGFS 二进制
-└── plugins/openclaw/  # OpenClaw 插件（内置到 ogmem-openclaw 镜像）
-    ├── index.js                     # 插件入口（HTTP 模式）
-    ├── openclaw.plugin.json
-    └── package.json
-```
-
-### 3.2 构建 oGMemory 镜像
+### 2.1 健康检查端点
 
 ```bash
-cd /path/to/oGMemory
+# HTTP 主服务健康检查（健康返回 HTTP 200，异常或降级返回 HTTP 503）
+curl -i http://127.0.0.1:8090/api/v1/health
 
-# 构建 ogmem-server
-docker build --network host -f docker/Dockerfile.standalone -t ogmem-server:v3 .
+# 独立 HTTP AGFS 健康检查（如启用 AGFS）
+curl -fsS http://127.0.0.1:1833/api/v1/health
 ```
 
-### 3.3 构建 OpenClaw + 插件镜像
+`/api/v1/health` 返回的关键排查字段：
+- `status`：`ok`（HTTP `200`）或 `degraded`/错误（HTTP `503`）。
+- `storage_backend`、`sql`/`sql_dialect`（校验 `SELECT 1`）或 `agfs`/`agfs_transport`（校验根目录可读）。
+- `lexical_provider`、`lexical`、`lexical_backfill`：若历史倒排回填存在排队、运行中、冷却失败或错误，`status` 会降级为 `degraded` 并返回 `503`。
+- `vector_db`：使用 Milvus 时会执行实时有超时探测，断连或权限失效立即返回 `503`。
+- `llm`：当前配置的模型名称。
+- `skill_sedimentation`（启用时）：后台线程存活状态与待处理租户积压（`scheduler_backlog`）。
+
+### 2.2 运营统计与会话管理端点
+
+| 端点 | 方法 | 用途 | 示例 |
+| --- | --- | --- | --- |
+| `/api/v1/token_stats` | `GET` / `POST` | 查询累计 LLM 与 Embedding Token 消耗；`POST {"reset": true}` 返回当前快照并清零计数器 | `curl -fsS http://127.0.0.1:8090/api/v1/token_stats` |
+| `/api/v1/stats/tool-usage` | `GET` | 查询内部工具调用聚合统计（兼容旧别名 `/stats/tool-usage`） | `curl -fsS http://127.0.0.1:8090/api/v1/stats/tool-usage` |
+| `/api/v1/session_working_set` | `GET` / `POST` | 查看按最近访问时间排序的活跃会话工作集 | `curl -fsS http://127.0.0.1:8090/api/v1/session_working_set` |
+| `/api/v1/evict_idle_sessions` | `POST` | 按 `maxIdleSeconds` 主动淘汰空闲会话，释放内存 | `curl -fsS -X POST -H 'Content-Type: application/json' -d '{"maxIdleSeconds": 3600}' http://127.0.0.1:8090/api/v1/evict_idle_sessions` |
+
+> **超时预算提醒**：`POST /api/v1/prepare_compaction` 当前在 HTTP Worker 内同步执行本轮增量抽取。大上下文或慢模型会占用请求线程，生产环境应确保 Gunicorn `--timeout`（默认 `900s`）与上游反代超时足够，并优先让 OpenClaw 启用两阶段 compact。
+
+### 2.3 Memory Viewer 与 memoryBot 前台
+
+管理界面由同一 `:8090` HTTP 服务提供（详见 [Memory Viewer 使用指南](../features.md#memory-viewer-使用指南)）：
+- 记忆浏览、语义检索、监控面板与任务重试：`http://<host>:8090/memory-viewer/`
+- memoryBot 交互前台：`http://<host>:8090/memory-viewer/#bot` 或 `http://<host>:8090/bot`
+
+当服务仅监听 `127.0.0.1` 时，推荐通过 SSH 隧道安全访问：
 
 ```bash
-# 确保 alpine/openclaw:latest 已加载
-docker images | grep alpine/openclaw
-# 如果没有：docker load < /path/to/opencl.tar && docker tag <image-id> alpine/openclaw:latest
-
-# 构建 ogmem-openclaw
-docker build --network host -f docker/Dockerfile.openclaw -t ogmem-openclaw:v2 .
+ssh -N -L 18090:127.0.0.1:8090 <user>@<server-ip>
+# 本地浏览器打开 http://127.0.0.1:18090/memory-viewer/
 ```
 
-### 3.4 验证镜像
+### 2.4 AGFS CacheFS 监控与快速回滚
+
+AGFS CacheFS 默认关闭，适用于单 AGFS 实例独占写入的 LocalFS、S3FS 或 SQLite 版 SQLFS，后端支持 Redis（跨主机须使用 `rediss://`）或可信 C `DynamicProvider`。详细配置与使用见 [特性使用指南（CacheFS）](../features.md) 与 [系统设计文档](../architecture/README_zh.md)。
+
+**实时状态监控**：
 
 ```bash
-docker images | grep -E "ogmem|openclaw"
-# 预期看到：
-# ogmem-openclaw    v2      ...   ~2.3GB
-# ogmem-server      v3      ...   ~308MB
-# alpine/openclaw   latest  ...   ~2.3GB（base 镜像，保留不删）
+curl -fsS http://127.0.0.1:1833/api/v1/cachefs/stats
 ```
+
+返回按挂载路径分组的计数器：
+- `Hits` / `Misses` / `Fills` / `Coalesced`：常规小文件完整读取命中、回源填充与并发回源合并次数。
+- `Bypasses`：锁文件、lease/claim、暂存/工作态及范围读取等自动绕过缓存的次数（正常现象）。
+- `Failures` / `Epochs`：缓存后端故障次数与命名空间代次切换次数。Redis 不可用时 CacheFS 自动 fail-open 回源并每秒执行有界探测，恢复后自动递增 epoch 切回缓存，**无需对 Redis 执行 `FLUSHDB`**。
+
+**零数据风险回滚**：
+1. 将传入 `agfs-server -c` 的配置文件中 `cachefs.enabled` 改回 `false`。
+2. 重启 `agfs-server`。底层持久化存储格式完全不变，也不会清空共享 Redis。
 
 ---
 
-## 4. 完整部署流程（Quick Start）
+## 3. 安全加固
 
-### Step 1：确认 openGauss 可用
+### 3.1 RBAC 密钥生命周期与审计
 
-```bash
-gsql -U <user> -W '<password>' -d <dbname> -p <port> -r
-# 执行 \q 退出
+开启 `auth.role_control_enabled: true` 后（初始化步骤见 [部署与运维总览](README_zh.md#5-多租户-rbac-5-步初始化流程)）：
+- **最小权限分发**：`root_api_key` 仅保留给平台运维（建租户与离线迁移）；日常租户管理使用账户 Admin Key，终端应用与用户仅使用专属 User Key。
+- **常用管理接口**（携带 `X-API-Key`，涉及密钥的接口均返回 `Cache-Control: no-store`）：
+
+| 操作 | 方法与路径 | 说明 |
+| --- | --- | --- |
+| 轮换用户密钥 | `POST /api/v1/admin/accounts/<account_id>/users/<user_id>/key` | 立即签发新密钥并使旧密钥失效，记入审计日志 |
+| 查看成员密钥 | `POST /api/v1/admin/accounts/<account_id>/users/<user_id>/key/reveal` | 管理员找回活跃密钥，操作写入审计日志 |
+| 调整用户角色 | `PATCH /api/v1/admin/accounts/<account_id>/users/<user_id>/role` | 请求体 `{"role": "admin"\|"user"}`，保留至少一名管理员 |
+| 查询角色清单 | `GET /api/v1/admin/accounts/<account_id>/roles` | 巡检租户内所有用户的权限级别 |
+| 查询审计日志 | `GET /api/v1/admin/accounts/<account_id>/audit-logs` | 查看账户、用户、密钥轮换/查看、Agent 变更的完整审计记录（单条查 `/audit-logs/<log_id>`） |
+
+- **外部密钥库集成**：生产环境建议使用 `llm.api_key_command` 与 `embedding.api_key_command`（须为代码内置白名单允许的绝对路径 CLI，如 1Password `op`），避免在 YAML 中落盘明文模型密钥；所有 `.env`、`secrets.env` 与 YAML 文件统一设为 `chmod 600`。
+
+### 3.2 IP 白名单与 TLS 反向代理
+
+在 `ogmem.yaml`（或环境变量 `OG_HTTP_IP_ALLOWLIST` / `OG_HTTP_IP_ALLOWLIST_TRUST_PROXY` / `OG_HTTP_TRUSTED_PROXIES`）配置来源限制：
+
+```yaml
+service:
+  http_ip_allowlist:
+    - "127.0.0.1"
+    - "10.0.0.0/8"
+  http_ip_allowlist_trust_proxy: true
+  http_trusted_proxies:
+    - "127.0.0.1"
 ```
 
-### Step 2：准备数据目录
+仅当直连 `REMOTE_ADDR` 命中 `http_trusted_proxies` 时，服务端才采信 `X-Forwarded-For` / `X-Real-IP`。
 
-```bash
-# AGFS 文件存储目录
-mkdir -p /path/to/agfs-data
-chmod 777 /path/to/agfs-data
+Nginx TLS 反向代理参考片段：
 
-# OpenClaw 状态持久化目录（可选，用于保存对话历史）
-mkdir -p /path/to/openclaw-home
-chmod 777 /path/to/openclaw-home
+```nginx
+server {
+    listen 443 ssl http2;
+    server_name ogmem.example.com;
+
+    ssl_certificate     /etc/nginx/certs/fullchain.pem;
+    ssl_certificate_key /etc/nginx/certs/privkey.pem;
+
+    location / {
+        proxy_pass http://127.0.0.1:8090;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_read_timeout 900s;
+        proxy_buffering off;   # 保障 SSE 与 memoryBot 事件流实时推送
+    }
+}
 ```
 
-### Step 3：启动 oGMemory
+### 3.3 MCP 与主机最小权限加固
 
-```bash
-docker run -d \
-  --name ogmem-server \
-  --network host \
-  -v /path/to/agfs-data:/data/agfs \
-  -e OGMEM_API_KEY="<your-api-key>" \
-  -e OGMEM_BASE_URL="https://dashscope.aliyuncs.com/compatible-mode/v1" \
-  -e OGMEM_EMBEDDING_MODEL="text-embedding-v2" \
-  -e OGMEM_LLM_MODEL="glm-5" \
-  -e "OPENGAUSS_CONNECTION_STRING=host=127.0.0.1 port=8799 dbname=postgres user=<user> password=<password>" \
-  ogmem-server:v3
-```
-
-等待 10 秒后验证：
-
-```bash
-curl http://127.0.0.1:8090/api/v1/health
-# 预期：{"status":"ok", "agfs":true, "llm":"glm-5", ...}
-```
-
-### Step 4：启动 OpenClaw
-
-```bash
-docker run -d \
-  --name openclaw \
-  --network host \
-  -v /path/to/openclaw-home:/home/node/.openclaw \
-  -e LLM_API_KEY="<your-api-key>" \
-  -e LLM_PROVIDER="dashscope" \
-  -e LLM_MODEL="glm-5" \
-  -e LLM_BASE_URL="https://dashscope.aliyuncs.com/compatible-mode/v1" \
-  -e OGMEM_URL="http://127.0.0.1:8090" \
-  -e GATEWAY_PORT="18789" \
-  ogmem-openclaw:v2
-```
-
-> **注意**：如果 18789 端口被占用，通过 `GATEWAY_PORT` 环境变量指定其他端口。
-
-等待 15 秒后验证：
-
-```bash
-# 确认启动成功
-docker logs openclaw 2>&1 | grep -E "listening|og-memory"
-# 预期看到：
-# [gateway] [og-memory] mode=http url=http://127.0.0.1:8090
-# [gateway] listening on ws://127.0.0.1:18789 ...
-```
-
-### Step 5：测试 HTTP API
-
-```bash
-curl -s -X POST http://127.0.0.1:18789/v1/responses \
-  -H "Content-Type: application/json" \
-  -d '{"model":"openclaw","input":"你好，今天天气怎么样？"}'
-```
-
-### Step 6：验证 oGMemory 工作
-
-```bash
-# 检查 oG-Memory 是否被调用
-docker logs ogmem-server 2>&1 | grep -E "compose|assemble"
-# 预期：首次 compose 可能返回 0 hits，后续多轮对话会逐步积累
-
-# 检查 OpenClaw 插件连接状态
-docker logs openclaw 2>&1 | grep "og-memory"
-# 预期：[plugins] [og-memory] mode=http url=http://127.0.0.1:8090
-```
-
-### Step 7：通过前端访问（可选）
-
-浏览器打开：`http://<server-ip>:<GATEWAY_PORT>`
-
-> 使用 `--auth none` 模式，无需配对 Token，直接进入对话界面。
+- **MCP Host 与工具集限制**：始终在 `mcp.allowed_hosts`（`OGMEM_MCP_ALLOWED_HOSTS`）显式声明允许的域名/IP，并按需配置 `mcp.allowed_origins`；遵循最小权限默认保持 `mcp.default_toolset: read-only`、`mcp.enable_delete_tools: false` 与 `mcp.max_sse_connections: 64`。使用 SSE 传输时，必须启用 `OG_ROLE_CONTROL_ENABLED=true` 并配置 `OG_ROOT_API_KEY` 或 `OG_ADMIN_API_KEYS`。
+- **非 root 与隔离端口**：容器保持 `USER ogmem` / `node` 运行，宿主机卷目录使用 `chown` 赋权容器 UID 及 `chmod 750`；通过云安全组或宿主机防火墙严格封禁外部对 AGFS（`:1833`）、数据库（`:5432`/`:15432`）与 Milvus（`:19530`）端口的访问。
 
 ---
 
-## 5. 环境变量参考
+## 4. 备份与恢复
 
-### 5.1 ogmem-server 环境变量
+### 4.1 SQL 数据库备份与恢复
 
-#### 必填参数
-
-| 变量 | 说明 | 示例 |
-|------|------|------|
-| `OGMEM_API_KEY` | LLM/Embedding 服务的 API Key | `sk-xxxxxxxxxxxx` |
-| `OPENGAUSS_CONNECTION_STRING` | openGauss 连接串（libpq 格式） | `host=127.0.0.1 port=8799 dbname=postgres user=xxx password=xxx` |
-
-#### 可选参数（有默认值）
-
-| 变量 | 默认值 | 说明 |
-|------|--------|------|
-| `OGMEM_BASE_URL` | `https://dashscope.aliyuncs.com/compatible-mode/v1` | LLM API 地址 |
-| `OGMEM_EMBEDDING_MODEL` | `text-embedding-v2` | Embedding 模型名 |
-| `OGMEM_LLM_MODEL` | （无默认） | LLM 模型名，用于记忆提取 |
-| `OGMEM_HTTP_PORT` | `8090` | HTTP API 监听端口 |
-| `OGMEM_WORKERS` | `2` | Gunicorn worker 进程数 |
-| `OG_ACCOUNT_ID` | `acct-demo` | 默认租户 ID |
-| `AGFS_BASE_URL` | `http://127.0.0.1:1833` | AGFS 内部地址（一般不改） |
-| `VECTOR_DB_TYPE` | `opengauss` | 向量数据库类型 |
-| `INDEX_INTERVAL` | `15` | IndexService 轮询间隔（秒） |
-
-#### 数据卷
-
-| 宿主机路径 | 容器路径 | 用途 |
-|-----------|---------|------|
-| `/path/to/agfs-data` | `/data/agfs` | AGFS 文件存储（记忆 .md 文件） |
-
-> 此目录需确保容器内用户有写权限。首次使用时执行 `chmod 777 /path/to/agfs-data`。
-
-### 5.2 ogmem-openclaw 环境变量
-
-#### 必填参数
-
-| 变量 | 说明 | 示例 |
-|------|------|------|
-| `LLM_API_KEY` | LLM 服务的 API Key | `sk-xxxxxxxxxxxx` |
-| `OGMEM_URL` | oGMemory HTTP API 地址 | `http://127.0.0.1:8090` |
-
-#### 可选参数（有默认值）
-
-| 变量 | 默认值 | 说明 |
-|------|--------|------|
-| `LLM_PROVIDER` | `dashscope` | LLM 提供商名称 |
-| `LLM_MODEL` | `glm-5` | LLM 模型名 |
-| `LLM_BASE_URL` | `https://dashscope.aliyuncs.com/compatible-mode/v1` | LLM API 地址 |
-| `GATEWAY_PORT` | `18789` | OpenClaw Gateway 监听端口 |
-
-#### 数据卷
-
-| 宿主机路径 | 容器路径 | 用途 |
-|-----------|---------|------|
-| `/path/to/openclaw-home` | `/home/node/.openclaw` | OpenClaw 配置和状态持久化（对话历史等） |
-
-> 如果不挂载此目录，容器会自动生成配置，但容器重启后对话历史丢失。
-
----
-
-## 6. ogmem-openclaw 镜像原理
-
-### 6.1 Dockerfile.openclaw 做了什么
-
-```dockerfile
-FROM alpine/openclaw:latest
-
-# 将 oGMemory 插件内置到镜像中（无需运行时挂载）
-COPY plugins/openclaw/ /app/extensions/og-memory-context-engine/
-
-# 内置默认 openclaw.json 模板（含占位符，entrypoint 运行时注入真实值）
-COPY config/openclaw/ogmem.template.json /opt/defaults/openclaw.json
-
-# 自定义 entrypoint：生成配置 → 启动 Gateway
-COPY docker/entrypoint-openclaw.sh /opt/entrypoint-openclaw.sh
-```
-
-### 6.2 entrypoint-openclaw.sh 逻辑
-
-启动时自动完成以下步骤：
-
-1. **检查配置文件**：如果 `/home/node/.openclaw/openclaw.json` 不存在，从模板生成
-2. **注入环境变量**：将 `LLM_API_KEY`、`LLM_MODEL`、`OGMEM_URL`、`GATEWAY_PORT` 等替换进模板
-3. **启动 Gateway**：`exec node /app/openclaw.mjs gateway --allow-unconfigured --auth none`
-
-> `--auth none` 使 HTTP API 和前端无需配对即可直接使用，适合自动化部署。
-
-### 6.3 通信链路
-
-```
-用户发送消息
-      │
-      ▼
-OpenClaw Gateway (Node.js)
-      │
-      ▼
-og-memory-context-engine 插件 (index.js)
-      │
-      ├─── prefetch (可选，对话前) ──► POST http://ogmem:8090/api/v1/prefetch
-      │     ↳ 预取候选记忆并暂存到会话 TopicBuffer
-      │
-      ├─── compose (对话前) ──► POST http://ogmem:8090/api/v1/compose
-      │     ↳ 返回分层 system messages（Profile / Archive / Session State / Working Set）
-      │
-      ├─── LLM 生成回复 ◄──── 注入记忆上下文
-      │
-      ├─── afterTurn (对话后) ──► POST http://ogmem:8090/api/v1/after_turn
-      │     ↳ 从对话中提取新记忆，写入存储 + openGauss
-      │
-      └─── compact (上下文接近上限) ──► prepare_compaction → compact
-            ↳ 先增量抽取并发放 prepareToken，再同步提交/归档并返回压缩摘要
-```
-
----
-
-## 7. oGMemory HTTP API
-
-| 端点 | 方法 | 说明 | 调用时机 |
-|------|------|------|---------|
-| `/api/v1/health` | GET | 健康检查 | 运维监控 |
-| `/api/v1/compose` | POST | 检索并组装分层上下文 | 每轮对话前 |
-| `/api/v1/prefetch` | POST | 预取候选记忆并暂存到会话 TopicBuffer | compose 前，可选 |
-| `/api/v1/after_turn` | POST | 提取并写入新记忆 | 每轮对话后 |
-| `/api/v1/ingest` | POST | 单条消息注入 | OpenClaw 消息处理 |
-| `/api/v1/prepare_compaction` | POST | compact 前增量抽取，返回一次性 `prepareToken` | compact 前 |
-| `/api/v1/compact` | POST | 同步提交/归档并返回压缩上下文 | OpenClaw 触发 |
-| `/api/v1/dispose` | POST | 清理会话资源 | 会话结束 |
-| `/api/v1/session_working_set` | GET/POST | 查看活跃会话工作集 | 运维排查 |
-| `/api/v1/evict_idle_sessions` | POST | 按 `maxIdleSeconds` 淘汰空闲会话 | 运维维护 |
-
-> 运维注意：`prepare_compaction` 当前会在 HTTP worker 内同步执行增量抽取。大上下文或慢 LLM 会阻塞该请求；生产部署应设置合理的网关超时和 worker 数量，并通过两阶段 compact 避免最终 compact 阶段重复抽取。
-
-**compose 请求示例：**
+**openGauss**：
 
 ```bash
-curl -X POST http://127.0.0.1:8090/api/v1/compose \
-  -H "Content-Type: application/json" \
-  -d '{
-    "messages": [{"role": "user", "content": "周末想跟男朋友出去玩"}],
-    "prompt": "周末想跟男朋友出去玩",
-    "sessionId": "test-session",
-    "accountId": "acct-demo",
-    "userId": "u-alice"
-  }'
+# 逻辑备份（custom 格式）
+gs_dump -U gaussdb -h 127.0.0.1 -p 15432 -F c -f "ogmemory_$(date +%F).dump" ogmemory
+
+# 恢复到预先创建的 PG 兼容空库
+gsql -U gaussdb -h 127.0.0.1 -p 15432 -d postgres \
+  -c "CREATE DATABASE ogmemory_restore TEMPLATE template0 ENCODING 'UTF8' DBCOMPATIBILITY 'PG';"
+gs_restore -U gaussdb -h 127.0.0.1 -p 15432 -d ogmemory_restore "ogmemory_$(date +%F).dump"
 ```
 
----
-
-## 8. 常用运维命令
+**PostgreSQL**：
 
 ```bash
-# 查看所有相关容器
-docker ps | grep -E "ogmem|openclaw"
-
-# 查看 oGMemory 日志（实时跟踪）
-docker logs -f ogmem-server
-
-# 查看 OpenClaw 日志
-docker logs -f openclaw
-
-# 重启（不丢失数据）
-docker restart ogmem-server
-docker restart openclaw
-
-# 停止并删除容器（镜像和数据不受影响）
-docker stop ogmem-server openclaw
-docker rm ogmem-server openclaw
-
-# 查看 AGFS 存储的记忆文件
-ls /path/to/agfs-data/plugin/accounts/
-
-# 查看 openGauss 中的向量索引数据
-gsql -U <user> -W '<password>' -d <dbname> -p <port> -c "SELECT count(*) FROM vector_index;"
+pg_dump -Fc -U ogmem -h 127.0.0.1 -p 5432 -d ogmemory -f "ogmemory_$(date +%F).dump"
+pg_restore -U ogmem -h 127.0.0.1 -p 5432 -d ogmemory_restore "ogmemory_$(date +%F).dump"
 ```
 
----
+### 4.2 AGFS 一致性快照
 
-## 9. 故障排查
+当采用 AGFS 保存记忆正文时，**切勿只备份数据库而不备份 AGFS 目录**，否则正文与向量/控制面索引会失步：
 
-| 问题 | 检查方法 | 解决方案 |
-|------|---------|---------|
-| oGMemory health 返回异常 | `docker logs ogmem-server` | 检查 openGauss 连接串和 AGFS 启动日志 |
-| OpenClaw 日志无 `[og-memory]` | `docker logs openclaw \| grep plugin` | 确认镜像版本正确（应为 `ogmem-openclaw`，不是原生 `alpine/openclaw`） |
-| compose 返回 0 hits | `docker logs ogmem-server \| grep -E "compose\|assemble"` | 正常现象（首次使用无历史记忆），多轮对话后会积累 |
-| `permission denied` 写入失败 | `docker logs ogmem-server \| grep permission` | `chmod 777 /path/to/agfs-data` |
-| 端口被占用 | `ss -tlnp \| grep <port>` | 通过 `GATEWAY_PORT` 环境变量指定其他端口 |
-| `OPENGAUSS_CONNECTION_STRING is required` | 检查 `docker run` 参数 | 确保 `-e` 参数中包含此连接串 |
-| `Network is unreachable` (LLM) | `curl https://dashscope.aliyuncs.com` | 确认 `OGMEM_BASE_URL` 正确且网络可达 |
-| LLM 返回 `Arrearage` | 检查 API Key 余额 | 阿里云账户欠费，请充值或更换 Key |
-| `Config invalid` 启动失败 | `docker logs openclaw` | 检查错误提示的 JSON 字段，或删除 openclaw-home 让容器重新生成配置 |
+1. 停止业务写入与索引进程（Compose 实例执行 `bash deploy/compose/deploy.sh stop`）。
+2. 在同一时间点打包 AGFS 数据目录（如 `data/<project>/agfs`）、openGauss 备份、私有 `secrets.env` 与 `ogmemory.yaml`。
+3. 恢复完成后再执行 `start` 启动服务。
 
----
+### 4.3 memoryBot 共享文件 SHA-256 备份清单
 
-## 10. 实际部署示例
-
-以下是在当前服务器上已验证通过的完整命令：
+使用 `ogmem bot backup` 为数据库记录与 AGFS/S3 共享文件建立同一时间点的完整性校验（详见 [memoryBot 长期记忆助手](../features.md#memorybot-长期记忆助手)）：
 
 ```bash
-# === 前提：openGauss 已在 127.0.0.1:8799 运行 ===
+# 1. 停止写入并停止 ogmem bot worker，等待在途任务落盘
+# 2. 按租户导出备份清单（自动记录文件大小与 SHA-256 摘要并施加保留保护）
+ogmem bot backup export \
+  -c /etc/ogmemory/ogmem.yaml \
+  --account-id acct-acme \
+  --backup-id bkp-001 \
+  --retain-days 90 \
+  --manifest /srv/backups/acct-acme-files.json
 
-# 1. 准备目录
-mkdir -p /data1/your_username/ogmem/fresh-deploy/agfs-data
-mkdir -p /data1/your_username/ogmem/fresh-deploy/openclaw-home
-chmod 777 /data1/your_username/ogmem/fresh-deploy/agfs-data
-chmod 777 /data1/your_username/ogmem/fresh-deploy/openclaw-home
+# 3. 同步完成 openGauss/PostgreSQL 数据库备份与 AGFS 共享卷/对象存储快照
 
-# 2. 启动 oGMemory
-docker run -d \
-  --name ogmem-server \
-  --network host \
-  -v /data1/your_username/ogmem/fresh-deploy/agfs-data:/data/agfs \
-  -e OGMEM_API_KEY="your-api-key" \
-  -e OGMEM_BASE_URL="https://dashscope.aliyuncs.com/compatible-mode/v1" \
-  -e OGMEM_EMBEDDING_MODEL="text-embedding-v2" \
-  -e OGMEM_LLM_MODEL="glm-5" \
-  -e "OPENGAUSS_CONNECTION_STRING=host=127.0.0.1 port=8799 dbname=postgres user=your_username password=Huawei@123" \
-  ogmem-server:v3
+# 4. 恢复到目标环境后，在启动 bot worker 前校验清单（确认输出 verified=true）
+ogmem bot backup verify \
+  -c /etc/ogmemory/restored.yaml \
+  --manifest /srv/backups/acct-acme-files.json
 
-# 3. 等待 oGMemory 就绪
-sleep 12
-curl http://127.0.0.1:8090/api/v1/health
-
-# 4. 启动 OpenClaw（端口 18800，避开被占用的 18789）
-docker run -d \
-  --name openclaw \
-  --network host \
-  -v /data1/your_username/ogmem/fresh-deploy/openclaw-home:/home/node/.openclaw \
-  -e LLM_API_KEY="your-api-key" \
-  -e LLM_PROVIDER="dashscope" \
-  -e LLM_MODEL="glm-5" \
-  -e LLM_BASE_URL="https://dashscope.aliyuncs.com/compatible-mode/v1" \
-  -e OGMEM_URL="http://127.0.0.1:8090" \
-  -e GATEWAY_PORT="18800" \
-  ogmem-openclaw:v2
-
-# 5. 等待 OpenClaw 就绪
-sleep 20
-docker logs openclaw 2>&1 | grep -E "listening|og-memory"
-
-# 6. 测试
-curl -s -X POST http://127.0.0.1:18800/v1/responses \
-  -H "Content-Type: application/json" \
-  -d '{"model":"openclaw","input":"你好"}'
+# 5. 备份保留期满后，解除清单对应的文件保护
+ogmem bot backup release \
+  -c /etc/ogmemory/ogmem.yaml \
+  --manifest /srv/backups/acct-acme-files.json
 ```
+
+### 4.4 跨机器或跨存储后端迁移
+
+需在不同主机之间迁移，或在 AGFS 与 SQL 之间转换存储后端、更换 Embedding 模型时，请使用维护窗口离线迁移工具，见 [记忆导入导出操作说明](memory-migration.md)。
+
+---
+
+## 5. 版本升级与向量索引维护
+
+### 5.1 `standalone-no-agfs` 与 `standalone-agfs` 升级兼容
+
+自 Standalone 默认镜像移除 Go/AGFS 阶段后（详见 [Standalone 升级与向量回填说明](../../deploy/README.standalone-upgrade.md)）：
+
+- **已有 SQL 部署**：直接使用默认目标 `standalone-no-agfs` 升级，无需改动存储配置。
+- **已有 AGFS 部署**：
+  1. 停止写入，备份原 YAML、环境变量与宿主机 `/data/agfs` 目录。
+  2. 构建时**必须显式指定 `--target standalone-agfs`**（`deploy/docker-compose.yml` 用户在 `deploy/.env` 中设置 `OGMEM_BUILD_TARGET=standalone-agfs`）。
+  3. 保持原有 `/data/agfs` 卷挂载与 `agfs.mount_prefix` 不变。
+  4. **切勿为了升级直接把 `storage.backend` 从 `agfs` 改为 `sql`**：这不会迁移数据，会导致旧记忆不可见；转换后端须执行 [离线记忆迁移](memory-migration.md)。
+  5. 升级后检查 `/api/v1/health` 的 `agfs_transport`，读取一条旧记忆并写入一条测试记忆，重启容器后确认两者均持久化可读。
+
+### 5.2 旧向量表一次性回填与去重压缩（`scripts/migrate_vector_index.py`）
+
+向量索引构造函数已不再在启动时扫描并回填历史行（避免百万级数据启动卡顿）。对于早于显式 `account_id`/`owner_space`/`node_uri`/`node_id` 列的历史表，请在维护窗口执行一次性回填脚本（全量操作可能持锁并产生较多 WAL，切勿在业务高峰运行）：
+
+```bash
+# 1. 停止写入并备份向量数据库
+# 2. 通过环境变量传入 DSN（不要把密码写在命令行参数中）
+export VECTOR_DB_DSN='host=127.0.0.1 port=15432 dbname=ogmemory user=gaussdb password=CHANGE_ME'
+
+# 3. 一次性历史列回填（成功后写入 ogmem_vector_migrations；重复运行幂等跳过）
+python3 scripts/migrate_vector_index.py \
+  --table vector_index \
+  --dimension 1536 \
+  --dialect opengauss
+
+# 4. 可选：清理 metadata JSONB 中残留的重复向量副本，回收存储空间
+python3 scripts/migrate_vector_index.py \
+  --table vector_index \
+  --dimension 1536 \
+  --dialect opengauss \
+  --trim-duplicate-embeddings
+```
+
+> 在容器内执行时，脚本路径为 `/opt/ogmem/scripts/migrate_vector_index.py`。
+
+### 5.3 更换 Embedding 模型或维度
+
+已有实例**禁止直接原地更改** `embedding.model` 或 `vector_db.dimension`（会导致向量空间失真或维度写入报错）。正确做法是新建目标实例并通过 [记忆导入导出操作说明](memory-migration.md) 在目标端按新模型重新生成向量索引。
+
+---
+
+## 6. HTTP 状态码与运行故障排查矩阵
+
+| 状态码 / 现象 | 常见原因 | 排查与解决方法 |
+| --- | --- | --- |
+| **HTTP `400`** | 请求体非 JSON 对象、参数校验失败或 Embedding 维度与表不一致 | 核对请求字段与 `vector_db.dimension`，检查模型实际输出维度 |
+| **HTTP `401`** | 开启 RBAC 后缺少或错误传入 `X-API-Key` / `Authorization: Bearer` | 确认携带对应用户/管理员的 oGMemory API Key（非模型 API Key） |
+| **HTTP `403`** | 跨租户访问、来源 IP 未命中 `http_ip_allowlist`、写/删工具关闭或非 Agent 所有者操作 | 检查租户/用户/Agent 归属、审计日志及 `service.http_ip_allowlist` |
+| **HTTP `404`** | URI、会话、技能或工件不存在，或当前身份无可见权限 | 核对 `accountId`/`userId`/`agentId` 作用域与资源路径 |
+| **HTTP `409`** | 同一会话并发写入/压缩（`session_operation_in_progress`，可重试）或乐观锁修订版本冲突 | 遵循客户端退避重试，更新前重新读取最新 `revision` |
+| **HTTP `413`** | 请求体超出 `mcp.max_request_bytes` 或上传大小限制 | 拆分请求或调大对应上传/请求上限 |
+| **HTTP `429`** | `OperatorService` 并发繁忙或上游 LLM/Embedding 限流 | 调低 `OGMEM_EMBED_MAX_CONCURRENCY`（如 `4`）并配置客户端退避重试 |
+| **HTTP `503`** | 1) RBAC 未开启时调用 `/api/v1/admin/*`；2) `knowledge_base.mode: local` 下调用文档接口；3) Milvus 断连或倒排历史回填 `degraded`；4) 身份并发锁忙（`retryable: true`） | 分别检查 `auth.role_control_enabled`、切换 `knowledge_base.mode: external`（RAGFlow）、查看 `/api/v1/health` 详情并恢复依赖 |
+| openGauss 7.0.0-RC2 初始化报错（最低版本要求 RC3） | 在 RC2 上启用了 `retrieval.inverted_index.provider: opengauss_native` | RC2 上设 `provider: none` 与 `hybrid_enabled: false`，或升级至 openGauss 7.0.0-RC3 / 7.0.0 LTS（见 [配置参考](../OGMEMORY_ENV.md#主存储后端storage与-opengauss-版本兼容)） |
+| 端口 `:8091` `Address already in use` | MCP、`server.management_app` 与 `ogmem migration` 默认共用 `8091` | 按 [端口规划表](README_zh.md#4-端口规划与-8091-冲突表) 分配独立端口；迁移前先停止业务服务 |
+| `prepare_compaction` 超时或网关返回 `504` | 大上下文同步抽取耗时长，超过反代或 Gunicorn 超时 | 提高反代 `proxy_read_timeout` 与 `OGMEM_GUNICORN_TIMEOUT`（如 `900s`），增加 Gunicorn 线程数 |
+| 写入成功但跨会话检索不到记忆 | `IndexService` 未运行、Embedding 报错或写入/读取身份不一致 | 检查 `IndexService` 日志与 `/api/v1/health`，核对写入与查询的 `accountId`/`userId`/`agentId` |
+
+---
+
+## 相关文档
+
+- [部署与运维总览](README_zh.md)
+- [Docker 镜像构建与部署指南](docker_deployment_guide.md)
+- [记忆导入导出操作说明](memory-migration.md)
+- [配置参考](../OGMEMORY_ENV.md)
+- [Memory Viewer 使用指南](../features.md#memory-viewer-使用指南)
+- [系统设计文档（含 CacheFS 与离线迁移架构）](../architecture/README_zh.md)
+- [Standalone 升级与向量回填说明](../../deploy/README.standalone-upgrade.md)

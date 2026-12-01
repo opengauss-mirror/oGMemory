@@ -61,7 +61,7 @@ def test_invalid_config(change):
 def test_published_examples_read_the_environment_key(load_config, document):
     root = Path(__file__).resolve().parents[3]
     if document == "guide":
-        text = (root / "docs/reference/decision-models.md").read_text()
+        text = (root / "docs/integrations/backends/decision-models.md").read_text()
         example = re.search(r"```yaml\n(.*?)\n```", text, re.S).group(1)
     else:
         text = (root / "config/ogmem.reference.yaml").read_text()

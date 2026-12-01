@@ -144,7 +144,7 @@ def lease_stack():
         _uri_to_agfs_path=lambda _: "/local/accounts/acme/node/",
         _resource_mutation_lock_path=lambda _: "/local/accounts/acme/.node.resource-mutation-lock",
         _revoke_resource_mutation_sources=Mock(),
-        _mkdir_p=Mock(), _client=SimpleNamespace(rm=Mock()),
+        _mkdir_p=Mock(), _write_resource_mutation_marker=Mock(), _client=SimpleNamespace(rm=Mock()),
         _is_not_found_error=lambda error: "not found" in str(error),
     )
     return backend, fs, SimpleNamespace(account_id="acme")

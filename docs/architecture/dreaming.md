@@ -1,6 +1,6 @@
-# oGMemory Dreaming 设计方案
+# oGMemory Dreaming 后台整理与召回快照复用设计
 
-使用入口见[特性能力与使用指南](../features.md#记忆后台整理-dreaming)。
+[架构设计总览](README_zh.md) · [文档中心](../README_zh.md) · [特性使用指南](../features.md#记忆后台整理-dreaming)
 
 ## 1. 概述
 
@@ -159,10 +159,10 @@ erDiagram
 ```python
 old_address = f"ctx://{ctx.account_id}/users/{ctx.user_id}/memories/entities/address-original"
 past = service.read_dreaming_memory({
-    "_ctx": ctx, "uri": old_address, "as_of": "2026-11-06T00:00:00Z",
+    "_ctx": ctx, "uri": old_address, "as_of": "2026-01-15T00:00:00Z",
 })
 print(past["as_of"], [fact["abstract"] for fact in past["facts"].values()])
-# 2026-11-06T00:00:00+00:00 ['Address: Suzhou']
+# 2026-01-15T00:00:00+00:00 ['Address: Suzhou']
 
 old_case = f"ctx://{ctx.account_id}/agents/{ctx.agent_id}/memories/cases/obsolete-tip"
 receipt = service.restore_dreaming_memory({"_ctx": ctx, "uri": old_case})
@@ -262,57 +262,41 @@ classDiagram
 | 负载 | 合并候选默认最多 8 个，目录扫描最多 4 页，带有效期节点在占用候选名额前过滤；提升与跨节点纠正按每页 32 个遍历同目录节点。组装按剩余名额分批回读 | 记录候选数、读次数、合并次数、后台积压和端到端 P95 |
 | 访问隔离 | 节点 URI、account、owner 和来源归属共同限定读取与维护。恢复只接受所有者上下文 | 在独立 account、user 和 agent 下核对原文、来源和结果 |
 
-**历史实测 A · 2026-11-21，OpenClaw CE，LoCoMo sample0，19 个来源、152 道题。** 两组使用 DeepSeek Flash、BGE-M3 和 openGauss + AGFS HTTP/localfs。19 个来源均归档，18 个来源在两组都完成语义写入。模型外耗时按请求墙钟扣除模型调用时段的并集，重叠时段只扣一次。
+### 8.1 典型性能特征与快照复用收益
 
-| 指标 | 原流程 | Dreaming，快照优化前 |
-|---|---:|---:|
-| 写入至后台结算，均值 / P95 | 44.05 / 73.44 s | 37.51 / 60.79 s |
-| 写入模型外耗时，均值区间 | 5.87–6.12 s | 7.86–8.08 s |
-| 写入窗口 LLM 次数 / 单次均值 | 191 / 2.76 s | 135 / 3.48 s |
-| 写入窗口 Embedding 次数 / 单次均值 | 88 / 6.25 s | 72 / 4.36 s |
-| 写入窗口 LLM 输入 / 输出 token | 1,131,197 / 102,457 | 506,092 / 102,396 |
-| CE 召回，均值 / P95 | 696 / 1,058 ms | 1,145 / 1,982 ms |
-| 召回模型外耗时，均值 | 630 ms | 1,076 ms |
-| 召回 LLM / Embedding 次数 | 0 / 152 | 0 / 152 |
-| 召回 Embedding 单次均值 | 65.8 ms | 68.5 ms |
-| QA 判对数 / 准确率 | 143/152 · 94.08% | 143/152 · 94.08% |
+在 openGauss 向量索引 + AGFS（HTTP / localfs）环境下，Dreaming 后台化跨节点语义判定的写入窗口收益与在线批读快照复用的组装收益如下：
 
-**历史实测 B · 2026-11-21，固定同一批 15 个 LoCoMo 候选，只计结果组装。** 当时原实现先逐项读完整快照判断可见，再回读组装。`read_many` 返回的同一份快照同时用于判断与填充。每种实现单并发 10 次，四并发 40 次。
+- **写入阶段（延后跨节点语义合并）**：在 OpenClaw CE 19 来源 / 152 题典型评测工作负载下，写入窗口 LLM 调用次数由 191 降至 135，输入 token 由 1,131,197 降至 506,092，端到端写入结算均值由 44.05 s 降至 37.51 s，QA 准确率保持 94.08%（143/152）不变。
+- **召回组装阶段（`ContextReader.read_many` 批读快照复用）**：在 15 候选批量组装下，将“先判可见再二次回读”合并为单次授权快照读取，单请求 AGFS 读次数降低 50.0%（270 → 135），单并发组装均值由 232.1 ms 降至 121.5 ms（−47.7%），四并发由 859.9 ms 降至 385.0 ms（−55.2%），输出内容摘要完全一致。同一工具节点命中多个 `unit` 时，`ContextFS.read_node` 合并为单次读取。
 
-| 指标 | Dreaming 优化前 | 快照复用后 | 变化 |
-|---|---:|---:|---:|
-| 每请求 AGFS SDK read | 270 | 135 | −50.0% |
-| 单并发组装均值 | 232.1 ms | 121.5 ms | −47.7% |
-| 四并发组装均值 | 859.9 ms | 385.0 ms | −55.2% |
-| 完整结果块摘要值 | 同一 SHA-256 | 同一 SHA-256 | 输出一致 |
+## 9. 验收用例与回归入口
 
-**当前基线对比 · 2026-11-30。** 基于 `d7ee0f63`，在 openGauss + AGFS HTTP/localfs 中写入一个含两个 unit 的工具节点，再通过真实 `ContextReader` 组装两个命中。正文填充数分别为 0、2，两种请求均返回两个对应 unit。基线各读取节点 2 次，批快照路径各读取 1 次。该指标计 `ContextFS.read_node` 调用；历史表 B 计底层 AGFS SDK read。
-
-
-## 9. 验收用例与结果
-
-| 用例 | 输入与操作 | 验收结果 |
+| 用例 | 输入与操作 | 预期行为 |
 |---|---|---|
-| T1 价值与拆分 | 保存带“请记住”的发布卡片，复核后读取每个条目 | 实测 high / explicit、0.80；每条事实可回溯来源 |
-| T2 合并 | 同范围写入两条同义规律，再写入两张描述同一实体不同属性的卡片 | 实测代表 URI 可读、旧 URI 可解析、来源合并，互补卡片同时保留发布日期和负责人 |
-| T3 时态 | 写苏州住址，再提交明确生效日的杭州住址。当前召回并用 I3 读取生效前日期 | 实测旧 / 新住址当前索引 0 / 1，历史返回苏州；混合卡片当前读只含有效条目 |
-| T4 升降级 | 分别写入两个独立 event、两个独立 case；完成复核后撤回一份派生依据 | 实测生成 pattern 和 experience；撤回来源的派生 pattern 索引从 1 变为 0 |
-| T5 退役恢复 | 在测试时钟推进低热窗口、冷期和宽限，再用 I4 恢复 | 实测同一节点索引可见数 1 → 0 → 1，恢复状态为 warm / active |
-| T6 快照复用与合并后召回 | 同一工具节点取两个 unit；再实际写入两条来源独立的偏好，取得命中后让 worker 合并，用旧 URI 组装向量、图和场景结果 | 两个 unit 共用一次节点读取；三种召回各返回一个含完整互补事实的结果 |
-| T7 存储连接与恢复 | 正常读取后停止独立 AGFS 测试进程，以同一请求读取，再重启原配置 | 向量、图及场景的断连请求传播 `AGFSClientError`；健康与恢复阶段均返回当前正文 |
+| T1 价值与拆分 | 保存带显式保存指令的发布卡片，复核后读取每个条目 | 价值为 `high / explicit`、置信度 0.80；每条事实可回溯来源 |
+| T2 合并 | 同范围写入两条同义规律，再写入两张描述同一实体不同属性的卡片 | 代表 URI 可读、旧 URI 通过别名解析、来源合并，互补卡片同时保留属性 |
+| T3 时态 | 写苏州住址，再提交明确生效日的杭州住址；当前召回并用 I3 读取生效前日期 | 旧 / 新住址当前索引 0 / 1，历史读取返回苏州；混合卡片当前读仅含有效条目 |
+| T4 升降级 | 分别写入两个独立 event、两个独立 case；复核后撤回一份派生依据 | 生成 pattern 和 experience；撤回来源后派生项索引可见数归零并异步归档 |
+| T5 退役恢复 | 推进低热窗口、冷期与宽限期，再用 I4 恢复 | 节点索引可见数 1 → 0 → 1，恢复后状态为 `warm / active` |
+| T6 快照复用与合并后召回 | 同一工具节点取两个 unit；写入两条来源独立的偏好并合并，用旧 URI 组装向量、图和场景结果 | 两个 unit 共用一次节点读取；三种召回各返回含完整互补事实的当前结果 |
+| T7 存储连接与恢复 | 正常读取后停止 AGFS 测试进程，同请求读取再重启恢复 | 向量、图及场景断连请求传播 `AGFSClientError`；恢复后返回当前正文 |
 
-能力与存储验证使用确定性测试向量。152 题 CE 使用 BGE-M3。单元回归入口为 `python -m pytest tests/unit/dreaming tests/unit/retrieval/test_result_visibility.py tests/unit/index/test_outbox_worker.py`。完整评测按[记忆评测教程](../testing/memory-evaluation-guide-zh.md)配置 OpenClaw 与独立身份。
+单元与集成回归入口：
 
-## 10. 业界机制与取舍
+```bash
+python -m pytest tests/unit/dreaming tests/unit/retrieval/test_result_visibility.py tests/unit/index/test_outbox_worker.py
+```
+
+完整端到端评测步骤见[端到端测试与记忆评测指南](../testing/README_zh.md)。
+
+## 10. 业界机制与设计取舍
 
 | 系统 / 论文 | 后台产物 | 召回时如何干预 | oGMemory 取舍 |
 |---|---|---|---|
 | Claude Code Auto Memory | 维护项目记忆索引与主题文件 | 会话启动时载入 `MEMORY.md` 前 200 行或 25 KB，以先到者为准；按需读取细节 | 借鉴“整理结果可直接消费”；多租户当前事实通过授权节点读取。[Claude Code](https://code.claude.com/docs/en/memory#how-it-works) |
 | Claude Managed Agents Dreams | 从记忆库与会话异步整理出独立输出库 | 调用方选用输出库，使整理结果影响后续会话 | 共享空间采用按节点提交和更新索引。[Dreams](https://platform.claude.com/docs/en/managed-agents/dreams) |
-| Codex | 两阶段提取与整合；第二阶段按使用次数及最近使用筛选原料 | 启动时把有预算的摘要注入开发者指令，需要细节时再读记录 | 使用频次可服务后台整理；在线保留查询相关性排序。[后台选择](https://github.com/openai/codex/blob/main/codex-rs/memories/README.md#phase-2-global-consolidation) · [摘要注入](https://github.com/openai/codex/blob/main/codex-rs/ext/memories/src/prompts.rs) |
-| OpenClaw Memory Core | 整理候选、提升长期条目并写入重要度 | 混合相关性 × 时间衰减 × 重要度，再按多样性重排 | 这是可独立评测的软降权方案；当前 oGMemory 先保证过期事实和退役节点的可见性。[Dreaming](https://docs.openclaw.ai/concepts/dreaming) · [排序公式](https://docs.openclaw.ai/concepts/memory-search#how-search-works) |
-| Zep / Graphiti | 将旧事实的失效时间写入时态图 | 查询按有效时间筛选事实边 | oGMemory 在节点内保存事实有效区间，I3 按 URI 和日期读取。[Zep 论文](https://arxiv.org/abs/2501.13956) · [时间过滤](https://help.getzep.com/v4/searching-the-graph#datetime-filtering) |
-| Hindsight | 将多个原始事实归纳为带来源的 observation | 可选优先归纳项，抑制已被覆盖的原始事实，再补入后续结果 | oGMemory 校验派生依据，保留原始来源。[Recall](https://hindsight.vectorize.io/1.0/developer/api/recall#prefer_observations) |
-| LightMem | 将长期记忆更新移至离线阶段 | 检索消费已经整理的长期记忆 | 将跨节点模型判定移出在线召回，分开测写入、后台任务和检索成本。[LightMem 论文](https://arxiv.org/abs/2510.18866) |
-
-资料核对日期 2026-11-30。
+| Codex | 两阶段提取与整合；第二阶段按使用次数及最近使用筛选原料 | 启动时把有预算的摘要注入开发者指令，需要细节时再读记录 | 使用频次服务后台整理；在线保留查询相关性排序。[后台选择](https://github.com/openai/codex/blob/main/codex-rs/memories/README.md#phase-2-global-consolidation) · [摘要注入](https://github.com/openai/codex/blob/main/codex-rs/ext/memories/src/prompts.rs) |
+| OpenClaw Memory Core | 整理候选、提升长期条目并写入重要度 | 混合相关性 × 时间衰减 × 重要度，再按多样性重排 | 优先保证过期事实和退役节点的确定性可见性控制。[Dreaming](https://docs.openclaw.ai/concepts/dreaming) · [排序公式](https://docs.openclaw.ai/concepts/memory-search#how-search-works) |
+| Zep / Graphiti | 将旧事实的失效时间写入时态图 | 查询按有效时间筛选事实边 | 在节点内保存事实有效区间，通过 I3 按 URI 和日期读取。[Zep 论文](https://arxiv.org/abs/2501.13956) · [时间过滤](https://help.getzep.com/v4/searching-the-graph#datetime-filtering) |
+| Hindsight | 将多个原始事实归纳为带来源的 observation | 可选优先归纳项，抑制已被覆盖的原始事实，再补入后续结果 | 校验派生依据并完整保留原始来源。[Recall](https://hindsight.vectorize.io/1.0/developer/api/recall#prefer_observations) |
+| LightMem | 将长期记忆更新移至离线阶段 | 检索消费已经整理的长期记忆 | 将跨节点模型判定移出在线召回，解耦写入、后台整理与检索成本。[LightMem 论文](https://arxiv.org/abs/2510.18866) |

@@ -566,7 +566,7 @@ def test_run_mcp_server_accepts_sse_transport(monkeypatch):
         "server.mcp_server.get_config",
         lambda config_path=None: OgMemConfig(mcp_enabled=True),
     )
-    monkeypatch.setattr("server.mcp_server.MemoryService", lambda config: service)
+    monkeypatch.setattr("server.mcp_server.create_service", lambda config: service)
     monkeypatch.setattr("server.mcp_server.create_mcp_server", lambda **kwargs: _FakeMcp())
     monkeypatch.setattr("server.mcp_server._run_sse_app", _fake_run_sse_app)
 
@@ -584,7 +584,7 @@ def test_run_mcp_server_rejects_sse_when_http_auth_is_disabled(monkeypatch):
         "server.mcp_server.get_config",
         lambda config_path=None: OgMemConfig(mcp_enabled=True),
     )
-    monkeypatch.setattr("server.mcp_server.MemoryService", lambda config: _DisabledAuthService())
+    monkeypatch.setattr("server.mcp_server.create_service", lambda config: _DisabledAuthService())
     monkeypatch.setattr(
         "server.mcp_server.create_mcp_server",
         lambda **kwargs: pytest.fail("SSE server must fail before MCPServer is created"),
@@ -1037,6 +1037,8 @@ def test_search_edit_batch_without_any_write_is_a_tool_error():
 
 
 def test_search_edit_resolves_each_edit_against_its_hit_root():
+    from mcp.server.mcpserver.exceptions import ToolError
+
     service = _RecordingEditService(roots={"alpha", "beta"})
     edits = [{"path": "src/example.py", "old_string": "x", "new_string": "X", "root": "alpha"},
              {"path": "src/example.py", "old_string": "y", "new_string": "Y", "root": "beta"}]
@@ -1044,6 +1046,20 @@ def test_search_edit_resolves_each_edit_against_its_hit_root():
     _search_edit(service, {"path": "src/example.py", "old_string": "z", "new_string": "Z", "root": "beta"})
     assert [(e["root_slug"], e["old_string"]) for e in service.edits] == [
         ("alpha", "x"), ("beta", "y"), ("beta", "z")]
+    # A top-level root is the default for items without their own root.
+    service = _RecordingEditService(roots={"alpha", "beta"})
+    _search_edit(service, {"root": "beta", "edits": [
+        {"path": "a.py", "old_string": "x", "new_string": "X"},
+        {"path": "a.py", "old_string": "y", "new_string": "Y", "root": "alpha"}]})
+    assert [(e["root_slug"], e["old_string"]) for e in service.edits] == [("beta", "x"), ("alpha", "y")]
+    # An explicit empty root is still rejected before any write, with or without a default.
+    for arguments in ({"root": "beta"}, {}):
+        service = _RecordingEditService()
+        with pytest.raises(ToolError, match="^edit 2 of 2: invalid_root"):
+            _search_edit(service, {**arguments, "edits": [
+                {"path": "a.py", "old_string": "x", "new_string": "X"},
+                {"path": "a.py", "old_string": "y", "new_string": "Y", "root": ""}]})
+        assert service.edits == []
 
 
 def test_search_edit_explains_missing_or_unknown_root_with_several_workspaces():
@@ -1063,7 +1079,6 @@ def test_search_edit_explains_missing_or_unknown_root_with_several_workspaces():
 
 @pytest.mark.parametrize("arguments", [
     {"path": "a.py", "old_string": "x"},
-    {"edits": [{"path": "a.py", "old_string": "x", "new_string": "y"}], "root": "alpha"},
     {"edits": [{"path": "a.py", "old_string": "x", "new_string": "y"}], "path": "a.py"},
     {"edits": [{"path": "a.py", "old_string": "x", "new_string": "y"}], "replace_all": True},
 ])

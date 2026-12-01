@@ -797,6 +797,31 @@ class SessionManager:
         guard.ensure_owned()
         return True
 
+    def checkpoint_for_maintenance(self, fallback, mutation_scope):
+        from service.migration.maintenance import MaintenanceError
+        with self._lock:
+            sessions = list(self._sessions.items())
+        for session_id, buffer in sessions:
+            if (buffer.active_operation_count or buffer.extraction_active_count or buffer.commit_in_progress
+                    or buffer.dispose_in_progress or buffer.cleaning):
+                raise MaintenanceError('session still has an active business operation')
+            ctx = self._session_state_context(session_id, buffer.meta, fallback)
+            with mutation_scope(ctx, refresh=False):
+                fs = self._get_context_fs() if callable(self._get_context_fs) else None
+                if fs is None:
+                    raise MaintenanceError('session checkpoint storage is unavailable')
+                with buffer.session_state_save_lock:
+                    if buffer.durable_state_token is not None:
+                        if not self._durable_state_matches(buffer, fs, ctx):
+                            continue  # Another process already persisted a newer state.
+                    else:
+                        if any(fs.exists(uri, ctx) for uri in (
+                                SessionState.state_uri(ctx.account_id, session_id),
+                                SessionState.legacy_state_uri(ctx.account_id, session_id))):
+                            continue  # An unversioned cache cannot replace durable state.
+                    if not self.save_session_state(session_id, ctx):
+                        raise MaintenanceError('session checkpoint could not be persisted')
+
     def save_session_state(self, session_id: str, ctx: RequestContext) -> bool:
         from service.extraction_recovery_discovery import DISCOVERY_KEY, recovery_discovery_hint
 

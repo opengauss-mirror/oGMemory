@@ -10,7 +10,7 @@
     "syntax": "node --check server/memory_viewer_static/spaces.js",
     "layout": "node --test tests/e2e/shared_spaces_browser.cjs",
     "permissions": "node --test tests/e2e/shared_spaces_permissions.cjs",
-    "design": "npx -y -p @google/design.md designmd lint docs/shared_spaces_ui_design.md"
+    "design": "npx -y -p @google/design.md designmd lint DESIGN.md"
   },
   "evidence": {
     "crudFullFlow": "tests/e2e/shared_spaces_permissions.cjs"

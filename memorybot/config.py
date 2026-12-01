@@ -9,6 +9,13 @@ from pathlib import Path
 import yaml
 
 
+def bot_enabled(settings) -> bool:
+    override = os.environ.get("OGMEM_BOT_ENABLED")
+    if override is not None:
+        return override.lower() in {"true", "1", "yes"}
+    return bool(settings.get("enabled"))
+
+
 @dataclass
 class BotConfig:
     enabled: bool = False
@@ -52,8 +59,7 @@ class BotConfig:
         for name in ("backend", "base_url", "mount_prefix"):
             if name in files_config:
                 values["files_" + name] = files_config[name]
-        if "OGMEM_BOT_ENABLED" in os.environ:
-            values["enabled"] = os.environ["OGMEM_BOT_ENABLED"].lower() in {"true", "1", "yes"}
+        values["enabled"] = bot_enabled(settings)
         config = cls(**values)
         config.validate()
         return config

@@ -12,7 +12,12 @@ from dataclasses import dataclass
 from typing import Any
 
 from core.default_lexical_analyzer import DefaultLexicalAnalyzer
+from core.errors import before_persistent_write
+from fs.sql_adapter.pool import pooled_sql_transaction
+
 from core.lexical import (
+    LEXICAL_MIGRATION_READ_METHODS,
+    LEXICAL_MIGRATION_RUNTIME_WRITES,
     DEFAULT_MAX_QUERY_TERMS,
     LexicalAnalyzer,
     LexicalRecord,
@@ -90,6 +95,9 @@ class PreparedSQLLexicalRecord:
 
 class SQLNativeProjectionStore:
     """Persistent lifecycle and rebuild store for a native lexical engine."""
+
+    migration_runtime_writes = LEXICAL_MIGRATION_RUNTIME_WRITES
+    migration_read_methods = LEXICAL_MIGRATION_READ_METHODS
 
     supported_filters = _FILTER_COLUMNS
     _schema_version = _SCHEMA_VERSION
@@ -217,9 +225,8 @@ class SQLNativeProjectionStore:
                 f"lexical batch exceeds max_write_batch_size={self._max_write_batch_size}"
             )
         prepared = [self._prepare_record(record) for record in records]
-        conn = self._borrow()
         try:
-            with conn.cursor() as cur:
+            with self._write_transaction() as conn, conn.cursor() as cur:
                 self._ensure_compatible(cur)
                 self._acquire_mutation_locks(
                     cur,
@@ -248,100 +255,72 @@ class SQLNativeProjectionStore:
                         (record.id, generation),
                     )
                 self._adjust_record_count(cur, record_count_delta)
-            conn.commit()
             self._last_error = None
         except Exception as exc:
-            self._rollback_preserving(conn)
             self._last_error = type(exc).__name__
             raise
-        finally:
-            self._return(conn)
 
     def delete(self, record_ids: Sequence[str]) -> None:
         ids = tuple(dict.fromkeys(str(record_id) for record_id in record_ids if record_id))
         if not ids:
             return
-        conn = self._borrow()
-        try:
-            with conn.cursor() as cur:
-                self._ensure_compatible(cur)
-                accounts = self._record_accounts(cur, ids)
-                self._acquire_mutation_locks(
-                    cur,
-                    account_ids=accounts,
-                    record_ids=ids,
-                )
-                check_projection_owner()
-                generation = self._next_generation(cur)
-                record_count_delta = 0
-                for record_id in ids:
-                    deleted = self._delete_record(cur, record_id, generation)
-                    if deleted:
-                        record_count_delta -= 1
-                    self._upsert_record_tombstone(cur, record_id, generation)
-                self._adjust_record_count(cur, record_count_delta)
-                self._prune_tombstones(cur)
-            conn.commit()
-        except Exception:
-            self._rollback_preserving(conn)
-            raise
-        finally:
-            self._return(conn)
+        with self._write_transaction() as conn, conn.cursor() as cur:
+            self._ensure_compatible(cur)
+            accounts = self._record_accounts(cur, ids)
+            self._acquire_mutation_locks(
+                cur,
+                account_ids=accounts,
+                record_ids=ids,
+            )
+            check_projection_owner()
+            generation = self._next_generation(cur)
+            record_count_delta = 0
+            for record_id in ids:
+                deleted = self._delete_record(cur, record_id, generation)
+                if deleted:
+                    record_count_delta -= 1
+                self._upsert_record_tombstone(cur, record_id, generation)
+            self._adjust_record_count(cur, record_count_delta)
+            self._prune_tombstones(cur)
 
     def delete_scope(self, *, account_id: str, owner_space: str | None = None) -> int:
         if not account_id:
             raise ValueError("account_id is required")
-        conn = self._borrow()
-        try:
-            with conn.cursor() as cur:
-                self._ensure_compatible(cur)
-                self._acquire_mutation_locks(cur, account_ids=(account_id,))
-                generation = self._next_generation(cur)
-                where_sql, params = self._scope_where(account_id, owner_space)
-                cur.execute(
-                    f"""
-                    DELETE FROM {self._docs_table}
-                    WHERE {where_sql} AND projection_generation<=%s
-                    """,
-                    (*params, generation),
-                )
-                deleted_count = int(cur.rowcount)
-                scope_key = owner_space if owner_space is not None else "*"
-                self._upsert_scope_tombstone(cur, account_id, scope_key, generation)
-                self._adjust_record_count(cur, -deleted_count)
-                self._prune_tombstones(cur)
-            conn.commit()
-            return deleted_count
-        except Exception:
-            self._rollback_preserving(conn)
-            raise
-        finally:
-            self._return(conn)
+        with self._write_transaction() as conn, conn.cursor() as cur:
+            self._ensure_compatible(cur)
+            self._acquire_mutation_locks(cur, account_ids=(account_id,))
+            generation = self._next_generation(cur)
+            where_sql, params = self._scope_where(account_id, owner_space)
+            cur.execute(
+                f"""
+                DELETE FROM {self._docs_table}
+                WHERE {where_sql} AND projection_generation<=%s
+                """,
+                (*params, generation),
+            )
+            deleted_count = int(cur.rowcount)
+            scope_key = owner_space if owner_space is not None else "*"
+            self._upsert_scope_tombstone(cur, account_id, scope_key, generation)
+            self._adjust_record_count(cur, -deleted_count)
+            self._prune_tombstones(cur)
+        return deleted_count
 
     def begin_rebuild(self) -> str:
         rebuild_id = uuid.uuid4().hex
-        conn = self._borrow()
-        try:
-            with conn.cursor() as cur:
-                self._ensure_compatible(cur)
-                self._expire_stale_rebuilds(cur)
-                snapshot_generation = self._next_generation(cur)
-                rebuild_generation = self._next_generation(cur)
-                cur.execute(
-                    f"""
-                    INSERT INTO {self._rebuilds_table}(
-                        rebuild_id,snapshot_generation,rebuild_generation
-                    ) VALUES(%s,%s,%s)
-                    """,
-                    (rebuild_id, snapshot_generation, rebuild_generation),
-                )
-            conn.commit()
-            return rebuild_id
-        except Exception:
-            self._rollback_preserving(conn)
-            raise
-        finally:
-            self._return(conn)
+        with self._write_transaction() as conn, conn.cursor() as cur:
+            self._ensure_compatible(cur)
+            self._expire_stale_rebuilds(cur)
+            snapshot_generation = self._next_generation(cur)
+            rebuild_generation = self._next_generation(cur)
+            cur.execute(
+                f"""
+                INSERT INTO {self._rebuilds_table}(
+                    rebuild_id,snapshot_generation,rebuild_generation
+                ) VALUES(%s,%s,%s)
+                """,
+                (rebuild_id, snapshot_generation, rebuild_generation),
+            )
+        return rebuild_id
 
     def ready_scopes(
         self, account_id: str, owner_spaces: Sequence[str]
@@ -411,59 +390,43 @@ class SQLNativeProjectionStore:
         ))
         if not normalized:
             return
-        conn = self._borrow()
-        try:
-            with conn.cursor() as cur:
-                self._ensure_compatible(cur)
-                self._acquire_mutation_locks(
+        with self._write_transaction() as conn, conn.cursor() as cur:
+            self._ensure_compatible(cur)
+            self._acquire_mutation_locks(
+                cur,
+                account_ids=(account_id for account_id, _ in normalized),
+            )
+            dirty_generation = self._next_generation(cur)
+            for account_id, owner_space in normalized:
+                self._upsert_scope_epoch(
                     cur,
-                    account_ids=(account_id for account_id, _ in normalized),
+                    account_id,
+                    owner_space,
+                    rebuild_generation=0,
+                    dirty_generation=dirty_generation,
                 )
-                dirty_generation = self._next_generation(cur)
-                for account_id, owner_space in normalized:
-                    self._upsert_scope_epoch(
-                        cur,
-                        account_id,
-                        owner_space,
-                        rebuild_generation=0,
-                        dirty_generation=dirty_generation,
-                    )
-            conn.commit()
-        except Exception:
-            self._rollback_preserving(conn)
-            raise
-        finally:
-            self._return(conn)
 
     def mark_all_scopes_dirty(self) -> None:
-        conn = self._borrow()
-        try:
-            with conn.cursor() as cur:
-                self._ensure_compatible(cur)
-                dirty_generation = self._next_generation(cur)
-                cur.execute(
-                    f"""
-                    UPDATE {self._metadata_table}
-                    SET all_scopes_dirty_generation=
-                        GREATEST(all_scopes_dirty_generation,%s)
-                    WHERE singleton=1
-                    """,
-                    (dirty_generation,),
-                )
-                cur.execute(
-                    f"""
-                    UPDATE {self._scope_epochs_table}
-                    SET dirty_generation=GREATEST(dirty_generation,%s)
-                    WHERE dirty_generation < %s
-                    """,
-                    (dirty_generation, dirty_generation),
-                )
-            conn.commit()
-        except Exception:
-            self._rollback_preserving(conn)
-            raise
-        finally:
-            self._return(conn)
+        with self._write_transaction() as conn, conn.cursor() as cur:
+            self._ensure_compatible(cur)
+            dirty_generation = self._next_generation(cur)
+            cur.execute(
+                f"""
+                UPDATE {self._metadata_table}
+                SET all_scopes_dirty_generation=
+                    GREATEST(all_scopes_dirty_generation,%s)
+                WHERE singleton=1
+                """,
+                (dirty_generation,),
+            )
+            cur.execute(
+                f"""
+                UPDATE {self._scope_epochs_table}
+                SET dirty_generation=GREATEST(dirty_generation,%s)
+                WHERE dirty_generation < %s
+                """,
+                (dirty_generation, dirty_generation),
+            )
 
     def replace_scopes(
         self,
@@ -502,24 +465,16 @@ class SQLNativeProjectionStore:
             raise
 
     def abort_rebuild(self, rebuild_id: str) -> None:
-        conn = self._borrow()
-        try:
-            with conn.cursor() as cur:
-                cur.execute(
-                    f"DELETE FROM {self._rebuild_docs_table} WHERE rebuild_id=%s",
-                    (rebuild_id,),
-                )
-                cur.execute(
-                    f"DELETE FROM {self._rebuilds_table} WHERE rebuild_id=%s",
-                    (rebuild_id,),
-                )
-                self._prune_tombstones(cur)
-            conn.commit()
-        except Exception:
-            self._rollback_preserving(conn)
-            raise
-        finally:
-            self._return(conn)
+        with self._write_transaction() as conn, conn.cursor() as cur:
+            cur.execute(
+                f"DELETE FROM {self._rebuild_docs_table} WHERE rebuild_id=%s",
+                (rebuild_id,),
+            )
+            cur.execute(
+                f"DELETE FROM {self._rebuilds_table} WHERE rebuild_id=%s",
+                (rebuild_id,),
+            )
+            self._prune_tombstones(cur)
 
     def health(self) -> dict[str, Any]:
         conn = self._borrow()
@@ -755,54 +710,46 @@ class SQLNativeProjectionStore:
         rebuild_id: str,
         batch: list[PreparedSQLLexicalRecord],
     ) -> None:
-        conn = self._borrow()
-        try:
-            with conn.cursor() as cur:
-                self._ensure_compatible(cur)
-                cur.execute(
-                    f"SELECT 1 FROM {self._rebuilds_table} WHERE rebuild_id=%s",
-                    (rebuild_id,),
-                )
-                if cur.fetchone() is None:
-                    raise ValueError("unknown or expired lexical rebuild")
-                statement = f"""
-                    DELETE FROM {self._rebuild_docs_table}
-                    WHERE rebuild_id=%s AND record_id=%s;
-                    INSERT INTO {self._rebuild_docs_table}(
-                        rebuild_id,record_id,uri,account_id,owner_space,
-                        context_type,category,level,metadata_json,content
-                    ) VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
-                """
-                params = []
-                for prepared_record in batch:
-                    record = prepared_record.record
-                    params.append(
-                        (
-                            rebuild_id,
-                            record.id,
-                            rebuild_id,
-                            record.id,
-                            record.uri,
-                            record.account_id,
-                            record.owner_space,
-                            record.metadata.get("context_type"),
-                            record.metadata.get("category"),
-                            record.level,
-                            prepared_record.metadata_json,
-                            prepared_record.content,
-                        )
+        with self._write_transaction() as conn, conn.cursor() as cur:
+            self._ensure_compatible(cur)
+            cur.execute(
+                f"SELECT 1 FROM {self._rebuilds_table} WHERE rebuild_id=%s",
+                (rebuild_id,),
+            )
+            if cur.fetchone() is None:
+                raise ValueError("unknown or expired lexical rebuild")
+            statement = f"""
+                DELETE FROM {self._rebuild_docs_table}
+                WHERE rebuild_id=%s AND record_id=%s;
+                INSERT INTO {self._rebuild_docs_table}(
+                    rebuild_id,record_id,uri,account_id,owner_space,
+                    context_type,category,level,metadata_json,content
+                ) VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
+            """
+            params = []
+            for prepared_record in batch:
+                record = prepared_record.record
+                params.append(
+                    (
+                        rebuild_id,
+                        record.id,
+                        rebuild_id,
+                        record.id,
+                        record.uri,
+                        record.account_id,
+                        record.owner_space,
+                        record.metadata.get("context_type"),
+                        record.metadata.get("category"),
+                        record.level,
+                        prepared_record.metadata_json,
+                        prepared_record.content,
                     )
-                execute_batch(cur, statement, params, page_size=100)
-                cur.execute(
-                    f"UPDATE {self._rebuilds_table} SET updated_at=CURRENT_TIMESTAMP WHERE rebuild_id=%s",
-                    (rebuild_id,),
                 )
-            conn.commit()
-        except Exception:
-            self._rollback_preserving(conn)
-            raise
-        finally:
-            self._return(conn)
+            execute_batch(cur, statement, params, page_size=100)
+            cur.execute(
+                f"UPDATE {self._rebuilds_table} SET updated_at=CURRENT_TIMESTAMP WHERE rebuild_id=%s",
+                (rebuild_id,),
+            )
 
     def _publish_rebuild(
         self,
@@ -810,125 +757,115 @@ class SQLNativeProjectionStore:
         account_id: str,
         owner_spaces: Sequence[str],
     ) -> bool:
-        conn = self._borrow()
-        try:
-            with conn.cursor() as cur:
-                self._ensure_compatible(cur)
-                self._acquire_mutation_locks(cur, account_ids=(account_id,))
-                cur.execute(
-                    f"""
-                    SELECT snapshot_generation,rebuild_generation
-                    FROM {self._rebuilds_table} WHERE rebuild_id=%s
-                    """,
-                    (rebuild_id,),
-                )
-                row = cur.fetchone()
-                if row is None:
-                    raise ValueError("unknown or expired lexical rebuild")
-                snapshot_generation = int(row[0])
-                rebuild_generation = int(row[1])
-                placeholders = ",".join(["%s"] * len(owner_spaces))
-                for owner_space in owner_spaces:
-                    self._ensure_scope_epoch_exists(cur, account_id, owner_space)
-                cur.execute(
-                    f"""
-                    SELECT owner_space FROM {self._scope_epochs_table}
-                    WHERE account_id=%s AND owner_space IN ({placeholders})
-                    FOR UPDATE
-                    """,
-                    (account_id, *owner_spaces),
-                )
-                locked_scopes = {str(row[0]) for row in cur.fetchall()}
-                if locked_scopes != set(owner_spaces):
-                    raise RuntimeError("failed to lock lexical scope epochs")
-                cur.execute(
-                    f"""
-                    SELECT all_scopes_dirty_generation
-                    FROM {self._metadata_table} WHERE singleton=1
-                    """
-                )
-                meta = cur.fetchone()
-                if meta is None:
-                    raise RuntimeError("SQL lexical metadata row is missing")
-                if int(meta[0]) > snapshot_generation:
-                    self._discard_rebuild(cur, rebuild_id)
-                    conn.commit()
-                    return False
-                cur.execute(
-                    f"""
-                    SELECT 1 FROM {self._scope_epochs_table}
-                    WHERE account_id=%s AND owner_space IN ({placeholders})
-                      AND (dirty_generation>%s OR rebuild_generation>=%s)
-                    """,
-                    (account_id, *owner_spaces, snapshot_generation, rebuild_generation),
-                )
-                if cur.fetchone() is not None:
-                    self._discard_rebuild(cur, rebuild_id)
-                    conn.commit()
-                    return False
-                cur.execute(
-                    f"""
-                    DELETE FROM {self._docs_table}
-                    WHERE account_id=%s AND owner_space IN ({placeholders})
-                      AND projection_generation<=%s
-                    """,
-                    (account_id, *owner_spaces, snapshot_generation),
-                )
-                record_count_delta = -int(cur.rowcount)
-                cur.execute(
-                    f"""
-                    INSERT INTO {self._docs_table}(
-                        record_id,uri,account_id,owner_space,context_type,
-                        category,level,metadata_json,content,
-                        projection_generation
-                    )
-                    SELECT r.record_id,r.uri,r.account_id,r.owner_space,
-                           r.context_type,r.category,r.level,r.metadata_json,
-                           r.content,%s
-                    FROM {self._rebuild_docs_table} r
-                    WHERE r.rebuild_id=%s
-                      AND NOT EXISTS (
-                          SELECT 1 FROM {self._docs_table} live
-                          WHERE live.record_id=r.record_id
-                      )
-                      AND NOT EXISTS (
-                          SELECT 1 FROM {self._tombstones_table} tomb
-                          WHERE tomb.record_id=r.record_id
-                            AND tomb.projection_generation>%s
-                      )
-                      AND NOT EXISTS (
-                          SELECT 1 FROM {self._scope_tombstones_table} scope_tomb
-                          WHERE scope_tomb.account_id=r.account_id
-                            AND scope_tomb.owner_space IN (r.owner_space, '*')
-                            AND scope_tomb.projection_generation>%s
-                      )
-                    """,
-                    (
-                        rebuild_generation,
-                        rebuild_id,
-                        snapshot_generation,
-                        snapshot_generation,
-                    ),
-                )
-                record_count_delta += int(cur.rowcount)
-                for owner_space in owner_spaces:
-                    self._upsert_scope_epoch(
-                        cur,
-                        account_id,
-                        owner_space,
-                        rebuild_generation=rebuild_generation,
-                        dirty_generation=0,
-                    )
+        with self._write_transaction() as conn, conn.cursor() as cur:
+            self._ensure_compatible(cur)
+            self._acquire_mutation_locks(cur, account_ids=(account_id,))
+            cur.execute(
+                f"""
+                SELECT snapshot_generation,rebuild_generation
+                FROM {self._rebuilds_table} WHERE rebuild_id=%s
+                """,
+                (rebuild_id,),
+            )
+            row = cur.fetchone()
+            if row is None:
+                raise ValueError("unknown or expired lexical rebuild")
+            snapshot_generation = int(row[0])
+            rebuild_generation = int(row[1])
+            placeholders = ",".join(["%s"] * len(owner_spaces))
+            for owner_space in owner_spaces:
+                self._ensure_scope_epoch_exists(cur, account_id, owner_space)
+            cur.execute(
+                f"""
+                SELECT owner_space FROM {self._scope_epochs_table}
+                WHERE account_id=%s AND owner_space IN ({placeholders})
+                FOR UPDATE
+                """,
+                (account_id, *owner_spaces),
+            )
+            locked_scopes = {str(row[0]) for row in cur.fetchall()}
+            if locked_scopes != set(owner_spaces):
+                raise RuntimeError("failed to lock lexical scope epochs")
+            cur.execute(
+                f"""
+                SELECT all_scopes_dirty_generation
+                FROM {self._metadata_table} WHERE singleton=1
+                """
+            )
+            meta = cur.fetchone()
+            if meta is None:
+                raise RuntimeError("SQL lexical metadata row is missing")
+            if int(meta[0]) > snapshot_generation:
                 self._discard_rebuild(cur, rebuild_id)
-                self._adjust_record_count(cur, record_count_delta)
-                self._prune_tombstones(cur)
-            conn.commit()
-            return True
-        except Exception:
-            self._rollback_preserving(conn)
-            raise
-        finally:
-            self._return(conn)
+                return False
+            cur.execute(
+                f"""
+                SELECT 1 FROM {self._scope_epochs_table}
+                WHERE account_id=%s AND owner_space IN ({placeholders})
+                  AND (dirty_generation>%s OR rebuild_generation>=%s)
+                """,
+                (account_id, *owner_spaces, snapshot_generation, rebuild_generation),
+            )
+            if cur.fetchone() is not None:
+                self._discard_rebuild(cur, rebuild_id)
+                return False
+            cur.execute(
+                f"""
+                DELETE FROM {self._docs_table}
+                WHERE account_id=%s AND owner_space IN ({placeholders})
+                  AND projection_generation<=%s
+                """,
+                (account_id, *owner_spaces, snapshot_generation),
+            )
+            record_count_delta = -int(cur.rowcount)
+            cur.execute(
+                f"""
+                INSERT INTO {self._docs_table}(
+                    record_id,uri,account_id,owner_space,context_type,
+                    category,level,metadata_json,content,
+                    projection_generation
+                )
+                SELECT r.record_id,r.uri,r.account_id,r.owner_space,
+                       r.context_type,r.category,r.level,r.metadata_json,
+                       r.content,%s
+                FROM {self._rebuild_docs_table} r
+                WHERE r.rebuild_id=%s
+                  AND NOT EXISTS (
+                      SELECT 1 FROM {self._docs_table} live
+                      WHERE live.record_id=r.record_id
+                  )
+                  AND NOT EXISTS (
+                      SELECT 1 FROM {self._tombstones_table} tomb
+                      WHERE tomb.record_id=r.record_id
+                        AND tomb.projection_generation>%s
+                  )
+                  AND NOT EXISTS (
+                      SELECT 1 FROM {self._scope_tombstones_table} scope_tomb
+                      WHERE scope_tomb.account_id=r.account_id
+                        AND scope_tomb.owner_space IN (r.owner_space, '*')
+                        AND scope_tomb.projection_generation>%s
+                  )
+                """,
+                (
+                    rebuild_generation,
+                    rebuild_id,
+                    snapshot_generation,
+                    snapshot_generation,
+                ),
+            )
+            record_count_delta += int(cur.rowcount)
+            for owner_space in owner_spaces:
+                self._upsert_scope_epoch(
+                    cur,
+                    account_id,
+                    owner_space,
+                    rebuild_generation=rebuild_generation,
+                    dirty_generation=0,
+                )
+            self._discard_rebuild(cur, rebuild_id)
+            self._adjust_record_count(cur, record_count_delta)
+            self._prune_tombstones(cur)
+        return True
 
     def _prepare_record(self, record: LexicalRecord) -> PreparedSQLLexicalRecord:
         raise NotImplementedError("native lexical providers must prepare their records")
@@ -1393,9 +1330,14 @@ class SQLNativeProjectionStore:
         return parsed if isinstance(parsed, dict) else {}
 
     def _borrow(self):
-        if self._closed or self._closing:
-            raise RuntimeError("lexical index is closed")
-        return self._shared_pool.get_connection()
+        with before_persistent_write():
+            if self._closed or self._closing:
+                raise RuntimeError("lexical index is closed")
+            return self._shared_pool.get_connection()
+
+    def _write_transaction(self):
+        return pooled_sql_transaction(self._borrow, self._shared_pool.return_connection,
+                                      self._shared_pool.discard_connection)
 
     def _return(self, conn) -> None:
         try:

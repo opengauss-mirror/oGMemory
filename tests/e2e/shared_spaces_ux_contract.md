@@ -15,7 +15,7 @@
 
 ## Visual contract
 
-[团队空间界面设计](../../docs/shared_spaces_ui_design.md) 记录团队工作台的视觉方向。`server/memory_viewer_static/styles.css` 是运行时 token 来源。支持浅、深色主题，维持查看器共享侧栏和主题开关。团队特有布局在 `#spaces-view` 所属样式中维护。
+[系统设计文档](../../docs/architecture/workspaces-and-spaces.md) 记录团队工作台的视觉方向。`server/memory_viewer_static/styles.css` 是运行时 token 来源。支持浅、深色主题，维持查看器共享侧栏和主题开关。团队特有布局在 `#spaces-view` 所属样式中维护。
 
 ## Canonical UI Map
 

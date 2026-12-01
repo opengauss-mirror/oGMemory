@@ -4,11 +4,14 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 from pathlib import PurePosixPath
 
 from memorybot.files import parse_text
 from memorybot.gateway import WorkPendingError
+from memorybot.knowledge_sources import merge_source_views
 from memorybot.models import BotError
+from memorybot.read_scope import node_uri, with_attached_resources
 from memorybot.service import parsed_mime_type
 from memorybot.templates import TemplateRegistry
 
@@ -57,13 +60,8 @@ class ConversationContext:
                 else {}
             ),
         )
-        scope = dict(self.session["scope"])
-        attached_uris = (
-            ref["uri"]
-            for file in self.selected_files
-            for ref in file["metadata"].get("memory_sources", [])
-        )
-        scope["resource_ids"] = list(dict.fromkeys([*scope.get("resource_ids", []), *attached_uris]))
+        scope = with_attached_resources(self.session["scope"], self.selected_files)
+        execution.active_scope = self.session["scope"]
         # Replay the frozen template with its source permissions rechecked.
         execution.active_template, execution.template_scope = self.template, scope
         ctx = execution.current()
@@ -93,6 +91,7 @@ class ConversationContext:
             )
             history = [dict(row) for row in tx.cursor.fetchall()]
         messages = []
+        history_citations = {}
         for prior in reversed(history):
             if prior["task_id"] in denied_tasks:
                 continue
@@ -105,11 +104,22 @@ class ConversationContext:
                 }
             )
             if prior.get("result"):
+                references = {row["id"]: row for row in prior["result"].get("citations", [])}
+
+                def history_reference(match):
+                    reference = references.get(match[1])
+                    if reference is None:
+                        return ""
+                    marker = f"{prior['task_id']}/{match[1]}"
+                    history_citations[marker] = reference
+                    return f"[{marker}]"
+
                 messages.append(
                     {
                         "role": "assistant",
                         "content": execution.gateway.filter_text(
-                            prior["result"]["text"], self.excluded
+                            re.sub(r"\[(S[1-9][0-9]*)\]", history_reference, prior["result"]["text"]),
+                            self.excluded,
                         ),
                     }
                 )
@@ -142,6 +152,23 @@ class ConversationContext:
         self.sources, self.sources_by_uri = ([], {})
         self.register_sources(self.retrieved["sources"])
 
+        def current_reference(match):
+            reference = history_citations.get(match[1])
+            if reference is None:
+                return match[0]
+            source = self.sources_by_uri.get(reference["uri"])
+            quote = reference.get("quote")
+            if source is not None and quote and quote in source["text"]:
+                return f"[{source['citation_id']}]"
+            return ""
+
+        # Historical citations use the current labels only while their quoted source remains visible.
+        for message in self.retrieved["messages"]:
+            if message["role"] == "assistant":
+                message["content"] = re.sub(
+                    r"\[(t_[A-Za-z0-9_-]+/S[1-9][0-9]*)\]", current_reference, message["content"]
+                )
+
     def register_sources(self, values):
         execution = self.execution
         denied = {row["memory_uri"] for row in self.excluded}
@@ -171,7 +198,9 @@ class ConversationContext:
             ):
                 continue
             current = self.sources_by_uri.get(uri)
-            if current is not None and source.get("node_version", 1) <= current.get("node_version", 1):
+            if current is not None and source.get("knowledge_base_id"):
+                source = merge_source_views(current, source)
+            elif current is not None and source.get("node_version", 1) <= current.get("node_version", 1):
                 source = current
             self.require_source_version(source, self.attachment_source_versions.get(uri))
             if current is None:
@@ -199,7 +228,7 @@ class ConversationContext:
             references = []
             for ref in selected["metadata"].get("memory_sources", []):
                 source = execution.gateway.read_memory(
-                    execution.gateway.context(execution.task), ref["uri"]
+                    execution.gateway.context(execution.task), ref["uri"], self.execution_scope
                 )
                 if not execution.gateway.in_scope(
                     source, execution.gateway.context(execution.task), self.execution_scope
@@ -207,6 +236,9 @@ class ConversationContext:
                     raise BotError("PERMISSION_DENIED", "所选资料来源超出模板当前读取范围", 403)
                 version = ref.get("node_version")
                 self.require_source_version(source, version)
+                if (ref.get("document_revision") is not None
+                        and source.get("document_revision") != ref["document_revision"]):
+                    raise BotError("REVISION_CONFLICT", "所选成果的知识库来源已更新，请重新生成", 409)
                 if version is not None:
                     self.attachment_source_versions[source["uri"]] = version
                 references.append(source)
@@ -224,7 +256,18 @@ class ConversationContext:
         file = execution.row("bot_file", {"file_id": file_id})
         if file["state"] != "ready":
             raise WorkPendingError("资料正在处理")
-        execution.gateway.context(execution.task)
+        ctx = execution.gateway.context(execution.task)
+        resource_owners = self.execution_scope.get("resource_owners")
+        resource_uris = self.execution_scope.get("resource_uris")
+        if (
+            resource_owners is not None
+            and ctx.user_space_name() not in resource_owners
+            and not any(
+                node_uri(ref["uri"]) in (resource_uris or ())
+                for ref in file["metadata"].get("memory_sources", [])
+            )
+        ):
+            raise BotError("PERMISSION_DENIED", "所选资料需要模板资料读取授权", 403)
         key = file["storage_key"]
         if file["purpose"] == "source":
             parsed_key = str(PurePosixPath(key).with_name("parsed.json"))

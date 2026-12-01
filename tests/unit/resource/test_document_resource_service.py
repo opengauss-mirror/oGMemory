@@ -27,6 +27,9 @@ def test_document_service_accepts_a_local_backend():
         def download(self, ref):
             return self.objects[ref.object_id]
 
+        def read_chunks(self, ref, *, limit):
+            return [ResourceChunk(ref.resource.uri, "paragraph-1", self.download(ref).decode(), 1)][:limit]
+
         def search(self, query, refs, *, limit):
             matches = [
                 (ref, self.download(ref).decode())
@@ -69,6 +72,13 @@ def test_document_service_accepts_a_local_backend():
     )
     assert service.status(resource.resource_id) == (resource, DocumentIndexStatus("ready", 1))
     assert service.download(resource.resource_id) == (resource, content)
+    assert service.read_chunks(resource.resource_id, limit=1) == (
+        store.get("acme", resource.resource_id).ref,
+        [ResourceChunk(uri, "paragraph-1", content.decode(), 1)],
+    )
     assert service.search("Maintenance", limit=1) == [
         ResourceChunk(uri, "paragraph-1", content.decode(), 1)
+    ]
+    assert service.search_with_references("Maintenance", limit=1) == [
+        (store.get("acme", resource.resource_id).ref, ResourceChunk(uri, "paragraph-1", content.decode(), 1))
     ]

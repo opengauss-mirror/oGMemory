@@ -1143,3 +1143,33 @@ def test_external_event_rejects_manual_trigger_mode(tmp_path):
 
     with pytest.raises(ValueError, match="external events require"):
         service.external_event(root_id=root_id, ctx=_ctx())
+
+
+def test_pause_bounds_running_tick_and_retires_queued_jobs(monkeypatch):
+    from datetime import datetime
+
+    service = _service(FakeControlStore(), FakeLifecycle())
+    entered, release = threading.Event(), threading.Event()
+    def tick():
+        entered.set()
+        assert release.wait(5)
+
+    monkeypatch.setattr(service, "_scheduled_tick", tick)
+    CodeWorkspaceSyncService.start(service)
+    scheduler = service._scheduler
+    job = scheduler.get_jobs()[0]
+    try:
+        job.modify(next_run_time=datetime.now(scheduler.timezone))
+        assert entered.wait(3)
+        assert not service.pause(0.02)
+    finally:
+        release.set()
+        service.shutdown()
+    assert service.pause(2)
+    entered.clear()
+    CodeWorkspaceSyncService.start(service)
+    try:
+        job.func()
+        assert not entered.is_set()
+    finally:
+        service.shutdown(wait=True)

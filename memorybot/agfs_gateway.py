@@ -14,6 +14,7 @@ from fs.agfs_adapter.archive_receipts import read_receipt, retain_receipt
 from index.index_record_builder import build_index_records
 from memorybot.gateway import MemoryGateway, WorkPendingError, _digest, _node_uri
 from memorybot.models import BotError
+from memorybot.read_scope import authorize_read, authorize_write, memory_owners, native_owner_spaces
 
 
 class AGFSMemoryGateway(MemoryGateway):
@@ -25,15 +26,21 @@ class AGFSMemoryGateway(MemoryGateway):
         self._require_vector_index()
         self._atomic_projection = False
 
-    def read_memory(self, ctx, uri):
+    def read_memory(self, ctx, uri, scope=None):
+        from memorybot.knowledge_sources import document_id
+
+        if document_id(ctx, uri) is not None:
+            return self.knowledge_sources().read(ctx, scope, uri)
+        authorize_read(ctx, scope, uri)
         ctx = self._node_context(ctx, uri)
         pool = self.service._get_shared_sql_pool()
-        return self._read_memory(ctx, uri, pool.get_connection, pool.return_connection)
+        return self._read_memory(
+            ctx, uri, pool.get_connection, pool.return_connection, scope=scope
+        )
 
     @staticmethod
     def _agent_ids(ctx):
-        visible = [space[6:] for space in ctx.visible_owner_spaces if space.startswith("agent:")]
-        return tuple(dict.fromkeys(agent for agent in (ctx.agent_id, *visible) if agent))
+        return tuple(space[6:] for space in native_owner_spaces(ctx) if space.startswith("agent:"))
 
     def _node_context(self, ctx, uri):
         owner = parse_uri(_node_uri(uri))
@@ -148,11 +155,14 @@ class AGFSMemoryGateway(MemoryGateway):
         return True
 
     def _listed_memories(self, ctx, scope):
-        roots = [(f"ctx://{ctx.account_id}/users/{ctx.user_id}/memories", ctx)]
-        if scope.get("memory_scope") == "authorized":
-            roots.extend(
-                (f"ctx://{ctx.account_id}/agents/{agent}/memories", replace(ctx, agent_id=agent))
-                for agent in self._agent_ids(ctx)
+        roots = []
+        for owner in memory_owners(ctx, scope):
+            kind, owner_id = owner.split(":", 1)
+            roots.append(
+                (
+                    f"ctx://{ctx.account_id}/{kind}s/{owner_id}/memories",
+                    replace(ctx, agent_id=owner_id) if kind == "agent" else ctx,
+                )
             )
         for root, owner_ctx in roots:
             for directory in self.fs.list_children_including_inactive(root, owner_ctx):
@@ -164,13 +174,14 @@ class AGFSMemoryGateway(MemoryGateway):
     def list_memories(self, ctx, q="", scope=None):
         scope = scope or {}
         if q:
-            user_space = ctx.user_space_name()
-            contexts = [replace(ctx, visible_owner_spaces=(user_space,))]
-            if scope.get("memory_scope") == "authorized":
-                contexts.extend(
-                    replace(ctx, agent_id=agent, visible_owner_spaces=(f"agent:{agent}",))
-                    for agent in self._agent_ids(ctx)
+            contexts = [
+                replace(
+                    ctx,
+                    agent_id=owner[6:] if owner.startswith("agent:") else "",
+                    visible_owner_spaces=(owner,),
                 )
+                for owner in memory_owners(ctx, scope)
+            ]
             values = {}
             for owner_ctx in contexts:
                 values.update(
@@ -261,6 +272,11 @@ class AGFSMemoryGateway(MemoryGateway):
 
     def publish_source(self, tx, task, file, text, operation_id, *, chunk_index=0):
         ctx = self.context(task)
+        authorize_write(
+            ctx,
+            self._source_uri(ctx.account_id, ctx.user_id, file["file_id"], chunk_index),
+            binding_id=task.get("accepted_authz", {}).get("binding_id"),
+        )
         receipts = []
         try:
             for index, offset in enumerate(range(0, max(1, len(text)), 12000), chunk_index):
@@ -284,7 +300,11 @@ class AGFSMemoryGateway(MemoryGateway):
 
     def mutate_target(self, tx, task, frozen, operation_id):
         uri, action = frozen["memory_uri"], frozen["action"]
-        ctx = self._node_context(self.context(task), uri)
+        native_ctx = self.context(task)
+        authorize_write(
+            native_ctx, uri, binding_id=task.get("accepted_authz", {}).get("binding_id")
+        )
+        ctx = self._node_context(native_ctx, uri)
         expected_version = frozen["target_version"] + 1
         try:
             saved = (

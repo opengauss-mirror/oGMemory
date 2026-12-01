@@ -8,7 +8,9 @@ from datetime import UTC, datetime, timedelta
 
 from core.operation_deadline import operation_deadline
 from memorybot.gateway import OutcomeUnknownError, WorkPendingError
+from memorybot.knowledge_sources import read_template_source
 from memorybot.models import BotError, jsonable, new_id
+from memorybot.read_scope import validate_scope
 from memorybot.store import LeaseLost
 from memorybot.templates import TemplateRegistry
 
@@ -31,6 +33,7 @@ class Execution:
         self.deadline = None
         self.active_template = None
         self.template_scope = None
+        self.active_scope = None
 
     def current(self):
         if self.lost.is_set():
@@ -41,12 +44,16 @@ class Execution:
             if tx.task["cancel_requested"]:
                 raise _CancelledError()
         ctx = self.gateway.context(self.task)
+        if self.active_scope is not None:
+            validate_scope(ctx, self.active_scope)
+            if self.active_scope.get("knowledge_base_ids"):
+                self.gateway.validate_knowledge_bases(ctx, self.active_scope)
         if self.active_template:
             TemplateRegistry.authorize(
                 self.active_template,
                 ctx,
                 self.template_scope,
-                resource_reader=lambda uri: self.gateway.read_memory(ctx, uri),
+                resource_reader=lambda uri: read_template_source(self.gateway, ctx, self.template_scope, uri),
             )
         return ctx
 

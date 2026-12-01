@@ -9,13 +9,20 @@ from contextlib import contextmanager
 from typing import Any
 
 from core.clip_lookup import validate_clip_lookup
-from core.interfaces import VectorIndex
-from core.models import IndexRecord, SeedHit, TypedQuery
+from core.errors import before_persistent_write
+from core.interfaces import VECTOR_MIGRATION_READ_METHODS, VECTOR_MIGRATION_RUNTIME_WRITES, VectorIndex
+from core.models import SHARED_VECTOR_FILTER_FIELDS, IndexRecord, SeedHit, TypedQuery
 from core.projection_ownership import current_projection_owner
 from core.temporal import contains_time, seconds
 from core.transcript_lexical import SEARCH_FIELD, indexed_metadata, validate_transcript_request
 from fs.sql_adapter.dialect import normalize_sql_dialect
-from fs.sql_adapter.pool import PoolAdapterMixin, is_connection_alive, resolve_connection_dialect
+from fs.sql_adapter.pool import (
+    PoolAdapterMixin,
+    is_connection_alive,
+    resolve_connection_dialect,
+    sql_transaction_outcome,
+    sql_write_settled,
+)
 
 try:
     import psycopg2
@@ -80,7 +87,7 @@ def _ensure_dict(val: Any) -> dict:
     return {}
 
 
-_RECORD_COLUMNS = "id, uri, level, text, filters, metadata, embedding, node_id"
+_RECORD_COLUMNS = "id, uri, level, text, filters, metadata, node_id, embedding"
 
 
 class OpenGaussVectorIndex(PoolAdapterMixin, VectorIndex):
@@ -121,6 +128,17 @@ class OpenGaussVectorIndex(PoolAdapterMixin, VectorIndex):
         - Cosine similarity search
     """
 
+    migration_runtime_writes = VECTOR_MIGRATION_RUNTIME_WRITES | {
+        'migrate_legacy_rows', 'migration_identity', 'recovery_table',
+        'trim_duplicate_embeddings'
+    }
+
+    migration_read_methods = VECTOR_MIGRATION_READ_METHODS | {
+        'get_records', 'get_records_at_time',
+        'get_records_by_clips', 'iter_records', 'search', 'search_by_transcript',
+        'validate_records'
+    }
+
     def __init__(
         self,
         connection_string: str = "",
@@ -144,20 +162,21 @@ class OpenGaussVectorIndex(PoolAdapterMixin, VectorIndex):
             ImportError: If psycopg2 is not installed
             ValueError: If table_name is invalid
         """
-        if not OPENGAUSS_AVAILABLE:
-            raise ImportError(
-                "psycopg2 is required for OpenGaussVectorIndex. "
-                "Install with: pip install psycopg2-binary"
-            )
+        with before_persistent_write():
+            if not OPENGAUSS_AVAILABLE:
+                raise ImportError(
+                    "psycopg2 is required for OpenGaussVectorIndex. "
+                    "Install with: pip install psycopg2-binary"
+                )
 
-        self._dimension = dimension
-        self._table_name = _validate_table_name(table_name)
-        if dialect is None or (pool is not None and normalize_sql_dialect(dialect) == "auto"):
-            dialect = pool.sql_dialect if pool is not None else "opengauss"
-        dialect = resolve_connection_dialect(dialect, connection_string)
-        if pool is not None and pool.sql_dialect.name != dialect.name:
-            raise ValueError("vector index dialect must match shared pool dialect")
-        self._init_pool(pool, connection_string, pool_size, dialect=dialect)
+            self._dimension = dimension
+            self._table_name = _validate_table_name(table_name)
+            if dialect is None or (pool is not None and normalize_sql_dialect(dialect) == "auto"):
+                dialect = pool.sql_dialect if pool is not None else "opengauss"
+            dialect = resolve_connection_dialect(dialect, connection_string)
+            if pool is not None and pool.sql_dialect.name != dialect.name:
+                raise ValueError("vector index dialect must match shared pool dialect")
+            self._init_pool(pool, connection_string, pool_size, dialect=dialect)
 
         self._ensure_table()
 
@@ -197,7 +216,8 @@ class OpenGaussVectorIndex(PoolAdapterMixin, VectorIndex):
         """
         tbl = self._table_name
         dim = self._dimension
-        conn = self._get_connection()
+        with before_persistent_write():
+            conn = self._get_connection()
         try:
             if self.sql_dialect.name == "postgresql":
                 try:
@@ -316,8 +336,7 @@ class OpenGaussVectorIndex(PoolAdapterMixin, VectorIndex):
         migration rolls back both the data changes and the completion marker.
         """
         tbl = self._table_name
-        conn = self._get_connection()
-        try:
+        with self._connection_transaction() as conn:
             with conn.cursor() as cur:
                 cur.execute("""CREATE TABLE IF NOT EXISTS ogmem_vector_migrations (
                     table_name TEXT NOT NULL, migration TEXT NOT NULL,
@@ -328,7 +347,6 @@ class OpenGaussVectorIndex(PoolAdapterMixin, VectorIndex):
                 cur.execute("""SELECT 1 FROM ogmem_vector_migrations
                     WHERE table_name = %s AND migration = %s""", key)
                 if cur.fetchone() is not None:
-                    conn.commit()
                     return False
                 cur.execute(f"""
                     UPDATE {tbl} SET
@@ -366,18 +384,11 @@ class OpenGaussVectorIndex(PoolAdapterMixin, VectorIndex):
                         """, (account_id,))
                 cur.execute("""INSERT INTO ogmem_vector_migrations (table_name, migration)
                     VALUES (%s, %s)""", key)
-            conn.commit()
             return True
-        except Exception:
-            conn.rollback()
-            raise
-        finally:
-            self._return_connection(conn)
 
     def trim_duplicate_embeddings(self) -> int:
         """Compact existing metadata using the stored vector as the source."""
-        conn = self._get_connection()
-        try:
+        with self._connection_transaction() as conn:
             with conn.cursor() as cur:
                 cur.execute(f"""
                     UPDATE {self._table_name}
@@ -385,10 +396,7 @@ class OpenGaussVectorIndex(PoolAdapterMixin, VectorIndex):
                     WHERE metadata ? '_embedding' AND embedding IS NOT NULL
                 """)
                 changed = cur.rowcount
-            conn.commit()
             return changed
-        finally:
-            self._return_connection(conn)
 
     def _create_connection(self):
         """Open a connection using this module's psycopg2 reference.
@@ -451,54 +459,67 @@ class OpenGaussVectorIndex(PoolAdapterMixin, VectorIndex):
                             (self._table_name, record_id))
             check()
 
+    @staticmethod
+    def _stored_metadata(record):
+        # Legacy SQL predicates read category/type from metadata as well.
+        metadata = {key: value for key, value in record.metadata.items() if key != "_embedding"}
+        return indexed_metadata({**metadata, **{
+            key: record.filters[key] for key in ("category", "context_type")
+            if key in record.filters
+        }})
+
+    def validate_records(self, records: list[IndexRecord]) -> None:
+        """Validate the actual SQL projection before migration writes content."""
+        from core.sql_payload import validate_sql_strings
+
+        for record in records:
+            validate_sql_strings([
+                record.id, record.uri, record.text, record.filters,
+                self._stored_metadata(record),
+            ])
+
     def upsert(self, records: list[IndexRecord]) -> None:
         """Add or update records in the index.
 
         Uses MERGE INTO for openGauss compatibility (ON CONFLICT not supported).
-        Per-record errors are logged and skipped to avoid poisoning the connection.
+        Confirmed failures are skipped only outside strict outbox projection.
         """
         if not records:
             return
 
-        conn = self._get_connection()
-        try:
+        with self._borrowed_connection() as conn:
             for record in records:
-                embedding = record.metadata.get("_embedding")
-                if embedding is None:
-                    logger.warning("Skipping record %s: missing '_embedding'", record.id)
-                    continue
+                with before_persistent_write():
+                    embedding = record.metadata.get("_embedding")
+                    if embedding is None:
+                        logger.warning("Skipping record %s: missing '_embedding'", record.id)
+                        continue
 
-                embedding_str = _vec_literal(embedding)
-                filters_json = Json(record.filters)
-                # Legacy SQL predicates read these fields from metadata; keep
-                # that projection aligned with the canonical filter values.
-                metadata = dict(record.metadata)
-                metadata.pop("_embedding")
-                metadata.update({key: record.filters[key] for key in ("category", "context_type")
-                                 if key in record.filters})
-                metadata_json = Json(indexed_metadata(metadata))
+                    embedding_str = _vec_literal(embedding)
+                    filters_json = Json(record.filters)
+                    metadata_json = Json(self._stored_metadata(record))
 
-                # Extract explicit security columns from filters
-                acct = record.filters.get("account_id")
-                owner = record.filters.get("owner_space")
-                kind = record.metadata.get("record_kind", "node_content")
-                space_id = record.filters.get("space_id")
-                node_id = record.metadata.get("node_id")
-                # M3 scope columns. Prefer the record's scope filters,
-                # with metadata as a fallback for older writers.
-                # Mirror them to dedicated SQL columns so
-                # the WHERE clause can index-scan instead of doing
-                # ``metadata @> '{"video_id": ...}'::jsonb`` for every
-                # call. None is preserved (NOT coerced to empty string)
-                # so partial indexes still cover the populated rows.
-                video_id = record.filters.get("video_id", record.metadata.get("video_id"))
-                extractor_type = record.filters.get(
-                    "extractor_type", record.metadata.get("extractor_type")
-                )
-                before_clip = record.metadata.get("before_clip")
+                    # Extract explicit security columns from filters
+                    acct = record.filters.get("account_id")
+                    owner = record.filters.get("owner_space")
+                    kind = record.metadata.get("record_kind", "node_content")
+                    space_id = record.filters.get("space_id")
+                    node_id = record.metadata.get("node_id")
+                    # M3 scope columns. Prefer the record's scope filters,
+                    # with metadata as a fallback for older writers.
+                    # Mirror them to dedicated SQL columns so
+                    # the WHERE clause can index-scan instead of doing
+                    # ``metadata @> '{"video_id": ...}'::jsonb`` for every
+                    # call. None is preserved (NOT coerced to empty string)
+                    # so partial indexes still cover the populated rows.
+                    video_id = record.filters.get("video_id", record.metadata.get("video_id"))
+                    extractor_type = record.filters.get(
+                        "extractor_type", record.metadata.get("extractor_type")
+                    )
+                    before_clip = record.metadata.get("before_clip")
 
                 try:
-                    with conn.cursor() as cur:
+                    with sql_transaction_outcome(conn), conn.cursor() as cur:
                         self._lock_projection(cur, [record.id])
                         # IDs should already be account-scoped. Fail closed on
                         # a legacy/global ID collision: it must hit the unique
@@ -544,17 +565,13 @@ class OpenGaussVectorIndex(PoolAdapterMixin, VectorIndex):
                             acct, owner, record.uri, node_id, kind, space_id,
                             video_id, extractor_type, before_clip,
                         ))
-                    conn.commit()
                 except Exception as exc:
                     logger.warning(
-                        "Upsert failed for record %s (uri=%s), rolling back: %s",
+                        "Upsert failed for record %s (uri=%s), transaction failed: %s",
                         record.id, record.uri, exc,
                     )
-                    conn.rollback()
-                    if current_projection_owner() is not None:
+                    if current_projection_owner() is not None or not sql_write_settled(exc):
                         raise
-        finally:
-            self._return_connection(conn)
 
     def get_records_by_clips(self, filters: dict[str, Any], clip_ids: list[int]) -> list[IndexRecord]:
         clips = validate_clip_lookup(filters, clip_ids)
@@ -776,17 +793,13 @@ class OpenGaussVectorIndex(PoolAdapterMixin, VectorIndex):
         if not ids:
             return
 
-        conn = self._get_connection()
-        try:
+        with self._connection_transaction() as conn:
             with conn.cursor() as cur:
                 self._lock_projection(cur, ids)
                 cur.execute(
                     f"DELETE FROM {self._table_name} WHERE id = ANY(%s)",
                     (ids,)
                 )
-                conn.commit()
-        finally:
-            self._return_connection(conn)
 
     def search_by_vector(
         self,
@@ -945,6 +958,12 @@ class OpenGaussVectorIndex(PoolAdapterMixin, VectorIndex):
             else:
                 clauses.append("COALESCE(owner_space, filters->>'owner_space') = %(f_owner_space)s")
             params["f_owner_space"] = owner
+        # Shared projections keep their authoritative scope and revision in
+        # filters, independently of descriptive metadata.
+        for key in SHARED_VECTOR_FILTER_FIELDS:
+            if key in f:
+                clauses.append(f"filters @> %(f_{key})s::jsonb")
+                params[f"f_{key}"] = json.dumps({key: f[key]})
         if "resource_type" in f:
             resource_type = f["resource_type"]
             if isinstance(resource_type, list):
@@ -1085,17 +1104,13 @@ class OpenGaussVectorIndex(PoolAdapterMixin, VectorIndex):
         Returns:
             Count of deleted records
         """
-        conn = self._get_connection()
-        try:
+        with self._connection_transaction() as conn:
             with conn.cursor() as cur:
                 cur.execute(
                     f"DELETE FROM {self._table_name} WHERE filters->>'account_id' = %(account_id)s",
                     {"account_id": account_id}
                 )
-                conn.commit()
                 return cur.rowcount
-        finally:
-            self._return_connection(conn)
 
     def count(self, filters: dict[str, Any] | None = None) -> int:
         """Count index records, optionally constrained by filters."""
@@ -1121,8 +1136,7 @@ class OpenGaussVectorIndex(PoolAdapterMixin, VectorIndex):
         Returns:
             Count of deleted records
         """
-        conn = self._get_connection()
-        try:
+        with self._connection_transaction() as conn:
             with conn.cursor() as cur:
                 cur.execute(
                     f"DELETE FROM {self._table_name} "
@@ -1130,10 +1144,7 @@ class OpenGaussVectorIndex(PoolAdapterMixin, VectorIndex):
                     "  AND filters->>'owner_space' = %(owner_space)s",
                     {"account_id": account_id, "owner_space": owner_space}
                 )
-                conn.commit()
                 return cur.rowcount
-        finally:
-            self._return_connection(conn)
 
     def close(self) -> None:
         """Close owned connections, leaving a shared pool to its owner."""

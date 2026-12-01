@@ -476,6 +476,7 @@ class ExternalKnowledgeBaseConfig:
     base_url: str
     api_key: str = field(repr=False)
     account_namespaces: dict[str, str]
+    request_timeout_seconds: float = 10.0
 
     def __post_init__(self) -> None:
         if not isinstance(self.provider, str) or not self.provider.strip():
@@ -495,6 +496,14 @@ class ExternalKnowledgeBaseConfig:
             )
         if len(set(namespaces.values())) != len(namespaces):
             raise ValueError("knowledge_base.external.account_namespaces must be one-to-one")
+        timeout = self.request_timeout_seconds
+        if (
+            isinstance(timeout, bool)
+            or not isinstance(timeout, (int, float))
+            or not math.isfinite(timeout)
+            or timeout <= 0
+        ):
+            raise ValueError("knowledge_base.external.request_timeout_seconds must be finite and positive")
 
 
 def _validate_knowledge_base_url(base_url: str) -> None:
@@ -565,6 +574,12 @@ class KnowledgeBaseConfig:
                 base_url=strings["base_url"],
                 api_key=strings["api_key"],
                 account_namespaces=namespaces,
+                request_timeout_seconds=_resolve(
+                    external.get("request_timeout_seconds"),
+                    env_prefix + "REQUEST_TIMEOUT_SECONDS",
+                    10.0,
+                    float,
+                ),
             ),
         )
 
@@ -708,6 +723,8 @@ class OgMemConfig:
 
     # -- Storage backend -------------------------------------------------------
     storage_backend: str = "agfs"  # "agfs" | "sql"
+    migration_workspace: str = ".ogmemory/migration"
+    migration_asset_root: str | None = None
     sql_dialect: str | None = None  # Shared vector databases are identified at startup when omitted.
     sql_connection_string: str | None = None
     sql_pool_size: int = 5
@@ -872,6 +889,7 @@ class OgMemConfig:
     # Explicit opt-in, independent of the generative LLM and eager/lazy mode.
     decision: DecisionConfig | None = None
     shared_spaces_enabled: bool = False
+    memorybot_enabled: bool = False
 
     # Appended to retain positional compatibility. Evidence has no independent switch.
     extraction_engine: str = "llm"
@@ -1366,6 +1384,8 @@ class OgMemConfig:
             config_path: Explicit path to YAML.  Falls back to ``OGMEM_CONFIG``
                          env var, then ``/etc/ogmem/config.yaml``.
         """
+        from memorybot.config import bot_enabled
+
         path = config_path or os.environ.get("OGMEM_CONFIG") or DEFAULT_CONFIG_PATH
         raw = _apply_model_config_overrides(_load_yaml(path))
 
@@ -2180,6 +2200,7 @@ class OgMemConfig:
             # Storage backend. STORAGE_DB_CONNECTION_STRING is the canonical
             # env name (paired with the STORAGE_DB_* deploy vars); the older
             # SQL_CONNECTION_STRING spelling remains as a legacy alias.
+            memorybot_enabled=bot_enabled(raw.get("bot") or {}),
             shared_spaces_enabled=_resolve_bool(
                 (raw.get("shared_spaces") or {}).get("enabled"),
                 "OGMEM_SHARED_SPACES_ENABLED", False,
@@ -2189,6 +2210,10 @@ class OgMemConfig:
                 "STORAGE_BACKEND",
                 "agfs",
             ),
+            migration_workspace=_resolve(
+                storage.get("migration_workspace"), "OGMEM_MIGRATION_WORKSPACE", ".ogmemory/migration",
+            ),
+            migration_asset_root=_resolve(storage.get('migration_asset_root'), 'OGMEM_MIGRATION_ASSET_ROOT', None),
             sql_dialect=_resolve(
                 storage.get("dialect"),
                 "SQL_DIALECT",

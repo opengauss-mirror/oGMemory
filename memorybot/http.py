@@ -19,6 +19,8 @@ from werkzeug.wsgi import get_input_stream
 from core.errors import AccessDeniedError, NodeNotFoundError
 from core.models import Role
 from memorybot import models
+from memorybot.authorization import request_authorization, resolve_request_identity
+from memorybot.identity_routes import register_identity_routes
 from memorybot.models import BotError, jsonable, new_id
 from memorybot.store import TERMINAL, UPLOAD_OPERATION, Conflict, LeaseLost, NotFound
 from retrieval.owner_scope import canonical_owner_space
@@ -36,14 +38,44 @@ def create_blueprint(get_service, *, inherit_upload_limit=True):
         g.bot_request_id = request.headers.get("Idempotency-Key") or new_id("req")
         if request.path.startswith(prefix):
             svc = get_service()
-            g.bot_ctx = svc.authenticate(
-                dict(request.headers), agent_id=request.args.get("agent_id", "")
-            )
+            principal = resolve_request_identity(svc.memory, dict(request.headers),
+                                                 agent_id=request.args.get("agent_id", ""))
+            g.bot_actor, g.bot_ctx = principal.actor, principal.context
+            g.bot_scope = None
+            g.bot_authorization_token = request_authorization.set(principal.authorization)
+            setup_paths = {prefix + "/config", prefix + "/context", prefix + "/context-preview"}
+            if g.bot_ctx is None and request.path not in setup_paths:
+                raise BotError("IDENTITY_SETUP_REQUIRED", "请选择会话所属租户和执行用户", 409)
+            binding_id = request.args.get("binding_id")
+            contextual = request.path.startswith((prefix + "/sessions/", prefix + "/identities", prefix + "/context"))
+            context_session = None
+            if g.bot_ctx is not None and request.args.get("context_session_id") and not contextual:
+                context_session = svc.get_object(g.bot_ctx, "session", {"session_id": request.args["context_session_id"]})
+                binding_id = context_session.get("binding_id")
+                g.bot_ctx = svc._agent_context(g.bot_ctx, context_session["agent_id"], context_session["session_id"])
+                g.bot_scope = context_session["scope"]
+            if binding_id and g.bot_ctx is not None and not contextual:
+                binding = svc.identities.get(g.bot_ctx, binding_id)
+                if binding["state"] != "ready":
+                    raise BotError("IDENTITY_SETUP_REQUIRED", "请先完成专用Agent注册", 409)
+                g.bot_ctx = svc._agent_context(g.bot_ctx, binding["agent_id"], g.bot_ctx.session_id)
+                g.bot_scope = context_session["scope"] if context_session is not None else binding["default_scope"]
+                with svc.store.transaction(g.bot_ctx.account_id, g.bot_ctx.user_id) as tx:
+                    stored = svc.require(tx, "bot_identity", {"binding_id": binding_id})
+                principal.authorization.update(binding_id=binding_id, binding_operation_id=stored["operation_id"],
+                                               identity_revision=binding["revision"], scope=g.bot_scope)
         if request.path == prefix + "/files" and request.method == "POST":
             upload_limit = 51 * 1024 * 1024
             configured_limit = request.max_content_length if inherit_upload_limit else None
             limit = upload_limit if configured_limit is None else min(upload_limit, configured_limit)
             request.stream = get_input_stream(request.environ, max_content_length=limit)
+
+    @bp.teardown_request
+    def release_authorization(exc):
+        token = getattr(g, "bot_authorization_token", None)
+        if token is not None:
+            request_authorization.reset(token)
+            g.bot_authorization_token = None
 
     @bp.after_request
     def response_headers(response):
@@ -181,6 +213,30 @@ def create_blueprint(get_service, *, inherit_upload_limit=True):
             **paging(),
         )
 
+    def read_scope(*, optional=False):
+        from memorybot.read_scope import memory_owners, node_uri
+
+        base = getattr(g, "bot_scope", None)
+        filtered = any(key in request.args for key in ("memory_scope", "memory_owner", "resource_uri", "knowledge_base_id"))
+        if optional and base is None and not filtered:
+            return None
+        owners = request.args.getlist("memory_owner") if "memory_owner" in request.args else None
+        resources = request.args.getlist("resource_uri")
+        knowledge_bases = request.args.getlist("knowledge_base_id")
+        if base is not None:
+            allowed = set(memory_owners(g.bot_ctx, base))
+            owners = sorted(allowed if owners is None else allowed & set(owners))
+            selected = base.get("resource_ids", [])
+            resources = ([uri for uri in resources if node_uri(uri) in {node_uri(item) for item in selected}]
+                         if "resource_uri" in request.args else selected)
+            selected_bases = base.get("knowledge_base_ids", [])
+            knowledge_bases = ([value for value in knowledge_bases if value in selected_bases]
+                               if "knowledge_base_id" in request.args else selected_bases)
+        return models.Scope(
+            memory_scope=request.args.get("memory_scope", (base or {}).get("memory_scope", "user")),
+            memory_owners=owners, resource_ids=resources, knowledge_base_ids=knowledge_bases,
+        ).model_dump(exclude_none=True)
+
     @bp.get("/bot")
     @bp.get("/bot/")
     def home():
@@ -198,15 +254,17 @@ def create_blueprint(get_service, *, inherit_upload_limit=True):
 
     @bp.post(prefix + "/sessions")
     def create_session():
-        data = body(models.SessionCreate)
+        model = models.SessionCreate.model_validate(request.get_json())
+        data = model.model_dump(mode="json")
+        if model.binding_id and "scope" not in model.model_fields_set:
+            data.pop("scope")
         return mutate(data, lambda tx: get_service().create_session(g.bot_ctx, tx, data))
 
     @bp.get(prefix + "/agents")
     def agents():
-        from server.memory_viewer import _visible_agents
+        from memorybot.read_scope import native_owner_spaces
 
-        svc = get_service()
-        values = sorted(set(_visible_agents(svc.memory, g.bot_ctx)))
+        values = sorted(owner[6:] for owner in native_owner_spaces(g.bot_ctx) if owner.startswith("agent:"))
         return ok(
             {
                 "items": [{"agent_id": value} for value in values],
@@ -524,12 +582,7 @@ def create_blueprint(get_service, *, inherit_upload_limit=True):
         svc = get_service()
         agent_id = request.args.get("agent_id", "memorybot")
         ctx = svc._agent_context(g.bot_ctx, agent_id, g.bot_ctx.session_id)
-        scope = None
-        if "memory_scope" in request.args or "resource_uri" in request.args:
-            scope = models.Scope(
-                memory_scope=request.args.get("memory_scope", "user"),
-                resource_ids=request.args.getlist("resource_uri"),
-            ).model_dump()
+        scope = read_scope(optional=True)
         q, format_ = request.args.get("q", "").strip(), request.args.get("output_format")
         if len(q) > 128 or (format_ and format_ not in {"markdown", "csv"}):
             raise BotError("INVALID_ARGUMENT", "模板查询字段无效")
@@ -581,9 +634,7 @@ def create_blueprint(get_service, *, inherit_upload_limit=True):
     @bp.get(prefix + "/memories")
     def memories():
         svc, ctx = get_service(), g.bot_ctx
-        scope = models.Scope(
-            memory_scope=request.args.get("memory_scope", "user"),
-        ).model_dump()
+        scope = read_scope()
         q = request.args.get("q", "")
         if len(q) > 2048:
             raise BotError("INVALID_ARGUMENT", "查询文字过长", details={"field": "q"})
@@ -599,7 +650,8 @@ def create_blueprint(get_service, *, inherit_upload_limit=True):
         )
         hidden = {row["memory_uri"] for row in forgotten}
         if uri:
-            record = svc.gateway.read_memory(ctx, uri)
+            selected_scope = scope if getattr(g, "bot_scope", None) is not None or "memory_scope" in request.args or "memory_owner" in request.args else None
+            record = svc.gateway.read_memory(ctx, uri, scope=selected_scope)
             rows = [record] if offset == 0 and record["uri"] not in hidden else []
             has_more = False
         else:
@@ -609,13 +661,19 @@ def create_blueprint(get_service, *, inherit_upload_limit=True):
         can_forget_agent_memory = ctx.role in {Role.ADMIN, Role.ROOT}
         for row in rows:
             owner_space = canonical_owner_space(row.get("owner_space") or "")
+            supports_memory_actions = not row.get("knowledge_base_id")
             item = {
                 key: row.get(key)
                 for key in ("uri", "title", "text", "source_refs", "updated_at", "category", "owner_space")
             }
-            item["can_forget"] = row.get("category") != "profile" and (
+            item["can_correct"] = supports_memory_actions and (
+                not (request_authorization.get() or {}).get("binding_id")
+                or owner_space in {ctx.user_space_name(), ctx.agent_space_name()}
+            )
+            item["can_forget"] = supports_memory_actions and row.get("category") != "profile" and (
                 owner_space == ctx.user_space_name()
-                or (can_forget_agent_memory and owner_space.startswith("agent:"))
+                or (can_forget_agent_memory and owner_space.startswith("agent:")
+                    and (not (request_authorization.get() or {}).get("binding_id") or owner_space == ctx.agent_space_name()))
             )
             items.append(item)
         return ok({"items": items, "next_cursor": next_cursor})
@@ -628,4 +686,5 @@ def create_blueprint(get_service, *, inherit_upload_limit=True):
             lambda tx: get_service().memory_action(g.bot_ctx, tx, data, g.bot_request_id),
         )
 
+    register_identity_routes(bp, get_service, ok)
     return bp

@@ -443,6 +443,10 @@ CREATE TABLE IF NOT EXISTS cp_agents (
     PRIMARY KEY (account_id, agent_id)
 );
 ALTER TABLE cp_agents ADD COLUMN IF NOT EXISTS status VARCHAR(16) NOT NULL DEFAULT 'active';
+ALTER TABLE cp_agents ADD COLUMN IF NOT EXISTS purpose VARCHAR(32) NOT NULL DEFAULT '';
+ALTER TABLE cp_agents ADD COLUMN IF NOT EXISTS provisioning_operation_id VARCHAR(64) NOT NULL DEFAULT '';
+ALTER TABLE cp_agents ADD COLUMN IF NOT EXISTS display_name VARCHAR(64) NOT NULL DEFAULT '';
+ALTER TABLE cp_agents ADD COLUMN IF NOT EXISTS description VARCHAR(240) NOT NULL DEFAULT '';
 CREATE INDEX IF NOT EXISTS idx_cp_agents_owner_active
     ON cp_agents (account_id, owner_user_id, agent_id) WHERE status = 'active';
 

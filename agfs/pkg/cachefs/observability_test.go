@@ -2,9 +2,7 @@ package cachefs
 
 import (
 	"encoding/json"
-	"errors"
 	"fmt"
-	"io"
 	"runtime"
 	"strings"
 	"sync"
@@ -250,17 +248,11 @@ type observationReadResult struct {
 	err  error
 }
 
-func waitObservationRead(t *testing.T, f *FS, results <-chan observationReadResult, description string) {
+func waitObservationRead(t *testing.T, f *FS, results <-chan observationReadResult, p, want, description string) {
 	t.Helper()
 	select {
 	case result := <-results:
-		if result.err != nil && !errors.Is(result.err, io.EOF) {
-			t.Error(result.err)
-			return
-		}
-		if string(result.data) != "data" {
-			t.Errorf("/x: got %q want %q", result.data, "data")
-		}
+		assertReadResult(t, p, want, result.data, result.err)
 	case <-time.After(5 * time.Second):
 		t.Fatalf("waiting for %s: %+v", description, f.Stats())
 	}
@@ -286,7 +278,7 @@ func TestObservationContendedLocks(t *testing.T) {
 			t.Fatalf("blocked read recorded backend work or completed wait: %+v", blocked)
 		}
 	}()
-	waitObservationRead(t, f, readDone, "contended read completion")
+	waitObservationRead(t, f, readDone, "/x", "data", "contended read completion")
 	afterRead := observations(t, f)
 	if afterRead["ReadLockWaitNs"] <= before["ReadLockWaitNs"] {
 		t.Fatal("completed read wait was not recorded")
@@ -334,8 +326,8 @@ func TestObservationCoalescedBackendCalls(t *testing.T) {
 				t.Fatalf("blocked backend operation miscounted: %+v", blocked)
 			}
 			release()
-			waitObservationRead(t, f, done, "first coalesced read completion")
-			waitObservationRead(t, f, done, "second coalesced read completion")
+			waitObservationRead(t, f, done, "/x", "data", "first coalesced read completion")
+			waitObservationRead(t, f, done, "/x", "data", "second coalesced read completion")
 			want := uint64(1)
 			if oversized {
 				want = 2

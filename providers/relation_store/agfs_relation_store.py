@@ -25,6 +25,10 @@ class AGFSRelationStore(RelationStore):
     Format: JSON array of RelationEdge objects.
     """
 
+    migration_read_methods = frozenset({
+        'get_edges', 'get_one_hop'
+    })
+
     def __init__(self, client: AGFSClient, mount_prefix: str = "/local", *, fs=None):
         """Initialize AGFSRelationStore.
 

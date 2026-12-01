@@ -1,6 +1,7 @@
 """Persist recovery-point directory entries before recording backup readiness."""
 import hashlib
 import os
+import shutil
 import sqlite3
 from contextlib import closing
 from pathlib import Path
@@ -23,6 +24,20 @@ def sync_directory_and_parent(path):
 def file_digest(path):
     with Path(path).open("rb") as stream:
         return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def export_staging_prefix(destination):
+    return f'.{destination.name}-'
+
+
+def discard_export_artifacts(destination):
+    destination.unlink(missing_ok=True)
+    for staging in destination.parent.glob(export_staging_prefix(destination) + '*'):
+        if staging.is_symlink():
+            staging.unlink()
+        elif staging.is_dir():
+            shutil.rmtree(staging)
+    sync_directory_and_parent(destination.parent)
 
 
 def open_readonly_backup_db(path):

@@ -107,6 +107,12 @@ def decode_utf8_range(data: bytes, offset_bytes: int, length_bytes: int) -> dict
 
 
 class ToolResultArtifactStore(ABC):
+
+    migration_read_methods = frozenset({
+        'list',
+        'read_all', 'read_metadata', 'read_range'
+    })
+
     @abstractmethod
     def write(self, metadata: ArtifactMetadata, output_text: str, ctx: RequestContext) -> bool:
         """Commit output and metadata; return True when an identical artifact was reused."""
@@ -148,6 +154,10 @@ class ToolResultArtifactStore(ABC):
 
 class UnavailableToolResultArtifactStore(ToolResultArtifactStore):
     """Fail-closed store used when an enabled backend cannot initialize."""
+
+    migration_read_methods = frozenset({
+        'read_all', 'read_metadata'
+    })
 
     def __init__(self, error: Exception):
         self.error = error

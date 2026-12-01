@@ -216,6 +216,66 @@ class TenantAdminService:
         )
         return {"agent_id": agent_id, **payload["agents"][agent_id]}
 
+    def ensure_memorybot_agent(
+        self, ctx: RequestContext, agent_id: str, operation_id: str,
+        display_name: str = "", description: str = "", *, user_created_at,
+    ) -> dict:
+        """Provision the caller's dedicated Agent using its persisted reservation."""
+        self._validate_id(agent_id, "agent_id")
+        self._validate_id(operation_id, "operation_id")
+        if len(display_name) > 64 or len(description) > 240:
+            raise ValueError("dedicated Agent name or description exceeds its limit")
+        register = getattr(self._store, "ensure_memorybot_agent", None)
+        if register is not None:
+            result = register(
+                ctx.account_id, ctx.user_id, user_created_at, agent_id,
+                operation_id, display_name, description,
+            )
+        else:
+            with self._key_manager.identity_mutation(ctx.account_id):
+                self.require_active_account(ctx, ctx.account_id, admin_only=False)
+                user = next((row for row in self._key_manager.get_users(ctx.account_id)
+                             if row["user_id"] == ctx.user_id), None)
+                expected = datetime.fromisoformat(str(user_created_at).replace("Z", "+00:00"))
+                if not user or datetime.fromisoformat(user["created_at"].replace("Z", "+00:00")) != expected:
+                    raise PermissionError("user identity has changed")
+                path = self._store.agents_path(ctx.account_id)
+                payload = self._store.read_json(path, {"agents": {}})
+                agents = payload.setdefault("agents", {})
+                meta = agents.get(agent_id)
+                if meta is not None:
+                    if (meta.get("owner_user_id"), meta.get("purpose"),
+                        meta.get("provisioning_operation_id"), meta.get("status", "active")) != (
+                            ctx.user_id, "memorybot", operation_id, "active"
+                        ):
+                        raise PermissionError("dedicated Agent registration differs from its reservation")
+                else:
+                    meta = {
+                        "owner_user_id": ctx.user_id, "purpose": "memorybot",
+                        "provisioning_operation_id": operation_id,
+                        "display_name": display_name, "description": description,
+                        "created_at": datetime.now(UTC).isoformat(), "status": "active",
+                    }
+                    agents[agent_id] = meta
+                    self._store.write_json(path, payload)
+                result = {"agent_id": agent_id, **meta}
+        self._audit.record(
+            ctx.account_id, actor=ctx.user_id, target=f"agent:{agent_id}",
+            action="memorybot_agent_ensured", result="success", trace_id=ctx.trace_id,
+            details={"owner_user_id": ctx.user_id, "provisioning_operation_id": operation_id},
+        )
+        return result
+
+    def get_memorybot_agent(self, ctx: RequestContext, agent_id: str, operation_id: str) -> dict:
+        payload = self._store.read_json(self._store.agents_path(ctx.account_id), {"agents": {}})
+        meta = payload.get("agents", {}).get(agent_id)
+        if not meta or (
+            meta.get("owner_user_id"), meta.get("purpose"),
+            meta.get("provisioning_operation_id"), meta.get("status", "active")
+        ) != (ctx.user_id, "memorybot", operation_id, "active"):
+            raise PermissionError("dedicated Agent registration differs from its reservation")
+        return {"agent_id": agent_id, **meta}
+
     def get_agent(self, ctx: RequestContext, account_id: str, agent_id: str) -> dict:
         self._require_account_admin(ctx, account_id)
         payload = self._store.read_json(self._store.agents_path(account_id), {"agents": {}})

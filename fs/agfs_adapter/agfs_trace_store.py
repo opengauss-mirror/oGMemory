@@ -16,6 +16,7 @@ from datetime import UTC, datetime, timedelta
 
 from pyagfs.exceptions import AGFSClientError
 
+from fs.trace_contract import TRACE_READ_METHODS, TRACE_RUNTIME_WRITES
 from skills.artifact import validate_skill_publication
 
 
@@ -56,6 +57,10 @@ def _turn_id(
 
 class AGFSTraceEventStore:
     """Single-instance AGFS implementation of the lifecycle trace repository."""
+
+    migration_private_writes = frozenset({'_mkdir_p', '_remove_if_present', '_replace_file'})
+    migration_runtime_writes = TRACE_RUNTIME_WRITES | migration_private_writes
+    migration_read_methods = TRACE_READ_METHODS
 
     def __init__(self, *, client, mount_prefix: str = "/local", max_turn_events: int = 128) -> None:
         if max_turn_events < 2 or max_turn_events > 1024:

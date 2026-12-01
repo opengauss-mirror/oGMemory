@@ -72,6 +72,7 @@ from server.mcp_tools import (
 )
 from server.mcp_tools import write_memory as write_memory_tool
 from server.memory_service import MemoryService
+from server.service_factory import close_service, create_service
 from service.tool_output import parse_tool_output_uri
 
 logger = logging.getLogger("ogmem.mcp")
@@ -308,10 +309,24 @@ def _raw_string_argument(value: Any, info: ValidationInfo) -> Any:
 
 
 class _CaptureMCPRequestContext:
+    def __init__(self, service=None):
+        self.service = service
+
     async def __call__(self, ctx: Any, call_next: Any) -> Any:
+        from service.migration.maintenance import MaintenanceError
+
         token = _CURRENT_MCP_REQUEST_CONTEXT.set(ctx)
         try:
-            return await call_next(ctx)
+            from contextlib import nullcontext
+
+            admission = getattr(self.service, "_admission", None)
+            with admission.scope() if admission is not None else nullcontext():
+                return await call_next(ctx)
+        except MaintenanceError as exc:
+            from mcp.shared.exceptions import MCPError
+
+            raise MCPError(-32004, 'migration_maintenance',
+                           data={'status': 503, 'retryable': True}) from exc
         finally:
             _CURRENT_MCP_REQUEST_CONTEXT.reset(token)
 
@@ -362,7 +377,7 @@ class WorkspaceFileEditInput(BaseModel):
 @lru_cache(maxsize=1)
 def get_memory_service(config_path: str | None = None) -> MemoryService:
     cfg = get_config(config_path)
-    return MemoryService(config=cfg)
+    return create_service(cfg)
 
 
 def create_mcp_server(
@@ -387,7 +402,7 @@ def create_mcp_server(
         ) from exc
 
     cfg = config or getattr(service, "_cfg", None) or get_config()
-    service = service or MemoryService(config=cfg)
+    service = service or create_service(cfg)
     code_toolset = mcp_code_toolset_enabled(cfg)
 
     bind_host = host or cfg.mcp_host
@@ -408,7 +423,7 @@ def create_mcp_server(
         "oGMemory",
         instructions=_mcp_instructions_for_config(cfg),
         version=server_version,
-        middleware=[_CaptureMCPRequestContext()],
+        middleware=[_CaptureMCPRequestContext(service)],
     )
     mcp._ogmemory_runtime_settings = runtime
 
@@ -585,7 +600,10 @@ def create_mcp_server(
             old_string: Annotated[StrictStr | None, Field(description=_EDIT_OLD_DESCRIPTION)] = None,
             new_string: Annotated[StrictStr | None, Field(description=_EDIT_NEW_DESCRIPTION)] = None,
             replace_all: bool = False,
-            root: Annotated[StrictStr | None, Field(description=_EDIT_ROOT_DESCRIPTION)] = None,
+            root: Annotated[
+                StrictStr | None,
+                Field(description=_EDIT_ROOT_DESCRIPTION + " Also used for edits items without a root."),
+            ] = None,
             edits: Annotated[
                 list[WorkspaceFileEditInput] | None,
                 Field(
@@ -605,12 +623,14 @@ def create_mcp_server(
 
             single = (path, old_string, new_string)
             if edits is not None:
-                if any(value is not None for value in single) or replace_all or root is not None:
+                if any(value is not None for value in single) or replace_all:
                     raise ToolError(
-                        "invalid_arguments: No edit was applied. Pass either edits (each with its "
-                        "own root) or path/old_string/new_string/root, not both."
+                        "invalid_arguments: No edit was applied. Pass either edits or "
+                        "path/old_string/new_string, not both."
                     )
-                items = [edit.model_dump() for edit in edits]
+                # Agents often pass the hit root once for the whole batch; an item's own root wins.
+                items = [{**item, "root": root if item["root"] is None else item["root"]}
+                         for item in (edit.model_dump() for edit in edits)]
             elif any(value is None for value in single):
                 raise ToolError(
                     "invalid_arguments: No edit was applied. Pass path, old_string and new_string, "
@@ -1838,7 +1858,7 @@ def run_mcp_server(
     cfg = get_config(config_path)
     if not bool(getattr(cfg, "mcp_enabled", True)):
         raise RuntimeError("MCP server is disabled by configuration")
-    service = MemoryService(config=cfg)
+    service = create_service(cfg)
     try:
         if transport == "sse" and not service.get_auth_service().role_control_active():
             raise RuntimeError(
@@ -1861,6 +1881,4 @@ def run_mcp_server(
             return
         mcp.run(transport=transport)
     finally:
-        shutdown = getattr(service, "shutdown", None)
-        if callable(shutdown):
-            shutdown()
+        close_service(service)

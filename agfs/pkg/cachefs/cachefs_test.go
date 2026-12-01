@@ -140,6 +140,10 @@ func write(t *testing.T, f filesystem.FileSystem, p, v string) {
 func read(t *testing.T, f filesystem.FileSystem, p, want string) {
 	t.Helper()
 	b, e := f.Read(p, 0, -1)
+	assertReadResult(t, p, want, b, e)
+}
+func assertReadResult(t *testing.T, p, want string, b []byte, e error) {
+	t.Helper()
 	if e != nil && !errors.Is(e, io.EOF) {
 		t.Error(e)
 		return

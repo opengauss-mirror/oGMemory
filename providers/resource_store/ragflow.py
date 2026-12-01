@@ -209,6 +209,18 @@ class RagFlowResourceAdapter:
             raise RagFlowError("expected a RAGFlow document attachment")
         return response.content
 
+    def list_chunks(self, ref: RagFlowDocumentRef, *, limit: int = 20) -> list[ResourceChunk]:
+        """Read the document's indexed chunks in their native order."""
+        if limit < 1:
+            raise ValueError("reading chunks requires a positive limit")
+        data = self._json_request(
+            "GET", f"api/v1/datasets/{ref.dataset_id}/documents/{ref.document_id}/chunks",
+            params={"page": 1, "page_size": limit, "available": "true"},
+        )
+        resources = {(ref.dataset_id, ref.document_id): ref.resource}
+        rows = [row for row in self._search_rows(data) if row.get("available", True)]
+        return self._search_hits(rows, resources, limit)
+
     def delete(self, ref: RagFlowDocumentRef) -> int:
         data = self._json_request(
             "DELETE",

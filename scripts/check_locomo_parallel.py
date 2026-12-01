@@ -411,7 +411,7 @@ def main() -> int:
           f"{len(RESULTS) - fails - warns} ok, {warns} warnings, {fails} failures")
     if fails:
         print("FIX the failures above before starting the run — see "
-              "docs/locomo_parallel_runbook.md for every knob's why/how.")
+              "docs/testing/README.md for E2E concurrency knobs and usage.")
         return 1
     print(f"Stack is ready for the {args.phase} phase.")
     return 0

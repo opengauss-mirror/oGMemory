@@ -18,6 +18,10 @@ from .pathlock_request import encode_bounded_request
 
 DEFAULT_WRITE_CHUNK_SIZE = 1024 * 1024
 
+_AGFS_READ_METHODS = frozenset({'ls', 'read', 'stat'})
+# Third-party SDK classes have no project-owned migration declarations.
+AGFS_SDK_MIGRATION_READ_METHODS = {AGFSClient: _AGFS_READ_METHODS | {'cat'}}
+
 # The C library shares one mount table among all clients in a process.
 _mount_lock = threading.Lock()
 _mounts = {}
@@ -171,6 +175,8 @@ def confirmed_rejection(exc):
 
 
 class NativeAGFSClient:
+
+    migration_read_methods = _AGFS_READ_METHODS
 
     def __init__(self, library_path, config_path):
         library_path = str(Path(library_path).resolve())
@@ -355,14 +361,18 @@ class NativeAGFSClient:
         if get_limit is not None:
             get_limit.restype = c.c_int64
             max_chunk = int(get_limit())
+        encoded_path = path.encode()
         with self._volume_lock(path, shared=False):
             offset = 0
             while True:
                 chunk = stream.read(max_chunk)
-                value = self._json("WriteChunk", path.encode(), chunk, len(chunk), offset, int(offset == 0))
-                if value.get('bytes_written') != len(chunk):
+                if not isinstance(chunk, bytes):
+                    raise TypeError("AGFS recovery requires a binary stream")
+                length = len(chunk)
+                value = self._json("WriteChunk", encoded_path, chunk, length, offset, int(offset == 0))
+                if value.get('bytes_written') != length:
                     raise AGFSClientError('incomplete AGFS recovery write')
-                offset += len(chunk)
+                offset += length
                 if not chunk:
                     break
 
@@ -402,7 +412,7 @@ class NativeAGFSClient:
         self.lib.AGFS_FreeClient(self.id)
 
 
-def create_agfs_client(config, *, http_client_class=AGFSClient):
+def create_agfs_client(config, *, http_client_class=AGFSClient, with_pathlock=True):
     from .pathlock import configure_pathlock
     if config.agfs_transport == "native":
         client = NativeAGFSClient(config.agfs_native_library, config.agfs_native_config)
@@ -410,4 +420,4 @@ def create_agfs_client(config, *, http_client_class=AGFSClient):
         client = http_client_class(api_base_url=config.agfs_base_url)
     else:
         raise ValueError("agfs.transport must be http or native")
-    return configure_pathlock(client, config)
+    return configure_pathlock(client, config) if with_pathlock else client

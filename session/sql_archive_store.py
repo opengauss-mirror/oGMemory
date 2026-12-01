@@ -48,6 +48,12 @@ class SQLSessionArchiveStore(PoolAdapterMixin):
     ``session_archives`` table.
     """
 
+    migration_read_methods = frozenset({
+        'get_session_owner', 'list_archives', 'list_archives_since', 'read_archive',
+        'read_archive_abstract', 'read_archive_by_id'
+    })
+    migration_private_writes = frozenset({'_persist_archive'})
+
     def __init__(
         self,
         connection_string: str | None = None,
@@ -122,24 +128,11 @@ class SQLSessionArchiveStore(PoolAdapterMixin):
             }
         )
 
-        conn = self._get_connection()
         try:
-            self.bind_tenant(conn, ctx.account_id)
-            with conn.cursor() as cur:
-                params = (
-                    archive_id,
-                    session_id,
-                    ctx.account_id,
-                    abstract or "",
-                    overview or "",
-                    Json(messages),
-                    Json(archive_metadata),
-                    now,
-                    ctx.user_id,
-                    ctx.agent_id,
-                )
-                self.sql_dialect.insert_session_archive(cur, params)
-            conn.commit()
+            self._persist_archive(ctx.account_id, (
+                archive_id, session_id, ctx.account_id, abstract or '', overview or '',
+                Json(messages), Json(archive_metadata), now, ctx.user_id, ctx.agent_id,
+            ))
             return ArchiveWriteResult(
                 archive_id=archive_id,
                 session_id=session_id,
@@ -148,7 +141,8 @@ class SQLSessionArchiveStore(PoolAdapterMixin):
                 created_at=now,
             )
         except Exception as exc:
-            conn.rollback()
+            if getattr(exc, "write_not_started", False):
+                raise
             return ArchiveWriteResult(
                 archive_id=archive_id,
                 session_id=session_id,
@@ -156,8 +150,13 @@ class SQLSessionArchiveStore(PoolAdapterMixin):
                 success=False,
                 error=str(exc),
             )
-        finally:
-            self._return_connection(conn)
+
+    def _persist_archive(self, account_id, params):
+        # Let admission observe the transaction outcome before returning the
+        # public ArchiveWriteResult to callers of write_archive.
+        with self._connection_transaction() as conn, conn.cursor() as cur:
+            self.bind_tenant(conn, account_id)
+            self.sql_dialect.insert_session_archive(cur, params)
 
     def list_archives(self, session_id: str, ctx: RequestContext) -> list[ArchiveEntry]:
         """List all archives for a session, newest first."""

@@ -8,9 +8,7 @@ import hmac
 import json
 import logging
 import os
-import re
 import threading
-import traceback
 import uuid
 from pathlib import Path
 
@@ -22,43 +20,11 @@ from werkzeug.exceptions import (
     UnsupportedMediaType,
 )
 
+from service.migration.diagnostics import _failure_diagnostic
 from service.migration.engine import MigrationService
 from service.migration.package import PackageError
 
 logger = logging.getLogger(__name__)
-
-
-def _failure_diagnostic(error, cfg):
-    from skills.sanitizer import sanitize_trace_text
-
-    secrets = {os.environ.get("OGMEM_MIGRATION_API_KEY", "")}
-    for name, value in vars(cfg).items():
-        if isinstance(value, str) and re.search(
-            r"key|password|secret|token|connection_string", name, re.I
-        ):
-            secrets.add(value)
-            if "connection_string" in name and value:
-                try:
-                    from psycopg2.extensions import parse_dsn
-
-                    secrets.add(parse_dsn(value).get("password", ""))
-                except Exception:
-                    pass  # A malformed DSN must not prevent failure reporting.
-    secrets.discard("")
-    parts, seen = [], set()
-    while error is not None and id(error) not in seen:
-        seen.add(id(error))
-        # Keep call locations, but never source lines or local variable values.
-        frames = [
-            f"  {frame.f_globals.get('__name__', '<unknown>')}.{frame.f_code.co_name}:{line}"
-            for frame, line in traceback.walk_tb(error.__traceback__)
-        ]
-        reason = sanitize_trace_text(str(error))
-        for secret in sorted(secrets, key=len, reverse=True):
-            reason = reason.replace(secret, "[REDACTED_SECRET]")
-        parts.append("\n".join([*frames, f"{type(error).__name__}: {reason}"]))
-        error = error.__cause__ or (None if error.__suppress_context__ else error.__context__)
-    return "\nException chain:\n".join(parts)
 
 
 class MigrationJobs:
@@ -149,7 +115,7 @@ class MigrationJobs:
                     else f"{type(exc).__name__}: operation failed; inspect isolated target before retrying"
                 )
                 try:
-                    diagnostic = _failure_diagnostic(exc, self.cfg)
+                    diagnostic = _failure_diagnostic(exc, self.cfg, extra_secrets=(os.environ.get("OGMEM_MIGRATION_API_KEY", ""),))
                 except Exception:
                     diagnostic = f"{type(exc).__name__}: diagnostic unavailable"
                 # Only sanitized strings reach logging handlers; no raw exc_info.

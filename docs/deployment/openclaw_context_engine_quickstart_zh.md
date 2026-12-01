@@ -1,5 +1,9 @@
 # OpenClaw + oGMemory Context Engine 源码部署教程
 
+[部署与运维总览](README_zh.md) · [English](openclaw_context_engine_quickstart.md) | 中文
+
+> 如需 Docker 容器部署请见 [Docker 镜像构建与部署指南](docker_deployment_guide.md)。
+
 本文用于在一台 Linux 服务器上直接运行 OpenClaw 和 oGMemory，不使用 Docker。
 
 运行结构：
@@ -17,10 +21,10 @@ oGMemory HTTP :8090
         +-- Chroma            本地持久化向量库
 ```
 
-本文使用：
+适用环境：
 
-- OpenClaw `2026.6.9`。这是当前 oGMemory `dev` 分支 `docker/Dockerfile.openclaw` 固定的兼容基线；
-- oGMemory [`dev`](https://gitcode.com/opengauss/oGMemory/tree/dev) 分支；
+- OpenClaw `2026.6.9`（与 `docker/Dockerfile.openclaw` 配套版本）；
+- oGMemory 源码仓库（`https://gitcode.com/opengauss/oGMemory`）；
 - Python 3.11+；
 - Go 1.22+；
 - Chroma 本地向量库；
@@ -29,13 +33,13 @@ oGMemory HTTP :8090
 
 OpenClaw 按本文配置仅监听回环地址；当前源码启动器会让 ContextEngine 监听 `0.0.0.0:8090`，并让 AGFS 监听所有网卡的 `1833` 端口。开始部署前，必须通过云安全组或宿主机防火墙禁止外部访问 `8090` 和 `1833`。远程使用建议通过 SSH 隧道，不直接暴露 18789、8090、1833。
 
-# 第一章：拉起 OpenClaw
+## 1. 拉起 OpenClaw
 
-## 1.1 安装 OpenClaw
+### 1.1 安装 OpenClaw
 
 OpenClaw 官方安装器会准备兼容的 Node.js。当前官方要求 Node `22.22.3+`、`24.15+` 或 `25.9+`。
 
-安装与 oGMemory 当前基线一致的版本：
+安装推荐版本：
 
 ```bash
 curl -fsSL --proto '=https' --tlsv1.2 https://openclaw.ai/install.sh \
@@ -54,7 +58,7 @@ OpenClaw 官方参考：
 - [安装](https://docs.openclaw.ai/zh-CN/install)
 - [Gateway 运维](https://docs.openclaw.ai/gateway)
 
-## 1.2 初始化模型和 Gateway
+### 1.2 初始化模型和 Gateway
 
 运行交互式向导：
 
@@ -75,7 +79,7 @@ openclaw onboard --install-daemon
 sudo loginctl enable-linger "$(whoami)"
 ```
 
-## 1.3 验证 OpenClaw
+### 1.3 验证 OpenClaw
 
 ```bash
 openclaw doctor
@@ -98,11 +102,11 @@ openclaw logs --follow
 
 此时 OpenClaw 已独立运行，但尚未接入 oGMemory。
 
-# 第二章：拉起 oGMemory
+## 2. 拉起 oGMemory
 
 本章从源码编译 AGFS，并从源码运行 ContextEngine 和 IndexService。使用 AGFS + Chroma，不依赖 PostgreSQL 或 openGauss。
 
-## 2.1 检查环境
+### 2.1 检查环境
 
 ```bash
 git --version
@@ -133,17 +137,14 @@ sudo apt-get install -y git curl make build-essential python3-venv python3-dev
 sudo ss -lntp | grep -E ':(1833|8090|18789)\b' || true
 ```
 
-## 2.2 拉取代码
+### 2.2 拉取代码
 
 ```bash
 mkdir -p "$HOME/src"
 cd "$HOME/src"
-git clone --branch dev --single-branch https://gitcode.com/opengauss/oGMemory.git
+git clone https://gitcode.com/opengauss/oGMemory.git
 cd oGMemory
-git rev-parse HEAD
 ```
-
-记录 commit。排错时必须同时提供 oGMemory commit 和 `openclaw --version`。
 
 后续命令都在仓库根目录执行：
 
@@ -152,7 +153,7 @@ cd "$HOME/src/oGMemory"
 export OGMEM_REPO="$PWD"
 ```
 
-## 2.3 安装 Python 依赖
+### 2.3 安装 Python 依赖
 
 ```bash
 python3 -m venv .venv
@@ -168,7 +169,7 @@ ogmem --version
 ogmem --help
 ```
 
-## 2.4 编译 AGFS
+### 2.4 编译 AGFS
 
 ```bash
 make -C agfs build
@@ -182,7 +183,7 @@ agfs/build/agfs-server --help | head
 agfs/build/agfs-server
 ```
 
-## 2.5 配置 oGMemory
+### 2.5 配置 oGMemory
 
 复制模板：
 
@@ -296,7 +297,7 @@ memory:
 ogmem config show
 ```
 
-## 2.6 启动 oGMemory
+### 2.6 启动 oGMemory
 
 启动 AGFS 和 ContextEngine：
 
@@ -343,9 +344,9 @@ ogmem stop local
 
 `ogmem stop local` 会停止 AGFS、ContextEngine 和 IndexService。
 
-# 第三章：查看 OpenClaw 是否对接 oGMemory
+## 3. 查看 OpenClaw 是否对接 oGMemory
 
-## 3.1 安装本地 Context Engine 插件
+### 3.1 安装本地 Context Engine 插件
 
 确保 oGMemory 已运行：
 
@@ -366,7 +367,7 @@ cp -a "$OGMEM_REPO/plugins/openclaw/." "$OGMEM_PLUGIN_DST/"
 
 OpenClaw `2026.6.9` 不允许 `plugins install --link` 与当前插件包的 Hook 元数据组合使用，因此本教程使用与容器镜像相同的扩展目录加载方式。修改插件源码后，重新执行上述 `cp -a` 并重启 Gateway。
 
-## 3.2 配置 Context Engine 槽位
+### 3.2 配置 Context Engine 槽位
 
 备份 OpenClaw 配置：
 
@@ -451,7 +452,7 @@ PY
 }
 ```
 
-## 3.3 重启并检查
+### 3.3 重启并检查
 
 ```bash
 openclaw doctor
@@ -497,9 +498,9 @@ memory-core: {'enabled': False}
 
 到这里，只证明插件注册和服务连通。下一章验证真实写入、索引和跨会话召回。
 
-# 第四章：查看运行效果
+## 4. 查看运行效果
 
-## 4.1 准备测试身份和 Token
+### 4.1 准备测试身份和 Token
 
 保持 OpenClaw Agent ID 为 `main`。不要把 oGMemory 的其他 Agent ID 写进 `X-OpenClaw-Agent-ID`。
 
@@ -519,7 +520,7 @@ PY
 )"
 ```
 
-## 4.2 写入一条可识别记忆
+### 4.2 写入一条可识别记忆
 
 ```bash
 curl -fsS -X POST http://127.0.0.1:18789/v1/responses \
@@ -552,7 +553,7 @@ openclaw logs --follow
 
 `afterTurn` 日志中的 `userId` 应等于 `$OGMEM_SMOKE_USER`，不能是 `(none)`。
 
-## 4.3 等待记忆完成索引
+### 4.3 等待记忆完成索引
 
 在 oGMemory 仓库执行：
 
@@ -590,7 +591,7 @@ for i in $(seq 1 60); do
 done
 ```
 
-## 4.4 新会话召回
+### 4.4 新会话召回
 
 使用不同的 `X-OpenClaw-Session-Key`，但在输入中保持相同的 `[ogmem-user: ...]` 标记。这会验证同一用户作用域下的跨会话长期记忆，不只是当前聊天记录。
 
@@ -614,7 +615,7 @@ curl -fsS -X POST http://127.0.0.1:18789/v1/responses \
 每周四晚上九点
 ```
 
-## 4.5 查看落盘效果
+### 4.5 查看落盘效果
 
 ```bash
 cd "$OGMEM_REPO"
@@ -646,9 +647,9 @@ unset OPENCLAW_GATEWAY_TOKEN
 unset OGMEM_SMOKE_USER OGMEM_WRITE_SESSION OGMEM_READ_SESSION
 ```
 
-## 4.6 常见问题
+### 4.6 常见问题
 
-### OpenClaw 返回 404
+#### OpenClaw 返回 404
 
 检查 Responses API：
 
@@ -667,7 +668,7 @@ PY
 {'enabled': True}
 ```
 
-### OpenClaw 返回 400
+#### OpenClaw 返回 400
 
 保持：
 
@@ -677,7 +678,7 @@ X-OpenClaw-Agent-ID: main
 
 不要把 oGMemory 的用户 ID 或记忆 Agent ID 写进该 Header。
 
-### 插件已安装，但没有 `[og-memory]` 日志
+#### 插件已安装，但没有 `[og-memory]` 日志
 
 ```bash
 openclaw plugins inspect og-memory-context-engine --runtime --json
@@ -687,7 +688,7 @@ openclaw gateway restart
 
 检查槽位是否为 `og-memory-context-engine`，并确认 `memory-core` 已禁用。
 
-### oGMemory 健康检查失败
+#### oGMemory 健康检查失败
 
 ```bash
 cd "$OGMEM_REPO"
@@ -697,7 +698,7 @@ tail -n 200 .ogmem_data/logs/context_engine.log
 
 重点检查 Python 版本、AGFS 二进制、API Key、Base URL、模型名和端口占用。
 
-### `Unknown provider type: dashscope`
+#### `Unknown provider type: dashscope`
 
 oGMemory 配置应使用：
 
@@ -708,7 +709,7 @@ llm:
 
 然后通过 `base_url` 连接 DashScope。不要把 `dashscope` 直接写成 oGMemory 的 LLM provider。
 
-### 对话成功，但长期记忆检索不到
+#### 对话成功，但长期记忆检索不到
 
 ```bash
 cd "$OGMEM_REPO"

@@ -26,6 +26,10 @@ logger = logging.getLogger(__name__)
 class AGFSSpaceBridge(SQLContextFS):
     """Publish immutable AGFS bodies through the existing SQL node transaction."""
 
+    migration_read_methods = frozenset({
+        'list_node_summaries_page', 'load_content', 'read_node_fields', 'read_nodes'
+    })
+
     def __init__(self, pool, client, mount_prefix="/local", *, dreaming_enabled=False):
         super().__init__(pool=pool, dreaming_enabled=dreaming_enabled)
         self._agfs = AGFSContextFS(client=client, mount_prefix=mount_prefix)

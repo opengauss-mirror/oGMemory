@@ -12,6 +12,29 @@ from providers.resource_store.ragflow import (
 )
 
 
+def test_document_chunk_reader_returns_active_chunks_in_native_order():
+    resource = DocumentResource('acme', UUID(int=1), 'release.md', 'text/markdown')
+    ref = RagFlowDocumentRef(resource, 'release-dataset', 'release-document')
+    rows = [
+        {'id': 'current', 'content': 'Current release procedure', 'available': True},
+        {'id': 'retired', 'content': 'Retired release procedure', 'available': False},
+        {'id': 'approval', 'content': 'Current approval procedure'},
+    ]
+
+    def respond(request):
+        assert request.method == 'GET'
+        assert request.url.path == '/api/v1/datasets/release-dataset/documents/release-document/chunks'
+        assert dict(request.url.params) == {'page': '1', 'page_size': '20', 'available': 'true'}
+        chunks = [{**row, 'dataset_id': ref.dataset_id, 'document_id': ref.document_id} for row in rows]
+        return httpx.Response(200, json={'code': 0, 'data': {'chunks': chunks}})
+
+    with RagFlowResourceAdapter(base_url='https://ragflow.example.com', api_key='fixture-key',
+                               transport=httpx.MockTransport(respond)) as adapter:
+        chunks = adapter.list_chunks(ref, limit=20)
+    assert [chunk.chunk_id for chunk in chunks] == ['current', 'approval']
+    assert [chunk.content for chunk in chunks] == ['Current release procedure', 'Current approval procedure']
+
+
 def test_ragflow_create_and_delete_empty_dataset():
     dataset_id = "cde3db5fe62d11f09be10242ac170003"
     collection_path = "/api/v1/datasets"
@@ -155,6 +178,10 @@ def test_ragflow_document_lifecycle(legacy):
                 },
                 content=content,
             )
+        elif operation == ("GET", f"{documents_path}/{document_id}/chunks"):
+            assert dict(request.url.params) == {"page": "1", "page_size": "3", "available": "true"}
+            data = {"total": 1, "chunks": [{"id": chunk_id, "content": text,
+                    "document_id": document_id, "dataset_id": dataset_id}]}
         else:
             assert operation == ("DELETE", documents_path)
             assert json.loads(request.content) == {"ids": [document_id], "delete_all": False}
@@ -174,6 +201,7 @@ def test_ragflow_document_lifecycle(legacy):
             ResourceChunk(resource.uri, chunk_id, text, 1)
         ]
         assert adapter.download(ref) == content
+        assert adapter.list_chunks(ref, limit=3) == [ResourceChunk(resource.uri, chunk_id, text, 1)]
         assert adapter.delete(ref) == 1
 
     assert calls == [
@@ -182,6 +210,7 @@ def test_ragflow_document_lifecycle(legacy):
         ("GET", documents_path),
         ("POST", "/api/v1/retrieval"),
         ("GET", f"{documents_path}/{document_id}"),
+        ("GET", f"{documents_path}/{document_id}/chunks"),
         ("DELETE", documents_path),
     ]
 

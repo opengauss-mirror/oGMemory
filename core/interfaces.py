@@ -222,6 +222,15 @@ class TemporalRecordIndex(Protocol):
         ...
 
 
+# Explicit admission policy for operations shared by the built-in vector providers.
+VECTOR_MIGRATION_READ_METHODS = frozenset({
+    "check_migration_target", "count", "get_embeddings", "get_record", "search_by_vector", "search_children",
+})
+VECTOR_MIGRATION_RUNTIME_WRITES = frozenset({
+    "delete", "delete_account_data", "delete_by_owner_space", "upsert",
+})
+
+
 class VectorIndex(Protocol):
     """Vector similarity search interface.
 
