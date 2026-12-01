@@ -160,9 +160,11 @@ def test_snapshot_waits_for_whole_content_mutation_then_reopens(make_admission, 
 
 
 @pytest.mark.parametrize('transport', ['http', 'native'])
-def test_runtime_and_projection_writes_do_not_block_snapshot(make_admission, tmp_path, transport):
+def test_runtime_and_projection_writes_do_not_block_snapshot(make_admission, tmp_path, monkeypatch, transport):
     from fs.agfs_adapter.client import NativeAGFSClient
+    from providers.unified_config import OgMemConfig
     from pyagfs.client import AGFSClient
+    from server.memory_service import MemoryService
     gate = MaintenanceStore(tmp_path / 'gate.db', 'instance')
     admission = make_admission(gate)
     client = object.__new__(AGFSClient if transport == 'http' else NativeAGFSClient)
@@ -170,7 +172,11 @@ def test_runtime_and_projection_writes_do_not_block_snapshot(make_admission, tmp
     from types import MethodType
     client.write = MethodType(lambda self, path, data, **kwargs: None, client)
     mount = '/local/accounts/demo/_system'
-    admission.guard(client, mount_prefix=mount)
+    monkeypatch.setattr('server.memory_service.create_agfs_client', lambda *a, **kw: client)
+    cfg = OgMemConfig(storage_backend='agfs', agfs_transport=transport, agfs_mount_prefix=mount,
+                      skill_sedimentation_enabled=False)
+    service = MemoryService(config=cfg, admission=admission, defer_start=True)
+    client = service._get_agfs_client()
     with SourceSnapshot(gate, 'runtime').scope():
         with admission.backend(write=True, content=False):
             client.write(f'{mount}/accounts/acme/users/u/memories/x/.outbox/e.json', b'{}')
