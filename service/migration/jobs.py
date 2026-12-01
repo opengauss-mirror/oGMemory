@@ -75,8 +75,9 @@ class InstanceJobs:
             job.update(status='succeeded', phase='complete', result=result)
             self.gate.save_job(job)
         except Exception as exc:
-            if job.pop('result', None) is not None:
-                destination.unlink(missing_ok=True)
+            # Failed jobs remain eligible for artifact cleanup even if export
+            # raised after publication and never returned a result.
+            job.pop('result', None)
             from service.migration.diagnostics import _failure_diagnostic
             try:
                 diagnostic = _failure_diagnostic(exc, self.migration.cfg)

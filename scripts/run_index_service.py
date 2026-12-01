@@ -13,7 +13,9 @@ import logging
 import os
 import signal
 import sys
+import threading
 import time
+from concurrent.futures import Future, wait
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -166,6 +168,8 @@ class CoordinatedIndexRunner:
 
         self.cfg, self.build_service = cfg, build_service
         self.service = self.cleanup = None
+        self._cleanup_lock = threading.Lock()
+        self._cleanup_result = None
         self.store = ExecutorStore.for_workspace(cfg.migration_workspace)
         self.participant = ServiceParticipant(self.store, pause=self.pause, refresh=self.refresh, resume=self.resume)
         self.admission = self.participant.admission
@@ -197,9 +201,52 @@ class CoordinatedIndexRunner:
                     from service.migration.maintenance import MaintenanceError
                     raise MaintenanceError('index workers have not stopped') from exc
         if self.cleanup is not None:
-            self.cleanup(for_migration=for_migration)
-        self.service = self.cleanup = None
+            self._close_resources(for_migration, deadline)
+        else:
+            self.service = None
         return True
+
+    def _close_resources(self, for_migration, deadline):
+        from service.migration.maintenance import MaintenanceError
+
+        with self._cleanup_lock:
+            cleanup = self.cleanup
+            if cleanup is None:
+                return
+            start = self._cleanup_result is None
+            if start:
+                self._cleanup_result = Future()
+            result = self._cleanup_result
+
+        def run():
+            try:
+                cleanup(for_migration=for_migration)
+            except BaseException as exc:
+                result.set_exception(exc)
+            else:
+                result.set_result(None)
+
+        if start and deadline is None:
+            run()
+        elif start:
+            try:
+                threading.Thread(target=run, name='index-resource-close', daemon=True).start()
+            except BaseException as exc:
+                result.set_exception(exc)
+        remaining = 0 if deadline is None else max(0, deadline - time.monotonic())
+        if not wait((result,), timeout=remaining).done:
+            raise MaintenanceError('index resources have not closed')
+        try:
+            result.result()
+        except BaseException:
+            with self._cleanup_lock:
+                if self._cleanup_result is result:
+                    self._cleanup_result = None
+            raise
+        else:
+            with self._cleanup_lock:
+                if self._cleanup_result is result:
+                    self.service = self.cleanup = self._cleanup_result = None
 
     def refresh(self):
         # pause already discarded all process-local index/storage clients.

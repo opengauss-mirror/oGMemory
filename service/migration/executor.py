@@ -50,7 +50,6 @@ class ExecutorStore(MaintenanceStore):
     )
     _export_cleanup_pending = (
         "json_extract(body,'$.kind')='export' AND json_extract(body,'$.status')='failed'"
-        " AND json_extract(body,'$.phase')='interrupted'"
         " AND COALESCE(json_extract(body,'$.cleanup_complete'),0)=0"
     )
     _exports_to_clean = "SELECT id FROM migration_jobs WHERE " + _export_cleanup_pending
@@ -61,7 +60,7 @@ class ExecutorStore(MaintenanceStore):
             db.execute("CREATE TABLE IF NOT EXISTS migration_jobs(id TEXT PRIMARY KEY, body TEXT NOT NULL)")
             db.execute("CREATE INDEX IF NOT EXISTS running_jobs ON migration_jobs(id) "
                        "WHERE json_extract(body,'$.status')='running'")
-            db.execute("CREATE INDEX IF NOT EXISTS interrupted_exports_to_clean ON migration_jobs(id) WHERE "
+            db.execute("CREATE INDEX IF NOT EXISTS failed_exports_to_clean ON migration_jobs(id) WHERE "
                        + self._export_cleanup_pending)
             db.execute("CREATE INDEX IF NOT EXISTS recent_jobs ON migration_jobs(json_extract(body,'$.created_at') DESC)")
             db.execute("CREATE TABLE IF NOT EXISTS imports (id TEXT PRIMARY KEY, binding TEXT NOT NULL, phase TEXT NOT NULL, result TEXT)")
@@ -123,12 +122,18 @@ class ExecutorStore(MaintenanceStore):
         return exclusive_file(self.jobs_path / 'execution.lock')
 
     def repair_interrupted_exports(self):
-        """Retire abandoned exports and retry cleanup independently of admission."""
         self.retire_interrupted_exports()
+        self.clean_failed_exports()
+
+    def has_failed_exports_to_clean(self):
+        with self._connection() as db:
+            return db.execute(self._exports_to_clean + ' LIMIT 1').fetchone() is not None
+
+    def clean_failed_exports(self):
         with self._connection() as db:
             cleanup = db.execute(self._exports_to_clean).fetchall()
         for row in cleanup:
-            self._clean_interrupted_export(row['id'])
+            self._clean_failed_export(row['id'])
 
     def retire_interrupted_exports(self):
         """Release abandoned execution leases without doing filesystem cleanup."""
@@ -155,7 +160,7 @@ class ExecutorStore(MaintenanceStore):
             if exc.sqlite_errorcode not in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
                 raise
 
-    def _clean_interrupted_export(self, task):
+    def _clean_failed_export(self, task):
         try:
             with exclusive_file(self.jobs_path / 'cleanup-locks' / uuid.uuid5(uuid.NAMESPACE_OID, task).hex):
                 with self._connection() as db:
@@ -177,7 +182,7 @@ class ExecutorStore(MaintenanceStore):
             if exc.sqlite_errorcode not in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
                 raise
         except OSError:
-            logger.exception('Unable to clean interrupted export %s', task)
+            logger.exception('Unable to clean failed export %s', task)
 
     def outcome(self, task):
         with self._connection() as db:
@@ -274,6 +279,7 @@ class ServiceParticipant(Participant):
     def __init__(self, store, *, pause, refresh, resume, interval=.1):
         self._pending_closes = {}
         self._close_retry_lock = threading.Lock()
+        self._export_cleaner = None
 
         def callback(function):
             def run():
@@ -295,8 +301,9 @@ class ServiceParticipant(Participant):
             self.store.acknowledge(self.id, task, 'drain', error=pending.code)
 
     def step(self):
-        self.store.repair_interrupted_exports()
+        self.store.retire_interrupted_exports()
         with self._close_retry_lock:
+            self._start_export_cleanup()
             for release, (task, reason) in list(self._pending_closes.items()):
                 try:
                     release()
@@ -307,6 +314,17 @@ class ServiceParticipant(Participant):
                     raise
                 del self._pending_closes[release]
             super().step()
+
+    def _start_export_cleanup(self):
+        # A slow filesystem must not delay recovery of newer exports or
+        # lifecycle acknowledgements. Pending jobs survive process exit.
+        if self._export_cleaner is not None and self._export_cleaner.is_alive():
+            return
+        if self.store.has_failed_exports_to_clean():
+            self._export_cleaner = threading.Thread(
+                target=self.store.clean_failed_exports, name='migration-export-cleanup', daemon=True,
+            )
+            self._export_cleaner.start()
 
     def wait_for_other_operations(self, deadline):
         own = self.admission._operation.get().token

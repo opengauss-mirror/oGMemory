@@ -190,3 +190,53 @@ executor.ExecutorStore(sys.argv[1], sys.argv[2]).repair_interrupted_exports()
     assert not archive.exists()
     assert not staging.exists()
     assert restarted.get_job(task)['status'] == 'failed'
+
+
+def test_slow_cleanup_does_not_delay_automatic_recovery_of_another_export(queue, monkeypatch):
+    import subprocess
+    import sys
+    from threading import Event
+
+    from service.migration.executor import ServiceParticipant
+
+    gate = queue.gate
+    previous, current = str(uuid.uuid4()), str(uuid.uuid4())
+    gate.save_job(dict(id=previous, kind='export', status='failed', phase='interrupted'))
+    cleaning, finish = Event(), Event()
+
+    def hold_old_cleanup(destination):
+        if destination == gate.export_path(previous):
+            cleaning.set()
+            assert finish.wait(15)
+
+    monkeypatch.setattr('service.migration.executor.discard_export_artifacts', hold_old_cleanup)
+    participant = ServiceParticipant(gate, pause=lambda: True, refresh=lambda: True, resume=lambda: True, interval=.02)
+    code = '''
+import os
+import sys
+from service.migration.executor import ExecutorStore
+from service.migration.snapshot import SourceSnapshot
+
+gate = ExecutorStore(sys.argv[1], 'test')
+task = sys.argv[2]
+with gate.job_execution_lock():
+    gate.save_job(dict(id=task, kind='export', status='running'))
+    with SourceSnapshot(gate, task).scope():
+        os._exit(17)
+'''
+    participant.start_service()
+    try:
+        assert cleaning.wait(3)
+        process = subprocess.run([sys.executable, '-c', code, str(gate.path), current], timeout=10)
+        assert process.returncode == 17
+        # Read the receipt directly so the request path cannot reopen the gate.
+        assert wait(queue, current)['phase'] == 'interrupted'
+        with participant.admission.content_scope():
+            assert gate.status() is None
+        assert not finish.is_set()
+    finally:
+        finish.set()
+        participant.close()
+        cleaner = getattr(participant, '_export_cleaner', None)
+        if cleaner is not None:
+            cleaner.join(3)

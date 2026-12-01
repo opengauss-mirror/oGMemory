@@ -50,6 +50,40 @@ def test_export_sync_error_cannot_publish_successful_receipt(queue, monkeypatch,
     assert not destination.exists()
 
 
+def test_failed_export_after_publication_can_clean_both_artifacts(queue, monkeypatch):
+    import tempfile
+    from contextlib import contextmanager
+    from pathlib import Path
+
+    from service.migration import engine
+    from tests.unit.service.migration.test_engine import Files, service
+
+    identity = str(uuid.uuid4())
+    destination = queue.gate.export_path(identity)
+    staging = []
+
+    @contextmanager
+    def fail_cleanup(*, dir, prefix):
+        directory = tempfile.mkdtemp(dir=dir, prefix=prefix)
+        staging.append(Path(directory))
+        yield directory
+        assert destination.is_file()
+        raise OSError('staging cleanup failed after publication')
+
+    monkeypatch.setattr(engine, 'tempfile', SimpleNamespace(TemporaryDirectory=fail_cleanup))
+    exporter = service(Files())
+    queue.migration.export = lambda path, *, task, progress: exporter.export(path, progress)
+    queue.submit('export', identity=identity)
+    job = wait(queue, identity)
+    assert job['status'] == 'failed'
+    assert 'staging cleanup failed' in job['error']
+    assert 'result' not in job
+
+    queue.gate.repair_interrupted_exports()
+    assert not destination.exists()
+    assert len(staging) == 1 and not staging[0].exists()
+
+
 def test_execution_lock_shared_by_queue_instances(queue):
     from service.migration.file_lock import exclusive_file
     other = InstanceJobs(queue.migration)

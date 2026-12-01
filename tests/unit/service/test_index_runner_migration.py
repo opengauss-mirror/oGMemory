@@ -81,6 +81,40 @@ def test_close_deadline_retains_resources_until_scheduler_stops(tmp_path, monkey
     assert events[-1] == 'closed'
 
 
+def test_close_deadline_covers_resource_cleanup_and_retry(tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+
+    service = Mock()
+    entered, finish = threading.Event(), threading.Event()
+    cleanup = Mock()
+
+    def close_resources(*, for_migration):
+        assert for_migration is False
+        entered.set()
+        assert finish.wait(5)
+
+    cleanup.side_effect = close_resources
+    runner = CoordinatedIndexRunner(config(tmp_path), build_service=lambda *_: (service, cleanup))
+    try:
+        with ThreadPoolExecutor(max_workers=1) as workers:
+            closing = workers.submit(runner.close, timeout=.3)
+            try:
+                assert entered.wait(2)
+                with pytest.raises(MaintenanceError, match='index resources have not closed'):
+                    closing.result(timeout=2)
+                assert runner.service is service and runner.cleanup is cleanup
+                with runner.store._connection() as db:
+                    assert db.execute('SELECT id FROM participants').fetchone()[0] == runner.participant.id
+            finally:
+                finish.set()
+    finally:
+        finish.set()
+        if runner.service is not None:
+            runner.close()
+    cleanup.assert_called_once_with(for_migration=False)
+    assert runner.service is None and runner.cleanup is None
+
+
 @pytest.mark.parametrize("mode", ["export", "import"])
 def test_scheduler_keeps_source_projections_and_reopens_import_clients(tmp_path, mode):
     events = []
