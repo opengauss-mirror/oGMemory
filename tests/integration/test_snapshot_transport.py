@@ -108,20 +108,15 @@ def test_export_process_exit_resumes_writes_without_status_poll(queue, watching)
     identity = str(uuid.uuid4())
     code = '''
 import os,sys,time
-from pathlib import Path
-from types import SimpleNamespace
-from service.migration.jobs import InstanceJobs
 from service.migration.executor import ExecutorStore as MaintenanceStore
-from service.migration.file_lock import exclusive_file
 from service.migration.snapshot import SourceSnapshot
-root, identity = Path(sys.argv[1]), sys.argv[2]
-gate = MaintenanceStore(root / 'gate.db', 'test')
-queue = InstanceJobs(SimpleNamespace(workspace=root,gate=gate))
-with exclusive_file(queue.root / 'execution.lock'):
- queue.gate.save_job(dict(id=identity,kind='export',status='running',created_at=time.time()))
- artifact = queue.root / f'export-{identity}.tar.gz'
+gate = MaintenanceStore(sys.argv[1], 'test')
+identity = sys.argv[2]
+with gate.job_execution_lock():
+ gate.save_job(dict(id=identity,kind='export',status='running',created_at=time.time()))
+ artifact = gate.export_path(identity)
  artifact.write_text('uncommitted export')
- (queue.root / f'.{artifact.name}-partial').mkdir()
+ (artifact.parent / f'.{artifact.name}-partial').mkdir()
  with SourceSnapshot(gate,identity).scope():
   os._exit(17)
 '''
@@ -129,7 +124,7 @@ with exclusive_file(queue.root / 'execution.lock'):
     try:
         if watching:
             participant.start_service()
-        result = subprocess.run([sys.executable, '-c', code, str(queue.migration.workspace), identity], timeout=15)
+        result = subprocess.run([sys.executable, '-c', code, str(queue.gate.path), identity], timeout=15)
         assert result.returncode == 17
         if not watching:
             assert queue.gate.status()['mode'] == 'export'
@@ -138,9 +133,9 @@ with exclusive_file(queue.root / 'execution.lock'):
         assert wait(queue, identity)['phase'] == 'interrupted'
         with participant.admission.content_scope():
             assert queue.gate.status() is None
-        artifact = queue.root / f'export-{identity}.tar.gz'
+        artifact = queue.gate.export_path(identity)
         deadline = time.monotonic() + 2
-        while artifact.exists() or list(queue.root.glob(f'.{artifact.name}-*')):
+        while artifact.exists() or list(artifact.parent.glob(f'.{artifact.name}-*')):
             assert time.monotonic() < deadline
             time.sleep(.01)
     finally:
@@ -173,7 +168,9 @@ def interrupt_cleanup(destination):
     os._exit(17)
 
 executor.discard_export_artifacts = interrupt_cleanup
-executor.ExecutorStore(sys.argv[1], sys.argv[2]).repair_interrupted_exports()
+gate = executor.ExecutorStore(sys.argv[1], sys.argv[2])
+gate.retire_interrupted_exports()
+gate.clean_failed_exports()
 '''
     result = subprocess.run(
         [sys.executable, '-c', code, str(gate.path), 'test', 'partial' if partial_cleanup else 'before'],
@@ -186,7 +183,7 @@ executor.ExecutorStore(sys.argv[1], sys.argv[2]).repair_interrupted_exports()
     assert staging.is_dir()
 
     restarted = MaintenanceStore(gate.path, 'test')
-    restarted.repair_interrupted_exports()
+    restarted.clean_failed_exports()
     assert not archive.exists()
     assert not staging.exists()
     assert restarted.get_job(task)['status'] == 'failed'

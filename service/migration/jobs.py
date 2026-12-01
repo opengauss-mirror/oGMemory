@@ -14,8 +14,7 @@ class InstanceJobs:
     def __init__(self, migration):
         self.migration = migration
         self.gate = migration.gate
-        self.root = self.gate.jobs_path
-        self.root.mkdir(parents=True, exist_ok=True, mode=0o700)
+        self.gate.jobs_path.mkdir(parents=True, exist_ok=True, mode=0o700)
 
     def get(self, identity):
         return self.gate.get_job(str(uuid.UUID(identity)))
@@ -26,29 +25,27 @@ class InstanceJobs:
 
     def _existing(self, identity):
         try:
-            previous = self.get(identity)
+            previous = self.gate.get_job(identity)
         except FileNotFoundError:
             return None
         if previous['kind'] != 'export':
             raise PackageError('request identity is already bound to another operation')
         return previous
 
-    def submit(self, kind, *, identity, authorize=lambda: None):
+    def submit_export(self, *, identity, authorize=lambda: None):
         identity = str(uuid.UUID(identity))
-        if kind != 'export':
-            raise PackageError('unknown migration operation')
         previous = self._existing(identity)
         if previous:
             if previous['status'] == 'running':
-                self.recent()
-                return self.get(identity)
+                self.gate.retire_interrupted_exports()
+                return self.gate.get_job(identity)
             return previous
         lease = self.gate.job_execution_lock()
         try:
             lease.__enter__()
         except OSError as exc:
             raise MaintenanceError('another migration task is running') from exc
-        job = dict(id=identity, kind=kind, status='running', phase='queued', created_at=time.time())
+        job = dict(id=identity, kind='export', status='running', phase='queued', created_at=time.time())
         try:
             previous = self._existing(identity)
             if previous:

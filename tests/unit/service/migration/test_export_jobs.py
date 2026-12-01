@@ -14,7 +14,7 @@ from service.migration.maintenance import MaintenanceError, OperationKind
 
 @pytest.fixture
 def queue(tmp_path):
-    migration = SimpleNamespace(workspace=tmp_path, gate=MaintenanceStore(tmp_path / 'gate.db', 'test'),
+    migration = SimpleNamespace(gate=MaintenanceStore(tmp_path / 'gate.db', 'test'),
                                 cfg=SimpleNamespace(root_api_key='test-secret'))
     return InstanceJobs(migration)
 
@@ -34,7 +34,7 @@ def test_export_sync_error_cannot_publish_successful_receipt(queue, monkeypatch,
     from tests.unit.service.migration.test_engine import Files, service
 
     identity = str(uuid.uuid4())
-    destination = queue.root / f"export-{identity}.tar.gz"
+    destination = queue.gate.export_path(identity)
     exporter = service(Files())
     queue.migration.export = lambda path, *, task, progress: exporter.export(path, progress)
     def fail_sync(*args):
@@ -44,7 +44,7 @@ def test_export_sync_error_cannot_publish_successful_receipt(queue, monkeypatch,
         monkeypatch.setattr(engine.os, "fsync", fail_sync)
     else:
         monkeypatch.setattr(engine, "sync_directory_and_parent", fail_sync)
-    job = queue.submit("export", identity=identity)
+    job = queue.submit_export(identity=identity)
     assert wait(queue, job["id"])["status"] == "failed"
     assert f"{fail_at} sync failed" in InstanceJobs(queue.migration).get(identity)["error"]
     assert not destination.exists()
@@ -73,25 +73,24 @@ def test_failed_export_after_publication_can_clean_both_artifacts(queue, monkeyp
     monkeypatch.setattr(engine, 'tempfile', SimpleNamespace(TemporaryDirectory=fail_cleanup))
     exporter = service(Files())
     queue.migration.export = lambda path, *, task, progress: exporter.export(path, progress)
-    queue.submit('export', identity=identity)
+    queue.submit_export(identity=identity)
     job = wait(queue, identity)
     assert job['status'] == 'failed'
     assert 'staging cleanup failed' in job['error']
     assert 'result' not in job
 
-    queue.gate.repair_interrupted_exports()
+    queue.gate.clean_failed_exports()
     assert not destination.exists()
     assert len(staging) == 1 and not staging[0].exists()
 
 
 def test_execution_lock_shared_by_queue_instances(queue):
-    from service.migration.file_lock import exclusive_file
     other = InstanceJobs(queue.migration)
-    with exclusive_file(queue.root / 'execution.lock'):
+    with queue.gate.job_execution_lock():
         with pytest.raises(MaintenanceError, match='another migration'):
-            other.submit('export', identity=str(uuid.uuid4()))
+            other.submit_export(identity=str(uuid.uuid4()))
     queue.migration.export = lambda *a, **kw: {'ok': True}
-    result = queue.submit('export', identity=str(uuid.uuid4()))
+    result = queue.submit_export(identity=str(uuid.uuid4()))
     saved = wait(queue, result['id'])
     assert saved['status'] == 'succeeded'
     assert {'artifact_id', 'recover_task', 'expected_sha256'}.isdisjoint(saved)
@@ -119,7 +118,7 @@ def test_diagnostic_failure_does_not_leave_running_job(queue, monkeypatch):
         raise RuntimeError('private failure')
     queue.migration.export = fail
     monkeypatch.setattr('service.migration.diagnostics._failure_diagnostic', fail)
-    state = wait(queue, queue.submit('export', identity=str(uuid.uuid4()))['id'])
+    state = wait(queue, queue.submit_export(identity=str(uuid.uuid4()))['id'])
     assert state['status'] == 'failed'
     assert 'diagnostic unavailable' in state['error']
     assert 'private failure' not in str(state)
@@ -166,11 +165,11 @@ def test_old_export_cleanup_does_not_block_a_new_export(queue, monkeypatch):
     monkeypatch.setattr('service.migration.executor.discard_export_artifacts', hold_cleanup)
     queue.migration.export = lambda *args, **kwargs: {'ok': True}
     with ThreadPoolExecutor(max_workers=1) as workers:
-        repair = workers.submit(queue.gate.repair_interrupted_exports)
+        repair = workers.submit(queue.gate.clean_failed_exports)
         try:
             assert cleaning.wait(2)
             assert queue.gate.status() is None
-            job = queue.submit('export', identity=str(uuid.uuid4()))
+            job = queue.submit_export(identity=str(uuid.uuid4()))
             assert wait(queue, job['id'])['status'] == 'succeeded'
             assert {item['id'] for item in queue.recent()} == {task, job['id']}
         finally:

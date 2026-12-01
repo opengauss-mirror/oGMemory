@@ -108,10 +108,6 @@ class ExecutorStore(MaintenanceStore):
     def job_execution_lock(self):
         return exclusive_file(self.jobs_path / 'execution.lock')
 
-    def repair_interrupted_exports(self):
-        self.retire_interrupted_exports()
-        self.clean_failed_exports()
-
     def has_failed_exports_to_clean(self):
         return bool(self._pending_export_cleanup(limit=1))
 

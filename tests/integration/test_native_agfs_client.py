@@ -135,7 +135,7 @@ def test_native_export_reader_stops_when_owner_is_killed(native, tmp_path):
         assert process.exitcode == -signal.SIGKILL
         deadline = time.monotonic() + 5
         while gate.status() is not None:
-            gate.repair_interrupted_exports()
+            gate.retire_interrupted_exports()
             assert time.monotonic() < deadline, 'source writes did not reopen after the native reader stopped'
             time.sleep(.02)
         # init may keep the orphan as a zombie, which already released its locks.

@@ -1,6 +1,4 @@
 """ROOT-only migration routes on the normal Memory Viewer server."""
-from uuid import UUID
-
 from flask import Blueprint, current_app, jsonify, request, send_file
 from werkzeug.exceptions import (
     BadRequest,
@@ -99,13 +97,13 @@ def create_migration_blueprint(get_service):
         if not isinstance(identity, str):
             raise PackageError('request_id must be a UUID string')
         headers = dict(request.headers)
-        job = jobs().submit('export', identity=str(UUID(identity)), authorize=lambda: authorize(headers))
+        job = jobs().submit_export(identity=identity, authorize=lambda: authorize(headers))
         return jsonify(job_id=job['id']), 202
 
     @api.get('/jobs/<identity>')
     def job(identity):
         queue = jobs()
-        queue.recent()
+        queue.gate.retire_interrupted_exports()
         result = queue.get(identity)
         if result['kind'] != 'export':
             raise FileNotFoundError('export task does not exist')
