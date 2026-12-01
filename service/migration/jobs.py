@@ -21,7 +21,7 @@ class InstanceJobs:
         return self.gate.get_job(str(uuid.UUID(identity)))
 
     def recent(self):
-        self.gate.repair_interrupted_exports()
+        self.gate.retire_interrupted_exports()
         return self.gate.recent_jobs()
 
     def _existing(self, identity):

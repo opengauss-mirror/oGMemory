@@ -117,6 +117,33 @@ def test_live_export_executor_is_not_reopened(queue):
         assert queue.gate.status()['id'] == identity
 
 
+def test_old_export_cleanup_does_not_block_a_new_export(queue, monkeypatch):
+    from threading import Event
+
+    task = str(uuid.uuid4())
+    queue.gate.save_job(dict(id=task, kind='export', status='failed', phase='interrupted'))
+    cleaning, finish = Event(), Event()
+
+    def hold_cleanup(destination):
+        assert destination == queue.gate.export_path(task)
+        cleaning.set()
+        assert finish.wait(5)
+
+    monkeypatch.setattr('service.migration.executor.discard_export_artifacts', hold_cleanup)
+    queue.migration.export = lambda *args, **kwargs: {'ok': True}
+    with ThreadPoolExecutor(max_workers=1) as workers:
+        repair = workers.submit(queue.gate.repair_interrupted_exports)
+        try:
+            assert cleaning.wait(2)
+            assert queue.gate.status() is None
+            job = queue.submit('export', identity=str(uuid.uuid4()))
+            assert wait(queue, job['id'])['status'] == 'succeeded'
+            assert {item['id'] for item in queue.recent()} == {task, job['id']}
+        finally:
+            finish.set()
+        repair.result(timeout=5)
+
+
 @pytest.mark.parametrize('mode', ['export', 'import'])
 def test_job_recovery_leaves_unrelated_maintenance_alone(queue, mode):
     queue.gate.enter('separate-maintenance', mode=mode)

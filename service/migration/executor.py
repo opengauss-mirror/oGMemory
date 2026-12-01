@@ -123,12 +123,20 @@ class ExecutorStore(MaintenanceStore):
         return exclusive_file(self.jobs_path / 'execution.lock')
 
     def repair_interrupted_exports(self):
-        """Retire abandoned exports once both process-owned leases are free."""
+        """Retire abandoned exports and retry cleanup independently of admission."""
+        self.retire_interrupted_exports()
         with self._connection() as db:
-            if (not db.execute(self._active_export_job).fetchone()
-                    and not db.execute(self._running_exports + ' LIMIT 1').fetchone()
-                    and not db.execute(self._exports_to_clean + ' LIMIT 1').fetchone()):
-                return
+            cleanup = db.execute(self._exports_to_clean).fetchall()
+        for row in cleanup:
+            self._clean_interrupted_export(row['id'])
+
+    def retire_interrupted_exports(self):
+        """Release abandoned execution leases without doing filesystem cleanup."""
+        with self._connection() as db:
+            abandoned = (db.execute(self._active_export_job).fetchone()
+                         or db.execute(self._running_exports + ' LIMIT 1').fetchone())
+        if not abandoned:
+            return
 
         try:
             with self.job_execution_lock(), self.execution_lock(), exclusive_file(self.snapshot_reader_path):
@@ -141,23 +149,35 @@ class ExecutorStore(MaintenanceStore):
                         self._write_job(db, job)
                     if active:
                         self._reopen(db, active['id'])
-                    cleanup = db.execute(self._exports_to_clean).fetchall()
-                for row in cleanup:
-                    try:
-                        discard_export_artifacts(self.export_path(row['id']))
-                    except ValueError:
-                        pass  # Older internal records may lack a UUID artifact name.
-                    except OSError:
-                        logger.exception('Unable to clean interrupted export %s', row['id'])
-                        continue
-                    with self._transaction(timeout=0) as db:
-                        db.execute("UPDATE migration_jobs SET body=json_set(body,'$.cleanup_complete',json('true')) "
-                                   "WHERE id=?", (row['id'],))
         except BlockingIOError:
-            pass  # A live executor or another participant still owns cleanup.
+            pass  # A live executor or another participant still owns the job.
         except sqlite3.OperationalError as exc:
             if exc.sqlite_errorcode not in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
                 raise
+
+    def _clean_interrupted_export(self, task):
+        try:
+            with exclusive_file(self.jobs_path / 'cleanup-locks' / uuid.uuid5(uuid.NAMESPACE_OID, task).hex):
+                with self._connection() as db:
+                    pending = db.execute(self._exports_to_clean + ' AND id=?', (task,)).fetchone()
+                if pending is None:
+                    return
+                try:
+                    destination = self.export_path(task)
+                except ValueError:
+                    pass  # Older internal records may lack a UUID artifact name.
+                else:
+                    discard_export_artifacts(destination)
+                with self._transaction(timeout=0) as db:
+                    db.execute("UPDATE migration_jobs SET body=json_set(body,'$.cleanup_complete',json('true')) "
+                               "WHERE id=?", (task,))
+        except BlockingIOError:
+            pass  # Another participant owns this cleanup.
+        except sqlite3.OperationalError as exc:
+            if exc.sqlite_errorcode not in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
+                raise
+        except OSError:
+            logger.exception('Unable to clean interrupted export %s', task)
 
     def outcome(self, task):
         with self._connection() as db:
@@ -264,7 +284,7 @@ class ServiceParticipant(Participant):
         self.admission = ServiceAdmission(store, self.id)
 
     def start_service(self):
-        self.store.repair_interrupted_exports()
+        self.store.retire_interrupted_exports()
         super().start_service()
 
     def defer_close(self, task, release, pending):

@@ -48,6 +48,39 @@ def eventually(predicate):
         time.sleep(0.01)
 
 
+def test_close_deadline_retains_resources_until_scheduler_stops(tmp_path, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+
+    from index.scheduler import OutboxScheduler
+
+    started, finish = threading.Event(), threading.Event()
+    events = []
+
+    def slow_start(scheduler):
+        started.set()
+        assert finish.wait(5)
+
+    monkeypatch.setattr(OutboxScheduler, 'start', slow_start)
+    runner = CoordinatedIndexRunner(config(tmp_path), build_service=factory(events))
+    try:
+        assert started.wait(2)
+        with ThreadPoolExecutor(max_workers=1) as workers:
+            closing = workers.submit(runner.close, timeout=.5)
+            try:
+                with pytest.raises(MaintenanceError, match='index workers have not stopped'):
+                    closing.result(timeout=2)
+                assert runner.service is events[0]
+                assert 'closed' not in events
+                with runner.store._connection() as db:
+                    assert db.execute('SELECT id FROM participants').fetchone()[0] == runner.participant.id
+            finally:
+                finish.set()
+    finally:
+        finish.set()
+        runner.close()
+    assert events[-1] == 'closed'
+
+
 @pytest.mark.parametrize("mode", ["export", "import"])
 def test_scheduler_keeps_source_projections_and_reopens_import_clients(tmp_path, mode):
     events = []

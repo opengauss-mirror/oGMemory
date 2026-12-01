@@ -254,6 +254,51 @@ def test_online_agfs_export_waits_for_session_state_publication(tmp_path, monkey
         close_service(service)
 
 
+def test_online_export_accepts_a_resource_lock_during_marker_publication(tmp_path, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    from server.memory_service import MemoryService
+    from service.migration.instance import InstanceMigration
+
+    monkeypatch.setattr(MemoryService, 'start_extraction_recovery', lambda service: None)
+    cfg = new_config('agfs', 'lock-marker-publication')
+    cfg.migration_workspace = str(tmp_path / 'workspace')
+    svc = create_service(cfg)
+    try:
+        fs = svc._get_context_fs()
+        ctx = RequestContext('acme', 'alice', 'main', 's', 'trace', Role.ROOT)
+        published, resume = Event(), Event()
+        move = fs._client.mv
+
+        def held_move(src, dst, **kwargs):
+            if '/.transaction-' in src and dst.endswith('/transaction.json'):
+                published.set()
+                assert resume.wait(15)
+            return move(src, dst, **kwargs)
+
+        monkeypatch.setattr(fs._client, 'mv', held_move)
+
+        def write():
+            with fs.memory_identity_lock('ctx://acme/users/alice/memories/preferences/', ctx):
+                pass
+
+        with ThreadPoolExecutor(max_workers=1) as workers:
+            writer = workers.submit(write)
+            try:
+                assert published.wait(5), writer.exception() if writer.done() else None
+                migration = InstanceMigration(svc)
+                destination = tmp_path / 'export.tar.gz'
+                migration.export(destination, task=str(uuid.uuid4()))
+                with open_package(destination) as package:
+                    assert not list(package.records('nodes'))
+            finally:
+                resume.set()
+            writer.result(timeout=5)
+    finally:
+        close_service(svc)
+
+
 def test_online_export_includes_agfs_node_with_a_lock_shaped_name(tmp_path):
     from service.migration.executor import ExecutorStore
     from service.migration.snapshot import SourceSnapshot

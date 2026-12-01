@@ -227,11 +227,14 @@ def test_keyword_move_destination_is_checked(make_admission, tmp_path):
     client.mv = MethodType(lambda self, source, destination: calls.append(destination), client)
     gate = MaintenanceStore(tmp_path / 'gate.db', 'move')
     make_admission(gate).guard(client, mount_prefix='/local')
+    source = '/local/accounts/acme/sessions/s/stage_results/source'
+    runtime_destination = '/local/accounts/acme/sessions/s/stage_results/destination'
     with SourceSnapshot(gate, 'snapshot').scope():
+        client.mv(source, destination=runtime_destination)
         with pytest.raises(MaintenanceError):
-            client.mv('/local/accounts/acme/sessions/s/state/file',
+            client.mv(source,
                       destination='/local/accounts/acme/users/alice/memories/preferences/x/content.md')
-    assert calls == []
+    assert calls == [runtime_destination]
 
 
 def test_runtime_to_content_move_requires_content_permit():

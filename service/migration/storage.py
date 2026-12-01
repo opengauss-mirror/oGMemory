@@ -421,20 +421,41 @@ class AGFSStorage:
             RESOURCE_LOCK_KIND, RESOURCE_LOCK_MARKER, resource_mutation_lock_path, uri_to_path,
         )
 
-        if RESOURCE_LOCK_MARKER not in names:
+        for _ in range(2):
+            marker_name = RESOURCE_LOCK_MARKER
+            if marker_name not in names:
+                # A candidate directory is named for its owner, even before
+                # its temporary marker has been renamed into place.
+                candidate_token = path.rsplit('-', 1)[-1]
+                if not re.fullmatch('[0-9a-f]{32}', candidate_token):
+                    return False
+                marker_name = f'.transaction-{candidate_token}.json'
+                if names != {marker_name}:
+                    return False
+            try:
+                marker = json.loads(self._read(path + '/' + marker_name))
+                break
+            except Exception as exc:
+                transient = self._missing(exc) or (
+                    marker_name != RESOURCE_LOCK_MARKER and isinstance(exc, (ValueError, UnicodeError))
+                )
+                if not transient:
+                    raise
+                names = {entry['name'] for entry in self._ls(path)}
+                if not names:
+                    return True
+                if '.meta.json' in names:
+                    return False
+        else:
             return False
-        try:
-            marker = json.loads(self._read(path + '/' + RESOURCE_LOCK_MARKER))
-        except Exception as exc:
-            if self._missing(exc):
-                return not self._ls(path)
-            raise
         if not isinstance(marker, dict) or marker.get('kind') != RESOURCE_LOCK_KIND:
             return False
         token, uri = marker.get('owner_token'), marker.get('uri')
         if not isinstance(token, str) or re.fullmatch('[0-9a-f]{32}', token) is None or not isinstance(uri, str):
             return False
         expected = resource_mutation_lock_path(self.prefix + uri_to_path(uri))
+        if marker_name != RESOURCE_LOCK_MARKER:
+            return token == candidate_token and path == f'{expected}-{token}'
         return path in {expected, f'{expected}-{token}'}
 
     def _check_outbox(self, path):

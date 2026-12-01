@@ -18,7 +18,7 @@ from core.interfaces import ContextFS
 from core.logging_config import get_logger
 from core.models import ContextNode, OutboxEvent, RequestContext
 from fs.sql_adapter.outbox_receipt import PROJECTION_RECEIPT_SQL
-from fs.sql_adapter.pool import PoolAdapterMixin
+from fs.sql_adapter.pool import PoolAdapterMixin, sql_write_settled
 
 try:
     import psycopg2
@@ -67,16 +67,16 @@ class SQLOutboxStore(PoolAdapterMixin):
     """
 
     migration_runtime_writes = frozenset({
-        'build_write_event', 'claim_agent_event', 'claim_batch', 'claim_processing_event', 'defer',
-        'ensure_processing_owned', 'future_pending_delay', 'increment_retry', 'mark_done',
-        'mark_processing', 'move_to_dlq', 'open_listener_connection', 'processing_lock',
+        'claim_agent_event', 'claim_batch', 'claim_processing_event', 'defer',
+        'increment_retry', 'mark_done', 'mark_processing', 'move_to_dlq', 'processing_lock',
         'register_archive', 'register_delete', 'register_directory', 'register_once',
         'register_write', 'release', 'retry_failed', 'save_payload', 'try_acquire'
     })
 
     migration_read_methods = frozenset({
-        'count_unfinished', 'get_event', 'get_event_status', 'is_event_current', 'list_pending',
-        'list_pending_events', 'list_recent'
+        'build_write_event', 'count_unfinished', 'ensure_processing_owned', 'future_pending_delay',
+        'get_event', 'get_event_status', 'is_event_current', 'list_pending', 'list_pending_events',
+        'list_recent', 'open_listener_connection',
     })
 
     supports_batch_claim = True
@@ -161,8 +161,7 @@ class SQLOutboxStore(PoolAdapterMixin):
             if account_id != guard.ctx.account_id:
                 guard.poison("outbox account does not match its mutation session")
             guard.check_active()
-        conn = self._get_connection()
-        try:
+        with self._connection_transaction() as conn:
             with conn.cursor() as cur:
                 cur.execute(
                     """
@@ -195,14 +194,8 @@ class SQLOutboxStore(PoolAdapterMixin):
                         ensure_ascii=False,
                     ),
                 )
-            conn.commit()
-            from commit.outbox_scope import record_persisted_event
-            record_persisted_event(event.uri, event.event_id)
-        except Exception:
-            conn.rollback()
-            raise
-        finally:
-            self._return_connection(conn)
+        from commit.outbox_scope import record_persisted_event
+        record_persisted_event(event.uri, event.event_id)
 
     def _row_to_event(self, row) -> tuple[str, OutboxEvent]:
         # Claim rows append sequence and ownership fields after the event data.
@@ -275,18 +268,11 @@ class SQLOutboxStore(PoolAdapterMixin):
 
     def save_payload(self, event: OutboxEvent) -> None:
         ownership, claim = self._claim_filter(event)
-        conn = self._get_connection()
-        try:
+        with self._connection_transaction() as conn:
             with conn.cursor() as cur:
                 cur.execute("UPDATE outbox_events SET payload = %s WHERE event_id = %s" + ownership,
                             (Json(event.payload), event.event_id, *claim))
                 self._check_claim_update(cur, event, event.uri)
-            conn.commit()
-        except Exception:
-            conn.rollback()
-            raise
-        finally:
-            self._return_connection(conn)
 
     def build_write_event(self, node: ContextNode) -> OutboxEvent:
         """Build an OutboxEvent for a node write without persisting it.
@@ -536,8 +522,7 @@ class SQLOutboxStore(PoolAdapterMixin):
         """Atomically requeue a failed task with a fresh retry budget."""
         payload = dict(event.payload)
         payload.pop("failure_reason", None)
-        conn = self._get_connection()
-        try:
+        with self._connection_transaction() as conn:
             with conn.cursor() as cur:
                 cur.execute(
                     """
@@ -561,12 +546,6 @@ class SQLOutboxStore(PoolAdapterMixin):
                             "event_type": event.event_type,
                         }, ensure_ascii=False),
                     )
-            conn.commit()
-        except Exception:
-            conn.rollback()
-            raise
-        finally:
-            self._return_connection(conn)
         return self._row_to_event(row)[1] if row else None
 
     def claim_batch(
@@ -585,8 +564,7 @@ class SQLOutboxStore(PoolAdapterMixin):
         # Keep all other predecessor ordering, including agent-memory jobs.
         paused_projections = ["PROJECT_GRAPH"] if "PROJECT_GRAPH" in excluded else []
         scope = " AND candidate.event_id = ANY(%s)" if event_ids is not None else ""
-        conn = self._get_connection()
-        try:
+        with self._connection_transaction() as conn:
             with conn.cursor() as cur:
                 busy = []
                 rows = []
@@ -646,12 +624,6 @@ class SQLOutboxStore(PoolAdapterMixin):
                         rows.append(cur.fetchone())
                     if len(ready) < remaining:
                         break
-            conn.commit()
-        except Exception:
-            conn.rollback()
-            raise
-        finally:
-            self._return_connection(conn)
 
         return [self._row_to_event(row) for row in rows]
 
@@ -789,21 +761,14 @@ class SQLOutboxStore(PoolAdapterMixin):
 
     def mark_processing(self, event: OutboxEvent, node_uri: str) -> None:
         ownership, claim = self._claim_filter(event)
-        conn = self._get_connection()
-        try:
+        with self._connection_transaction() as conn:
             with conn.cursor() as cur:
                 cur.execute(
                     "UPDATE outbox_events SET status = 'PROCESSING' WHERE event_id = %s" + ownership,
                     (event.event_id, *claim),
                 )
                 self._check_claim_update(cur, event, node_uri)
-            conn.commit()
-            event.status = "PROCESSING"
-        except Exception:
-            conn.rollback()
-            raise
-        finally:
-            self._return_connection(conn)
+        event.status = "PROCESSING"
 
     def is_event_current(
         self,
@@ -835,8 +800,7 @@ class SQLOutboxStore(PoolAdapterMixin):
 
     def mark_done(self, event: OutboxEvent, node_uri: str) -> None:
         ownership, claim = self._claim_filter(event)
-        conn = self._get_connection()
-        try:
+        with self._connection_transaction() as conn:
             with conn.cursor() as cur:
                 if event.event_type == EventType.EXTRACT_AGENT_MEMORY.value:
                     audit = {key: event.payload[key] for key in ("trace_uri", "value_reviews") if key in event.payload}
@@ -860,17 +824,10 @@ class SQLOutboxStore(PoolAdapterMixin):
                         WHERE uri = %s AND owner_space LIKE 'space:%%' AND status = 'ACTIVE'
                           AND metadata->>'shared_projection_event_id' = %s AND version = %s""",
                         (Json(event.payload["content_rev"]), node_uri, event.event_id, event.payload["content_rev"]))
-            conn.commit()
-        except Exception:
-            conn.rollback()
-            raise
-        finally:
-            self._return_connection(conn)
 
     def move_to_dlq(self, event: OutboxEvent, node_uri: str) -> None:
         ownership, claim = self._claim_filter(event)
-        conn = self._get_connection()
-        try:
+        with self._connection_transaction() as conn:
             with conn.cursor() as cur:
                 cur.execute(
                     """
@@ -881,13 +838,7 @@ class SQLOutboxStore(PoolAdapterMixin):
                     (Json(event.payload), event.event_id, *claim),
                 )
                 self._check_claim_update(cur, event, node_uri)
-            conn.commit()
-            event.status = "FAILED"
-        except Exception:
-            conn.rollback()
-            raise
-        finally:
-            self._return_connection(conn)
+        event.status = "FAILED"
 
     def increment_retry(
         self,
@@ -896,8 +847,7 @@ class SQLOutboxStore(PoolAdapterMixin):
         next_retry_at: datetime | None = None,
     ) -> None:
         ownership, claim = self._claim_filter(event)
-        conn = self._get_connection()
-        try:
+        with self._connection_transaction() as conn:
             with conn.cursor() as cur:
                 cur.execute(
                     """
@@ -913,16 +863,10 @@ class SQLOutboxStore(PoolAdapterMixin):
                     (Json(event.payload), next_retry_at, event.event_id, *claim),
                 )
                 self._check_claim_update(cur, event, node_uri)
-            conn.commit()
-            event.retry_count += 1
-            event.status = "PENDING"
-            if next_retry_at:
-                event.next_retry_at = next_retry_at.isoformat()
-        except Exception:
-            conn.rollback()
-            raise
-        finally:
-            self._return_connection(conn)
+        event.retry_count += 1
+        event.status = "PENDING"
+        if next_retry_at:
+            event.next_retry_at = next_retry_at.isoformat()
 
     def defer(
         self,
@@ -932,8 +876,7 @@ class SQLOutboxStore(PoolAdapterMixin):
     ) -> None:
         """Reschedule an owned wakeup while its projection is progressing."""
         ownership, claim = self._claim_filter(event)
-        conn = self._get_connection()
-        try:
+        with self._connection_transaction() as conn:
             with conn.cursor() as cur:
                 cur.execute(
                     "UPDATE outbox_events SET status = 'PENDING', next_retry_at = %s, "
@@ -942,14 +885,8 @@ class SQLOutboxStore(PoolAdapterMixin):
                     (next_retry_at, event.event_id, node_uri, *claim),
                 )
                 self._check_claim_update(cur, event, node_uri)
-            conn.commit()
-            event.status = "PENDING"
-            event.next_retry_at = next_retry_at.isoformat()
-        except Exception:
-            conn.rollback()
-            raise
-        finally:
-            self._return_connection(conn)
+        event.status = "PENDING"
+        event.next_retry_at = next_retry_at.isoformat()
 
     def try_acquire(
         self,
@@ -959,43 +896,40 @@ class SQLOutboxStore(PoolAdapterMixin):
         timeout_seconds: int = 300,
     ) -> bool:
         """Atomically claim an event using UPDATE … RETURNING."""
-        conn = self._get_connection()
         try:
-            with conn.cursor() as cur:
-                cur.execute(
-                    """
-                    UPDATE outbox_events
-                    SET status = 'PROCESSING',
-                        worker_id = %s,
-                        locked_at = NOW()
-                    WHERE event_id = %s AND uri = %s
-                      AND (
-                          (status = 'PENDING' AND (next_retry_at IS NULL OR next_retry_at <= NOW()))
-                          OR (status = 'PROCESSING' AND locked_at < NOW() - %s * interval '1 second')
-                      )
-                    RETURNING worker_id, locked_at
-                    """,
-                    (worker_id, event.event_id, node_uri, timeout_seconds),
-                )
-                claim = cur.fetchone()
-                acquired = claim is not None
-            conn.commit()
-            if acquired:
-                event.status = "PROCESSING"
-                event._outbox_claim = tuple(claim)
-            return acquired
-        except Exception:
-            conn.rollback()
-            return False
-        finally:
-            self._return_connection(conn)
+            with self._connection_transaction() as conn:
+                with conn.cursor() as cur:
+                    cur.execute(
+                        """
+                        UPDATE outbox_events
+                        SET status = 'PROCESSING',
+                            worker_id = %s,
+                            locked_at = NOW()
+                        WHERE event_id = %s AND uri = %s
+                          AND (
+                              (status = 'PENDING' AND (next_retry_at IS NULL OR next_retry_at <= NOW()))
+                              OR (status = 'PROCESSING' AND locked_at < NOW() - %s * interval '1 second')
+                          )
+                        RETURNING worker_id, locked_at
+                        """,
+                        (worker_id, event.event_id, node_uri, timeout_seconds),
+                    )
+                    claim = cur.fetchone()
+                    acquired = claim is not None
+        except Exception as exc:
+            if sql_write_settled(exc):
+                return False
+            raise
+        if acquired:
+            event.status = "PROCESSING"
+            event._outbox_claim = tuple(claim)
+        return acquired
 
     def release(self, event: OutboxEvent, node_uri: str) -> None:
         if getattr(event, "_outbox_claim", None) is not None and event.status == "PENDING":
             return
         ownership, claim = self._claim_filter(event)
-        conn = self._get_connection()
-        try:
+        with self._connection_transaction() as conn:
             with conn.cursor() as cur:
                 cur.execute(
                     """
@@ -1006,10 +940,4 @@ class SQLOutboxStore(PoolAdapterMixin):
                     (event.event_id, *claim),
                 )
                 self._check_claim_update(cur, event, node_uri)
-            conn.commit()
-            event.status = "PENDING"
-        except Exception:
-            conn.rollback()
-            raise
-        finally:
-            self._return_connection(conn)
+        event.status = "PENDING"

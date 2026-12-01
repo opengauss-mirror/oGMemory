@@ -186,9 +186,16 @@ class CoordinatedIndexRunner:
                 self.pause(for_migration=False)
                 raise
 
-    def pause(self, *, for_migration=True):
+    def pause(self, *, for_migration=True, deadline=None):
         if self.service is not None:
-            self.service.stop(wait=True)
+            if deadline is None:
+                self.service.stop(wait=True)
+            else:
+                try:
+                    self.service.stop(wait=True, deadline=deadline)
+                except TimeoutError as exc:
+                    from service.migration.maintenance import MaintenanceError
+                    raise MaintenanceError('index workers have not stopped') from exc
         if self.cleanup is not None:
             self.cleanup(for_migration=for_migration)
         self.service = self.cleanup = None
@@ -204,7 +211,7 @@ class CoordinatedIndexRunner:
         return service.get_aggregated_stats() if service is not None else {}
 
     def close(self, timeout=30):
-        self.participant.shutdown(lambda _deadline: self.pause(for_migration=False), timeout)
+        self.participant.shutdown(lambda deadline: self.pause(for_migration=False, deadline=deadline), timeout)
 
 
 def main():

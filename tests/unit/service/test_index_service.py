@@ -47,6 +47,9 @@ class FakeScheduler:
     def start(self):
         self.started = True
 
+    def request_stop(self):
+        pass
+
     def stop(self, wait=True):
         self.stop_calls.append(wait)
 
