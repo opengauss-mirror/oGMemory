@@ -599,26 +599,20 @@ func (f *FS) Read(p string, offset, size int64) ([]byte, error) {
 		return f.backend.Read(p, offset, size)
 	}
 	v, e := f.load("file", p, func() (envelope, error) {
-		f.stats.backendReadCalls.Add(1)
-		if f.cfg.ObserveTiming {
-			start := time.Now()
-			defer func() { f.stats.backendReadNs.Add(uint64(time.Since(start))) }()
-		}
-		b, e := f.backend.Read(p, offset, size)
-		return envelope{Data: b}, e
+		return observeBackendRead(f, func() (envelope, error) {
+			b, e := f.backend.Read(p, offset, size)
+			return envelope{Data: b}, e
+		})
 	})
 	return v.Data, e
 }
 func (f *FS) ReadDir(p string) ([]filesystem.FileInfo, error) {
 	p = filesystem.NormalizePath(p)
 	v, e := f.load("dir", p, func() (envelope, error) {
-		f.stats.backendReadCalls.Add(1)
-		if f.cfg.ObserveTiming {
-			start := time.Now()
-			defer func() { f.stats.backendReadNs.Add(uint64(time.Since(start))) }()
-		}
-		entries, e := f.backend.ReadDir(p)
-		return envelope{Entries: entries}, e
+		return observeBackendRead(f, func() (envelope, error) {
+			entries, e := f.backend.ReadDir(p)
+			return envelope{Entries: entries}, e
+		})
 	})
 	return v.Entries, e
 }
@@ -632,17 +626,24 @@ func (f *FS) ReadDirFresh(p string) ([]filesystem.FileInfo, error) {
 	}
 	f.stats.bypasses.Add(1)
 	f.stats.bypassUser.Add(1)
+	return observeBackendRead(f, func() ([]filesystem.FileInfo, error) {
+		if b, ok := f.backend.(interface {
+			ReadDirFresh(string) ([]filesystem.FileInfo, error)
+		}); ok {
+			return b.ReadDirFresh(p)
+		}
+		return f.backend.ReadDir(p)
+	})
+}
+
+// observeBackendRead counts one physical read and times it only when enabled.
+func observeBackendRead[T any](f *FS, read func() (T, error)) (T, error) {
 	f.stats.backendReadCalls.Add(1)
 	if f.cfg.ObserveTiming {
 		start := time.Now()
 		defer func() { f.stats.backendReadNs.Add(uint64(time.Since(start))) }()
 	}
-	if b, ok := f.backend.(interface {
-		ReadDirFresh(string) ([]filesystem.FileInfo, error)
-	}); ok {
-		return b.ReadDirFresh(p)
-	}
-	return f.backend.ReadDir(p)
+	return read()
 }
 func (f *FS) readLock() {
 	var start time.Time

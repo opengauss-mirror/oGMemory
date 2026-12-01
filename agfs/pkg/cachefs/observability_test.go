@@ -155,6 +155,38 @@ func TestObservationPhysicalReads(t *testing.T) {
 	}
 }
 
+func TestObservationBackendErrors(t *testing.T) {
+	for _, timing := range []bool{false, true} {
+		t.Run(fmt.Sprint(timing), func(t *testing.T) {
+			f, _, _, _ := fixture(t)
+			if timing {
+				enableObservationTiming(t, f)
+			}
+			for _, operation := range []struct {
+				name string
+				read func() error
+			}{
+				{"Read", func() error { _, err := f.Read("/missing", 0, -1); return err }},
+				{"ReadDir", func() error { _, err := f.ReadDir("/missing"); return err }},
+				{"ReadDirFresh", func() error { _, err := f.ReadDirFresh("/missing"); return err }},
+			} {
+				before := f.Stats()
+				if err := operation.read(); err == nil {
+					t.Fatalf("%s accepted missing backend path", operation.name)
+				}
+				after := f.Stats()
+				if after.BackendReadCalls != before.BackendReadCalls+1 {
+					t.Fatalf("%s error call count: before=%+v after=%+v", operation.name, before, after)
+				}
+				if (timing && after.BackendReadNs <= before.BackendReadNs) ||
+					(!timing && after.BackendReadNs != 0) {
+					t.Fatalf("%s error timing: before=%+v after=%+v", operation.name, before, after)
+				}
+			}
+		})
+	}
+}
+
 func TestObservationHandleBypassAndMutationCalls(t *testing.T) {
 	f, _, _, _ := fixture(t)
 	f.backend = memfs.NewMemoryFS()
