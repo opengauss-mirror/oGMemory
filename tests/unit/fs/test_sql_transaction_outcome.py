@@ -10,6 +10,7 @@ from core.errors import AccessDeniedError, before_persistent_write
 from core.models import IndexRecord, RelationEdge, RequestContext
 from core.projection_ownership import projection_owner
 from fs.sql_adapter.pool import sql_transaction_outcome, sql_write_settled
+from fs.sql_adapter.postgresql_dialect import PostgreSQLDialect
 from fs.sql_adapter.sql_trace_store import SQLTraceEventStore
 from providers.relation_store.sql_relation_store import SQLRelationStore
 from providers.vector_index.opengauss_index import OpenGaussVectorIndex
@@ -128,12 +129,6 @@ def _upsert_edge(store, invalid):
 
 
 def _insert_trace(store, invalid):
-    dialect = store.sql_dialect
-    def insert(cur, params):
-        cur.execute('INSERT INTO trace_events')
-        return True, ('event', _TEST_URI, None, None, None, None, None, 1)
-
-    dialect.insert_trace_event.side_effect = insert
     store.insert(event_id='' if invalid else 'event', account_id='acme', owner_space='user:alice',
                  agent_id='agent', session_id='session', hook_type='turn_end', content={})
 
@@ -145,28 +140,43 @@ def _upsert_vector(store, invalid):
 
 
 @pytest.mark.parametrize(
-    ('adapter', 'operation', 'validation_error', 'borrows_on_rejection'),
+    ('adapter', 'operation', 'write_sql', 'validation_error', 'borrows_on_rejection'),
     [
-        pytest.param(SQLRelationStore, _upsert_edge, AccessDeniedError, False, id='relations'),
-        pytest.param(SQLTraceEventStore, _insert_trace, ValueError, False, id='trace'),
-        pytest.param(OpenGaussVectorIndex, _upsert_vector, ValueError, True, id='vector'),
+        pytest.param(
+            SQLRelationStore, _upsert_edge, 'INSERT INTO relation_edges', AccessDeniedError, False, id='relations',
+        ),
+        pytest.param(
+            SQLTraceEventStore, _insert_trace, 'INSERT INTO trace_events', ValueError, False, id='trace',
+        ),
+        pytest.param(
+            OpenGaussVectorIndex, _upsert_vector, 'MERGE INTO vectors', ValueError, True, id='vector',
+        ),
     ],
 )
-@pytest.mark.parametrize('stage', ['validation', 'statement', 'commit', 'rollback'])
+@pytest.mark.parametrize('stage', ['validation', 'write_statement', 'commit', 'rollback'])
 def test_sql_adapter_guard_retains_only_unconfirmed_writes(
-    make_admission, tmp_path, adapter, operation, validation_error, borrows_on_rejection, stage,
+    make_admission, tmp_path, adapter, operation, write_sql, validation_error, borrows_on_rejection, stage,
 ):
     gate = ExecutorStore.for_workspace(tmp_path)
     admission = make_admission(gate)
     pool = MagicMock()
+    pool.sql_dialect = PostgreSQLDialect()
     conn = pool.get_connection.return_value
     cursor = conn.cursor.return_value.__enter__.return_value
+    cursor.fetchone.return_value = ('event', _TEST_URI, None, None, None, None, None, 1)
+    write_attempts = []
+
+    def execute(sql, params=None):
+        if sql.lstrip().startswith(write_sql):
+            write_attempts.append(sql)
+            if stage in {'write_statement', 'rollback'}:
+                raise SerializationFailure('write statement failed')
+
+    cursor.execute.side_effect = execute
     if stage == 'commit':
         conn.commit.side_effect = TimeoutError('commit response lost')
-    elif stage != 'validation':
-        cursor.execute.side_effect = SerializationFailure('statement rolled back')
-        if stage == 'rollback':
-            conn.rollback.side_effect = ConnectionError('rollback response lost')
+    if stage == 'rollback':
+        conn.rollback.side_effect = ConnectionError('rollback response lost')
 
     store = object.__new__(adapter)
     store._init_pool(pool, None, 1)
@@ -174,7 +184,7 @@ def test_sql_adapter_guard_retains_only_unconfirmed_writes(
 
     error = {
         'validation': validation_error,
-        'statement': SerializationFailure,
+        'write_statement': SerializationFailure,
         'commit': TimeoutError,
         'rollback': ConnectionError,
     }[stage]
@@ -182,13 +192,18 @@ def test_sql_adapter_guard_retains_only_unconfirmed_writes(
     with pytest.raises(error) as failure, projection:
         operation(store, stage == 'validation')
 
-    assert sql_write_settled(failure.value) is (stage in {'validation', 'statement'})
+    assert len(write_attempts) == int(stage != 'validation')
+    assert sql_write_settled(failure.value) is (stage in {'validation', 'write_statement'})
+    if stage == 'commit':
+        conn.commit.assert_called_once_with()
+    else:
+        conn.commit.assert_not_called()
     if stage == 'validation':
         conn.rollback.assert_not_called()
-        conn.commit.assert_not_called()
     else:
         conn.rollback.assert_called_once_with()
     if stage == 'rollback':
+        assert isinstance(failure.value.__cause__, SerializationFailure)
         pool.discard_connection.assert_called_once_with(conn)
         pool.return_connection.assert_not_called()
     else:
