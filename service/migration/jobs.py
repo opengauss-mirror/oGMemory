@@ -19,6 +19,10 @@ class InstanceJobs:
     def get(self, identity):
         return self.gate.get_job(str(uuid.UUID(identity)))
 
+    def get_after_recovery(self, identity):
+        self.gate.retire_interrupted_exports()
+        return self.get(identity)
+
     def recent(self):
         self.gate.retire_interrupted_exports()
         return self.gate.recent_jobs()
@@ -37,8 +41,7 @@ class InstanceJobs:
         previous = self._existing(identity)
         if previous:
             if previous['status'] == 'running':
-                self.gate.retire_interrupted_exports()
-                return self.gate.get_job(identity)
+                return self.get_after_recovery(identity)
             return previous
         lease = self.gate.job_execution_lock()
         try:

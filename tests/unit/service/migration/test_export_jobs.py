@@ -124,14 +124,20 @@ def test_diagnostic_failure_does_not_leave_running_job(queue, monkeypatch):
     assert 'private failure' not in str(state)
 
 
-def test_abandoned_export_reopens_without_erasing_writer(queue, make_admission):
+@pytest.mark.parametrize('lookup', ['recent', 'detail', 'repeat'])
+def test_abandoned_export_reopens_without_erasing_writer(queue, make_admission, lookup):
     participant = make_admission(queue.gate)
     identity = str(uuid.uuid4())
     token = queue.gate.admit(participant_id=participant.participant_id, kind=OperationKind.CONTENT_WRITE)
     queue.gate.enter(identity, mode='export')
     queue.gate.save_job(dict(id=identity, kind='export', status='running', created_at=time.time()))
+    read = {
+        'recent': lambda: queue.recent()[0],
+        'detail': lambda: queue.get_after_recovery(identity),
+        'repeat': lambda: queue.submit_export(identity=identity),
+    }[lookup]
     deadline = time.monotonic() + 2
-    while queue.recent()[0].get('phase') != 'interrupted':
+    while read().get('phase') != 'interrupted':
         assert time.monotonic() < deadline, 'abandoned job did not reach its terminal phase'
         time.sleep(.01)
     assert queue.gate.status() is None
@@ -249,12 +255,20 @@ def test_busy_cleanup_probe_does_not_block_participant_acknowledgement(queue, mo
         gate.wait_drained('maintenance', 0)
         deadline = time.monotonic() + 3
         while True:
+            remaining = max(0, deadline - time.monotonic())
             if participant._export_cleaner is not None:
-                participant._export_cleaner.join(max(0, deadline - time.monotonic()))
-            if not artifact.exists() and not gate.has_failed_exports_to_clean():
+                participant._export_cleaner.join(remaining)
+                assert not participant._export_cleaner.is_alive(), 'cleanup worker did not stop'
+            with gate._connection(timeout=max(0, deadline - time.monotonic())) as db:
+                completed = db.execute(
+                    "SELECT json_extract(body, '$.cleanup_complete') FROM migration_jobs WHERE id=?",
+                    (task,),
+                ).fetchone()[0]
+            if completed == 1:
                 break
             assert time.monotonic() < deadline
             participant.step()
+        assert not artifact.exists()
         gate.reopen('maintenance')
     finally:
         participant.close()

@@ -103,8 +103,7 @@ def create_migration_blueprint(get_service):
     @api.get('/jobs/<identity>')
     def job(identity):
         queue = jobs()
-        queue.gate.retire_interrupted_exports()
-        result = queue.get(identity)
+        result = queue.get_after_recovery(identity)
         if result['kind'] != 'export':
             raise FileNotFoundError('export task does not exist')
         result['maintenance'] = public_state(queue.gate.status(result['id']), None)
