@@ -204,7 +204,10 @@ def create_app(
         )
         response.headers.setdefault("X-Content-Type-Options", "nosniff")
         response.headers.setdefault("Referrer-Policy", "same-origin")
-        response.headers.setdefault("Cache-Control", "no-store")
+        # 直接覆盖而非 setdefault：send_file（页面、静态资源、迁移包下载）默认
+        # 已设置 Cache-Control: no-cache——允许缓存保存响应内容（含迁移数据），
+        # 仅要求复用前重新验证，未达到禁止缓存的意图。
+        response.headers["Cache-Control"] = "no-store"
         return response
 
     @app.get("/")
