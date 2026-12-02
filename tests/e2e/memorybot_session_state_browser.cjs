@@ -6,7 +6,7 @@ const fs = require("node:fs/promises");
 const path = require("node:path");
 const puppeteer = require("puppeteer");
 
-for (const scenario of ["invalid-scope", "concurrent-reconnect", "stale-history", "template-error", "stale-pointer-tag", "connection-key-change", "reconnect-deleted", "reconnect-revoked", "reconnect-binding", "reconnect-files", "setup-provisioning", "setup-action-required"]) {
+for (const scenario of ["invalid-scope", "concurrent-reconnect", "stale-history", "template-error", "stale-pointer-tag", "connection-key-change", "reconnect-deleted", "reconnect-revoked", "reconnect-binding", "reconnect-files", "setup-provisioning", "setup-legacy-registration", "setup-action-required"]) {
   test(`memoryBot session state ${scenario}`, {timeout: 30000}, async () => {
     const requests = [], errors = [];
     const reconnecting = ["concurrent-reconnect", "connection-key-change"].includes(scenario);
@@ -15,7 +15,7 @@ for (const scenario of ["invalid-scope", "concurrent-reconnect", "stale-history"
     const scope = {memory_scope: "authorized", memory_owners: ["user:alice", "agent:mb_alice"], resource_ids: [], knowledge_base_ids: []};
     const binding = {binding_id: "bi_alice", agent_id: "mb_alice", user_id: "alice", state: "ready", is_default: true, default_scope: scope};
     const setup = scenario.startsWith("setup-");
-    const pendingBinding = {...binding, binding_id: "bi_pending", agent_id: "mb_pending", display_name: "待配置身份", state: scenario === "setup-provisioning" ? "provisioning" : "action_required"};
+    const pendingBinding = {...binding, binding_id: "bi_pending", agent_id: "mb_pending", display_name: "待配置身份", state: ["setup-provisioning", "setup-legacy-registration"].includes(scenario) ? "provisioning" : "action_required"};
     const session = id => ({session_id: id, title: id === "old" ? "旧会话" : "有效会话", agent_id: id === "old" && scenario === "reconnect-binding" ? "mb_old" : "mb_alice",
       binding_id: id === "old" && ["template-error", "reconnect-binding"].includes(scenario) ? "bi_old" : binding.binding_id, revision: 1,
       scope: id === "old" && scenario === "invalid-scope" ? {...scope, resource_ids: ["ctx://acme/resources/retired"]} : scope,
@@ -87,6 +87,8 @@ for (const scenario of ["invalid-scope", "concurrent-reconnect", "stale-history"
         // FNV-1a("viewer-key") = ab0aeedd，与 identity.js credentialTag() 的代次标记一致。
         if (kind.startsWith("setup-")) sessionStorage.setItem("memorybot.standalone.binding.acme/alice", JSON.stringify({tag: "ab0aeedd", value: "bi_pending"}));
         if (kind === "setup-provisioning") sessionStorage.setItem("memorybot.standalone.registration.acme/alice", JSON.stringify({tag: "ab0aeedd", value: {key: "registration-request", body: {mode: "default", display_name: "记忆助手"}}}));
+        // 升级迁移回归：旧版无命名空间的注册草稿应迁入 standalone 分区，保留在途注册的恢复路径。
+        if (kind === "setup-legacy-registration") sessionStorage.setItem("memorybot.registration.acme/alice", JSON.stringify({key: "registration-request", body: {mode: "default", display_name: "记忆助手"}}));
         if (["invalid-scope", "stale-history", "template-error"].includes(kind) || kind.startsWith("reconnect-")) sessionStorage.setItem("memorybot.standalone.session.acme/alice", JSON.stringify({tag: "ab0aeedd", value: "old"}));
         if (kind === "stale-pointer-tag") sessionStorage.setItem("memorybot.standalone.session.acme/alice", JSON.stringify({tag: "f3185a40", value: "old"}));
       }, scenario);
@@ -104,7 +106,7 @@ for (const scenario of ["invalid-scope", "concurrent-reconnect", "stale-history"
         assert.equal(settingsEnabled, true);
         await page.click("#identity-configure");
         await page.waitForSelector("#dialog[open]");
-        if (scenario === "setup-provisioning") {
+        if (scenario === "setup-provisioning" || scenario === "setup-legacy-registration") {
           await page.waitForFunction(() => [...document.querySelectorAll("#dialog button")].some(button => button.textContent === "继续注册" && !button.disabled));
           await page.evaluate(() => [...document.querySelectorAll("#dialog button")].find(button => button.textContent === "继续注册").click());
         } else await page.select('[aria-label="memoryBot 专用身份"]', binding.binding_id);
@@ -112,6 +114,13 @@ for (const scenario of ["invalid-scope", "concurrent-reconnect", "stale-history"
         await page.evaluate(() => [...document.querySelectorAll("#dialog button")].find(button => button.textContent === "保存并用于新会话").click());
         await page.waitForSelector("#dialog[open]", {hidden: true});
         assert.equal((await observe()).startDisabled, false);
+        if (scenario === "setup-legacy-registration") {
+          // 旧草稿经迁移消费后，新旧键都不应残留。
+          const leftover = await page.evaluate(() => ({legacy: sessionStorage.getItem("memorybot.registration.acme/alice"),
+            draft: sessionStorage.getItem("memorybot.standalone.registration.acme/alice")}));
+          assert.equal(leftover.legacy, null);
+          assert.equal(leftover.draft, null);
+        }
       } else if (scenario.startsWith("reconnect-")) {
         await page.waitForFunction(() => document.querySelector("#page-title").textContent === "旧会话" && !document.querySelector('[data-action="new-session"]').disabled);
         if (scenario === "reconnect-files") await page.click('[data-page="files"]');

@@ -34,6 +34,28 @@ window.createBotIdentity = function ({api, adminApi, state, $, el, button, optio
     sessionStorage.removeItem(fullKey);
     return null;
   }
+  // 升级迁移：入口命名空间引入前的旧版身份缓存（同一 Key 刷新场景）迁入当前
+  // 入口命名空间并清除旧键。必须保留在途注册草稿的恢复路径——否则重新提交
+  // 注册会携带新的幂等键，服务端会创建重复身份。旧版绑定/会话指针为裸字符串，
+  // 仅字符串值可迁；对象值（如中间版本的指针格式）视为失效直接丢弃。
+  function migrateLegacyCache() {
+    const legacyTarget = `memorybot.target.${actor.role || ""}/${actor.account_id || ""}/${actor.user_id || ""}`;
+    migrateLegacyKey(targetStorageKey(), legacyTarget, false);
+    if (!target?.user_id) return;
+    for (const name of ["binding", "session", "registration"]) {
+      migrateLegacyKey(storageKey(name), `memorybot.${name}.${targetKey()}`, name === "binding" || name === "session");
+    }
+  }
+  function migrateLegacyKey(key, legacy, stringOnly) {
+    const raw = sessionStorage.getItem(legacy);
+    if (raw === null) return;
+    sessionStorage.removeItem(legacy);
+    if (sessionStorage.getItem(key) !== null) return;
+    let value;
+    try { value = JSON.parse(raw); } catch { value = raw; }
+    if (stringOnly && typeof value !== "string") return;
+    writeCache(key, value);
+  }
   function headers(result) {
     if (target?.account_id) result.set("X-Bot-Account-ID", target.account_id);
     if (target?.user_id) result.set("X-Bot-User-ID", target.user_id);
@@ -44,6 +66,7 @@ window.createBotIdentity = function ({api, adminApi, state, $, el, button, optio
     actor = first.actor || first;
     target = first.execution_identity || (first.registered_user && actor.user_id ? actor : null);
     context = first;
+    migrateLegacyCache();
     if (managed()) {
       const saved = readCache(targetStorageKey());
       if (saved?.account_id && saved?.user_id) {
@@ -52,6 +75,8 @@ window.createBotIdentity = function ({api, adminApi, state, $, el, button, optio
         catch (failure) { target = first.execution_identity || null; sessionStorage.removeItem(targetStorageKey()); error = failure.message; }
       }
     }
+    // 目标就绪后再迁一次，绑定/会话指针/注册草稿按最终目标分区迁入。
+    migrateLegacyCache();
     if (target?.user_id) await loadBindings();
     initialized = true;
     render();
