@@ -135,10 +135,15 @@ window.createBotIdentity = function ({api, adminApi, state, $, el, button, optio
     if (stringOnly && typeof parsed !== "string") { sessionStorage.removeItem(legacy); return; }
     // 分区已有有效副本视为已迁移；过期写回（标记不符）覆盖为有效旧草稿。
     if (sessionStorage.getItem(key) !== null && storedTag(key) === credentialTag()) { rememberMigrated(legacy); return; }
-    // 先持久化防回灌台账，再写副本：台账写入失败时保留旧键并中止本次迁移
-    // （下次加载重试），确保入口后续清理副本时防回灌记录已持久化。
-    rememberMigrated(legacy);
+    // 副本持久化后才标记已迁移。若台账写入失败，撤销新副本并保留旧键，
+    // 以免界面使用尚无防回灌记录的副本。
     writeCache(key, parsed);
+    try {
+      rememberMigrated(legacy);
+    } catch (error) {
+      sessionStorage.removeItem(key);
+      throw error;
+    }
   }
   function headers(result) {
     if (target?.account_id) result.set("X-Bot-Account-ID", target.account_id);

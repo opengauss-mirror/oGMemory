@@ -6,7 +6,7 @@ const fs = require("node:fs/promises");
 const path = require("node:path");
 const puppeteer = require("puppeteer");
 
-for (const scenario of ["invalid-scope", "concurrent-reconnect", "stale-history", "template-error", "stale-pointer-tag", "connection-key-change", "legacy-session-key-change", "legacy-session-blocked", "reconnect-deleted", "reconnect-revoked", "reconnect-binding", "reconnect-files", "setup-provisioning", "setup-legacy-registration", "setup-wrapped-registration", "setup-stale-copy", "setup-action-required"]) {
+for (const scenario of ["invalid-scope", "concurrent-reconnect", "stale-history", "template-error", "stale-pointer-tag", "connection-key-change", "legacy-session-key-change", "legacy-session-blocked", "reconnect-deleted", "reconnect-revoked", "reconnect-binding", "reconnect-files", "setup-provisioning", "setup-legacy-registration", "setup-legacy-registration-ledger-failure", "setup-legacy-registration-copy-failure", "setup-wrapped-registration", "setup-stale-copy", "setup-action-required"]) {
   test(`memoryBot session state ${scenario}`, {timeout: 30000}, async () => {
     const requests = [], errors = [];
     const reconnecting = ["concurrent-reconnect", "connection-key-change"].includes(scenario);
@@ -15,7 +15,9 @@ for (const scenario of ["invalid-scope", "concurrent-reconnect", "stale-history"
     const scope = {memory_scope: "authorized", memory_owners: ["user:alice", "agent:mb_alice"], resource_ids: [], knowledge_base_ids: []};
     const binding = {binding_id: "bi_alice", agent_id: "mb_alice", user_id: "alice", state: "ready", is_default: true, default_scope: scope};
     const setup = scenario.startsWith("setup-");
-    const pendingBinding = {...binding, binding_id: "bi_pending", agent_id: "mb_pending", display_name: "待配置身份", state: ["setup-provisioning", "setup-legacy-registration", "setup-wrapped-registration", "setup-stale-copy"].includes(scenario) ? "provisioning" : "action_required"};
+    const legacyRegistration = scenario.startsWith("setup-legacy-registration");
+    const registrationWriteFailure = legacyRegistration && scenario.endsWith("-failure");
+    const pendingBinding = {...binding, binding_id: "bi_pending", agent_id: "mb_pending", display_name: "待配置身份", state: legacyRegistration || ["setup-provisioning", "setup-wrapped-registration", "setup-stale-copy"].includes(scenario) ? "provisioning" : "action_required"};
     const session = id => ({session_id: id, title: id === "old" ? "旧会话" : "有效会话", agent_id: id === "old" && scenario === "reconnect-binding" ? "mb_old" : "mb_alice",
       binding_id: id === "old" && ["template-error", "reconnect-binding"].includes(scenario) ? "bi_old" : binding.binding_id, revision: 1,
       scope: id === "old" && scenario === "invalid-scope" ? {...scope, resource_ids: ["ctx://acme/resources/retired"]} : scope,
@@ -96,7 +98,18 @@ for (const scenario of ["invalid-scope", "concurrent-reconnect", "stale-history"
         // 升级迁移回归：裸草稿无法确认归属（两把 Key 均可能在场）——复制到
         // 当前入口分区且保留旧键，任意入口的重放都携带原幂等键，服务端按
         // 请求标识去重，不会重复创建身份。
-        if (kind === "setup-legacy-registration") sessionStorage.setItem("memorybot.registration.acme/alice", JSON.stringify({key: "registration-request", body: {mode: "default", display_name: "记忆助手"}}));
+        if (kind.startsWith("setup-legacy-registration")) sessionStorage.setItem("memorybot.registration.acme/alice", JSON.stringify({key: "registration-request", body: {mode: "default", display_name: "记忆助手"}}));
+        if (kind.endsWith("-failure")) {
+          const failKey = kind.endsWith("-ledger-failure") ? "memorybot.standalone.migratedLegacy" : "memorybot.standalone.registration.acme/alice";
+          const setItem = Storage.prototype.setItem;
+          Storage.prototype.setItem = function (name, value) {
+            if (this === sessionStorage && name === failKey) {
+              window.migrationWriteFailed = true;
+              throw new DOMException("Simulated storage quota", "QuotaExceededError");
+            }
+            return setItem.call(this, name, value);
+          };
+        }
         // 过渡版本已使用 {tag, value} 包装：迁移需解包，二次包装会让 configure 读不到 body 抛错。
         if (kind === "setup-wrapped-registration") sessionStorage.setItem("memorybot.registration.acme/alice", JSON.stringify({tag: "ab0aeedd", value: {key: "registration-request", body: {mode: "default", display_name: "记忆助手"}}}));
         // 延迟分支回归：分区里的过期写回（标记失效）不得顶掉有效旧草稿——
@@ -118,12 +131,24 @@ for (const scenario of ["invalid-scope", "concurrent-reconnect", "stale-history"
         history: document.querySelector("#conversation").textContent}));
       if (setup) {
         await page.waitForFunction(() => /工作空间已连接|MemoryBot 暂时不可用/.test(document.querySelector("#connection-label").textContent));
+        if (registrationWriteFailure) {
+          assert.deepEqual(await page.evaluate(() => ({
+            failed: window.migrationWriteFailed,
+            legacyKey: JSON.parse(sessionStorage.getItem("memorybot.registration.acme/alice"))?.key,
+            copy: sessionStorage.getItem("memorybot.standalone.registration.acme/alice"),
+            processed: JSON.parse(sessionStorage.getItem("memorybot.standalone.migratedLegacy") || "[]").includes("memorybot.registration.acme/alice"),
+          })), {failed: true, legacyKey: "registration-request", copy: null, processed: false});
+          await page.reload();
+          await page.waitForFunction(() => document.querySelector("#connection-label").textContent === "工作空间已连接");
+          assert.equal(await page.evaluate(() =>
+            JSON.parse(sessionStorage.getItem("memorybot.standalone.registration.acme/alice"))?.value.key), "registration-request");
+        }
         const settingsEnabled = await page.$eval("#identity-configure", button => !button.disabled);
         console.log(JSON.stringify({scenario, phase: "setup", settingsEnabled, requests, ...await observe()}));
         assert.equal(settingsEnabled, true);
         await page.click("#identity-configure");
         await page.waitForSelector("#dialog[open]");
-        if (scenario === "setup-provisioning" || scenario === "setup-legacy-registration" || scenario === "setup-wrapped-registration" || scenario === "setup-stale-copy") {
+        if (scenario === "setup-provisioning" || legacyRegistration || scenario === "setup-wrapped-registration" || scenario === "setup-stale-copy") {
           await page.waitForFunction(() => [...document.querySelectorAll("#dialog button")].some(button => button.textContent === "继续注册" && !button.disabled));
           await page.evaluate(() => [...document.querySelectorAll("#dialog button")].find(button => button.textContent === "继续注册").click());
         } else await page.select('[aria-label="memoryBot 专用身份"]', binding.binding_id);
@@ -131,7 +156,7 @@ for (const scenario of ["invalid-scope", "concurrent-reconnect", "stale-history"
         await page.evaluate(() => [...document.querySelectorAll("#dialog button")].find(button => button.textContent === "保存并用于新会话").click());
         await page.waitForSelector("#dialog[open]", {hidden: true});
         assert.equal((await observe()).startDisabled, false);
-        if (scenario === "setup-legacy-registration" || scenario === "setup-wrapped-registration" || scenario === "setup-stale-copy") {
+        if (legacyRegistration || scenario === "setup-wrapped-registration" || scenario === "setup-stale-copy") {
           const leftover = await page.evaluate(() => ({legacy: sessionStorage.getItem("memorybot.registration.acme/alice"),
             draft: sessionStorage.getItem("memorybot.standalone.registration.acme/alice")}));
           // 包装草稿归属可确认：迁移消费后不留残留。裸草稿为复制语义：旧键
@@ -139,7 +164,7 @@ for (const scenario of ["invalid-scope", "concurrent-reconnect", "stale-history"
           if (scenario === "setup-wrapped-registration" || scenario === "setup-stale-copy") assert.equal(leftover.legacy, null);
           else assert.notEqual(leftover.legacy, null);
           assert.equal(leftover.draft, null);
-          if (scenario === "setup-legacy-registration") {
+          if (legacyRegistration) {
             // 服务端已落库但响应丢失的情形：重放必须携带原请求标识与原请求体。
             const posts = requests.filter(row => row.method === "POST" && row.path.endsWith("/identities"));
             assert.equal(posts.length, 1);
