@@ -3,6 +3,8 @@ import pytest
 
 from tests.integration import test_memory_migration as common
 
+pytestmark = pytest.mark.integration
+
 
 @pytest.mark.parametrize('source_type,target_type', [
     ('postgresql', 'opengauss'), ('opengauss', 'postgresql'),
@@ -56,6 +58,15 @@ def test_cross_sql_database_type(tmp_path, source_type, target_type):
         with storage(target) as adapter:
             adapter.restore('archives', [existing])
             original_archives = list(adapter.records('archives'))
+        from tests.migration_support import write_described_package
+        from tests.unit.service.migration.test_engine import node
+        old_node = dict(node(), uri='ctx://acme/users/alice/memories/preferences/old-target')
+        seed = tmp_path / 'seed.tar.gz'
+        write_described_package(seed, {'nodes': [old_node], 'archives': [], 'relations': []},
+                                source_backend='sql', source_version='test', database_type=target_type)
+        MigrationHarness(target).import_package(seed)
+        with storage(target) as adapter:
+            original_nodes = list(adapter.records('nodes'))
         path = tmp_path / 'database.tar.gz'
         expected = MigrationHarness(source).export(path)['data']
         migration = MigrationHarness(target)
@@ -64,11 +75,11 @@ def test_cross_sql_database_type(tmp_path, source_type, target_type):
         _kill_import_and_recover(target, path, tmp_path)
         with storage(target) as adapter:
             assert list(adapter.records('archives')) == original_archives
-            assert list(adapter.records('nodes')) == []
+            assert list(adapter.records('nodes')) == original_nodes
             assert list(adapter.records('relations')) == []
 
         result = migration.import_package(path)
-        assert result['data']['nodes']['count'] == expected['nodes']['count']
+        assert result['data']['nodes']['count'] == expected['nodes']['count'] + len(original_nodes)
         assert result['data']['relations'] == expected['relations']
         assert result['index_records'] > 0
         with storage(source) as src, storage(target) as dst:
@@ -114,9 +125,13 @@ def _kill_import_and_recover(cfg, package, tmp_path):
             processes.append(process)
             return process
 
+        def vectors():
+            return {r.id: r for r in observer._get_shared_vector_index().iter_records()}
+        original_vectors = vectors()
+        assert original_vectors
         worker = start('import', task, artifact, None, preview, sender)
         assert receiver.poll(60), jobs.get(task)
-        assert len(receiver.recv()) == 1
+        assert len(set(receiver.recv()) - original_vectors.keys()) == 1
         worker.kill()
         worker.join(10)
         assert worker.exitcode == -9
@@ -128,7 +143,7 @@ def _kill_import_and_recover(cfg, package, tmp_path):
         assert successor.exitcode == 0
         assert jobs.get(recovery)['result']['outcome'] == 'restored'
         assert migration.gate.status() is None
-        assert observer._get_shared_vector_index().count() == 0
+        assert vectors() == original_vectors
     finally:
         for process in processes:
             if process.is_alive():

@@ -102,7 +102,8 @@ def compatibility(source, target):
         notices.append("目标模型维度尚未验证，导入前仍须通过模型探测与索引维度校验。")
     if "vector_storage.backend" in changes:
         notices.append("向量后端发生变化，使用目标配置从迁移正文重建索引。")
-    if "content_storage.database_type" in changes:
+    if ("content_storage.database_type" in changes
+            and source["content_storage"]["backend"] == target["content_storage"]["backend"] == "sql"):
         notices.append("SQL 数据库类型发生变化，将按目标数据库约束校验并恢复。")
     return {"source": source, "target": target, "changes": changes, "notices": notices}
 
