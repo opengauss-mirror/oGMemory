@@ -1,15 +1,145 @@
 "use strict";
 
-window.createBotIdentity = function ({api, adminApi, state, $, el, button, option, dialog, closeDialog, query, requestId, refreshTarget, changed}) {
+window.createBotIdentity = function ({api, adminApi, state, $, el, button, option, dialog, closeDialog, query, requestId, refreshTarget, changed, embedded}) {
   let actor = {}, target = null, bindings = [], selected = "", context = null;
   let generation = 0, previewRequest = 0, previewTimer, busy = false, initialized = false, error = "";
   const cloneScope = value => ({memory_scope: "authorized", memory_owners: [...(value?.memory_owners || [])], resource_ids: [...(value?.resource_ids || [])], knowledge_base_ids: [...(value?.knowledge_base_ids || [])]});
   const targetKey = () => `${target?.account_id || ""}/${target?.user_id || ""}`;
-  const storageKey = name => `memorybot.${name}.${targetKey()}`;
+  // 独立 /bot 与嵌入 iframe 可在同一标签页使用不同凭据，身份缓存按入口分命名空间，
+  // 避免任一入口的读取校验或换 Key 清理波及另一入口仍有效的缓存。
+  const entry = embedded ? "embedded" : "standalone";
+  const storageKey = name => `memorybot.${entry}.${name}.${targetKey()}`;
   const binding = () => bindings.find(item => item.binding_id === selected);
   const scope = () => state.draftScope || cloneScope(binding()?.default_scope);
   const managed = () => ["ROOT", "ADMIN"].includes(String(actor.role || "").toUpperCase());
-  const targetStorageKey = () => `memorybot.target.${actor.role || ""}/${actor.account_id || ""}/${actor.user_id || ""}`;
+  const targetStorageKey = () => `memorybot.${entry}.target.${actor.role || ""}/${actor.account_id || ""}/${actor.user_id || ""}`;
+  // 身份缓存统一携带凭据代次（API Key 的 FNV-1a 摘要，非明文）。宿主换 Key
+  // 清空分区缓存后，旧 iframe 的在途写回代次不匹配，读取时判定失效并就地清除，
+  // 避免恢复旧会话/绑定，也避免旧凭据残留在 sessionStorage。
+  function credentialTags() {
+    // 同一标签页的独立与嵌入入口可能各持一把 Key：旧缓存归属需对两把都做匹配。
+    const keys = [state.key || ""];
+    for (const name of ["memorybot.apiKey", "ogmemory-viewer-api-key"]) {
+      const value = sessionStorage.getItem(name);
+      if (value && !keys.includes(value)) keys.push(value);
+    }
+    return keys.map(key => {
+      let hash = 0x811c9dc5;
+      for (let index = 0; index < key.length; index += 1) {
+        hash ^= key.charCodeAt(index);
+        hash = Math.imul(hash, 0x01000193) >>> 0;
+      }
+      return hash.toString(16);
+    });
+  }
+  function credentialTag() { return credentialTags()[0]; }
+  // 迁移台账（按入口命名空间隔离）：记录本入口已处理过的旧键，使入口自身的
+  // 后续清理（注册完成、新建会话等）在刷新后不被旧键回灌；另一入口的
+  // 首次迁移使用它自己的台账，不受影响。
+  const migratedLedgerKey = () => `memorybot.${entry}.migratedLegacy`;
+  function migratedLedger() {
+    try {
+      const list = JSON.parse(sessionStorage.getItem(migratedLedgerKey()) || "[]");
+      return new Set(Array.isArray(list) ? list : []);
+    } catch { return new Set(); }
+  }
+  function rememberMigrated(legacy) {
+    // 台账必须持久化成功：它是副本被入口清理后的唯一防回灌记录，写入失败
+    // 时向上抛出中止本次迁移（旧键保留，下次加载重试）。
+    const ledger = migratedLedger();
+    ledger.add(legacy);
+    sessionStorage.setItem(migratedLedgerKey(), JSON.stringify([...ledger]));
+  }
+  // 换 Key 黑名单（按入口命名空间隔离）：裸会话指针与凭据语义绑定（换 Key
+  // 后不应恢复旧会话），凭据更换事件把当时的裸会话键记入此处，迁移跳过
+  // 认领；注册草稿幂等键可安全重放，不受黑名单影响。
+  const blockedLegacyKey = () => `memorybot.${entry}.blockedLegacy`;
+  function blockedLegacy() {
+    try {
+      const list = JSON.parse(sessionStorage.getItem(blockedLegacyKey()) || "[]");
+      return new Set(Array.isArray(list) ? list : []);
+    } catch { return new Set(); }
+  }
+  function blockLegacySession(keys) {
+    if (!keys.length) return;
+    const blocked = blockedLegacy();
+    for (const name of keys) blocked.add(name);
+    sessionStorage.setItem(blockedLegacyKey(), JSON.stringify([...blocked]));
+  }
+  function writeCache(fullKey, value) { sessionStorage.setItem(fullKey, JSON.stringify({tag: credentialTag(), value})); }
+  // 读取分区缓存当前的凭据标记（未包装/解析失败返回 undefined，视为可覆盖的过期数据）。
+  function storedTag(fullKey) {
+    try {
+      const saved = JSON.parse(sessionStorage.getItem(fullKey) || "null");
+      return saved && typeof saved === "object" && "tag" in saved ? saved.tag : undefined;
+    } catch { return undefined; }
+  }
+  function readCache(fullKey) {
+    try {
+      const saved = JSON.parse(sessionStorage.getItem(fullKey) || "null");
+      if (saved && saved.tag === credentialTag()) return saved.value;
+    } catch {}
+    sessionStorage.removeItem(fullKey);
+    return null;
+  }
+  // 升级迁移：入口命名空间引入前的旧版身份缓存（同一 Key 刷新场景）迁入当前
+  // 入口命名空间并清除旧键。必须保留在途注册草稿的恢复路径——否则重新提交
+  // 注册会携带新的幂等键，服务端会创建重复身份。裸值无法区分属于哪个入口：
+  // 复制（不删旧键）到当前入口分区，范围限定同一用户上下文，重放被服务端
+  // 去重。分区已有一份有效标记的副本视为已迁移；过期写回（标记不符）覆盖
+  // 为有效旧草稿。单键迁移失败（如配额不足）不影响其余键：旧键保留，下次
+  // 加载重试。
+  function migrateLegacyCache() {
+    const legacyTarget = `memorybot.target.${actor.role || ""}/${actor.account_id || ""}/${actor.user_id || ""}`;
+    const pairs = [[targetStorageKey(), legacyTarget, false]];
+    if (target?.user_id) {
+      for (const name of ["binding", "session", "registration"]) {
+        pairs.push([storageKey(name), `memorybot.${name}.${targetKey()}`, name === "binding" || name === "session"]);
+      }
+    }
+    for (const [key, legacy, stringOnly] of pairs) {
+      try { migrateLegacyKey(key, legacy, stringOnly); } catch {}
+    }
+  }
+  function migrateLegacyKey(key, legacy, stringOnly) {
+    // 本入口已迁移过该旧键：跳过，避免入口自身清理后被再次导入。
+    if (migratedLedger().has(legacy)) return;
+    // 换 Key 后记录的遗留会话键：新凭据下不得恢复旧会话，跳过认领并终止复查。
+    if (blockedLegacy().has(legacy)) { rememberMigrated(legacy); return; }
+    const raw = sessionStorage.getItem(legacy);
+    if (raw === null) return;
+    let parsed;
+    try { parsed = JSON.parse(raw); } catch { parsed = raw; }
+    const tags = credentialTags();
+    if (parsed && typeof parsed === "object" && "tag" in parsed && "value" in parsed) {
+      // 过渡版包装自带归属标记：确认归属后再迁移/删除，避免清掉另一入口的草稿。
+      if (!tags.includes(parsed.tag)) return;
+      let target = key, value = parsed.value;
+      if (parsed.tag !== credentialTag()) {
+        // 归属另一入口：迁入该入口的命名空间（同一目标用户），保留原标记。
+        target = key.replace(`memorybot.${entry}.`, `memorybot.${entry === "embedded" ? "standalone" : "embedded"}.`);
+        // 该入口已有同一标记的副本视为已迁移；不同标记视为过期写回，覆盖。
+        if (sessionStorage.getItem(target) !== null && storedTag(target) === parsed.tag) { sessionStorage.removeItem(legacy); return; }
+        sessionStorage.setItem(target, JSON.stringify({tag: parsed.tag, value}));
+        sessionStorage.removeItem(legacy);
+        return;
+      }
+      // 分区已有有效副本视为已迁移；过期写回（标记不符）覆盖为有效旧草稿。
+      if (sessionStorage.getItem(target) !== null && storedTag(target) === credentialTag()) { rememberMigrated(legacy); return; }
+      if (stringOnly && typeof value !== "string") { sessionStorage.removeItem(legacy); return; }
+      // 先写副本成功，再删除旧键并记台账：写入失败时旧键保留，下次加载重试。
+      writeCache(target, value);
+      sessionStorage.removeItem(legacy);
+      return;
+    }
+    if (stringOnly && typeof parsed !== "string") { sessionStorage.removeItem(legacy); return; }
+    // 分区已有有效副本视为已迁移；过期写回（标记不符）覆盖为有效旧草稿。
+    if (sessionStorage.getItem(key) !== null && storedTag(key) === credentialTag()) { rememberMigrated(legacy); return; }
+    // 先持久化防回灌台账，再写副本：台账写入失败时保留旧键并中止本次迁移
+    // （下次加载重试），确保入口后续清理副本时防回灌记录已持久化。
+    rememberMigrated(legacy);
+    writeCache(key, parsed);
+  }
   function headers(result) {
     if (target?.account_id) result.set("X-Bot-Account-ID", target.account_id);
     if (target?.user_id) result.set("X-Bot-User-ID", target.user_id);
@@ -20,26 +150,31 @@ window.createBotIdentity = function ({api, adminApi, state, $, el, button, optio
     actor = first.actor || first;
     target = first.execution_identity || (first.registered_user && actor.user_id ? actor : null);
     context = first;
+    migrateLegacyCache();
     if (managed()) {
-      let saved;
-      try { saved = JSON.parse(sessionStorage.getItem(targetStorageKey()) || "null"); } catch { saved = null; }
+      const saved = readCache(targetStorageKey());
       if (saved?.account_id && saved?.user_id) {
         target = saved;
         try { context = await api("/context"); }
         catch (failure) { target = first.execution_identity || null; sessionStorage.removeItem(targetStorageKey()); error = failure.message; }
       }
     }
+    // 绑定/会话指针/注册草稿在 loadBindings 开头迁移（initialize 与
+    // selectTarget 的公共路径，覆盖 ROOT/ADMIN 切换目标后切回的场景）。
     if (target?.user_id) await loadBindings();
     initialized = true;
     render();
     return Boolean(target?.user_id);
   }
   async function loadBindings() {
+    // initialize 与 selectTarget 的公共路径：目标就绪后、读取目标缓存前迁移，
+    // 覆盖 ROOT/ADMIN 升级后切回曾留有未完成注册的目标用户的场景。
+    migrateLegacyCache();
     const version = ++generation;
     const result = await api("/identities");
     if (version !== generation) return;
     bindings = result.items || [];
-    const saved = sessionStorage.getItem(storageKey("binding"));
+    const saved = readCache(storageKey("binding"));
     selected = bindings.some(item => item.binding_id === saved) ? saved : result.default_binding_id || bindings.find(item => item.is_default)?.binding_id || bindings[0]?.binding_id || "";
     state.draftAgentId = binding()?.agent_id || "";
     state.draftScope = binding() ? cloneScope(binding().default_scope) : null;
@@ -125,7 +260,7 @@ window.createBotIdentity = function ({api, adminApi, state, $, el, button, optio
   async function selectTarget(next) {
     if (targetKey() === `${next.account_id}/${next.user_id}`) return;
     generation += 1; previewRequest += 1; target = next; bindings = []; selected = ""; context = null;
-    sessionStorage.setItem(targetStorageKey(), JSON.stringify(next));
+    writeCache(targetStorageKey(), next);
     await refreshTarget();
     await loadBindings();
     await changed(true);
@@ -210,13 +345,14 @@ window.createBotIdentity = function ({api, adminApi, state, $, el, button, optio
     const identityLabel = el("label", "专用 Agent"), identitySelect = el("select");
     identitySelect.setAttribute("aria-label", "memoryBot 专用身份"); identityLabel.append(identitySelect); identitySection.append(identityLabel);
     let registration;
-    try { registration = JSON.parse(sessionStorage.getItem(storageKey("registration")) || "null"); } catch { registration = null; }
+    registration = readCache(storageKey("registration"));
+    const inFlight = () => bindings.find(item => item.state === "provisioning");
     const registrationPanel = el("details", null, "settings-create-agent");
-    registrationPanel.open = !bindings.length || Boolean(registration);
+    registrationPanel.open = !bindings.length || Boolean(registration) || Boolean(inFlight());
     registrationPanel.append(el("summary", "新建 Agent"));
     const nameLabel = el("label", "Agent 名称"), name = el("input");
     name.maxLength = 64; name.value = registration?.body.display_name || (target?.user_id ? `${target.user_id} 的记忆助手` : "记忆助手"); nameLabel.append(name);
-    const create = button(registration ? "继续注册" : "创建 Agent", "", undefined, "secondary");
+    const create = button(registration || inFlight() ? "继续注册" : "创建 Agent", "", undefined, "secondary");
     const provisioning = el("p", "", "settings-notice"); provisioning.setAttribute("role", "status"); provisioning.hidden = true;
     registrationPanel.append(nameLabel, create, provisioning); identitySection.append(registrationPanel);
     function fillBindings() {
@@ -317,10 +453,19 @@ window.createBotIdentity = function ({api, adminApi, state, $, el, button, optio
     }
     create.addEventListener("click", () => run(async () => {
       if (!target?.user_id) throw new Error("请先选择执行用户。");
-      registration ||= {key: requestId(), body: {mode: bindings.length ? "isolated" : "default", display_name: name.value.trim() || "记忆助手"}};
-      sessionStorage.setItem(storageKey("registration"), JSON.stringify(registration));
-      create.textContent = "继续注册"; provisioning.hidden = false; provisioning.textContent = "正在创建专用 Agent…";
-      let result = await api("/identities", {method: "POST", body: registration.body, key: registration.key});
+      // 草稿归属不明（裸格式无法确认属于哪个入口）时，若服务端已有落库的
+      // 在途注册，则续接既有绑定继续轮询，不再发起新建请求，避免重复创建身份。
+      const resuming = !registration && inFlight();
+      let result;
+      if (resuming) {
+        provisioning.hidden = false; provisioning.textContent = "正在继续未完成的注册…";
+        result = await api(`/identities/${encodeURIComponent(resuming.binding_id)}`);
+      } else {
+        registration ||= {key: requestId(), body: {mode: bindings.length ? "isolated" : "default", display_name: name.value.trim() || "记忆助手"}};
+        writeCache(storageKey("registration"), registration);
+        create.textContent = "继续注册"; provisioning.hidden = false; provisioning.textContent = "正在创建专用 Agent…";
+        result = await api("/identities", {method: "POST", body: registration.body, key: registration.key});
+      }
       const until = Date.now() + 30000;
       while (result.state === "provisioning" && Date.now() < until && pane.isConnected) {
         await new Promise(resolve => setTimeout(resolve, Math.min(2000, (result.retry_after_seconds || 2) * 1000)));
@@ -330,7 +475,7 @@ window.createBotIdentity = function ({api, adminApi, state, $, el, button, optio
       activeScope = cloneScope(result.default_scope); fillBindings(); renderKnowledgeBases(); await loadSources();
       provisioning.textContent = result.state === "ready" ? "已创建，请选择记忆来源和知识库。" : (result.blocking_reasons || []).map(item => item.message).join("；") || "注册进行中，可稍后继续。";
       if (result.state === "ready") { sessionStorage.removeItem(storageKey("registration")); registration = null; }
-      create.textContent = registration ? "继续注册" : "创建 Agent";
+      create.textContent = registration || inFlight() ? "继续注册" : "创建 Agent";
     }));
     identitySelect.addEventListener("change", () => {
       activeBinding = identitySelect.value;
@@ -350,7 +495,7 @@ window.createBotIdentity = function ({api, adminApi, state, $, el, button, optio
       if (!item || item.state !== "ready") throw new Error("请选择已就绪的专用 Agent。");
       const updated = await api(`/identities/${encodeURIComponent(item.binding_id)}`, {method: "PATCH", body: {expected_revision: item.revision, default_scope: activeScope}});
       bindings = bindings.map(value => value.binding_id === updated.binding_id ? updated : value);
-      selected = updated.binding_id; sessionStorage.setItem(storageKey("binding"), selected);
+      selected = updated.binding_id; writeCache(storageKey("binding"), selected);
       state.draftScope = cloneScope(updated.default_scope); state.draftAgentId = updated.agent_id;
       if (state.session && !forPlan) await changed("new"); else await changed(true);
       await refresh(); finish();
@@ -363,6 +508,10 @@ window.createBotIdentity = function ({api, adminApi, state, $, el, button, optio
     })]);
   }
   function operationSummary(form) { form.prepend(el("p", `执行用户：${target?.user_id || "待选择"}`, "settings-user")); }
-  function sessionPointer(value) { if (value) sessionStorage.setItem(storageKey("session"), value); else sessionStorage.removeItem(storageKey("session")); }
-  return {initialize, reset, headers, configure, refresh, queue, ready, canCreateSession, reason, render, summary, detail, operationSummary, scope, currentAgent, targetKey, binding: () => binding(), bindings: () => bindings, selected: () => selected, sessionPointer, restoredSession: () => sessionStorage.getItem(storageKey("session")), hasTarget: () => Boolean(target?.user_id)};
+  function sessionPointer(value) {
+    if (value) writeCache(storageKey("session"), value);
+    else sessionStorage.removeItem(storageKey("session"));
+  }
+  function restoredSession() { return readCache(storageKey("session")); }
+  return {initialize, reset, headers, configure, refresh, queue, ready, canCreateSession, reason, render, summary, detail, operationSummary, scope, currentAgent, targetKey, binding: () => binding(), bindings: () => bindings, selected: () => selected, sessionPointer, restoredSession, hasTarget: () => Boolean(target?.user_id)};
 };
