@@ -20,25 +20,27 @@ class RecoveryImport:
         self.refresh = refresh
         self.binding = json.dumps([resource_binding, request_identity], sort_keys=True, allow_nan=False)
 
-    def _matches_binding(self, previous):
-        if previous == self.binding:
-            return True
+    def _matches_binding(self, previous, *, recover=False):
         current, request = json.loads(self.binding)
         old, old_request = json.loads(previous)
+        # Task-ID recovery adopts the recorded request; import retries compare it.
+        if (not recover or request is not None) and old_request != request:
+            return False
+        if old == current:
+            return True
         # The original encoding included inactive backend locators. Compare every
         # active field when adopting an existing, unversioned recovery point.
         return (isinstance(current, dict) and current.get('scope_version') == 2
-                and isinstance(old, dict) and 'scope_version' not in old and old_request == request
+                and isinstance(old, dict) and 'scope_version' not in old
                 and all(key in old and old[key] == value for key, value in current.items()
                         if key != 'scope_version'))
 
     def _point(self, task, *, restoring=False):
-        if restoring and self.restore_components is not None:
-            components = self.restore_components
-        else:
-            components = self.components() if callable(self.components) else self.components
         self.workspace.mkdir(mode=0o700, parents=True, exist_ok=True)
         root = self.workspace / hashlib.sha256(task.encode()).hexdigest()
+        if restoring and self.restore_components is not None:
+            return BackupSet(self.gate, task, root, restore_components=self.restore_components)
+        components = self.components() if callable(self.components) else self.components
         return BackupSet(self.gate, task, root, components)
 
     def _stopped(self):
@@ -114,8 +116,8 @@ class RecoveryImport:
                     raise MaintenanceError("unknown recovery task")
                 self.gate.start_import(task, self.binding)
                 state = self.gate.outcome(task)
-            if not self._matches_binding(state["binding"]):
-                raise MaintenanceError("target configuration or request differs")
+            if not self._matches_binding(state["binding"], recover=True):
+                raise MaintenanceError("target configuration differs")
             if state["phase"] == "modifying":
                 self._stopped()
                 return self._restore(task, self._point(task, restoring=True), progress, timeout)

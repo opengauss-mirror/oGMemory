@@ -1,5 +1,4 @@
 """Migration execution for services registered in the local instance gate."""
-import json
 from contextlib import ExitStack, contextmanager
 from functools import partial, wraps
 from pathlib import Path
@@ -155,8 +154,5 @@ class InstanceMigration:
 
     def recover(self, *, task, progress=lambda **kw: None):
         validate_instance_features(self.cfg)
-        with self._execution(task) as (_, factory):
-            state = self.gate.outcome(task)
-            request = json.loads(state['binding'])[1] if state is not None else None
-            with factory(request, None) as recovery:
-                return recovery.recover(task, progress=progress, timeout=self.timeout)
+        with self._execution(task) as (_, factory), factory(None, None) as recovery:
+            return recovery.recover(task, progress=progress, timeout=self.timeout)

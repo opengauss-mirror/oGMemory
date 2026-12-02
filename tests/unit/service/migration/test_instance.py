@@ -193,7 +193,30 @@ def test_interrupted_import_restores_on_explicit_recovery(instance, tmp_path, mo
         migration.recover(task='interrupted')
     assert migration.gate.status()['id'] == 'interrupted'
     manifest.write_bytes(saved)
-    assert migration.recover(task='interrupted')['phase'] == 'restored'
+    from contextlib import contextmanager
+
+    gate = migration.gate
+    execution_lock, outcome = gate.execution_lock, gate.outcome
+    locked = False
+
+    @contextmanager
+    def tracked_lock():
+        nonlocal locked
+        with execution_lock():
+            locked = True
+            try:
+                yield
+            finally:
+                locked = False
+
+    def locked_outcome(task):
+        assert locked, 'recovery read its binding before acquiring the execution lock'
+        return outcome(task)
+
+    with monkeypatch.context() as tracking:
+        tracking.setattr(gate, 'execution_lock', tracked_lock)
+        tracking.setattr(gate, 'outcome', locked_outcome)
+        assert migration.recover(task='interrupted')['phase'] == 'restored'
     assert list(AGFSStorage(service._cfg, client).records('nodes')) == []
     assert service._get_shared_vector_index().count() == 0
 

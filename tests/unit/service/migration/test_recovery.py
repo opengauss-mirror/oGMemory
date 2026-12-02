@@ -12,6 +12,42 @@ from tests.unit.service.migration.test_tree_backup import LocalClient
 from tests.unit.service.migration.test_vector_backup import record
 
 
+@pytest.mark.parametrize("failure", ["checksum", "generation"])
+def test_restore_factory_requires_registered_current_manifest(tmp_path, failure):
+    import hashlib
+    import json
+
+    from service.migration.backup_set import BackupSet
+
+    gate = MaintenanceStore(tmp_path / "control.db", "instance")
+    gate.enter("task", mode="import")
+    directory = tmp_path / "backup"
+    directory.mkdir()
+    generation = gate.status("task")["generation"]
+    encoded = json.dumps({"task": "task", "generation": f"old-{generation}", "components": {}}).encode()
+    (directory / "manifest.json").write_bytes(encoded)
+    gate.record_backup_digest("task", hashlib.sha256(encoded if failure == "generation" else b"").hexdigest())
+    point = BackupSet(gate, "task", directory,
+                      restore_components=lambda _: pytest.fail("factory opened before verification"))
+    with pytest.raises(ValueError, match="capture requires a component mapping"):
+        point.capture()
+    with pytest.raises(PackageError, match="checksum" if failure == "checksum" else "recovery scope"):
+        point.restore()
+
+
+def test_task_id_recovery_uses_recorded_request_but_import_retry_checks_it(tmp_path):
+    gate = MaintenanceStore(tmp_path / "control.db", "instance")
+    gate.enter("task", mode="import")
+    bound = RecoveryImport(gate, tmp_path, {}, quiesce=lambda: True, refresh=lambda: None,
+                           request_identity={"package": "original"})
+    gate.start_import("task", bound.binding)
+    resumed = RecoveryImport(gate, tmp_path, {}, quiesce=lambda: True, refresh=lambda: None)
+    with pytest.raises(MaintenanceError, match="task binding differs"):
+        resumed.run("task", lambda: pytest.fail("retry accepted the wrong request"), lambda: None)
+    assert resumed.recover("task")["phase"] == "unchanged"
+    assert gate.outcome("task")["binding"] == bound.binding
+
+
 @pytest.fixture
 def stored_vector(tmp_path):
     pytest.importorskip("chromadb")

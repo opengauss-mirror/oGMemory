@@ -31,10 +31,13 @@ class BackupSet:
     receives the registered manifest after its digest has been verified.
     """
 
-    def __init__(self, gate, task, directory, components):
+    def __init__(self, gate, task, directory, components=None, *, restore_components=None):
+        if (components is None) == (restore_components is None):
+            raise ValueError("provide either a component mapping or a restore component factory")
         self.gate, self.task = gate, task
         self.directory = Path(directory)
-        self.components = components if callable(components) else self._named_components(components)
+        self.components = self._named_components(components) if components is not None else None
+        self.restore_components = restore_components
 
     @staticmethod
     def _named_components(components):
@@ -50,7 +53,7 @@ class BackupSet:
         self.gate.wait_drained(self.task, timeout)
         return state["generation"]
 
-    def _preflight(self, encoded, generation, directory, *, allow_legacy=False):
+    def _manifest_components(self, encoded, generation, *, allow_legacy=False):
         try:
             manifest = json.loads(encoded)
         except (UnicodeDecodeError, json.JSONDecodeError) as exc:
@@ -62,14 +65,15 @@ class BackupSet:
                 or (manifest.get("generation") != generation
                     and not (allow_legacy and "generation" not in manifest))):
             raise PackageError("backup does not match the maintenance task or recovery scope")
-        if callable(self.components):
-            self.components = self._named_components(self.components(items))
-        if items.keys() != self.components.keys():
+        return items
+
+    @staticmethod
+    def _validate_components(items, components, directory):
+        if items.keys() != components.keys():
             raise PackageError("backup does not match the maintenance task or recovery scope")
-        for name, adapter in self.components.items():
+        for name, adapter in components.items():
             with _component_errors("validate", name):
                 adapter.validate(directory / name, items[name])
-        return items
 
     def _read_manifest(self):
         manifest = self.directory / "manifest.json"
@@ -79,6 +83,8 @@ class BackupSet:
 
     def capture(self, *, timeout=30):
         """Persist the complete manifest after all components have been captured."""
+        if self.components is None:
+            raise ValueError("backup capture requires a component mapping")
         if os.name == "nt":
             raise PackageError("durable backup publication requires directory fsync")
         generation = self._require_drained_target(timeout)
@@ -88,7 +94,8 @@ class BackupSet:
             digest = hashlib.sha256(encoded).hexdigest()
             if expected is not None and expected != digest:
                 raise PackageError("backup manifest checksum mismatch")
-            self._preflight(encoded, generation, self.directory, allow_legacy=expected is not None)
+            items = self._manifest_components(encoded, generation, allow_legacy=expected is not None)
+            self._validate_components(items, self.components, self.directory)
             if expected is None:
                 sync_directory_and_parent(self.directory)
                 self.gate.record_backup_digest(self.task, digest)
@@ -106,7 +113,7 @@ class BackupSet:
                 {"task": self.task, "generation": generation, "components": items},
                 sort_keys=True, allow_nan=False,
             ).encode("utf-8")
-            self._preflight(encoded, generation, staging)
+            self._validate_components(self._manifest_components(encoded, generation), self.components, staging)
             with (staging / "manifest.json").open("xb") as stream:
                 stream.write(encoded)
                 stream.flush()
@@ -125,12 +132,16 @@ class BackupSet:
         encoded = self._read_manifest()
         if hashlib.sha256(encoded).hexdigest() != self.gate.backup_digest(self.task):
             raise PackageError("backup manifest checksum mismatch")
-        items = self._preflight(encoded, generation, self.directory, allow_legacy=True)
-        for name, adapter in self.components.items():
+        items = self._manifest_components(encoded, generation, allow_legacy=True)
+        components = self.components
+        if self.restore_components is not None:
+            components = self._named_components(self.restore_components(items))
+        self._validate_components(items, components, self.directory)
+        for name, adapter in components.items():
             probe = getattr(adapter, "probe_restore", None)
             if probe is not None:
                 with _component_errors("probe restore", name):
                     probe()
-        for name, adapter in self.components.items():
+        for name, adapter in components.items():
             with _component_errors("restore", name):
                 adapter._restore_prevalidated(self.directory / name, items[name])
