@@ -93,7 +93,7 @@ const apiKeyChannel = typeof BroadcastChannel === 'function'
   ? new BroadcastChannel(API_KEY_CHANNEL_NAME)
   : null;
 let initialTreeLoadPending = Boolean(apiKeyChannel && !state.apiKey);
-const apiKeySyncRequestId = initialTreeLoadPending
+let apiKeySyncRequestId = initialTreeLoadPending
   ? Array.from(crypto.getRandomValues(new Uint32Array(4))).join('-')
   : null;
 const KNOWLEDGE_SCOPE_URL = '/api/v1/resources/documents/scope';
@@ -122,6 +122,7 @@ const elements = {
 
 function requestHeaders() { return state.apiKey ? { 'X-API-Key': state.apiKey } : {}; }
 function setApiKey(value) {
+  apiKeySyncRequestId = null;
   const changed = value.trim() !== state.apiKey;
   if (changed) {
     window.sharedSpaces?.reset();
@@ -150,6 +151,7 @@ function showBot() {
 function loadTreeAfterApiKeySync() {
   if (!initialTreeLoadPending) return;
   initialTreeLoadPending = false;
+  // Start loading while the matching sync response can still arrive.
   loadCurrentScope();
 }
 function apiUrl(path, values = {}) {
@@ -1904,9 +1906,10 @@ apiKeyChannel?.addEventListener('message', async (event) => {
     return;
   }
   if (!['sync', 'update'].includes(message.type) || typeof message.apiKey !== 'string') return;
-  if (message.type === 'sync' && (!initialTreeLoadPending || message.requestId !== apiKeySyncRequestId)) return;
+  if (message.type === 'sync' && (!apiKeySyncRequestId || message.requestId !== apiKeySyncRequestId)) return;
   const apiKey = message.apiKey.trim();
   const initialLoad = initialTreeLoadPending;
+  apiKeySyncRequestId = null;
   initialTreeLoadPending = false;
   if (pendingApiKeyUpdate) {
     pendingApiKeyUpdate.apiKey = apiKey;

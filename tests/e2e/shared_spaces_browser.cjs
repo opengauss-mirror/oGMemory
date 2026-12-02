@@ -296,9 +296,29 @@ test('team text rules, backend privacy preservation, pagination, member drafts, 
             observer.close();
           };
         });
+        await newTab.evaluateOnNewDocument(() => {
+          const addListener = BroadcastChannel.prototype.addEventListener;
+          BroadcastChannel.prototype.addEventListener = function (type, listener, options) {
+            if (this.name !== 'ogmemory-viewer-api-key-sync' || type !== 'message') {
+              return addListener.call(this, type, listener, options);
+            }
+            return addListener.call(this, type, (event) => {
+              if (event.data.type === 'sync') setTimeout(() => listener.call(this, event), 250);
+              else listener.call(this, event);
+            }, options);
+          };
+        });
+        const scopeRequests = [];
+        newTab.on('request', (request) => {
+          if (new URL(request.url()).pathname === '/api/v1/memory-viewer/scope') {
+            scopeRequests.push(request.headers()['x-api-key'] || '');
+          }
+        });
         await newTab.goto(page.url());
         await newTab.waitForFunction(() =>
-          ['alice-test-key', 'bob-test-key'].includes(sessionStorage.getItem('ogmemory-viewer-api-key')));
+          ['alice-test-key', 'bob-test-key'].includes(sessionStorage.getItem('ogmemory-viewer-api-key')),
+        { timeout: 5000 });
+        assert.equal(scopeRequests[0], '', 'initial scope loading falls back before the delayed sync');
         await otherTab.bringToFront();
         await otherTab.waitForFunction(() => window.receivedOtherTabSync);
         assert.equal(await otherTab.evaluate(() => sessionStorage.getItem('ogmemory-viewer-api-key')), 'bob-test-key');
