@@ -31,7 +31,7 @@ for (const scenario of ["invalid-scope", "concurrent-reconnect", "stale-history"
         if (url.pathname.startsWith("/api/v1/bot/")) {
           let raw = ""; for await (const chunk of req) raw += chunk;
           const body = raw ? JSON.parse(raw) : undefined;
-          const entry = {method: req.method, path: url.pathname, query: Object.fromEntries(url.searchParams), body}; requests.push(entry);
+          const entry = {method: req.method, path: url.pathname, query: Object.fromEntries(url.searchParams), body, key: req.headers["idempotency-key"]}; requests.push(entry);
           res.on("finish", () => {entry.status = res.statusCode;});
           const route = url.pathname.replace("/api/v1/bot", "");
           if (phase === "expired" && ["/templates", "/files", "/sessions/old"].includes(route) &&
@@ -89,8 +89,9 @@ for (const scenario of ["invalid-scope", "concurrent-reconnect", "stale-history"
         // FNV-1a("viewer-key") = ab0aeedd，与 identity.js credentialTag() 的代次标记一致。
         if (kind.startsWith("setup-")) sessionStorage.setItem("memorybot.standalone.binding.acme/alice", JSON.stringify({tag: "ab0aeedd", value: "bi_pending"}));
         if (kind === "setup-provisioning") sessionStorage.setItem("memorybot.standalone.registration.acme/alice", JSON.stringify({tag: "ab0aeedd", value: {key: "registration-request", body: {mode: "default", display_name: "记忆助手"}}}));
-        // 升级迁移回归：裸草稿无法确认归属（两把 Key 均可能在场）——不再迁入
-        // 先打开的入口，保留旧键，由 configure 续接服务端在途注册兜底。
+        // 升级迁移回归：裸草稿无法确认归属（两把 Key 均可能在场）——复制到
+        // 当前入口分区且保留旧键，任意入口的重放都携带原幂等键，服务端按
+        // 请求标识去重，不会重复创建身份。
         if (kind === "setup-legacy-registration") sessionStorage.setItem("memorybot.registration.acme/alice", JSON.stringify({key: "registration-request", body: {mode: "default", display_name: "记忆助手"}}));
         // 过渡版本已使用 {tag, value} 包装：迁移需解包，二次包装会让 configure 读不到 body 抛错。
         if (kind === "setup-wrapped-registration") sessionStorage.setItem("memorybot.registration.acme/alice", JSON.stringify({tag: "ab0aeedd", value: {key: "registration-request", body: {mode: "default", display_name: "记忆助手"}}}));
@@ -122,11 +123,18 @@ for (const scenario of ["invalid-scope", "concurrent-reconnect", "stale-history"
         if (scenario === "setup-legacy-registration" || scenario === "setup-wrapped-registration") {
           const leftover = await page.evaluate(() => ({legacy: sessionStorage.getItem("memorybot.registration.acme/alice"),
             draft: sessionStorage.getItem("memorybot.standalone.registration.acme/alice")}));
-          // 包装草稿归属可确认：迁移消费后不留残留。裸草稿无法确认归属：
-          // 保留旧键不迁入先打开的入口，凭据归属错误也不会产生重复身份。
+          // 包装草稿归属可确认：迁移消费后不留残留。裸草稿为复制语义：旧键
+          // 保留供其他入口认领，副本携带原幂等键完成同一服务端注册。
           if (scenario === "setup-wrapped-registration") assert.equal(leftover.legacy, null);
           else assert.notEqual(leftover.legacy, null);
           assert.equal(leftover.draft, null);
+          if (scenario === "setup-legacy-registration") {
+            // 服务端已落库但响应丢失的情形：重放必须携带原请求标识与原请求体。
+            const posts = requests.filter(row => row.method === "POST" && row.path.endsWith("/identities"));
+            assert.equal(posts.length, 1);
+            assert.equal(posts[0].key, "registration-request");
+            assert.deepEqual(posts[0].body, {mode: "default", display_name: "记忆助手"});
+          }
         }
       } else if (scenario.startsWith("reconnect-")) {
         await page.waitForFunction(() => document.querySelector("#page-title").textContent === "旧会话" && !document.querySelector('[data-action="new-session"]').disabled);

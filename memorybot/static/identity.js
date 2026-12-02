@@ -77,12 +77,10 @@ window.createBotIdentity = function ({api, adminApi, state, $, el, button, optio
       writeCache(target, value);
       return;
     }
-    // 裸字符串（旧版绑定/会话指针）为低风险提示性缓存，仍由当前入口认领；
-    // 裸对象（最早期注册草稿/目标选择）无法确认归属——保留旧键不迁移不删除，
-    // 由 configure 的在途注册续接兜底，避免误归属后重复创建身份。
-    if (!stringOnly) return;
-    if (typeof parsed !== "string") return;
-    sessionStorage.removeItem(legacy);
+    // 裸值无法区分属于哪个入口：复制（不删旧键）到当前入口分区。旧键名含
+    // 目标/执行身份，复制范围天然限定在同一用户上下文；注册草稿携带的原
+    // 幂等键使任意入口的重放都指向服务端同一注册，不会重复创建身份。
+    if (stringOnly && typeof parsed !== "string") return;
     if (sessionStorage.getItem(key) !== null) return;
     writeCache(key, parsed);
   }
