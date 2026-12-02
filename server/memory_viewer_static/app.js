@@ -93,6 +93,9 @@ const apiKeyChannel = typeof BroadcastChannel === 'function'
   ? new BroadcastChannel(API_KEY_CHANNEL_NAME)
   : null;
 let initialTreeLoadPending = Boolean(apiKeyChannel && !state.apiKey);
+let apiKeySyncRequestId = initialTreeLoadPending
+  ? Array.from(crypto.getRandomValues(new Uint32Array(4))).join('-')
+  : null;
 const KNOWLEDGE_SCOPE_URL = '/api/v1/resources/documents/scope';
 const KNOWLEDGE_NOT_CONFIGURED = 'KNOWLEDGE_BASE_NOT_CONFIGURED';
 const KNOWLEDGE_SETUP_MESSAGE = '知识库尚未配置。请联系管理员开启知识库配置。';
@@ -119,6 +122,7 @@ const elements = {
 
 function requestHeaders() { return state.apiKey ? { 'X-API-Key': state.apiKey } : {}; }
 function setApiKey(value) {
+  apiKeySyncRequestId = null;
   const changed = value.trim() !== state.apiKey;
   if (changed) {
     window.sharedSpaces?.reset();
@@ -147,6 +151,7 @@ function showBot() {
 function loadTreeAfterApiKeySync() {
   if (!initialTreeLoadPending) return;
   initialTreeLoadPending = false;
+  // Start loading while the matching sync response can still arrive.
   loadCurrentScope();
 }
 function apiUrl(path, values = {}) {
@@ -1890,23 +1895,48 @@ $('#settings-form').addEventListener('submit', async (event) => {
     }
   }
 });
-apiKeyChannel?.addEventListener('message', (event) => {
+let pendingApiKeyUpdate = null;
+apiKeyChannel?.addEventListener('message', async (event) => {
   const message = event.data;
   if (!message || typeof message !== 'object') return;
   if (message.type === 'request') {
-    if (state.apiKey) apiKeyChannel.postMessage({ type: 'sync', apiKey: state.apiKey });
+    if (state.apiKey && typeof message.requestId === 'string' && message.requestId) {
+      apiKeyChannel.postMessage({ type: 'sync', requestId: message.requestId, apiKey: state.apiKey });
+    }
     return;
   }
   if (!['sync', 'update'].includes(message.type) || typeof message.apiKey !== 'string') return;
+  if (message.type === 'sync' && (!apiKeySyncRequestId || message.requestId !== apiKeySyncRequestId)) return;
   const apiKey = message.apiKey.trim();
   const initialLoad = initialTreeLoadPending;
+  apiKeySyncRequestId = null;
   initialTreeLoadPending = false;
+  if (pendingApiKeyUpdate) {
+    pendingApiKeyUpdate.apiKey = apiKey;
+    return;
+  }
   if (apiKey === state.apiKey) {
     if (initialLoad) loadCurrentScope();
     return;
   }
-  setApiKey(apiKey);
-  loadCurrentScope();
+  const update = { apiKey };
+  const applyUpdate = () => {
+    if (update.apiKey === state.apiKey) return;
+    setApiKey(update.apiKey);
+    loadCurrentScope();
+  };
+  if (state.view !== 'spaces') {
+    applyUpdate();
+    return;
+  }
+  pendingApiKeyUpdate = update;
+  try {
+    await window.sharedSpaces.guardNavigation(applyUpdate, document.activeElement, {
+      shouldApply: () => update.apiKey !== state.apiKey,
+    });
+  } finally {
+    pendingApiKeyUpdate = null;
+  }
 });
 elements.settings.addEventListener('click', (event) => {
   if (event.target === elements.settings) elements.settings.close();
@@ -1917,7 +1947,7 @@ document.addEventListener('DOMContentLoaded', () => {
   setSidebarCollapsed(localStorage.getItem('ogmemory-viewer-sidebar') === 'collapsed');
   showHashView({ initial: true });
   if (initialTreeLoadPending) {
-    apiKeyChannel.postMessage({ type: 'request' });
+    apiKeyChannel.postMessage({ type: 'request', requestId: apiKeySyncRequestId });
     setTimeout(loadTreeAfterApiKeySync, 100);
   } else loadCurrentScope();
 }, { once: true });

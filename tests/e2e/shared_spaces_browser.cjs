@@ -264,6 +264,82 @@ test('team text rules, backend privacy preservation, pagination, member drafts, 
     await click('[data-space-action="cancel-create"]');
     await click('[data-space-confirm-delete]');
     await page.waitForSelector('#space-tabs [data-space-action="tab"]');
+    const otherTab = await browser.newPage();
+    try {
+      await otherTab.goto(page.url());
+      const updateKey = async (key) => {
+        await otherTab.bringToFront();
+        await otherTab.locator('#settings-button').click();
+        await otherTab.locator('#api-key-input').fill(key);
+        await otherTab.locator('#settings-form button[type="submit"]').click();
+        await otherTab.waitForFunction((expected) =>
+          sessionStorage.getItem('ogmemory-viewer-api-key') === expected, {}, key);
+        await page.bringToFront();
+      };
+      await page.bringToFront();
+      await click('[data-space-action="create"]');
+      await fill('[name="space_id"]', 'cross-tab-draft');
+      await updateKey('bob-test-key');
+      await inspectConfirmation('团队空间', /尚未保存/);
+      await click('[data-space-cancel-delete]');
+      await page.waitForFunction(() => !document.querySelector('.space-delete-dialog'));
+      assert.equal(await page.$eval('[name="space_id"]', (element) => element.value), 'cross-tab-draft');
+      assert.equal(await page.evaluate(() => sessionStorage.getItem('ogmemory-viewer-api-key')), 'alice-test-key');
+
+      const newTab = await browser.newPage();
+      try {
+        await otherTab.evaluate(() => {
+          const observer = new BroadcastChannel('ogmemory-viewer-api-key-sync');
+          observer.onmessage = ({ data }) => {
+            if (data.type !== 'sync' || data.apiKey !== 'alice-test-key') return;
+            window.receivedOtherTabSync = true;
+            observer.close();
+          };
+        });
+        await newTab.evaluateOnNewDocument(() => {
+          const addListener = BroadcastChannel.prototype.addEventListener;
+          BroadcastChannel.prototype.addEventListener = function (type, listener, options) {
+            if (this.name !== 'ogmemory-viewer-api-key-sync' || type !== 'message') {
+              return addListener.call(this, type, listener, options);
+            }
+            return addListener.call(this, type, (event) => {
+              if (event.data.type === 'sync') setTimeout(() => listener.call(this, event), 250);
+              else listener.call(this, event);
+            }, options);
+          };
+        });
+        const scopeRequests = [];
+        newTab.on('request', (request) => {
+          if (new URL(request.url()).pathname === '/api/v1/memory-viewer/scope') {
+            scopeRequests.push(request.headers()['x-api-key'] || '');
+          }
+        });
+        await newTab.goto(page.url());
+        await newTab.waitForFunction(() =>
+          ['alice-test-key', 'bob-test-key'].includes(sessionStorage.getItem('ogmemory-viewer-api-key')),
+        { timeout: 5000 });
+        assert.equal(scopeRequests[0], '', 'initial scope loading falls back before the delayed sync');
+        await otherTab.bringToFront();
+        await otherTab.waitForFunction(() => window.receivedOtherTabSync);
+        assert.equal(await otherTab.evaluate(() => sessionStorage.getItem('ogmemory-viewer-api-key')), 'bob-test-key');
+        assert.equal(await page.$eval('[name="space_id"]', (element) => element.value), 'cross-tab-draft');
+      } finally {
+        await newTab.close();
+        await page.bringToFront();
+      }
+
+      await updateKey('carol-test-key');
+      await inspectConfirmation('团队空间', /尚未保存/);
+      await click('[data-space-confirm-delete]');
+      await page.waitForFunction(() => sessionStorage.getItem('ogmemory-viewer-api-key') === 'carol-test-key');
+      await page.waitForSelector('[data-space-form="create"]', { hidden: true });
+      await page.waitForSelector('#space-tabs [data-space-action="tab"]');
+      await updateKey('alice-test-key');
+      await page.waitForFunction(() => sessionStorage.getItem('ogmemory-viewer-api-key') === 'alice-test-key');
+      await page.waitForSelector('#space-tabs [data-space-action="tab"]');
+    } finally {
+      await otherTab.close();
+    }
     await click('[data-space-action="create"]');
     await fill('[name="space_id"]', 'ops');
     await fill('[data-space-form="create"] [name="name"]', '数据库运维');
