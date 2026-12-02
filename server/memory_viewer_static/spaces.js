@@ -230,6 +230,7 @@ window.sharedSpaces = (() => {
     const changed = [...new Set([...forms.map((form) => names[form.dataset.spaceForm]), ...(otherDrafts ? ['成员'] : [])])];
     return confirmAction({ title: '放弃未保存的更改？', name: changed.join('、'),
       impact: '这些更改尚未保存。放弃后将恢复已保存内容。', cancelText: '继续编辑', confirmText: '放弃更改' }, trigger, async () => {
+      if (options.shouldApply?.() === false) return;
       discardEdits(forms, { preserveMembers, currentOnly });
       await action();
     });

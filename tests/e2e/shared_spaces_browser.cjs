@@ -264,6 +264,40 @@ test('team text rules, backend privacy preservation, pagination, member drafts, 
     await click('[data-space-action="cancel-create"]');
     await click('[data-space-confirm-delete]');
     await page.waitForSelector('#space-tabs [data-space-action="tab"]');
+    const otherTab = await browser.newPage();
+    try {
+      await otherTab.goto(page.url());
+      const updateKey = async (key) => {
+        await otherTab.bringToFront();
+        await otherTab.locator('#settings-button').click();
+        await otherTab.locator('#api-key-input').fill(key);
+        await otherTab.locator('#settings-form button[type="submit"]').click();
+        await otherTab.waitForFunction((expected) =>
+          sessionStorage.getItem('ogmemory-viewer-api-key') === expected, {}, key);
+        await page.bringToFront();
+      };
+      await page.bringToFront();
+      await click('[data-space-action="create"]');
+      await fill('[name="space_id"]', 'cross-tab-draft');
+      await updateKey('bob-test-key');
+      await inspectConfirmation('团队空间', /尚未保存/);
+      await click('[data-space-cancel-delete]');
+      await page.waitForFunction(() => !document.querySelector('.space-delete-dialog'));
+      assert.equal(await page.$eval('[name="space_id"]', (element) => element.value), 'cross-tab-draft');
+      assert.equal(await page.evaluate(() => sessionStorage.getItem('ogmemory-viewer-api-key')), 'alice-test-key');
+
+      await updateKey('carol-test-key');
+      await inspectConfirmation('团队空间', /尚未保存/);
+      await click('[data-space-confirm-delete]');
+      await page.waitForFunction(() => sessionStorage.getItem('ogmemory-viewer-api-key') === 'carol-test-key');
+      await page.waitForSelector('[data-space-form="create"]', { hidden: true });
+      await page.waitForSelector('#space-tabs [data-space-action="tab"]');
+      await updateKey('alice-test-key');
+      await page.waitForFunction(() => sessionStorage.getItem('ogmemory-viewer-api-key') === 'alice-test-key');
+      await page.waitForSelector('#space-tabs [data-space-action="tab"]');
+    } finally {
+      await otherTab.close();
+    }
     await click('[data-space-action="create"]');
     await fill('[name="space_id"]', 'ops');
     await fill('[data-space-form="create"] [name="name"]', '数据库运维');
