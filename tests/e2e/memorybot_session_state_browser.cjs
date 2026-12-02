@@ -6,7 +6,7 @@ const fs = require("node:fs/promises");
 const path = require("node:path");
 const puppeteer = require("puppeteer");
 
-for (const scenario of ["invalid-scope", "concurrent-reconnect", "stale-history", "template-error", "stale-pointer-tag", "connection-key-change", "legacy-session-key-change", "legacy-session-blocked", "reconnect-deleted", "reconnect-revoked", "reconnect-binding", "reconnect-files", "setup-provisioning", "setup-legacy-registration", "setup-legacy-registration-ledger-failure", "setup-legacy-registration-copy-failure", "setup-wrapped-registration", "setup-stale-copy", "setup-action-required"]) {
+for (const scenario of ["invalid-scope", "concurrent-reconnect", "stale-history", "template-error", "stale-pointer-tag", "sse-gap-replay", "connection-key-change", "legacy-session-key-change", "legacy-session-blocked", "reconnect-deleted", "reconnect-revoked", "reconnect-binding", "reconnect-files", "setup-provisioning", "setup-legacy-registration", "setup-legacy-registration-ledger-failure", "setup-legacy-registration-copy-failure", "setup-wrapped-registration", "setup-stale-copy", "setup-action-required"]) {
   test(`memoryBot session state ${scenario}`, {timeout: 30000}, async () => {
     const requests = [], errors = [];
     const reconnecting = ["concurrent-reconnect", "connection-key-change"].includes(scenario);
@@ -69,8 +69,29 @@ for (const scenario of ["invalid-scope", "concurrent-reconnect", "stale-history"
           }
           if (["/sessions/old", "/sessions/good"].includes(route)) {
             const id = route.split("/").at(-1);
+            if (scenario === "sse-gap-replay") {
+              // 在途任务触发 watchTask 的 SSE 消费路径。
+              return json(200, {data: {session: session(id), next_cursor: null, messages: [{task_id: "t_run", session_id: id, kind: "chat", seq: 2,
+                state: "running", input: {text: "历史问题"}, memory_status: "unchanged", steps: []}]}});
+            }
             return json(200, {data: {session: session(id), next_cursor: null, messages: [{task_id: `history_${id}`, session_id: id, kind: "chat", seq: 1,
               state: "succeeded", input: {text: "历史问题"}, result: {text: "历史答复保留", citations: [], file_ids: []}, memory_status: "unchanged", steps: []}]}});
+          }
+          if (route === "/tasks/t_run") return json(200, {data: {task_id: "t_run", session_id: "old", kind: "chat", seq: 2,
+            state: "running", input: {text: "历史问题"}, memory_status: "unchanged", steps: [], event_floor_seq: 4, last_event_seq: 4}});
+          if (route.startsWith("/tasks/") && route.endsWith("/events")) {
+            const after = Number(url.searchParams.get("after") || 0);
+            // gap 相位模拟服务端裁剪：after 低于事件下限时返回 410。
+            if (phase === "gap" && after < 3) { res.writeHead(410); res.end(); return; }
+            res.writeHead(200, {"Content-Type": "text/event-stream", "Cache-Control": "no-store"});
+            if (phase === "gap") {
+              // 重放不含 answer.reset：回归增量被 awaitingReset 永久丢弃的问题。
+              if (after < 4) res.write('id: t_run:4\nevent: answer.delta\ndata: {"event_seq":4,"payload":{"attempt":1,"text":"恢复后的增量正文"}}\n\n');
+              res.end(); return;
+            }
+            res.write('id: t_run:1\nevent: answer.reset\ndata: {"event_seq":1,"payload":{"attempt":1}}\n\n');
+            res.write('id: t_run:2\nevent: answer.delta\ndata: {"event_seq":2,"payload":{"attempt":1,"text":"已接收部分正文"}}\n\n');
+            res.end(); return;
           }
           if (route === "/sessions" && req.method === "POST") return json(201, {data: {...body, session_id: "new", agent_id: "mb_alice", revision: 1}});
           if (route === "/sessions/new/tasks") return json(202, {data: {task_id: "task_new", session_id: "new", kind: "chat", seq: 1, input: body,
@@ -262,6 +283,13 @@ for (const scenario of ["invalid-scope", "concurrent-reconnect", "stale-history"
         assert.ok(!requests.some(row => row.path === "/api/v1/bot/sessions/old"));
         assert.equal(observed.title, "新会话");
         assert.equal(observed.pointer, null);
+      } else if (scenario === "sse-gap-replay") {
+        await page.waitForFunction(() => !document.querySelector('[data-action="new-session"]').disabled);
+        await page.click('[data-action="open-session"][data-id="old"]');
+        await page.waitForFunction(() => document.querySelector("#conversation").textContent.includes("已接收部分正文"));
+        phase = "gap";
+        // 410 后 answer.reset 已被裁剪：重放增量仍须显示（回归 awaitingReset 永久丢正文）。
+        await page.waitForFunction(() => document.querySelector("#conversation").textContent.includes("恢复后的增量正文"), {timeout: 20000});
       } else if (reconnecting) {
         await page.waitForSelector('[data-action="reconnect"]'); phase = "checking";
         await page.click('[data-action="reconnect"]'); await started;
@@ -293,7 +321,7 @@ for (const scenario of ["invalid-scope", "concurrent-reconnect", "stale-history"
         assert.equal(observed.startDisabled, false);
         await page.click('[data-action="new-session"]');
       }
-      if (scenario !== "stale-history") {
+      if (scenario !== "stale-history" && scenario !== "sse-gap-replay") {
         await page.type("#message", "新会话整理进度");
         await page.waitForFunction(() => !document.querySelector("#send-button").disabled);
         await page.click("#send-button");
