@@ -363,6 +363,17 @@ window.createBotIdentity = function ({api, adminApi, state, $, el, button, optio
     })]);
   }
   function operationSummary(form) { form.prepend(el("p", `执行用户：${target?.user_id || "待选择"}`, "settings-user")); }
-  function sessionPointer(value) { if (value) sessionStorage.setItem(storageKey("session"), value); else sessionStorage.removeItem(storageKey("session")); }
-  return {initialize, reset, headers, configure, refresh, queue, ready, canCreateSession, reason, render, summary, detail, operationSummary, scope, currentAgent, targetKey, binding: () => binding(), bindings: () => bindings, selected: () => selected, sessionPointer, restoredSession: () => sessionStorage.getItem(storageKey("session")), hasTarget: () => Boolean(target?.user_id)};
+  // 会话指针记录写入时的 API Key 作为凭据代次：宿主换 Key 清空分区缓存后，
+  // 旧 iframe 的在途请求仍可能把指针写回，读取时凭据不匹配即视为失效。
+  function sessionPointer(value) {
+    if (value) sessionStorage.setItem(storageKey("session"), JSON.stringify({apiKey: state.key, session_id: value}));
+    else sessionStorage.removeItem(storageKey("session"));
+  }
+  function restoredSession() {
+    try {
+      const saved = JSON.parse(sessionStorage.getItem(storageKey("session")) || "null");
+      return saved && saved.apiKey === state.key ? saved.session_id : null;
+    } catch { return null; }
+  }
+  return {initialize, reset, headers, configure, refresh, queue, ready, canCreateSession, reason, render, summary, detail, operationSummary, scope, currentAgent, targetKey, binding: () => binding(), bindings: () => bindings, selected: () => selected, sessionPointer, restoredSession, hasTarget: () => Boolean(target?.user_id)};
 };
