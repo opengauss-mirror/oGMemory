@@ -53,6 +53,13 @@ window.createBotIdentity = function ({api, adminApi, state, $, el, button, optio
     if (sessionStorage.getItem(key) !== null) return;
     let value;
     try { value = JSON.parse(raw); } catch { value = raw; }
+    // 命名空间引入前的过渡版本已使用 {tag, value} 包装旧键：标记与当前凭据
+    // 匹配则解包迁移其中的 value，不匹配视为其他凭据的失效数据；否则视为
+    // 更早的裸草稿格式原样迁移。直接二次包装会让读取方拿到双层结构。
+    if (value && typeof value === "object" && "tag" in value && "value" in value) {
+      if (value.tag !== credentialTag()) return;
+      value = value.value;
+    }
     if (stringOnly && typeof value !== "string") return;
     writeCache(key, value);
   }
@@ -75,14 +82,17 @@ window.createBotIdentity = function ({api, adminApi, state, $, el, button, optio
         catch (failure) { target = first.execution_identity || null; sessionStorage.removeItem(targetStorageKey()); error = failure.message; }
       }
     }
-    // 目标就绪后再迁一次，绑定/会话指针/注册草稿按最终目标分区迁入。
-    migrateLegacyCache();
+    // 绑定/会话指针/注册草稿在 loadBindings 开头迁移（initialize 与
+    // selectTarget 的公共路径，覆盖 ROOT/ADMIN 切换目标后切回的场景）。
     if (target?.user_id) await loadBindings();
     initialized = true;
     render();
     return Boolean(target?.user_id);
   }
   async function loadBindings() {
+    // initialize 与 selectTarget 的公共路径：目标就绪后、读取目标缓存前迁移，
+    // 覆盖 ROOT/ADMIN 升级后切回曾留有未完成注册的目标用户的场景。
+    migrateLegacyCache();
     const version = ++generation;
     const result = await api("/identities");
     if (version !== generation) return;
