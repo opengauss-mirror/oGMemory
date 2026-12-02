@@ -336,8 +336,8 @@ for (const scenario of ["invalid-scope", "concurrent-reconnect", "stale-history"
       } else if (scenario === "preview-deferred-render") {
         await page.waitForFunction(() => !document.querySelector('[data-action="new-session"]').disabled);
         await page.click('[data-page="files"]');
-        await page.waitForSelector('[data-action="open-task"]');
-        await page.click('[data-action="open-task"]');
+        // 资料列表重绘会替换按钮节点：locator 点击自带重试，避免命中已脱离 DOM 的节点。
+        await page.locator('[data-action="open-task"]').click();
         await page.waitForFunction(() => document.querySelector("#dialog .answer-text")?.textContent.includes("已接收部分正文"));
         // 预览正文划词：任务完成写入延迟标记后关闭弹窗（Esc 原生关闭），
         // 残留标记不得让回到输入框后的每次按键都触发全局重渲染。
@@ -351,8 +351,8 @@ for (const scenario of ["invalid-scope", "concurrent-reconnect", "stale-history"
         await page.waitForFunction(() => document.querySelector("#dialog .answer-text")?.dataset.deferredRender !== undefined);
         assert.ok(!(await page.evaluate(() => document.querySelector("#dialog").textContent.includes("选区期间到达的增量"))));
         await page.keyboard.press("Escape");
-        await page.waitForFunction(() => !document.querySelector("#dialog").open);
-        assert.equal(await page.evaluate(() => document.querySelector("[data-deferred-render]")), null);
+        // close 事件异步于 open=false：弹窗关闭与标记清除两个条件都满足后才继续。
+        await page.waitForFunction(() => !document.querySelector("#dialog").open && !document.querySelector("[data-deferred-render]"));
         await page.click('[data-page="chat"]');
         await page.waitForFunction(() => !document.querySelector('[data-action="new-session"]').disabled);
         await page.evaluate(() => {
