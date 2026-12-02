@@ -206,6 +206,21 @@ func (r *managed) Delete(ctx context.Context, keys []string) (uint64, error) {
 func (r *managed) MGet(ctx context.Context, keys []string) ([]Value, error) {
 	ks := append([]string(nil), keys...)
 	return call(r, ctx, func(c context.Context) ([]Value, error) {
+		if e := c.Err(); e != nil {
+			return nil, e
+		}
+		if p, ok := r.p.(interface {
+			MGet(context.Context, []string) ([]Value, error)
+		}); ok {
+			values, err := p.MGet(c, ks)
+			if err != nil {
+				return nil, err
+			}
+			if len(values) != len(ks) {
+				return nil, ErrInvalidData
+			}
+			return values, nil
+		}
 		values := make([]Value, len(ks))
 		for i, k := range ks {
 			if e := c.Err(); e != nil {

@@ -57,7 +57,7 @@ type handles struct {
 }
 
 func (t *handles) OpenHandle(p string, flags filesystem.OpenFlag, mode uint32) (filesystem.FileHandle, error) {
-	t.f.ops.Lock()
+	t.f.mutationLock()
 	defer t.f.ops.Unlock()
 	if t.f.isClosed() {
 		return nil, os.ErrClosed

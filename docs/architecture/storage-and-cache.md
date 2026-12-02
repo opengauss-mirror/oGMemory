@@ -136,6 +136,14 @@ flowchart LR
 - **共享批量续租调度**：Python 每进程按 AGFS authority 维护共享调度线程（每 authority 最多 4 个并行在途批次，无界队列禁止），以“派发开始时间 + 1/3 租期”排程，续租预算取 `min(剩余有效期, 租期/3)` 并同步透传至 HTTP 与 Go consumer `timeout_ms`；晚到响应不恢复本地所有权，进程 `fork` 后自动清空调度器。
 - **后端持久与脚本契约**：Redis 仅支持 standalone 并强制启动校验 `maxmemory-policy=noeviction`、`appendonly=yes`、`appendfsync=always`，通过 `EVALSHA`（仅在明确 `NOSCRIPT` 时回退 `EVAL`）执行内置脚本；DynamicProvider 复用 v1 ABI `execute_script` 槽位（返回 ≤ 8192 字节 JSON 标量，须通过 `probe` 能力校验）。
 
+### 3.2 Redis 批读与 CacheFS 观测
+
+公共 Runtime 的 `MGet` 可选择 Provider 的批读能力。Redis 使用 GET 流水线保留空值、miss、输入顺序、重复项及 WRONGTYPE 错误；每个 pipeline 最多 1024 个 key，GET 请求的 RESP 编码总量最多 1 MiB，所有批次共享原调用的总 deadline 和关闭所有权。单键编码超过预算时沿用单次 Get；按 key 顺序保留已收到的错误，后续断连不能覆盖先前已确认的 WRONGTYPE，失败不返回部分结果，也不重试整批。其他 Provider 保留顺序回退，不承诺原子快照。当前 CacheFS 不调用 MGet，该优化不代表文件读路径提速。
+
+CacheFS 沿用 HTTP/native 的 CacheStats JSON，增加低基数 bypass 原因、读/变更锁获取耗时和完整文件/目录回源耗时，不增加生产逐请求日志。计数始终采集，`observe_timing` 默认 false，只有显式启用才读取时钟和更新 Ns；`TimingEnabled` 区分未采集与零耗时。配置和字段含义见 [Redis 与 DynamicProvider 接入指南](../integrations/backends/cachefs-redis.md)。
+
+CacheFS 继续使用每挂载的操作读写锁保证失效顺序，写操作会等待同挂载的在途回源；保留现有 writer bypass、LocalFS 别名保护策略，不增加目录预取。真实远端 backend 和业务端到端性能仍需各自验收。
+
 ---
 
 ## 4. 离线记忆迁移与目标备份恢复架构

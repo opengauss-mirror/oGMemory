@@ -8,6 +8,7 @@ import (
 
 type Config struct {
 	Enabled            bool     `yaml:"enabled" json:"enabled"`
+	ObserveTiming      bool     `yaml:"observe_timing" json:"observe_timing"`
 	Namespace          string   `yaml:"namespace" json:"namespace"`
 	Mounts             []string `yaml:"mounts" json:"mounts"`
 	MaxFileSizeBytes   int      `yaml:"max_file_size_bytes" json:"max_file_size_bytes"`

@@ -32,6 +32,7 @@ cache:
 
 cachefs:
   enabled: true
+  observe_timing: false
   namespace: ogmemory-prod
   mounts: [/local]
   max_file_size_bytes: 1048576     # max 16 MiB
@@ -93,6 +94,22 @@ Inspect per-mount counters (`Hits`, `Misses`, `Bypasses`, `Failures`, `Fills`, `
 ```bash
 curl -fsS http://127.0.0.1:1833/api/v1/cachefs/stats
 ```
+
+The HTTP/native JSON surface also exposes aggregate observations without paths, tenant identifiers, or file contents:
+
+| Field | Meaning |
+| --- | --- |
+| `TimingEnabled` | Whether timing is enabled; defaults to false. Zero Ns fields then mean timing was not collected. |
+| `BypassWriterActive` | Mount-wide bypass while a writable stream or handle is open. |
+| `BypassDisabled` | Caching disabled, including the conservative policy for multiple LocalFS mounts. |
+| `BypassUnavailable` | Provider failure or an uncertain write result. |
+| `BypassPolicyMandatory` / `BypassPolicyDefault` / `BypassUser` | Mandatory/default policies, user rules, or an explicit fresh directory read. |
+| `BypassIneligible` | Path, capability, alias, or in-flight capacity does not permit caching. |
+| `ReadLockCalls` / `ReadLockWaitNs` | Operation-lock attempts and cumulative acquisition time for Read, ReadDir, and ReadDirFresh, including range reads. |
+| `MutationLockCalls` / `MutationLockWaitNs` | Operation-lock attempts and cumulative acquisition time for mutations and writer/handle activation. |
+| `BackendReadCalls` / `BackendReadNs` | Actual full-file and directory backend reads, including errors, fresh reads, and unshared follower reads; excludes range reads, Stat, and streamed content. |
+
+Bypass reasons are mutually exclusive, in this priority order: disabled, active writer, unavailable, path eligibility, policy, capability/alias, and capacity. Their sum matches `Bypasses`. Oversized objects, range reads, and Stat retain their existing counting rules and do not necessarily count as bypasses. Counters are always collected. To collect timing, set `cachefs.observe_timing: true` in AGFS configuration and restart; `TimingEnabled=true` confirms collection. Ns fields are cumulative monotonic-clock nanoseconds, including lock acquisition overhead. Counter deltas after calls drain can yield means, but cumulative totals cannot yield p95/p99. Fields are read atomically and independently, so a snapshot is not transactional. Internal shutdown and recovery locks are excluded.
 
 **Rollback**: Set `cachefs.enabled: false` and restart AGFS. Persisted file layout is unaffected and no Redis flush is needed.
 

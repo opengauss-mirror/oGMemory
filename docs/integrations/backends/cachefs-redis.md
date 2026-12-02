@@ -32,6 +32,7 @@ cache:
 
 cachefs:
   enabled: true
+  observe_timing: false
   namespace: ogmemory-prod
   mounts: [/local]
   max_file_size_bytes: 1048576     # 上限 16 MiB
@@ -93,6 +94,22 @@ go -C agfs build -buildmode=c-shared -o /tmp/libagfsbinding.so ./cmd/pybinding
 ```bash
 curl -fsS http://127.0.0.1:1833/api/v1/cachefs/stats
 ```
+
+新增的聚合观测沿用该 HTTP/native JSON 入口，不记录路径、租户或文件原文：
+
+| 字段 | 含义 |
+| --- | --- |
+| `TimingEnabled` | 是否启用耗时采集；默认 false，此时 Ns 字段为零，不表示没有锁等待或回源耗时 |
+| `BypassWriterActive` | 可写 stream/handle 存续期间的整挂载 bypass |
+| `BypassDisabled` | 已停用缓存，例如多个 LocalFS 挂载造成的保守停用 |
+| `BypassUnavailable` | Provider 故障或写入结果不确定期间的 bypass |
+| `BypassPolicyMandatory` / `BypassPolicyDefault` / `BypassUser` | 两类内置策略、用户规则或显式 fresh 目录读取 |
+| `BypassIneligible` | 路径、能力、别名或 in-flight 容量不满足准入 |
+| `ReadLockCalls` / `ReadLockWaitNs` | Read、ReadDir、ReadDirFresh 的操作锁尝试次数与累计获取耗时，包含范围读 |
+| `MutationLockCalls` / `MutationLockWaitNs` | 变更及 writer/handle 激活的操作锁尝试次数与累计获取耗时 |
+| `BackendReadCalls` / `BackendReadNs` | 完整文件及目录的实际回源次数与累计耗时，包含错误、fresh 读取及不能共享的 follower 回源；不含范围读、Stat 和流内容读取 |
+
+各 bypass 原因互斥，优先级为停用、活跃 writer、故障状态、路径准入、策略、能力/别名及容量限制，合计对应既有 `Bypasses`。超限对象读后未回填、范围读和 Stat 等沿用原计数语义，并非都计作一次 bypass。计数始终采集；需要耗时诊断时在 AGFS 配置设置 `cachefs.observe_timing: true` 并重启，`TimingEnabled=true` 后才采集 `Ns`。`Ns` 为单调时钟纳秒累计值，包含锁获取自身的开销；排空调用后可对计数做差分计算均值，不能从累计值推导 p95/p99。计数分别原子读取，快照不是一个事务；关闭和恢复线程的内部锁不计入这些锁指标。
 
 **回滚方式**：将 `cachefs.enabled` 设为 `false` 并重启 AGFS 服务即可关闭缓存。持久化数据格式完全不变，无需清空共享 Redis。
 

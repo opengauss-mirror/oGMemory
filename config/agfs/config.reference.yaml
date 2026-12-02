@@ -42,6 +42,7 @@ cache:
 
 cachefs:
   enabled: false
+  observe_timing: false         # opt-in cumulative lock/backend Ns; counters stay enabled
   namespace: ogmemory-dev
   mounts: [/local]              # localfs, s3fs, SQLite sqlfs
   max_file_size_bytes: 1048576
