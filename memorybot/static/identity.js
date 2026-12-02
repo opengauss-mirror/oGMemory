@@ -44,9 +44,11 @@ window.createBotIdentity = function ({api, adminApi, state, $, el, button, optio
     } catch { return new Set(); }
   }
   function rememberMigrated(legacy) {
-    const ledger = migratedLedger();
-    ledger.add(legacy);
-    sessionStorage.setItem(migratedLedgerKey(), JSON.stringify([...ledger]));
+    try {
+      const ledger = migratedLedger();
+      ledger.add(legacy);
+      sessionStorage.setItem(migratedLedgerKey(), JSON.stringify([...ledger]));
+    } catch {}
   }
   // 换 Key 黑名单（按入口命名空间隔离）：裸会话指针与凭据语义绑定（换 Key
   // 后不应恢复旧会话），凭据更换事件把当时的裸会话键记入此处，迁移跳过
@@ -65,6 +67,13 @@ window.createBotIdentity = function ({api, adminApi, state, $, el, button, optio
     sessionStorage.setItem(blockedLegacyKey(), JSON.stringify([...blocked]));
   }
   function writeCache(fullKey, value) { sessionStorage.setItem(fullKey, JSON.stringify({tag: credentialTag(), value})); }
+  // 读取分区缓存当前的凭据标记（未包装/解析失败返回 undefined，视为可覆盖的过期数据）。
+  function storedTag(fullKey) {
+    try {
+      const saved = JSON.parse(sessionStorage.getItem(fullKey) || "null");
+      return saved && typeof saved === "object" && "tag" in saved ? saved.tag : undefined;
+    } catch { return undefined; }
+  }
   function readCache(fullKey) {
     try {
       const saved = JSON.parse(sessionStorage.getItem(fullKey) || "null");
@@ -75,14 +84,21 @@ window.createBotIdentity = function ({api, adminApi, state, $, el, button, optio
   }
   // 升级迁移：入口命名空间引入前的旧版身份缓存（同一 Key 刷新场景）迁入当前
   // 入口命名空间并清除旧键。必须保留在途注册草稿的恢复路径——否则重新提交
-  // 注册会携带新的幂等键，服务端会创建重复身份。旧版绑定/会话指针为裸字符串，
-  // 仅字符串值可迁；对象值（如中间版本的指针格式）视为失效直接丢弃。
+  // 注册会携带新的幂等键，服务端会创建重复身份。裸值无法区分属于哪个入口：
+  // 复制（不删旧键）到当前入口分区，范围限定同一用户上下文，重放被服务端
+  // 去重。分区已有一份有效标记的副本视为已迁移；过期写回（标记不符）覆盖
+  // 为有效旧草稿。单键迁移失败（如配额不足）不影响其余键：旧键保留，下次
+  // 加载重试。
   function migrateLegacyCache() {
     const legacyTarget = `memorybot.target.${actor.role || ""}/${actor.account_id || ""}/${actor.user_id || ""}`;
-    migrateLegacyKey(targetStorageKey(), legacyTarget, false);
-    if (!target?.user_id) return;
-    for (const name of ["binding", "session", "registration"]) {
-      migrateLegacyKey(storageKey(name), `memorybot.${name}.${targetKey()}`, name === "binding" || name === "session");
+    const pairs = [[targetStorageKey(), legacyTarget, false]];
+    if (target?.user_id) {
+      for (const name of ["binding", "session", "registration"]) {
+        pairs.push([storageKey(name), `memorybot.${name}.${targetKey()}`, name === "binding" || name === "session"]);
+      }
+    }
+    for (const [key, legacy, stringOnly] of pairs) {
+      try { migrateLegacyKey(key, legacy, stringOnly); } catch {}
     }
   }
   function migrateLegacyKey(key, legacy, stringOnly) {
@@ -98,27 +114,31 @@ window.createBotIdentity = function ({api, adminApi, state, $, el, button, optio
     if (parsed && typeof parsed === "object" && "tag" in parsed && "value" in parsed) {
       // 过渡版包装自带归属标记：确认归属后再迁移/删除，避免清掉另一入口的草稿。
       if (!tags.includes(parsed.tag)) return;
-      sessionStorage.removeItem(legacy);
       let target = key, value = parsed.value;
       if (parsed.tag !== credentialTag()) {
-        // 归属另一入口：直接迁入该入口的命名空间（同一目标用户），保留原标记。
+        // 归属另一入口：迁入该入口的命名空间（同一目标用户），保留原标记。
         target = key.replace(`memorybot.${entry}.`, `memorybot.${entry === "embedded" ? "standalone" : "embedded"}.`);
-        if (sessionStorage.getItem(target) !== null) return;
+        // 该入口已有同一标记的副本视为已迁移；不同标记视为过期写回，覆盖。
+        if (sessionStorage.getItem(target) !== null && storedTag(target) === parsed.tag) { sessionStorage.removeItem(legacy); return; }
         sessionStorage.setItem(target, JSON.stringify({tag: parsed.tag, value}));
+        sessionStorage.removeItem(legacy);
         return;
       }
-      if (sessionStorage.getItem(target) !== null) { rememberMigrated(legacy); return; }
-      if (stringOnly && typeof value !== "string") return;
+      // 分区已有有效副本视为已迁移；过期写回（标记不符）覆盖为有效旧草稿。
+      if (sessionStorage.getItem(target) !== null && storedTag(target) === credentialTag()) { rememberMigrated(legacy); return; }
+      if (stringOnly && typeof value !== "string") { sessionStorage.removeItem(legacy); return; }
+      // 先写副本成功，再删除旧键并记台账：写入失败时旧键保留，下次加载重试。
       writeCache(target, value);
+      sessionStorage.removeItem(legacy);
       return;
     }
-    // 裸值无法区分属于哪个入口：复制（不删旧键）到当前入口分区。旧键名含
-    // 目标/执行身份，复制范围天然限定在同一用户上下文；注册草稿携带的原
-    // 幂等键使任意入口的重放都指向服务端同一注册，不会重复创建身份。
-    if (stringOnly && typeof parsed !== "string") return;
-    if (sessionStorage.getItem(key) !== null) { rememberMigrated(legacy); return; }
-    rememberMigrated(legacy);
+    if (stringOnly && typeof parsed !== "string") { sessionStorage.removeItem(legacy); return; }
+    // 分区已有有效副本视为已迁移；过期写回（标记不符）覆盖为有效旧草稿。
+    if (sessionStorage.getItem(key) !== null && storedTag(key) === credentialTag()) { rememberMigrated(legacy); return; }
+    // 先写副本成功，再记台账（旧键保留供其他入口认领）：写入失败时旧键
+    // 保留、台账不记，下次加载重试，草稿不会因配额等写入失败而丢失。
     writeCache(key, parsed);
+    rememberMigrated(legacy);
   }
   function headers(result) {
     if (target?.account_id) result.set("X-Bot-Account-ID", target.account_id);

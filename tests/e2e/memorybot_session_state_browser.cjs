@@ -125,12 +125,12 @@ for (const scenario of ["invalid-scope", "concurrent-reconnect", "stale-history"
         await page.evaluate(() => [...document.querySelectorAll("#dialog button")].find(button => button.textContent === "保存并用于新会话").click());
         await page.waitForSelector("#dialog[open]", {hidden: true});
         assert.equal((await observe()).startDisabled, false);
-        if (scenario === "setup-legacy-registration" || scenario === "setup-wrapped-registration") {
+        if (scenario === "setup-legacy-registration" || scenario === "setup-wrapped-registration" || scenario === "setup-stale-copy") {
           const leftover = await page.evaluate(() => ({legacy: sessionStorage.getItem("memorybot.registration.acme/alice"),
             draft: sessionStorage.getItem("memorybot.standalone.registration.acme/alice")}));
           // 包装草稿归属可确认：迁移消费后不留残留。裸草稿为复制语义：旧键
           // 保留供其他入口认领，副本携带原幂等键完成同一服务端注册。
-          if (scenario === "setup-wrapped-registration") assert.equal(leftover.legacy, null);
+          if (scenario === "setup-wrapped-registration" || scenario === "setup-stale-copy") assert.equal(leftover.legacy, null);
           else assert.notEqual(leftover.legacy, null);
           assert.equal(leftover.draft, null);
           if (scenario === "setup-legacy-registration") {
@@ -149,6 +149,13 @@ for (const scenario of ["invalid-scope", "concurrent-reconnect", "stale-history"
             assert.notEqual(after.legacy, null);
             assert.equal(after.draft, null);
             assert.equal(requests.filter(row => row.method === "POST" && row.path.endsWith("/identities")).length, 1);
+          }
+          if (scenario === "setup-stale-copy") {
+            // 分区的过期写回不得顶掉有效旧草稿：重放仍是原幂等键与原请求体。
+            const posts = requests.filter(row => row.method === "POST" && row.path.endsWith("/identities"));
+            assert.equal(posts.length, 1);
+            assert.equal(posts[0].key, "registration-request");
+            assert.deepEqual(posts[0].body, {mode: "default", display_name: "记忆助手"});
           }
         }
       } else if (scenario === "legacy-session-key-change") {
