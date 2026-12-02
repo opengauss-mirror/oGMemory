@@ -135,9 +135,10 @@ function setApiKey(value) {
   if (state.apiKey) sessionStorage.setItem(API_KEY_STORAGE_KEY, state.apiKey);
   else sessionStorage.removeItem(API_KEY_STORAGE_KEY);
   if (changed) {
-    // 宿主与 bot iframe 同标签页共享 sessionStorage，凭据更换时清理全部 memorybot.* 分区缓存。
+    // 宿主与 bot iframe 同标签页共享 sessionStorage，凭据更换时清理身份分区缓存
+    // （目标 / 绑定 / 会话指针 / 注册草稿）；保留独立 /bot 入口的凭据 memorybot.apiKey。
     for (const name of Object.keys(sessionStorage)) {
-      if (name.startsWith('memorybot.')) sessionStorage.removeItem(name);
+      if (/^memorybot\.(target|binding|session|registration)\./.test(name)) sessionStorage.removeItem(name);
     }
     if (elements.botFrame.hasAttribute('src')) elements.botFrame.src = '/bot?embedded=1';
   }
