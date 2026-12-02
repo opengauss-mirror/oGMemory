@@ -33,6 +33,21 @@ window.createBotIdentity = function ({api, adminApi, state, $, el, button, optio
     });
   }
   function credentialTag() { return credentialTags()[0]; }
+  // 迁移台账（按入口命名空间隔离）：记录本入口已处理过的旧键，使入口自身的
+  // 后续清理（注册完成、新建会话等）在刷新后不被旧键回灌；另一入口的
+  // 首次迁移使用它自己的台账，不受影响。
+  const migratedLedgerKey = () => `memorybot.${entry}.migratedLegacy`;
+  function migratedLedger() {
+    try {
+      const list = JSON.parse(sessionStorage.getItem(migratedLedgerKey()) || "[]");
+      return new Set(Array.isArray(list) ? list : []);
+    } catch { return new Set(); }
+  }
+  function rememberMigrated(legacy) {
+    const ledger = migratedLedger();
+    ledger.add(legacy);
+    sessionStorage.setItem(migratedLedgerKey(), JSON.stringify([...ledger]));
+  }
   function writeCache(fullKey, value) { sessionStorage.setItem(fullKey, JSON.stringify({tag: credentialTag(), value})); }
   function readCache(fullKey) {
     try {
@@ -55,6 +70,8 @@ window.createBotIdentity = function ({api, adminApi, state, $, el, button, optio
     }
   }
   function migrateLegacyKey(key, legacy, stringOnly) {
+    // 本入口已迁移过该旧键：跳过，避免入口自身清理后被再次导入。
+    if (migratedLedger().has(legacy)) return;
     const raw = sessionStorage.getItem(legacy);
     if (raw === null) return;
     let parsed;
@@ -72,7 +89,7 @@ window.createBotIdentity = function ({api, adminApi, state, $, el, button, optio
         sessionStorage.setItem(target, JSON.stringify({tag: parsed.tag, value}));
         return;
       }
-      if (sessionStorage.getItem(target) !== null) return;
+      if (sessionStorage.getItem(target) !== null) { rememberMigrated(legacy); return; }
       if (stringOnly && typeof value !== "string") return;
       writeCache(target, value);
       return;
@@ -81,7 +98,8 @@ window.createBotIdentity = function ({api, adminApi, state, $, el, button, optio
     // 目标/执行身份，复制范围天然限定在同一用户上下文；注册草稿携带的原
     // 幂等键使任意入口的重放都指向服务端同一注册，不会重复创建身份。
     if (stringOnly && typeof parsed !== "string") return;
-    if (sessionStorage.getItem(key) !== null) return;
+    if (sessionStorage.getItem(key) !== null) { rememberMigrated(legacy); return; }
+    rememberMigrated(legacy);
     writeCache(key, parsed);
   }
   function headers(result) {

@@ -134,6 +134,16 @@ for (const scenario of ["invalid-scope", "concurrent-reconnect", "stale-history"
             assert.equal(posts.length, 1);
             assert.equal(posts[0].key, "registration-request");
             assert.deepEqual(posts[0].body, {mode: "default", display_name: "记忆助手"});
+            // 注册完成清掉入口副本后刷新：迁移台账防止旧键回灌，不再复活「继续注册」。
+            await page.reload();
+            await page.waitForFunction(() => !document.querySelector('[data-action="new-session"]').disabled);
+            const after = await page.evaluate(() => ({legacy: sessionStorage.getItem("memorybot.registration.acme/alice"),
+              draft: sessionStorage.getItem("memorybot.standalone.registration.acme/alice"),
+              ledger: sessionStorage.getItem("memorybot.standalone.migratedLegacy")}));
+            assert.match(after.ledger || "", /registration\.acme/);
+            assert.notEqual(after.legacy, null);
+            assert.equal(after.draft, null);
+            assert.equal(requests.filter(row => row.method === "POST" && row.path.endsWith("/identities")).length, 1);
           }
         }
       } else if (scenario.startsWith("reconnect-")) {
