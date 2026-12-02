@@ -1,0 +1,154 @@
+"""Online SQL migration between two disposable database clusters."""
+import pytest
+
+from tests.integration import test_memory_migration as common
+
+pytestmark = pytest.mark.integration
+
+
+@pytest.mark.parametrize('source_type,target_type', [
+    ('postgresql', 'opengauss'), ('opengauss', 'postgresql'),
+])
+def test_cross_sql_database_type(tmp_path, source_type, target_type):
+    import os
+    from uuid import uuid4
+    from contextlib import ExitStack
+    import psycopg2
+    from psycopg2.extensions import make_dsn
+    from providers.unified_config import OgMemConfig
+    from service.migration.storage import storage
+    from tests.migration_support import MigrationHarness
+
+    pytest.importorskip('chromadb')
+    admins = {name: os.environ.get('MIGRATION_TEST_' + name.upper() + '_ADMIN_DSN')
+              for name in ('postgresql', 'opengauss')}
+    if not all(admins.values()):
+        pytest.skip('isolated PostgreSQL and openGauss administrator DSNs required')
+    def drop(admin, database):
+        conn = psycopg2.connect(admin)
+        conn.autocommit = True
+        try:
+            with conn.cursor() as cur:
+                cur.execute('DROP DATABASE ' + database)
+        finally:
+            conn.close()
+    with ExitStack() as cleanup:
+        configs = []
+        for label, dialect in [('source', source_type), ('target', target_type)]:
+            database = 'migration_' + uuid4().hex
+            conn = psycopg2.connect(admins[dialect])
+            conn.autocommit = True
+            try:
+                with conn.cursor() as cur:
+                    cur.execute('CREATE DATABASE ' + database + (
+                        " DBCOMPATIBILITY 'PG'" if dialect == 'opengauss' else ''))
+                cleanup.callback(drop, admins[dialect], database)
+            finally:
+                conn.close()
+            configs.append(OgMemConfig(storage_backend='sql', sql_dialect=dialect,
+                sql_connection_string=make_dsn(admins[dialect], dbname=database),
+                provider='mock', embedding_provider='mock', vector_db_type='chroma',
+                opengauss_dimension=8, graph_backend='none', retrieval_hybrid_enabled=False,
+                chroma_persist_directory=str(tmp_path / label)))
+        source, target = configs
+        with storage(source) as adapter:
+            for kind, rows in common.fixtures().items():
+                adapter.restore(kind, rows)
+        existing = dict(common.fixtures()['archives'][0], archive_id='target-only')
+        with storage(target) as adapter:
+            adapter.restore('archives', [existing])
+            original_archives = list(adapter.records('archives'))
+        from tests.migration_support import write_described_package
+        from tests.unit.service.migration.test_engine import node
+        old_node = dict(node(), uri='ctx://acme/users/alice/memories/preferences/old-target')
+        seed = tmp_path / 'seed.tar.gz'
+        write_described_package(seed, {'nodes': [old_node], 'archives': [], 'relations': []},
+                                source_backend='sql', source_version='test', database_type=target_type)
+        MigrationHarness(target).import_package(seed)
+        with storage(target) as adapter:
+            original_nodes = list(adapter.records('nodes'))
+        path = tmp_path / 'database.tar.gz'
+        expected = MigrationHarness(source).export(path)['data']
+        migration = MigrationHarness(target)
+        preview = migration.preview(path)
+        assert 'content_storage.database_type' in preview['compatibility']['changes']
+        _kill_import_and_recover(target, path, tmp_path)
+        with storage(target) as adapter:
+            assert list(adapter.records('archives')) == original_archives
+            assert list(adapter.records('nodes')) == original_nodes
+            assert list(adapter.records('relations')) == []
+
+        result = migration.import_package(path)
+        assert result['data']['nodes']['count'] == expected['nodes']['count'] + len(original_nodes)
+        assert result['data']['relations'] == expected['relations']
+        assert result['index_records'] > 0
+        with storage(source) as src, storage(target) as dst:
+            archives = sorted(original_archives + list(src.records('archives')), key=lambda r: r['archive_id'])
+            assert sorted(dst.records('archives'), key=lambda r: r['archive_id']) == archives
+            nodes = {row['uri']: row for row in dst.records('nodes')}
+            for row in src.records('nodes'):
+                assert nodes[row['uri']]['content'] == row['content']
+
+def _kill_import_and_recover(cfg, package, tmp_path):
+    import multiprocessing
+    import time
+    from uuid import uuid4
+
+    from server.service_factory import close_service, create_service
+    from service.migration.instance import InstanceMigration
+    from service.migration.jobs import InstanceJobs
+
+    cfg.role_control_enabled, cfg.root_api_key = True, uuid4().hex
+    cfg.migration_workspace = str(tmp_path / 'control')
+    assets = tmp_path / 'assets'
+    assets.mkdir()
+    cfg.migration_asset_root = str(assets)
+    observer = create_service(cfg)
+    context = multiprocessing.get_context('spawn')
+    receiver, sender = context.Pipe(duplex=False)
+    processes = []
+    try:
+        migration = InstanceMigration(observer, asset_root=assets)
+        jobs = InstanceJobs(migration)
+        with package.open('rb') as stream:
+            artifact = jobs.upload(stream)['artifact_id']
+        preview, task, recovery = [str(uuid4()) for _ in range(3)]
+        jobs.submit('preflight', identity=preview, artifact=artifact)
+        deadline = time.monotonic() + 60
+        while jobs.get(preview)['status'] == 'running' and time.monotonic() < deadline:
+            time.sleep(.05)
+        assert jobs.get(preview)['status'] == 'succeeded', jobs.get(preview)
+
+        def start(*args):
+            process = context.Process(target=common._run_crash_recovery_job, args=(cfg, *args))
+            process.start()
+            processes.append(process)
+            return process
+
+        def vectors():
+            return {r.id: r for r in observer._get_shared_vector_index().iter_records()}
+        original_vectors = vectors()
+        assert original_vectors
+        worker = start('import', task, artifact, None, preview, sender)
+        assert receiver.poll(60), jobs.get(task)
+        assert len(set(receiver.recv()) - original_vectors.keys()) == 1
+        worker.kill()
+        worker.join(10)
+        assert worker.exitcode == -9
+        jobs.recent()
+        assert jobs.get(task)['phase'] == 'interrupted'
+        assert migration.gate.status(task) is not None
+        successor = start('recover', recovery, None, task, None, None)
+        successor.join(60)
+        assert successor.exitcode == 0
+        assert jobs.get(recovery)['result']['outcome'] == 'restored'
+        assert migration.gate.status() is None
+        assert vectors() == original_vectors
+    finally:
+        for process in processes:
+            if process.is_alive():
+                process.kill()
+            process.join(5)
+        receiver.close()
+        sender.close()
+        close_service(observer)

@@ -183,14 +183,17 @@ def fixtures():
 
 
 @pytest.mark.parametrize(
-    "source_backend,target_backend,vector_backend",
-    [pytest.param(backend, backend, vector, id=f"online-{backend}-{vector}")
+    "source_backend,target_backend,source_vector,vector_backend",
+    [pytest.param(backend, backend, vector, vector, id=f"online-{backend}-{vector}")
      for vector in os.environ.get("MIGRATION_TEST_VECTOR_BACKENDS", "opengauss").split(",")
      for backend in (("agfs", "sql") if vector == "opengauss" else ("agfs",))]
-    + [pytest.param(source, target, "opengauss", id=f"offline-{source}-to-{target}")
+    + [pytest.param("agfs", "agfs", "opengauss", vector, id=f"rebuild-opengauss-to-{vector}")
+       for vector in os.environ.get("MIGRATION_TEST_VECTOR_BACKENDS", "").split(",")
+       if vector in {"chroma", "milvus"}]
+    + [pytest.param(source, target, "opengauss", "opengauss", id=f"offline-{source}-to-{target}")
        for source, target in (("agfs", "sql"), ("sql", "agfs"))],
 )
-def test_migration_and_new_process_retrieval(tmp_path, source_backend, target_backend, vector_backend, request):
+def test_migration_and_new_process_retrieval(tmp_path, source_backend, target_backend, source_vector, vector_backend, request):
     online = source_backend == target_backend
     source = new_config(source_backend, "source")
     target = new_config(target_backend, "target")
@@ -198,7 +201,8 @@ def test_migration_and_new_process_retrieval(tmp_path, source_backend, target_ba
         target.sql_dialect = "auto"
     target.opengauss_dimension = 16
     assert vector_backend in {"opengauss", "chroma", "milvus"}
-    source.vector_db_type = target.vector_db_type = vector_backend
+    source.vector_db_type = source_vector
+    target.vector_db_type = vector_backend
     if vector_backend == "chroma":
         pytest.importorskip("chromadb")
         target.chroma_persist_directory = str(tmp_path / "chroma")
@@ -237,6 +241,7 @@ def test_migration_and_new_process_retrieval(tmp_path, source_backend, target_ba
     comparison = preview["compatibility"]
     assert comparison["source"]["embedding"]["dimension"] == 8
     assert comparison["target"]["embedding"]["dimension"] == 16
+    assert ("vector_storage.backend" in comparison["changes"]) == (source_vector != vector_backend)
     assert "embedding.dimension" in comparison["changes"]
     for label, cfg in (("source", source), ("target", target)):
         description = comparison[label]["content_storage"]
