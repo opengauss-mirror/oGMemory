@@ -128,6 +128,7 @@
     for (const child of [...node.childNodes]) if (!retained.has(child)) child.remove();
     markdownBlocks.set(node, blocks);
   }
+  function clearDeferredRenders(root) { for (const node of root.querySelectorAll("[data-deferred-render]")) delete node.dataset.deferredRender; }
   function decorateMarkdown(node) {
     for (const link of node.querySelectorAll("a")) {
       try {
@@ -270,6 +271,9 @@
     state.previewTask = null;
     $("#dialog").close();
   }
+  // 预览正文随弹窗关闭（含 Esc 原生关闭）不再被 renderPreview 更新：清掉
+  // 划词延迟标记，避免残留节点持续命中 selectionchange 的补渲判定。
+  $("#dialog").addEventListener("close", () => { clearDeferredRenders($("#dialog-body")); });
   function formDialog(title, markup, submitLabel, submit) {
     const form = el("form");
     form.noValidate = true;
@@ -896,6 +900,9 @@
         const existing = $(".task-card", $("#dialog-body"));
         if (existing?.dataset.taskId === task.task_id) patchTaskNode(existing, task);
         else $("#dialog-body").replaceChildren(taskNode(task, !!task.input));
+      } else {
+        // 预览任务已被清理（切换会话/重置工作区）：正文不再更新，同步清掉划词延迟标记。
+        clearDeferredRenders($("#dialog-body"));
       }
     }
   }
