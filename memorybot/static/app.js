@@ -1423,6 +1423,7 @@
       try { await navigator.clipboard.writeText(value); toast("已复制"); return; } catch {}
     }
     // navigator.clipboard 仅在安全上下文可用；内网按 IP + HTTP 访问时回退到 execCommand。
+    const restore = document.activeElement;
     const field = el("textarea", null, "sr-only");
     field.value = value;
     document.body.append(field);
@@ -1431,7 +1432,10 @@
       if (!document.execCommand("copy")) throw new Error("copy failed");
       toast("已复制");
     } catch { toast("复制失败，请手动复制"); }
-    finally { field.remove(); }
+    finally {
+      field.remove();
+      if (restore?.isConnected) restore.focus({ preventScroll: true });
+    }
   }
   function retryTask(taskId) {
     const task = state.tasks.get(taskId); if (!task?.input || activeTask()) return;
