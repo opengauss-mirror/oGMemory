@@ -286,6 +286,28 @@ test('team text rules, backend privacy preservation, pagination, member drafts, 
       assert.equal(await page.$eval('[name="space_id"]', (element) => element.value), 'cross-tab-draft');
       assert.equal(await page.evaluate(() => sessionStorage.getItem('ogmemory-viewer-api-key')), 'alice-test-key');
 
+      const newTab = await browser.newPage();
+      try {
+        await otherTab.evaluate(() => {
+          const observer = new BroadcastChannel('ogmemory-viewer-api-key-sync');
+          observer.onmessage = ({ data }) => {
+            if (data.type !== 'sync' || data.apiKey !== 'alice-test-key') return;
+            window.receivedOtherTabSync = true;
+            observer.close();
+          };
+        });
+        await newTab.goto(page.url());
+        await newTab.waitForFunction(() =>
+          ['alice-test-key', 'bob-test-key'].includes(sessionStorage.getItem('ogmemory-viewer-api-key')));
+        await otherTab.bringToFront();
+        await otherTab.waitForFunction(() => window.receivedOtherTabSync);
+        assert.equal(await otherTab.evaluate(() => sessionStorage.getItem('ogmemory-viewer-api-key')), 'bob-test-key');
+        assert.equal(await page.$eval('[name="space_id"]', (element) => element.value), 'cross-tab-draft');
+      } finally {
+        await newTab.close();
+        await page.bringToFront();
+      }
+
       await updateKey('carol-test-key');
       await inspectConfirmation('团队空间', /尚未保存/);
       await click('[data-space-confirm-delete]');

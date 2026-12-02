@@ -93,6 +93,9 @@ const apiKeyChannel = typeof BroadcastChannel === 'function'
   ? new BroadcastChannel(API_KEY_CHANNEL_NAME)
   : null;
 let initialTreeLoadPending = Boolean(apiKeyChannel && !state.apiKey);
+const apiKeySyncRequestId = initialTreeLoadPending
+  ? Array.from(crypto.getRandomValues(new Uint32Array(4))).join('-')
+  : null;
 const KNOWLEDGE_SCOPE_URL = '/api/v1/resources/documents/scope';
 const KNOWLEDGE_NOT_CONFIGURED = 'KNOWLEDGE_BASE_NOT_CONFIGURED';
 const KNOWLEDGE_SETUP_MESSAGE = '知识库尚未配置。请联系管理员开启知识库配置。';
@@ -1895,10 +1898,13 @@ apiKeyChannel?.addEventListener('message', async (event) => {
   const message = event.data;
   if (!message || typeof message !== 'object') return;
   if (message.type === 'request') {
-    if (state.apiKey) apiKeyChannel.postMessage({ type: 'sync', apiKey: state.apiKey });
+    if (state.apiKey && typeof message.requestId === 'string' && message.requestId) {
+      apiKeyChannel.postMessage({ type: 'sync', requestId: message.requestId, apiKey: state.apiKey });
+    }
     return;
   }
   if (!['sync', 'update'].includes(message.type) || typeof message.apiKey !== 'string') return;
+  if (message.type === 'sync' && (!initialTreeLoadPending || message.requestId !== apiKeySyncRequestId)) return;
   const apiKey = message.apiKey.trim();
   const initialLoad = initialTreeLoadPending;
   initialTreeLoadPending = false;
@@ -1938,7 +1944,7 @@ document.addEventListener('DOMContentLoaded', () => {
   setSidebarCollapsed(localStorage.getItem('ogmemory-viewer-sidebar') === 'collapsed');
   showHashView({ initial: true });
   if (initialTreeLoadPending) {
-    apiKeyChannel.postMessage({ type: 'request' });
+    apiKeyChannel.postMessage({ type: 'request', requestId: apiKeySyncRequestId });
     setTimeout(loadTreeAfterApiKeySync, 100);
   } else loadCurrentScope();
 }, { once: true });
