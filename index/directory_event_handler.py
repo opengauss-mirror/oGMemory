@@ -450,7 +450,7 @@ class DirectoryEventHandler:
                 uri=dir_uri,
                 name=dir_uri.rstrip("/").split("/")[-1],
                 abstract=summary.abstract,
-                category="directory",
+                category=dir_node.category,
                 is_directory=True,
                 has_abstract=True,
                 source_refs=source_refs(dir_node),

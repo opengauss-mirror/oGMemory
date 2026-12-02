@@ -108,8 +108,11 @@ class DirectorySummarizer:
         """Summarize eligible children and build canonical directory metadata."""
         eligible = sorted((child for child in children if child.has_abstract),
                           key=lambda child: child.uri.rstrip("/"))
-        examples = [{"uri": child.uri, "abstract": child.abstract, "category": child.category}
-                    for child in eligible]
+        examples = [
+            {"uri": child.uri, "abstract": child.abstract,
+             "category": "directory" if child.is_directory else child.category}
+            for child in eligible
+        ]
         summary = (self._generate_summary(directory_uri, examples) if examples
                    else DirectorySummary("空目录", "", 0))
         return summary, {

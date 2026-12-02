@@ -241,21 +241,30 @@ def test_single_segment_resource_directory_is_rebuilt_on_child_insert(tmp_path):
         assert first['abstract'] in directory['overview'] and second['abstract'] in directory['overview']
 
 
-def test_migration_and_live_index_use_the_same_bounded_directory_children(tmp_path):
+@pytest.mark.parametrize('nested', [False, True], ids=['bounded-leaves', 'nested-directory'])
+def test_migration_and_live_index_use_the_same_directory_children(tmp_path, nested):
     from core.models import OutboxEvent, RequestContext
     from index.directory_event_handler import DirectoryEventHandler
     from service.migration.merge import DirectorySources
 
     parent = node()
     parent.update(uri='ctx://acme/users/alice/memories/preferences/', category='preferences', content='')
-    children = [{**node(), 'uri': parent['uri'] + f'item-{index:03}',
-                 'abstract': '' if index == 0 else f'Preference {index}'} for index in range(52)]
-    children[1]['metadata'] = {'indexing_disabled': True}
+    if nested:
+        subdirectory = dict(parent)
+        parent.update(uri='ctx://acme/users/alice/memories/', category='memories')
+        leaf = {**node(), 'uri': subdirectory['uri'] + 'detail', 'abstract': 'Nested preference'}
+        children = [subdirectory, leaf]
+        expected_count, expected_categories = 1, ['directory']
+    else:
+        children = [{**node(), 'uri': parent['uri'] + f'item-{index:03}',
+                     'abstract': '' if index == 0 else f'Preference {index}'} for index in range(52)]
+        children[1]['metadata'] = {'indexing_disabled': True}
+        expected_count, expected_categories = 48, ['preference']
     stack, target, source = inventories(tmp_path, {}, {'nodes': [parent, *children]})
     with stack:
         plan = MergePlan(tmp_path / 'plan.db', target, source, PolicyConflictResolver(target, llm=None))
         stack.callback(plan.close)
-        directory = next(r for r in plan.changes('nodes') if r['uri'].endswith('/'))
+        directory = next(r for r in plan.changes('nodes') if r['uri'] == parent['uri'])
 
         class LiveFS(DirectorySources):
             def list_children(self, uri, ctx):
@@ -272,9 +281,10 @@ def test_migration_and_live_index_use_the_same_bounded_directory_children(tmp_pa
 
         assert result.success
         assert live.published.metadata == {
-            'node_type': 'directory', 'child_count': 48, 'categories': ['preference'], 'evidence_source_refs': [],
+            'node_type': 'directory', 'child_count': expected_count,
+            'categories': expected_categories, 'evidence_source_refs': [],
         }
-        assert all(directory['metadata'][key] == value for key, value in live.published.metadata.items())
+        assert {key: directory['metadata'][key] for key in live.published.metadata} == live.published.metadata
         assert directory['overview'] == live.published.overview
 
 
