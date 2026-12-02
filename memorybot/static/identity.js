@@ -1,15 +1,18 @@
 "use strict";
 
-window.createBotIdentity = function ({api, adminApi, state, $, el, button, option, dialog, closeDialog, query, requestId, refreshTarget, changed}) {
+window.createBotIdentity = function ({api, adminApi, state, $, el, button, option, dialog, closeDialog, query, requestId, refreshTarget, changed, embedded}) {
   let actor = {}, target = null, bindings = [], selected = "", context = null;
   let generation = 0, previewRequest = 0, previewTimer, busy = false, initialized = false, error = "";
   const cloneScope = value => ({memory_scope: "authorized", memory_owners: [...(value?.memory_owners || [])], resource_ids: [...(value?.resource_ids || [])], knowledge_base_ids: [...(value?.knowledge_base_ids || [])]});
   const targetKey = () => `${target?.account_id || ""}/${target?.user_id || ""}`;
-  const storageKey = name => `memorybot.${name}.${targetKey()}`;
+  // 独立 /bot 与嵌入 iframe 可在同一标签页使用不同凭据，身份缓存按入口分命名空间，
+  // 避免任一入口的读取校验或换 Key 清理波及另一入口仍有效的缓存。
+  const entry = embedded ? "embedded" : "standalone";
+  const storageKey = name => `memorybot.${entry}.${name}.${targetKey()}`;
   const binding = () => bindings.find(item => item.binding_id === selected);
   const scope = () => state.draftScope || cloneScope(binding()?.default_scope);
   const managed = () => ["ROOT", "ADMIN"].includes(String(actor.role || "").toUpperCase());
-  const targetStorageKey = () => `memorybot.target.${actor.role || ""}/${actor.account_id || ""}/${actor.user_id || ""}`;
+  const targetStorageKey = () => `memorybot.${entry}.target.${actor.role || ""}/${actor.account_id || ""}/${actor.user_id || ""}`;
   // 身份缓存统一携带凭据代次（API Key 的 FNV-1a 摘要，非明文）。宿主换 Key
   // 清空分区缓存后，旧 iframe 的在途写回代次不匹配，读取时判定失效并就地清除，
   // 避免恢复旧会话/绑定，也避免旧凭据残留在 sessionStorage。

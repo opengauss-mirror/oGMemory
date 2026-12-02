@@ -85,16 +85,16 @@ for (const scenario of ["invalid-scope", "concurrent-reconnect", "stale-history"
       await page.evaluateOnNewDocument(kind => {
         sessionStorage.setItem("memorybot.apiKey", "viewer-key");
         // FNV-1a("viewer-key") = ab0aeedd，与 identity.js credentialTag() 的代次标记一致。
-        if (kind.startsWith("setup-")) sessionStorage.setItem("memorybot.binding.acme/alice", JSON.stringify({tag: "ab0aeedd", value: "bi_pending"}));
-        if (kind === "setup-provisioning") sessionStorage.setItem("memorybot.registration.acme/alice", JSON.stringify({tag: "ab0aeedd", value: {key: "registration-request", body: {mode: "default", display_name: "记忆助手"}}}));
-        if (["invalid-scope", "stale-history", "template-error"].includes(kind) || kind.startsWith("reconnect-")) sessionStorage.setItem("memorybot.session.acme/alice", JSON.stringify({tag: "ab0aeedd", value: "old"}));
-        if (kind === "stale-pointer-tag") sessionStorage.setItem("memorybot.session.acme/alice", JSON.stringify({tag: "f3185a40", value: "old"}));
+        if (kind.startsWith("setup-")) sessionStorage.setItem("memorybot.standalone.binding.acme/alice", JSON.stringify({tag: "ab0aeedd", value: "bi_pending"}));
+        if (kind === "setup-provisioning") sessionStorage.setItem("memorybot.standalone.registration.acme/alice", JSON.stringify({tag: "ab0aeedd", value: {key: "registration-request", body: {mode: "default", display_name: "记忆助手"}}}));
+        if (["invalid-scope", "stale-history", "template-error"].includes(kind) || kind.startsWith("reconnect-")) sessionStorage.setItem("memorybot.standalone.session.acme/alice", JSON.stringify({tag: "ab0aeedd", value: "old"}));
+        if (kind === "stale-pointer-tag") sessionStorage.setItem("memorybot.standalone.session.acme/alice", JSON.stringify({tag: "f3185a40", value: "old"}));
       }, scenario);
       await page.goto(`http://127.0.0.1:${server.address().port}/bot`);
       const observe = () => page.evaluate(() => ({title: document.querySelector("#page-title").textContent,
         banner: document.querySelector("#status-banner").textContent, connection: document.querySelector("#connection-label").textContent,
         startDisabled: document.querySelector('[data-action="new-session"]').disabled, draft: document.querySelector("#message").value,
-        pointer: (() => { const raw = sessionStorage.getItem("memorybot.session.acme/alice"); if (!raw) return null;
+        pointer: (() => { const raw = sessionStorage.getItem("memorybot.standalone.session.acme/alice"); if (!raw) return null;
           try { const parsed = JSON.parse(raw); return typeof parsed === "object" && parsed ? (parsed.value ?? null) : parsed; } catch { return raw; } })(),
         history: document.querySelector("#conversation").textContent}));
       if (setup) {

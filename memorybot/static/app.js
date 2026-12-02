@@ -247,7 +247,7 @@
     if (!response.ok) throw await decodeError(response);
     const result = await response.json(); return result.data || result;
   }
-  const identity = window.createBotIdentity({api, adminApi, state, $, el, button, option, dialog, closeDialog, query, requestId,
+  const identity = window.createBotIdentity({api, adminApi, state, $, el, button, option, dialog, closeDialog, query, requestId, embedded,
     refreshTarget: async () => { stopStreams(); clearWorkspace(true); },
     changed: async reload => {
       if (reload === "new") newSession();
@@ -437,11 +437,12 @@
     closeDialog();
     toast("已清除连接");
   }
-  // 身份、会话指针等按目标分区保存在 memorybot.* 下；凭据更换时整体清理，
-  // 目标切换（keepIdentity）间保留各目标自己的分区缓存。
+  // 身份、会话指针等按入口 + 目标分区保存在 memorybot.<entry>.* 下；独立入口凭据
+  // 更换时只清理自己的分区与凭据，嵌入入口的 memorybot.embedded.* 归宿主管辖。
+  // 无命名空间的旧键为升级前遗留，一并清除。
   function clearBotStorage() {
     for (const name of Object.keys(sessionStorage)) {
-      if (name.startsWith("memorybot.")) sessionStorage.removeItem(name);
+      if (name === "memorybot.apiKey" || /^memorybot\.standalone\./.test(name) || /^memorybot\.(target|binding|session|registration)\./.test(name)) sessionStorage.removeItem(name);
     }
   }
   function clearWorkspace(keepIdentity = false) {

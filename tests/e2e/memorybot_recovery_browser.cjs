@@ -61,7 +61,7 @@ for (const scenario of ["missing-session", "timeout", "refresh-error"]) {
       await page.setViewport({width: 1280, height: 900});
       await page.evaluateOnNewDocument(kind => {
         sessionStorage.setItem("memorybot.apiKey", "viewer-key"); sessionStorage.setItem("ogmemory-viewer-api-key", "viewer-key");
-        if (kind === "missing-session") sessionStorage.setItem("memorybot.session.acme/alice", JSON.stringify({tag: "ab0aeedd", value: "missing-session"}));
+        if (kind === "missing-session") sessionStorage.setItem("memorybot.standalone.session.acme/alice", JSON.stringify({tag: "ab0aeedd", value: "missing-session"}));
       }, scenario);
       await page.goto(`http://127.0.0.1:${server.address().port}/${scenario === "timeout" ? "viewer" : "bot"}`);
       const frame = scenario === "timeout" ? await (await page.$("iframe")).contentFrame() : page.mainFrame();
