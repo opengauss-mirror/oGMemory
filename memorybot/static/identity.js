@@ -458,6 +458,15 @@ window.createBotIdentity = function ({api, adminApi, state, $, el, button, optio
     }
     create.addEventListener("click", () => run(async () => {
       if (!target?.user_id) throw new Error("请先选择执行用户。");
+      if (!registration) {
+        const key = storageKey("registration");
+        try {
+          migrateLegacyKey(key, `memorybot.registration.${targetKey()}`, false);
+          registration = readCache(key);
+        } catch {
+          throw new Error("暂时无法恢复旧注册草稿。请释放浏览器存储空间后重试。");
+        }
+      }
       // 草稿归属不明（裸格式无法确认属于哪个入口）时，若服务端已有落库的
       // 在途注册，则续接既有绑定继续轮询，不再发起新建请求，避免重复创建身份。
       const resuming = !registration && inFlight();

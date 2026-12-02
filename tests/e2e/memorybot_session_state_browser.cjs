@@ -17,6 +17,7 @@ for (const scenario of ["invalid-scope", "concurrent-reconnect", "stale-history"
     const setup = scenario.startsWith("setup-");
     const legacyRegistration = scenario.startsWith("setup-legacy-registration");
     const registrationWriteFailure = legacyRegistration && scenario.endsWith("-failure");
+    const retryRegistrationWithoutReload = scenario === "setup-legacy-registration-ledger-failure";
     const pendingBinding = {...binding, binding_id: "bi_pending", agent_id: "mb_pending", display_name: "待配置身份", state: legacyRegistration || ["setup-provisioning", "setup-wrapped-registration", "setup-stale-copy"].includes(scenario) ? "provisioning" : "action_required"};
     const session = id => ({session_id: id, title: id === "old" ? "旧会话" : "有效会话", agent_id: id === "old" && scenario === "reconnect-binding" ? "mb_old" : "mb_alice",
       binding_id: id === "old" && ["template-error", "reconnect-binding"].includes(scenario) ? "bi_old" : binding.binding_id, revision: 1,
@@ -49,7 +50,7 @@ for (const scenario of ["invalid-scope", "concurrent-reconnect", "stale-history"
           }
           if (setup && url.searchParams.get("binding_id") === pendingBinding.binding_id) return json(409, {error: {code: "IDENTITY_SETUP_REQUIRED", message: "请先完成专用Agent注册"}});
           if (route === "/identities" && req.method === "POST") return json(201, {data: binding});
-          if (route === "/identities") return json(200, {data: {items: setup ? [pendingBinding, binding] : [binding], default_binding_id: binding.binding_id}});
+          if (route === "/identities") return json(200, {data: {items: setup && !retryRegistrationWithoutReload ? [pendingBinding, binding] : [binding], default_binding_id: binding.binding_id}});
           if (route === "/identities/bi_alice" && req.method === "PATCH") return json(200, {data: binding});
           // 裸草稿无法确认归属时的兜底：续接服务端已在途的注册。
           if (route === "/identities/bi_pending" && req.method === "GET") return json(200, {data: binding});
@@ -103,7 +104,7 @@ for (const scenario of ["invalid-scope", "concurrent-reconnect", "stale-history"
           const failKey = kind.endsWith("-ledger-failure") ? "memorybot.standalone.migratedLegacy" : "memorybot.standalone.registration.acme/alice";
           const setItem = Storage.prototype.setItem;
           Storage.prototype.setItem = function (name, value) {
-            if (this === sessionStorage && name === failKey) {
+            if (this === sessionStorage && name === failKey && !window.allowMigrationWrites) {
               window.migrationWriteFailed = true;
               throw new DOMException("Simulated storage quota", "QuotaExceededError");
             }
@@ -138,17 +139,27 @@ for (const scenario of ["invalid-scope", "concurrent-reconnect", "stale-history"
             copy: sessionStorage.getItem("memorybot.standalone.registration.acme/alice"),
             processed: JSON.parse(sessionStorage.getItem("memorybot.standalone.migratedLegacy") || "[]").includes("memorybot.registration.acme/alice"),
           })), {failed: true, legacyKey: "registration-request", copy: null, processed: false});
-          await page.reload();
-          await page.waitForFunction(() => document.querySelector("#connection-label").textContent === "工作空间已连接");
-          assert.equal(await page.evaluate(() =>
-            JSON.parse(sessionStorage.getItem("memorybot.standalone.registration.acme/alice"))?.value.key), "registration-request");
+          if (!retryRegistrationWithoutReload) {
+            await page.reload();
+            await page.waitForFunction(() => document.querySelector("#connection-label").textContent === "工作空间已连接");
+            assert.equal(await page.evaluate(() =>
+              JSON.parse(sessionStorage.getItem("memorybot.standalone.registration.acme/alice"))?.value.key), "registration-request");
+          }
         }
         const settingsEnabled = await page.$eval("#identity-configure", button => !button.disabled);
         console.log(JSON.stringify({scenario, phase: "setup", settingsEnabled, requests, ...await observe()}));
         assert.equal(settingsEnabled, true);
         await page.click("#identity-configure");
         await page.waitForSelector("#dialog[open]");
-        if (scenario === "setup-provisioning" || legacyRegistration || scenario === "setup-wrapped-registration" || scenario === "setup-stale-copy") {
+        if (retryRegistrationWithoutReload) {
+          await page.click("#dialog .settings-create-agent summary");
+          const create = page.locator("#dialog .settings-create-agent button");
+          await create.click();
+          await page.waitForFunction(() => document.querySelector("#dialog").textContent.includes("暂时无法恢复旧注册草稿"), {timeout: 5000});
+          assert.equal(requests.some(row => row.method === "POST" && row.path.endsWith("/identities")), false);
+          await page.evaluate(() => { window.allowMigrationWrites = true; });
+          await create.click();
+        } else if (scenario === "setup-provisioning" || legacyRegistration || scenario === "setup-wrapped-registration" || scenario === "setup-stale-copy") {
           await page.waitForFunction(() => [...document.querySelectorAll("#dialog button")].some(button => button.textContent === "继续注册" && !button.disabled));
           await page.evaluate(() => [...document.querySelectorAll("#dialog button")].find(button => button.textContent === "继续注册").click());
         } else await page.select('[aria-label="memoryBot 专用身份"]', binding.binding_id);
