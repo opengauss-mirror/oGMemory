@@ -247,7 +247,7 @@
     if (!response.ok) throw await decodeError(response);
     const result = await response.json(); return result.data || result;
   }
-  const identity = window.createBotIdentity({api, adminApi, state, $, el, button, option, dialog, closeDialog, query, requestId,
+  const identity = window.createBotIdentity({api, adminApi, state, $, el, button, option, dialog, closeDialog, query, requestId, embedded,
     refreshTarget: async () => { stopStreams(); clearWorkspace(true); },
     changed: async reload => {
       if (reload === "new") newSession();
@@ -437,12 +437,32 @@
     closeDialog();
     toast("已清除连接");
   }
+  // 身份、会话指针等按入口 + 目标分区保存在 memorybot.<entry>.* 下；独立入口凭据
+  // 更换时只清理自己的分区与凭据，嵌入入口的 memorybot.embedded.* 归宿主管辖。
+  // 无命名空间的旧版键归属不明（可能是嵌入入口仍可恢复的注册草稿），保留给
+  // identity 迁移按凭据归属处置，不在凭据更换时删除；其中裸会话指针与凭据
+  // 语义绑定，记入黑名单供迁移跳过认领（换 Key 后不应恢复旧会话）。
+  function clearBotStorage() {
+    const blockedSession = [];
+    for (const name of Object.keys(sessionStorage)) {
+      // 已处理的旧键可能仍供嵌入入口迁移，换 Key 后也不能重新导入本入口。
+      if (name === "memorybot.standalone.migratedLegacy") continue;
+      if (name === "memorybot.apiKey" || /^memorybot\.standalone\./.test(name)) sessionStorage.removeItem(name);
+      else if (/^memorybot\.session\./.test(name)) blockedSession.push(name);
+    }
+    if (blockedSession.length) {
+      const key = "memorybot.standalone.blockedLegacy";
+      let known;
+      try { known = JSON.parse(sessionStorage.getItem(key) || "[]"); } catch { known = []; }
+      if (!Array.isArray(known)) known = [];
+      sessionStorage.setItem(key, JSON.stringify([...new Set([...known, ...blockedSession])]));
+    }
+  }
   function clearWorkspace(keepIdentity = false) {
     state.workspaceVersion += 1;
     state.connectionVersion += 1;
     state.connectionError = null;
-    if (!keepIdentity) identity.reset();
-    sessionStorage.removeItem("memorybot.session");
+    if (!keepIdentity) { identity.reset(); clearBotStorage(); }
     state.session = null;
     state.tasks.clear();
     state.drafts.clear();
