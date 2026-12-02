@@ -194,6 +194,19 @@ def create_app(
             return jsonify(error=str(exc)), 400
         return jsonify(error=f"{type(exc).__name__}: migration request failed"), 500
 
+    @app.after_request
+    def security_headers(response):
+        # 迁移页为 root 级维护操作入口：禁止被嵌套（点击劫持）并禁止缓存。
+        response.headers.setdefault(
+            "Content-Security-Policy",
+            "default-src 'self'; style-src 'self'; script-src 'self'; connect-src 'self'; "
+            "img-src 'self' data:; frame-ancestors 'self'; base-uri 'self'",
+        )
+        response.headers.setdefault("X-Content-Type-Options", "nosniff")
+        response.headers.setdefault("Referrer-Policy", "same-origin")
+        response.headers.setdefault("Cache-Control", "no-store")
+        return response
+
     @app.get("/")
     @app.get("/memory-viewer/migration")
     def page():

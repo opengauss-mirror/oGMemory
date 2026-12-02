@@ -7,7 +7,7 @@ from collections.abc import Callable
 from dataclasses import replace
 from pathlib import Path
 
-from flask import Blueprint, jsonify, request, send_from_directory
+from flask import Blueprint, abort, jsonify, request, send_from_directory
 
 from core.errors import NodeNotFoundError
 from core.models import RequestContext, Role
@@ -60,6 +60,19 @@ def create_memory_viewer_blueprint(
 ) -> Blueprint:
     blueprint = Blueprint("memory_viewer", __name__)
 
+    @blueprint.after_request
+    def security_headers(response):
+        # 与 /bot（memorybot/http.py）同级的安全基线。style-src 需要
+        # unsafe-inline：查看器前端经 innerHTML 生成 --tree-depth 等内联样式。
+        response.headers.setdefault(
+            "Content-Security-Policy",
+            "default-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self'; "
+            "connect-src 'self'; img-src 'self' data:; frame-ancestors 'self'; base-uri 'self'",
+        )
+        response.headers.setdefault("X-Content-Type-Options", "nosniff")
+        response.headers.setdefault("Referrer-Policy", "same-origin")
+        return response
+
     @blueprint.get("/memory-viewer/")
     def index():
         return send_from_directory(_STATIC_DIR, "index.html")
@@ -68,8 +81,13 @@ def create_memory_viewer_blueprint(
     def migration_instructions():
         return send_from_directory(_STATIC_DIR, "migration-setup.html")
 
+    # migration.html / migration.js 属独立迁移服务（ogmem migration），业务服务不暴露。
+    _MIGRATION_ONLY_ASSETS = frozenset({"migration.html", "migration.js"})
+
     @blueprint.get("/memory-viewer/<path:asset_path>")
     def asset(asset_path: str):
+        if asset_path in _MIGRATION_ONLY_ASSETS:
+            abort(404)
         return send_from_directory(_STATIC_DIR, asset_path)
 
     @blueprint.get("/api/v1/memories")
