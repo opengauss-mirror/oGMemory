@@ -437,12 +437,18 @@
     closeDialog();
     toast("已清除连接");
   }
+  // 身份、会话指针等按目标分区保存在 memorybot.* 下；凭据更换时整体清理，
+  // 目标切换（keepIdentity）间保留各目标自己的分区缓存。
+  function clearBotStorage() {
+    for (const name of Object.keys(sessionStorage)) {
+      if (name.startsWith("memorybot.")) sessionStorage.removeItem(name);
+    }
+  }
   function clearWorkspace(keepIdentity = false) {
     state.workspaceVersion += 1;
     state.connectionVersion += 1;
     state.connectionError = null;
-    if (!keepIdentity) identity.reset();
-    sessionStorage.removeItem("memorybot.session");
+    if (!keepIdentity) { identity.reset(); clearBotStorage(); }
     state.session = null;
     state.tasks.clear();
     state.drafts.clear();

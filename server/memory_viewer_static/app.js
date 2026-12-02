@@ -135,8 +135,10 @@ function setApiKey(value) {
   if (state.apiKey) sessionStorage.setItem(API_KEY_STORAGE_KEY, state.apiKey);
   else sessionStorage.removeItem(API_KEY_STORAGE_KEY);
   if (changed) {
-    sessionStorage.removeItem('memorybot.session');
-    sessionStorage.removeItem('memorybot.authorization');
+    // 宿主与 bot iframe 同标签页共享 sessionStorage，凭据更换时清理全部 memorybot.* 分区缓存。
+    for (const name of Object.keys(sessionStorage)) {
+      if (name.startsWith('memorybot.')) sessionStorage.removeItem(name);
+    }
     if (elements.botFrame.hasAttribute('src')) elements.botFrame.src = '/bot?embedded=1';
   }
 }
