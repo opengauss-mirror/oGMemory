@@ -85,6 +85,10 @@ for (const scenario of ["invalid-scope", "concurrent-reconnect", "stale-history"
       const page = await browser.newPage(); page.on("pageerror", error => errors.push(error.message));
       await page.setViewport({width: 1280, height: 900});
       await page.evaluateOnNewDocument(kind => {
+        // 仅首个文档注入初始状态：刷新回归（setup-legacy-registration）依赖
+        // 刷新前持久化的真实状态，重新播种会让绑定缓存回到未就绪的 bi_pending。
+        if (sessionStorage.getItem("memorybot.seeded")) return;
+        sessionStorage.setItem("memorybot.seeded", "1");
         sessionStorage.setItem("memorybot.apiKey", "viewer-key");
         // FNV-1a("viewer-key") = ab0aeedd，与 identity.js credentialTag() 的代次标记一致。
         if (kind.startsWith("setup-")) sessionStorage.setItem("memorybot.standalone.binding.acme/alice", JSON.stringify({tag: "ab0aeedd", value: "bi_pending"}));
