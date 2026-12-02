@@ -61,12 +61,7 @@ def test_cross_sql_database_type(tmp_path, source_type, target_type):
         migration = MigrationHarness(target)
         preview = migration.preview(path)
         assert 'content_storage.database_type' in preview['compatibility']['changes']
-        def interrupt_indexing(**state):
-            if state.get('phase') == 'reindexing' and state.get('index_records', 0) > 0:
-                raise RuntimeError('index batch interrupted')
-
-        with pytest.raises(RuntimeError, match='index batch interrupted'):
-            migration.import_package(path, progress=interrupt_indexing)
+        _kill_import_and_recover(target, path, tmp_path)
         with storage(target) as adapter:
             assert list(adapter.records('archives')) == original_archives
             assert list(adapter.records('nodes')) == []
@@ -82,3 +77,63 @@ def test_cross_sql_database_type(tmp_path, source_type, target_type):
             nodes = {row['uri']: row for row in dst.records('nodes')}
             for row in src.records('nodes'):
                 assert nodes[row['uri']]['content'] == row['content']
+
+def _kill_import_and_recover(cfg, package, tmp_path):
+    import multiprocessing
+    import time
+    from uuid import uuid4
+
+    from server.service_factory import close_service, create_service
+    from service.migration.instance import InstanceMigration
+    from service.migration.jobs import InstanceJobs
+
+    cfg.role_control_enabled, cfg.root_api_key = True, uuid4().hex
+    cfg.migration_workspace = str(tmp_path / 'control')
+    assets = tmp_path / 'assets'
+    assets.mkdir()
+    cfg.migration_asset_root = str(assets)
+    observer = create_service(cfg)
+    context = multiprocessing.get_context('spawn')
+    receiver, sender = context.Pipe(duplex=False)
+    processes = []
+    try:
+        migration = InstanceMigration(observer, asset_root=assets)
+        jobs = InstanceJobs(migration)
+        with package.open('rb') as stream:
+            artifact = jobs.upload(stream)['artifact_id']
+        preview, task, recovery = [str(uuid4()) for _ in range(3)]
+        jobs.submit('preflight', identity=preview, artifact=artifact)
+        deadline = time.monotonic() + 60
+        while jobs.get(preview)['status'] == 'running' and time.monotonic() < deadline:
+            time.sleep(.05)
+        assert jobs.get(preview)['status'] == 'succeeded', jobs.get(preview)
+
+        def start(*args):
+            process = context.Process(target=common._run_crash_recovery_job, args=(cfg, *args))
+            process.start()
+            processes.append(process)
+            return process
+
+        worker = start('import', task, artifact, None, preview, sender)
+        assert receiver.poll(60), jobs.get(task)
+        assert len(receiver.recv()) == 1
+        worker.kill()
+        worker.join(10)
+        assert worker.exitcode == -9
+        jobs.recent()
+        assert jobs.get(task)['phase'] == 'interrupted'
+        assert migration.gate.status(task) is not None
+        successor = start('recover', recovery, None, task, None, None)
+        successor.join(60)
+        assert successor.exitcode == 0
+        assert jobs.get(recovery)['result']['outcome'] == 'restored'
+        assert migration.gate.status() is None
+        assert observer._get_shared_vector_index().count() == 0
+    finally:
+        for process in processes:
+            if process.is_alive():
+                process.kill()
+            process.join(5)
+        receiver.close()
+        sender.close()
+        close_service(observer)
