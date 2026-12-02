@@ -22,6 +22,15 @@ window.sharedSpaces = (() => {
   const submit = (text) => `<button class="primary-button" type="submit">${text}</button>`;
   const split = (value) => [...new Set(String(value || '').split(/[,，\s]+/).filter(Boolean))];
   const currentUser = () => model.scope.user_id || model.scope.viewer_user_id || model.space?.viewer_user_id;
+  // crypto.randomUUID 仅在安全上下文可用；内网按 IP + HTTP 访问时回退到 getRandomValues。
+  const newUuid = () => {
+    if (typeof crypto.randomUUID === 'function') return crypto.randomUUID();
+    const bytes = crypto.getRandomValues(new Uint8Array(16));
+    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    const hex = Array.from(bytes, (byte) => byte.toString(16).padStart(2, '0')).join('');
+    return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
+  };
 
   function icon(name) {
     const shapes = {
@@ -155,7 +164,7 @@ window.sharedSpaces = (() => {
 
   async function mutate(path, method, payload, revision, create = false) {
     const session = spaceSession.signal;
-    const headers = { ...requestHeaders(), 'Content-Type': 'application/json', 'Idempotency-Key': crypto.randomUUID() };
+    const headers = { ...requestHeaders(), 'Content-Type': 'application/json', 'Idempotency-Key': newUuid() };
     if (revision !== undefined) headers['If-Match'] = `"${revision}"`;
     if (create) headers['If-None-Match'] = '*';
     const body = JSON.stringify(payload);
@@ -643,7 +652,7 @@ window.sharedSpaces = (() => {
     const memoryTypes = spec.memory_types || [...new Set((model.space.sources || []).filter((source) => source.state === 'ACTIVE').flatMap((source) => source.memory_types || []))];
     const states = { ACTIVE: '启用', PAUSED: '暂停', ...(rule?.state === 'ARCHIVED' ? { ARCHIVED: '已归档' } : {}) };
     body.innerHTML = `<div class="space-editor-head">${button('back-list', '返回规则')}<h3>${title}</h3></div>
-      <form novalidate class="space-form space-definition-form" data-space-form="rule" data-rule-id="${escapeHtml(rule?.rule_id || crypto.randomUUID())}">
+      <form novalidate class="space-form space-definition-form" data-space-form="rule" data-rule-id="${escapeHtml(rule?.rule_id || newUuid())}">
         <fieldset class="space-rule-layout" ${editable ? '' : 'disabled'}>
           <section class="space-editor-section space-rule-basics"><h4>基本信息</h4>
             ${input('name', '规则名称', rule?.name || '', 'required maxlength="128" placeholder="例如 数据库排障经验"')}

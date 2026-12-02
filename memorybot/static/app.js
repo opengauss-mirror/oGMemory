@@ -1418,7 +1418,20 @@
     finally { if (version === state.workspaceVersion) { state.sending = false; state.pendingSend = null; renderConversation(); } }
   }
   async function copyText(text) {
-    await navigator.clipboard.writeText(text || ""); toast("已复制");
+    const value = text || "";
+    if (navigator.clipboard?.writeText) {
+      try { await navigator.clipboard.writeText(value); toast("已复制"); return; } catch {}
+    }
+    // navigator.clipboard 仅在安全上下文可用；内网按 IP + HTTP 访问时回退到 execCommand。
+    const field = el("textarea", null, "sr-only");
+    field.value = value;
+    document.body.append(field);
+    try {
+      field.select();
+      if (!document.execCommand("copy")) throw new Error("copy failed");
+      toast("已复制");
+    } catch { toast("复制失败，请手动复制"); }
+    finally { field.remove(); }
   }
   function retryTask(taskId) {
     const task = state.tasks.get(taskId); if (!task?.input || activeTask()) return;
