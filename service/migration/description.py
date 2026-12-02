@@ -100,6 +100,8 @@ def compatibility(source, target):
         notices.append("部分模型维度无法获取，显示为未知；不能据此判断模型维度相同。")
     if not vector_free and target["embedding"]["dimension"] is None:
         notices.append("目标模型维度尚未验证，导入前仍须通过模型探测与索引维度校验。")
+    if "content_storage.database_type" in changes:
+        notices.append("SQL 数据库类型发生变化，将按目标数据库约束校验并恢复。")
     return {"source": source, "target": target, "changes": changes, "notices": notices}
 
 
@@ -126,8 +128,8 @@ def validate_migration_scope(manifest, cfg):
         from fs.sql_adapter.pool import resolve_connection_dialect
 
         dialect = resolve_connection_dialect(cfg.sql_dialect, getattr(cfg, "sql_connection_string", ""))
-        if content["database_type"] != dialect.name:
-            raise PackageError("当前仅支持同源迁移：SQL 数据库类型必须一致。")
+        if content["database_type"] not in {"opengauss", "postgresql"} or dialect.name not in {"opengauss", "postgresql"}:
+            raise PackageError("当前仅支持同源迁移：SQL 数据库类型须为 PostgreSQL 或 openGauss。")
     vector = "none" if getattr(cfg, "agfs_retrieval_enabled", False) else cfg.vector_db_type
     if source["vector_storage"]["backend"] != vector:
         raise PackageError("当前仅支持同源迁移：向量后端必须一致。")
