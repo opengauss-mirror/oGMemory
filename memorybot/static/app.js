@@ -439,10 +439,11 @@
   }
   // 身份、会话指针等按入口 + 目标分区保存在 memorybot.<entry>.* 下；独立入口凭据
   // 更换时只清理自己的分区与凭据，嵌入入口的 memorybot.embedded.* 归宿主管辖。
-  // 无命名空间的旧键为升级前遗留，一并清除。
+  // 无命名空间的旧版键归属不明（可能是嵌入入口仍可恢复的注册草稿），保留给
+  // identity 迁移按凭据归属处置，不在凭据更换时删除。
   function clearBotStorage() {
     for (const name of Object.keys(sessionStorage)) {
-      if (name === "memorybot.apiKey" || /^memorybot\.standalone\./.test(name) || /^memorybot\.(target|binding|session|registration)\./.test(name)) sessionStorage.removeItem(name);
+      if (name === "memorybot.apiKey" || /^memorybot\.standalone\./.test(name)) sessionStorage.removeItem(name);
     }
   }
   function clearWorkspace(keepIdentity = false) {
