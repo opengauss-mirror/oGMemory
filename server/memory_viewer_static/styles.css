@@ -538,9 +538,6 @@ input[type="search"]::-webkit-search-cancel-button { appearance: none; }
 .model-metrics-grid code { overflow-wrap: anywhere; white-space: normal; font-size: 11px; }
 .token-trend-panel { background: var(--surface-solid); }
 .token-axis-label { fill: var(--muted); }
-.token-series-line { stroke-width: 2.5; }
-.token-series-line.decision-input { stroke-dasharray: 7 4; }
-.token-series-line.decision-output { stroke-dasharray: 2 4; }
 .token-chart-data { margin-top: 12px; color: var(--muted); font-size: 12px; }
 .token-chart-data summary { padding: 8px 0; cursor: pointer; }
 .token-chart-data table { width: 100%; border-collapse: collapse; font-variant-numeric: tabular-nums; }

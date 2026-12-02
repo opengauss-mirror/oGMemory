@@ -285,6 +285,24 @@ class _RootService(_AdminService):
         )
 
 
+def test_memory_viewer_static_assets_use_allowlist(monkeypatch):
+    monkeypatch.setattr(app_module, "_service", _Service())
+    client = app_module.app.test_client()
+
+    # 业务静态资源与迁移说明页正常发布。
+    assert client.get("/memory-viewer/styles.css").status_code == 200
+    assert client.get("/memory-viewer/app.js").status_code == 200
+    assert client.get("/memory-viewer/migration-setup.html").status_code == 200
+    assert client.get("/memory-viewer/migration.css").status_code == 200
+    assert client.get("/memory-viewer/migration").status_code == 200
+    # 迁移专用资源（migration.html / migration.js）属独立迁移服务，业务服务不发布。
+    assert client.get("/memory-viewer/migration.html").status_code == 404
+    assert client.get("/memory-viewer/migration.js").status_code == 404
+    # 路径归一化变体指向同一文件，同样拒绝。
+    assert client.get("/memory-viewer/sub/../migration.html").status_code == 404
+    assert client.get("/memory-viewer/%2e%2e/migration.html").status_code == 404
+
+
 def test_memory_viewer_serves_ui_and_memory_data(monkeypatch):
     monkeypatch.setattr(app_module, "_service", _Service())
     client = app_module.app.test_client()

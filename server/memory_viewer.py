@@ -7,7 +7,7 @@ from collections.abc import Callable
 from dataclasses import replace
 from pathlib import Path
 
-from flask import Blueprint, jsonify, request, send_from_directory
+from flask import Blueprint, abort, jsonify, request, send_from_directory
 
 from core.errors import NodeNotFoundError
 from core.models import RequestContext, Role
@@ -60,6 +60,19 @@ def create_memory_viewer_blueprint(
 ) -> Blueprint:
     blueprint = Blueprint("memory_viewer", __name__)
 
+    @blueprint.after_request
+    def security_headers(response):
+        # 与 /bot（memorybot/http.py）同级的安全基线。style-src 需要
+        # unsafe-inline：查看器前端经 innerHTML 生成 --tree-depth 等内联样式。
+        response.headers.setdefault(
+            "Content-Security-Policy",
+            "default-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self'; "
+            "connect-src 'self'; img-src 'self' data:; frame-ancestors 'self'; base-uri 'self'",
+        )
+        response.headers.setdefault("X-Content-Type-Options", "nosniff")
+        response.headers.setdefault("Referrer-Policy", "same-origin")
+        return response
+
     @blueprint.get("/memory-viewer/")
     def index():
         return send_from_directory(_STATIC_DIR, "index.html")
@@ -68,8 +81,19 @@ def create_memory_viewer_blueprint(
     def migration_instructions():
         return send_from_directory(_STATIC_DIR, "migration-setup.html")
 
+    # 业务查看器实际发布的静态资源白名单（含迁移说明页引用的 migration.css）。
+    # migration.html / migration.js 属独立迁移服务（ogmem migration），业务服务
+    # 不发布；白名单按原始路径精确匹配，路径归一化变体（如 sub/../x.html、
+    # 百分号编码段、大小写差异）一律拒绝，避免黑名单被等价路径绕过。
+    _VIEWER_ASSETS = frozenset({
+        "index.html", "migration-setup.html", "app.js", "knowledge.js", "content.js",
+        "spaces.js", "tenants.js", "styles.css", "knowledge.css", "theme.css", "migration.css",
+    })
+
     @blueprint.get("/memory-viewer/<path:asset_path>")
     def asset(asset_path: str):
+        if asset_path not in _VIEWER_ASSETS:
+            abort(404)
         return send_from_directory(_STATIC_DIR, asset_path)
 
     @blueprint.get("/api/v1/memories")
