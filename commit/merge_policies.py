@@ -163,28 +163,7 @@ class AggregateTopicPolicy(MergePolicy):
             if legacy_uri != target_uri and self._fs.exists(legacy_uri, ctx):
                 target_uri, exists = legacy_uri, True
         if exists:
-            # Read existing node to get version for optimistic locking
-            existing_node = self._fs.read_node(target_uri, ctx)
-            current_version = existing_node.metadata.get("version", 0)
-
-            return WritePlan(
-                action="merge",
-                target_uri=target_uri,
-                merged_fields={
-                    "abstract": candidate.abstract,
-                    "existing_overview": existing_node.overview,
-                    "overview_append": candidate.overview,
-                    "existing_content": existing_node.content,
-                    "content_append": candidate.content,
-                    "expected_version": current_version,
-                    **({EVIDENCE_KEY: existing_node.metadata[EVIDENCE_KEY]} if EVIDENCE_KEY in existing_node.metadata else {}),
-                    "provenance_ids": _merge_provenance_ids(
-                        existing_node.metadata.get("provenance_ids"),
-                        candidate.provenance_ids,
-                    ),
-                },
-                relation_edges=[],
-            )
+            return self.plan_existing(candidate, target_uri, self._fs.read_node(target_uri, ctx))
 
         # Check for similar slugs via normalization (see routing_key.py)
         # If not found with normalized key, create new node
@@ -193,6 +172,30 @@ class AggregateTopicPolicy(MergePolicy):
             action="create",
             target_uri=target_uri,
             merged_fields={},
+            relation_edges=[],
+        )
+
+    @staticmethod
+    def plan_existing(candidate, target_uri, existing_node):
+        """Merge a topic at its already assigned identity."""
+        current_version = existing_node.metadata.get("version", 0)
+
+        return WritePlan(
+            action="merge",
+            target_uri=target_uri,
+            merged_fields={
+                "abstract": candidate.abstract,
+                "existing_overview": existing_node.overview,
+                "overview_append": candidate.overview,
+                "existing_content": existing_node.content,
+                "content_append": candidate.content,
+                "expected_version": current_version,
+                **({EVIDENCE_KEY: existing_node.metadata[EVIDENCE_KEY]} if EVIDENCE_KEY in existing_node.metadata else {}),
+                "provenance_ids": _merge_provenance_ids(
+                    existing_node.metadata.get("provenance_ids"),
+                    candidate.provenance_ids,
+                ),
+            },
             relation_edges=[],
         )
 

@@ -4,11 +4,19 @@ from __future__ import annotations
 
 import json
 import math
+import threading
+from contextlib import nullcontext
 from itertools import islice
 
+from core.lexical import lexical_record_from_index_record
 from core.models import RelationEdge, RequestContext, Role
 from index.embedding_metadata import augment_with_embeddings
-from index.index_record_builder import build_index_records, build_single_record
+from index.index_record_builder import (
+    build_agfs_lexical_records,
+    build_directory_index_records,
+    build_index_records,
+)
+from service.migration.maintenance import ResourceClosePending
 from service.migration.package import PackageError
 from service.migration.records import archive_uri, identity, node_object
 
@@ -56,34 +64,38 @@ def validate_relation_endpoints(cfg, inv):
                 _sql_relation_endpoint(inv, relation[key], node_only=node_only)
 
 
-def records_for_node(r):
+def records_for_node(r, *, leaf_builder=build_index_records):
     if r["status"] != "ACTIVE" or r["metadata"].get("indexing_disabled") is True:
         return []
     node = node_object(r)
     if node.uri.endswith("/"):
-        records = [
-            build_single_record(
-                node.uri,
-                level,
-                text,
-                r["account_id"],
-                node.owner_space,
-                node.category,
-                node.context_type,
-            )
-            for level, text in ((0, node.abstract), (1, node.overview))
-            if text
-        ]
-        for record in records:
-            record.metadata.update(
-                node_type="directory",
-                parent_uri=node.parent_uri,
-                child_count=node.metadata.get("child_count", 0),
-            )
-            if record.level == 0:
-                record.metadata["categories"] = node.metadata.get("categories", [])
-        return records
-    return build_index_records(node)
+        return [record for record in build_directory_index_records(node, r['account_id']) if record.text]
+    return leaf_builder(node)
+
+
+def lexical_records(cfg, inv, scope=None):
+    builder = build_agfs_lexical_records if cfg.agfs_retrieval_enabled else build_index_records
+    for node in inv.records("nodes", scope=scope):
+        for record in records_for_node(node, leaf_builder=builder):
+            yield lexical_record_from_index_record(record)
+
+
+def validate_lexical_records(cfg, inv):
+    if getattr(cfg, "retrieval_lexical_provider", None) != "opengauss_native":
+        return
+    from core.sql_payload import validate_sql_strings
+    from providers.lexical_index.sql_index import DEFAULT_MAX_DOCUMENT_CHARS
+
+    options = getattr(cfg, "retrieval_lexical_options", {})
+    limit = int(options.get("max_document_chars", DEFAULT_MAX_DOCUMENT_CHARS))
+    for record in lexical_records(cfg, inv):
+        try:
+            validate_sql_strings([
+                record.id, record.uri, record.account_id, record.owner_space, record.text[:limit],
+                record.metadata.get("context_type"), record.metadata.get("category"),
+            ])
+        except ValueError as exc:
+            raise PackageError(f"SQL lexical projection: {exc}") from exc
 
 
 def batches(iterator, size=64):
@@ -92,11 +104,40 @@ def batches(iterator, size=64):
         yield batch
 
 
+def validate_vector_target(vector, *, include_embedding=True):
+    check = getattr(vector, 'check_migration_target', None)
+    if not callable(check):
+        raise PackageError('vector backend does not support persistent migration')
+    try:
+        if include_embedding:
+            check(empty=False)
+        else:
+            check(empty=False, include_embedding=False)
+    except ValueError as exc:
+        raise PackageError(str(exc)) from exc
+
+
+def validate_vector_records(vector, embedder, dimension, inv):
+    validate = getattr(vector, 'validate_records', None)
+    if not callable(validate):
+        return
+    records = (record for node in inv.records('nodes') for record in records_for_node(node))
+    for batch in batches(records):
+        values = augment_with_embeddings(batch, ([0.0] * dimension for _ in batch), embedder)
+        try:
+            validate(values)
+        except ValueError as exc:
+            raise PackageError(str(exc)) from exc
+
+
 class Rebuilder:
-    def __init__(self, cfg):
+    def __init__(self, cfg, *, defer_close=None, graph_commit_scope=nullcontext):
+        self._graph_commit_scope = graph_commit_scope
+        self._defer_close = defer_close
+        self._close_lock = threading.Lock()
         self.cfg = cfg
         self.provider = cfg.to_provider_config()
-        self.vector = self.provider.create_vector_index()
+        self.vector = None
         self.embedder = None
         self.lexical = None
         self.pool = None
@@ -104,18 +145,16 @@ class Rebuilder:
             if cfg.retrieval_uses_lexical_projection:
                 from providers.lexical_index import create_lexical_index
 
+                from core.lexical import MigrationLexicalVerifier
                 self.lexical = create_lexical_index(cfg)
+                if (not isinstance(self.lexical, MigrationLexicalVerifier) or not callable(self.lexical.matches_scope)
+                        or not callable(self.lexical.migration_record_count)):
+                    raise PackageError("lexical provider does not support migration content verification")
+            if not getattr(cfg, "agfs_retrieval_enabled", False):
+                self.vector = self.provider.create_vector_index()
         except Exception:
             self.close()
             raise
-
-    def close(self):
-        for obj in (self.lexical, self.vector, self.embedder):
-            close = getattr(obj, "close", None)
-            if callable(close):
-                close()
-        if self.pool is not None:
-            self.pool.close_all()
 
     def check_empty(self):
         check = getattr(self.vector, "check_migration_target", None)
@@ -125,8 +164,34 @@ class Rebuilder:
             check()
         except ValueError as exc:
             raise PackageError(str(exc)) from exc
-        if self.lexical and self.lexical.health().get("records") != 0:
+        if self.lexical is not None and self.lexical.migration_record_count() != 0:
             raise PackageError("target lexical index is not empty")
+
+    def close(self):
+        try:
+            self._release_resources()
+        except ResourceClosePending as pending:
+            if self._defer_close is not None:
+                self._defer_close(self._release_resources, pending)
+            raise
+
+    def _release_resources(self):
+        # ExitStack unwinding and a participant retry may run concurrently.
+        with self._close_lock:
+            for name in ('lexical', 'vector', 'embedder', 'pool'):
+                obj = getattr(self, name)
+                if obj is None:
+                    continue
+                try:
+                    release = (obj.close_all if name == 'pool' else
+                               getattr(obj, 'release_for_migration', None) or getattr(obj, 'close', None))
+                    finished = release() if callable(release) else None
+                except Exception:
+                    # Backend errors may include credentials; only report the component.
+                    raise ResourceClosePending(name) from None
+                if finished is False:
+                    raise ResourceClosePending(name)
+                setattr(self, name, None)
 
     def _embed(self, texts):
         vectors = self.embedder.embed_texts(texts)
@@ -138,20 +203,11 @@ class Rebuilder:
         return vectors
 
     def validate_records(self, inv):
-        validate = getattr(self.vector, "validate_records", None)
-        if not callable(validate):
+        if self.vector is None:
             return
         if self.embedder is None:
             self.embedder = self.provider.create_embedder()
-        dimension = self.provider.embedding_dimension
-        for batch in batches(self._records(inv)):
-            records = augment_with_embeddings(
-                batch, ([0.0] * dimension for _ in batch), self.embedder
-            )
-            try:
-                validate(records)
-            except ValueError as exc:
-                raise PackageError(str(exc)) from exc
+        validate_vector_records(self.vector, self.embedder, self.provider.embedding_dimension, inv)
 
     def probe(self):
         if self.embedder is None:
@@ -162,37 +218,47 @@ class Rebuilder:
         for r in inv.records("nodes", scope=scope):
             yield from records_for_node(r)
 
-    def rebuild(self, inv, progress):
-        count = 0
-        for batch in batches(self._records(inv)):
-            vectors = self._embed([r.text for r in batch])
-            self.vector.upsert(augment_with_embeddings(batch, vectors, self.embedder))
-            count += len(batch)
-            progress(phase="reindexing", index_records=count)
-        if self.lexical:
-            from core.lexical import lexical_record_from_index_record
+    def validate_existing(self):
+        """A merge preserves existing vectors, so their model identity must match."""
+        if self.vector is None:
+            return
+        self.probe()
+        model = getattr(self.embedder, "model", None)
+        for record in self.vector.iter_records():
+            meta = record.metadata
+            if (not isinstance(model, str) or not model
+                    or meta.get("embedding_dimension") != self.provider.embedding_dimension
+                    or meta.get("embedding_model") != model
+                    or len(meta.get("_embedding", [])) != self.provider.embedding_dimension):
+                raise PackageError("existing vectors do not match the target embedding model")
 
-            scopes = inv.db.execute(
-                "SELECT DISTINCT json_extract(body,'$.account_id'), "
-                "json_extract(body,'$.owner_space') FROM records WHERE kind='nodes'"
-            )
-            for account, owner in scopes:
+    def rebuild(self, inv, progress, *, changed=None):
+        count = 0
+        if self.vector is None:
+            progress(phase="reindexing", index_records=0)
+        else:
+            records = self._records(inv) if changed is None else (
+                record for node in changed() for record in records_for_node(node))
+            for batch in batches(records):
+                vectors = self._embed([r.text for r in batch])
+                self.vector.upsert(augment_with_embeddings(batch, vectors, self.embedder))
+                count += len(batch)
+                progress(phase="reindexing", index_records=count)
+        if self.lexical is not None:
+            for account, owner in self._lexical_scopes(inv):
                 rebuild_id = self.lexical.begin_rebuild()
                 try:
                     success = self.lexical.replace_scopes(
                         rebuild_id=rebuild_id,
                         account_id=account,
                         owner_spaces=[owner],
-                        records=(
-                            lexical_record_from_index_record(r)
-                            for r in self._records(inv, (account, owner))
-                        ),
+                        records=lexical_records(self.cfg, inv, (account, owner)),
                     )
                     if not success:
                         raise PackageError("lexical rebuild was not published")
                 finally:
                     self.lexical.abort_rebuild(rebuild_id)
-        if self.cfg.graph_backend == "sql":
+        if self.vector is not None and self.cfg.graph_backend == "sql":
             self._graph(inv)
         return count
 
@@ -210,6 +276,15 @@ class Rebuilder:
             edge_projection_representation=self.cfg.graph_projection_representation,
         )
         projector = SQLEdgeProjectionStore(pool=self.pool)
+
+        def guarded_write(write):
+            def run(*args, **kwargs):
+                with self._graph_commit_scope():
+                    return write(*args, **kwargs)
+            return run
+
+        for name in ('claim_pending', 'put_many', 'mark_failed'):
+            setattr(projector, name, guarded_write(getattr(projector, name)))
         profile = dict(
             profile_id=self.cfg.graph_edge_embedding_profile,
             model=getattr(self.embedder, "model", type(self.embedder).__name__),
@@ -237,12 +312,16 @@ class Rebuilder:
                 role=Role.ROOT,
                 visible_owner_spaces=tuple(dict.fromkeys(owners)),
             )
-            store.upsert_edges([RelationEdge(**r)], ctx)
+            with self._graph_commit_scope():
+                store.upsert_edges([RelationEdge(**r)], ctx)
         for account in accounts:
             while projector.drain_sync(account, self.embedder, profile):
                 pass
-        conn = self.pool.get_connection()
-        try:
+        from fs.sql_adapter.pool import pooled_sql_transaction
+
+        with self._graph_commit_scope(), pooled_sql_transaction(
+            self.pool.get_connection, self.pool.return_connection, self.pool.discard_connection,
+        ) as conn:
             with conn.cursor() as cur:
                 cur.execute("SELECT 1 FROM edge_projection_jobs WHERE status<>'COMPLETE' LIMIT 1")
                 if cur.fetchone():
@@ -253,22 +332,45 @@ class Rebuilder:
                         "UPDATE outbox_events SET status='DONE' WHERE event_type='PROJECT_GRAPH' AND account_id=%s",
                         (account,),
                     )
-            conn.commit()
-        finally:
-            self.pool.return_connection(conn)
+
+    @staticmethod
+    def _lexical_scopes(inv):
+        return inv.db.execute(
+            "SELECT DISTINCT json_extract(body,'$.account_id'), "
+            "json_extract(body,'$.owner_space') FROM records WHERE kind='nodes'"
+        )
 
     def verify(self, inv):
-        expected = 0
-        for r in self._records(inv):
-            actual = self.vector.get_record(r.id)
-            if (
-                actual is None
-                or actual.text != r.text
-                or any(actual.filters.get(k) != v for k, v in r.filters.items())
-            ):
-                raise PackageError(
-                    "rebuilt index record is not queryable or differs from canonical data"
-                )
-            expected += 1
-        if self.vector.count() != expected:
-            raise PackageError("rebuilt index record count differs")
+        if self.vector is not None:
+            verify_vector_inventory(self.vector, inv)
+        if self.lexical is not None:
+            for account, owner in self._lexical_scopes(inv):
+                records = lexical_records(self.cfg, inv, (account, owner))
+                if not self.lexical.matches_scope(account, owner, records):
+                    raise PackageError("persistent lexical projection differs from canonical data")
+            if self.lexical.migration_record_count() != sum(1 for _ in lexical_records(self.cfg, inv)):
+                raise PackageError("persistent lexical projection contains an unexpected record count")
+
+
+def verify_vector_inventory(vector, inv, *, include_embedding=True):
+    """Read-only canonical projection check shared by preflight and acceptance."""
+    expected = 0
+    for node in inv.records('nodes'):
+        expected += verify_node_projection(vector, node, include_embedding=include_embedding)
+    if vector.count() != expected:
+        raise PackageError('index record count differs from canonical data; '
+                           'wait for indexing or repair the target index before importing')
+
+
+def verify_node_projection(vector, node, *, include_embedding=True):
+    records = records_for_node(node)
+    for record in records:
+        actual = (vector.get_record(record.id) if include_embedding else
+                  vector.get_record(record.id, include_embedding=False))
+        if (actual is None or actual.uri != record.uri or actual.level != record.level or actual.text != record.text
+                or ('canonical_revision' in record.metadata and
+                    str(actual.metadata.get('canonical_revision')) != str(record.metadata['canonical_revision']))
+                or any(actual.filters.get(key) != value for key, value in record.filters.items())):
+            raise PackageError('index record is not queryable or differs from canonical data; '
+                               'wait for indexing or repair the target index before importing')
+    return len(records)

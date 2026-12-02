@@ -4,10 +4,10 @@ Tests the directory summary generation logic with mock ContextFS and LLM.
 """
 
 import pytest
-from unittest.mock import Mock, MagicMock, patch
 
 from core.models import ContextNode, RequestContext
 from index.directory_summarizer import (
+    ChildSummary,
     DirectorySummarizer,
     DirectorySummary,
     is_directory_uri,
@@ -62,6 +62,18 @@ class FailingMockLLM(MockLLM):
     def complete_json(self, prompt: str, schema: dict) -> dict:
         self.call_count += 1
         raise RuntimeError("LLM API error")
+
+
+@pytest.mark.parametrize("field", ["abstract", "overview"])
+def test_invalid_model_summary_uses_fallback(field):
+    response = {"abstract": "Model abstract", "overview": "Model overview"}
+    response[field] = None
+    summarizer = DirectorySummarizer(None, MockLLM(response))
+    child = ChildSummary("child", "child", "Text from child", "topic", False, True)
+
+    summary, _ = summarizer.summarize_children("test_directory/", [child])
+
+    assert summary.abstract and "Text from child" in summary.overview
 
 
 class TestIsDirectoryUri:

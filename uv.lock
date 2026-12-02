@@ -898,6 +898,9 @@ bot = [
 chroma = [
     { name = "chromadb" },
 ]
+chroma-migration = [
+    { name = "chromadb" },
+]
 cv = [
     { name = "insightface" },
     { name = "onnxruntime" },
@@ -938,6 +941,7 @@ sentence-transformers = [
 requires-dist = [
     { name = "apscheduler", specifier = ">=3.10.0" },
     { name = "chromadb", marker = "extra == 'chroma'", specifier = ">=0.4.0" },
+    { name = "chromadb", marker = "extra == 'chroma-migration'", specifier = ">=1.5.2" },
     { name = "context-engine", extras = ["opengauss", "chroma", "milvus", "sentence-transformers", "cv", "asr"], marker = "extra == 'all'" },
     { name = "deepagents", marker = "extra == 'deepagents'", specifier = ">=0.7.23,<0.8" },
     { name = "fastapi", marker = "extra == 'dev'", specifier = ">=0.110" },
@@ -982,7 +986,7 @@ requires-dist = [
     { name = "tzdata", marker = "extra == 'bot'", specifier = ">=2024.1" },
     { name = "uvicorn", marker = "extra == 'dev'", specifier = ">=0.27" },
 ]
-provides-extras = ["bot", "dev", "deterministic", "opengauss", "m3-budget", "chroma", "milvus", "deepagents", "sentence-transformers", "cv", "asr", "e2e", "all"]
+provides-extras = ["bot", "dev", "deterministic", "opengauss", "m3-budget", "chroma", "chroma-migration", "milvus", "deepagents", "sentence-transformers", "cv", "asr", "e2e", "all"]
 
 [[package]]
 name = "contourpy"

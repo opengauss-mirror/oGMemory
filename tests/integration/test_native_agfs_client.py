@@ -180,6 +180,32 @@ def test_native_stream_writes_binary_empty_and_truncates(native):
     assert {entry["name"] for entry in client.ls(root)} == {"binary", "empty"}
 
 
+def test_native_recovery_source_read_failure_leaves_no_pending_write(native, tmp_path):
+    from io import BytesIO
+    from functools import partial
+
+    from fs.agfs_adapter.client import write_recovery_file
+    from service.migration.executor import ExecutorStore
+
+    class FailingStream(BytesIO):
+        def read(self, size):
+            if self.tell():
+                raise OSError("local backup read failed")
+            return super().read(size)
+
+    client, mount, _ = native
+    gate = ExecutorStore.for_workspace(tmp_path / "control")
+    task = "restore"
+    gate.enter(task, mode="import")
+    gate.start_import(task, "binding")
+    gate.set_outcome(task, "modifying")
+    scope = partial(gate.mutation, task, component="agfs-restore")
+    with pytest.raises(OSError, match="local backup read failed"):
+        write_recovery_file(client, mount + "/partial", FailingStream(b"written"), write_scope=scope)
+    gate.wait_drained(task, 0)
+    assert client.read(mount + "/partial") == b"written"
+
+
 @pytest.mark.skipif(sys.platform != "linux", reason="recovery requires Linux localfs identity")
 def test_native_recovery_preserves_directory_modes_and_retries_missing_root(native, tmp_path):
     from service.migration.tree_backup import AGFSTreeBackup
@@ -236,6 +262,33 @@ def test_recovery_rejects_symbolic_root_paths(native, tmp_path, ancestor):
     assert linked.is_symlink()
     untouched = moved / "owned" if ancestor else moved
     assert (untouched / "original").read_bytes() == b"original"
+
+
+def test_native_backup_identity_ignores_inactive_http_endpoint(native, tmp_path):
+    from contextlib import ExitStack
+    from types import SimpleNamespace
+    from service.migration.bundle import backup_components
+    from service.migration.package import PackageError
+
+    client, mount, _ = native
+    client.mkdir(mount + "/accounts")
+    cfg = SimpleNamespace(storage_backend="agfs", agfs_transport="native", agfs_base_url="http://unused-a")
+    adapter = SimpleNamespace(client=client, prefix=mount, _ls=client.ls)
+    with ExitStack() as lifetime:
+        backup = backup_components(cfg, SimpleNamespace(records=lambda kind: []), adapter,
+                                   SimpleNamespace(vector=None, lexical=None), lifetime)["content"]
+        destination = tmp_path / "backup"
+        manifest = backup.capture(destination)
+        identity = manifest["resource"]
+        assert identity["resource"] == {"transport": "native", "prefix": mount}
+        cfg.agfs_base_url = "http://unused-b"
+        backup.validate(destination, manifest)
+        legacy = {**identity, "resource": {"prefix": mount, "endpoint": {"host": "unused-a"}}}
+        backup.validate(destination, {**manifest, "resource": legacy})
+        for altered in ({**legacy, "endpoint": "agfs-native:///different-library"},
+                        {**legacy, "resource": {**legacy["resource"], "prefix": "/different"}}):
+            with pytest.raises(PackageError, match="target differs"):
+                backup.validate(destination, {**manifest, "resource": altered})
 
 
 def _claim_files(config, mount, owner, ready, results):

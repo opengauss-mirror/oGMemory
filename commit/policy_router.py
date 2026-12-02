@@ -12,6 +12,7 @@ from logging import getLogger
 from typing import Optional
 
 from core.models import RequestContext, CandidateMemory, WritePlan
+from core.errors import MergePolicyError
 from core.interfaces import ContextFS, MergePolicy
 from core.uri_resolver import URIResolver
 from extraction.schemas.registry import SchemaRegistry
@@ -187,6 +188,18 @@ class PolicyRouter:
             )
 
         return policy.plan(candidate, ctx)
+
+    def plan_for_existing(self, candidate, ctx, existing):
+        """Plan a collision with an assigned identity; append-only policies may allocate a new one."""
+        policy = self.route(candidate)
+        if policy is None:
+            raise MergePolicyError(existing.uri, f"no policy for category {candidate.category}")
+        plan_existing = getattr(policy, "plan_existing", None)
+        plan = (plan_existing(candidate, existing.uri, existing) if callable(plan_existing)
+                else policy.plan(candidate, ctx))
+        if plan.action == "create" and not isinstance(policy, AppendOnlyPolicy):
+            raise MergePolicyError(existing.uri, "conflicting identity cannot be rerouted to another memory")
+        return plan
 
     def register_policy(self, category: str, policy: MergePolicy) -> None:
         """Register a custom policy for a category.

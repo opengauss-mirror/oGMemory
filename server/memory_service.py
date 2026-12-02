@@ -904,9 +904,16 @@ class MemoryService:
 
     def _refresh_after_migration(self):
         """Reopen business adapters lazily after maintenance."""
-        if self._admission.store.status() is None:
+        gate = self._admission.store
+        active = gate.status()
+        if active is None:
             raise MaintenanceError('cache refresh requires active maintenance')
         self._reset_business_resources()
+        outcome = gate.outcome(active['id']) if active['mode'] == 'import' else None
+        if outcome and outcome['phase'] in {'succeeded', 'restored'}:
+            self._session_mgr = None
+            self._extraction_retry = ExtractionRetryWorker(self)
+            self._extraction_discovery = None
 
     def _resume_after_migration(self):
         self._outbox_stop.clear()

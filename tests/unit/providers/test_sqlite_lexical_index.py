@@ -80,6 +80,8 @@ def test_sqlite_fts_projections_share_live_records_and_checkpoints(tmp_path):
             records=iter([_record("alice", "Coastal cabin")]),
         )
         assert reader.ready_scopes("academy", ["user:alice"]) == {"user:alice"}
+        assert reader.matches_scope("academy", "user:alice", [_record("alice", "Coastal cabin")])
+        assert not reader.matches_scope("academy", "user:alice", [records[0]])
         assert _ids(reader, "cabin") == ["alice"]
         assert _ids(reader, "Alpine") == ["bob"]
         assert writer.close()
@@ -126,3 +128,31 @@ def test_sqlite_rebuild_keeps_newer_publications_and_retries(tmp_path):
     finally:
         assert writer.close()
         assert reader.close()
+
+
+def test_migration_verification_rejects_documents_outside_canonical_scopes(tmp_path):
+    import pytest
+    from providers.unified_config import OgMemConfig
+    from service.migration.engine import inventory
+    from service.migration.package import PackageError
+    from service.migration.rebuild import Rebuilder
+
+    cfg = OgMemConfig(
+        vector_db_type="memory",
+        retrieval_lexical_provider="sqlite_fts",
+        retrieval_lexical_options={"path": str(tmp_path / "index.db")},
+    )
+    rebuilder = Rebuilder(cfg)
+    index = rebuilder.lexical
+    try:
+        assert index.replace_scopes(rebuild_id=index.begin_rebuild(), account_id="academy",
+                                    owner_spaces=["user:orphan"],
+                                    records=[_record("orphan", "lostticket", owner="user:orphan")])
+        assert _ids(index, "lostticket", owner_space=["user:orphan"]) == ["orphan"]
+        with inventory(tmp_path / "empty.sqlite", lambda kind: ()) as inv:
+            with pytest.raises(PackageError, match="unexpected record count"):
+                rebuilder.verify(inv)
+            index.delete(["orphan"])
+            rebuilder.verify(inv)
+    finally:
+        rebuilder.close()

@@ -71,6 +71,7 @@ deterministic = ["spacy>=3.7,<4"]
 opengauss = []  # psycopg2-binary now in core dependencies
 m3-budget = ["tokenizers>=0.20,<1"]
 chroma = ["chromadb>=0.4.0"]
+chroma-migration = ["chromadb>=1.5.2"]
 milvus = ["pymilvus>=2.6.17,<2.7"]
 deepagents = ["deepagents>=0.7.23,<0.8"]
 sentence-transformers = ["sentence-transformers>=2.0.0"]

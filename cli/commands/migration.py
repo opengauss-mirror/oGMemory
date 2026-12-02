@@ -19,18 +19,28 @@ def add_arguments(parser):
     actions = parser.add_subparsers(dest='migration_action')
     export = actions.add_parser('export', help='Export a snapshot and download it')
     export.add_argument('--output', required=True)
+    preview = actions.add_parser('preflight', help='Upload a package and inspect the merge')
+    preview.add_argument('package')
+    merge = actions.add_parser('import', help='Import a successfully inspected package')
+    merge.add_argument('--preflight-id', required=True)
+    merge.add_argument('--yes', action='store_true', help='Confirm pausing target business reads and writes')
     status = actions.add_parser('status', help='Inspect the instance or an existing task')
     status.add_argument('job_id', nargs='?')
     status.add_argument('--wait', action='store_true')
     status.add_argument('--output', help='Download a completed export without starting another task')
+    recover = actions.add_parser('recover', help='Recover an interrupted import using its backup')
+    recover.add_argument('job_id')
+    recover.add_argument('--yes', action='store_true', help='Confirm restoring the import backup')
 
 
 class MigrationClient:
     def __init__(self, client):
         self.client = client
 
-    def request(self, method, path, **kwargs):
+    def request(self, method, path, *, missing_ok=False, **kwargs):
         response = self.client.request(method, path, **kwargs)
+        if response.status_code == 404 and missing_ok:
+            return None
         if not response.is_success:
             try:
                 reason = response.json().get('error', 'request rejected')
@@ -42,14 +52,14 @@ class MigrationClient:
             raise ValueError('migration API returned a non-object response')
         return value
 
-    def job(self, identity):
-        return self.request('GET', 'jobs/' + str(uuid.UUID(identity)))
+    def job(self, identity, *, missing_ok=False):
+        return self.request('GET', 'jobs/' + str(uuid.UUID(identity)), missing_ok=missing_ok)
 
     def wait(self, identity, timeout):
         deadline, last = time.monotonic() + timeout, None
         while True:
             job = self.job(identity)
-            progress = (job.get('status'), job.get('phase'))
+            progress = (job.get('status'), job.get('phase'), job.get('index_records'))
             if progress != last:
                 print(f"{identity}: {job.get('phase')} ({job.get('status')})", file=sys.stderr)
                 last = progress
@@ -59,10 +69,10 @@ class MigrationClient:
                 raise TimeoutError(f'task {identity} is still running; use migration status {identity}')
             time.sleep(1)
 
-    def submit_export(self, identity):
+    def submit(self, kind, identity, **fields):
         # Print before sending: a lost response must not hide the task identity.
         print(f'task_id={identity}', file=sys.stderr, flush=True)
-        return self.request('POST', 'jobs', json={'kind': 'export', 'request_id': identity})
+        return self.request('POST', 'jobs', json={'kind': kind, 'request_id': identity, **fields})
 
     def download(self, job, output):
         if job.get('kind') != 'export' or job.get('status') != 'succeeded':
@@ -101,8 +111,40 @@ def execute(args, api):
             return api.request('GET', 'status')
         job = api.wait(args.job_id, args.wait_timeout) if args.wait else api.job(args.job_id)
     else:
+        if action in {'import', 'recover'} and not args.yes:
+            raise ValueError('use --yes to confirm target maintenance and data changes')
         identity = str(uuid.UUID(args.request_id)) if args.request_id else str(uuid.uuid4())
-        submitted = api.submit_export(identity)
+        fields = {}
+        if action == 'preflight':
+            if args.request_id:
+                previous = api.job(identity, missing_ok=True)
+                if previous:
+                    if previous['kind'] != 'preflight':
+                        raise ValueError('request ID belongs to another operation')
+                    if previous['status'] == 'running':
+                        if args.no_wait:
+                            raise ValueError(f'task {identity} exists; use migration status {identity}')
+                        previous = api.wait(identity, args.wait_timeout)
+                    if previous['status'] != 'succeeded':
+                        raise ValueError(f'previous preflight {identity} failed; submit a new preflight')
+                    with Path(args.package).expanduser().open('rb') as source:
+                        digest = hashlib.file_digest(source, 'sha256').hexdigest()
+                    if previous['result'].get('archive_sha256') != digest:
+                        raise ValueError('package differs from the original preflight request')
+                    return previous
+            with Path(args.package).expanduser().open('rb') as source:
+                uploaded = api.request('POST', 'uploads', headers={'Content-Type': 'application/octet-stream',
+                                                                   'Content-Length': str(os.fstat(source.fileno()).st_size)},
+                                       content=iter(lambda: source.read(1024 * 1024), b''))
+            fields['artifact_id'] = uploaded['artifact_id']
+        elif action == 'import':
+            preview = api.job(args.preflight_id)
+            if preview['kind'] != 'preflight' or preview['status'] != 'succeeded':
+                raise ValueError('a successful preflight is required')
+            fields.update(preflight_id=preview['id'], artifact_id=preview['artifact_id'], maintenance_confirmed=True)
+        elif action == 'recover':
+            fields['recover_task'] = str(uuid.UUID(args.job_id))
+        submitted = api.submit(action, identity, **fields)
         if args.no_wait:
             return submitted
         job = api.wait(submitted['job_id'], args.wait_timeout)

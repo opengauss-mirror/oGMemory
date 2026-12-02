@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import copy
 import hashlib
+import os
 import re
 import shutil
 from pathlib import Path
 
+from service.migration.durability import sync_directory_and_parent
 from service.migration.package import PackageError, check_member_size
 
 MAX_ASSET_BYTES = 10 * 1024**3
@@ -47,6 +49,7 @@ class Assets:
         self.root = Path(root).resolve() if root else None
         self.staging = Path(staging)
         self.files = {}
+        self.existing = {}
         self.size = 0
 
     def capture(self, record, *, copy_bytes=True):
@@ -68,6 +71,8 @@ class Assets:
             if path.stat().st_size > MAX_ASSET_BYTES:
                 raise PackageError("attachments exceed package byte limit")
             digest = _file_digest(path)
+            if not copy_bytes:
+                self.existing[(digest, suffix)] = path
             if copy_bytes and digest not in self.files:
                 self.size += path.stat().st_size
                 if self.size > MAX_ASSET_BYTES:
@@ -88,33 +93,51 @@ class Assets:
             raise PackageError("unsafe target attachment path")
         return path
 
-    def validate(self, package, inv):
+    def validate(self, package, inv, *, check_target=True, check_declared=True):
         used = set()
         for record in inv.records("nodes"):
             for _, digest, suffix in bindings(record):
                 package.blob(digest)
                 used.add(f"blobs/sha256/{digest}")
+                if not check_target:
+                    continue
                 path = self.target(digest, suffix)
                 if path.exists():
                     with path.open("rb") as inp:
                         if hashlib.file_digest(inp, "sha256").hexdigest() != digest:
                             raise PackageError("target attachment conflicts with package")
         declared = {name for name in package.manifest["files"] if name.startswith("blobs/")}
-        if used != declared:
+        if check_declared and used != declared:
             raise PackageError("package has unreferenced or missing attachments")
+
+    def validate_merged(self, package, records):
+        for record in records:
+            for _, digest, suffix in bindings(record):
+                existing = self.existing.get((digest, suffix))
+                if existing is not None:
+                    if not existing.is_file() or _file_digest(existing) != digest:
+                        raise PackageError('target attachment changed during merge')
+                else:
+                    package.blob(digest)
+                    target = self.target(digest, suffix)
+                    if target.exists() and _file_digest(target) != digest:
+                        raise PackageError('target attachment conflicts with package')
 
     def restore(self, package, record):
         result = copy.deepcopy(record)
         for field, digest, suffix in bindings(record):
-            target = self.target(digest, suffix)
+            target = self.existing.get((digest, suffix)) or self.target(digest, suffix)
             target.parent.mkdir(parents=True, exist_ok=True)
             if not target.exists():
-                with target.open("xb") as out:
-                    try:
-                        with package.blob(digest).open("rb") as inp:
-                            shutil.copyfileobj(inp, out, length=1024 * 1024)
-                    except Exception:
-                        target.unlink(missing_ok=True)
-                        raise
+                out = target.open("xb")
+                try:
+                    with out, package.blob(digest).open("rb") as inp:
+                        shutil.copyfileobj(inp, out, length=1024 * 1024)
+                        out.flush()
+                        os.fsync(out.fileno())
+                    sync_directory_and_parent(target.parent)
+                except Exception:
+                    target.unlink(missing_ok=True)
+                    raise
             result["metadata"][field] = str(target)
         return result

@@ -307,6 +307,24 @@ def test_delete_scope_uses_bounded_pages_and_server_filter(index):
     index._client.query_iterator.assert_not_called()
 
 
+def test_metadata_only_get_omits_native_vector(index):
+    item = record()
+    index.upsert([item])
+    row = index._client.upsert.call_args.kwargs["data"][0]
+    index._client.query.side_effect = [[row], [], []]
+    index._client.get.side_effect = lambda **request: [
+        {field: row[field] for field in request["output_fields"]}
+    ]
+
+    saved = index.get_record(item.id, include_embedding=False)
+
+    fields = index._client.get.call_args.kwargs["output_fields"]
+    assert "embedding" not in fields and "*" not in fields
+    assert "_embedding" not in saved.metadata
+    assert saved.uri == item.uri and saved.text == item.text
+    assert saved.filters["account_id"] == item.filters["account_id"]
+
+
 def test_get_record_preserves_scope_when_reindexed(index):
     item = record(video_id="stale", extractor_type="stale")
     item.filters.update(

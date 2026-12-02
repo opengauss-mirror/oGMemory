@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Iterable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Protocol, runtime_checkable
 
 from core.models import IndexRecord
@@ -114,6 +114,27 @@ class LexicalIndex(Protocol):
     def health(self) -> dict[str, Any]: ...
 
     def close(self, timeout: float = 5.0) -> bool: ...
+
+
+@dataclass(frozen=True)
+class LexicalSQLResources:
+    """Physical SQL objects owned by a lexical projection and its durable rebuild state."""
+    connection_string: str = field(repr=False)
+    tables: tuple[str, ...]
+    sequences: tuple[str, ...]
+
+
+@runtime_checkable
+class RecoverableSQLLexicalIndex(Protocol):
+    def migration_sql_resources(self) -> LexicalSQLResources: ...
+
+
+@runtime_checkable
+class MigrationLexicalVerifier(Protocol):
+    """Verify each canonical scope and the physical size of the entire projection."""
+    def migration_record_count(self) -> int: ...
+
+    def matches_scope(self, account_id: str, owner_space: str, records: Iterable[LexicalRecord]) -> bool: ...
 
 
 @runtime_checkable

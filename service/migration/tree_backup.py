@@ -4,8 +4,9 @@ import os
 import posixpath
 import sqlite3
 import uuid
-from contextlib import closing
+from contextlib import closing, nullcontext
 from pathlib import Path
+from functools import partial
 
 from fs.agfs_adapter.agfs_context_fs import _is_not_found_error
 from fs.agfs_adapter.client import write_recovery_file
@@ -15,6 +16,10 @@ from service.migration.package import PackageError
 
 # Legacy HTTP PUT buffers the whole request on the server. Native writes are chunked.
 _HTTP_FILE_LIMIT = 8 * 1024 * 1024
+
+
+def native_recovery_scope(prefix):
+    return {"transport": "native", "prefix": prefix}
 
 
 def entry_directory(entry):
@@ -40,8 +45,10 @@ def _entry_name(entry):
 
 
 class AGFSTreeBackup:
-    def __init__(self, client, roots, identity, *, max_bytes=50 * 1024**3, max_entries=1_000_000):
+    def __init__(self, client, roots, identity, *, recovery_write_scope=nullcontext,
+                 max_bytes=50 * 1024**3, max_entries=1_000_000):
         self.client = client
+        self.recovery_write_scope = recovery_write_scope
         self.roots = tuple(roots)
         self.identity = identity
         self.max_bytes = max_bytes
@@ -53,16 +60,13 @@ class AGFSTreeBackup:
                     or root.startswith("//") or "\\" in root or any(other != root and root.startswith(other + "/") for other in self.roots)):
                 raise ValueError("unsafe or overlapping recovery roots")
 
-    def _resource_identity(self):
+    def _resource_identity(self, anchors=None):
         endpoint = getattr(self.client, "api_base", None)
         if not isinstance(endpoint, str) or not endpoint:
             raise PackageError("AGFS recovery requires an identified endpoint")
-        self._checked_root_parents()
+        locations = self._checked_root_parents(anchors)
         parents = {}
-        for root in self.roots:
-            parent = posixpath.dirname(root)
-            if parent in parents:
-                continue
+        for parent in set(locations.values()):
             info = self.client.stat(parent)
             metadata = info.get("meta") or {}
             content = metadata.get("Content") or metadata.get("content") or {}
@@ -114,7 +118,7 @@ class AGFSTreeBackup:
         if size > _HTTP_FILE_LIMIT and not callable(getattr(self.client, "write_stream", None)):
             raise PackageError("AGFS HTTP recovery file exceeds the 8 MiB limit")
 
-    def _checked_root_parents(self):
+    def _checked_root_parents(self, anchors=None):
         """Use parent listings so a backend cannot follow a link while checking it."""
         mounts = [entry["path"] for entry in self.client.mounts()]
         for root in self.roots:
@@ -123,7 +127,7 @@ class AGFSTreeBackup:
             if not any(root.startswith(path.rstrip("/") + "/") for path in mounts):
                 raise PackageError("AGFS recovery scope is outside the mount table")
         listings = {}
-        parents = set()
+        parents = {}
         for root in self.roots:
             parent = "/"
             parts = root.strip("/").split("/")
@@ -144,13 +148,21 @@ class AGFSTreeBackup:
                 if index == len(parts) - 1:
                     break
                 parent = child
-            parents.add(parent)
+            if anchors is not None:
+                candidates = [anchor for anchor in anchors if root.startswith(anchor.rstrip("/") + "/")]
+                if not candidates:
+                    raise PackageError("AGFS recovery anchor is missing")
+                parent = max(candidates, key=len)
+                if any(mount.startswith(parent.rstrip("/") + "/") and
+                       root.startswith(mount.rstrip("/") + "/") for mount in mounts):
+                    raise PackageError("AGFS recovery anchor crosses a new mount")
+            parents[root] = parent
         return parents
 
     def probe_restore(self):
         """Prove the actual byte-write path before any original root is removed."""
         parents = self._checked_root_parents()
-        for parent in parents:
+        for parent in set(parents.values()):
             probe = parent.rstrip("/") + "/.migration-probe-" + uuid.uuid4().hex
             self.client.mkdir(probe)
             self.client.chmod(probe, 0o700)
@@ -219,7 +231,15 @@ class AGFSTreeBackup:
 
     def validate(self, destination, manifest):
         destination = Path(destination)
-        if (self._resource_identity() != manifest["resource"]
+        saved = manifest["resource"]
+        current = self._resource_identity(saved["parents"])
+        scope = saved["resource"]
+        if (current["endpoint"].startswith("agfs-native://") and current["resource"].get("transport") == "native"
+                and isinstance(scope, dict) and set(scope) == {"prefix", "endpoint"}):
+            # Legacy native recovery points included the unused HTTP endpoint.
+            # Keep the actual client's endpoint, root anchors and prefix bound.
+            saved = {**saved, "resource": native_recovery_scope(scope["prefix"])}
+        if (current != saved
                 or list(self.roots) != manifest["roots"]
                 or len(manifest.get("root_modes", [])) != len(self.roots)):
             raise PackageError("AGFS recovery target differs from backup")
@@ -241,12 +261,19 @@ class AGFSTreeBackup:
         self.probe_restore()
         return self._restore_prevalidated(destination, manifest)
 
+    def _restore_write(self, operation, *args, **kwargs):
+        # The permit survives process exit between sending a write and receiving its response.
+        with self.recovery_write_scope(operation):
+            return getattr(self.client, operation)(*args, **kwargs)
+
     def _restore_prevalidated(self, destination, manifest):
         destination = Path(destination)
+        write_scope = self.recovery_write_scope
+        file_write = nullcontext if write_scope is nullcontext else partial(write_scope, "write")
         for root in self.roots:
             try:
                 self._make_removable(root)
-                self.client.rm(root, recursive=True)
+                self._restore_write("rm", root, recursive=True)
             except Exception as exc:
                 if not _is_not_found_error(exc):
                     raise
@@ -254,16 +281,16 @@ class AGFSTreeBackup:
             for root, relative, directory, blob, _, mode in db.execute("SELECT root, path, directory, blob, digest, mode FROM files ORDER BY root,length(path),path"):
                 path = root + ("/" + relative if relative else "")
                 if directory:
-                    self.client.mkdir(path, mode="700")
-                    self.client.chmod(path, 0o700)
+                    self._restore_write("mkdir", path, mode="700")
+                    self._restore_write("chmod", path, 0o700)
                 else:
                     with (destination / blob).open("rb") as stream:
-                        write_recovery_file(self.client, path, stream)
-                    self.client.chmod(path, mode)
+                        write_recovery_file(self.client, path, stream, write_scope=file_write)
+                    self._restore_write("chmod", path, mode)
             for root, relative, mode in db.execute(
                 "SELECT root,path,mode FROM files WHERE directory=1 ORDER BY root,length(path) DESC,path"
             ):
-                self.client.chmod(root + ("/" + relative if relative else ""), mode)
+                self._restore_write("chmod", root + ("/" + relative if relative else ""), mode)
         self._verify_live(destination, manifest)
 
     def _make_removable(self, root):
@@ -272,7 +299,7 @@ class AGFSTreeBackup:
             path = pending.pop()
             mode = self.client.stat(path)["mode"] & 0o777
             if mode & 0o700 != 0o700:
-                self.client.chmod(path, mode | 0o700)
+                self._restore_write("chmod", path, mode | 0o700)
             for entry in self.client.ls(path):
                 if entry.get("isDir") and not entry.get("isLink"):
                     if not entry_directory(entry):

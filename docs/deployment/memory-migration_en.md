@@ -18,7 +18,28 @@ The service briefly pauses writes to persisted business content while capturing 
 
 Allow pending business operations such as Agent memory extraction to finish before retrying a rejected export. With AGFS, the snapshot also pauses persistence of session state so it cannot read partially written extraction state.
 
-The online API supports export and status queries. Use the offline workflow below to import into an empty target. If you already have an online export, prepare and start the offline migration service on the target only.
+---
+
+## Import into the Running Target Service
+
+Online import supports empty and populated targets. The source and target must use the same content storage type, SQL database type where applicable, and vector backend. You can change models. The target rebuilds affected indexes with its own configuration. Export older packages again if they lack a source environment descriptor. Instances with shared spaces enabled cannot use online import. The existing empty-target offline workflow follows below.
+
+Online preflight and import reject targets with a standalone SQLite lexical projection. AGFS vector-free retrieval can rebuild its full-text cache after import.
+
+For Chroma targets, online preflight and import require `chromadb>=1.5.2` on the target service to read the collection dimension and release client caches during maintenance. From the project directory, install the extra with `pip install ".[chroma-migration]"`.
+
+Set `OGMEM_ROOT_API_KEY` in your administrator environment and use the target service URL.
+
+```bash
+ogmem migration --base-url http://target:8090 preflight memories.tar.gz
+ogmem migration --base-url http://target:8090 import --preflight-id <preflight-job-id> --yes
+ogmem migration --base-url http://target:8090 status <import-job-id>
+ogmem migration --base-url http://target:8090 recover <interrupted-import-job-id> --yes
+```
+
+Preflight reports new, duplicate and conflicting records. Import rechecks the package and target, then backs up the target, merges data and verifies affected indexes while business reads and writes are paused. Business access resumes after participants confirm refresh. If local waiting times out or is interrupted, query the original job. Use the original import job ID for recovery. A target with an unresolved backend write remains isolated.
+
+When using the openGauss vector backend, verify that the target environment can write to an HNSW cosine index before migrating. On an x86 host without AVX-512DQ/VL, openGauss 7.0.0-RC3 (`01b7e318`) and 7.0.0 Lite (`2397a86f`) reproduced an illegal instruction during these writes. Use a database build or runtime environment compatible with the target CPU.
 
 ---
 

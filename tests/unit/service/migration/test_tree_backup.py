@@ -145,3 +145,14 @@ def test_restore_rejects_new_overlay_on_existing_directory(tmp_path, overlay):
     with pytest.raises(PackageError, match="contains a mount"):
         backup.restore(destination, manifest)
     assert sentinel.read_bytes() == b"other mount"
+
+
+def test_invalid_http_timeout_precedes_recovery_permit(tmp_path):
+    from pyagfs.exceptions import AGFSClientError
+    from fs.agfs_adapter.client import write_recovery_file
+
+    client = LocalClient(tmp_path)
+    client.timeout = float("inf")
+    with pytest.raises(AGFSClientError, match="finite RPC timeout"):
+        write_recovery_file(client, "/data", b"bytes",
+                            write_scope=lambda: pytest.fail("invalid request acquired a write permit"))

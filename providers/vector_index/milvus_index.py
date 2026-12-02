@@ -645,17 +645,18 @@ class MilvusVectorIndex(VectorIndex):
                 "database": self._migration_database, "collection": self._collection_name,
                 "collection_id": str(collection_id), "dimension": self._dimension}
 
-    def check_migration_target(self) -> None:
+    def check_migration_target(self, *, empty=True, include_embedding=True) -> None:
         from pymilvus import DataType
 
         self._validate_schema(DataType)
-        if self.count():
+        if empty and self.count():
             raise ValueError("target vector index is not empty")
 
-    def get_record(self, record_id: str) -> IndexRecord | None:
+    def get_record(self, record_id: str, *, include_embedding: bool = True) -> IndexRecord | None:
         if not record_id:
             return None
         deadline = time.monotonic() + self._timeout
+        fields = ["*"] if include_embedding else ["level", "metadata", *_TEXT_FIELDS, *_SCOPE_FIELDS]
         while True:
             physical = self._heads([record_id]).get(record_id)
             if physical is None:
@@ -664,14 +665,14 @@ class MilvusVectorIndex(VectorIndex):
                 "get",
                 collection_name=self._collection_name,
                 ids=[physical],
-                output_fields=["*"],
+                output_fields=fields,
                 consistency_level="Strong",
             )
             if rows:
                 break
             if time.monotonic() >= deadline:
                 raise TimeoutError("Milvus record changed throughout the lookup")
-        return self._row_to_record(rows[0], record_id)
+        return self._row_to_record(rows[0], record_id, include_embedding=include_embedding)
 
     def iter_records(self, batch_size: int = 256):
         """Read only visible logical records; caller must validate the revision."""
@@ -685,9 +686,13 @@ class MilvusVectorIndex(VectorIndex):
         for row in self._visible_rows({}, ["*"], page_size=page_size):
             yield self._row_to_record(row, row.get("logical_id") or row["id"])
 
-    def _row_to_record(self, row, record_id):
+    def _row_to_record(self, row, record_id, *, include_embedding=True):
         scope = {key: row.get(key, "") for key in _SCOPE_FIELDS}
         scope.update({key: row['metadata'][key] for key in _SHARED_FILTERS if key in row['metadata']})
+        # Keep scalar scope in filters only so a round trip preserves JSON size.
+        metadata = dict(row["metadata"])
+        if include_embedding:
+            metadata["_embedding"] = [float(value) for value in row["embedding"]]
         return IndexRecord(
             id=record_id,
             uri=row["uri"],
@@ -699,12 +704,7 @@ class MilvusVectorIndex(VectorIndex):
                 if key not in {"uri", "memory_directory"}
                 and (value or key in {"account_id", "owner_space"})
             },
-            metadata={
-                # Restore scalar scope in filters only. Copying it into JSON
-                # would grow a valid near-limit payload during read/rewrite.
-                **row["metadata"],
-                "_embedding": [float(value) for value in row["embedding"]],
-            },
+            metadata=metadata,
         )
 
     def probe(self, account_id: str) -> None:

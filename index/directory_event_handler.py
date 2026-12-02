@@ -19,9 +19,9 @@ from core.errors import NodeNotFoundError
 from core.interfaces import LLM, ContextFS, Embedder, VectorIndex
 from core.models import ContextNode, IndexRecord, OutboxEvent, RequestContext
 from index.directory_summarizer import (
+    DEFAULT_MAX_DIRECTORY_CHILDREN,
     ChildSummary,
     DirectorySummarizer,
-    DirectorySummary,
     is_directory_uri,
 )
 from index.index_record_builder import build_directory_index_records
@@ -92,7 +92,7 @@ class DirectoryEventHandler:
         llm: LLM,
         embedder: Embedder | None,
         vector_index: VectorIndex | None,
-        max_children: int = 50,
+        max_children: int = DEFAULT_MAX_DIRECTORY_CHILDREN,
         max_concurrent_llm: int = 10,
         dag_timeout_seconds: float = 300.0,
     ):
@@ -241,7 +241,7 @@ class DirectoryEventHandler:
                     "Directory %s has %d children, limiting to %d",
                     dir_uri, len(children), self._max_children
                 )
-                children = children[:self._max_children]
+            children = self._summarizer.select_child_uris(children)
 
             children_dirs: list[str] = []
             file_children: list[str] = []
@@ -367,7 +367,7 @@ class DirectoryEventHandler:
         for file_uri in node.file_children:
             try:
                 file_node = self._fs.read_node(file_uri, ctx)
-                if file_node and file_node.abstract:
+                if file_node and file_node.abstract and not file_node.metadata.get("indexing_disabled"):
                     summaries.append(ChildSummary(
                         uri=file_uri,
                         name=file_uri.split("/")[-1],
@@ -415,14 +415,11 @@ class DirectoryEventHandler:
         children_summaries = self._collect_children_summaries(node)
 
         all_summaries = file_summaries + children_summaries
-        valid_summaries = [s for s in all_summaries if s.has_abstract]
 
         try:
             async with self._llm_sem:
-                summary = await asyncio.to_thread(
-                    self._generate_summary_with_fallback,
-                    dir_uri,
-                    valid_summaries,
+                summary, metadata = await asyncio.to_thread(
+                    self._summarizer.summarize_children, dir_uri, all_summaries
                 )
 
             owner_space = self._extract_owner_space_from_uri(dir_uri, ctx)
@@ -436,12 +433,7 @@ class DirectoryEventHandler:
                 abstract=summary.abstract,
                 overview=summary.overview,
                 content="",
-                metadata={
-                    "node_type": "directory",
-                    "child_count": summary.child_count,
-                    "categories": summary.categories,
-                    "evidence_source_refs": [ref for child in valid_summaries for ref in child.source_refs],
-                },
+                metadata=metadata,
             )
 
             dir_node = await asyncio.to_thread(self._publish_directory, dir_node, ctx)
@@ -458,9 +450,9 @@ class DirectoryEventHandler:
                 uri=dir_uri,
                 name=dir_uri.rstrip("/").split("/")[-1],
                 abstract=summary.abstract,
-                category="directory",
+                category=dir_node.category,
                 is_directory=True,
-                has_abstract=True,
+                has_abstract=bool(summary.abstract),
                 source_refs=source_refs(dir_node),
             )
 
@@ -516,54 +508,6 @@ class DirectoryEventHandler:
                 return f"agent:{parts[4]}"
 
         return ctx.user_space_name()
-
-    def _generate_summary_with_fallback(
-        self,
-        dir_uri: str,
-        child_summaries: list[ChildSummary],
-    ) -> DirectorySummary:
-        """Generate summary with fallback when LLM fails.
-
-        Reuses DirectorySummarizer's fallback methods for consistency.
-
-        Args:
-            dir_uri: Directory URI
-            child_summaries: List of child summaries
-
-        Returns:
-            DirectorySummary (from LLM or fallback)
-        """
-        if not child_summaries:
-            return DirectorySummary(
-                abstract="空目录",
-                overview="",
-                child_count=0,
-                categories=[],
-            )
-
-        summaries_dict = [
-            {
-                "uri": s.uri,
-                "abstract": s.abstract,
-                "category": s.category,
-            }
-            for s in child_summaries
-        ]
-
-        try:
-            summary = self._summarizer._generate_summary(dir_uri, summaries_dict)
-            return summary
-        except Exception as e:
-            logger.warning("LLM failed for %s, using fallback: %s", dir_uri, e)
-            abstract = self._summarizer._fallback_abstract(summaries_dict)
-            overview = self._summarizer._fallback_overview(summaries_dict)
-            categories = list(set(s.category for s in child_summaries))
-            return DirectorySummary(
-                abstract=abstract[:200],
-                overview=overview,
-                child_count=len(child_summaries),
-                categories=categories,
-            )
 
     async def _index_directory(
         self,
