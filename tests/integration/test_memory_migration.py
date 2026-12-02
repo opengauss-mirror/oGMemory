@@ -183,15 +183,15 @@ def fixtures():
 
 
 @pytest.mark.parametrize(
-    "source_backend,target_backend,vector_backend",
-    [pytest.param(backend, backend, vector, id=f"online-{backend}-{vector}")
+    "source_backend,target_backend,vector_backend,online",
+    [pytest.param(backend, backend, vector, True, id=f"online-{backend}-{vector}")
      for vector in os.environ.get("MIGRATION_TEST_VECTOR_BACKENDS", "opengauss").split(",")
      for backend in (("agfs", "sql") if vector == "opengauss" else ("agfs",))]
-    + [pytest.param(source, target, "opengauss", id=f"offline-{source}-to-{target}")
+    + [pytest.param(source, target, "opengauss", online, id=f"{mode}-{source}-to-{target}")
+       for mode, online in (("online", True), ("offline", False))
        for source, target in (("agfs", "sql"), ("sql", "agfs"))],
 )
-def test_migration_and_new_process_retrieval(tmp_path, source_backend, target_backend, vector_backend, request):
-    online = source_backend == target_backend
+def test_migration_and_new_process_retrieval(tmp_path, source_backend, target_backend, vector_backend, online, request):
     source = new_config(source_backend, "source")
     target = new_config(target_backend, "target")
     if target_backend == "sql":
@@ -232,6 +232,22 @@ def test_migration_and_new_process_retrieval(tmp_path, source_backend, target_ba
     package = tmp_path / "migration.tar.gz"
     exported = MigrationService(source, asset_root=source_assets).export(package)
     migration = MigrationService(target, asset_root=target_assets)
+    if online and source_backend != target_backend:
+        # An existing archive must survive rollback after the first index write.
+        with storage(target) as adapter:
+            adapter.restore("archives", data["archives"])
+            original_archives = list(adapter.records("archives"))
+
+        def interrupt(**state):
+            if state.get("phase") == "reindexing" and state.get("index_records"):
+                raise RuntimeError("interrupted conversion")
+
+        with pytest.raises(RuntimeError, match="interrupted conversion"):
+            migration.import_package(package, progress=interrupt)
+        with storage(target) as adapter:
+            assert list(adapter.records("archives")) == original_archives
+            assert not list(adapter.records("nodes")) and not list(adapter.records("relations"))
+        assert not list(target_assets.iterdir())
     preview = migration.preview(package) if online else migration.preflight(package)
     assert preview["data"] == exported["data"]
     comparison = preview["compatibility"]
@@ -347,7 +363,8 @@ def test_relation_projection_rebuild(tmp_path):
         assert cur.fetchone()[0] == 0
 
 
-def test_real_admin_api_migration_flow(tmp_path, monkeypatch, request):
+@pytest.mark.parametrize("source_backend,target_backend", [("agfs", "agfs"), ("agfs", "sql"), ("sql", "agfs")])
+def test_real_admin_api_migration_flow(tmp_path, monkeypatch, request, source_backend, target_backend):
     import time
 
     from flask import Flask
@@ -356,11 +373,16 @@ def test_real_admin_api_migration_flow(tmp_path, monkeypatch, request):
     from server.migration_api import create_migration_blueprint
     from server.service_factory import close_service, create_service
 
-    source, target = new_config("agfs", "source"), new_config("agfs", "target")
+    source, target = new_config(source_backend, "source"), new_config(target_backend, "target")
     source.root_api_key = target.root_api_key = "isolated-test-key"
     with storage(source) as adapter:
         for kind, rows in fixtures().items():
             adapter.restore(kind, rows)
+
+    existing = dict(fixtures()["archives"][0], archive_id="target-only")
+    with storage(target) as adapter:
+        adapter.restore("archives", [existing])
+        originals = list(adapter.records("archives"))
 
     lifecycle = ExitStack()
     request.addfinalizer(lifecycle.close)
@@ -400,13 +422,17 @@ def test_real_admin_api_migration_flow(tmp_path, monkeypatch, request):
     artifact = uploaded.get_json()["artifact_id"]
     preview = job(dst, {"kind": "preflight", "artifact_id": artifact})
     comparison = preview["result"]["compatibility"]
-    assert comparison["source"]["content_storage"]["backend"] == "agfs"
+    assert comparison["source"]["content_storage"]["backend"] == source_backend
     assert comparison["target"]["content_storage"]["backend"] == target.storage_backend
-    assert "content_storage.backend" not in comparison["changes"]
+    assert ("content_storage.backend" in comparison["changes"]) == (source_backend != target_backend)
     result = job(dst, {"kind": "import", "artifact_id": artifact, "preflight_id": preview["id"]})
     # Normal source service may refresh directory summaries before snapshot.
     # Validate the exported business records and actual target projection.
     assert result['result']['data']['nodes']['count'] == preview['result']['data']['nodes']['count']
+    with storage(target) as adapter:
+        archives = list(adapter.records("archives"))
+        assert all(row in archives for row in originals)
+        assert any(row["archive_id"] == "archive1" for row in archives)
     index = target.to_provider_config().create_vector_index()
     try:
         assert index.count() == result['result']['index_records'] > 0
@@ -1263,7 +1289,8 @@ def test_migration_job_logs_real_database_failure(tmp_path, caplog, failure):
     assert export_job()["status"] == "succeeded"
 
 
-def test_agfs_directory_source_alias_preserves_backend_semantics(tmp_path):
+@pytest.mark.parametrize("target_backend", ["agfs", "sql"])
+def test_agfs_directory_source_alias_preserves_backend_semantics(tmp_path, target_backend):
     from dataclasses import replace
 
     from pyagfs import AGFSClient
@@ -1275,7 +1302,7 @@ def test_agfs_directory_source_alias_preserves_backend_semantics(tmp_path):
     from tests.unit.commit.test_memory_identity import memory
     from tests.unit.server.test_extraction_batch_recovery import NoModel
 
-    source, target = new_config("agfs", "source-alias"), new_config("agfs", "alias-target")
+    source, target = new_config("agfs", "source-alias"), new_config(target_backend, "alias-target")
     target.graph_backend = "none"
     client = AGFSClient(api_base_url=source.agfs_base_url)
     fs = AGFSContextFS(client, source.agfs_mount_prefix)
@@ -1311,6 +1338,14 @@ def test_agfs_directory_source_alias_preserves_backend_semantics(tmp_path):
     package = tmp_path / "source-alias.tar.gz"
     MigrationService(source).export(package)
     importer = MigrationService(target)
+    if target_backend == "sql":
+        from service.migration.package import PackageError
+        for action in (importer.preview, importer.import_package):
+            with pytest.raises(PackageError, match="exactly match stored URI"):
+                action(package)
+        with storage(target) as adapter:
+            adapter.check(empty=True)
+        return
     importer.preview(package)
     importer.import_package(package)
     target_client = AGFSClient(api_base_url=target.agfs_base_url)
