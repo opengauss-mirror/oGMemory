@@ -84,17 +84,18 @@ for (const scenario of ["invalid-scope", "concurrent-reconnect", "stale-history"
       await page.setViewport({width: 1280, height: 900});
       await page.evaluateOnNewDocument(kind => {
         sessionStorage.setItem("memorybot.apiKey", "viewer-key");
-        if (kind.startsWith("setup-")) sessionStorage.setItem("memorybot.binding.acme/alice", "bi_pending");
-        if (kind === "setup-provisioning") sessionStorage.setItem("memorybot.registration.acme/alice", JSON.stringify({key: "registration-request", body: {mode: "default", display_name: "记忆助手"}}));
-        if (["invalid-scope", "stale-history", "template-error"].includes(kind) || kind.startsWith("reconnect-")) sessionStorage.setItem("memorybot.session.acme/alice", JSON.stringify({apiKey: "viewer-key", session_id: "old"}));
-        if (kind === "stale-pointer-tag") sessionStorage.setItem("memorybot.session.acme/alice", JSON.stringify({apiKey: "stale-key", session_id: "old"}));
+        // FNV-1a("viewer-key") = ab0aeedd，与 identity.js credentialTag() 的代次标记一致。
+        if (kind.startsWith("setup-")) sessionStorage.setItem("memorybot.binding.acme/alice", JSON.stringify({tag: "ab0aeedd", value: "bi_pending"}));
+        if (kind === "setup-provisioning") sessionStorage.setItem("memorybot.registration.acme/alice", JSON.stringify({tag: "ab0aeedd", value: {key: "registration-request", body: {mode: "default", display_name: "记忆助手"}}}));
+        if (["invalid-scope", "stale-history", "template-error"].includes(kind) || kind.startsWith("reconnect-")) sessionStorage.setItem("memorybot.session.acme/alice", JSON.stringify({tag: "ab0aeedd", value: "old"}));
+        if (kind === "stale-pointer-tag") sessionStorage.setItem("memorybot.session.acme/alice", JSON.stringify({tag: "f3185a40", value: "old"}));
       }, scenario);
       await page.goto(`http://127.0.0.1:${server.address().port}/bot`);
       const observe = () => page.evaluate(() => ({title: document.querySelector("#page-title").textContent,
         banner: document.querySelector("#status-banner").textContent, connection: document.querySelector("#connection-label").textContent,
         startDisabled: document.querySelector('[data-action="new-session"]').disabled, draft: document.querySelector("#message").value,
         pointer: (() => { const raw = sessionStorage.getItem("memorybot.session.acme/alice"); if (!raw) return null;
-          try { return JSON.parse(raw).session_id ?? raw; } catch { return raw; } })(),
+          try { const parsed = JSON.parse(raw); return typeof parsed === "object" && parsed ? (parsed.value ?? null) : parsed; } catch { return raw; } })(),
         history: document.querySelector("#conversation").textContent}));
       if (setup) {
         await page.waitForFunction(() => /工作空间已连接|MemoryBot 暂时不可用/.test(document.querySelector("#connection-label").textContent));
@@ -138,11 +139,13 @@ for (const scenario of ["invalid-scope", "concurrent-reconnect", "stale-history"
         const observed = await observe(); console.log(JSON.stringify({scenario, requests, ...observed}));
         assert.equal(observed.title, "有效会话"); assert.equal(observed.draft, "保留这条草稿"); assert.equal(observed.pointer, "good");
       } else if (scenario === "stale-pointer-tag") {
-        // 宿主换 Key 清空分区缓存后旧 iframe 在途请求写回的指针：凭据代次不匹配，不得恢复旧会话。
+        // 宿主换 Key 清空分区缓存后旧 iframe 在途请求写回的指针：凭据代次不匹配，
+        // 不得恢复旧会话，且失效记录应被就地清除、不残留旧代次内容。
         await page.waitForFunction(() => !document.querySelector('[data-action="new-session"]').disabled);
         const observed = await observe(); console.log(JSON.stringify({scenario, requests, ...observed}));
         assert.ok(!requests.some(row => row.path === "/api/v1/bot/sessions/old"));
         assert.equal(observed.title, "新会话");
+        assert.equal(observed.pointer, null);
       } else if (reconnecting) {
         await page.waitForSelector('[data-action="reconnect"]'); phase = "checking";
         await page.click('[data-action="reconnect"]'); await started;

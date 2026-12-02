@@ -10,6 +10,27 @@ window.createBotIdentity = function ({api, adminApi, state, $, el, button, optio
   const scope = () => state.draftScope || cloneScope(binding()?.default_scope);
   const managed = () => ["ROOT", "ADMIN"].includes(String(actor.role || "").toUpperCase());
   const targetStorageKey = () => `memorybot.target.${actor.role || ""}/${actor.account_id || ""}/${actor.user_id || ""}`;
+  // 身份缓存统一携带凭据代次（API Key 的 FNV-1a 摘要，非明文）。宿主换 Key
+  // 清空分区缓存后，旧 iframe 的在途写回代次不匹配，读取时判定失效并就地清除，
+  // 避免恢复旧会话/绑定，也避免旧凭据残留在 sessionStorage。
+  function credentialTag() {
+    const key = state.key || "";
+    let hash = 0x811c9dc5;
+    for (let index = 0; index < key.length; index += 1) {
+      hash ^= key.charCodeAt(index);
+      hash = Math.imul(hash, 0x01000193) >>> 0;
+    }
+    return hash.toString(16);
+  }
+  function writeCache(fullKey, value) { sessionStorage.setItem(fullKey, JSON.stringify({tag: credentialTag(), value})); }
+  function readCache(fullKey) {
+    try {
+      const saved = JSON.parse(sessionStorage.getItem(fullKey) || "null");
+      if (saved && saved.tag === credentialTag()) return saved.value;
+    } catch {}
+    sessionStorage.removeItem(fullKey);
+    return null;
+  }
   function headers(result) {
     if (target?.account_id) result.set("X-Bot-Account-ID", target.account_id);
     if (target?.user_id) result.set("X-Bot-User-ID", target.user_id);
@@ -21,8 +42,7 @@ window.createBotIdentity = function ({api, adminApi, state, $, el, button, optio
     target = first.execution_identity || (first.registered_user && actor.user_id ? actor : null);
     context = first;
     if (managed()) {
-      let saved;
-      try { saved = JSON.parse(sessionStorage.getItem(targetStorageKey()) || "null"); } catch { saved = null; }
+      const saved = readCache(targetStorageKey());
       if (saved?.account_id && saved?.user_id) {
         target = saved;
         try { context = await api("/context"); }
@@ -39,7 +59,7 @@ window.createBotIdentity = function ({api, adminApi, state, $, el, button, optio
     const result = await api("/identities");
     if (version !== generation) return;
     bindings = result.items || [];
-    const saved = sessionStorage.getItem(storageKey("binding"));
+    const saved = readCache(storageKey("binding"));
     selected = bindings.some(item => item.binding_id === saved) ? saved : result.default_binding_id || bindings.find(item => item.is_default)?.binding_id || bindings[0]?.binding_id || "";
     state.draftAgentId = binding()?.agent_id || "";
     state.draftScope = binding() ? cloneScope(binding().default_scope) : null;
@@ -125,7 +145,7 @@ window.createBotIdentity = function ({api, adminApi, state, $, el, button, optio
   async function selectTarget(next) {
     if (targetKey() === `${next.account_id}/${next.user_id}`) return;
     generation += 1; previewRequest += 1; target = next; bindings = []; selected = ""; context = null;
-    sessionStorage.setItem(targetStorageKey(), JSON.stringify(next));
+    writeCache(targetStorageKey(), next);
     await refreshTarget();
     await loadBindings();
     await changed(true);
@@ -210,7 +230,7 @@ window.createBotIdentity = function ({api, adminApi, state, $, el, button, optio
     const identityLabel = el("label", "专用 Agent"), identitySelect = el("select");
     identitySelect.setAttribute("aria-label", "memoryBot 专用身份"); identityLabel.append(identitySelect); identitySection.append(identityLabel);
     let registration;
-    try { registration = JSON.parse(sessionStorage.getItem(storageKey("registration")) || "null"); } catch { registration = null; }
+    registration = readCache(storageKey("registration"));
     const registrationPanel = el("details", null, "settings-create-agent");
     registrationPanel.open = !bindings.length || Boolean(registration);
     registrationPanel.append(el("summary", "新建 Agent"));
@@ -318,7 +338,7 @@ window.createBotIdentity = function ({api, adminApi, state, $, el, button, optio
     create.addEventListener("click", () => run(async () => {
       if (!target?.user_id) throw new Error("请先选择执行用户。");
       registration ||= {key: requestId(), body: {mode: bindings.length ? "isolated" : "default", display_name: name.value.trim() || "记忆助手"}};
-      sessionStorage.setItem(storageKey("registration"), JSON.stringify(registration));
+      writeCache(storageKey("registration"), registration);
       create.textContent = "继续注册"; provisioning.hidden = false; provisioning.textContent = "正在创建专用 Agent…";
       let result = await api("/identities", {method: "POST", body: registration.body, key: registration.key});
       const until = Date.now() + 30000;
@@ -350,7 +370,7 @@ window.createBotIdentity = function ({api, adminApi, state, $, el, button, optio
       if (!item || item.state !== "ready") throw new Error("请选择已就绪的专用 Agent。");
       const updated = await api(`/identities/${encodeURIComponent(item.binding_id)}`, {method: "PATCH", body: {expected_revision: item.revision, default_scope: activeScope}});
       bindings = bindings.map(value => value.binding_id === updated.binding_id ? updated : value);
-      selected = updated.binding_id; sessionStorage.setItem(storageKey("binding"), selected);
+      selected = updated.binding_id; writeCache(storageKey("binding"), selected);
       state.draftScope = cloneScope(updated.default_scope); state.draftAgentId = updated.agent_id;
       if (state.session && !forPlan) await changed("new"); else await changed(true);
       await refresh(); finish();
@@ -363,17 +383,10 @@ window.createBotIdentity = function ({api, adminApi, state, $, el, button, optio
     })]);
   }
   function operationSummary(form) { form.prepend(el("p", `执行用户：${target?.user_id || "待选择"}`, "settings-user")); }
-  // 会话指针记录写入时的 API Key 作为凭据代次：宿主换 Key 清空分区缓存后，
-  // 旧 iframe 的在途请求仍可能把指针写回，读取时凭据不匹配即视为失效。
   function sessionPointer(value) {
-    if (value) sessionStorage.setItem(storageKey("session"), JSON.stringify({apiKey: state.key, session_id: value}));
+    if (value) writeCache(storageKey("session"), value);
     else sessionStorage.removeItem(storageKey("session"));
   }
-  function restoredSession() {
-    try {
-      const saved = JSON.parse(sessionStorage.getItem(storageKey("session")) || "null");
-      return saved && saved.apiKey === state.key ? saved.session_id : null;
-    } catch { return null; }
-  }
+  function restoredSession() { return readCache(storageKey("session")); }
   return {initialize, reset, headers, configure, refresh, queue, ready, canCreateSession, reason, render, summary, detail, operationSummary, scope, currentAgent, targetKey, binding: () => binding(), bindings: () => bindings, selected: () => selected, sessionPointer, restoredSession, hasTarget: () => Boolean(target?.user_id)};
 };
