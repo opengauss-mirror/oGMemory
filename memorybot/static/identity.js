@@ -16,15 +16,23 @@ window.createBotIdentity = function ({api, adminApi, state, $, el, button, optio
   // 身份缓存统一携带凭据代次（API Key 的 FNV-1a 摘要，非明文）。宿主换 Key
   // 清空分区缓存后，旧 iframe 的在途写回代次不匹配，读取时判定失效并就地清除，
   // 避免恢复旧会话/绑定，也避免旧凭据残留在 sessionStorage。
-  function credentialTag() {
-    const key = state.key || "";
-    let hash = 0x811c9dc5;
-    for (let index = 0; index < key.length; index += 1) {
-      hash ^= key.charCodeAt(index);
-      hash = Math.imul(hash, 0x01000193) >>> 0;
+  function credentialTags() {
+    // 同一标签页的独立与嵌入入口可能各持一把 Key：旧缓存归属需对两把都做匹配。
+    const keys = [state.key || ""];
+    for (const name of ["memorybot.apiKey", "ogmemory-viewer-api-key"]) {
+      const value = sessionStorage.getItem(name);
+      if (value && !keys.includes(value)) keys.push(value);
     }
-    return hash.toString(16);
+    return keys.map(key => {
+      let hash = 0x811c9dc5;
+      for (let index = 0; index < key.length; index += 1) {
+        hash ^= key.charCodeAt(index);
+        hash = Math.imul(hash, 0x01000193) >>> 0;
+      }
+      return hash.toString(16);
+    });
   }
+  function credentialTag() { return credentialTags()[0]; }
   function writeCache(fullKey, value) { sessionStorage.setItem(fullKey, JSON.stringify({tag: credentialTag(), value})); }
   function readCache(fullKey) {
     try {
@@ -49,19 +57,34 @@ window.createBotIdentity = function ({api, adminApi, state, $, el, button, optio
   function migrateLegacyKey(key, legacy, stringOnly) {
     const raw = sessionStorage.getItem(legacy);
     if (raw === null) return;
+    let parsed;
+    try { parsed = JSON.parse(raw); } catch { parsed = raw; }
+    const tags = credentialTags();
+    if (parsed && typeof parsed === "object" && "tag" in parsed && "value" in parsed) {
+      // 过渡版包装自带归属标记：确认归属后再迁移/删除，避免清掉另一入口的草稿。
+      if (!tags.includes(parsed.tag)) return;
+      sessionStorage.removeItem(legacy);
+      let target = key, value = parsed.value;
+      if (parsed.tag !== credentialTag()) {
+        // 归属另一入口：直接迁入该入口的命名空间（同一目标用户），保留原标记。
+        target = key.replace(`memorybot.${entry}.`, `memorybot.${entry === "embedded" ? "standalone" : "embedded"}.`);
+        if (sessionStorage.getItem(target) !== null) return;
+        sessionStorage.setItem(target, JSON.stringify({tag: parsed.tag, value}));
+        return;
+      }
+      if (sessionStorage.getItem(target) !== null) return;
+      if (stringOnly && typeof value !== "string") return;
+      writeCache(target, value);
+      return;
+    }
+    // 裸字符串（旧版绑定/会话指针）为低风险提示性缓存，仍由当前入口认领；
+    // 裸对象（最早期注册草稿/目标选择）无法确认归属——保留旧键不迁移不删除，
+    // 由 configure 的在途注册续接兜底，避免误归属后重复创建身份。
+    if (!stringOnly) return;
+    if (typeof parsed !== "string") return;
     sessionStorage.removeItem(legacy);
     if (sessionStorage.getItem(key) !== null) return;
-    let value;
-    try { value = JSON.parse(raw); } catch { value = raw; }
-    // 命名空间引入前的过渡版本已使用 {tag, value} 包装旧键：标记与当前凭据
-    // 匹配则解包迁移其中的 value，不匹配视为其他凭据的失效数据；否则视为
-    // 更早的裸草稿格式原样迁移。直接二次包装会让读取方拿到双层结构。
-    if (value && typeof value === "object" && "tag" in value && "value" in value) {
-      if (value.tag !== credentialTag()) return;
-      value = value.value;
-    }
-    if (stringOnly && typeof value !== "string") return;
-    writeCache(key, value);
+    writeCache(key, parsed);
   }
   function headers(result) {
     if (target?.account_id) result.set("X-Bot-Account-ID", target.account_id);
@@ -269,12 +292,13 @@ window.createBotIdentity = function ({api, adminApi, state, $, el, button, optio
     identitySelect.setAttribute("aria-label", "memoryBot 专用身份"); identityLabel.append(identitySelect); identitySection.append(identityLabel);
     let registration;
     registration = readCache(storageKey("registration"));
+    const inFlight = () => bindings.find(item => item.state === "provisioning");
     const registrationPanel = el("details", null, "settings-create-agent");
-    registrationPanel.open = !bindings.length || Boolean(registration);
+    registrationPanel.open = !bindings.length || Boolean(registration) || Boolean(inFlight());
     registrationPanel.append(el("summary", "新建 Agent"));
     const nameLabel = el("label", "Agent 名称"), name = el("input");
     name.maxLength = 64; name.value = registration?.body.display_name || (target?.user_id ? `${target.user_id} 的记忆助手` : "记忆助手"); nameLabel.append(name);
-    const create = button(registration ? "继续注册" : "创建 Agent", "", undefined, "secondary");
+    const create = button(registration || inFlight() ? "继续注册" : "创建 Agent", "", undefined, "secondary");
     const provisioning = el("p", "", "settings-notice"); provisioning.setAttribute("role", "status"); provisioning.hidden = true;
     registrationPanel.append(nameLabel, create, provisioning); identitySection.append(registrationPanel);
     function fillBindings() {
@@ -375,10 +399,19 @@ window.createBotIdentity = function ({api, adminApi, state, $, el, button, optio
     }
     create.addEventListener("click", () => run(async () => {
       if (!target?.user_id) throw new Error("请先选择执行用户。");
-      registration ||= {key: requestId(), body: {mode: bindings.length ? "isolated" : "default", display_name: name.value.trim() || "记忆助手"}};
-      writeCache(storageKey("registration"), registration);
-      create.textContent = "继续注册"; provisioning.hidden = false; provisioning.textContent = "正在创建专用 Agent…";
-      let result = await api("/identities", {method: "POST", body: registration.body, key: registration.key});
+      // 草稿归属不明（裸格式无法确认属于哪个入口）时，若服务端已有落库的
+      // 在途注册，则续接既有绑定继续轮询，不再发起新建请求，避免重复创建身份。
+      const resuming = !registration && inFlight();
+      let result;
+      if (resuming) {
+        provisioning.hidden = false; provisioning.textContent = "正在继续未完成的注册…";
+        result = await api(`/identities/${encodeURIComponent(resuming.binding_id)}`);
+      } else {
+        registration ||= {key: requestId(), body: {mode: bindings.length ? "isolated" : "default", display_name: name.value.trim() || "记忆助手"}};
+        writeCache(storageKey("registration"), registration);
+        create.textContent = "继续注册"; provisioning.hidden = false; provisioning.textContent = "正在创建专用 Agent…";
+        result = await api("/identities", {method: "POST", body: registration.body, key: registration.key});
+      }
       const until = Date.now() + 30000;
       while (result.state === "provisioning" && Date.now() < until && pane.isConnected) {
         await new Promise(resolve => setTimeout(resolve, Math.min(2000, (result.retry_after_seconds || 2) * 1000)));
@@ -388,7 +421,7 @@ window.createBotIdentity = function ({api, adminApi, state, $, el, button, optio
       activeScope = cloneScope(result.default_scope); fillBindings(); renderKnowledgeBases(); await loadSources();
       provisioning.textContent = result.state === "ready" ? "已创建，请选择记忆来源和知识库。" : (result.blocking_reasons || []).map(item => item.message).join("；") || "注册进行中，可稍后继续。";
       if (result.state === "ready") { sessionStorage.removeItem(storageKey("registration")); registration = null; }
-      create.textContent = registration ? "继续注册" : "创建 Agent";
+      create.textContent = registration || inFlight() ? "继续注册" : "创建 Agent";
     }));
     identitySelect.addEventListener("change", () => {
       activeBinding = identitySelect.value;
