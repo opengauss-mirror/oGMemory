@@ -27,15 +27,21 @@ class BackupSet:
 
     The executor holds the maintenance execution lock across capture, import
     and any recovery. Opening the gate and choosing resource scopes are the
-    executor's responsibility.
+    executor's responsibility. On restart, the restore component factory
+    receives the registered manifest after its digest has been verified.
     """
 
     def __init__(self, gate, task, directory, components):
         self.gate, self.task = gate, task
         self.directory = Path(directory)
-        self.components = dict(components)
-        if not self.components or any(not name.isidentifier() for name in self.components):
+        self.components = components if callable(components) else self._named_components(components)
+
+    @staticmethod
+    def _named_components(components):
+        components = dict(components)
+        if not components or any(not name.isidentifier() for name in components):
             raise ValueError("named backup components are required")
+        return components
 
     def _require_drained_target(self, timeout):
         state = self.gate.status(self.task)
@@ -53,9 +59,12 @@ class BackupSet:
             raise PackageError("invalid backup manifest")
         items = manifest.get("components")
         if (manifest.get("task") != self.task or not isinstance(items, dict)
-                or items.keys() != self.components.keys()
                 or (manifest.get("generation") != generation
                     and not (allow_legacy and "generation" not in manifest))):
+            raise PackageError("backup does not match the maintenance task or recovery scope")
+        if callable(self.components):
+            self.components = self._named_components(self.components(items))
+        if items.keys() != self.components.keys():
             raise PackageError("backup does not match the maintenance task or recovery scope")
         for name, adapter in self.components.items():
             with _component_errors("validate", name):

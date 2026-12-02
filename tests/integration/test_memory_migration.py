@@ -1859,14 +1859,14 @@ def test_graph_rebuild_only_retains_unconfirmed_commits(tmp_path, monkeypatch, f
             assert migration.gate.outcome(task)["phase"] == "modifying"
             assert migration.gate.status(task)["phase"] == "drain"
             with pytest.raises(TimeoutError):
-                migration.recover(package, task=task)
+                migration.recover(task=task)
             with migration.gate._transaction() as db:
                 pending = db.execute("SELECT token,participant FROM operations").fetchall()
             assert [row["participant"] for row in pending] == ["executor:graph-failure:graph-sql"]
             # The injected commit really returned. Acknowledge this known test
             # write before asking the real recovery path to restore the backup.
             migration.gate.finish_operation(pending[0]["token"])
-            migration.recover(package, task=task)
+            migration.recover(task=task)
         assert migration.gate.outcome(task)["phase"] == "restored"
         assert migration.gate.status() is None
         with storage(target) as adapter:
@@ -2056,6 +2056,7 @@ def test_partial_import_restores_target(tmp_path, fault, monkeypatch):
             assert worker.exitcode is not None and worker.exitcode != 0
             jobs.recent()
             assert jobs.get(task)['phase'] == 'interrupted'
+            jobs.artifact(artifact).unlink()
             assert_business_closed()
             successor = spawned.Process(target=_run_crash_recovery_job,
                                         args=(cfg, 'recover', recovery, None, task, None, None))
@@ -2086,7 +2087,7 @@ def test_partial_import_restores_target(tmp_path, fault, monkeypatch):
         assert written.status_code == 200 and written.json["request_status"] == "SUCCEEDED", written.json
         new_rows = [record for record in rows() if record["category"] == "entity"]
         assert len(new_rows) == 1 and "blue folder" in new_rows[0]["content"].lower()
-        assert migration.recover(source, task=task)['phase'] == 'restored'
+        assert migration.recover(task=task)['phase'] == 'restored'
         assert new_rows[0] in rows()
     finally:
         release.set()

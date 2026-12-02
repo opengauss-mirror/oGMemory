@@ -96,14 +96,14 @@ def _sql_backup(connection_string, tables, lifetime, *, sequences=(), recovery_w
 
 
 def backup_components(cfg, incoming, adapter, indexes, lifetime, *, asset_root=None,
-                      recovery_write_scope=nullcontext, sql_recovery_write_scope=nullcontext):
+                      recovery_write_scope=nullcontext, sql_recovery_write_scope=nullcontext, agfs_roots=None):
     """Call only after all processes have acknowledged the maintenance drain."""
     result = {}
     if cfg.storage_backend == 'sql':
         result['content'] = _sql_backup(cfg.sql_connection_string, sql_business_tables, lifetime,
                                         recovery_write_scope=partial(sql_recovery_write_scope, 'content'))
     else:
-        roots = agfs_business_roots(adapter, incoming)
+        roots = agfs_business_roots(adapter, incoming) if agfs_roots is None else agfs_roots
         def identity():
             if cfg.agfs_transport == 'native':
                 return native_recovery_scope(adapter.prefix)

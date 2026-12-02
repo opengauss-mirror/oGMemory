@@ -102,7 +102,7 @@ def test_target_job_reconstructs_result_after_success_receipt_write_fails(queue,
     identity, original = str(uuid.uuid4()), str(uuid.uuid4())
     gate = queue.gate
 
-    def finish(source, *, task, **kwargs):
+    def finish(source=None, *, task, **kwargs):
         if kind == 'import':
             gate.enter(task, mode='import')
             gate.start_import(task, 'bound')

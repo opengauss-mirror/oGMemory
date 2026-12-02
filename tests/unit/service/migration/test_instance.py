@@ -140,6 +140,39 @@ def test_registered_instance_restores_after_verification_failure(instance, tmp_p
                for path in (migration.workspace / 'backups').glob('*/manifest.json'))
 
 
+def test_attachment_directory_sync_failure_rolls_back_import(instance, tmp_path, monkeypatch):
+    import hashlib
+
+    from tests.migration_support import write_described_package
+    from tests.unit.service.migration.test_engine import node
+
+    service, migration, client = instance
+    assets = tmp_path / 'assets'
+    assets.mkdir()
+    migration.asset_root = assets
+    blob = tmp_path / 'source-blob'
+    blob.write_bytes(b'durable attachment')
+    digest = hashlib.sha256(blob.read_bytes()).hexdigest()
+    uploaded = blob.rename(tmp_path / digest)
+    record = node()
+    record['metadata']['source_path'] = f'ogmem-blob://{digest}'
+    source = tmp_path / 'attached.tar.gz'
+    write_described_package(source, {'nodes': [record], 'archives': [], 'relations': []},
+                            source_backend='agfs', source_version='test', blobs=[uploaded])
+
+    def fail_sync(path):
+        assert (path / digest).read_bytes() == b'durable attachment'
+        raise OSError('attachment directory sync failed')
+
+    monkeypatch.setattr('service.migration.assets.sync_directory_and_parent', fail_sync)
+    with pytest.raises(OSError, match='attachment directory sync failed'):
+        migration.merge(source, task='attachment-sync')
+    assert migration.gate.outcome('attachment-sync')['phase'] == 'restored'
+    assert migration.gate.status() is None
+    assert list(assets.iterdir()) == []
+    assert list(AGFSStorage(service._cfg, client).records('nodes')) == []
+
+
 def test_interrupted_import_restores_on_explicit_recovery(instance, tmp_path, monkeypatch):
     service, migration, client = instance
     source = package(tmp_path)
@@ -151,7 +184,16 @@ def test_interrupted_import_restores_on_explicit_recovery(instance, tmp_path, mo
         migration.merge(source, task='interrupted')
     assert service._admission.store.outcome('interrupted')['phase'] == 'modifying'
     monkeypatch.setattr(Rebuilder, 'verify', original_verify)
-    assert migration.recover(source, task='interrupted')['phase'] == 'restored'
+    source.unlink()
+    manifest = next((migration.workspace / 'backups').glob('*/manifest.json'))
+    saved = manifest.read_bytes()
+    manifest.write_bytes(b'{}')
+    from service.migration.package import PackageError
+    with pytest.raises(PackageError, match='manifest checksum mismatch'):
+        migration.recover(task='interrupted')
+    assert migration.gate.status()['id'] == 'interrupted'
+    manifest.write_bytes(saved)
+    assert migration.recover(task='interrupted')['phase'] == 'restored'
     assert list(AGFSStorage(service._cfg, client).records('nodes')) == []
     assert service._get_shared_vector_index().count() == 0
 
@@ -241,9 +283,10 @@ def test_unfinished_close_blocks_refresh_across_recovery_controllers(instance, t
             with observer._admission.scope():
                 pytest.fail('business read admitted before release')
 
+        source.unlink()
         retry.timeout = 0.05
         with pytest.raises(TimeoutError, match='lexical has not finished closing'):
-            retry.recover(source, task=task)
+            retry.recover(task=task)
         assert retry.gate.status(task)['phase'] == 'drain'
         retry.timeout = 2
         wait_drained = retry.gate.wait_drained
@@ -252,7 +295,7 @@ def test_unfinished_close_blocks_refresh_across_recovery_controllers(instance, t
             return wait_drained(task_id, timeout)
         monkeypatch.setattr(retry.gate, 'wait_drained', wait)
         with ThreadPoolExecutor(max_workers=1) as worker:
-            recovery = worker.submit(retry.recover, source, task=task)
+            recovery = worker.submit(retry.recover, task=task)
             try:
                 assert waiting.wait(2)
                 assert retry.gate.status(task)['phase'] == 'drain'
@@ -266,7 +309,7 @@ def test_unfinished_close_blocks_refresh_across_recovery_controllers(instance, t
     finally:
         release.set()
         if retry.gate.status() is not None:
-            retry.recover(source, task=task)
+            retry.recover(task=task)
         close_service(observer)
 
 
@@ -301,7 +344,7 @@ def test_target_operations_reject_overlapping_attachment_scope(instance, tmp_pat
 
     source = tmp_path / 'unopened.tar.gz'
     for operation in (migration.preview, lambda path: migration.merge(path, task='import'),
-                      lambda path: migration.recover(path, task='import')):
+                      lambda path: migration.recover(task='import')):
         with pytest.raises(PackageError, match='attachment.*overlap'):
             operation(source)
     assert migration.gate.status() is None

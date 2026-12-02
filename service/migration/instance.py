@@ -1,4 +1,5 @@
 """Migration execution for services registered in the local instance gate."""
+import json
 from contextlib import ExitStack, contextmanager
 from functools import partial, wraps
 from pathlib import Path
@@ -9,7 +10,7 @@ from service.migration.bundle import backup_components, configuration_binding
 from service.migration.description import validate_instance_features
 from service.migration.engine import MigrationService
 from service.migration.maintenance import MaintenanceError
-from service.migration.package import PackageError, open_package, package_identity
+from service.migration.package import PackageError
 from service.migration.rebuild import Rebuilder
 from service.migration.recovery import RecoveryImport
 from service.migration.snapshot import SourceSnapshot
@@ -110,7 +111,7 @@ class InstanceMigration:
                 # client may remain open when business caches reopen.
                 resources.close()
 
-            def components(incoming):
+            def components(incoming, *, agfs_roots=None):
                 nonlocal adapter, indexes
                 if adapter is None:
                     resources.enter_context(adapter_factory(self.cfg))
@@ -127,7 +128,11 @@ class InstanceMigration:
 
                 return backup_components(self.cfg, incoming, adapter, indexes, resources,
                                          asset_root=self.asset_root, recovery_write_scope=agfs_restore,
-                                         sql_recovery_write_scope=sql_restore)
+                                         sql_recovery_write_scope=sql_restore, agfs_roots=agfs_roots)
+
+            def restore_components(saved):
+                roots = saved['content']['roots'] if self.cfg.storage_backend == 'agfs' else None
+                return components(None, agfs_roots=roots)
 
             @contextmanager
             def recovery_factory(request_identity, incoming):
@@ -135,7 +140,7 @@ class InstanceMigration:
                     self.gate, self.workspace / 'backups',
                     lambda: components(incoming),
                     quiesce=quiesce, refresh=refresh, request_identity=request_identity,
-                    resource_binding=binding,
+                    resource_binding=binding, restore_components=restore_components,
                 )
 
             engine = MigrationService(self.cfg, adapter_factory=adapter_factory, index_factory=index_factory,
@@ -148,11 +153,10 @@ class InstanceMigration:
                                 llm=self.service.get_llm(), progress=progress,
                                 expected_sha256=expected_sha256, timeout=self.timeout)
 
-    def recover(self, source, *, task, progress=lambda **kw: None):
-        from service.migration.engine import inventory
-
+    def recover(self, *, task, progress=lambda **kw: None):
         validate_instance_features(self.cfg)
-        with self._execution(task) as (_, factory), open_package(source) as package:
-            request = package_identity(package.manifest)
-            with inventory(package.root / 'incoming.sqlite', package.records) as incoming, factory(request, incoming) as recovery:
+        with self._execution(task) as (_, factory):
+            state = self.gate.outcome(task)
+            request = json.loads(state['binding'])[1] if state is not None else None
+            with factory(request, None) as recovery:
                 return recovery.recover(task, progress=progress, timeout=self.timeout)

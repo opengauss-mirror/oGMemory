@@ -241,20 +241,29 @@ def test_single_segment_resource_directory_is_rebuilt_on_child_insert(tmp_path):
         assert first['abstract'] in directory['overview'] and second['abstract'] in directory['overview']
 
 
-@pytest.mark.parametrize('nested', [False, True], ids=['bounded-leaves', 'nested-directory'])
-def test_migration_and_live_index_use_the_same_directory_children(tmp_path, nested):
+@pytest.mark.parametrize('case', ['bounded-leaves', 'nested-directory', 'empty-nested-summary'])
+def test_migration_and_live_index_use_the_same_directory_children(tmp_path, case):
     from core.models import OutboxEvent, RequestContext
     from index.directory_event_handler import DirectoryEventHandler
     from service.migration.merge import DirectorySources
 
     parent = node()
     parent.update(uri='ctx://acme/users/alice/memories/preferences/', category='preferences', content='')
-    if nested:
+    llm = None
+    if case != 'bounded-leaves':
         subdirectory = dict(parent)
         parent.update(uri='ctx://acme/users/alice/memories/', category='memories')
         leaf = {**node(), 'uri': subdirectory['uri'] + 'detail', 'abstract': 'Nested preference'}
         children = [subdirectory, leaf]
         expected_count, expected_categories = 1, ['directory']
+        if case == 'empty-nested-summary':
+            class EmptyChildSummary:
+                def complete_json(self, prompt, schema):
+                    assert subdirectory['uri'] in prompt
+                    return {'abstract': '', 'overview': 'Overview without abstract'}
+
+            llm = EmptyChildSummary()
+            expected_count, expected_categories = 0, []
     else:
         children = [{**node(), 'uri': parent['uri'] + f'item-{index:03}',
                      'abstract': '' if index == 0 else f'Preference {index}'} for index in range(52)]
@@ -262,7 +271,7 @@ def test_migration_and_live_index_use_the_same_directory_children(tmp_path, nest
         expected_count, expected_categories = 48, ['preference']
     stack, target, source = inventories(tmp_path, {}, {'nodes': [parent, *children]})
     with stack:
-        plan = MergePlan(tmp_path / 'plan.db', target, source, PolicyConflictResolver(target, llm=None))
+        plan = MergePlan(tmp_path / 'plan.db', target, source, PolicyConflictResolver(target, llm=llm))
         stack.callback(plan.close)
         directory = next(r for r in plan.changes('nodes') if r['uri'] == parent['uri'])
 
@@ -274,7 +283,7 @@ def test_migration_and_live_index_use_the_same_directory_children(tmp_path, nest
                 self.published = record
 
         live = LiveFS(plan.inventory)
-        handler = DirectoryEventHandler(live, None, None, None)
+        handler = DirectoryEventHandler(live, llm, None, None)
         event = OutboxEvent(event_id='directory-refresh', event_type='UPSERT_DIRECTORY',
                             uri=parent['uri'], payload={}, status='PENDING')
         result = handler.process_directory_event(event, RequestContext('acme', 'alice', '', 'test', 'test'))

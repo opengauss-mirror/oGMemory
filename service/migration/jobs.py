@@ -86,7 +86,6 @@ class InstanceJobs:
                 raise PackageError('only an import task can be recovered')
             recover_task = original['id']
             artifact = original['artifact_id']
-            source = self.artifact(artifact)
         previous = self._existing(identity, kind, artifact, recover_task, expected_sha256)
         if previous:
             if previous['status'] == 'running':
@@ -138,7 +137,7 @@ class InstanceJobs:
                 result = self.migration.merge(source, task=task, progress=progress,
                                               expected_sha256=job.get("expected_sha256"))
             else:
-                result = self.migration.recover(source, task=job['recover_task'], progress=progress)
+                result = self.migration.recover(task=job['recover_task'], progress=progress)
             if kind in {'import', 'recover'}:
                 result = target_job_result(result)
             job.update(status='succeeded', phase='complete', result=result)

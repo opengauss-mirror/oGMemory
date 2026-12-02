@@ -10,10 +10,11 @@ from service.migration.maintenance import MaintenanceError
 
 class RecoveryImport:
     def __init__(self, gate, workspace, components, *, quiesce, refresh,
-                 request_identity=None, resource_binding=None):
+                 request_identity=None, resource_binding=None, restore_components=None):
         self.gate = gate
         self.workspace = Path(workspace)
         self.components = components
+        self.restore_components = restore_components
         self.quiesce = quiesce
         self.request_identity = request_identity
         self.refresh = refresh
@@ -31,8 +32,11 @@ class RecoveryImport:
                 and all(key in old and old[key] == value for key, value in current.items()
                         if key != 'scope_version'))
 
-    def _point(self, task):
-        components = self.components() if callable(self.components) else self.components
+    def _point(self, task, *, restoring=False):
+        if restoring and self.restore_components is not None:
+            components = self.restore_components
+        else:
+            components = self.components() if callable(self.components) else self.components
         self.workspace.mkdir(mode=0o700, parents=True, exist_ok=True)
         root = self.workspace / hashlib.sha256(task.encode()).hexdigest()
         return BackupSet(self.gate, task, root, components)
@@ -114,7 +118,7 @@ class RecoveryImport:
                 raise MaintenanceError("target configuration or request differs")
             if state["phase"] == "modifying":
                 self._stopped()
-                return self._restore(task, self._point(task), progress, timeout)
+                return self._restore(task, self._point(task, restoring=True), progress, timeout)
             if state["phase"] == "planning":
                 self._stopped()
                 self.gate.set_outcome(task, "unchanged")

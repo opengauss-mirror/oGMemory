@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import copy
 import hashlib
+import os
 import re
 import shutil
 from pathlib import Path
 
+from service.migration.durability import sync_directory_and_parent
 from service.migration.package import PackageError, check_member_size
 
 MAX_ASSET_BYTES = 10 * 1024**3
@@ -127,12 +129,15 @@ class Assets:
             target = self.existing.get((digest, suffix)) or self.target(digest, suffix)
             target.parent.mkdir(parents=True, exist_ok=True)
             if not target.exists():
-                with target.open("xb") as out:
-                    try:
-                        with package.blob(digest).open("rb") as inp:
-                            shutil.copyfileobj(inp, out, length=1024 * 1024)
-                    except Exception:
-                        target.unlink(missing_ok=True)
-                        raise
+                out = target.open("xb")
+                try:
+                    with out, package.blob(digest).open("rb") as inp:
+                        shutil.copyfileobj(inp, out, length=1024 * 1024)
+                        out.flush()
+                        os.fsync(out.fileno())
+                    sync_directory_and_parent(target.parent)
+                except Exception:
+                    target.unlink(missing_ok=True)
+                    raise
             result["metadata"][field] = str(target)
         return result

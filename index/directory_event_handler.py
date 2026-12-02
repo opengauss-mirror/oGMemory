@@ -452,7 +452,7 @@ class DirectoryEventHandler:
                 abstract=summary.abstract,
                 category=dir_node.category,
                 is_directory=True,
-                has_abstract=True,
+                has_abstract=bool(summary.abstract),
                 source_refs=source_refs(dir_node),
             )
 
