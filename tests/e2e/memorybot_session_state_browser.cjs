@@ -6,7 +6,7 @@ const fs = require("node:fs/promises");
 const path = require("node:path");
 const puppeteer = require("puppeteer");
 
-for (const scenario of ["invalid-scope", "concurrent-reconnect", "stale-history", "template-error", "stale-pointer-tag", "sse-gap-replay", "connection-key-change", "legacy-session-key-change", "legacy-session-blocked", "reconnect-deleted", "reconnect-revoked", "reconnect-binding", "reconnect-files", "setup-provisioning", "setup-legacy-registration", "setup-legacy-registration-ledger-failure", "setup-legacy-registration-copy-failure", "setup-wrapped-registration", "setup-stale-copy", "setup-action-required"]) {
+for (const scenario of ["invalid-scope", "concurrent-reconnect", "stale-history", "template-error", "stale-pointer-tag", "sse-gap-replay", "selection-deferred-render", "connection-key-change", "legacy-session-key-change", "legacy-session-blocked", "reconnect-deleted", "reconnect-revoked", "reconnect-binding", "reconnect-files", "setup-provisioning", "setup-legacy-registration", "setup-legacy-registration-ledger-failure", "setup-legacy-registration-copy-failure", "setup-wrapped-registration", "setup-stale-copy", "setup-action-required"]) {
   test(`memoryBot session state ${scenario}`, {timeout: 30000}, async () => {
     const requests = [], errors = [];
     const reconnecting = ["concurrent-reconnect", "connection-key-change"].includes(scenario);
@@ -69,7 +69,7 @@ for (const scenario of ["invalid-scope", "concurrent-reconnect", "stale-history"
           }
           if (["/sessions/old", "/sessions/good"].includes(route)) {
             const id = route.split("/").at(-1);
-            if (scenario === "sse-gap-replay") {
+            if (["sse-gap-replay", "selection-deferred-render"].includes(scenario)) {
               // 在途任务触发 watchTask 的 SSE 消费路径。
               return json(200, {data: {session: session(id), next_cursor: null, messages: [{task_id: "t_run", session_id: id, kind: "chat", seq: 2,
                 state: "running", input: {text: "历史问题"}, memory_status: "unchanged", steps: []}]}});
@@ -87,6 +87,11 @@ for (const scenario of ["invalid-scope", "concurrent-reconnect", "stale-history"
             if (phase === "gap") {
               // 重放不含 answer.reset：回归增量被 awaitingReset 永久丢弃的问题。
               if (after < 4) res.write('id: t_run:4\nevent: answer.delta\ndata: {"event_seq":4,"payload":{"attempt":1,"text":"恢复后的增量正文"}}\n\n');
+              res.end(); return;
+            }
+            if (phase === "selected") {
+              // 划词保护回归：选区存在期间到达的增量不得打断选择。
+              if (after < 5) res.write('id: t_run:5\nevent: answer.delta\ndata: {"event_seq":5,"payload":{"attempt":1,"text":"选区期间到达的增量"}}\n\n');
               res.end(); return;
             }
             res.write('id: t_run:1\nevent: answer.reset\ndata: {"event_seq":1,"payload":{"attempt":1}}\n\n');
@@ -290,6 +295,31 @@ for (const scenario of ["invalid-scope", "concurrent-reconnect", "stale-history"
         phase = "gap";
         // 410 后 answer.reset 已被裁剪：重放增量仍须显示（回归 awaitingReset 永久丢正文）。
         await page.waitForFunction(() => document.querySelector("#conversation").textContent.includes("恢复后的增量正文"), {timeout: 20000});
+      } else if (scenario === "selection-deferred-render") {
+        await page.waitForFunction(() => !document.querySelector('[data-action="new-session"]').disabled);
+        await page.click('[data-action="open-session"][data-id="old"]');
+        await page.waitForFunction(() => document.querySelector("#conversation").textContent.includes("已接收部分正文"));
+        // 划词保护：选区内到达的增量不得打断选择（回归 selectionchange 无差别全量重渲染）。
+        await page.evaluate(() => {
+          const range = document.createRange();
+          range.selectNodeContents(document.querySelector("#conversation .answer-text"));
+          const selection = window.getSelection();
+          selection.removeAllRanges(); selection.addRange(range);
+        });
+        phase = "selected";
+        await page.waitForFunction(() => document.querySelector("#conversation .answer-text")?.dataset.deferredRender !== undefined);
+        assert.ok(!(await page.evaluate(() => document.querySelector("#conversation").textContent.includes("选区期间到达的增量"))));
+        // 取消选区后补渲一次（#page-title 每次全量渲染都会重设文本）；其后点击与打字不得再触发全局重渲染。
+        await page.evaluate(() => {
+          window.fullRenders = 0;
+          new MutationObserver(() => { window.fullRenders += 1; }).observe(document.querySelector("#page-title"), {childList: true});
+        });
+        await page.evaluate(() => window.getSelection().removeAllRanges());
+        await page.waitForFunction(() => document.querySelector("#conversation").textContent.includes("选区期间到达的增量"));
+        await page.click("#message");
+        await page.type("#message", "光标移动");
+        await new Promise(resolve => setTimeout(resolve, 400));
+        assert.equal(await page.evaluate(() => window.fullRenders), 1);
       } else if (reconnecting) {
         await page.waitForSelector('[data-action="reconnect"]'); phase = "checking";
         await page.click('[data-action="reconnect"]'); await started;
@@ -321,7 +351,7 @@ for (const scenario of ["invalid-scope", "concurrent-reconnect", "stale-history"
         assert.equal(observed.startDisabled, false);
         await page.click('[data-action="new-session"]');
       }
-      if (scenario !== "stale-history" && scenario !== "sse-gap-replay") {
+      if (scenario !== "stale-history" && scenario !== "sse-gap-replay" && scenario !== "selection-deferred-render") {
         await page.type("#message", "新会话整理进度");
         await page.waitForFunction(() => !document.querySelector("#send-button").disabled);
         await page.click("#send-button");

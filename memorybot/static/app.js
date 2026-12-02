@@ -92,7 +92,8 @@
   function renderMarkdown(node, text) {
     if (node.dataset.text === text) return;
     const selection = window.getSelection();
-    if (selection && !selection.isCollapsed && node.contains(selection.anchorNode)) return;
+    // 划词期间跳过渲染并落标记：选区取消后由 selectionchange 定向补渲。
+    if (selection && !selection.isCollapsed && node.contains(selection.anchorNode)) { node.dataset.deferredRender = ""; return; }
     node.dataset.text = text;
     if (!window.marked || !window.DOMPurify) { node.textContent = text; return; }
     const tokens = marked.lexer(text, {gfm: true, breaks: true});
@@ -660,6 +661,9 @@
   }
   function patchTaskNode(card, task) {
     const body = $(".answer-text", card), streaming = !terminal.has(task.state);
+    // 每轮 patch 重置划词延迟标记（结束态/思考态分支不经过 renderMarkdown）：
+    // 仅当本轮 renderMarkdown 又因选区跳过时重新置位，避免残留开关常开。
+    delete body.dataset.deferredRender;
     const draft = state.drafts.get(task.task_id);
     const text = streaming && draft?.attempt !== undefined ? draft.text : task.result?.text || draft?.text || "";
     body.setAttribute("aria-label", streaming ? "正在回复" : "回复内容");
@@ -849,7 +853,11 @@
       pendingReplyRenders.clear(); fullConversationRender = false;
     });
   }
-  document.addEventListener("selectionchange", () => { if (window.getSelection()?.isCollapsed) scheduleRender(); });
+  // 仅在存在因保护划词而跳过的渲染时补渲：每次点击与在输入框内移动光标都会触发
+  // isCollapsed 的 selectionchange，无差别全量重渲染代价过高。
+  document.addEventListener("selectionchange", () => {
+    if (window.getSelection()?.isCollapsed && document.querySelector("[data-deferred-render]")) scheduleRender();
+  });
   function renderConversation() {
     const tasks = [...state.tasks.values()].filter(task => task.kind === "chat" && task.session_id === state.session?.session_id).sort((a, b) => a.seq - b.seq);
     if (state.pendingSend) tasks.push(state.pendingSend);
