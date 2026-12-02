@@ -443,6 +443,8 @@
   // identity 迁移按凭据归属处置，不在凭据更换时删除。
   function clearBotStorage() {
     for (const name of Object.keys(sessionStorage)) {
+      // 已处理的旧键可能仍供嵌入入口迁移，换 Key 后也不能重新导入本入口。
+      if (name === "memorybot.standalone.migratedLegacy") continue;
       if (name === "memorybot.apiKey" || /^memorybot\.standalone\./.test(name)) sessionStorage.removeItem(name);
     }
   }

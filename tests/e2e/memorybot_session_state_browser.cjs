@@ -6,7 +6,7 @@ const fs = require("node:fs/promises");
 const path = require("node:path");
 const puppeteer = require("puppeteer");
 
-for (const scenario of ["invalid-scope", "concurrent-reconnect", "stale-history", "template-error", "stale-pointer-tag", "connection-key-change", "reconnect-deleted", "reconnect-revoked", "reconnect-binding", "reconnect-files", "setup-provisioning", "setup-legacy-registration", "setup-wrapped-registration", "setup-action-required"]) {
+for (const scenario of ["invalid-scope", "concurrent-reconnect", "stale-history", "template-error", "stale-pointer-tag", "connection-key-change", "legacy-session-key-change", "reconnect-deleted", "reconnect-revoked", "reconnect-binding", "reconnect-files", "setup-provisioning", "setup-legacy-registration", "setup-wrapped-registration", "setup-action-required"]) {
   test(`memoryBot session state ${scenario}`, {timeout: 30000}, async () => {
     const requests = [], errors = [];
     const reconnecting = ["concurrent-reconnect", "connection-key-change"].includes(scenario);
@@ -101,6 +101,7 @@ for (const scenario of ["invalid-scope", "concurrent-reconnect", "stale-history"
         if (kind === "setup-wrapped-registration") sessionStorage.setItem("memorybot.registration.acme/alice", JSON.stringify({tag: "ab0aeedd", value: {key: "registration-request", body: {mode: "default", display_name: "记忆助手"}}}));
         if (["invalid-scope", "stale-history", "template-error"].includes(kind) || kind.startsWith("reconnect-")) sessionStorage.setItem("memorybot.standalone.session.acme/alice", JSON.stringify({tag: "ab0aeedd", value: "old"}));
         if (kind === "stale-pointer-tag") sessionStorage.setItem("memorybot.standalone.session.acme/alice", JSON.stringify({tag: "f3185a40", value: "old"}));
+        if (kind === "legacy-session-key-change") sessionStorage.setItem("memorybot.session.acme/alice", "old");
       }, scenario);
       await page.goto(`http://127.0.0.1:${server.address().port}/bot`);
       const observe = () => page.evaluate(() => ({title: document.querySelector("#page-title").textContent,
@@ -150,6 +151,19 @@ for (const scenario of ["invalid-scope", "concurrent-reconnect", "stale-history"
             assert.equal(requests.filter(row => row.method === "POST" && row.path.endsWith("/identities")).length, 1);
           }
         }
+      } else if (scenario === "legacy-session-key-change") {
+        await page.waitForFunction(() => document.querySelector("#page-title").textContent === "旧会话" && !document.querySelector('[data-action="new-session"]').disabled);
+        await page.click('[data-action="new-session"]');
+        assert.equal((await observe()).pointer, null);
+        const start = requests.length;
+        await page.click('[data-action="connect"]');
+        await page.waitForSelector("#dialog[open] form");
+        await page.locator('#dialog input[name="api_key"]').fill("new-key");
+        await page.click('#dialog form button[type="submit"]');
+        await page.waitForFunction(() => sessionStorage.getItem("memorybot.apiKey") === "new-key" &&
+          !document.querySelector('[data-action="new-session"]').disabled);
+        assert.equal((await observe()).pointer, null);
+        assert.equal(requests.slice(start).some(row => row.path === "/api/v1/bot/sessions/old"), false);
       } else if (scenario.startsWith("reconnect-")) {
         await page.waitForFunction(() => document.querySelector("#page-title").textContent === "旧会话" && !document.querySelector('[data-action="new-session"]').disabled);
         if (scenario === "reconnect-files") await page.click('[data-page="files"]');

@@ -139,6 +139,7 @@ function setApiKey(value) {
     // 旧版键归属不明（可能是独立入口仍可恢复的注册草稿），一律保留，由
     // identity 的升级迁移按凭据归属处置；独立入口分区与凭据也不受影响。
     for (const name of Object.keys(sessionStorage)) {
+      if (name === 'memorybot.embedded.migratedLegacy') continue;
       if (/^memorybot\.embedded\./.test(name)) sessionStorage.removeItem(name);
     }
     if (elements.botFrame.hasAttribute('src')) elements.botFrame.src = '/bot?embedded=1';
