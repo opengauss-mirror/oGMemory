@@ -916,7 +916,8 @@
     if (type === "answer.reset") state.drafts.set(taskId, {attempt: payload.attempt, text: ""});
     if (type === "answer.delta") {
       let draft = state.drafts.get(taskId);
-      if (draft?.awaitingReset) return event;
+      // 410 重放场景（见 watchTask）：草稿已丢弃，首个增量直接作为新基线，
+      // 不依赖可能已被事件窗口裁剪的 answer.reset，正文从下限继续流式显示。
       if (!draft || draft.attempt < payload.attempt) draft = {attempt: payload.attempt, text: ""};
       if (draft.attempt === payload.attempt) draft.text += payload.text || "";
       state.drafts.set(taskId, draft);
@@ -947,7 +948,9 @@
           if (after) auth.set("Last-Event-ID", `${task.task_id}:${after}`);
           const response = await fetch(`${API}/tasks/${id(task.task_id)}/events?after=${after}`, {headers: auth, signal: controller.signal, credentials: "same-origin"});
           if (response.status === 410) {
-            state.drafts.set(task.task_id, {awaitingReset: true, text: ""});
+            // 事件窗口已裁剪：本地草稿与重放无法衔接（中间段缺失），丢弃后以
+            // 重放的首个增量为新基线；若 reset 已被裁剪也不会永久丢正文。
+            state.drafts.delete(task.task_id);
             const snapshot = await getTask(task.task_id);
             if (settled(snapshot) || snapshot.state === "waiting_confirmation") return;
             after = terminal.has(snapshot.state) ? snapshot.last_event_seq : snapshot.event_floor_seq - 1;
@@ -971,8 +974,11 @@
                 if (seq && seq <= after) continue;
                 const event = await handleEvent(task.task_id, block);
                 if (event) { after = event.event_seq; backoff = 1000; }
-                if (state.tasks.get(task.task_id)?.state === "waiting_confirmation") return;
-                if (event && settled(state.tasks.get(task.task_id))) return;
+                const current = state.tasks.get(task.task_id);
+                // 切换会话/清理工作区会移除任务并与在途事件竞态：目标不在即终止本流。
+                if (!current) return;
+                if (current.state === "waiting_confirmation") return;
+                if (event && settled(current)) return;
               }
             }
           } finally { await reader.cancel().catch(() => {}); }
