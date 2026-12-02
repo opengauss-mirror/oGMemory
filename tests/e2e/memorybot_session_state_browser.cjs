@@ -6,7 +6,7 @@ const fs = require("node:fs/promises");
 const path = require("node:path");
 const puppeteer = require("puppeteer");
 
-for (const scenario of ["invalid-scope", "concurrent-reconnect", "stale-history", "template-error", "stale-pointer-tag", "connection-key-change", "legacy-session-key-change", "reconnect-deleted", "reconnect-revoked", "reconnect-binding", "reconnect-files", "setup-provisioning", "setup-legacy-registration", "setup-wrapped-registration", "setup-action-required"]) {
+for (const scenario of ["invalid-scope", "concurrent-reconnect", "stale-history", "template-error", "stale-pointer-tag", "connection-key-change", "legacy-session-key-change", "legacy-session-blocked", "reconnect-deleted", "reconnect-revoked", "reconnect-binding", "reconnect-files", "setup-provisioning", "setup-legacy-registration", "setup-wrapped-registration", "setup-action-required"]) {
   test(`memoryBot session state ${scenario}`, {timeout: 30000}, async () => {
     const requests = [], errors = [];
     const reconnecting = ["concurrent-reconnect", "connection-key-change"].includes(scenario);
@@ -164,6 +164,21 @@ for (const scenario of ["invalid-scope", "concurrent-reconnect", "stale-history"
           !document.querySelector('[data-action="new-session"]').disabled);
         assert.equal((await observe()).pointer, null);
         assert.equal(requests.slice(start).some(row => row.path === "/api/v1/bot/sessions/old"), false);
+      } else if (scenario === "legacy-session-blocked") {
+        await page.waitForFunction(() => !document.querySelector('[data-action="new-session"]').disabled);
+        // 升级残留出现在首次迁移之后：换 Key 事件把裸会话指针记入黑名单，
+        // 新凭据下的迁移不得再认领并自动打开旧会话（注册草稿不受黑名单影响）。
+        await page.evaluate(() => sessionStorage.setItem("memorybot.session.acme/alice", "old"));
+        await page.click('[data-action="connect"]'); await page.waitForSelector("#dialog[open] form");
+        await page.locator('#dialog input[name="api_key"]').fill("new-key");
+        await page.click('#dialog form button[type="submit"]');
+        await page.waitForFunction(() => sessionStorage.getItem("memorybot.apiKey") === "new-key" && !document.querySelector('[data-action="new-session"]').disabled);
+        const observed = await observe(); console.log(JSON.stringify({scenario, requests, ...observed}));
+        assert.equal(observed.title, "新会话");
+        assert.ok(!requests.some(row => row.path === "/api/v1/bot/sessions/old"));
+        const blocked = await page.evaluate(() => JSON.parse(sessionStorage.getItem("memorybot.standalone.blockedLegacy") || "[]"));
+        assert.ok(blocked.includes("memorybot.session.acme/alice"));
+        assert.equal((await observe()).pointer, null);
       } else if (scenario.startsWith("reconnect-")) {
         await page.waitForFunction(() => document.querySelector("#page-title").textContent === "旧会话" && !document.querySelector('[data-action="new-session"]').disabled);
         if (scenario === "reconnect-files") await page.click('[data-page="files"]');

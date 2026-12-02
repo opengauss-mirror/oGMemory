@@ -48,6 +48,22 @@ window.createBotIdentity = function ({api, adminApi, state, $, el, button, optio
     ledger.add(legacy);
     sessionStorage.setItem(migratedLedgerKey(), JSON.stringify([...ledger]));
   }
+  // 换 Key 黑名单（按入口命名空间隔离）：裸会话指针与凭据语义绑定（换 Key
+  // 后不应恢复旧会话），凭据更换事件把当时的裸会话键记入此处，迁移跳过
+  // 认领；注册草稿幂等键可安全重放，不受黑名单影响。
+  const blockedLegacyKey = () => `memorybot.${entry}.blockedLegacy`;
+  function blockedLegacy() {
+    try {
+      const list = JSON.parse(sessionStorage.getItem(blockedLegacyKey()) || "[]");
+      return new Set(Array.isArray(list) ? list : []);
+    } catch { return new Set(); }
+  }
+  function blockLegacySession(keys) {
+    if (!keys.length) return;
+    const blocked = blockedLegacy();
+    for (const name of keys) blocked.add(name);
+    sessionStorage.setItem(blockedLegacyKey(), JSON.stringify([...blocked]));
+  }
   function writeCache(fullKey, value) { sessionStorage.setItem(fullKey, JSON.stringify({tag: credentialTag(), value})); }
   function readCache(fullKey) {
     try {
@@ -72,6 +88,8 @@ window.createBotIdentity = function ({api, adminApi, state, $, el, button, optio
   function migrateLegacyKey(key, legacy, stringOnly) {
     // 本入口已迁移过该旧键：跳过，避免入口自身清理后被再次导入。
     if (migratedLedger().has(legacy)) return;
+    // 换 Key 后记录的遗留会话键：新凭据下不得恢复旧会话，跳过认领并终止复查。
+    if (blockedLegacy().has(legacy)) { rememberMigrated(legacy); return; }
     const raw = sessionStorage.getItem(legacy);
     if (raw === null) return;
     let parsed;

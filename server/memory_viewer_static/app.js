@@ -138,9 +138,20 @@ function setApiKey(value) {
     // 宿主只清理嵌入入口自己的身份分区（memorybot.embedded.*）。无命名空间的
     // 旧版键归属不明（可能是独立入口仍可恢复的注册草稿），一律保留，由
     // identity 的升级迁移按凭据归属处置；独立入口分区与凭据也不受影响。
+    // 其中裸会话指针与凭据语义绑定，记入黑名单供迁移跳过认领
+    // （换 Key 后不应恢复旧会话）。
+    const blockedSession = [];
     for (const name of Object.keys(sessionStorage)) {
       if (name === 'memorybot.embedded.migratedLegacy') continue;
       if (/^memorybot\.embedded\./.test(name)) sessionStorage.removeItem(name);
+      else if (/^memorybot\.session\./.test(name)) blockedSession.push(name);
+    }
+    if (blockedSession.length) {
+      const blockedKey = 'memorybot.embedded.blockedLegacy';
+      let known;
+      try { known = JSON.parse(sessionStorage.getItem(blockedKey) || '[]'); } catch { known = []; }
+      if (!Array.isArray(known)) known = [];
+      sessionStorage.setItem(blockedKey, JSON.stringify([...new Set([...known, ...blockedSession])]));
     }
     if (elements.botFrame.hasAttribute('src')) elements.botFrame.src = '/bot?embedded=1';
   }
