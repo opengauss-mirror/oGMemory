@@ -131,6 +131,8 @@ cache:
 
 ### Decision Model (`decision`)
 
+Extraction tool selection requires valid `decision` configuration and explicit `memory.extraction.decision_tool_selection_enabled` (`OGMEM_EXTRACTION_DECISION_TOOL_SELECTION_ENABLED`, default `false`), independently of retrieval reranking. See [data sent to the provider](integrations/backends/decision-models.md#extraction-modes).
+
 `decision` is explicitly opt-in and independent of `llm` (setting the env var alone does not activate it). Supports Jev-compatible endpoints (TypeSafe, Vercel AI Gateway, or self-hosted Laya). See the [Jev-Compatible Decision Model Reference](integrations/backends/decision-models.md) for full protocol, reranking, and Lazy controller details.
 
 | YAML Path | Environment Variable | Default | Description |
@@ -385,7 +387,7 @@ retrieval:
 **Extraction mode summary:**
 - **`fast` (default)**: One LLM call per batch produces new cards, updates to read cards, and a session summary; server validates operations and existing versions and builds archive summaries locally. Raise `llm.max_tokens` from `4096` to `8192` if long batches truncate.
 - **`eager`**: Prefetches relevant memories before single- or dual-pass extraction; supports directory summaries and two-stage node processing.
-- **`lazy`**: Runs a bounded ReAct loop to read existing memories on demand; automatically uses the JEV controller when `decision` is configured.
+- **`lazy`**: Reads memories in a bounded native LLM ReAct loop; explicitly enabling extraction tool selection uses JEV to select tools before the loop.
 
 ### Tool-Result Externalization & Cache Delay (`tool_result_externalization` / `tool_result_optimization`)
 

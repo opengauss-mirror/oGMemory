@@ -110,3 +110,7 @@ def correlate_extraction_calls(invoke):
 def record_assembly_event(*, selection=None, decision=None, attempt=None):
     """Capture bounded assembly metadata, separate from physical model usage."""
     _emit('assembly', **_copy_content(selection=selection, decision=decision, attempt=attempt))
+
+
+def record_decision_result(*, scores, seconds):
+    _emit('decision', scores=dict(scores), seconds=seconds)

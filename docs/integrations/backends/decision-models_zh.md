@@ -57,7 +57,11 @@ retrieval:
 
 ## 抽取模式
 
-Lazy 抽取使用原生 LLM ReAct 控制器。配置 `decision` 不会切换抽取控制器，也不会增加 JEV 覆盖率检查；该配置仍可用于可选检索重排。原 `memory.extraction.read_probability_threshold` 配置已不再使用，可以删除。
+Eager 和 Lazy 的 JEV 前置选型需有效 `decision` 并显式设置 `memory.extraction.decision_tool_selection_enabled: true`（或 `OGMEM_EXTRACTION_DECISION_TOOL_SELECTION_ENABLED=true`），默认 `false`。迁移时，已有 `decision` 或仅检索重排部署保持原生抽取，不发送抽取上下文；需要选型的部署须显式开启，独立于 `retrieval.decision_rerank_enabled`。Fast、deterministic 和图激活路径不受影响。
+
+选型请求向配置的决策端点发送格式化对话原文（使用邻近上下文时包含该上下文，部分 profile 抽取场景包含当前输入批次）、当前用户 ID、工具使用统计，以及工具名称、描述和类型规则。请将 `decision` 指向获准处理这些数据的端点。
+
+原 `memory.extraction.read_probability_threshold` 配置已不再使用，可以删除。
 
 ## 相关文档
 

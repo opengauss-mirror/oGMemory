@@ -57,7 +57,11 @@ retrieval:
 
 ## Extraction Modes
 
-Lazy extraction uses the native LLM ReAct controller. Configuring `decision` does not change extraction control or add a JEV coverage check; it remains available for optional retrieval reranking. The former `memory.extraction.read_probability_threshold` setting is no longer used and can be removed.
+JEV tool selection on Eager and Lazy requires valid `decision` configuration and explicit `memory.extraction.decision_tool_selection_enabled: true` (or `OGMEM_EXTRACTION_DECISION_TOOL_SELECTION_ENABLED=true`), default `false`. On migration, existing decision or retrieval-only deployments retain native extraction without sending extraction context; deployments needing selection must explicitly enable it, independently of `retrieval.decision_rerank_enabled`. Fast, deterministic and graph-activation paths remain unchanged.
+
+Tool selection sends formatted conversation source text (including nearby context when used, or the current input batch for some profile extraction), the current user ID, tool usage statistics, and tool names, descriptions and type rules to the configured `decision` endpoint. Use an endpoint authorized to process these data.
+
+The former `memory.extraction.read_probability_threshold` setting is unused and can be removed.
 
 ## Related Documentation
 
