@@ -36,7 +36,14 @@ for (const role of ["MEMBER", "ADMIN", "ROOT"]) test(`memoryBot ${role} dedicate
         if (after === "p3") { await new Promise(resolve => setTimeout(resolve, 800)); return json({accounts: [{account_id: "gamma"}], next_after: null}); }
         return json({accounts: [{account_id: "acme"}], next_after: "p2"});
       }
-      if (url.pathname === "/api/v1/admin/accounts/acme/users") return json({users: [{user_id: "alice"}], next_after: null});
+      if (url.pathname === "/api/v1/admin/accounts/acme/users") {
+        if (url.searchParams.get("after") === "acme-p2") {
+          await new Promise(resolve => setTimeout(resolve, 800));
+          res.writeHead(503, {"Content-Type": "application/json"});
+          res.end(JSON.stringify({error: {message: "用户分页暂时不可用"}})); return;
+        }
+        return json({users: [{user_id: "alice"}], next_after: "acme-p2"});
+      }
       // 延迟返回：覆盖"用户查询在途期间再切租户，旧响应不得写入新租户列表"。
       if (url.pathname === "/api/v1/admin/accounts/beta/users") { await new Promise(resolve => setTimeout(resolve, 800)); return json({users: [{user_id: "bob"}], next_after: null}); }
       let raw = ""; for await (const chunk of req) raw += chunk;
@@ -232,9 +239,28 @@ for (const role of ["MEMBER", "ADMIN", "ROOT"]) test(`memoryBot ${role} dedicate
       }));
       assert.equal(afterRace.tenantValue, "acme");
       assert.deepEqual(afterRace.userOptions, ["", "alice"]);
-      // 回到 beta 完成后续"在途取消"场景。
+      // 旧租户的用户分页失败也必须重新加载当前租户，且切换时立即清除旧选择。
+      await page.select('[aria-label="执行用户"]', "alice");
+      const oldPage = url => {
+        const parsed = new URL(url);
+        return parsed.pathname.endsWith("/acme/users") && parsed.searchParams.get("after") === "acme-p2";
+      };
+      const pageRequested = page.waitForRequest(request => oldPage(request.url()));
+      const pageFailed = page.waitForResponse(response => oldPage(response.url()) && response.status() === 503);
+      await clickText("加载更多用户");
+      await pageRequested;
       await page.select('[aria-label="执行租户"]', "beta");
+      const cleared = await page.evaluate(() => ({
+        userOptions: [...document.querySelector('[aria-label="执行用户"]').options].map(option => option.value),
+        applyDisabled: [...document.querySelectorAll("#dialog button")].find(button => button.textContent === "使用所选用户").disabled,
+        paginationHidden: [...document.querySelectorAll("#dialog button")].find(button => button.textContent === "加载更多用户").hidden,
+      }));
+      await pageFailed;
+      assert.deepEqual(cleared, {userOptions: [""], applyDisabled: true, paginationHidden: true});
       await page.waitForFunction(() => [...document.querySelector('[aria-label="执行用户"]').options].some(option => option.value === "bob"), {timeout: 8000});
+      await page.waitForFunction(() => !document.querySelector("#dialog .identity-config").hasAttribute("aria-busy"));
+      assert.deepEqual(await page.$eval('[aria-label="执行用户"]', node => [...node.options].map(option => option.value)), ["", "bob"]);
+      assert.equal(await page.evaluate(() => [...document.querySelectorAll("#dialog button")].find(button => button.textContent === "使用所选用户").disabled), true);
       // 在途 selectTarget（loadBindings 拉取 /identities）期间取消：finish 已关闭
       // 弹窗，回调完成后不得再 configure 重开。
       await page.select('[aria-label="执行用户"]', "bob");

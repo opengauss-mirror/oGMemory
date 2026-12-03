@@ -275,6 +275,7 @@ window.createBotIdentity = function ({api, adminApi, state, $, el, button, optio
     const pane = el("div", null, "identity-config");
     const feedback = el("p", "", "form-error"); feedback.setAttribute("role", "alert"); feedback.hidden = true;
     let dialogVersion = 0, pending = false, activeScope = cloneScope(scope()), activeBinding = selected;
+    let refreshChangedAccount, updateTargetActions;
     const catalogContext = () => {
       const active = bindings.find(item => item.binding_id === activeBinding);
       return {session: null, bindingId: active?.state === "ready" ? active.binding_id : null};
@@ -287,7 +288,12 @@ window.createBotIdentity = function ({api, adminApi, state, $, el, button, optio
       // 接口慢时用户仍可退出或查看其他页签。
       for (const control of pane.querySelectorAll("button:not([data-keep-enabled])")) control.disabled = true;
       try { await callback(); } catch (failure) { showError(failure); }
-      finally { pending = false; pane.removeAttribute("aria-busy"); for (const control of pane.querySelectorAll("button")) control.disabled = false; }
+      finally {
+        try { await refreshChangedAccount?.(); } catch (failure) { showError(failure); }
+        pending = false; pane.removeAttribute("aria-busy");
+        for (const control of pane.querySelectorAll("button")) control.disabled = false;
+        updateTargetActions?.();
+      }
     };
     const tabs = el("div", null, "settings-tabs"), tabPanels = [];
     tabs.setAttribute("role", "tablist"); tabs.setAttribute("aria-label", "设置分类"); pane.append(tabs);
@@ -322,23 +328,37 @@ window.createBotIdentity = function ({api, adminApi, state, $, el, button, optio
       accountsMore.hidden = usersMore.hidden = true;
       const applyTarget = button("使用所选用户", "", undefined, "secondary");
       targets.append(accountLabel, userLabel, accountsMore, usersMore, applyTarget); identitySection.append(targets);
-      let accountAfter, userAfter, userRequest = 0, usersForAccount = "";
+      let accountAfter, userAfter, accountChanged = false, usersForAccount = "";
+      const validTarget = () => Boolean(account.value && account.value === usersForAccount && user.value);
+      updateTargetActions = () => { applyTarget.disabled = pending || !validTarget(); };
+      function clearUsers() {
+        usersForAccount = "";
+        userAfter = null; usersMore.hidden = true;
+        user.replaceChildren(); option(user, "", "选择执行用户");
+        updateTargetActions();
+      }
       async function loadUsers(more = false) {
-        const request = ++userRequest;
-        // 捕获请求发起时的租户：翻页期间的租户切换可能被 pending 守卫丢弃，
-        // 旧响应返回时需核对当前选择再落账。
+        accountChanged = false;
         const requestedAccount = account.value;
-        if (!more) { user.replaceChildren(); option(user, "", "选择执行用户"); }
+        if (!more) clearUsers();
         if (!requestedAccount) return;
-        const result = await adminApi(`/accounts/${encodeURIComponent(requestedAccount)}/users` + query({limit: 30, after: more ? userAfter : null}));
-        if (request !== userRequest || !pane.isConnected) return;
-        // 响应返回时租户已被切换：丢弃旧结果，按当前租户重新加载，保持租户与
-        // 用户列表一致（归属标记只记录响应实际对应的租户）。
-        if (account.value !== requestedAccount) return loadUsers();
+        const stale = () => finished || !pane.isConnected || accountChanged || account.value !== requestedAccount;
+        let result;
+        try {
+          result = await adminApi(`/accounts/${encodeURIComponent(requestedAccount)}/users` + query({limit: 30, after: more ? userAfter : null}));
+        } catch (failure) {
+          if (stale()) return;
+          throw failure;
+        }
+        if (stale()) return;
         for (const item of result.users || []) option(user, item.user_id, item.display_name ? `${item.display_name} · ${item.user_id}` : item.user_id, item.user_id === target?.user_id);
         userAfter = result.next_after; usersMore.hidden = !userAfter;
         usersForAccount = requestedAccount;
       }
+      // 当前操作收尾前补做忙碌期间的租户切换，旧请求成功或失败都走同一路径。
+      refreshChangedAccount = async () => {
+        while (accountChanged && !finished && pane.isConnected) await loadUsers();
+      };
       async function loadAccounts(more = false) {
         const before = account.value;
         const result = await adminApi("/accounts" + query({limit: 30, after: more ? accountAfter : null}));
@@ -352,10 +372,16 @@ window.createBotIdentity = function ({api, adminApi, state, $, el, button, optio
       option(account, "", "选择租户");
       if (String(actor.role).toUpperCase() === "ROOT") accountsMore.addEventListener("click", () => run(() => loadAccounts(true)));
       else { option(account, actor.account_id || target?.account_id, actor.account_id || target?.account_id, true); account.disabled = true; }
-      account.addEventListener("change", () => run(() => loadUsers()));
+      account.addEventListener("change", () => {
+        accountChanged = true;
+        clearUsers();
+        run(() => loadUsers());
+      });
+      user.addEventListener("change", updateTargetActions);
+      updateTargetActions();
       usersMore.addEventListener("click", () => run(() => loadUsers(true)));
       applyTarget.addEventListener("click", () => run(async () => {
-        if (!account.value || !user.value) throw new Error("请选择租户和执行用户。");
+        if (!validTarget()) throw new Error("请选择当前租户的执行用户。");
         await selectTarget({account_id: account.value, user_id: user.value});
         // 加载期间取消已经 finish() 关闭：在途的 selectTarget 完成后不得再执行
         // configure 重开设置（嵌套场景还会覆盖 onClose 刚恢复的计划表单）。
