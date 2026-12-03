@@ -819,7 +819,7 @@
     $("#welcome .suggestions").hidden = Boolean(state.connectionError);
     $("#stop-button").hidden = !active; $("#stop-button").disabled = Boolean(active?.cancel_requested);
     $("#send-button").hidden = Boolean(active);
-    $("#send-button").disabled = state.sending || !identity.ready() || state.templateUnavailable || !($("#message").value.trim() || state.attachments.size || $("#chat-template").value);
+    $("#send-button").disabled = state.sending || !identity.canSubmit() || state.templateUnavailable || !($("#message").value.trim() || state.attachments.size || $("#chat-template").value);
     identity.render();
     if (active) $("#composer-reason").hidden = true;
     else if (state.templateUnavailable) {
@@ -1469,17 +1469,24 @@
     if (state.sending || activeTask()) return;
     if (!state.key) { connectDialog(); return; }
     if (state.connectionError) { report(state.connectionError); return; }
-    if (!identity.ready() || state.templateUnavailable) { report(new Error(state.templateUnavailable ? "请选择可用模板。" : identity.reason())); return; }
+    if (!identity.canSubmit() || state.templateUnavailable) { report(new Error(state.templateUnavailable ? "请选择可用模板。" : identity.reason())); return; }
     const submittedText = $("#message").value;
     const submittedAttachments = new Map(state.attachments);
     const input = {text: submittedText.trim(), file_ids: [...submittedAttachments.keys()], template_id: $("#chat-template").value || null, output_format: $("#chat-format").value};
     if (!input.text && !input.file_ids.length && !input.template_id) return;
     const version = state.workspaceVersion;
     state.sending = true; state.followBottom = true;
-    await identity.refresh();
-    if (!identity.ready()) { state.sending = false; updateComposer(); report(new Error(identity.reason())); return; }
-    state.pendingSend = {task_id: "pending", state: "queued", kind: "chat", input, created_at: new Date().toISOString()}; renderConversation();
+    updateComposer();
     try {
+      const previewApplied = await identity.refresh();
+      if (version !== state.workspaceVersion) return;
+      if (!previewApplied) throw new Error("消息或会话已更改，请重新发送。");
+      if (!identity.ready()) {
+        state.sending = false;
+        throw new Error(identity.reason());
+      }
+      state.pendingSend = {task_id: "pending", state: "queued", kind: "chat", input, created_at: new Date().toISOString()};
+      renderConversation();
       if (!state.session) {
         const title = state.draftTitle || (input.text || "资料处理").slice(0, 32);
         const body = {title, scope: state.draftScope || defaultScope(), binding_id: identity.selected()};
@@ -1623,7 +1630,7 @@
   $("#chat-template").addEventListener("change", () => {
     state.templateUnavailable = false; populateFormats($("#chat-format"), $("#chat-template").value); updateTemplateDescription(); identity.queue();
   });
-  $("#message").addEventListener("input", () => { resizeComposer(); identity.queue(); });
+  $("#message").addEventListener("input", () => { identity.queue(); resizeComposer(); });
   $("#chat-format").addEventListener("change", () => identity.queue());
   $("#chat-scroll").addEventListener("scroll", () => { state.followBottom = nearBottom(); $("#jump-latest").hidden = state.followBottom; }, {passive: true});
   let searchTimer;

@@ -215,6 +215,7 @@ window.createBotIdentity = function ({api, adminApi, state, $, el, button, optio
     } finally {
       if (request === previewRequest) { busy = false; render(); changed(); }
     }
+    return true;
   }
   function queue() {
     previewRequest += 1; busy = true; clearTimeout(previewTimer); render();
@@ -236,7 +237,11 @@ window.createBotIdentity = function ({api, adminApi, state, $, el, button, optio
     if (!$("#message").value.trim() && !state.attachments.size && !$("#chat-template").value) return "输入消息，或选择资料、模板后发送。";
     return "可以发送";
   }
-  function ready() { return Boolean(context?.conversation_ready && !busy && !error && !state.connectionError && !state.workspaceLoading && !state.sessionLoading && target?.user_id); }
+  function canSubmit() {
+    return Boolean(initialized && target?.user_id && (state.session || binding()?.state === "ready") &&
+      !state.connectionError && !state.workspaceLoading && !state.sessionLoading);
+  }
+  function ready() { return canSubmit() && Boolean(context?.conversation_ready && !busy && !error); }
   function canCreateSession() {
     return Boolean(initialized && target?.user_id && binding()?.state === "ready" && !state.connectionError && !state.workspaceLoading && !state.sending);
   }
@@ -539,5 +544,5 @@ window.createBotIdentity = function ({api, adminApi, state, $, el, button, optio
     else sessionStorage.removeItem(storageKey("session"));
   }
   function restoredSession() { return readCache(storageKey("session")); }
-  return {initialize, reset, headers, configure, refresh, queue, ready, canCreateSession, reason, render, summary, detail, operationSummary, scope, currentAgent, targetKey, binding: () => binding(), bindings: () => bindings, selected: () => selected, sessionPointer, restoredSession, hasTarget: () => Boolean(target?.user_id)};
+  return {initialize, reset, headers, configure, refresh, queue, ready, canSubmit, canCreateSession, reason, render, summary, detail, operationSummary, scope, currentAgent, targetKey, binding: () => binding(), bindings: () => bindings, selected: () => selected, sessionPointer, restoredSession, hasTarget: () => Boolean(target?.user_id)};
 };
