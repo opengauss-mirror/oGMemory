@@ -175,3 +175,19 @@ def test_builtin_vector_locators_preserve_persisted_field_names(backend, fields,
     cfg.opengauss_table_name, cfg.vector_db_dialect = "docs", "postgresql"
     cfg.opengauss_connection_string = "host=localhost dbname=test user=alice password=secret"
     assert vector_migration_binding(backend)(cfg) == fields
+
+
+def test_shared_agfs_binding_tracks_catalog_database_and_registered_vector(tmp_path):
+    from providers.unified_config import OgMemConfig
+    from service.migration.bundle import configuration_binding
+
+    cfg = OgMemConfig(storage_backend="agfs", agfs_transport="http", shared_spaces_enabled=True,
+                      role_control_enabled=True, root_api_key="test-root",
+                      graph_backend="none", sql_connection_string="dbname=spaces", sql_dialect="postgresql",
+                      vector_db_type=" ChRoMa ", chroma_persist_directory=str(tmp_path / "vectors"))
+    binding = configuration_binding(cfg, None)
+    assert binding["sql"]["dbname"] == "spaces"
+    assert binding["sql_dialect"] == "postgresql"
+    assert binding["chroma_directory"] == str((tmp_path / "vectors").resolve())
+    cfg.sql_connection_string = "dbname=other"
+    assert configuration_binding(cfg, None)["sql"] != binding["sql"]
