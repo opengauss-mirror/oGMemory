@@ -351,7 +351,7 @@ def test_wrong_projection_identity_rejected_at_equal_count(instance, tmp_path, m
         migration.preview(source)
 
 
-@pytest.mark.parametrize('scope', ['workspace_parent', 'workspace_child', 'chroma'])
+@pytest.mark.parametrize('scope', ['workspace_parent', 'workspace_child', 'chroma', ' ChRoMa '])
 def test_target_operations_reject_overlapping_attachment_scope(instance, tmp_path, scope):
     from service.migration.package import PackageError
 
@@ -361,7 +361,7 @@ def test_target_operations_reject_overlapping_attachment_scope(instance, tmp_pat
     elif scope == 'workspace_child':
         migration.asset_root = migration.workspace / 'jobs'
     else:
-        migration.cfg.vector_db_type = 'chroma'
+        migration.cfg.vector_db_type = scope
         migration.cfg.chroma_persist_directory = str(tmp_path / 'state' / 'chroma')
         migration.asset_root = tmp_path / 'state'
 
