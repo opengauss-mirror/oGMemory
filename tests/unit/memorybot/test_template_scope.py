@@ -29,7 +29,7 @@ def test_builtin_user_ranges_remain_precise_in_authorized_session():
     assert effective["memory_owners"] == ["user:alice"]
     assert effective["resource_owners"] == ["user:alice"]
     assert effective["resource_uris"] == []
-    assert effective["tool_names"] == ["read_memory", "search_memory"]
+    assert effective["tool_names"] == ["memory_inventory", "read_memory", "search_memory"]
     assert selected == {"memory_scope": "authorized", "resource_ids": []}
 
 

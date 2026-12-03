@@ -15,6 +15,10 @@ from memorybot.store import LeaseLost
 from memorybot.templates import TemplateRegistry
 
 
+def prompt_bytes(messages):
+    return sum(len(str(row.get("content", "")).encode("utf-8")) for row in messages)
+
+
 class _CancelledError(Exception):
     pass
 
@@ -271,10 +275,7 @@ class Execution:
             self.model_count += 1
             if self.model_count > self.config.max_model_calls:
                 raise BotError("BUDGET_EXHAUSTED", "达到模型调用次数上限")
-        estimate = (
-            sum(len(str(row.get("content", "")).encode("utf-8")) for row in messages) // 3 + 1
-        )
-        if estimate > self.config.max_input_tokens:
+        if prompt_bytes(messages) >= self.config.max_input_tokens * 3:
             raise BotError("BUDGET_EXHAUSTED", "资料超过本次上下文额度，请缩小资料范围")
         pending = []
         pending_size, received_bytes = (0, 0)

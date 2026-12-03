@@ -59,7 +59,8 @@ def selected_runtime(runtime, request):
         yield active
     finally:
         memory.shutdown()
-        memory._sql_pool.close_all()
+        if memory._sql_pool is not None:
+            memory._sql_pool.close_all()
 
 
 def seed_sources(active):
@@ -172,3 +173,122 @@ def test_selected_sources_and_independent_attachment_enter_chat_and_template(sel
             }
             assert used["documents"][0]["text"] == "青禾本次资料签收人为陈蕾。"
             assert active.llm.messages[-1][-1]["content"] == "整理青禾发布，本轮确认周一交接。"
+
+
+def test_scope_inventory_counts_and_pages_feed_chat(selected_runtime):
+    active = selected_runtime
+    user, agent, _ = seed_sources(active)
+    scope = save_scope(active, [user.owner_space, agent.owner_space])
+    fs = active.memory._get_context_fs()
+    nodes = [user, agent]
+    for i in range(33):
+        node = replace(user, uri=user.uri + f"_{i:02}", abstract=f"第{i}次检查")
+        fs.write_node(node, active.ctx)
+        nodes.append(node)
+
+    def inventory(view, **cursor):
+        return active.gateway.memory_inventory(
+            active.ctx, scope, {"view": view, **cursor}, [{"memory_uri": user.uri}]
+        )
+
+    assert inventory("counts") == {
+        "total": 34,
+        "by_owner": {user.owner_space: 33, agent.owner_space: 1},
+    }
+    for owners, counts in (([], {}), ([agent.owner_space], {agent.owner_space: 1})):
+        narrowed = {**scope, "memory_owners": owners}
+        assert active.gateway.memory_inventory(active.ctx, narrowed, {"view": "counts"}, []) == {
+            "total": sum(counts.values()),
+            "by_owner": counts,
+        }
+    first = inventory("summaries")
+    second = inventory("summaries", after_uri=first["next_after_uri"])
+    entries = first["entries"] + second["entries"]
+    assert [row["uri"] for row in entries] == sorted(node.uri for node in nodes[1:])
+    assert second["next_after_uri"] is None
+    assert entries[-1]["summary"] == "第32次检查"
+
+    active.llm.planned_calls.extend(
+        [
+            {"tool": "memory_inventory", "input": {"view": "counts"}},
+            {"tool": "memory_inventory", "input": {"view": "summaries"}},
+            {"tool": "read_memory", "input": {"uri": agent.uri}},
+        ]
+    )
+    result = execute(
+        active,
+        task(
+            active,
+            "chat",
+            ChatInput(text="统计已选记忆并结合验收记录给出建议。").model_dump(mode="json"),
+        ),
+    )
+    receipts = [
+        json.loads(msg["content"]) for msg in active.llm.messages[-1] if msg["role"] == "tool"
+    ]
+    assert receipts[0] == {"total": 35, "by_owner": {user.owner_space: 34, agent.owner_space: 1}}
+    assert len(receipts[1]["entries"]) == 32
+    assert receipts[2]["sources"][0]["text"] == agent.content
+    assert result["state"] == "succeeded"
+
+    active.worker.config.max_model_calls = 2
+    active.llm.planned_calls.append({"tool": "memory_inventory", "input": {"view": "summaries"}})
+    execute(active, task(active, "chat", ChatInput(text="概括当前范围").model_dump(mode="json")))
+    assert "只读取了部分记忆摘要" in active.llm.messages[-1][-1]["content"]
+
+
+@pytest.mark.parametrize("selected_runtime", ["agfs"], indirect=True)
+@pytest.mark.parametrize("view", ["counts", "summaries"])
+def test_inventory_keeps_active_sibling(selected_runtime, view):
+    active = selected_runtime
+    user, agent, _ = seed_sources(active)
+    scope = save_scope(active, [user.owner_space, agent.owner_space])
+    fs = active.memory._get_context_fs()
+    path = fs._uri_to_agfs_path(agent.uri) + fs.FILE_META
+    meta = json.loads(fs._client.read(path))
+    fs._client.write(path, json.dumps({**meta, "status": "BROKEN"}).encode())
+    result = active.gateway.memory_inventory(active.ctx, scope, {"view": view}, [])
+    if view == "counts":
+        assert result["by_owner"] == {user.owner_space: 1, agent.owner_space: 0}
+    else:
+        assert [entry["uri"] for entry in result["entries"]] == [user.uri]
+
+
+@pytest.mark.parametrize("budget", ["context", "batch"])
+def test_inventory_answers_within_budget(runtime, monkeypatch, budget):
+    user, _, _ = seed_sources(runtime)
+    save_scope(runtime, [user.owner_space])
+    fs = runtime.memory._get_context_fs()
+    for i in range(65):
+        fs.write_node(
+            replace(user, uri=f"{user.uri}_{i:02}", abstract="", content="记" * 512), runtime.ctx
+        )
+    if budget == "batch":
+        runtime.worker.config.max_tool_calls = 1
+    else:
+        runtime.worker.config.max_input_tokens = 22000
+    answered = []
+
+    def model(messages, tools, **kwargs):
+        receipts = [json.loads(m["content"]) for m in messages if m["role"] == "tool"]
+        read = sum(len(r.get("entries", [])) for r in receipts)
+        if not tools:
+            answered.append((read, receipts))
+            return [], f"已读取 {read} 条，基于已读部分作答。"
+        args = {"view": "summaries"}
+        if receipts:
+            args["after_uri"] = receipts[-1]["next_after_uri"]
+        calls = [{"tool": "memory_inventory", "input": args}]
+        if budget == "batch":
+            calls.append({"tool": "memory_inventory", "input": {"view": "counts"}})
+        return calls, ""
+
+    monkeypatch.setattr(runtime.llm, "complete_with_tools_messages", model)
+    result = execute(
+        runtime, task(runtime, "chat", ChatInput(text="概括全部已选记忆").model_dump(mode="json"))
+    )
+    read, receipts = answered[0]
+    assert 0 < read < 66
+    assert result["result"]["text"] == f"已读取 {read} 条，基于已读部分作答。"
+    if budget == "batch":
+        assert len(receipts) == 2 and receipts[1]["status"] == "skipped"

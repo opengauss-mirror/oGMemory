@@ -15,6 +15,8 @@ from memorybot.read_scope import node_uri, with_attached_resources
 from memorybot.service import parsed_mime_type
 from memorybot.templates import TemplateRegistry
 
+_CITATION_RE = re.compile(r"\[(S[1-9][0-9]*)\]")
+
 
 class ConversationContext:
     def __init__(self, execution):
@@ -118,7 +120,7 @@ class ConversationContext:
                     {
                         "role": "assistant",
                         "content": execution.gateway.filter_text(
-                            re.sub(r"\[(S[1-9][0-9]*)\]", history_reference, prior["result"]["text"]),
+                            _CITATION_RE.sub(history_reference, prior["result"]["text"]),
                             self.excluded,
                         ),
                     }
@@ -149,14 +151,16 @@ class ConversationContext:
                 execution.task, value["messages"], value["scope"], self.excluded
             ),
         )
-        self.sources, self.sources_by_uri = ([], {})
+        self.sources, self.sources_by_revision = ([], {})
         self.register_sources(self.retrieved["sources"])
+
+        retrieved_by_uri = {source["uri"]: source for source in self.sources}
 
         def current_reference(match):
             reference = history_citations.get(match[1])
             if reference is None:
                 return match[0]
-            source = self.sources_by_uri.get(reference["uri"])
+            source = retrieved_by_uri.get(reference["uri"])
             quote = reference.get("quote")
             if source is not None and quote and quote in source["text"]:
                 return f"[{source['citation_id']}]"
@@ -168,6 +172,19 @@ class ConversationContext:
                 message["content"] = re.sub(
                     r"\[(t_[A-Za-z0-9_-]+/S[1-9][0-9]*)\]", current_reference, message["content"]
                 )
+
+    def register_inventory_entries(self, entries):
+        # Older checkpointed pages carry no revision to bind a citation to.
+        if not entries or "node_version" not in entries[0]:
+            return entries
+        by_uri = {entry["uri"]: entry for entry in entries}
+        registered = self.register_sources(
+            {**entry, "text": entry["summary"], "summary_only": True} for entry in entries
+        )
+        return [
+            {**by_uri[source["uri"]], "citation_id": source["citation_id"]}
+            for source in registered
+        ]
 
     def register_sources(self, values):
         execution = self.execution
@@ -197,16 +214,19 @@ class ConversationContext:
                 source, execution.gateway.context(execution.task), self.execution_scope
             ):
                 continue
-            current = self.sources_by_uri.get(uri)
+            # Knowledge-base reads validate document revisions in merge_source_views.
+            version = None if source.get("knowledge_base_id") else source.get("node_version", 1)
+            key = (uri, version)
+            current = self.sources_by_revision.get(key)
             if current is not None and source.get("knowledge_base_id"):
                 source = merge_source_views(current, source)
-            elif current is not None and source.get("node_version", 1) <= current.get("node_version", 1):
+            elif current is not None and not current.get("summary_only"):
                 source = current
             self.require_source_version(source, self.attachment_source_versions.get(uri))
             if current is None:
                 current = {**source, "citation_id": f"S{len(self.sources) + 1}"}
                 self.sources.append(current)
-                self.sources_by_uri[uri] = current
+                self.sources_by_revision[key] = current
             elif source is not current:
                 citation_id = current["citation_id"]
                 current.clear()
@@ -219,6 +239,60 @@ class ConversationContext:
         if expected is not None and source.get("node_version") != expected:
             raise BotError("REVISION_CONFLICT", "所选资料的记忆来源已更新，请重新生成资料", 409)
 
+    @staticmethod
+    def document_dependencies(file):
+        refs = file["metadata"].get("memory_sources", [])
+        if file["purpose"] != "artifact":
+            return refs
+        # An artifact retains every revision it cited. Reopening it validates the
+        # newest cited node version while preserving each knowledge-base revision pin.
+        latest = {}
+        for ref in refs:
+            key = (ref["uri"], ref.get("document_revision"))
+            if key not in latest or (ref.get("node_version") or 0) > (
+                latest[key].get("node_version") or 0
+            ):
+                latest[key] = ref
+        return latest.values()
+
+    @staticmethod
+    def _source_revision(source):
+        return (source["uri"], source.get("node_version"), source.get("document_revision"))
+
+    def _remap_artifact_citations(self, selected, text, registered):
+        refs = selected["metadata"].get("memory_sources", [])
+        current_ids = {
+            self._source_revision(source): source["citation_id"] for source in registered
+        }
+        mapping = {}
+        if any(ref.get("citation_id") for ref in refs):
+            mapping = {
+                ref["citation_id"]: current_ids[self._source_revision(ref)]
+                for ref in refs
+                if ref.get("citation_id") and self._source_revision(ref) in current_ids
+            }
+        elif refs and current_ids and selected.get("task_id"):
+            # Legacy artifacts without saved citation_id fall back to the originating
+            # task's citations when each cited URI has a single recorded revision.
+            prior = self.execution.store.get(
+                self.execution.account,
+                "bot_task",
+                {"task_id": selected["task_id"]},
+                self.execution.user,
+            )
+            by_uri = {}
+            for ref in refs:
+                by_uri.setdefault(ref["uri"], []).append(ref)
+            for row in (prior.get("result") or {}).get("citations", []) if prior else ():
+                uri_refs = by_uri.get(row.get("uri"), ())
+                if len(uri_refs) == 1:
+                    current_id = current_ids.get(self._source_revision(uri_refs[0]))
+                    if current_id and row.get("id"):
+                        mapping[row["id"]] = current_id
+        return _CITATION_RE.sub(
+            lambda match: f"[{mapping[match[1]]}]" if match[1] in mapping else "", text
+        )
+
     def load_documents(self):
         execution = self.execution
         self.documents = []
@@ -226,7 +300,7 @@ class ConversationContext:
         for selected in self.selected_files:
             file_id = selected["file_id"]
             references = []
-            for ref in selected["metadata"].get("memory_sources", []):
+            for ref in self.document_dependencies(selected):
                 source = execution.gateway.read_memory(
                     execution.gateway.context(execution.task), ref["uri"], self.execution_scope
                 )
@@ -247,9 +321,14 @@ class ConversationContext:
                 {"file_id": file_id, "scope": self.execution_scope},
                 lambda value, *_: self.document(value["file_id"]),
             )
+            registered = self.register_sources(references)
             document["text"] = execution.gateway.filter_text(document["text"], self.excluded)
+            if selected["purpose"] == "artifact":
+                document["text"] = self._remap_artifact_citations(
+                    selected, document["text"], registered
+                )
             self.documents.append(document)
-            self.document_citations.extend(self.register_sources(references))
+            self.document_citations.extend(registered)
 
     def document(self, file_id):
         execution = self.execution

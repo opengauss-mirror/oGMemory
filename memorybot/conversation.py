@@ -7,10 +7,211 @@ import json
 from memorybot.actions import action_tools, list_schedules, managed_tool
 from memorybot.conversation_context import ConversationContext
 from memorybot.conversation_result import ConversationResult
+from memorybot.execution import prompt_bytes
 from memorybot.gateway import READ_TOOLS
 from memorybot.models import BotError
-from memorybot.prompts import conversation_instruction
+from memorybot.prompts import compact_conversation_instruction, conversation_instruction
 from memorybot.templates import TemplateRegistry
+
+_MATERIALS_PREFIX = "以下是本轮可参考的资料与来源：\n"
+_PARTIAL_INVENTORY = {
+    "role": "system",
+    "content": "本轮只读取了部分记忆摘要。根据已读记录作答，并明确覆盖范围。",
+}
+_COUNTS_ONLY_INVENTORY = {
+    "role": "system",
+    "content": "本轮已获取记忆数量统计，未读取记忆摘要。根据已有回执作答；涉及内容概括时，明确说明未读取摘要及覆盖范围。",
+}
+
+
+def _trim_json_list(message, key, remaining, *, prefix=""):
+    """Pop trailing items from a JSON list field inside message['content'] until it fits."""
+    raw = message.get("content")
+    if not isinstance(raw, str) or not raw.startswith(prefix):
+        return remaining
+    try:
+        payload = json.loads(raw[len(prefix) :])
+    except json.JSONDecodeError:
+        return remaining
+    items = payload.get(key)
+    if not isinstance(items, list) or (not items and key != "entries"):
+        return remaining
+    remaining += prompt_bytes([message])
+    updated = (
+        {"entries": list(items), "partial": True}
+        if key == "entries"
+        else {**payload, key: list(items), "partial": True}
+    )
+    while True:
+        content = prefix + json.dumps(updated, ensure_ascii=False)
+        size = len(content.encode("utf-8"))
+        if size <= remaining or not updated[key]:
+            break
+        updated[key].pop()
+    message["content"] = content
+    return remaining - size
+
+
+def _trim_counts_message(message, remaining):
+    """Preserve total while trimming oversized by_owner maps from a counts receipt."""
+    try:
+        payload = json.loads(message["content"])
+    except (TypeError, json.JSONDecodeError):
+        return remaining
+    if type(payload.get("total")) is not int:
+        return remaining
+    remaining += prompt_bytes([message])
+    by_owner = dict(payload.get("by_owner") or {})
+    updated = {"total": payload["total"], "by_owner": by_owner, "partial": True}
+    while True:
+        content = json.dumps(updated, ensure_ascii=False)
+        size = len(content.encode("utf-8"))
+        if size <= remaining or not by_owner:
+            break
+        by_owner.popitem()
+    if size > remaining:
+        content = json.dumps({"total": payload["total"], "partial": True}, ensure_ascii=False)
+        size = len(content.encode("utf-8"))
+    message["content"] = content
+    return remaining - size
+
+
+class _InventoryBudget:
+    """Tracks memory_inventory receipts and fits the final no-tools turn into budget."""
+
+    def __init__(self, current_user=None, *, compact_system=None):
+        self.current_user = current_user
+        self.compact_system = compact_system or compact_conversation_instruction(
+            template=None, output_format=None
+        )
+        self.pages = []
+        self.count_messages = []
+        self.counts_total = None
+        self.pending_page = False
+
+    @property
+    def active(self):
+        return bool(self.pages) or self.counts_total is not None
+
+    def record_skipped(self, call):
+        if (
+            call["tool"] == "memory_inventory"
+            and isinstance(call.get("input"), dict)
+            and call["input"].get("view") == "summaries"
+        ):
+            self.pending_page = True
+
+    def record_result(self, call, tool_result, message):
+        if call["tool"] != "memory_inventory":
+            return
+        if "entries" in tool_result:
+            self.pages.append(message)
+            self.pending_page = bool(tool_result["next_after_uri"])
+        elif type(tool_result.get("total")) is int and isinstance(
+            tool_result.get("by_owner"), dict
+        ):
+            self.count_messages.append(message)
+            self.counts_total = tool_result["total"]
+
+    def _fit_prompt(self, prompt, token_limit, notice):
+        """Shrink prompt sections in priority order so the final inventory answer fits."""
+        limit_bytes = token_limit * 3 - 1
+        reserve = (
+            prompt_bytes([notice])
+            if notice is not None and (not prompt or prompt[-1] != notice)
+            else 0
+        )
+        if limit_bytes <= reserve:
+            reserve = 0
+        remaining = limit_bytes - prompt_bytes(prompt) - reserve
+        if remaining >= 0:
+            return False
+        for message in reversed(self.pages):
+            remaining = _trim_json_list(message, "entries", remaining)
+            if remaining >= 0:
+                return True
+        user_idx = next((i for i, row in enumerate(prompt) if row is self.current_user), -1)
+        while remaining < 0 and user_idx > 2:
+            drop = (
+                2
+                if user_idx > 3
+                and prompt[2].get("role") == "user"
+                and prompt[3].get("role") == "assistant"
+                else 1
+            )
+            for _ in range(drop):
+                remaining += prompt_bytes([prompt.pop(2)])
+                user_idx -= 1
+        if remaining >= 0:
+            return True
+        for message in prompt[user_idx + 1 :]:
+            if (
+                message.get("role") == "assistant"
+                and message.get("tool_calls")
+                and message.get("content")
+            ):
+                remaining += prompt_bytes([message]) - len(b"None")
+                message["content"] = None
+                if remaining >= 0:
+                    return True
+        if prompt and prompt[0].get("role") == "system":
+            old_size = prompt_bytes([prompt[0]])
+            new_size = len(self.compact_system.encode("utf-8"))
+            if new_size < old_size:
+                prompt[0]["content"] = self.compact_system
+                remaining += old_size - new_size
+                if remaining >= 0:
+                    return True
+        if len(prompt) > 1 and str(prompt[1].get("content", "")).startswith(_MATERIALS_PREFIX):
+            for field in ("documents", "sources"):
+                remaining = _trim_json_list(prompt[1], field, remaining, prefix=_MATERIALS_PREFIX)
+                if remaining >= 0:
+                    return True
+            if remaining < 0:
+                remaining += prompt_bytes([prompt.pop(1)])
+                if user_idx > 1:
+                    user_idx -= 1
+                if remaining >= 0:
+                    return True
+        protected = {id(row) for row in self.pages} | {id(row) for row in self.count_messages}
+        for message in reversed(prompt[user_idx + 1 :]):
+            if message.get("role") == "tool" and id(message) not in protected:
+                remaining = _trim_json_list(message, "sources", remaining)
+                if remaining >= 0:
+                    return True
+        for message in reversed(self.count_messages):
+            remaining = _trim_counts_message(message, remaining)
+            if remaining >= 0:
+                return True
+        return True
+
+    def turn_tools(self, prompt, available_tools, execution):
+        if not self.active:
+            return available_tools
+        token_limit = execution.config.max_input_tokens
+        overflow_notice = (
+            _PARTIAL_INVENTORY
+            if self.pages
+            else _COUNTS_ONLY_INVENTORY
+            if (self.counts_total or 0) > 0
+            else None
+        )
+        trimmed = self._fit_prompt(prompt, token_limit, overflow_notice)
+        exhausted = (
+            trimmed
+            or execution.model_count + 1 >= execution.config.max_model_calls
+            or execution.tool_count >= execution.config.max_tool_calls
+        )
+        if not exhausted:
+            return available_tools
+        notice = None if self.pages and not (trimmed or self.pending_page) else overflow_notice
+        if (
+            notice is not None
+            and (not prompt or prompt[-1] != notice)
+            and prompt_bytes(prompt) + prompt_bytes([notice]) < token_limit * 3
+        ):
+            prompt.append(notice)
+        return []
 
 
 class ChatRun:
@@ -73,11 +274,12 @@ class ChatRun:
             )
         return (text, csv_body, memory_action_used, bool(deterministic or handbook))
 
-    def build_prompt(self, managed_actions, managed_tools):
+    def build_prompt(self, managed_actions, managed_tools, allowed_tools):
         execution = self.execution
         instruction = conversation_instruction(
             execution.config,
             managed_tools=managed_tools,
+            allowed_tools=allowed_tools,
             template=self.context.template,
             output_format=self.context.data.get("output_format"),
         )
@@ -86,7 +288,7 @@ class ChatRun:
             {"role": "system", "content": instruction},
             {
                 "role": "user",
-                "content": "以下是本轮可参考的资料与来源：\n"
+                "content": _MATERIALS_PREFIX
                 + json.dumps(
                     {"sources": self.context.sources, "documents": materials}, ensure_ascii=False
                 ),
@@ -127,7 +329,15 @@ class ChatRun:
 
     def generate_with_tools(self, managed_actions, managed_tools):
         execution = self.execution
-        prompt = self.build_prompt(managed_actions, managed_tools)
+        allowed_tools = (
+            self.context.execution_scope["tool_names"]
+            if self.context.template_id
+            else ["search_memory", "read_memory", "memory_inventory", "list_schedules"]
+        )
+        available_tools = [
+            tool for tool in READ_TOOLS if tool["name"] in allowed_tools
+        ] + managed_tools
+        prompt = self.build_prompt(managed_actions, managed_tools, allowed_tools)
         memory_action_used = False
         if execution.task["attempt"] > 1:
             execution.event(
@@ -137,17 +347,16 @@ class ChatRun:
                     "replaced_attempt": execution.task["attempt"] - 1,
                 },
             )
+        inventory = _InventoryBudget(
+            prompt[-1],
+            compact_system=compact_conversation_instruction(
+                template=self.context.template,
+                output_format=self.context.data.get("output_format"),
+            ),
+        )
         while True:
-            allowed_tools = (
-                self.context.execution_scope["tool_names"]
-                if self.context.template_id
-                else ["search_memory", "read_memory", "list_schedules"]
-            )
-            model_result = execution.model(
-                prompt,
-                tools=[tool for tool in READ_TOOLS if tool["name"] in allowed_tools]
-                + managed_tools,
-            )
+            tools = inventory.turn_tools(prompt, available_tools, execution)
+            model_result = execution.model(prompt, tools=tools)
             if not model_result["calls"]:
                 text, csv_body = (model_result["text"], None)
                 break
@@ -176,6 +385,16 @@ class ChatRun:
             for call in model_result["calls"]:
                 if call["tool"] not in allowed_tools and call["tool"] not in managed_actions:
                     raise ValueError("工具超出模板权限")
+                if inventory.active and execution.tool_count >= execution.config.max_tool_calls:
+                    prompt.append(
+                        {
+                            "role": "tool",
+                            "tool_call_id": call["id"],
+                            "content": '{"status":"skipped","reason":"tool_call_limit"}',
+                        }
+                    )
+                    inventory.record_skipped(call)
+                    continue
                 execution.tool_count += 1
                 if execution.tool_count > execution.config.max_tool_calls:
                     raise BotError("BUDGET_EXHAUSTED", "达到工具调用次数上限")
@@ -205,6 +424,11 @@ class ChatRun:
                             )
                         ),
                     )
+                if call["tool"] == "memory_inventory" and "entries" in tool_result:
+                    tool_result = {
+                        **tool_result,
+                        "entries": self.context.register_inventory_entries(tool_result["entries"]),
+                    }
                 if "sources" in tool_result:
                     tool_result = {
                         **tool_result,
@@ -217,4 +441,5 @@ class ChatRun:
                         "content": json.dumps(tool_result, ensure_ascii=False),
                     }
                 )
+                inventory.record_result(call, tool_result, prompt[-1])
         return (text, csv_body, memory_action_used)

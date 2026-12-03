@@ -19,7 +19,7 @@ from memorybot.read_scope import (
     scoped_context,
     write_context,
 )
-from retrieval.owner_scope import expand_owner_space_aliases
+from retrieval.owner_scope import canonical_owner_space, expand_owner_space_aliases
 
 
 class OutcomeUnknownError(RuntimeError):
@@ -248,36 +248,84 @@ class MemoryGateway:
             values = [row for row in self.list_memories(ctx, q, scope) if row["uri"] not in hidden]
             return values[offset : offset + limit], len(values) > offset + limit
 
-        fs = self.service._get_context_fs()
-        directories, owners = self._memory_directories(fs, ctx, scope)
+        rows = self._inventory_rows(
+            ctx, scope, hidden, "uri", "ORDER BY uri LIMIT %s OFFSET %s", (limit + 1, offset)
+        )
+        return self._read_memory_values(ctx, scope, [row[0] for row in rows[:limit]]), len(
+            rows
+        ) > limit
+
+    def _inventory_rows(self, ctx, scope, hidden, columns, suffix, params):
+        # Counts, summaries and the viewer must agree on which nodes are visible.
+        directories, owners = self._memory_directories(self.fs, ctx, scope)
         if not directories:
-            return [], False
+            return []
         profiles = [directory for directory in directories if directory.endswith("/profile")]
-        owner_aliases = expand_owner_space_aliases(owners)
-        conn = fs._get_connection()
+        conn = self.fs._get_connection()
         try:
-            fs.bind_tenant(conn, ctx.account_id)
+            self.fs.bind_tenant(conn, ctx.account_id)
             with conn.cursor() as cur:
                 cur.execute(
-                    "SELECT uri FROM context_nodes WHERE account_id=%s AND status='ACTIVE' "
+                    f"SELECT {columns} FROM context_nodes WHERE account_id=%s AND status='ACTIVE' "
                     "AND context_type='MEMORY' AND owner_space=ANY(%s) AND uri<>ALL(%s) "
-                    "AND (uri=ANY(%s) OR regexp_replace(uri, '/[^/]+$', '')=ANY(%s)) "
-                    "ORDER BY uri LIMIT %s OFFSET %s",
+                    "AND (uri=ANY(%s) OR regexp_replace(uri, '/[^/]+$', '')=ANY(%s)) " + suffix,
                     (
                         ctx.account_id,
-                        owner_aliases,
+                        expand_owner_space_aliases(owners),
                         list(hidden),
                         profiles,
                         directories,
-                        limit + 1,
-                        offset,
+                        *params,
                     ),
                 )
-                uris = [row[0] for row in cur.fetchall()]
+                return cur.fetchall()
         finally:
             conn.rollback()
-            fs._return_connection(conn)
-        return self._read_memory_values(ctx, scope, uris[:limit]), len(uris) > limit
+            self.fs._return_connection(conn)
+
+    def inventory_counts(self, ctx, scope, hidden):
+        return self._inventory_rows(
+            ctx, scope, hidden, "owner_space, count(*)", "GROUP BY owner_space", ()
+        )
+
+    def inventory_page(self, ctx, scope, hidden, after, limit):
+        return self._inventory_rows(
+            ctx,
+            scope,
+            hidden,
+            "uri, owner_space, category, coalesce(nullif(abstract,''), content), version",
+            "AND uri>%s ORDER BY uri LIMIT %s",
+            (after, limit),
+        )
+
+    def memory_inventory(self, ctx, scope, arguments, excluded):
+        hidden = {_node_uri(row["memory_uri"]) for row in excluded}
+        if arguments.get("view") == "counts":
+            counts = dict.fromkeys(memory_owners(ctx, scope), 0)
+            for owner, count in self.inventory_counts(ctx, scope, hidden):
+                counts[canonical_owner_space(owner)] += count
+            return {"total": sum(counts.values()), "by_owner": counts}
+
+        if arguments.get("view") != "summaries":
+            raise BotError("INVALID_ARGUMENT", "请选择 counts 或 summaries")
+        after = arguments.get("after_uri", "")
+        if not isinstance(after, str):
+            raise BotError("INVALID_ARGUMENT", "分页游标须为记忆 URI")
+        page_size = 32
+        rows = self.inventory_page(ctx, scope, hidden, after, page_size + 1)
+        return {
+            "entries": [
+                {
+                    "uri": uri,
+                    "owner_space": canonical_owner_space(owner),
+                    "category": category,
+                    "summary": self.filter_text(summary, excluded)[:512],
+                    "node_version": version,
+                }
+                for uri, owner, category, summary, version in rows[:page_size]
+            ],
+            "next_after_uri": rows[page_size - 1][0] if len(rows) > page_size else None,
+        }
 
     def _read_memory_values(self, ctx, scope, uris):
         values = []
@@ -388,6 +436,8 @@ class MemoryGateway:
 
     def tool(self, task, name, arguments, scope, excluded):
         ctx = self.context(task)
+        if name == "memory_inventory":
+            return self.memory_inventory(ctx, scope, arguments, excluded)
         if name == "search_memory":
             values = self.list_memories(ctx, str(arguments.get("query", "")), scope)
             if scope.get("knowledge_base_ids"):
@@ -917,6 +967,19 @@ class MemoryGateway:
 
 
 READ_TOOLS = [
+    {
+        "name": "memory_inventory",
+        "description": "查看本轮可读记忆。counts 精确统计总数及各归属数量；summaries 按 URI 分页返回记忆摘要。",
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "view": {"type": "string", "enum": ["counts", "summaries"]},
+                "after_uri": {"type": "string", "description": "上页返回的 next_after_uri"},
+            },
+            "required": ["view"],
+            "additionalProperties": False,
+        },
+    },
     {
         "name": "list_schedules",
         "description": "查询当前用户已有的提醒和周期计划，返回名称、状态、下次执行时间和时区。空列表表示当前没有计划。",

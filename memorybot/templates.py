@@ -15,7 +15,7 @@ from memorybot.models import BotError
 from memorybot.read_scope import memory_owners, native_owner_spaces, node_uri
 from retrieval.owner_scope import canonical_owner_space
 
-_READ_TOOLS = frozenset({"search_memory", "read_memory"})
+_READ_TOOLS = frozenset({"search_memory", "read_memory", "memory_inventory"})
 _PERMISSION_ACTIONS = frozenset({"memory.read", "resource.read", "file.write", "tool.execute"})
 _CSV_MAX_ROWS = 200000
 _CSV_MAX_DIGITS = 128
@@ -82,7 +82,7 @@ class TemplateRegistry:
                     {"action": "resource.read", "scope": "user"},
                     {"action": "file.write", "scope": "user"},
                 ],
-                "tools": ["search_memory", "read_memory"],
+                "tools": ["search_memory", "read_memory", "memory_inventory"],
             }
         for template in published or []:
             value = dict(template)
