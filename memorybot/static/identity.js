@@ -325,13 +325,19 @@ window.createBotIdentity = function ({api, adminApi, state, $, el, button, optio
       let accountAfter, userAfter, userRequest = 0, usersForAccount = "";
       async function loadUsers(more = false) {
         const request = ++userRequest;
+        // 捕获请求发起时的租户：翻页期间的租户切换可能被 pending 守卫丢弃，
+        // 旧响应返回时需核对当前选择再落账。
+        const requestedAccount = account.value;
         if (!more) { user.replaceChildren(); option(user, "", "选择执行用户"); }
-        if (!account.value) return;
-        const result = await adminApi(`/accounts/${encodeURIComponent(account.value)}/users` + query({limit: 30, after: more ? userAfter : null}));
+        if (!requestedAccount) return;
+        const result = await adminApi(`/accounts/${encodeURIComponent(requestedAccount)}/users` + query({limit: 30, after: more ? userAfter : null}));
         if (request !== userRequest || !pane.isConnected) return;
+        // 响应返回时租户已被切换：丢弃旧结果，按当前租户重新加载，保持租户与
+        // 用户列表一致（归属标记只记录响应实际对应的租户）。
+        if (account.value !== requestedAccount) return loadUsers();
         for (const item of result.users || []) option(user, item.user_id, item.display_name ? `${item.display_name} · ${item.user_id}` : item.user_id, item.user_id === target?.user_id);
         userAfter = result.next_after; usersMore.hidden = !userAfter;
-        usersForAccount = account.value;
+        usersForAccount = requestedAccount;
       }
       async function loadAccounts(more = false) {
         const before = account.value;

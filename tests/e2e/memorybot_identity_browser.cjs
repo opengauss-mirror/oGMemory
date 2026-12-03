@@ -37,7 +37,8 @@ for (const role of ["MEMBER", "ADMIN", "ROOT"]) test(`memoryBot ${role} dedicate
         return json({accounts: [{account_id: "acme"}], next_after: "p2"});
       }
       if (url.pathname === "/api/v1/admin/accounts/acme/users") return json({users: [{user_id: "alice"}], next_after: null});
-      if (url.pathname === "/api/v1/admin/accounts/beta/users") return json({users: [{user_id: "bob"}], next_after: null});
+      // 延迟返回：覆盖"用户查询在途期间再切租户，旧响应不得写入新租户列表"。
+      if (url.pathname === "/api/v1/admin/accounts/beta/users") { await new Promise(resolve => setTimeout(resolve, 800)); return json({users: [{user_id: "bob"}], next_after: null}); }
       let raw = ""; for await (const chunk of req) raw += chunk;
       const body = raw ? JSON.parse(raw) : {};
       const route = url.pathname.replace("/api/v1/bot", "");
@@ -218,6 +219,22 @@ for (const role of ["MEMBER", "ADMIN", "ROOT"]) test(`memoryBot ${role} dedicate
       await page.waitForFunction(() => [...document.querySelector('[aria-label="执行用户"]').options].some(option => option.value === "bob"), {timeout: 5000});
       const afterSwitch = await page.evaluate(() => [...document.querySelector('[aria-label="执行用户"]').options].map(option => option.value));
       assert.deepEqual(afterSwitch, ["", "bob"]);
+      // 用户查询在途期间再切租户（change 被 pending 丢弃）：beta 的延迟响应
+      // 返回时当前租户已是 acme，须被丢弃并按 acme 重载，不得出现"acme 租户 + bob 用户"。
+      await page.select('[aria-label="执行租户"]', "acme");
+      await page.waitForFunction(() => [...document.querySelector('[aria-label="执行用户"]').options].some(option => option.value === "alice"), {timeout: 5000});
+      await page.select('[aria-label="执行租户"]', "beta");
+      await page.select('[aria-label="执行租户"]', "acme");
+      await page.waitForFunction(() => [...document.querySelector('[aria-label="执行用户"]').options].some(option => option.value === "alice"), {timeout: 8000});
+      const afterRace = await page.evaluate(() => ({
+        userOptions: [...document.querySelector('[aria-label="执行用户"]').options].map(option => option.value),
+        tenantValue: document.querySelector('[aria-label="执行租户"]').value,
+      }));
+      assert.equal(afterRace.tenantValue, "acme");
+      assert.deepEqual(afterRace.userOptions, ["", "alice"]);
+      // 回到 beta 完成后续"在途取消"场景。
+      await page.select('[aria-label="执行租户"]', "beta");
+      await page.waitForFunction(() => [...document.querySelector('[aria-label="执行用户"]').options].some(option => option.value === "bob"), {timeout: 8000});
       // 在途 selectTarget（loadBindings 拉取 /identities）期间取消：finish 已关闭
       // 弹窗，回调完成后不得再 configure 重开。
       await page.select('[aria-label="执行用户"]', "bob");
