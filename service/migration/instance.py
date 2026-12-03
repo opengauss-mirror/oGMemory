@@ -81,9 +81,12 @@ class InstanceMigration:
                 nonlocal adapter
                 agfs_write = partial(self.gate.mutation, task, settled=confirmed_rejection, component="agfs-import")
                 adapter = resources.enter_context(storage(cfg, agfs_write_scope=agfs_write))
-                if adapter.backend == 'sql':
+                if adapter.backend == 'sql' or cfg.shared_spaces_enabled:
                     self._track(adapter, ('merge_nodes', 'restore', 'replace_relations'), task,
                                 component='sql-content', settled=sql_write_settled)
+                if cfg.shared_spaces_enabled:
+                    self._track(adapter, ('restore_space_catalog', 'publish_space_projections'), task,
+                                component='shared-catalog', settled=sql_write_settled)
                 yield adapter
 
             def index_factory(cfg):
@@ -146,11 +149,11 @@ class InstanceMigration:
                                       asset_root=self.asset_root)
             yield engine, recovery_factory
 
-    def merge(self, source, *, task, progress=lambda **kw: None, expected_sha256=None):
+    def merge(self, source, *, task, progress=lambda **kw: None, expected_sha256=None, shared_selection=None):
         with self._execution(task) as (engine, factory):
             return engine.merge(source, task=task, recovery_factory=factory,
                                 llm=self.service.get_llm(), progress=progress,
-                                expected_sha256=expected_sha256, timeout=self.timeout)
+                                expected_sha256=expected_sha256, timeout=self.timeout, shared_selection=shared_selection)
 
     def recover(self, *, task, progress=lambda **kw: None):
         validate_instance_features(self.cfg)

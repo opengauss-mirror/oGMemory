@@ -63,7 +63,7 @@ class InstanceJobs:
             raise
         return {'artifact_id': identity, 'size': size}
 
-    def _existing(self, identity, kind, artifact, recover_task, expected_sha256):
+    def _existing(self, identity, kind, artifact, recover_task, expected_sha256, shared_selection=None):
         try:
             previous = self.get(identity)
         except FileNotFoundError:
@@ -72,9 +72,11 @@ class InstanceJobs:
             raise PackageError('request identity is already bound to another operation')
         if expected_sha256 is not None and previous.get('expected_sha256') not in (None, expected_sha256):
             raise PackageError('request identity is already bound to another preflight digest')
+        if previous.get('shared_selection') != shared_selection:
+            raise PackageError('request identity is already bound to another shared-space selection')
         return previous
 
-    def submit(self, kind, *, identity, artifact=None, recover_task=None, expected_sha256=None, authorize=lambda: None):
+    def submit(self, kind, *, identity, artifact=None, recover_task=None, expected_sha256=None, shared_selection=None, authorize=lambda: None):
         identity = str(uuid.UUID(identity))
         if kind not in {'export', 'preflight', 'import', 'recover'}:
             raise PackageError('unknown migration operation')
@@ -86,7 +88,7 @@ class InstanceJobs:
                 raise PackageError('only an import task can be recovered')
             recover_task = original['id']
             artifact = original['artifact_id']
-        previous = self._existing(identity, kind, artifact, recover_task, expected_sha256)
+        previous = self._existing(identity, kind, artifact, recover_task, expected_sha256, shared_selection)
         if previous:
             if previous['status'] == 'running':
                 return self.get_after_recovery(identity)
@@ -97,9 +99,9 @@ class InstanceJobs:
         except OSError as exc:
             raise MaintenanceError('another migration task is running') from exc
         job = dict(id=identity, kind=kind, artifact_id=artifact, recover_task=recover_task,
-                   expected_sha256=expected_sha256, status='running', phase='queued', created_at=time.time())
+                   expected_sha256=expected_sha256, shared_selection=shared_selection, status='running', phase='queued', created_at=time.time())
         try:
-            previous = self._existing(identity, kind, artifact, recover_task, expected_sha256)
+            previous = self._existing(identity, kind, artifact, recover_task, expected_sha256, shared_selection)
             if previous:
                 lease.__exit__(None, None, None)
                 return previous
@@ -135,7 +137,8 @@ class InstanceJobs:
                 result = {**self.migration.preview(source), 'artifact_id': job['artifact_id']}
             elif kind == 'import':
                 result = self.migration.merge(source, task=task, progress=progress,
-                                              expected_sha256=job.get("expected_sha256"))
+                                              expected_sha256=job.get("expected_sha256"),
+                                              **({"shared_selection": job["shared_selection"]} if job.get("shared_selection") else {}))
             else:
                 result = self.migration.recover(task=job['recover_task'], progress=progress)
             if kind in {'import', 'recover'}:

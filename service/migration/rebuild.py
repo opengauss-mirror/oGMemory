@@ -70,7 +70,13 @@ def records_for_node(r, *, leaf_builder=build_index_records):
     node = node_object(r)
     if node.uri.endswith("/"):
         return [record for record in build_directory_index_records(node, r['account_id']) if record.text]
-    return leaf_builder(node)
+    records = leaf_builder(node)
+    if node.owner_space.startswith('space:'):
+        for record in records:
+            record.filters.update(space_key=node.owner_space.removeprefix('space:'),
+                                  authorization_resource_id=node.uri, content_rev=r['version'], state=r['status'])
+            record.metadata['content_rev'] = r['version']
+    return records
 
 
 def lexical_records(cfg, inv, scope=None):

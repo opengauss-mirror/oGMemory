@@ -23,6 +23,41 @@ from fs.sql_adapter.sql_context_fs import SQLContextFS, _resource_mutation_lock_
 logger = logging.getLogger(__name__)
 
 
+def _content_directory(mount_prefix, uri):
+    parsed = urlsplit(uri)
+    account = parsed.netloc
+    if parsed.scheme != "ctx" or not account or account in {".", ".."}:
+        raise ValueError("AGFS content requires a tenant-scoped ctx URI")
+    node_key = hashlib.sha256(uri.encode("utf-8")).hexdigest()
+    return (f"{mount_prefix}/accounts/{quote(account, safe='')}/"
+            f".space-content/{node_key}")
+
+def load_shared_row(row, mount_prefix, read):
+    uri = row["uri"]
+    metadata = row.get("metadata") or {}
+    pointer = metadata.get("agfs_content")
+    if not isinstance(pointer, dict):
+        raise NodeBrokenError(uri)
+    digest = pointer.get("sha256", "")
+    original_uri = pointer.get("uri", uri)
+    if urlsplit(original_uri).netloc != urlsplit(uri).netloc:
+        raise NodeBrokenError(uri)
+    path = f"{_content_directory(mount_prefix, original_uri)}/{digest}.json"
+    if (len(digest) != 64 or any(c not in "0123456789abcdef" for c in digest)
+            or pointer.get("path") != path):
+        raise NodeBrokenError(uri)
+    payload = read(path)
+    if hashlib.sha256(payload).hexdigest() != digest or len(payload) != pointer.get("bytes"):
+        raise NodeBrokenError(uri)
+    value = json.loads(payload)
+    if value.get("uri") != original_uri:
+        raise NodeBrokenError(uri)
+    for key in ("content", "abstract", "overview"):
+        row[key] = value[key]
+    row["metadata"] = {**metadata, **value.get("metadata", {})}
+    return row
+
+
 class AGFSSpaceBridge(SQLContextFS):
     """Publish immutable AGFS bodies through the existing SQL node transaction."""
 
@@ -59,13 +94,7 @@ class AGFSSpaceBridge(SQLContextFS):
             self._read_futures.discard(future)
 
     def _content_directory(self, uri):
-        parsed = urlsplit(uri)
-        account = parsed.netloc
-        if parsed.scheme != "ctx" or not account or account in {".", ".."}:
-            raise ValueError("AGFS content requires a tenant-scoped ctx URI")
-        node_key = hashlib.sha256(uri.encode("utf-8")).hexdigest()
-        return (f"{self._agfs._mount_prefix}/accounts/{quote(account, safe='')}/"
-                f".space-content/{node_key}")
+        return _content_directory(self._agfs._mount_prefix, uri)
 
     def store_shared(self, uri, content, abstract="", overview="", metadata=None, *, cur=None):
         """Stage a complete body before its SQL pointer becomes visible."""
@@ -126,29 +155,7 @@ class AGFSSpaceBridge(SQLContextFS):
         return "not found" in message or "no such file" in message
 
     def _load_row(self, row):
-        uri = row["uri"]
-        metadata = row.get("metadata") or {}
-        pointer = metadata.get("agfs_content")
-        if not isinstance(pointer, dict):
-            raise NodeBrokenError(uri)
-        digest = pointer.get("sha256", "")
-        original_uri = pointer.get("uri", uri)
-        if urlsplit(original_uri).netloc != urlsplit(uri).netloc:
-            raise NodeBrokenError(uri)
-        path = f"{self._content_directory(original_uri)}/{digest}.json"
-        if (len(digest) != 64 or any(c not in "0123456789abcdef" for c in digest)
-                or pointer.get("path") != path):
-            raise NodeBrokenError(uri)
-        payload = self._agfs._read_blob(path)
-        if hashlib.sha256(payload).hexdigest() != digest or len(payload) != pointer.get("bytes"):
-            raise NodeBrokenError(uri)
-        value = json.loads(payload)
-        if value.get("uri") != original_uri:
-            raise NodeBrokenError(uri)
-        for key in ("content", "abstract", "overview"):
-            row[key] = value[key]
-        row["metadata"] = {**metadata, **value.get("metadata", {})}
-        return row
+        return load_shared_row(row, self._agfs._mount_prefix, self._agfs._read_blob)
 
     def load_content(self, rows):
         """Hydrate an already-authorized bounded batch from immutable AGFS bodies."""

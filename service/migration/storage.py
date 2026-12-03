@@ -166,7 +166,7 @@ class SQLStorage:
                 "skill_example_evidence",
                 "tool_result_artifacts", "spaces", "space_items", "space_jobs",
             }
-            for table in sorted(tables & unsupported):
+            for table in sorted((tables & unsupported) - getattr(self, 'supported_extra_tables', frozenset())):
                 cur.execute(f"SELECT 1 FROM {table} LIMIT 1")
                 if cur.fetchone():
                     raise PackageError(f"unsupported business data: {table}")
@@ -222,11 +222,14 @@ class SQLStorage:
                     yield _stored_edge(edge)
         self._finish_read()
 
+    def node_transaction(self):
+        return sql_transaction_outcome(self.conn)
+
     def merge_nodes(self, records):
         """Apply planned changes under exclusive maintenance; preserve runtime metadata."""
         from psycopg2.extras import Json
 
-        with sql_transaction_outcome(self.conn) as commit:
+        with self.node_transaction() as commit:
             columns = [key for key in NODE_FIELDS if key not in {'uri', 'account_id'}]
             for record in records:
                 with self.conn.cursor() as cur:
@@ -683,7 +686,8 @@ class AGFSStorage:
 @contextmanager
 def storage(cfg, *, agfs_write_scope=None):
     if getattr(cfg, 'shared_spaces_enabled', False):
-        raise PackageError('shared-space migration is not supported')
+        from service.migration.shared_storage import SharedStorage
+        adapter = SharedStorage(cfg, agfs_write_scope=agfs_write_scope)
     elif cfg.storage_backend == "sql":
         adapter = SQLStorage(cfg)
     elif cfg.storage_backend == "agfs":

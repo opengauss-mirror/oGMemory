@@ -120,6 +120,7 @@ def create_migration_blueprint(get_service):
             body[field] = str(UUID(body[field]))
         queue = jobs()
         expected_sha256 = None
+        selection = None
         if kind == 'import':
             if body.get('maintenance_confirmed') is not True:
                 raise PackageError('请确认暂停目标业务并导入。')
@@ -127,13 +128,14 @@ def create_migration_blueprint(get_service):
             if (preview['kind'] != 'preflight' or preview['status'] != 'succeeded'
                     or preview['artifact_id'] != body.get('artifact_id')):
                 raise PackageError('请先对选中的迁移包完成预检。')
+            selection = preview.get('result', {}).get('shared_spaces')
             expected_sha256 = preview.get('result', {}).get('archive_sha256')
             if not expected_sha256:
                 raise PackageError('请重新预检以确认迁移包摘要。')
         headers = dict(request.headers)
         job = queue.submit(kind, identity=body.get('request_id', ''), artifact=body.get('artifact_id'),
                            recover_task=body.get('recover_task'), expected_sha256=expected_sha256,
-                           authorize=lambda: authorize(headers))
+                           authorize=lambda: authorize(headers), **({"shared_selection": selection} if selection else {}))
         return jsonify(job_id=job['id']), 202
 
     @api.get('/jobs/<identity>')

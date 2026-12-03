@@ -25,7 +25,7 @@ def _database(value):
 def configuration_binding(cfg, asset_root):
     fields = ['retrieval_mode', 'storage_backend', 'shared_spaces_enabled', 'graph_backend',
               'retrieval_hybrid_enabled', 'retrieval_lexical_provider']
-    if cfg.storage_backend == 'sql' or cfg.graph_backend == 'sql':
+    if cfg.storage_backend == 'sql' or cfg.graph_backend == 'sql' or cfg.shared_spaces_enabled:
         fields.append('sql_dialect')
     if cfg.graph_backend == 'sql':
         fields.extend(('graph_edge_embedding_profile', 'graph_projection_representation'))
@@ -48,7 +48,7 @@ def configuration_binding(cfg, asset_root):
     result = {key: getattr(cfg, key) for key in fields}
     result['scope_version'] = 2
     result['attachments'] = str(Path(asset_root).resolve()) if asset_root else None
-    if cfg.storage_backend == 'sql' or cfg.graph_backend == 'sql':
+    if cfg.storage_backend == 'sql' or cfg.graph_backend == 'sql' or cfg.shared_spaces_enabled:
         result['sql'] = _database(cfg.sql_connection_string)
     if not cfg.agfs_retrieval_enabled:
         if cfg.vector_db_type == 'opengauss':
@@ -109,6 +109,9 @@ def backup_components(cfg, incoming, adapter, indexes, lifetime, *, asset_root=N
                 return native_recovery_scope(adapter.prefix)
             return {"endpoint": _endpoint(cfg.agfs_base_url), "prefix": adapter.prefix}
         result['content'] = AGFSTreeBackup(adapter.client, roots, identity, recovery_write_scope=recovery_write_scope)
+    if cfg.storage_backend == 'agfs' and cfg.shared_spaces_enabled:
+        result['shared_sql'] = _sql_backup(cfg.sql_connection_string, sql_business_tables, lifetime,
+                                           recovery_write_scope=partial(sql_recovery_write_scope, 'shared_sql'))
     if indexes.vector is not None:
         result['vectors'] = vector_backup(
             indexes.vector, sql_recovery_write_scope=partial(sql_recovery_write_scope, 'vectors'))

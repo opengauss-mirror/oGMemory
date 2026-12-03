@@ -417,7 +417,9 @@ class MergePlan:
         self.db.execute('CREATE TABLE records(kind TEXT,key TEXT,body TEXT,PRIMARY KEY(kind,key))')
         for kind in DATASETS:
             for (body,) in self.db.execute('SELECT body FROM staged_records WHERE kind=? ORDER BY key', (kind,)):
-                self.inventory.add(kind, json.loads(body))
+                row = json.loads(body)
+                shared = kind == "nodes" and row["owner_space"].startswith("space:")
+                self.inventory.add("space_nodes" if shared else kind, row)
         self.db.execute('DROP TABLE staged_records')
         self.db.execute("CREATE INDEX record_scope ON records "
                         "(kind,json_extract(body,'$.account_id'),json_extract(body,'$.owner_space'),key)")
@@ -503,6 +505,24 @@ class MergePlan:
                           version=record['version'] + 1, updated_at=datetime.now(UTC).isoformat())
             record['metadata'].update(metadata)
             self._put('nodes', record, changed=True)
+
+    def bind_shared_source_epochs(self, target, *, preserve):
+        """A recreated ordinary source must never inherit a previous target grant."""
+        from uuid import uuid4
+
+        for row in self.changes('nodes'):
+            _, parts = identity(row['uri'])
+            if len(parts) < 3 or parts[0] not in {'users', 'agents'} or parts[2] != 'memories':
+                continue
+            key = record_key('nodes', row)
+            old = lookup(target, 'nodes', key)
+            if preserve and old is None:
+                # The whole catalog comes with its original evidence bindings.
+                # Old schemas match an absent node epoch to an empty evidence epoch.
+                continue
+            epoch = old['metadata'].get('shared_source_epoch') if old else None
+            self.db.execute("UPDATE records SET body=json_set(body,'$.metadata.shared_source_epoch',?) "
+                            "WHERE kind='nodes' AND key=?", (epoch or uuid4().hex, key))
 
     def prepared_nodes(self, prepare):
         self.db.execute('CREATE TABLE restored_nodes(body TEXT NOT NULL)')
