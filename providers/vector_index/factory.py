@@ -3,15 +3,18 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from pathlib import Path
 from threading import RLock
 from typing import Any
 
+from core.connection_locator import endpoint_locator, sql_locator
 from core.errors import WriteRejectedBeforePersistenceError
 from core.interfaces import VectorIndex
 
 VectorFactory = Callable[[Any], VectorIndex]
+MigrationBinding = Callable[[Any], dict]
 
-_PROVIDERS: dict[str, VectorFactory] = {}
+_PROVIDERS: dict[str, tuple[VectorFactory, MigrationBinding | None]] = {}
 _PROVIDER_LOCK = RLock()
 
 
@@ -19,23 +22,30 @@ class VectorProviderConfigurationError(ValueError, WriteRejectedBeforePersistenc
     """Vector configuration rejected before constructing a provider."""
 
 
+def canonical_vector_name(name: str | None) -> str | None:
+    return name.strip().casefold() if name is not None else None
+
+
 def _normalize_provider_name(name: str) -> str:
-    key = name.strip().casefold()
+    key = canonical_vector_name(name)
     if not key:
         raise VectorProviderConfigurationError("vector provider name must not be empty")
     return key
 
 
-def register_vector_provider(name: str, provider_factory: VectorFactory) -> None:
-    """Register a vector provider factory."""
+def register_vector_provider(name: str, provider_factory: VectorFactory, *,
+                             migration_binding: MigrationBinding | None = None) -> None:
+    """Register construction and, optionally, a credential-free offline migration locator."""
 
     key = _normalize_provider_name(name)
     if not callable(provider_factory):
         raise TypeError("vector provider factory must be callable")
+    if migration_binding is not None and not callable(migration_binding):
+        raise TypeError("migration binding must be callable")
     with _PROVIDER_LOCK:
         if key in _PROVIDERS:
             raise ValueError(f"vector provider {key!r} is already registered")
-        _PROVIDERS[key] = provider_factory
+        _PROVIDERS[key] = provider_factory, migration_binding
 
 
 def _create_memory(config) -> VectorIndex:
@@ -84,10 +94,32 @@ def _create_milvus(config) -> VectorIndex:
     )
 
 
-register_vector_provider("milvus", _create_milvus)
+def vector_migration_binding(name: str | None) -> MigrationBinding | None:
+    """Look up a canonical manifest name without creating an SDK client."""
+    with _PROVIDER_LOCK:
+        entry = _PROVIDERS.get(canonical_vector_name(name))
+        return entry[1] if entry else None
+
+
+def _milvus_binding(cfg):
+    return {"milvus": endpoint_locator(cfg.milvus_uri), "milvus_collection_name": cfg.milvus_collection_name,
+            "milvus_db_name": cfg.milvus_db_name}
+
+
+def _sql_binding(cfg):
+    return {"vector_sql": sql_locator(cfg.opengauss_connection_string), "vector_db_dialect": cfg.vector_db_dialect,
+            "opengauss_table_name": cfg.opengauss_table_name}
+
+
+def _chroma_binding(cfg):
+    return {"chroma_directory": str(Path(cfg.chroma_persist_directory).resolve()),
+            "chroma_collection_name": cfg.chroma_collection_name}
+
+
+register_vector_provider("milvus", _create_milvus, migration_binding=_milvus_binding)
 register_vector_provider("memory", _create_memory)
-register_vector_provider("opengauss", _create_opengauss)
-register_vector_provider("chroma", _create_chroma)
+register_vector_provider("opengauss", _create_opengauss, migration_binding=_sql_binding)
+register_vector_provider("chroma", _create_chroma, migration_binding=_chroma_binding)
 
 
 def create_vector_index(config) -> VectorIndex:
@@ -95,10 +127,11 @@ def create_vector_index(config) -> VectorIndex:
 
     name = _normalize_provider_name(str(config.vector_db_type))
     with _PROVIDER_LOCK:
-        provider_factory = _PROVIDERS.get(name)
-        if provider_factory is None:
+        entry = _PROVIDERS.get(name)
+        if entry is None:
             available = ", ".join(sorted(_PROVIDERS))
             raise VectorProviderConfigurationError(
                 f"Unknown vector_db_type: {name!r}; available providers: {available}"
             )
+    provider_factory, _ = entry
     return provider_factory(config)

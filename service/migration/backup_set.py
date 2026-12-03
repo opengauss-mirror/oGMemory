@@ -126,9 +126,7 @@ class BackupSet:
             # The published point remains available even if committing its digest was interrupted.
             shutil.rmtree(staging, ignore_errors=True)
 
-    def restore(self, *, timeout=30):
-        """Validate the complete recovery point before changing any resource."""
-        generation = self._require_drained_target(timeout)
+    def _registered_components(self, generation):
         encoded = self._read_manifest()
         if hashlib.sha256(encoded).hexdigest() != self.gate.backup_digest(self.task):
             raise PackageError("backup manifest checksum mismatch")
@@ -136,6 +134,18 @@ class BackupSet:
         components = self.components
         if self.restore_components is not None:
             components = self._named_components(self.restore_components(items))
+        return items, components
+
+    def verify_registered_vectors(self, generation):
+        """Prove the original vector resource for an older, incomplete configuration binding."""
+        items, components = self._registered_components(generation)
+        if items.keys() != components.keys() or 'vectors' not in items:
+            raise PackageError("recovery point lacks the original vector resource")
+        components['vectors'].validate(self.directory / 'vectors', items['vectors'])
+
+    def restore(self, *, timeout=30):
+        """Validate the complete recovery point before changing any resource."""
+        items, components = self._registered_components(self._require_drained_target(timeout))
         self._validate_components(items, components, self.directory)
         for name, adapter in components.items():
             probe = getattr(adapter, "probe_restore", None)

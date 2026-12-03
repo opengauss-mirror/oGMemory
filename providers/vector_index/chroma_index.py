@@ -444,6 +444,8 @@ class ChromaVectorIndex(VectorIndex):
         with self._locked():
             close()
 
+    migration_backup_format = "chroma-records"
+
     def migration_identity(self) -> dict:
         # Resolve by name again, rather than trusting the cached collection ID.
         # Deleting/recreating the same named collection must invalidate recovery.

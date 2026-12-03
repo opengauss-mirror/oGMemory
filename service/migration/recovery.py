@@ -4,6 +4,7 @@ import json
 import time
 from pathlib import Path
 
+from providers.vector_index.factory import canonical_vector_name
 from service.migration.backup_set import BackupSet
 from service.migration.maintenance import MaintenanceError
 
@@ -26,6 +27,9 @@ class RecoveryImport:
         # Task-ID recovery adopts the recorded request; import retries compare it.
         if (not recover or request is not None) and old_request != request:
             return False
+        if isinstance(old, dict) and isinstance(current, dict) and 'vector_db_type' in old and 'vector_db_type' in current:
+            old = {**old, 'vector_db_type': canonical_vector_name(old['vector_db_type'])}
+            current = {**current, 'vector_db_type': canonical_vector_name(current['vector_db_type'])}
         if old == current:
             return True
         # The original encoding included inactive backend locators. Compare every
@@ -34,6 +38,43 @@ class RecoveryImport:
                 and isinstance(old, dict) and 'scope_version' not in old
                 and all(key in old and old[key] == value for key, value in current.items()
                         if key != 'scope_version'))
+
+    def _recover_legacy_vector_binding(self, task, state):
+        previous = state["binding"]
+        current, request = json.loads(self.binding)
+        old, saved_request = json.loads(previous)
+        if not isinstance(current, dict) or not isinstance(old, dict) or old.get('scope_version') != 2:
+            return False
+        name = old.get('vector_db_type')
+        canonical = canonical_vector_name(name)
+        # Before names were normalized these three providers omitted locator fields
+        # from v2 bindings. Never treat missing fields as a wildcard for new providers.
+        omitted = {
+            'chroma': {'chroma_collection_name', 'chroma_directory'},
+            'milvus': {'milvus_collection_name', 'milvus_db_name', 'milvus'},
+            'opengauss': {'opengauss_table_name', 'vector_db_dialect', 'vector_sql'},
+        }.get(canonical, set())
+        missing = current.keys() - old.keys()
+        if (name == canonical or not missing or not missing <= omitted
+                or (request is not None and request != saved_request)
+                or canonical != canonical_vector_name(current.get('vector_db_type'))
+                or old != {**{k: v for k, v in current.items() if k not in missing}, 'vector_db_type': name}):
+            return False
+        active = self.gate.status(task)
+        if not active:
+            return state['phase'] in {'succeeded', 'restored', 'unchanged'}
+        if not self.gate.backup_digest(task):
+            # These phases have made no business writes. Only the ordinary
+            # drain/unchanged path may finish; never adopt an unverified locator.
+            if state['phase'] in {'planning', 'unchanged'}:
+                return True
+            raise MaintenanceError("legacy vector binding lacks a registered recovery point to verify the target")
+        self._stopped()
+        point = self._point(task, restoring=True)
+        point.verify_registered_vectors(active['generation'])
+        verified = json.dumps([current, saved_request], sort_keys=True, allow_nan=False)
+        self.gate.upgrade_import_binding(task, previous, verified)
+        return True
 
     def _point(self, task, *, restoring=False):
         self.workspace.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -116,7 +157,8 @@ class RecoveryImport:
                     raise MaintenanceError("unknown recovery task")
                 self.gate.start_import(task, self.binding)
                 state = self.gate.outcome(task)
-            if not self._matches_binding(state["binding"], recover=True):
+            if (not self._matches_binding(state["binding"], recover=True)
+                    and not self._recover_legacy_vector_binding(task, state)):
                 raise MaintenanceError("target configuration differs")
             if state["phase"] == "modifying":
                 self._stopped()

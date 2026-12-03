@@ -2,6 +2,7 @@
 
 import os
 
+from providers.vector_index.factory import canonical_vector_name, vector_migration_binding
 from service.migration.package import PackageError
 
 FIELDS = {
@@ -54,7 +55,7 @@ def describe(cfg, adapter, *, load_model=True):
             "model_version": None,
         },
         "content_storage": adapter.description(),
-        "vector_storage": {"backend": "none" if vector_free else cfg.vector_db_type},
+        "vector_storage": {"backend": "none" if vector_free else canonical_vector_name(cfg.vector_db_type)},
     }
     validate_description(result, adapter.backend)
     return result
@@ -85,6 +86,8 @@ def compatibility(source, target):
         for section, fields in FIELDS.items():
             for field in sorted(fields):
                 before, after = source[section][field], target[section][field]
+                if section == "vector_storage" and field == "backend":
+                    before, after = canonical_vector_name(before), canonical_vector_name(after)
                 if before != after:
                     changes.append(f"{section}.{field}")
     vector_free = target["embedding"]["provider"] == "none"
@@ -102,6 +105,11 @@ def compatibility(source, target):
         notices.append("目标模型维度尚未验证，导入前仍须通过模型探测与索引维度校验。")
     if "content_storage.backend" in changes:
         notices.append("正文存储类型发生变化，将按目标存储的约束校验并合并记录。")
+    if not vector_free and "vector_storage.backend" in changes:
+        notices.append("向量后端发生变化，使用目标配置从迁移正文重建索引。")
+    if ("content_storage.database_type" in changes
+            and source["content_storage"]["backend"] == target["content_storage"]["backend"] == "sql"):
+        notices.append("SQL 数据库类型发生变化，将按目标数据库约束校验并恢复。")
     return {"source": source, "target": target, "changes": changes, "notices": notices}
 
 
@@ -122,14 +130,19 @@ def validate_migration_scope(manifest, cfg):
     if source is None:
         raise PackageError("迁移包缺少来源环境描述，无法确认同源迁移；请在源端重新导出。")
     content = source["content_storage"]
-    if content["backend"] == "sql" and cfg.storage_backend == "sql":
+    from fs.sql_adapter.dialect import migration_dialect_supported
+
+    if content["backend"] == "sql" and not migration_dialect_supported(content["database_type"]):
+        raise PackageError("同源迁移需要已知的 SQL 来源数据库类型。")
+    if cfg.storage_backend == "sql":
         from fs.sql_adapter.pool import resolve_connection_dialect
 
         dialect = resolve_connection_dialect(cfg.sql_dialect, getattr(cfg, "sql_connection_string", ""))
-        if content["database_type"] != dialect.name:
-            raise PackageError("当前仅支持同源迁移：SQL 数据库类型必须一致。")
-    if content["backend"] == "sql" and content["database_type"] not in {"postgresql", "opengauss"}:
-        raise PackageError("同源迁移需要已知的 SQL 来源数据库类型。")
+        if not migration_dialect_supported(dialect.name):
+            raise PackageError("当前仅支持同源迁移：源或目标 SQL 方言未声明在线迁移能力。")
     vector = "none" if getattr(cfg, "agfs_retrieval_enabled", False) else cfg.vector_db_type
-    if source["vector_storage"]["backend"] != vector:
-        raise PackageError("当前仅支持同源迁移：向量后端必须一致。")
+    source_vector = source["vector_storage"]["backend"]
+    if source_vector == vector == "none":
+        return
+    if not vector_migration_binding(source_vector) or not vector_migration_binding(vector):
+        raise PackageError("当前同源迁移要求向量后端必须一致或双方都支持持久索引迁移。")

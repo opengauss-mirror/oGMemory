@@ -5,6 +5,7 @@ from pathlib import Path
 
 from fs.agfs_adapter.client import confirmed_rejection
 from fs.sql_adapter.pool import sql_write_settled
+from providers.vector_index.factory import canonical_vector_name
 from service.migration.bundle import backup_components, configuration_binding
 from service.migration.description import validate_instance_features
 from service.migration.engine import MigrationService
@@ -39,7 +40,7 @@ class InstanceMigration:
             return
         attachments = Path(self.asset_root).resolve()
         reserved = [(self.workspace.resolve(), 'migration workspace')]
-        if not self.cfg.agfs_retrieval_enabled and self.cfg.vector_db_type == 'chroma':
+        if not self.cfg.agfs_retrieval_enabled and canonical_vector_name(self.cfg.vector_db_type) == 'chroma':
             reserved.append((Path(self.cfg.chroma_persist_directory).resolve(), 'Chroma storage'))
         for path, name in reserved:
             if attachments.is_relative_to(path) or path.is_relative_to(attachments):

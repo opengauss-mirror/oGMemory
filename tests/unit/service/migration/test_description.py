@@ -118,3 +118,14 @@ def test_unavailable_sentence_transformer_dimension_is_explicitly_unknown():
     target = describe(cfg, adapter)
     assert target["embedding"]["dimension"] is None
     assert any("维度无法获取" in n for n in compatibility(source, target)["notices"])
+
+
+def test_vector_free_target_reports_backend_change_without_vector_rebuild():
+    _, source = environment()
+    source["vector_storage"]["backend"] = "milvus"
+    target = copy.deepcopy(source)
+    target["embedding"]["provider"] = target["vector_storage"]["backend"] = "none"
+    report = compatibility(source, target)
+    assert "vector_storage.backend" in report["changes"]
+    assert any("不创建模型或向量索引" in notice for notice in report["notices"])
+    assert all("重建索引" not in notice for notice in report["notices"])

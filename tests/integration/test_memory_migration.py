@@ -182,42 +182,62 @@ def fixtures():
     }
 
 
+def configure_test_vector(cfg, vector_backend, directory, request):
+    cfg.vector_db_type = vector_backend
+    if vector_backend == "chroma":
+        pytest.importorskip("chromadb")
+        cfg.chroma_persist_directory = str(directory)
+    elif vector_backend == "milvus":
+        pymilvus = pytest.importorskip("pymilvus")
+        uri = os.environ.get("OGMEM_TEST_MILVUS_URI")
+        if not uri:
+            pytest.skip("OGMEM_TEST_MILVUS_URI required")
+        cfg.milvus_uri = uri
+        cfg.milvus_token = os.environ.get("MILVUS_TOKEN", "")
+        cfg.milvus_collection_name = "migration_vectors_" + uuid.uuid4().hex
+
+        def clean_collection():
+            client = pymilvus.MilvusClient(uri=uri, token=cfg.milvus_token)
+            try:
+                if client.has_collection(cfg.milvus_collection_name):
+                    client.drop_collection(collection_name=cfg.milvus_collection_name)
+            finally:
+                client.close()
+
+        request.addfinalizer(clean_collection)
+
+
+def populate_source_index(cfg, adapter, path, asset_root=None):
+    from service.migration.assets import Assets
+    from service.migration.engine import target_inventory
+    from service.migration.rebuild import Rebuilder
+
+    with target_inventory(path, adapter, Assets(asset_root, path.parent)) as records, closing(Rebuilder(cfg)) as index:
+        index.probe()
+        assert index.rebuild(records, lambda **fields: None) > 0
+        index.verify(records)
+
+
+_enabled_vectors = os.environ.get("MIGRATION_TEST_VECTOR_BACKENDS", "opengauss").split(",")
+
+
 @pytest.mark.parametrize(
-    "source_backend,target_backend,vector_backend,online",
-    [pytest.param(source, target, vector, True, id=f"online-{source}-to-{target}-{vector}")
-     for vector in os.environ.get("MIGRATION_TEST_VECTOR_BACKENDS", "opengauss").split(",")
-     for source in ("agfs", "sql") for target in ("agfs", "sql")]
-    + [pytest.param(source, target, "opengauss", False, id=f"offline-{source}-to-{target}")
+    "source_backend,target_backend,source_vector,vector_backend,online",
+    [(source, target, source_vector, target_vector, True)
+     for source in ("agfs", "sql") for target in ("agfs", "sql")
+     for source_vector in _enabled_vectors for target_vector in _enabled_vectors]
+    + [(source, target, "opengauss", "opengauss", False)
        for source, target in (("agfs", "sql"), ("sql", "agfs"))],
 )
-def test_migration_and_new_process_retrieval(tmp_path, source_backend, target_backend, vector_backend, online, request):
+def test_migration_and_new_process_retrieval(tmp_path, source_backend, target_backend, source_vector, vector_backend, online, request):
     source = new_config(source_backend, "source")
     target = new_config(target_backend, "target")
     if target_backend == "sql":
         target.sql_dialect = "auto"
     target.opengauss_dimension = 16
     assert vector_backend in {"opengauss", "chroma", "milvus"}
-    source.vector_db_type = target.vector_db_type = vector_backend
-    if vector_backend == "chroma":
-        pytest.importorskip("chromadb")
-        target.chroma_persist_directory = str(tmp_path / "chroma")
-    elif vector_backend == "milvus":
-        pymilvus = pytest.importorskip("pymilvus")
-        uri = os.environ.get("OGMEM_TEST_MILVUS_URI")
-        if not uri:
-            pytest.skip("OGMEM_TEST_MILVUS_URI required")
-        target.milvus_uri = uri
-        target.milvus_token = os.environ.get("MILVUS_TOKEN", "")
-        target.milvus_collection_name = "migration_vectors_" + uuid.uuid4().hex
-
-        def clean_collection():
-            client = pymilvus.MilvusClient(uri=uri, token=target.milvus_token)
-            try:
-                client.drop_collection(collection_name=target.milvus_collection_name)
-            finally:
-                client.close()
-
-        request.addfinalizer(clean_collection)
+    configure_test_vector(source, source_vector, tmp_path / 'source-vector', request)
+    configure_test_vector(target, vector_backend, tmp_path / 'target-vector', request)
     source_assets, target_assets = tmp_path / "source-assets", tmp_path / "target-assets"
     source_assets.mkdir()
     target_assets.mkdir()
@@ -228,6 +248,8 @@ def test_migration_and_new_process_retrieval(tmp_path, source_backend, target_ba
         adapter.check(empty=True)
         for kind, rows in data.items():
             adapter.restore(kind, rows)
+        if source_vector != vector_backend:
+            populate_source_index(source, adapter, tmp_path / "source-index.sqlite", source_assets)
     package = tmp_path / "migration.tar.gz"
     exported = MigrationService(source, asset_root=source_assets).export(package)
     migration = MigrationService(target, asset_root=target_assets)
@@ -252,6 +274,7 @@ def test_migration_and_new_process_retrieval(tmp_path, source_backend, target_ba
     comparison = preview["compatibility"]
     assert comparison["source"]["embedding"]["dimension"] == 8
     assert comparison["target"]["embedding"]["dimension"] == 16
+    assert ("vector_storage.backend" in comparison["changes"]) == (source_vector != vector_backend)
     assert "embedding.dimension" in comparison["changes"]
     for label, cfg in (("source", source), ("target", target)):
         description = comparison[label]["content_storage"]
