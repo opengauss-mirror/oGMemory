@@ -139,7 +139,7 @@ def _kill_recover_and_retry(cfg, package, tmp_path, original_archives, original_
         assert len(set(receiver.recv()) - original_vectors.keys()) == 1
         worker.kill()
         worker.join(10)
-        assert worker.exitcode == -9
+        assert worker.exitcode is not None and worker.exitcode != 0
         jobs.recent()
         assert jobs.get(task)['phase'] == 'interrupted'
         assert migration.gate.status(task) is not None

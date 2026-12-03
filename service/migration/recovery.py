@@ -62,7 +62,7 @@ class RecoveryImport:
             return False
         active = self.gate.status(task)
         if not active:
-            return state['phase'] == 'unchanged'
+            return state['phase'] in {'succeeded', 'restored', 'unchanged'}
         if not self.gate.backup_digest(task):
             # These phases have made no business writes. Only the ordinary
             # drain/unchanged path may finish; never adopt an unverified locator.

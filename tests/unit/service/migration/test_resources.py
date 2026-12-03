@@ -155,19 +155,21 @@ def test_registered_vector_controls_scope_and_resource_binding_without_opening_i
 
 
 @pytest.mark.parametrize("backend, fields", [
-    ("chroma", {"chroma_collection_name": "docs", "chroma_directory": "/store"}),
+    ("chroma", {"chroma_collection_name": "docs"}),
     ("milvus", {"milvus_collection_name": "docs", "milvus_db_name": "test",
                 "milvus": {"scheme": "https", "host": "example.test", "port": 123, "path": ""}}),
     ("opengauss", {"opengauss_table_name": "docs", "vector_db_dialect": "postgresql",
                    "vector_sql": {"host": "localhost", "hostaddr": None, "port": None,
                                   "dbname": "test", "service": None}}),
 ])
-def test_builtin_vector_locators_preserve_persisted_field_names(backend, fields):
+def test_builtin_vector_locators_preserve_persisted_field_names(backend, fields, tmp_path):
     from providers.unified_config import OgMemConfig
     from providers.vector_index.factory import vector_migration_binding
 
     cfg = OgMemConfig()
-    cfg.chroma_collection_name, cfg.chroma_persist_directory = "docs", "/store"
+    cfg.chroma_collection_name, cfg.chroma_persist_directory = "docs", str(tmp_path / "store")
+    if backend == "chroma":
+        fields = {**fields, "chroma_directory": str((tmp_path / "store").resolve())}
     cfg.milvus_collection_name, cfg.milvus_db_name = "docs", "test"
     cfg.milvus_uri = "https://alice:secret@example.test:123"
     cfg.opengauss_table_name, cfg.vector_db_dialect = "docs", "postgresql"

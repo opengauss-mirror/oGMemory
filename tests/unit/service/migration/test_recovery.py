@@ -392,3 +392,24 @@ def test_legacy_alias_without_backup_only_reopens_prewrite_task(tmp_path, phase)
         assert manager.recover('task')['phase'] == 'unchanged'
         assert gate.status() is None
     assert gate.outcome('task')['binding'] == previous
+
+
+@pytest.mark.parametrize('phase', ['succeeded', 'restored'])
+def test_completed_legacy_task_returns_stored_outcome_without_reopening(tmp_path, phase):
+    import json
+
+    gate = MaintenanceStore(tmp_path / 'gate.db', 'instance')
+    old = {'scope_version': 2, 'vector_db_type': 'ChRoMa'}
+    gate.enter('old', mode='import')
+    gate.start_import('old', json.dumps([old, None]))
+    gate.set_outcome('old', 'modifying')
+    gate.set_outcome('old', phase)
+    gate.request_refresh('old')
+    gate.reopen('old')
+    expected = gate.outcome('old')
+    gate.enter('other', mode='import')
+    binding = {**old, 'vector_db_type': 'chroma', 'chroma_directory': str(tmp_path / 'store'),
+               'chroma_collection_name': 'docs'}
+    manager = RecoveryImport(gate, tmp_path, {}, quiesce=None, refresh=None, resource_binding=binding)
+    assert manager.recover('old') == expected
+    assert gate.status()['id'] == 'other'
