@@ -51,6 +51,7 @@ END $$;
 
 
 class OpenGaussDialect(PostgreSQLDialect):
+    migration_admin_query = "SELECT rolsuper OR rolsystemadmin FROM pg_roles WHERE rolname = current_user"
     name = OPENGAUSS
     # Select the polling outbox path and the graph queue's FOR UPDATE path.
     supports_batch_claim = False

@@ -2,24 +2,14 @@
 from contextlib import nullcontext
 from functools import partial
 from pathlib import Path
-from urllib.parse import urlsplit
 
+from core.connection_locator import endpoint_locator, sql_locator
+from providers.vector_index.factory import vector_migration_binding
 from service.migration.local_backup import LocalTreeBackup
 from service.migration.package import PackageError
 from service.migration.resources import agfs_business_roots, sql_business_tables, vector_backup
 from service.migration.sql_backup import SQLBackup
 from service.migration.tree_backup import AGFSTreeBackup, native_recovery_scope
-
-
-def _endpoint(value):
-    url = urlsplit(value)
-    return {'scheme': url.scheme, 'host': url.hostname, 'port': url.port, 'path': url.path}
-
-
-def _database(value):
-    from psycopg2.extensions import parse_dsn
-    options = parse_dsn(value or '')
-    return {key: options.get(key) for key in ('host', 'hostaddr', 'port', 'dbname', 'service')}
 
 
 def configuration_binding(cfg, asset_root):
@@ -39,47 +29,41 @@ def configuration_binding(cfg, asset_root):
             fields.append('st_model')
         elif provider in {'openai', 'openai-cached'}:
             fields.append('openai_embedding_model')
-        if cfg.vector_db_type == 'opengauss':
-            fields.extend(('vector_db_dialect', 'opengauss_table_name'))
-        elif cfg.vector_db_type == 'milvus':
-            fields.extend(('milvus_collection_name', 'milvus_db_name'))
-        elif cfg.vector_db_type == 'chroma':
-            fields.append('chroma_collection_name')
     result = {key: getattr(cfg, key) for key in fields}
     result['scope_version'] = 2
     result['attachments'] = str(Path(asset_root).resolve()) if asset_root else None
     if cfg.storage_backend == 'sql' or cfg.graph_backend == 'sql':
-        result['sql'] = _database(cfg.sql_connection_string)
-    if not cfg.agfs_retrieval_enabled:
-        if cfg.vector_db_type == 'opengauss':
-            result['vector_sql'] = _database(cfg.opengauss_connection_string)
-        elif cfg.vector_db_type == 'chroma':
-            result['chroma_directory'] = str(Path(cfg.chroma_persist_directory).resolve())
-        elif cfg.vector_db_type == 'milvus':
-            result['milvus'] = _endpoint(cfg.milvus_uri)
+        result['sql'] = sql_locator(cfg.sql_connection_string)
     if cfg.storage_backend == 'agfs':
         result.update(agfs_transport=cfg.agfs_transport, agfs_prefix=cfg.agfs_mount_prefix)
         if cfg.agfs_transport != 'native':
-            result['agfs'] = _endpoint(cfg.agfs_base_url)
+            result['agfs'] = endpoint_locator(cfg.agfs_base_url)
     if cfg.storage_backend == 'agfs' and cfg.agfs_transport == 'native':
         import hashlib
         result['agfs_native'] = dict(
             library=str(Path(cfg.agfs_native_library).resolve()),
             config=str(Path(cfg.agfs_native_config).resolve()),
             config_sha256=hashlib.sha256(Path(cfg.agfs_native_config).read_bytes()).hexdigest())
-    if not cfg.retrieval_uses_lexical_projection:
-        return result
-    lexical = dict(getattr(cfg, 'retrieval_lexical_options', {}) or {})
-    connection = lexical.pop('connection_string', None)
-    # Provider options are schema-validated by the lexical factory; credentials
-    # belong only to its connection field, which is reduced to a locator.
-    result['lexical'] = {key: value for key, value in lexical.items() if key == 'table_name' or isinstance(value, (int, float, bool))}
-    result['lexical_database'] = _database(connection)
-    if not connection:
-        if cfg.opengauss_connection_string:
-            result['vector_sql'] = _database(cfg.opengauss_connection_string)
-        else:
-            result['sql'] = _database(cfg.sql_connection_string)
+    if cfg.retrieval_uses_lexical_projection:
+        lexical = dict(getattr(cfg, 'retrieval_lexical_options', {}) or {})
+        connection = lexical.pop('connection_string', None)
+        # Provider options are schema-validated by the lexical factory; credentials
+        # belong only to its connection field, which is reduced to a locator.
+        result['lexical'] = {key: value for key, value in lexical.items() if key == 'table_name' or isinstance(value, (int, float, bool))}
+        result['lexical_database'] = sql_locator(connection)
+        if not connection:
+            if cfg.opengauss_connection_string:
+                result['vector_sql'] = sql_locator(cfg.opengauss_connection_string)
+            else:
+                result['sql'] = sql_locator(cfg.sql_connection_string)
+    if not cfg.agfs_retrieval_enabled:
+        binding = vector_migration_binding(cfg.vector_db_type)
+        if binding is None:
+            raise PackageError("target vector backend has no registered migration binding")
+        locator = binding(cfg)
+        if not locator or any(key in result and result[key] != value for key, value in locator.items()):
+            raise PackageError("invalid vector migration resource binding")
+        result.update(locator)
     return result
 
 
@@ -107,7 +91,7 @@ def backup_components(cfg, incoming, adapter, indexes, lifetime, *, asset_root=N
         def identity():
             if cfg.agfs_transport == 'native':
                 return native_recovery_scope(adapter.prefix)
-            return {"endpoint": _endpoint(cfg.agfs_base_url), "prefix": adapter.prefix}
+            return {"endpoint": endpoint_locator(cfg.agfs_base_url), "prefix": adapter.prefix}
         result['content'] = AGFSTreeBackup(adapter.client, roots, identity, recovery_write_scope=recovery_write_scope)
     if indexes.vector is not None:
         result['vectors'] = vector_backup(

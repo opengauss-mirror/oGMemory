@@ -129,3 +129,47 @@ def test_sql_chroma_binding_ignores_inactive_resource_locators(tmp_path):
     assert importer._matches_binding(json.dumps([legacy, None]))
     legacy['sql'] = {'dbname': 'other'}
     assert not importer._matches_binding(json.dumps([legacy, None]))
+
+
+def test_registered_vector_controls_scope_and_resource_binding_without_opening_it(monkeypatch):
+    from providers.unified_config import OgMemConfig
+    from providers.vector_index import factory
+    from service.migration.bundle import configuration_binding
+    from service.migration.description import validate_migration_scope
+    from tests.unit.service.migration.test_migration_scope import source_environment
+
+    monkeypatch.setattr(factory, '_PROVIDERS', dict(factory._PROVIDERS))
+    cfg = OgMemConfig(storage_backend='sql', sql_dialect='opengauss')
+    cfg.vector_db_type = 'registered-test'
+    source = source_environment()
+    manifest = {'source_environment': source}
+    with pytest.raises(PackageError):
+        validate_migration_scope(manifest, cfg)
+    factory.register_vector_provider(cfg.vector_db_type, lambda _: pytest.fail('opened during scope check'),
+                                     migration_binding=lambda _: {'test_resource': 'instance-a'})
+    validate_migration_scope(manifest, cfg)
+    assert configuration_binding(cfg, None)['test_resource'] == 'instance-a'
+    source['vector_storage']['backend'] = cfg.vector_db_type
+    cfg.vector_db_type = 'milvus'
+    validate_migration_scope(manifest, cfg)
+
+
+@pytest.mark.parametrize("backend, fields", [
+    ("chroma", {"chroma_collection_name": "docs", "chroma_directory": "/store"}),
+    ("milvus", {"milvus_collection_name": "docs", "milvus_db_name": "test",
+                "milvus": {"scheme": "https", "host": "example.test", "port": 123, "path": ""}}),
+    ("opengauss", {"opengauss_table_name": "docs", "vector_db_dialect": "postgresql",
+                   "vector_sql": {"host": "localhost", "hostaddr": None, "port": None,
+                                  "dbname": "test", "service": None}}),
+])
+def test_builtin_vector_locators_preserve_persisted_field_names(backend, fields):
+    from providers.unified_config import OgMemConfig
+    from providers.vector_index.factory import vector_migration_binding
+
+    cfg = OgMemConfig()
+    cfg.chroma_collection_name, cfg.chroma_persist_directory = "docs", "/store"
+    cfg.milvus_collection_name, cfg.milvus_db_name = "docs", "test"
+    cfg.milvus_uri = "https://alice:secret@example.test:123"
+    cfg.opengauss_table_name, cfg.vector_db_dialect = "docs", "postgresql"
+    cfg.opengauss_connection_string = "host=localhost dbname=test user=alice password=secret"
+    assert vector_migration_binding(backend)(cfg) == fields

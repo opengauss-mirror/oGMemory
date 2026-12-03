@@ -2,7 +2,6 @@ from dataclasses import replace
 
 import pytest
 
-from core.models import IndexRecord
 from service.migration.package import PackageError
 from service.migration.vector_backup import VectorBackup
 
@@ -68,7 +67,7 @@ def test_recovery_comparison_tolerates_only_vector_roundoff():
 def test_legacy_sql_vector_backup_refused_before_target_access(tmp_path):
     from types import SimpleNamespace
 
-    index = SimpleNamespace(recovery_table=lambda: pytest.fail("unexpected target access"))
+    index = SimpleNamespace(migration_backup_format="sql-table", recovery_table=lambda: pytest.fail("unexpected target access"))
     with pytest.raises(PackageError, match="lacks physical columns"):
         VectorBackup(index).restore(tmp_path / "old.sqlite", {"records": 1})
 
@@ -104,3 +103,10 @@ def test_legacy_chroma_manifest_rejected_before_target_write(vector, tmp_path):
     with pytest.raises(PackageError, match="Chroma backup format"):
         backup.restore(path, legacy)
     assert vector._collection.get(ids=["original"], include=["uris"])["uris"] == ["file:///legacy"]
+
+
+def test_backup_requires_explicit_format():
+    from types import SimpleNamespace
+
+    with pytest.raises(PackageError, match="backup format"):
+        VectorBackup(SimpleNamespace(iter_records=lambda: iter(())))

@@ -14,6 +14,7 @@ class SQLDialect(ABC):
     """Own database-specific SQL and capabilities used by storage adapters."""
 
     name: str
+    migration_admin_query: str | None = None
     supports_batch_claim: bool = True
     lock_timeout_parameter: str | None = "lock_timeout"
 
@@ -109,3 +110,13 @@ def resolve_sql_dialect(value: str | SQLDialect | None) -> SQLDialect:
     from fs.sql_adapter.postgresql_dialect import PostgreSQLDialect
 
     return PostgreSQLDialect()
+
+
+def migration_dialect_supported(name: str | None) -> bool:
+    if not name:
+        return False
+    try:
+        dialect = resolve_sql_dialect(name)
+    except ValueError:
+        return False
+    return dialect.name == name and dialect.migration_admin_query is not None

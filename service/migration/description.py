@@ -128,13 +128,16 @@ def validate_migration_scope(manifest, cfg):
     if content["backend"] != cfg.storage_backend:
         raise PackageError("当前仅支持同源迁移：内容存储类型必须一致。")
     if cfg.storage_backend == "sql":
+        from fs.sql_adapter.dialect import migration_dialect_supported
         from fs.sql_adapter.pool import resolve_connection_dialect
 
         dialect = resolve_connection_dialect(cfg.sql_dialect, getattr(cfg, "sql_connection_string", ""))
-        if content["database_type"] not in {"opengauss", "postgresql"} or dialect.name not in {"opengauss", "postgresql"}:
-            raise PackageError("当前仅支持同源迁移：SQL 数据库类型须为 PostgreSQL 或 openGauss。")
+        if not migration_dialect_supported(content["database_type"]) or not migration_dialect_supported(dialect.name):
+            raise PackageError("当前仅支持同源迁移：源或目标 SQL 方言未声明在线迁移能力。")
     vector = "none" if getattr(cfg, "agfs_retrieval_enabled", False) else cfg.vector_db_type
-    persistent = {"opengauss", "milvus", "chroma"}
+    from providers.vector_index.factory import vector_migration_binding
     source_vector = source["vector_storage"]["backend"]
-    if source_vector != vector and not {source_vector, vector} <= persistent:
-        raise PackageError("当前仅支持同源迁移：向量后端必须一致。")
+    if source_vector == vector == "none":
+        return
+    if not vector_migration_binding(source_vector) or not vector_migration_binding(vector):
+        raise PackageError("当前同源迁移要求向量后端必须一致或双方都支持持久索引迁移。")
