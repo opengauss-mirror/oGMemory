@@ -1086,3 +1086,27 @@ def test_sql_to_agfs_rejects_hidden_skill_directory(tmp_path):
         with pytest.raises(PackageError, match="AGFS target uses a reserved directory"):
             operation(package)
         assert not target.files and not target.directories
+
+
+@pytest.mark.parametrize("conflict", ["empty_directory", "encoded_alias"])
+def test_sql_to_agfs_rejects_existing_physical_path_conflicts(tmp_path, conflict):
+    from fs.agfs_adapter.agfs_context_fs import uri_to_path
+
+    target = Files()
+    incoming = node()
+    if conflict == "empty_directory":
+        target.mkdir("/local" + uri_to_path(incoming["uri"]) + "content.md")
+        error = "directory collides with a node payload"
+    else:
+        AGFSStorage(config(), target).restore("nodes", [incoming])
+        incoming = dict(incoming, uri=incoming["uri"].replace("/editor", "/%65ditor"))
+        error = "two records resolve to the same storage path"
+    before = dict(target.files), set(target.directories)
+    package = tmp_path / "source.tar.gz"
+    write_package(package, {"nodes": [incoming], "archives": [], "relations": []},
+                  source_backend="sql", source_version="test")
+    migration = service(target)
+    for operation in (migration.preview, migration.import_package):
+        with pytest.raises(PackageError, match=error):
+            operation(package)
+        assert (target.files, target.directories) == before

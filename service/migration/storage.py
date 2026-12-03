@@ -554,7 +554,11 @@ class AGFSStorage:
     def validate_restore(self, inv, existing=None):
         inventories = (inv,) if existing is None else (inv, existing)
         for inventory in inventories:
-            for path in inventory.storage_paths():
+            for path, kind, key in inventory.storage_paths():
+                if inventory is inv and existing is not None:
+                    owner = existing.storage_identity(path)
+                    if owner is not None and owner != (kind, key):
+                        raise PackageError(f"two records resolve to the same storage path: {path}")
                 if any(len(part.encode("utf-8")) > 255 for part in (self.prefix + path).split("/")):
                     raise PackageError("AGFS target path component exceeds 255 UTF-8 bytes")
                 parts = path.strip("/").split("/")
@@ -563,8 +567,14 @@ class AGFSStorage:
                         raise PackageError(f"AGFS target uses a reserved directory: {path}")
                     if part in self.FILES:
                         parent = "/" + "/".join(parts[:index]) + "/"
-                        if any(item.has_storage_path(parent) for item in inventories):
+                        if any(item.storage_identity(parent) for item in inventories):
                             raise PackageError(f"AGFS target directory collides with a node payload: {path}")
+
+        # Structural directories (including empty ones) have no inventory row.
+        for path, _, _ in inv.storage_paths():
+            for entry in self._ls(self.prefix + path):
+                if entry.get("isDir") and entry["name"] in self.FILES:
+                    raise PackageError(f"AGFS target directory collides with a node payload: {path}{entry['name']}")
 
     def _node(self, path, meta):
         account, _ = identity(meta["uri"])

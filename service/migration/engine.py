@@ -62,7 +62,7 @@ class Inventory:
             "CREATE TABLE refs (source TEXT, target TEXT, account TEXT, archive INTEGER)"
         )
         self.db.execute("CREATE TABLE archives (account TEXT, id TEXT, uri TEXT)")
-        self.db.execute("CREATE TABLE locations (path TEXT PRIMARY KEY)")
+        self.db.execute("CREATE TABLE locations (path TEXT PRIMARY KEY, kind TEXT NOT NULL, key TEXT NOT NULL)")
         self.db.execute("CREATE INDEX archive_identity ON archives(account,id)")
         self.db.execute(
             "CREATE INDEX record_scope ON records "
@@ -95,7 +95,7 @@ class Inventory:
 
             uri = r["uri"] if kind == "nodes" else archive_uri(r)
             try:
-                self.db.execute("INSERT INTO locations VALUES(?)", (uri_to_path(uri),))
+                self.db.execute("INSERT INTO locations VALUES(?,?,?)", (uri_to_path(uri), kind, key))
             except sqlite3.IntegrityError as exc:
                 raise PackageError("two records resolve to the same storage path") from exc
         if kind == "archives":
@@ -116,11 +116,10 @@ class Inventory:
             self._references(r["metadata"], key, r["account_id"])
 
     def storage_paths(self):
-        for (path,) in self.db.execute("SELECT path FROM locations"):
-            yield path
+        yield from self.db.execute("SELECT path,kind,key FROM locations")
 
-    def has_storage_path(self, path):
-        return self.db.execute("SELECT 1 FROM locations WHERE path=?", (path,)).fetchone() is not None
+    def storage_identity(self, path):
+        return self.db.execute("SELECT kind,key FROM locations WHERE path=?", (path,)).fetchone()
 
     def _references(self, value, source, account):
         if isinstance(value, dict):
