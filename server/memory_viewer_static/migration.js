@@ -32,9 +32,11 @@ async function api(path, options = {}) {
       return {};
     });
   } catch (error) {
-    if (error?.name === 'TimeoutError') {
-      // 响应头已收到时保留原 HTTP 状态（401/403/404 按既定规则退出轮询并
-      // 触发重连表单）；仅连接阶段的超时才按无状态网络失败处理。
+    // Chromium 对"已返回响应头、正文被超时中止"抛 AbortError（连接阶段超时为
+    // TimeoutError），两者都按超时处理：响应头已收到时保留原 HTTP 状态
+    // （401/403/404 按既定规则退出轮询并触发重连表单）；仅连接阶段超时才是
+    // 无状态网络失败。当前无调用方传入外部 signal，AbortError 只会来自超时。
+    if (error?.name === 'TimeoutError' || error?.name === 'AbortError') {
       throw Object.assign(new Error('请求超时，请检查迁移服务连接后重试。'), { status: response ? response.status : 0 });
     }
     throw error;
