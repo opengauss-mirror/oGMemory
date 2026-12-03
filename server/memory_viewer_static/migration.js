@@ -19,19 +19,24 @@ async function api(path, options = {}) {
   // 默认 30 秒超时：连接挂死时及时失败并解除按钮锁定；上传迁移包
   // （可达数 GiB）不设超时，由调用方传 timeout: 0 关闭。
   const { timeout = 30000, ...init } = options;
-  let response;
+  let response, data;
   try {
     response = await fetch('/api/migration/' + path, {
       ...init, credentials: 'same-origin',
       signal: init.signal || (timeout ? AbortSignal.timeout(timeout) : undefined),
     });
+    // 响应体读取同样受超时控制：已返回响应头但正文停滞时，超时/中止的拒绝
+    // 必须向上传播——否则被下方兜底转成空对象，调用方会把超时当成成功。
+    data = await response.json().catch((error) => {
+      if (error?.name === 'TimeoutError' || error?.name === 'AbortError') throw error;
+      return {};
+    });
   } catch (error) {
-    if (error.name === 'TimeoutError') {
+    if (error?.name === 'TimeoutError') {
       throw Object.assign(new Error('请求超时，请检查迁移服务连接后重试。'), { status: 0 });
     }
     throw error;
   }
-  const data = await response.json().catch(() => ({}));
   if (!response.ok) {
     const error = new Error(data.error || '请求失败（HTTP ' + response.status + '）。');
     error.status = response.status;
