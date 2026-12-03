@@ -7,14 +7,17 @@ const path = require("node:path");
 const puppeteer = require("puppeteer");
 
 for (const role of ["MEMBER", "ADMIN", "ROOT"]) test(`memoryBot ${role} dedicated identity, sources, conversation and plans`, {timeout: 120000}, async () => {
-  const bindings = [], sessions = [], writes = [], previews = [], errors = [], sources = [];
+  const bindings = [], sessions = [], writes = [], previews = [], errors = [], sources = [], templates = [];
   let sequence = 0;
   const owner = "user:alice", knowledgeBase = "6363f4f3-41f9-492f-b72c-bf70db287c21";
-  // 含失效引用资料的存量计划：编辑弹窗不得因单个 404 打不开。
+  // 含失效/暂时不可访问引用资料与已删除归属会话的存量计划：编辑弹窗不得因此打不开。
   const planFixture = {schedule_id: "schedule_9", session_id: "session_1", revision: 1, state: "active", name: "存量周报",
     rule: {type: "weekly", weekdays: [5], local_time: "09:00"}, timezone: "Asia/Shanghai", next_run_at: "2026-12-04T01:00:00Z",
-    task_input: {text: "汇总周报", file_ids: ["f_ok", "f_gone"], output_format: "markdown"}};
-  const schedules = [planFixture];
+    task_input: {text: "汇总周报", file_ids: ["f_ok", "f_gone", "f_flaky"], output_format: "markdown"}};
+  const orphanFixture = {schedule_id: "schedule_8", session_id: "session_dead", revision: 1, state: "active", name: "孤儿计划",
+    rule: {type: "once", at: "2026-12-05T01:00:00Z"}, timezone: "Asia/Shanghai", next_run_at: "2026-12-05T01:00:00Z",
+    task_input: {text: "孤儿任务", file_ids: [], template_id: "weekly", output_format: "markdown"}};
+  const schedules = [planFixture, orphanFixture];
   const server = http.createServer(async (req, res) => {
     const url = new URL(req.url, "http://localhost");
     const json = data => { res.writeHead(200, {"Content-Type": "application/json"}); res.end(JSON.stringify({data})); };
@@ -60,16 +63,21 @@ for (const role of ["MEMBER", "ADMIN", "ROOT"]) test(`memoryBot ${role} dedicate
         return json({items: rows.filter(item => item.display_name.includes(url.searchParams.get("q") || "")), selected: rows.filter(item => url.searchParams.getAll("selected_owner_space").includes(item.owner_space)), unavailable: [], next_after: null});
       }
       if (route === "/knowledge-bases") return json({available: true, items: [{id: knowledgeBase, name: "发布资料库", visibility: "private", permissions: {read: true}}, {id: "a3724839-328b-4d13-9141-e8f1c5d8be6a", name: "值班规范", visibility: "shared", permissions: {read: true}}]});
-      if (route === "/templates") return json({items: [{id: "weekly", name: "周报", output: {formats: ["markdown"]}}], next_cursor: null});
-      if (route === "/files") return json({items: [], next_cursor: null});
+      if (route === "/templates") { templates.push(url.pathname + url.search); return json({items: [{id: "weekly", name: "周报", output: {formats: ["markdown"]}}], next_cursor: null}); }
+      // 列表缓存里仍留着已被删除的 f_gone：回归"确认失效需同步清出本地缓存"。
+      if (route === "/files") return json({items: [{file_id: "f_gone", name: "过期资料.txt", state: "ready"}], next_cursor: null});
       if (route === "/files/f_ok") return json({file_id: "f_ok", name: "发布记录.txt", state: "ready"});
       if (route === "/files/f_gone") { res.writeHead(404, {"Content-Type": "application/json"}); res.end(JSON.stringify({error: {code: "NOT_FOUND", message: "文件不存在或不可访问"}})); return; }
+      if (route === "/files/f_flaky") { res.writeHead(503, {"Content-Type": "application/json"}); res.end(JSON.stringify({error: {code: "DEPENDENCY_UNAVAILABLE", message: "服务暂时不可用"}})); return; }
+      if (route === "/sessions/session_dead") { res.writeHead(404, {"Content-Type": "application/json"}); res.end(JSON.stringify({error: {code: "NOT_FOUND", message: "会话不存在或不可访问"}})); return; }
       if (route === "/schedules" && req.method === "GET") return json({items: schedules, next_cursor: null});
       if (route === "/schedules" && req.method === "POST") {
         const item = {schedule_id: "schedule_1", state: "active", next_run_at: new Date().toISOString(), ...body}; schedules.push(item); return json(item);
       }
       if (route === "/schedules/schedule_9" && req.method === "GET") return json(planFixture);
       if (route === "/schedules/schedule_9" && req.method === "PATCH") { planFixture.revision += 1; Object.assign(planFixture, {name: body.name, rule: body.rule, task_input: body.task_input}); return json(planFixture); }
+      if (route === "/schedules/schedule_8" && req.method === "GET") return json(orphanFixture);
+      if (route === "/schedules/schedule_8" && req.method === "PATCH") { orphanFixture.revision += 1; Object.assign(orphanFixture, {name: body.name, rule: body.rule, task_input: body.task_input}); return json(orphanFixture); }
       if (route === "/sessions" && req.method === "GET") return json({items: sessions, next_cursor: null});
       if (route === "/sessions" && req.method === "POST") {
         const binding = bindings.find(item => item.binding_id === body.binding_id);
@@ -176,28 +184,44 @@ for (const role of ["MEMBER", "ADMIN", "ROOT"]) test(`memoryBot ${role} dedicate
     assert.equal(writes.find(item => item.route === "/schedules").body.session_id, "session_2");
     assert.equal(sessions[1].binding_id, "bi_1"); assert.deepEqual(sessions[1].scope.knowledge_base_ids, [knowledgeBase]);
 
-    // 编辑存量计划：任一引用资料已删除（404）时弹窗必须能打开并提示失效项，保存后移除引用。
-    await page.locator('[data-action="edit-plan"]').click();
+    // 编辑存量计划：确认失效（404）的附件移除引用并清出本地缓存；暂时不可访问
+    // （503）的附件保留引用；弹窗必须能打开，等"编辑计划"真正渲染后再断言。
+    await page.locator('[data-action="edit-plan"][data-id="schedule_9"]').click();
+    await page.waitForFunction(() => document.querySelector("#dialog").open && document.querySelector("#dialog-title").textContent === "编辑计划");
     await page.waitForSelector('#dialog [name="file_ids"]');
-    assert.equal(await page.$eval("#dialog-title", node => node.textContent), "编辑计划");
     assert.match(await page.$eval("#dialog form", node => node.textContent), /1 份引用资料已不可访问/);
-    assert.deepEqual(await page.$$eval('#dialog [name="file_ids"] option', nodes => nodes.map(node => node.value)), ["f_ok"]);
+    assert.match(await page.$eval("#dialog form", node => node.textContent), /1 份引用资料暂时无法访问/);
+    assert.deepEqual(await page.$$eval('#dialog [name="file_ids"] option', nodes => nodes.map(node => node.value)), ["f_ok", "f_flaky"]);
     await page.click('#dialog button[type="submit"]');
     await page.waitForFunction(() => !document.querySelector("#dialog").open);
     const planUpdate = writes.find(item => item.route === "/schedules/schedule_9");
-    assert.deepEqual(planUpdate.body.task_input.file_ids, ["f_ok"]);
+    assert.deepEqual(planUpdate.body.task_input.file_ids, ["f_ok", "f_flaky"]);
+
+    // 编辑归属会话已删除的计划：弹窗打开、会话以占位项展示、基础修改可保存且保留原模板。
+    await page.locator('[data-action="edit-plan"][data-id="schedule_8"]').click();
+    await page.waitForFunction(() => document.querySelector("#dialog").open && document.querySelector("#dialog-title").textContent === "编辑计划");
+    assert.equal(await page.$eval('#dialog [name="session_id"]', node => node.selectedOptions[0]?.textContent), "会话已不可访问");
+    await page.waitForFunction(() => !document.querySelector('#dialog button[type="submit"]').disabled);
+    await page.click('#dialog button[type="submit"]');
+    await page.waitForFunction(() => !document.querySelector("#dialog").open);
+    const orphanUpdate = writes.find(item => item.route === "/schedules/schedule_8");
+    assert.equal(orphanUpdate.body.task_input.template_id, "weekly");
 
     // 新建计划内嵌套会话设置后按 Esc：应清理搜索防抖定时器并经 onClose 回到计划表单。
     await page.locator('[data-action="new-plan"]').click();
-    await page.waitForSelector('#dialog [name="binding_id"]');
+    await page.waitForFunction(() => document.querySelector("#dialog").open && document.querySelector("#dialog-title").textContent === "新建计划" && document.querySelector('#dialog [name="binding_id"]'));
     await page.select('#dialog [name="session_id"]', "new");
     await page.waitForFunction(() => [...document.querySelectorAll("#dialog button")].some(node => node.textContent === "配置专用身份与读取范围" && !node.disabled && node.offsetParent !== null));
     await clickText("配置专用身份与读取范围");
     await page.waitForSelector("#dialog[open] .identity-config");
+    // 搜索框在"记忆来源"页签（默认显示"会话身份"）：先切页签再输入。
+    await clickText("记忆来源");
+    await page.waitForSelector('[aria-label="搜索记忆来源"]', {visible: true});
     // 等打开弹窗触发的初始 /memory-sources 落账并稳定，避免与后续计数混淆。
     let lastSources = -1;
     while (sources.length !== lastSources) { lastSources = sources.length; await new Promise(resolve => setTimeout(resolve, 200)); }
     await page.type('[aria-label="搜索记忆来源"]', "发布计划");
+    await page.waitForFunction(() => document.querySelector('[aria-label="搜索记忆来源"]').value === "发布计划");
     await page.keyboard.press("Escape");
     await page.waitForFunction(() => document.querySelector("#dialog").open && document.querySelector("#dialog-title").textContent === "新建计划" && document.querySelector('#dialog [name="binding_id"]'));
     // 防抖定时器已随关闭清理：不得再发出带该查询的 /memory-sources 请求。
@@ -205,6 +229,34 @@ for (const role of ["MEMBER", "ADMIN", "ROOT"]) test(`memoryBot ${role} dedicate
     assert.ok(!sources.includes("发布计划"));
     await page.keyboard.press("Escape");
     await page.waitForFunction(() => !document.querySelector("#dialog").open);
+
+    if (role !== "MEMBER") {
+      // 重入收尾回归：嵌套设置内"使用所选用户"会再次 configure（dialog 仅替换内
+      // 容不触发 close），其后 Esc 只应执行一次 onClose——恢复表单只发一轮模板请求。
+      await page.locator('[data-action="new-plan"]').click();
+      await page.waitForFunction(() => document.querySelector("#dialog").open && document.querySelector("#dialog-title").textContent === "新建计划" && document.querySelector('#dialog [name="binding_id"]'));
+      await page.select('#dialog [name="session_id"]', "new");
+      await page.waitForFunction(() => [...document.querySelectorAll("#dialog button")].some(node => node.textContent === "配置专用身份与读取范围" && !node.disabled && node.offsetParent !== null));
+      await clickText("配置专用身份与读取范围");
+      await page.waitForSelector("#dialog[open] .identity-config");
+      if (role === "ROOT") {
+        await page.waitForFunction(() => [...document.querySelector('[aria-label="执行租户"]').options].some(option => option.value === "acme"));
+        await page.select('[aria-label="执行租户"]', "acme");
+      }
+      await page.waitForFunction(() => [...document.querySelector('[aria-label="执行用户"]').options].some(option => option.value === "alice"));
+      await page.select('[aria-label="执行用户"]', "alice");
+      const sourcesAtReconfigure = sources.length;
+      await clickText("使用所选用户");
+      // 新面板挂载的确定性信号：重入的 configure 会再次触发初始 /memory-sources。
+      while (sources.length <= sourcesAtReconfigure) await new Promise(resolve => setTimeout(resolve, 50));
+      const templatesBefore = templates.length;
+      await page.keyboard.press("Escape");
+      await page.waitForFunction(() => document.querySelector("#dialog").open && document.querySelector("#dialog-title").textContent === "新建计划" && document.querySelector('#dialog [name="binding_id"]'));
+      await new Promise(resolve => setTimeout(resolve, 400));
+      assert.equal(templates.length, templatesBefore + 1);
+      await page.keyboard.press("Escape");
+      await page.waitForFunction(() => !document.querySelector("#dialog").open);
+    }
 
     await page.click('[data-page="chat"]'); await page.click('[data-action="open-session"][data-id="session_1"]');
     await page.waitForFunction(() => document.querySelector("#page-title").textContent === "整理发布事项");

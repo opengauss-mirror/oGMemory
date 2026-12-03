@@ -1203,19 +1203,22 @@
     const sessions = new Map(firstPage.items.map(session => [session.session_id, session]));
     let sessionCursor = firstPage.next_cursor;
     const selectedSessionId = plan?.session_id || state.session?.session_id;
-    // 任一引用资料/归属会话失效（404）不应阻断编辑：按结果收集，失效资料提示后随保存移除引用。
+    // 引用资料/归属会话失效不应阻断编辑：确认失效（404）的资料提示后随保存移除
+    // 引用并同步清出本地缓存；暂时性失败（5xx/网络/超时）保留引用，避免误删。
     const requestedFileIds = plan?.task_input?.file_ids || [];
     const [selectedSession, fileResults] = await Promise.all([
       selectedSessionId && !sessions.has(selectedSessionId) ? api(`/sessions/${id(selectedSessionId)}?limit=1`).catch(() => null) : null,
       Promise.allSettled(requestedFileIds.map(fileId => api(`/files/${id(fileId)}`))),
     ]);
     if (selectedSession) sessions.set(selectedSessionId, selectedSession.session);
-    else if (plan && selectedSessionId && !sessions.has(selectedSessionId)) sessions.set(selectedSessionId, {session_id: selectedSessionId, title: "会话已不可访问"});
+    else if (plan && selectedSessionId && !sessions.has(selectedSessionId)) sessions.set(selectedSessionId, {session_id: selectedSessionId, title: "会话已不可访问", unreachable: true});
     const availableFiles = new Map(state.files.filter(item => item.state === "ready").map(file => [file.file_id, file]));
-    const missingFileIds = [];
+    const missingFileIds = [], unreachableFileIds = [];
     for (const [index, result] of fileResults.entries()) {
+      const fileId = requestedFileIds[index];
       if (result.status === "fulfilled") availableFiles.set(result.value.file_id, result.value);
-      else missingFileIds.push(requestedFileIds[index]);
+      else if (result.reason?.status === 404) { missingFileIds.push(fileId); availableFiles.delete(fileId); }
+      else { unreachableFileIds.push(fileId); availableFiles.set(fileId, {file_id: fileId, name: `${fileId}（暂时无法访问）`}); }
     }
     let planTemplates = [];
     const form = formDialog(plan ? "编辑计划" : "新建计划", '<label class="full">计划名称<input name="name" required maxlength="128" placeholder="例如：周五工作周报"></label><label class="full">归属会话<select name="session_id" required></select></label><label class="full" data-plan-agent>新会话专用身份<select name="binding_id"></select></label><label class="full">任务内容<textarea name="text" placeholder="到点需要完成什么？"></textarea></label><label>执行模板<select name="template_id"></select></label><label>成果格式<select name="output_format"><option value="markdown">Markdown</option><option value="csv">CSV</option></select></label><label class="full">引用资料（可多选）<select name="file_ids" multiple size="3"></select></label><label>执行频率<select name="rule_type"><option value="once">一次提醒</option><option value="weekly">每周</option><option value="interval">固定间隔</option></select></label><label>时区<input name="timezone" required></label><label class="full" data-rule="once">一次时间（本机时区）<input name="at" type="datetime-local"></label><label class="full" data-rule="interval" hidden>间隔秒数<input name="interval_seconds" type="number" min="60" max="31536000" value="3600"></label><div class="full" data-rule="weekly" hidden><p class="form-help">星期</p><div class="weekdays"></div><label class="form-field">当地时间<input name="local_time" type="time" value="09:00"></label></div><p class="form-help full">执行结果会显示在所选会话，可在会话中继续追问。</p>', plan ? "保存修改" : "创建计划", async (form, key) => {
@@ -1323,7 +1326,19 @@
       configurePlan.hidden = fields.session_id.value !== "new";
       const selectedIdentity = identity.bindings().find(item => item.agent_id === agentId);
       planSummary.textContent = `${selectedIdentity?.display_name || "会话助手"} · ${scope.memory_owners?.length || 0} 个记忆来源 · ${scope.knowledge_base_ids?.length || 0} 个知识库`;
-      if (!agentId) { templateError.textContent = "请配置已就绪的专用身份。"; templateFeedback.hidden = false; return; }
+      if (!agentId) {
+        if (session?.unreachable && plan) {
+          // 归属会话不可访问且无可用 Agent 上下文：模板无法按会话校验，保留原
+          // 模板引用，允许保存名称/规则等基础修改，由服务端最终校验。
+          planTemplates = plan.task_input?.template_id ? [{id: plan.task_input.template_id, name: "原执行模板", output: {formats: [plan.task_input.output_format || "markdown"]}}] : [];
+          fields.template_id.replaceChildren();
+          for (const item of planTemplates) option(fields.template_id, item.id, item.name, true);
+          fields.template_id.disabled = save.disabled = false;
+          updatePlanFormats();
+          return;
+        }
+        templateError.textContent = "请配置已就绪的专用身份。"; templateFeedback.hidden = false; return;
+      }
       const selected = fields.template_id.value || plan?.task_input?.template_id;
       const templates = []; let cursor = null;
       try {
@@ -1362,11 +1377,11 @@
     fields.session_id.addEventListener("change", refreshPlanTemplates);
     fields.template_id.addEventListener("change", updatePlanFormats);
     for (const file of availableFiles.values()) option(fields.file_ids, file.file_id, file.name, plan?.task_input?.file_ids?.includes(file.file_id));
-    if (missingFileIds.length) {
-      const missingNotice = el("p", `有 ${missingFileIds.length} 份引用资料已不可访问，保存后将移除其引用。`, "form-help full");
-      missingNotice.setAttribute("role", "status");
-      fields.file_ids.closest("label").after(missingNotice);
-    }
+    const fileNotices = [];
+    if (missingFileIds.length) fileNotices.push(el("p", `有 ${missingFileIds.length} 份引用资料已不可访问，保存后将移除其引用。`, "form-help full"));
+    if (unreachableFileIds.length) fileNotices.push(el("p", `有 ${unreachableFileIds.length} 份引用资料暂时无法访问，已保留引用；如需移除请稍后重试编辑。`, "form-help full"));
+    for (const notice of fileNotices) notice.setAttribute("role", "status");
+    if (fileNotices.length) fields.file_ids.closest("label").after(...fileNotices);
     for (const [index, day] of ["一", "二", "三", "四", "五", "六", "日"].entries()) {
       const label = el("label", day), check = el("input"); check.type = "checkbox"; check.name = "weekday"; check.value = index + 1;
       check.checked = (plan?.rule?.weekdays || [5]).includes(index + 1); label.prepend(check); $(".weekdays", form).append(label);
