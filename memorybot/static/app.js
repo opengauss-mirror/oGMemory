@@ -610,7 +610,10 @@
     form.elements.title.value = selected.title;
   }
   async function archiveSession(sessionId) {
-    const session = state.sessions.find(item => item.session_id === sessionId) || state.session;
+    // 列表并发刷新可能已移除目标：仅接受命中的会话或与目标同 ID 的当前会话，
+    // 避免 null 崩溃，也避免用错 expected_revision 打到其他对象。
+    const session = state.sessions.find(item => item.session_id === sessionId) || (state.session?.session_id === sessionId ? state.session : null);
+    if (!session) return toast("会话已不存在，请刷新列表。");
     const updated = await api(`/sessions/${id(sessionId)}`, {method: "PATCH", body: {expected_revision: session.revision, archived: !session.archived}});
     if (state.session?.session_id === sessionId) { state.session = updated; if (updated.archived) newSession(); }
     await loadSessions(); renderSessions(); showPage(state.page); toast(updated.archived ? "会话已归档" : "会话已恢复");
@@ -1558,14 +1561,14 @@
     if (name === "open-session") return openSession(value);
     if (name === "refresh-sessions") return loadSessions();
     if (name === "more-sessions") return loadSessions(true);
-    if (name === "more-history") return openSession(state.session.session_id, true);
+    if (name === "more-history") { if (state.session) return openSession(state.session.session_id, true); return; }
     if (name === "refresh") return loadPage();
     if (name.startsWith("more-")) return loadCollection(name.slice(5), true);
     if (name === "suggest") { showPage("chat"); $("#message").value = target.dataset.text; resizeComposer(); $("#message").focus(); return; }
     if (name === "upload") return uploadDialog();
     if (name === "add-url") return uploadDialog(true);
     if (name === "download") return download(value);
-    if (name === "attach") { const file = state.files.find(item => item.file_id === value); state.attachments.set(value, file.name); showPage("chat"); renderAttachments(); identity.queue(); updateComposer(); toast("资料已加入下一条消息"); return; }
+    if (name === "attach") { const file = state.files.find(item => item.file_id === value); if (!file) return toast("资料已不可用，请刷新后重试。"); state.attachments.set(value, file.name); showPage("chat"); renderAttachments(); identity.queue(); updateComposer(); toast("资料已加入下一条消息"); return; }
     if (name === "remove-attachment") { state.attachments.delete(value); renderAttachments(); identity.queue(); updateComposer(); return; }
     if (name === "open-task") return openTask(value);
     if (name === "refresh-task") return getTask(value);

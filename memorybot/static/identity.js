@@ -283,7 +283,9 @@ window.createBotIdentity = function ({api, adminApi, state, $, el, button, optio
     const run = async callback => {
       if (pending) return;
       pending = true; feedback.hidden = true; pane.setAttribute("aria-busy", "true");
-      for (const control of pane.querySelectorAll("button")) control.disabled = true;
+      // 页签仅切换显示、取消走统一关闭收尾，均无加载副作用：加载期间保持可用，
+      // 接口慢时用户仍可退出或查看其他页签。
+      for (const control of pane.querySelectorAll("button:not([data-keep-enabled])")) control.disabled = true;
       try { await callback(); } catch (failure) { showError(failure); }
       finally { pending = false; pane.removeAttribute("aria-busy"); for (const control of pane.querySelectorAll("button")) control.disabled = false; }
     };
@@ -298,7 +300,7 @@ window.createBotIdentity = function ({api, adminApi, state, $, el, button, optio
     }
     function section(title) {
       const index = tabPanels.length, tab = el("button", title, "settings-tab"); tab.type = "button";
-      tab.id = `bot-settings-tab-${index}`; tab.setAttribute("role", "tab");
+      tab.dataset.keepEnabled = ""; tab.id = `bot-settings-tab-${index}`; tab.setAttribute("role", "tab");
       const node = el("section", null, "settings-section");
       node.id = `bot-settings-panel-${index}`; node.setAttribute("role", "tabpanel"); node.setAttribute("aria-labelledby", tab.id);
       tab.setAttribute("aria-controls", node.id); tab.setAttribute("aria-selected", String(index === 0)); tab.tabIndex = index === 0 ? 0 : -1; node.hidden = index !== 0;
@@ -334,7 +336,8 @@ window.createBotIdentity = function ({api, adminApi, state, $, el, button, optio
         const result = await adminApi("/accounts" + query({limit: 30, after: more ? accountAfter : null}));
         for (const item of result.accounts || []) option(account, item.account_id, item.account_id, item.account_id === target?.account_id);
         accountAfter = result.next_after; accountsMore.hidden = !accountAfter;
-        await loadUsers();
+        // 追加更多租户不影响当前租户的用户列表：仅首次加载联动重置。
+        if (!more) await loadUsers();
       }
       option(account, "", "选择租户");
       if (String(actor.role).toUpperCase() === "ROOT") accountsMore.addEventListener("click", () => run(() => loadAccounts(true)));
@@ -503,6 +506,7 @@ window.createBotIdentity = function ({api, adminApi, state, $, el, button, optio
     clearSource.addEventListener("click", () => { clearTimeout(sourceTimer); sourceQuery.value = ""; clearSource.hidden = true; sourceQuery.focus(); loadSources().catch(showError); });
     moreSources.addEventListener("click", () => run(() => loadSources(true)));
     const actions = el("div", null, "form-actions"), cancel = button("取消", "", undefined, "secondary"), save = button(forPlan ? "用于新建计划会话" : "保存并用于新会话", "", undefined, "primary");
+    cancel.dataset.keepEnabled = "";
     // 取消/保存之外，× 与 Esc 会不经按钮直接关闭 <dialog>：借宿主的 close 事件
     // 统一收尾（幂等、先摘除监听），保证嵌套调用方经 onClose 回到原表单，且
     // sourceTimer 清理与在途请求失效不因关闭路径不同而遗漏。

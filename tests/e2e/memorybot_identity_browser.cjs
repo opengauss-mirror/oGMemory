@@ -27,7 +27,12 @@ for (const role of ["MEMBER", "ADMIN", "ROOT"]) test(`memoryBot ${role} dedicate
         const content = await fs.readFile(path.join(__dirname, "../..", name));
         res.writeHead(200, {"Content-Type": name.endsWith(".js") ? "application/javascript" : name.endsWith(".css") ? "text/css" : "text/html"}); res.end(content); return;
       }
-      if (url.pathname === "/api/v1/admin/accounts") return json({accounts: [{account_id: "acme"}], next_after: null});
+      if (url.pathname === "/api/v1/admin/accounts") {
+        // 分页租户：第二页延迟返回，用于"加载更多租户"期间按钮可用性与用户列表保持断言。
+        const after = url.searchParams.get("after");
+        if (after === "p2") { await new Promise(resolve => setTimeout(resolve, 800)); return json({accounts: [{account_id: "beta"}], next_after: null}); }
+        return json({accounts: [{account_id: "acme"}], next_after: "p2"});
+      }
       if (url.pathname === "/api/v1/admin/accounts/acme/users") return json({users: [{user_id: "alice"}], next_after: null});
       let raw = ""; for await (const chunk of req) raw += chunk;
       const body = raw ? JSON.parse(raw) : {};
@@ -177,6 +182,34 @@ for (const role of ["MEMBER", "ADMIN", "ROOT"]) test(`memoryBot ${role} dedicate
     await page.waitForFunction(() => document.querySelector('[aria-label="Agent 记忆"]').textContent.includes("发布助手（当前 Agent）"));
     assert.equal(await page.$eval('input[value="agent:delivery"]', node => node.checked), true);
     await clickText("保存并用于新会话"); await page.waitForFunction(() => !document.querySelector("#dialog").open);
+
+    if (role === "ROOT") {
+      // "加载更多租户"：追加选项期间取消键与页签保持可用（不随加载禁用），
+      // 且不重置已加载/已选中的执行用户列表。
+      await page.click("#identity-configure");
+      await page.waitForSelector("#dialog[open] .identity-config");
+      await page.waitForFunction(() => [...document.querySelector('[aria-label="执行租户"]').options].some(option => option.value === "acme"));
+      await page.select('[aria-label="执行租户"]', "acme");
+      await page.waitForFunction(() => [...document.querySelector('[aria-label="执行用户"]').options].some(option => option.value === "alice"));
+      await page.select('[aria-label="执行用户"]', "alice");
+      await clickText("加载更多租户");
+      await page.waitForFunction(() => document.querySelector("#dialog .identity-config").getAttribute("aria-busy") === "true");
+      const duringBusy = await page.evaluate(() => ({
+        cancelEnabled: [...document.querySelectorAll("#dialog button")].find(button => button.textContent === "取消")?.disabled !== true,
+        tabEnabled: document.querySelector("#bot-settings-tab-0")?.disabled !== true,
+      }));
+      assert.equal(duringBusy.cancelEnabled, true);
+      assert.equal(duringBusy.tabEnabled, true);
+      await page.waitForFunction(() => [...document.querySelector('[aria-label="执行租户"]').options].some(option => option.value === "beta"));
+      const afterMore = await page.evaluate(() => ({
+        userValue: document.querySelector('[aria-label="执行用户"]').value,
+        userOptions: [...document.querySelector('[aria-label="执行用户"]').options].map(option => option.value),
+      }));
+      assert.equal(afterMore.userValue, "alice");
+      assert.deepEqual(afterMore.userOptions, ["", "alice"]);
+      await clickText("取消");
+      await page.waitForFunction(() => !document.querySelector("#dialog").open);
+    }
 
     await page.click('[data-page="plans"]'); await page.click('[data-action="new-plan"]');
     await page.waitForSelector('#dialog [name="binding_id"]');
