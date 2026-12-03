@@ -25,10 +25,10 @@ async function api(path, options = {}) {
       ...init, credentials: 'same-origin',
       signal: init.signal || (timeout ? AbortSignal.timeout(timeout) : undefined),
     });
-    // 响应体读取同样受超时控制：已返回响应头但正文停滞时，超时/中止的拒绝
-    // 必须向上传播——否则被下方兜底转成空对象，调用方会把超时当成成功。
+    // 2xx 响应体读取/解析失败（断线 TypeError、超时、中止）一律向上传播进入
+    // watch 的有限重试；非 2xx 的解析失败才兜底为空对象，用 HTTP 状态构造错误。
     data = await response.json().catch((error) => {
-      if (error?.name === 'TimeoutError' || error?.name === 'AbortError') throw error;
+      if (response.ok || error?.name === 'TimeoutError' || error?.name === 'AbortError') throw error;
       return {};
     });
   } catch (error) {
