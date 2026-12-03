@@ -502,7 +502,17 @@ window.createBotIdentity = function ({api, adminApi, state, $, el, button, optio
     clearSource.addEventListener("click", () => { clearTimeout(sourceTimer); sourceQuery.value = ""; clearSource.hidden = true; sourceQuery.focus(); loadSources().catch(showError); });
     moreSources.addEventListener("click", () => run(() => loadSources(true)));
     const actions = el("div", null, "form-actions"), cancel = button("取消", "", undefined, "secondary"), save = button(forPlan ? "用于新建计划会话" : "保存并用于新会话", "", undefined, "primary");
-    const finish = () => { clearTimeout(sourceTimer); sourceRequest += 1; dialogVersion += 1; closeDialog(); if (onClose) onClose(); };
+    // 取消/保存之外，× 与 Esc 会不经按钮直接关闭 <dialog>：借宿主的 close 事件
+    // 统一收尾（幂等、先摘除监听），保证嵌套调用方经 onClose 回到原表单，且
+    // sourceTimer 清理与在途请求失效不因关闭路径不同而遗漏。
+    let finished = false;
+    const finish = () => {
+      if (finished) return;
+      finished = true;
+      $("#dialog").removeEventListener("close", finish);
+      clearTimeout(sourceTimer); sourceRequest += 1; dialogVersion += 1; closeDialog(); if (onClose) onClose();
+    };
+    $("#dialog").addEventListener("close", finish);
     cancel.addEventListener("click", finish);
     save.addEventListener("click", () => run(async () => {
       const item = bindings.find(value => value.binding_id === activeBinding);

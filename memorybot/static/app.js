@@ -1203,13 +1203,20 @@
     const sessions = new Map(firstPage.items.map(session => [session.session_id, session]));
     let sessionCursor = firstPage.next_cursor;
     const selectedSessionId = plan?.session_id || state.session?.session_id;
-    const [selectedSession, selectedFiles] = await Promise.all([
-      selectedSessionId && !sessions.has(selectedSessionId) ? api(`/sessions/${id(selectedSessionId)}?limit=1`) : null,
-      Promise.all((plan?.task_input?.file_ids || []).map(fileId => api(`/files/${id(fileId)}`))),
+    // 任一引用资料/归属会话失效（404）不应阻断编辑：按结果收集，失效资料提示后随保存移除引用。
+    const requestedFileIds = plan?.task_input?.file_ids || [];
+    const [selectedSession, fileResults] = await Promise.all([
+      selectedSessionId && !sessions.has(selectedSessionId) ? api(`/sessions/${id(selectedSessionId)}?limit=1`).catch(() => null) : null,
+      Promise.allSettled(requestedFileIds.map(fileId => api(`/files/${id(fileId)}`))),
     ]);
     if (selectedSession) sessions.set(selectedSessionId, selectedSession.session);
+    else if (plan && selectedSessionId && !sessions.has(selectedSessionId)) sessions.set(selectedSessionId, {session_id: selectedSessionId, title: "会话已不可访问"});
     const availableFiles = new Map(state.files.filter(item => item.state === "ready").map(file => [file.file_id, file]));
-    for (const file of selectedFiles) availableFiles.set(file.file_id, file);
+    const missingFileIds = [];
+    for (const [index, result] of fileResults.entries()) {
+      if (result.status === "fulfilled") availableFiles.set(result.value.file_id, result.value);
+      else missingFileIds.push(requestedFileIds[index]);
+    }
     let planTemplates = [];
     const form = formDialog(plan ? "编辑计划" : "新建计划", '<label class="full">计划名称<input name="name" required maxlength="128" placeholder="例如：周五工作周报"></label><label class="full">归属会话<select name="session_id" required></select></label><label class="full" data-plan-agent>新会话专用身份<select name="binding_id"></select></label><label class="full">任务内容<textarea name="text" placeholder="到点需要完成什么？"></textarea></label><label>执行模板<select name="template_id"></select></label><label>成果格式<select name="output_format"><option value="markdown">Markdown</option><option value="csv">CSV</option></select></label><label class="full">引用资料（可多选）<select name="file_ids" multiple size="3"></select></label><label>执行频率<select name="rule_type"><option value="once">一次提醒</option><option value="weekly">每周</option><option value="interval">固定间隔</option></select></label><label>时区<input name="timezone" required></label><label class="full" data-rule="once">一次时间（本机时区）<input name="at" type="datetime-local"></label><label class="full" data-rule="interval" hidden>间隔秒数<input name="interval_seconds" type="number" min="60" max="31536000" value="3600"></label><div class="full" data-rule="weekly" hidden><p class="form-help">星期</p><div class="weekdays"></div><label class="form-field">当地时间<input name="local_time" type="time" value="09:00"></label></div><p class="form-help full">执行结果会显示在所选会话，可在会话中继续追问。</p>', plan ? "保存修改" : "创建计划", async (form, key) => {
       const fields = form.elements;
@@ -1355,6 +1362,11 @@
     fields.session_id.addEventListener("change", refreshPlanTemplates);
     fields.template_id.addEventListener("change", updatePlanFormats);
     for (const file of availableFiles.values()) option(fields.file_ids, file.file_id, file.name, plan?.task_input?.file_ids?.includes(file.file_id));
+    if (missingFileIds.length) {
+      const missingNotice = el("p", `有 ${missingFileIds.length} 份引用资料已不可访问，保存后将移除其引用。`, "form-help full");
+      missingNotice.setAttribute("role", "status");
+      fields.file_ids.closest("label").after(missingNotice);
+    }
     for (const [index, day] of ["一", "二", "三", "四", "五", "六", "日"].entries()) {
       const label = el("label", day), check = el("input"); check.type = "checkbox"; check.name = "weekday"; check.value = index + 1;
       check.checked = (plan?.rule?.weekdays || [5]).includes(index + 1); label.prepend(check); $(".weekdays", form).append(label);
