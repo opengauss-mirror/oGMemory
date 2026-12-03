@@ -33,7 +33,9 @@ async function api(path, options = {}) {
     });
   } catch (error) {
     if (error?.name === 'TimeoutError') {
-      throw Object.assign(new Error('请求超时，请检查迁移服务连接后重试。'), { status: 0 });
+      // 响应头已收到时保留原 HTTP 状态（401/403/404 按既定规则退出轮询并
+      // 触发重连表单）；仅连接阶段的超时才按无状态网络失败处理。
+      throw Object.assign(new Error('请求超时，请检查迁移服务连接后重试。'), { status: response ? response.status : 0 });
     }
     throw error;
   }
