@@ -26,7 +26,7 @@ flowchart LR
 - **双模式检索**：
   - `default` 模式：支持纯向量检索，或在 `retrieval.hybrid_enabled: true` 下以 RRF 融合向量与词法倒排（`opengauss_native` / `sqlite_fts`）。
   - `vector_free` 模式：搭配 AGFS 存储运行，省略 Embedding 与向量库，直接基于 `sqlite_fts`（支持 `literal` 或 `sqlite_bm25` 排序）、`opengauss_native` 或 AGFS 字面扫描检索。
-- **Jev 兼容决策重排**：启用 `retrieval.decision_rerank_enabled: true` 且配置 `decision` 块后，使用独立决策模型对候选证据重排并控制旧记忆读取阈值（`read_probability_threshold`），详见 [决策模型参考](../integrations/backends/decision-models_zh.md)。
+- **Jev 兼容决策重排**：启用 `retrieval.decision_rerank_enabled: true` 且配置 `decision` 块后，使用独立决策模型对候选证据重排，详见 [决策模型参考](../integrations/backends/decision-models_zh.md)。
 
 ---
 

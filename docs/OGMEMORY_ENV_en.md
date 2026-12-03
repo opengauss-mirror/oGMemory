@@ -369,7 +369,6 @@ retrieval:
 | `memory.extraction.node_processing_enabled` | `OGMEM_NODE_PROCESSING_ENABLED` | `false` | Enables two-stage topic node processing after `eager` or `lazy` extraction |
 | `memory.extraction.dual_pass_enabled` | `OGMEM_DUAL_PASS_ENABLED` | `false` | Runs two native extraction passes per span |
 | `memory.extraction.source_occurrence_reconciliation_enabled` | `OGMEM_SOURCE_OCCURRENCE_RECONCILIATION_ENABLED` | `false` | Eager-mode source occurrence reconciliation |
-| `memory.extraction.read_probability_threshold` | — | `0.70` | Minimum JEV probability in `(0, 1]` to read an existing memory in Lazy mode |
 | `memory.extraction.agent_turn_workers` | `OGMEM_AGENT_TURN_WORKERS` | `10` | Active agent extraction batches per scheduler process |
 | `memory.after_turn_threshold` | `OGMEM_AFTER_TURN_THRESHOLD` | `400` | Pending token threshold triggering automatic `after_turn` extraction |
 | `memory.rolling_compress_enabled` | `OGMEM_ROLLING_COMPRESS_ENABLED` | `true` | Enables Layer 2 rolling session compression |

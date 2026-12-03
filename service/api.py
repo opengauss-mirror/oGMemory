@@ -88,8 +88,6 @@ internal_tool_usage_tracker=None,
         graph_enabled: bool = False,
         relation_store=None,
         relation_candidate_service=None,
-        decision_client=None,
-        read_probability_threshold: float = 0.70,
         extraction_engine: str = "llm",
         deterministic_config=None,
     ):
@@ -121,8 +119,6 @@ internal_tool_usage_tracker: Optional tracker for oGMem internal tool calls
         self._extraction_engine = extraction_engine
         self._deterministic_config = deterministic_config or DeterministicConfig()
         self._deterministic_extractors = {}
-        self._decision_client = decision_client
-        self._read_probability_threshold = read_probability_threshold
         if type(source_occurrence_reconciliation_enabled) is not bool:
             raise ValueError("source_occurrence_reconciliation_enabled must be a boolean")
         self._source_occurrence_reconciliation_enabled = source_occurrence_reconciliation_enabled
@@ -212,8 +208,6 @@ internal_tool_usage_tracker: Optional tracker for oGMem internal tool calls
                 self._llm,
                 prompt_manager=pm,
                 mode=self._extraction_mode,
-                decision_client=self._decision_client,
-                read_probability_threshold=self._read_probability_threshold,
                 source_occurrence_reconciliation_enabled=self._source_occurrence_reconciliation_enabled,
                 defer_semantic=self._defer_semantic,
                 dual_pass_enabled=self._dual_pass_enabled,
@@ -235,8 +229,6 @@ internal_tool_usage_tracker: Optional tracker for oGMem internal tool calls
             return [Extractor(
                 self._llm,
                 mode=self._extraction_mode,
-                decision_client=self._decision_client,
-                read_probability_threshold=self._read_probability_threshold,
                 source_occurrence_reconciliation_enabled=self._source_occurrence_reconciliation_enabled,
                 defer_semantic=self._defer_semantic,
                 dual_pass_enabled=self._dual_pass_enabled,

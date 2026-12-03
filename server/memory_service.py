@@ -3598,7 +3598,7 @@ class MemoryService:
 
     @_serialize_lazy_initialization("_decision_client")
     def get_decision_client(self):
-        """One optional protocol client shared by retrieval and lazy extraction."""
+        """One optional protocol client for retrieval reranking."""
         config = getattr(self._cfg, "decision", None)
         if config is None:
             return None
@@ -3849,9 +3849,6 @@ class MemoryService:
             extraction_mode=extraction_mode,
             extraction_engine=extraction_engine,
             deterministic_config=self._cfg.deterministic_config(),
-            decision_client=(self.get_decision_client()
-                             if extraction_mode == "lazy" else None),
-            read_probability_threshold=self._cfg.read_probability_threshold,
             source_occurrence_reconciliation_enabled=self._cfg.source_occurrence_reconciliation_enabled,
             card_format_enabled=self._cfg.card_format_enabled,
             dual_pass_enabled=self._cfg.dual_pass_enabled,

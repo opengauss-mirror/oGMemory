@@ -20,7 +20,7 @@ from logging import getLogger
 from typing import Any
 from uuid import uuid4
 
-from core.errors import ExtractionIncompleteError, LLMCallError
+from core.errors import ExtractionIncompleteError, LLMCallError, ToolCallProtocolError
 from core.interfaces import LLM
 from core.models import RequestContext
 from core.operation_deadline import check_deadline
@@ -454,7 +454,7 @@ class ReactLoop(ABC):
 
             return None, None
 
-        except (ExtractionIncompleteError, LLMCallError, UsagePersistenceError):
+        except (ExtractionIncompleteError, LLMCallError, ToolCallProtocolError, UsagePersistenceError):
             raise
         except Exception as e:
             # Unknown transport failure (e.g. socket error, JSON decode

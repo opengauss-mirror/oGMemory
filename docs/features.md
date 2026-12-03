@@ -130,7 +130,7 @@ curl -fsS -X POST "$BASE/api/v1/call/wait_until_idle" \
 | --- | --- | --- |
 | **`fast`（服务端默认）** | `memory.extraction.mode: fast` | 单批次合并执行卡片抽取与更新决策（1 次核心调用），兼顾吞吐、延迟与结构质量，适合绝大多数在线对话服务。 |
 | **`eager`（单轮 / 双轮抽取）** | `memory.extraction.mode: eager`<br>`dual_pass_enabled: false \| true` | 先完整抽取候选再执行合并决策；将 `dual_pass_enabled` 设为 `true` 时对同一文本段执行两轮原生抽取，提升长对话与多事实场景的召回率。 |
-| **`lazy`（ReAct + JEV 门控）** | `memory.extraction.mode: lazy`<br>`read_probability_threshold: 0.70` | 以 ReAct 方式按需检索已有旧记忆后再决定增量编辑或追加；配合 [决策模型（JEV）](integrations/backends/decision-models_zh.md) 可通过概率阈值过滤低相关旧记忆读取，降低上下文膨胀。 |
+| **`lazy`（原生 LLM ReAct）** | `memory.extraction.mode: lazy` | 由 LLM 在有轮次上限的 ReAct 循环中按需读取旧记忆，再决定增量编辑或追加。`decision` 配置不参与抽取控制。 |
 | **`deterministic`（确定性抽取）** | `memory.extraction.engine: deterministic` | 不依赖 LLM 自由生成，结合 spaCy（`en_core_web_sm` / `zh_core_web_sm`）与规则引擎抽取结构化记忆，并以**原始消息片段（source span）为权威依据**；需安装 `deterministic` 可选依赖，`on_model_missing` 支持 `error`（默认严格检查）或 `rules_only`。 |
 
 ```yaml
@@ -138,7 +138,6 @@ memory:
   extraction:
     mode: fast                       # fast（默认） / eager / lazy
     dual_pass_enabled: false         # eager 模式下开启双轮抽取
-    read_probability_threshold: 0.70 # lazy 模式下 JEV 读取旧记忆的最低概率阈值
     card_format_enabled: false       # 校验 entity/preference 卡片格式并在后台修复畸形输出
     node_processing_enabled: false   # 在 eager / lazy 抽取后启用两阶段主题节点处理
     # 切换确定性抽取引擎（需安装 deterministic 扩展与对应 spaCy 模型）：

@@ -14,7 +14,7 @@ Configure oGMemory with external databases, vector stores, lexical search engine
 | **External Vector DB** | **Milvus 2.6** | [EN](milvus_en.md) · [中文](milvus.md) | Dedicated external vector index (`vector_db.type: milvus`) via `pymilvus` for decoupled vector scaling |
 | **External Knowledge Base** | **RAGFlow** | [EN](ragflow_en.md) · [中文](ragflow.md) | Managed document parsing, chunking, and retrieval (`knowledge_base.mode: external`, `provider: ragflow`) with per-KB datasets and member ACLs |
 | **Cache & Distributed Locking** | **Redis, CacheFS & Cache PathLock** | [EN](cachefs-redis_en.md) · [中文](cachefs-redis.md) | Opt-in read caching for single-writer AGFS mounts (Redis / C ABI v1 DynamicProvider) and optional cache-backed PathLock (`pathlock.backend: cache`) with batched lease renewal |
-| **Decision Model Service** | **Jev-Compatible Endpoints** | [EN](decision-models.md) · [中文](decision-models_zh.md) | Dedicated reranking (`decision_rerank_enabled`) and old-memory read gating (`read_probability_threshold`) |
+| **Decision Model Service** | **Jev-Compatible Endpoints** | [EN](decision-models.md) · [中文](decision-models_zh.md) | Optional retrieval reranking (`decision_rerank_enabled`) |
 
 ---
 
