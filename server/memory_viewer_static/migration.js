@@ -243,13 +243,15 @@ function updateHistory(job) {
 
 async function watch(id) {
   // 连续失败按覆盖请求与退避的总预算（约 60 秒）收敛：每次请求的超时与每次
-  // 退避都不超过剩余预算，避免逐次全额超时把操作按钮锁死数分钟；任一次轮询
-  // 成功即重置预算，预算耗尽或第 5 次重试后上抛，交由 run()/fail() 提示并
-  // 解锁按钮。401/403/404（身份失效/任务不存在）不重试。
+  // 退避都不超过剩余预算，避免逐次全额超时把操作按钮锁死数分钟。预算仅在
+  // 失败期间生效——任一次轮询成功即清零，下次请求前重新武装，正常轮询等待
+  // （含页面休眠恢复）不消耗预算；预算耗尽或第 5 次重试后上抛，交由
+  // run()/fail() 提示并解锁。401/403/404（身份失效/任务不存在）不重试。
   const failureBudgetMs = 60000;
   let failures = 0;
-  let deadline = Date.now() + failureBudgetMs;
+  let deadline = 0;
   for (;;) {
+    if (!deadline) deadline = Date.now() + failureBudgetMs;
     const remaining = deadline - Date.now();
     if (remaining <= 0) {
       throw Object.assign(new Error('请求超时，请检查迁移服务连接后重试。'), { status: 0 });
@@ -258,7 +260,7 @@ async function watch(id) {
     try {
       job = await api('jobs/' + encodeURIComponent(id), { timeout: Math.min(30000, remaining) });
       failures = 0;
-      deadline = Date.now() + failureBudgetMs;
+      deadline = 0;
     } catch (error) {
       if ([401, 403, 404].includes(error.status) || ++failures > 5) throw error;
       const left = deadline - Date.now();
