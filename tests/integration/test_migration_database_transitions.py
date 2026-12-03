@@ -6,10 +6,11 @@ from tests.integration import test_memory_migration as common
 pytestmark = pytest.mark.integration
 
 
-@pytest.mark.parametrize('source_type,target_type', [
-    ('postgresql', 'opengauss'), ('opengauss', 'postgresql'),
+@pytest.mark.parametrize('source_type,target_type,target_vector', [
+    ('postgresql', 'opengauss', 'chroma'), ('opengauss', 'postgresql', 'chroma'),
+    ('postgresql', 'opengauss', 'opengauss'),
 ])
-def test_cross_sql_database_type(tmp_path, source_type, target_type):
+def test_cross_sql_database_type(tmp_path, source_type, target_type, target_vector):
     import os
     from uuid import uuid4
     from contextlib import ExitStack
@@ -51,9 +52,14 @@ def test_cross_sql_database_type(tmp_path, source_type, target_type):
                 opengauss_dimension=8, graph_backend='none', retrieval_hybrid_enabled=False,
                 chroma_persist_directory=str(tmp_path / label)))
         source, target = configs
+        target.vector_db_type = target_vector
+        target.opengauss_connection_string = target.sql_connection_string
+        target.vector_db_dialect = target_type
         with storage(source) as adapter:
             for kind, rows in common.fixtures().items():
                 adapter.restore(kind, rows)
+            if source.vector_db_type != target_vector:
+                common.populate_source_index(source, adapter, tmp_path / 'source-index.sqlite')
         existing = dict(common.fixtures()['archives'][0], archive_id='target-only')
         with storage(target) as adapter:
             adapter.restore('archives', [existing])
@@ -63,7 +69,7 @@ def test_cross_sql_database_type(tmp_path, source_type, target_type):
         old_node = dict(node(), uri='ctx://acme/users/alice/memories/preferences/old-target')
         seed = tmp_path / 'seed.tar.gz'
         write_described_package(seed, {'nodes': [old_node], 'archives': [], 'relations': []},
-                                source_backend='sql', source_version='test', database_type=target_type)
+                                source_backend='sql', source_version='test', database_type=target_type, vector_backend=target_vector)
         MigrationHarness(target).import_package(seed)
         with storage(target) as adapter:
             original_nodes = list(adapter.records('nodes'))
@@ -72,6 +78,7 @@ def test_cross_sql_database_type(tmp_path, source_type, target_type):
         migration = MigrationHarness(target)
         preview = migration.preview(path)
         assert 'content_storage.database_type' in preview['compatibility']['changes']
+        assert ('vector_storage.backend' in preview['compatibility']['changes']) == (source.vector_db_type != target_vector)
         _kill_import_and_recover(target, path, tmp_path)
         with storage(target) as adapter:
             assert list(adapter.records('archives')) == original_archives
