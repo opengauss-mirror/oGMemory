@@ -184,11 +184,10 @@ def fixtures():
 
 @pytest.mark.parametrize(
     "source_backend,target_backend,vector_backend,online",
-    [pytest.param(backend, backend, vector, True, id=f"online-{backend}-{vector}")
+    [pytest.param(source, target, vector, True, id=f"online-{source}-to-{target}-{vector}")
      for vector in os.environ.get("MIGRATION_TEST_VECTOR_BACKENDS", "opengauss").split(",")
-     for backend in (("agfs", "sql") if vector == "opengauss" else ("agfs",))]
-    + [pytest.param(source, target, "opengauss", online, id=f"{mode}-{source}-to-{target}")
-       for mode, online in (("online", True), ("offline", False))
+     for source in ("agfs", "sql") for target in ("agfs", "sql")]
+    + [pytest.param(source, target, "opengauss", False, id=f"offline-{source}-to-{target}")
        for source, target in (("agfs", "sql"), ("sql", "agfs"))],
 )
 def test_migration_and_new_process_retrieval(tmp_path, source_backend, target_backend, vector_backend, online, request):
