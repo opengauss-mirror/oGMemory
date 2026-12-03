@@ -338,3 +338,33 @@ def test_backup_rejected_by_component_before_first_business_write(recovery, monk
     assert 'backup component vector: validate' in failure.value.__notes__
     assert gate.outcome('task')['phase'] == 'unchanged'
     assert_restored(gate, root, vector)
+
+
+@pytest.mark.parametrize("recreate", [True, False])
+def test_recover_legacy_alias_requires_original_collection(stored_vector, tmp_path, recreate):
+    import json
+
+    task = "legacy"
+    gate = MaintenanceStore(tmp_path / "gate.db", "target")
+    gate.enter(task, mode="import")
+    old = {"scope_version": 2, "vector_db_type": " ChRoMa "}
+    previous = json.dumps([old, {"package": "original"}])
+    gate.start_import(task, previous)
+    stored_vector.upsert([record()])
+    components = {"vectors": VectorBackup(stored_vector)}
+    current = {**old, "vector_db_type": "chroma", "chroma_directory": str(tmp_path / "chroma"), "chroma_collection_name": "recovery"}
+    manager = RecoveryImport(gate, tmp_path / "points", components, quiesce=lambda: True,
+                             refresh=lambda: None, resource_binding=current)
+    manager._point(task).capture()
+    gate.set_outcome(task, "modifying")
+    if recreate:
+        stored_vector._client.delete_collection("recovery")
+        stored_vector._client.create_collection("recovery")
+        with pytest.raises(PackageError, match="target differs"):
+            manager.recover(task)
+        assert gate.outcome(task)["binding"] == previous
+        assert gate.status(task) is not None
+    else:
+        assert manager.recover(task)["phase"] == "restored"
+        assert json.loads(gate.outcome(task)["binding"]) == [current, {"package": "original"}]
+        assert gate.status() is None

@@ -238,6 +238,13 @@ class ExecutorStore(MaintenanceStore):
             self._owned(db, task)
             db.execute("INSERT INTO imports(id,binding,phase) VALUES(?,?,'planning')", (task, binding))
 
+    def upgrade_import_binding(self, task, previous, verified):
+        with self._transaction() as db:
+            self._owned(db, task)
+            if not db.execute("UPDATE imports SET binding=? WHERE id=? AND binding=?",
+                              (verified, task, previous)).rowcount:
+                raise MaintenanceError("import binding changed during recovery")
+
     def set_outcome(self, task, phase, result=None, receipts=()):
         with self._transaction() as db:
             self._owned(db, task)
