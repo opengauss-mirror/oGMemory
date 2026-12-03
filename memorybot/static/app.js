@@ -1223,6 +1223,14 @@
     let planTemplates = [];
     const form = formDialog(plan ? "编辑计划" : "新建计划", '<label class="full">计划名称<input name="name" required maxlength="128" placeholder="例如：周五工作周报"></label><label class="full">归属会话<select name="session_id" required></select></label><label class="full" data-plan-agent>新会话专用身份<select name="binding_id"></select></label><label class="full">任务内容<textarea name="text" placeholder="到点需要完成什么？"></textarea></label><label>执行模板<select name="template_id"></select></label><label>成果格式<select name="output_format"><option value="markdown">Markdown</option><option value="csv">CSV</option></select></label><label class="full">引用资料（可多选）<select name="file_ids" multiple size="3"></select></label><label>执行频率<select name="rule_type"><option value="once">一次提醒</option><option value="weekly">每周</option><option value="interval">固定间隔</option></select></label><label>时区<input name="timezone" required></label><label class="full" data-rule="once">一次时间（本机时区）<input name="at" type="datetime-local"></label><label class="full" data-rule="interval" hidden>间隔秒数<input name="interval_seconds" type="number" min="60" max="31536000" value="3600"></label><div class="full" data-rule="weekly" hidden><p class="form-help">星期</p><div class="weekdays"></div><label class="form-field">当地时间<input name="local_time" type="time" value="09:00"></label></div><p class="form-help full">执行结果会显示在所选会话，可在会话中继续追问。</p>', plan ? "保存修改" : "创建计划", async (form, key) => {
       const fields = form.elements;
+      if (plan && sessions.get(plan.session_id)?.unreachable) {
+        // 归属会话不可访问：后端仅支持纯名称修改（免会话校验路径），其余字段已禁用。
+        const name = fields.name.value.trim();
+        if (!name) throw new Error("请填写计划名称。");
+        await api(`/schedules/${id(plan.schedule_id)}`, {method: "PATCH", body: {action: "update", expected_revision: plan.revision, name}, key});
+        closeDialog(); await navigate("plans"); toast("计划已更新");
+        return;
+      }
       const taskInput = {
         text: fields.text.value, file_ids: [...fields.file_ids.selectedOptions].map(item => item.value),
         template_id: fields.template_id.value || null, output_format: fields.output_format.value,
@@ -1320,25 +1328,21 @@
       templateFeedback.hidden = true;
       $("[data-plan-agent]", form).hidden = fields.session_id.value !== "new";
       const session = sessions.get(fields.session_id.value);
+      if (session?.unreachable && plan) {
+        // 归属会话不可访问：模板上下文无法解析（http 层会校验 context_session_id
+        // 指向的会话），且后端仅支持纯名称修改——跳过模板加载，直接放开保存。
+        planSummary.textContent = "归属会话已不可访问，仅可修改计划名称。";
+        configurePlan.hidden = true;
+        save.disabled = false;
+        return;
+      }
       const planBinding = identity.bindings().find(item => item.binding_id === fields.binding_id.value);
       const agentId = session?.agent_id || planBinding?.agent_id;
       const scope = session?.scope || planBinding?.default_scope || defaultScope();
       configurePlan.hidden = fields.session_id.value !== "new";
       const selectedIdentity = identity.bindings().find(item => item.agent_id === agentId);
       planSummary.textContent = `${selectedIdentity?.display_name || "会话助手"} · ${scope.memory_owners?.length || 0} 个记忆来源 · ${scope.knowledge_base_ids?.length || 0} 个知识库`;
-      if (!agentId) {
-        if (session?.unreachable && plan) {
-          // 归属会话不可访问且无可用 Agent 上下文：模板无法按会话校验，保留原
-          // 模板引用，允许保存名称/规则等基础修改，由服务端最终校验。
-          planTemplates = plan.task_input?.template_id ? [{id: plan.task_input.template_id, name: "原执行模板", output: {formats: [plan.task_input.output_format || "markdown"]}}] : [];
-          fields.template_id.replaceChildren();
-          for (const item of planTemplates) option(fields.template_id, item.id, item.name, true);
-          fields.template_id.disabled = save.disabled = false;
-          updatePlanFormats();
-          return;
-        }
-        templateError.textContent = "请配置已就绪的专用身份。"; templateFeedback.hidden = false; return;
-      }
+      if (!agentId) { templateError.textContent = "请配置已就绪的专用身份。"; templateFeedback.hidden = false; return; }
       const selected = fields.template_id.value || plan?.task_input?.template_id;
       const templates = []; let cursor = null;
       try {
@@ -1404,6 +1408,15 @@
       }
     };
     fields.rule_type.addEventListener("change", showRule); showRule();
+    if (plan && sessions.get(selectedSessionId)?.unreachable) {
+      // 归属会话不可访问：后端仅支持纯名称修改（service 层免会话校验路径），
+      // 其余输入全部禁用，避免构造出注定失败或丢字段的提交。置于 showRule()
+      // 之后，防止其重启用激活规则组的输入。
+      for (const field of [fields.text, fields.template_id, fields.output_format, fields.file_ids, fields.rule_type, fields.timezone, fields.at, fields.interval_seconds, fields.local_time, ...form.querySelectorAll('[name="weekday"]')]) field.disabled = true;
+      const unreachableNotice = el("p", "归属会话已不可访问，仅可修改计划名称；恢复会话访问后可再调整其他内容。", "form-help full");
+      unreachableNotice.setAttribute("role", "status");
+      fields.name.closest("label").after(unreachableNotice);
+    }
     await refreshPlanTemplates();
   }
   async function changePlan(scheduleId, action) {

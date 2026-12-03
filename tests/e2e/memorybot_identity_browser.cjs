@@ -63,7 +63,12 @@ for (const role of ["MEMBER", "ADMIN", "ROOT"]) test(`memoryBot ${role} dedicate
         return json({items: rows.filter(item => item.display_name.includes(url.searchParams.get("q") || "")), selected: rows.filter(item => url.searchParams.getAll("selected_owner_space").includes(item.owner_space)), unavailable: [], next_after: null});
       }
       if (route === "/knowledge-bases") return json({available: true, items: [{id: knowledgeBase, name: "发布资料库", visibility: "private", permissions: {read: true}}, {id: "a3724839-328b-4d13-9141-e8f1c5d8be6a", name: "值班规范", visibility: "shared", permissions: {read: true}}]});
-      if (route === "/templates") { templates.push(url.pathname + url.search); return json({items: [{id: "weekly", name: "周报", output: {formats: ["markdown"]}}], next_cursor: null}); }
+      if (route === "/templates") {
+        templates.push(url.pathname + url.search);
+        // 对齐 http 层：context_session_id 指向已删除会话时请求失败。
+        if (url.searchParams.get("context_session_id") === "session_dead") { res.writeHead(404, {"Content-Type": "application/json"}); res.end(JSON.stringify({error: {code: "NOT_FOUND", message: "会话不存在或不可访问"}})); return; }
+        return json({items: [{id: "weekly", name: "周报", output: {formats: ["markdown"]}}], next_cursor: null});
+      }
       // 列表缓存里仍留着已被删除的 f_gone：回归"确认失效需同步清出本地缓存"。
       if (route === "/files") return json({items: [{file_id: "f_gone", name: "过期资料.txt", state: "ready"}], next_cursor: null});
       if (route === "/files/f_ok") return json({file_id: "f_ok", name: "发布记录.txt", state: "ready"});
@@ -77,7 +82,13 @@ for (const role of ["MEMBER", "ADMIN", "ROOT"]) test(`memoryBot ${role} dedicate
       if (route === "/schedules/schedule_9" && req.method === "GET") return json(planFixture);
       if (route === "/schedules/schedule_9" && req.method === "PATCH") { planFixture.revision += 1; Object.assign(planFixture, {name: body.name, rule: body.rule, task_input: body.task_input}); return json(planFixture); }
       if (route === "/schedules/schedule_8" && req.method === "GET") return json(orphanFixture);
-      if (route === "/schedules/schedule_8" && req.method === "PATCH") { orphanFixture.revision += 1; Object.assign(orphanFixture, {name: body.name, rule: body.rule, task_input: body.task_input}); return json(orphanFixture); }
+      if (route === "/schedules/schedule_8" && req.method === "PATCH") {
+        // 对齐 service 层：归属会话不存在时仅纯名称修改可跳过会话校验。
+        if (Object.keys(body).some(key => !["action", "expected_revision", "name"].includes(key))) {
+          res.writeHead(404, {"Content-Type": "application/json"}); res.end(JSON.stringify({error: {code: "NOT_FOUND", message: "归属会话不存在或不可访问"}})); return;
+        }
+        orphanFixture.revision += 1; orphanFixture.name = body.name; return json(orphanFixture);
+      }
       if (route === "/sessions" && req.method === "GET") return json({items: sessions, next_cursor: null});
       if (route === "/sessions" && req.method === "POST") {
         const binding = bindings.find(item => item.binding_id === body.binding_id);
@@ -197,15 +208,19 @@ for (const role of ["MEMBER", "ADMIN", "ROOT"]) test(`memoryBot ${role} dedicate
     const planUpdate = writes.find(item => item.route === "/schedules/schedule_9");
     assert.deepEqual(planUpdate.body.task_input.file_ids, ["f_ok", "f_flaky"]);
 
-    // 编辑归属会话已删除的计划：弹窗打开、会话以占位项展示、基础修改可保存且保留原模板。
+    // 编辑归属会话已删除的计划：弹窗打开、会话占位展示、仅名称可编辑；
+    // 保存走后端纯名称修改路径（不带 rule/task_input，免会话校验）。
     await page.locator('[data-action="edit-plan"][data-id="schedule_8"]').click();
     await page.waitForFunction(() => document.querySelector("#dialog").open && document.querySelector("#dialog-title").textContent === "编辑计划");
     assert.equal(await page.$eval('#dialog [name="session_id"]', node => node.selectedOptions[0]?.textContent), "会话已不可访问");
+    assert.match(await page.$eval("#dialog form", node => node.textContent), /仅可修改计划名称/);
+    assert.equal(await page.$eval('#dialog [name="text"]', node => node.disabled), true);
+    assert.equal(await page.$eval('#dialog [name="name"]', node => node.disabled), false);
     await page.waitForFunction(() => !document.querySelector('#dialog button[type="submit"]').disabled);
     await page.click('#dialog button[type="submit"]');
     await page.waitForFunction(() => !document.querySelector("#dialog").open);
     const orphanUpdate = writes.find(item => item.route === "/schedules/schedule_8");
-    assert.equal(orphanUpdate.body.task_input.template_id, "weekly");
+    assert.deepEqual(Object.keys(orphanUpdate.body).sort(), ["action", "expected_revision", "name"]);
 
     // 新建计划内嵌套会话设置后按 Esc：应清理搜索防抖定时器并经 onClose 回到计划表单。
     await page.locator('[data-action="new-plan"]').click();
@@ -222,6 +237,9 @@ for (const role of ["MEMBER", "ADMIN", "ROOT"]) test(`memoryBot ${role} dedicate
     while (sources.length !== lastSources) { lastSources = sources.length; await new Promise(resolve => setTimeout(resolve, 200)); }
     await page.type('[aria-label="搜索记忆来源"]', "发布计划");
     await page.waitForFunction(() => document.querySelector('[aria-label="搜索记忆来源"]').value === "发布计划");
+    // type=search 的首次 Esc 仅清空搜索词：先移出焦点再按 Esc 关闭弹窗，
+    // 防抖仍在计时中，随关闭被清理。
+    await page.$eval('[aria-label="搜索记忆来源"]', node => node.blur());
     await page.keyboard.press("Escape");
     await page.waitForFunction(() => document.querySelector("#dialog").open && document.querySelector("#dialog-title").textContent === "新建计划" && document.querySelector('#dialog [name="binding_id"]'));
     // 防抖定时器已随关闭清理：不得再发出带该查询的 /memory-sources 请求。
