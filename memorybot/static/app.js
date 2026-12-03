@@ -1197,6 +1197,7 @@
     return new Date(date.getTime() - date.getTimezoneOffset() * 60000).toISOString().slice(0, value ? 19 : 16);
   }
   async function planDialog(scheduleId) {
+    const connection = state.connectionVersion;
     const plan = scheduleId ? await api(`/schedules/${id(scheduleId)}`) : null;
     const originalAt = plan?.rule?.at;
     const firstPage = plan ? {items: [], next_cursor: null} : await api("/sessions?limit=100");
@@ -1210,6 +1211,9 @@
       selectedSessionId && !sessions.has(selectedSessionId) ? api(`/sessions/${id(selectedSessionId)}?limit=1`).catch(() => null) : null,
       Promise.allSettled(requestedFileIds.map(fileId => api(`/files/${id(fileId)}`))),
     ]);
+    // 连接代次变化（如换 Key）：挂起响应已属旧连接，终止整次编辑加载，不再
+    // 用旧数据弹出表单（AbortError 由 report 静默忽略，与 api() 的检查一致）。
+    if (connection !== state.connectionVersion) throw new DOMException("连接已更新", "AbortError");
     if (selectedSession) sessions.set(selectedSessionId, selectedSession.session);
     else if (plan && selectedSessionId && !sessions.has(selectedSessionId)) sessions.set(selectedSessionId, {session_id: selectedSessionId, title: "会话已不可访问", unreachable: true});
     const availableFiles = new Map(state.files.filter(item => item.state === "ready").map(file => [file.file_id, file]));
