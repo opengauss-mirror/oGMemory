@@ -1022,6 +1022,8 @@ class GraphStore(Protocol):
 class VectorRecoveryIndex(Protocol):
     """Optional capability for backups that preserve stored vector payloads."""
 
+    migration_backup_format: str
+
     def migration_identity(self) -> dict:
         """Return the identity of the concrete vector resource."""
         ...

@@ -9,6 +9,7 @@ from fs.sql_adapter.dialect import POSTGRESQL, SQLDialect
 
 
 class PostgreSQLDialect(SQLDialect):
+    migration_admin_query = "SELECT rolsuper FROM pg_roles WHERE rolname = current_user"
     name = POSTGRESQL
 
     def ensure_extraction_work_account(self, cursor: Any, account_id: str) -> None:

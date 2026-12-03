@@ -630,6 +630,8 @@ class MilvusVectorIndex(VectorIndex):
             if heads.get(key) == row["id"]:
                 yield row
 
+    migration_backup_format = "records"
+
     def migration_identity(self) -> dict:
         from urllib.parse import urlsplit
 

@@ -653,6 +653,8 @@ class OpenGaussVectorIndex(PoolAdapterMixin, VectorIndex):
         finally:
             self._return_connection(conn)
 
+    migration_backup_format = "sql-table"
+
     def migration_identity(self) -> dict:
         from fs.sql_adapter.resource_identity import sql_resource_identity
 
