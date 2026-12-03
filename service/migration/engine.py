@@ -115,6 +115,13 @@ class Inventory:
         elif kind == "nodes":
             self._references(r["metadata"], key, r["account_id"])
 
+    def storage_paths(self):
+        for (path,) in self.db.execute("SELECT path FROM locations"):
+            yield path
+
+    def has_storage_path(self, path):
+        return self.db.execute("SELECT 1 FROM locations WHERE path=?", (path,)).fetchone() is not None
+
     def _references(self, value, source, account):
         if isinstance(value, dict):
             for child in value.values():
@@ -320,7 +327,7 @@ class MigrationService:
                     validate_vector_target(vector, include_embedding=False)
                 with target_inventory(package.root / 'target.sqlite', adapter, assets) as existing:
                     assets.validate(package, incoming, check_declared=False)
-                    adapter.validate_restore(incoming)
+                    adapter.validate_restore(incoming, existing)
                     if not vector_free:
                         validate_vector_records(vector, embedder, self.cfg.to_provider_config().embedding_dimension, incoming)
                         verify_vector_inventory(vector, existing, include_embedding=False)
@@ -394,7 +401,7 @@ class MigrationService:
 
                 target = lifetime.enter_context(target_inventory(package.root / 'target.sqlite', adapter, assets))
                 assets.validate(package, incoming, check_declared=False)
-                adapter.validate_restore(incoming)
+                adapter.validate_restore(incoming, target)
                 indexes.validate_existing()
                 from service.migration.rebuild import verify_vector_inventory
                 if indexes.vector is not None:

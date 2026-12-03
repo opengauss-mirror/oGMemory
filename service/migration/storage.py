@@ -19,7 +19,6 @@ from service.migration.records import (
     NODE_FIELDS,
     RUNTIME_META,
     archive_to_node,
-    archive_uri,
     identity,
     node_to_archive,
     normalize_archive,
@@ -36,7 +35,7 @@ class MigrationStorage(Protocol):
 
     def check(self, *, empty: bool = False) -> None: ...
     def description(self) -> dict: ...
-    def validate_restore(self, inv) -> None: ...
+    def validate_restore(self, inv, existing=None) -> None: ...
     def records(self, kind: str) -> Iterator[dict]: ...
     def restore(self, kind: str, records: Iterable[dict]) -> None: ...
     def close(self) -> None: ...
@@ -107,7 +106,7 @@ class SQLStorage:
             self.conn.close()
             raise
 
-    def validate_restore(self, inv):
+    def validate_restore(self, inv, existing=None):
         from core.sql_payload import validate_sql_strings
 
         for kind in ("nodes", "archives", "relations"):
@@ -553,17 +552,20 @@ class AGFSStorage:
             if empty:
                 raise PackageError("target storage is not empty")
 
-    def validate_restore(self, inv):
-        from fs.agfs_adapter.agfs_context_fs import uri_to_path
-
-        # AGFS localfs uses filesystem names, whose capacity is measured in
-        # bytes rather than the character limits of SQL identity columns.
-        for kind in ("nodes", "archives"):
-            for record in inv.records(kind):
-                uri = archive_uri(record) if kind == "archives" else record["uri"]
-                path = self.prefix + uri_to_path(uri)
-                if any(len(part.encode("utf-8")) > 255 for part in path.split("/")):
+    def validate_restore(self, inv, existing=None):
+        inventories = (inv,) if existing is None else (inv, existing)
+        for inventory in inventories:
+            for path in inventory.storage_paths():
+                if any(len(part.encode("utf-8")) > 255 for part in (self.prefix + path).split("/")):
                     raise PackageError("AGFS target path component exceeds 255 UTF-8 bytes")
+                parts = path.strip("/").split("/")
+                for index, part in enumerate(parts):
+                    if part.startswith("."):
+                        raise PackageError(f"AGFS target uses a reserved directory: {path}")
+                    if part in self.FILES:
+                        parent = "/" + "/".join(parts[:index]) + "/"
+                        if any(item.has_storage_path(parent) for item in inventories):
+                            raise PackageError(f"AGFS target directory collides with a node payload: {path}")
 
     def _node(self, path, meta):
         account, _ = identity(meta["uri"])

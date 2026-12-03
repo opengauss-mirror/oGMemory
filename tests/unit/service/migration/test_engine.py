@@ -1042,3 +1042,47 @@ def test_projection_rejects_stale_revision_with_matching_text(include_embedding)
     next(iter(records.values())).metadata["canonical_revision"] = source["version"] - 1
     with pytest.raises(PackageError, match="differs from canonical data"):
         verify_node_projection(index, source, include_embedding=include_embedding)
+
+
+@pytest.mark.parametrize("existing", [None, "directory", "child"])
+def test_sql_to_agfs_rejects_payload_directory_collision_before_write(tmp_path, existing):
+    directory_uri = node()["uri"].rsplit("/", 1)[0] + "/"
+    rows = {"directory": dict(node(), uri=directory_uri),
+            "child": dict(node(), uri=directory_uri + "content.md")}
+    target = Files()
+    if existing:
+        AGFSStorage(config(), target).restore("nodes", [rows.pop(existing)])
+    before = dict(target.files), set(target.directories)
+    package = tmp_path / "source.tar.gz"
+    write_package(package, {"nodes": list(rows.values()), "archives": [], "relations": []},
+                  source_backend="sql", source_version="test")
+    migration = service(target)
+    for operation in (migration.preview, migration.import_package):
+        with pytest.raises(PackageError, match="collides with a node payload"):
+            operation(package)
+        assert (target.files, target.directories) == before
+
+
+def test_sql_to_agfs_allows_content_filename_under_structural_directory(tmp_path):
+    child = dict(node(), uri=node()["uri"].rsplit("/", 1)[0] + "/content.md")
+    package = tmp_path / "source.tar.gz"
+    write_package(package, {"nodes": [child], "archives": [], "relations": []},
+                  source_backend="sql", source_version="test")
+    target = Files()
+    migration = service(target)
+    migration.preview(package)
+    migration.import_package(package)
+    assert [row["uri"] for row in AGFSStorage(config(), target).records("nodes")] == [child["uri"]]
+
+
+def test_sql_to_agfs_rejects_hidden_skill_directory(tmp_path):
+    skill = dict(node(), uri="ctx://acme/agents/main/skills/generated/.private",
+                 context_type="SKILL", category="skill", owner_space="agent:main")
+    package = tmp_path / "source.tar.gz"
+    write_package(package, {"nodes": [skill], "archives": [], "relations": []},
+                  source_backend="sql", source_version="test")
+    target = Files()
+    for operation in (service(target).preview, service(target).import_package):
+        with pytest.raises(PackageError, match="AGFS target uses a reserved directory"):
+            operation(package)
+        assert not target.files and not target.directories
