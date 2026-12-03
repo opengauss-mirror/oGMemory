@@ -55,27 +55,9 @@ retrieval:
 - 供应商/协议失败记录为一次失败调用；因开关关闭或候选数不足而跳过的请求不计调用。无 `usage` 字段不代表零消耗。
 - 持久化与内存模型指标暴露独立的 `decision` 分类（含调用次数、失败次数与缺失用量次数），不会额外推算缓存 token。
 
-## 决策驱动的 Lazy 抽取
+## 抽取模式
 
-在 `memory.extraction.mode: lazy` 模式下，存在合法 `decision` 配置块时自动选用 JEV 控制器；省略或设为 `null` 时使用原生 LLM 控制器。
-
-```yaml
-memory:
-  extraction:
-    mode: lazy
-    read_probability_threshold: 0.70
-decision:
-  provider: jev
-  base_url: https://decision.example.internal
-  model: multilingual
-  timeout_seconds: 30
-```
-
-- JEV 负责决策下一步是读取旧记忆、生成记忆操作还是结束循环，并在单次请求内独立评估所有已授权未读候选。
-- Lazy 抽取在单轮工具调用中读取所有概率 ≥ `read_probability_threshold` 的候选。该阈值接受 `(0, 1]` 区间内的有限实数，默认 `0.70`，建议结合代表性抽取样本校准。
-- 记忆构造阶段由 LLM 结合预选类别、原始消息、已读快照和已记录进度生成原生操作批次；原生执行层校验目标 URI 与版本号，并将执行反馈回传给 JEV。
-- 循环需要输出最终 JSON 时，先执行原生安全校验，再由 JEV 检查已记录与待提交操作是否完整覆盖源消息；覆盖不完整时进入原生全源恢复流程。
-- 模型传输错误与用量持久化错误向调用方传播；输出格式与覆盖率失败走原生恢复。每次物理模型请求均写入现有用量账本，成本对比同时计入 Decision 调用与恢复调用。
+Lazy 抽取使用原生 LLM ReAct 控制器。配置 `decision` 不会切换抽取控制器，也不会增加 JEV 覆盖率检查；该配置仍可用于可选检索重排。原 `memory.extraction.read_probability_threshold` 配置已不再使用，可以删除。
 
 ## 相关文档
 

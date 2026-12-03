@@ -819,7 +819,7 @@
     $("#welcome .suggestions").hidden = Boolean(state.connectionError);
     $("#stop-button").hidden = !active; $("#stop-button").disabled = Boolean(active?.cancel_requested);
     $("#send-button").hidden = Boolean(active);
-    $("#send-button").disabled = state.sending || !identity.ready() || state.templateUnavailable || !($("#message").value.trim() || state.attachments.size || $("#chat-template").value);
+    $("#send-button").disabled = state.sending || !identity.canSubmit() || state.templateUnavailable || !($("#message").value.trim() || state.attachments.size || $("#chat-template").value);
     identity.render();
     if (active) $("#composer-reason").hidden = true;
     else if (state.templateUnavailable) {
@@ -1197,22 +1197,44 @@
     return new Date(date.getTime() - date.getTimezoneOffset() * 60000).toISOString().slice(0, value ? 19 : 16);
   }
   async function planDialog(scheduleId) {
+    const connection = state.connectionVersion;
     const plan = scheduleId ? await api(`/schedules/${id(scheduleId)}`) : null;
     const originalAt = plan?.rule?.at;
     const firstPage = plan ? {items: [], next_cursor: null} : await api("/sessions?limit=100");
     const sessions = new Map(firstPage.items.map(session => [session.session_id, session]));
     let sessionCursor = firstPage.next_cursor;
     const selectedSessionId = plan?.session_id || state.session?.session_id;
-    const [selectedSession, selectedFiles] = await Promise.all([
-      selectedSessionId && !sessions.has(selectedSessionId) ? api(`/sessions/${id(selectedSessionId)}?limit=1`) : null,
-      Promise.all((plan?.task_input?.file_ids || []).map(fileId => api(`/files/${id(fileId)}`))),
+    // 引用资料/归属会话失效不应阻断编辑：确认失效（404）的资料提示后随保存移除
+    // 引用并同步清出本地缓存；暂时性失败（5xx/网络/超时）保留引用，避免误删。
+    const requestedFileIds = plan?.task_input?.file_ids || [];
+    const [selectedSession, fileResults] = await Promise.all([
+      selectedSessionId && !sessions.has(selectedSessionId) ? api(`/sessions/${id(selectedSessionId)}?limit=1`).catch(() => null) : null,
+      Promise.allSettled(requestedFileIds.map(fileId => api(`/files/${id(fileId)}`))),
     ]);
+    // 连接代次变化（如换 Key）：挂起响应已属旧连接，终止整次编辑加载，不再
+    // 用旧数据弹出表单（AbortError 由 report 静默忽略，与 api() 的检查一致）。
+    if (connection !== state.connectionVersion) throw new DOMException("连接已更新", "AbortError");
     if (selectedSession) sessions.set(selectedSessionId, selectedSession.session);
+    else if (plan && selectedSessionId && !sessions.has(selectedSessionId)) sessions.set(selectedSessionId, {session_id: selectedSessionId, title: "会话已不可访问", unreachable: true});
     const availableFiles = new Map(state.files.filter(item => item.state === "ready").map(file => [file.file_id, file]));
-    for (const file of selectedFiles) availableFiles.set(file.file_id, file);
+    const missingFileIds = [], unreachableFileIds = [];
+    for (const [index, result] of fileResults.entries()) {
+      const fileId = requestedFileIds[index];
+      if (result.status === "fulfilled") availableFiles.set(result.value.file_id, result.value);
+      else if (result.reason?.status === 404) { missingFileIds.push(fileId); availableFiles.delete(fileId); }
+      else { unreachableFileIds.push(fileId); availableFiles.set(fileId, {file_id: fileId, name: `${fileId}（暂时无法访问）`}); }
+    }
     let planTemplates = [];
     const form = formDialog(plan ? "编辑计划" : "新建计划", '<label class="full">计划名称<input name="name" required maxlength="128" placeholder="例如：周五工作周报"></label><label class="full">归属会话<select name="session_id" required></select></label><label class="full" data-plan-agent>新会话专用身份<select name="binding_id"></select></label><label class="full">任务内容<textarea name="text" placeholder="到点需要完成什么？"></textarea></label><label>执行模板<select name="template_id"></select></label><label>成果格式<select name="output_format"><option value="markdown">Markdown</option><option value="csv">CSV</option></select></label><label class="full">引用资料（可多选）<select name="file_ids" multiple size="3"></select></label><label>执行频率<select name="rule_type"><option value="once">一次提醒</option><option value="weekly">每周</option><option value="interval">固定间隔</option></select></label><label>时区<input name="timezone" required></label><label class="full" data-rule="once">一次时间（本机时区）<input name="at" type="datetime-local"></label><label class="full" data-rule="interval" hidden>间隔秒数<input name="interval_seconds" type="number" min="60" max="31536000" value="3600"></label><div class="full" data-rule="weekly" hidden><p class="form-help">星期</p><div class="weekdays"></div><label class="form-field">当地时间<input name="local_time" type="time" value="09:00"></label></div><p class="form-help full">执行结果会显示在所选会话，可在会话中继续追问。</p>', plan ? "保存修改" : "创建计划", async (form, key) => {
       const fields = form.elements;
+      if (plan && sessions.get(plan.session_id)?.unreachable) {
+        // 归属会话不可访问：后端仅支持纯名称修改（免会话校验路径），其余字段已禁用。
+        const name = fields.name.value.trim();
+        if (!name) throw new Error("请填写计划名称。");
+        await api(`/schedules/${id(plan.schedule_id)}`, {method: "PATCH", body: {action: "update", expected_revision: plan.revision, name}, key});
+        closeDialog(); await navigate("plans"); toast("计划已更新");
+        return;
+      }
       const taskInput = {
         text: fields.text.value, file_ids: [...fields.file_ids.selectedOptions].map(item => item.value),
         template_id: fields.template_id.value || null, output_format: fields.output_format.value,
@@ -1310,6 +1332,14 @@
       templateFeedback.hidden = true;
       $("[data-plan-agent]", form).hidden = fields.session_id.value !== "new";
       const session = sessions.get(fields.session_id.value);
+      if (session?.unreachable && plan) {
+        // 归属会话不可访问：模板上下文无法解析（http 层会校验 context_session_id
+        // 指向的会话），且后端仅支持纯名称修改——跳过模板加载，直接放开保存。
+        planSummary.textContent = "归属会话已不可访问，仅可修改计划名称。";
+        configurePlan.hidden = true;
+        save.disabled = false;
+        return;
+      }
       const planBinding = identity.bindings().find(item => item.binding_id === fields.binding_id.value);
       const agentId = session?.agent_id || planBinding?.agent_id;
       const scope = session?.scope || planBinding?.default_scope || defaultScope();
@@ -1355,6 +1385,11 @@
     fields.session_id.addEventListener("change", refreshPlanTemplates);
     fields.template_id.addEventListener("change", updatePlanFormats);
     for (const file of availableFiles.values()) option(fields.file_ids, file.file_id, file.name, plan?.task_input?.file_ids?.includes(file.file_id));
+    const fileNotices = [];
+    if (missingFileIds.length) fileNotices.push(el("p", `有 ${missingFileIds.length} 份引用资料已不可访问，保存后将移除其引用。`, "form-help full"));
+    if (unreachableFileIds.length) fileNotices.push(el("p", `有 ${unreachableFileIds.length} 份引用资料暂时无法访问，已保留引用；如需移除请稍后重试编辑。`, "form-help full"));
+    for (const notice of fileNotices) notice.setAttribute("role", "status");
+    if (fileNotices.length) fields.file_ids.closest("label").after(...fileNotices);
     for (const [index, day] of ["一", "二", "三", "四", "五", "六", "日"].entries()) {
       const label = el("label", day), check = el("input"); check.type = "checkbox"; check.name = "weekday"; check.value = index + 1;
       check.checked = (plan?.rule?.weekdays || [5]).includes(index + 1); label.prepend(check); $(".weekdays", form).append(label);
@@ -1377,6 +1412,15 @@
       }
     };
     fields.rule_type.addEventListener("change", showRule); showRule();
+    if (plan && sessions.get(selectedSessionId)?.unreachable) {
+      // 归属会话不可访问：后端仅支持纯名称修改（service 层免会话校验路径），
+      // 其余输入全部禁用，避免构造出注定失败或丢字段的提交。置于 showRule()
+      // 之后，防止其重启用激活规则组的输入。
+      for (const field of [fields.text, fields.template_id, fields.output_format, fields.file_ids, fields.rule_type, fields.timezone, fields.at, fields.interval_seconds, fields.local_time, ...form.querySelectorAll('[name="weekday"]')]) field.disabled = true;
+      const unreachableNotice = el("p", "归属会话已不可访问，仅可修改计划名称；恢复会话访问后可再调整其他内容。", "form-help full");
+      unreachableNotice.setAttribute("role", "status");
+      fields.name.closest("label").after(unreachableNotice);
+    }
     await refreshPlanTemplates();
   }
   async function changePlan(scheduleId, action) {
@@ -1425,17 +1469,24 @@
     if (state.sending || activeTask()) return;
     if (!state.key) { connectDialog(); return; }
     if (state.connectionError) { report(state.connectionError); return; }
-    if (!identity.ready() || state.templateUnavailable) { report(new Error(state.templateUnavailable ? "请选择可用模板。" : identity.reason())); return; }
+    if (!identity.canSubmit() || state.templateUnavailable) { report(new Error(state.templateUnavailable ? "请选择可用模板。" : identity.reason())); return; }
     const submittedText = $("#message").value;
     const submittedAttachments = new Map(state.attachments);
     const input = {text: submittedText.trim(), file_ids: [...submittedAttachments.keys()], template_id: $("#chat-template").value || null, output_format: $("#chat-format").value};
     if (!input.text && !input.file_ids.length && !input.template_id) return;
     const version = state.workspaceVersion;
     state.sending = true; state.followBottom = true;
-    await identity.refresh();
-    if (!identity.ready()) { state.sending = false; updateComposer(); report(new Error(identity.reason())); return; }
-    state.pendingSend = {task_id: "pending", state: "queued", kind: "chat", input, created_at: new Date().toISOString()}; renderConversation();
+    updateComposer();
     try {
+      const previewApplied = await identity.refresh();
+      if (version !== state.workspaceVersion) return;
+      if (!previewApplied) throw new Error("消息或会话已更改，请重新发送。");
+      if (!identity.ready()) {
+        state.sending = false;
+        throw new Error(identity.reason());
+      }
+      state.pendingSend = {task_id: "pending", state: "queued", kind: "chat", input, created_at: new Date().toISOString()};
+      renderConversation();
       if (!state.session) {
         const title = state.draftTitle || (input.text || "资料处理").slice(0, 32);
         const body = {title, scope: state.draftScope || defaultScope(), binding_id: identity.selected()};
@@ -1579,7 +1630,7 @@
   $("#chat-template").addEventListener("change", () => {
     state.templateUnavailable = false; populateFormats($("#chat-format"), $("#chat-template").value); updateTemplateDescription(); identity.queue();
   });
-  $("#message").addEventListener("input", () => { resizeComposer(); identity.queue(); });
+  $("#message").addEventListener("input", () => { identity.queue(); resizeComposer(); });
   $("#chat-format").addEventListener("change", () => identity.queue());
   $("#chat-scroll").addEventListener("scroll", () => { state.followBottom = nearBottom(); $("#jump-latest").hidden = state.followBottom; }, {passive: true});
   let searchTimer;

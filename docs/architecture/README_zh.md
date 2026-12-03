@@ -176,7 +176,7 @@ flowchart LR
     EXT -->|"engine=deterministic"| DET["spaCy NER + 规则引擎"]
     EXT -->|"mode=fast (默认)"| FAST["单次 LLM 调用<br/>新卡 + 旧卡更新 + 摘要"]
     EXT -->|"mode=eager"| EAGER["预取记忆 + 单/双轮抽取"]
-    EXT -->|"mode=lazy"| LAZY["有界 ReAct 循环<br/>(原生 LLM 或 JEV 控制器)"]
+    EXT -->|"mode=lazy"| LAZY["有界 ReAct 循环<br/>(原生 LLM 控制器)"]
     EAGER & LAZY -. "node_processing_enabled" .-> NP["两阶段节点处理<br/>Stage A Drafts → Stage B temp=0 合并"]
     DET & FAST & EAGER & LAZY & NP --> CARD{"卡片校验<br/>(card_format_enabled)"}
     CARD -->|"格式异常"| REC["持久化源恢复队列<br/>2 次生成重试 / 3 次瞬态重试 → 降级归档"]
@@ -190,7 +190,7 @@ flowchart LR
 
 - **`fast`（服务端默认）**：每个抽取批次仅发一次 LLM 请求，同时产出新记忆卡、已读取旧卡的更新操作和会话摘要。服务端校验操作合法性与旧卡版本，并使用本地规则生成归档摘要。未显式配置 `mode` 时，若启用了双轮抽取、两阶段节点处理、来源事件归并或目录摘要，系统自动回退为 `eager`。
 - **`eager`**：预取相关已有记忆后执行原生单轮或双轮（`dual_pass_enabled`）抽取，支持按分片并发执行（`OGMEM_EXTRACT_MAX_WORKERS`）及超时保护（`OGMEM_EXTRACT_SPAN_TIMEOUT`）。
-- **`lazy`**：通过有轮次上限的 ReAct 工具循环按需读取旧记忆再决定写入；当配置了 `decision` 块时自动切换为 JEV 决策控制器，以 `read_probability_threshold`（默认 `0.70`）在单轮中批量决定旧记忆读取与覆盖率检查。
+- **`lazy`**：由原生 LLM 控制器通过有轮次上限的 ReAct 工具循环按需读取旧记忆，再决定写入。配置 `decision` 不会切换抽取控制器，也不会增加 JEV 覆盖率检查。
 - **`deterministic`**：基于 `spacy`（中英文模型）与确定性规则执行无 LLM 抽取，配置生效时优先于所有 LLM 模式。
 
 ### 3.3 13 个内置 YAML Schema 与 4 种合并策略

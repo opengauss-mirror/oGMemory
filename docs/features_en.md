@@ -130,7 +130,7 @@ Choose from four extraction engines/modes under `memory.extraction` based on lat
 | --- | --- | --- |
 | **`fast` (Server Default)** | `memory.extraction.mode: fast` | Combines card extraction and update decisions into a single core LLM call per batch—optimal latency/cost balance for production chat workloads. |
 | **`eager` (Single / Dual-Pass)** | `memory.extraction.mode: eager`<br>`dual_pass_enabled: false \| true` | Extracts full candidates first, then executes merge decisions; set `dual_pass_enabled: true` to run two native extraction passes per span for higher recall on dense transcripts. |
-| **`lazy` (ReAct + JEV Gating)** | `memory.extraction.mode: lazy`<br>`read_probability_threshold: 0.70` | Uses ReAct-style on-demand lookup of existing memories before incremental edits/appends; pair with a [JEV Decision Model](integrations/backends/decision-models.md) to gate old-memory reads by probability threshold. |
+| **`lazy` (Native LLM ReAct)** | `memory.extraction.mode: lazy` | The LLM reads existing memories on demand in a bounded ReAct loop before incremental edits/appends. The `decision` configuration does not control extraction. |
 | **`deterministic` (spaCy + Source Span)** | `memory.extraction.engine: deterministic` | Avoids free-form LLM extraction by combining spaCy (`en_core_web_sm` / `zh_core_web_sm`) with deterministic rules while keeping **original source spans authoritative**. Requires the `deterministic` optional extra; `on_model_missing` accepts `error` (default strict check) or `rules_only`. |
 
 ```yaml
@@ -138,7 +138,6 @@ memory:
   extraction:
     mode: fast                       # fast (default) / eager / lazy
     dual_pass_enabled: false         # Enable two-pass native extraction in eager mode
-    read_probability_threshold: 0.70 # Minimum JEV probability for reading old memories in lazy mode
     card_format_enabled: false       # Validate entity/preference cards and repair malformed output in background
     node_processing_enabled: false   # Run two-stage topic node processing after eager or lazy extraction
     # Optional deterministic extraction engine (install deterministic extra + spaCy models):
