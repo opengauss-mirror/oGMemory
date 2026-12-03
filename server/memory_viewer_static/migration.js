@@ -242,17 +242,28 @@ function updateHistory(job) {
 }
 
 async function watch(id) {
-  // 轮询对瞬断做有限次递增延迟重试（2/4/6/8/10 秒，共约 30 秒窗口），
-  // 超出后向上抛错交由 run()/fail() 提示；身份失效或任务不存在不重试。
+  // 连续失败按覆盖请求与退避的总预算（约 60 秒）收敛：每次请求的超时与每次
+  // 退避都不超过剩余预算，避免逐次全额超时把操作按钮锁死数分钟；任一次轮询
+  // 成功即重置预算，预算耗尽或第 5 次重试后上抛，交由 run()/fail() 提示并
+  // 解锁按钮。401/403/404（身份失效/任务不存在）不重试。
+  const failureBudgetMs = 60000;
   let failures = 0;
+  let deadline = Date.now() + failureBudgetMs;
   for (;;) {
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) {
+      throw Object.assign(new Error('请求超时，请检查迁移服务连接后重试。'), { status: 0 });
+    }
     let job;
     try {
-      job = await api('jobs/' + encodeURIComponent(id));
+      job = await api('jobs/' + encodeURIComponent(id), { timeout: Math.min(30000, remaining) });
       failures = 0;
+      deadline = Date.now() + failureBudgetMs;
     } catch (error) {
       if ([401, 403, 404].includes(error.status) || ++failures > 5) throw error;
-      await new Promise((resolve) => setTimeout(resolve, failures * 2000));
+      const left = deadline - Date.now();
+      if (left <= 0) throw error;
+      await new Promise((resolve) => setTimeout(resolve, Math.min(failures * 2000, left)));
       continue;
     }
     updateHistory(job);
