@@ -233,7 +233,6 @@ class PromptParts:
     registry: object = field(default=None, repr=False, compare=False)
     data_prompt: str | None = None
     output_instruction: str = ""
-    purpose: str = "native"
 
     def render(self) -> str:
         prefix = self.system_prompt + self.prefix_data
@@ -243,10 +242,9 @@ class PromptParts:
         return prefix + suffix
 
     def full(self) -> PromptParts:
-        purpose = {"purpose": self.purpose} if self.purpose != "native" else {}
         return replace(self,
-            system_prompt=self.manager.render("extraction", "system_prompt", **purpose, **self.template_variables),
-            examples=self.manager.render("extraction", "examples", **purpose) if self.include_examples else "",
+            system_prompt=self.manager.render("extraction", "system_prompt", **self.template_variables),
+            examples=self.manager.render("extraction", "examples") if self.include_examples else "",
             runtime_instruction=(build_update_instruction(self.registry, include_updates=self.include_updates) + "\n\n"
                                  if self.registry is not None else self.runtime_instruction))
 
@@ -258,14 +256,13 @@ class PromptParts:
         if not hasattr(contract, "scope"):
             contract = AssemblyContract(frozenset(contract), (), "eager", "scoped")
         categories = None if contract.scope == "full" else contract.categories
-        purpose = {"purpose": self.purpose} if self.purpose != "native" else {}
-        examples = self.manager.render("extraction", "examples", categories=categories, **purpose)
+        examples = self.manager.render("extraction", "examples", categories=categories)
         if contract.mode == "lazy":
-            self.manager.render("extraction", "lazy_tools_instruction", **purpose)
+            self.manager.render("extraction", "lazy_tools_instruction")
         return replace(
             self,
             system_prompt=self.manager.render(
-                "extraction", "system_prompt", categories=categories, **purpose, **self.template_variables
+                "extraction", "system_prompt", categories=categories, **self.template_variables
             ),
             examples=examples if self.examples else "",
             runtime_instruction=(

@@ -9,7 +9,7 @@ from unittest.mock import Mock, patch
 
 import pytest
 
-from core.errors import ExtractionIncompleteError
+from core.errors import ExtractionIncompleteError, LLMCallError
 from core.models import CandidateMemory, ContextNode, RequestContext
 from extraction.extraction_react_loop import (
     ExtractionReActLoop,
@@ -455,6 +455,9 @@ class TestErrorHandling:
     def test_llm_exception_fails_extraction(self):
         """An API failure must not be reported as a successful empty extraction."""
         llm = _make_llm()
-        llm.complete_with_tools_messages = Mock(side_effect=RuntimeError("API down"))
-        with pytest.raises(ExtractionIncompleteError, match="llm_error"):
+        failure = RuntimeError("API down")
+        llm.complete_with_tools_messages = Mock(side_effect=failure)
+        with pytest.raises(LLMCallError, match="API down") as caught:
             _make_loop(llm=llm).run("conv", _ctx())
+        assert caught.value.cause is failure
+        llm.complete_with_tools_messages.assert_called_once()

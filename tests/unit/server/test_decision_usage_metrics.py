@@ -69,7 +69,7 @@ def test_empty_sql_decision_model_uses_configuration():
     assert svc.get_model_usage_metrics(account_id="a")["models"]["decision"] == "configured-jev"
 
 
-def test_first_lazy_write_and_retrieval_share_decision_client_without_deadlock(monkeypatch):
+def test_first_lazy_write_and_retrieval_initialize_without_deadlock(monkeypatch):
     svc = MemoryService(OgMemConfig(
         provider="mock", extraction_mode="lazy", retrieval_mode="agfs",
         decision=DecisionConfig(base_url="http://localhost:1", model="jev"),
@@ -114,7 +114,8 @@ def test_first_lazy_write_and_retrieval_share_decision_client_without_deadlock(m
     reader.join(3)
     assert not writer.is_alive() and not reader.is_alive(), "first initialization deadlocked"
     assert not errors
-    assert results["write"]._decision_client is results["decision"]
+    assert results["write"]._extraction_mode == "lazy"
+    assert results["decision"] is svc.get_decision_client()
     assert svc._get_model_usage_store() is None
     with usage_scope("a", "user:alice"):
         results["decision"].token_tracker.record_response({"usage": {"input_tokens": 1, "output_tokens": 2}})

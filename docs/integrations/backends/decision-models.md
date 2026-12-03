@@ -55,27 +55,9 @@ retrieval:
 - Provider/protocol failures record a failed call, and requests skipped by the switch or candidate count record no call. Responses without usage are not evidence of zero consumption.
 - Persistent and in-memory model metrics expose a separate `decision` category with calls, failures, and missing-usage counts. No additional cache tokens are inferred or added.
 
-## Decision-Driven Lazy Extraction
+## Extraction Modes
 
-With `memory.extraction.mode: lazy`, a valid `decision` block selects the JEV controller. An absent or `null` `decision` block selects the native LLM controller.
-
-```yaml
-memory:
-  extraction:
-    mode: lazy
-    read_probability_threshold: 0.70
-decision:
-  provider: jev
-  base_url: https://decision.example.internal
-  model: multilingual
-  timeout_seconds: 30
-```
-
-- JEV chooses whether to read old memory, form memory operations, or finish. It scores authorized unread candidates independently in one request.
-- Lazy extraction reads all candidates at or above `read_probability_threshold` in one tool round. The threshold accepts finite values in `(0, 1]` and defaults to `0.70`. Calibrate it on representative extraction samples.
-- For memory formation, the LLM uses the preselected categories, source, read snapshots, and recorded progress to generate a batch of native operations. Native execution validates targets and versions and records feedback for JEV.
-- When the loop requires final JSON, native safety checks run first. JEV then checks whether the recorded and tentative operations cover the complete source. An incomplete batch enters native full-source recovery.
-- Model transport failures and usage persistence errors propagate to the caller. Output and coverage failures use native recovery. Each physical model request uses the existing usage ledger; cost comparisons include Decision calls and recovery calls.
+Lazy extraction uses the native LLM ReAct controller. Configuring `decision` does not change extraction control or add a JEV coverage check; it remains available for optional retrieval reranking. The former `memory.extraction.read_probability_threshold` setting is no longer used and can be removed.
 
 ## Related Documentation
 

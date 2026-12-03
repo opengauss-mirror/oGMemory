@@ -14,7 +14,7 @@
 | **独立向量数据库** | **Milvus 2.6** | [中文](milvus.md) · [EN](milvus_en.md) | 通过 `pymilvus` 对接外部 Milvus 2.6 集群（`vector_db.type: milvus`），实现向量检索独立扩容 |
 | **外部文档知识库** | **RAGFlow** | [中文](ragflow.md) · [EN](ragflow_en.md) | 外部文档解析、分块与检索（`knowledge_base.mode: external`、`provider: ragflow`），支持个人/共享库与成员 ACL |
 | **缓存加速与分布式锁** | **Redis、CacheFS 与 Cache PathLock** | [中文](cachefs-redis.md) · [EN](cachefs-redis_en.md) | 单写者 AGFS 挂载可选只读缓存（Redis / C ABI v1 DynamicProvider），以及可选的缓存后端 PathLock（`pathlock.backend: cache`）与批量租约续期 |
-| **外部决策模型** | **Jev 兼容决策模型** | [中文](decision-models_zh.md) · [EN](decision-models.md) | 独立于生成式 LLM 的检索重排（`decision_rerank_enabled`）与旧记忆读取门控（`read_probability_threshold`） |
+| **外部决策模型** | **Jev 兼容决策模型** | [中文](decision-models_zh.md) · [EN](decision-models.md) | 独立于生成式 LLM 的可选检索重排（`decision_rerank_enabled`） |
 
 ---
 

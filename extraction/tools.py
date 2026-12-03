@@ -569,8 +569,6 @@ class Extractor:
         node_processing_enabled: bool = False,
         defer_semantic: bool = False,
         activation_enabled: bool = False,
-        decision_client=None,
-        read_probability_threshold: float = 0.70,
     ):
         """Initialize the Extractor.
 
@@ -609,8 +607,6 @@ class Extractor:
         self._span_retries = (
             _DEFAULT_SPAN_RETRIES if span_retries is None else max(0, span_retries)
         )
-        self._decision_client = decision_client
-        self._read_probability_threshold = read_probability_threshold
         if prompt_manager is None:
             from extraction.prompts import PromptManager
 
@@ -642,8 +638,7 @@ class Extractor:
         validate_prompt_manager(self._prompt_manager, self._extraction_template)
         self._prefetcher: MemoryPrefetcher | None = None
         if (fs and uri_resolver and self._schema_registry
-                and (mode == "fast" or (vector_index is not None and embedder is not None)
-                     or (mode == "lazy" and decision_client is not None))):
+                and (mode == "fast" or (vector_index is not None and embedder is not None))):
             self._prefetcher = MemoryPrefetcher(fs, vector_index, embedder, self._schema_registry, uri_resolver)
             logger.info(f"Extractor: prefetcher enabled ({mode} mode)")
 
@@ -2316,13 +2311,9 @@ class Extractor:
             if categories is None
             else tools_for_categories(self._extraction_tools, self._schema_registry, categories)
         )
-        from extraction.extraction_react_loop import create_extraction_loop
+        from extraction.extraction_react_loop import ExtractionReActLoop
 
-        loop = create_extraction_loop(
-            decision_client=self._decision_client,
-            generate_operations=generate_memory_operations,
-            read_probability_threshold=self._read_probability_threshold,
-            correlation={"archive_id": archive_id, "span_id": f"{span.start}:{span.end}"},
+        loop = ExtractionReActLoop(
             llm=self._llm,
             fs=self._fs,
             registry=self._schema_registry,
@@ -2378,11 +2369,9 @@ class Extractor:
                 read_versions=dict(result.read_versions), read_nodes=dict(result.read_nodes),
             )
             return candidates
-        except (LLMCallError, OperationDeadlineExceededError, UsagePersistenceError):
+        except (LLMCallError, LLMTransientError, OperationDeadlineExceededError, UsagePersistenceError):
             raise
         except Exception as e:
-            if self._decision_client is not None and isinstance(e, LLMTransientError):
-                raise
             check_deadline()
             logger.error(f"ReAct loop failed, falling back to eager mode: {e}")
             # Dual native attempts share a span. Keep this fallback's prompt and
