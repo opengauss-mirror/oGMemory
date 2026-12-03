@@ -146,7 +146,6 @@ Run `ogmem <command> --help` for full flags on any subcommand:
 | `mcp` | Launch the MCP server (`stdio`, `sse`, or `streamable-http`) | `ogmem mcp --transport streamable-http --port 8091` |
 | `skill` | Inspect published/candidate Agent Skills and sync to local skill directories | `ogmem skill list`<br/>`ogmem skill sync --target-dir ~/.agents/skills` |
 | `bot` | Operate memoryBot (sessions, chat, tasks, files, templates, schedules, memory actions, deliveries, backup, worker) | `ogmem bot worker -c config/ogmem.yaml`<br/>`ogmem bot session list` |
-| `migration` | Launch the maintenance-window-only offline migration GUI/API | `ogmem migration --config config/ogmem.yaml --workspace ./mig-work --maintenance-confirmed` |
 | `eval` | Run LoCoMo evaluation stages (`ingest`, `qa`, `judge`, `stat`) | `ogmem eval qa input.json -o results.csv` |
 
 ---

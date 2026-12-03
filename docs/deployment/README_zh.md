@@ -145,7 +145,6 @@ CREATE DATABASE ogmemory TEMPLATE template0 ENCODING 'UTF8' DBCOMPATIBILITY 'PG'
 | **`8090`** | HTTP | `server.app:app` — REST API（`/api/v1/*`）、Memory Viewer（`/memory-viewer/`）、memoryBot 前台（`/bot`、`/memory-viewer/#bot`）与 Bot API（`/api/v1/bot/*`） | 本机回环或经 TLS 反向代理暴露 | Compose 默认宿主机端口为 `18090`。 |
 | **`8091`** | HTTP | **Streamable HTTP MCP**（`ogmem mcp --transport streamable-http`，路径 `/mcp`） | 本机或受认证代理 | **默认占用 `:8091`，见下方冲突规避表。** Compose 默认宿主机端口为 `18091`。 |
 | **`8091`** | HTTP | **团队空间管理网关**（`python -m server.management_app`，挂载 `/management` 与公共应用） | 内网管理平面或 SSH 隧道 | **默认占用 `:8091`，见下方冲突规避表。** |
-| **`8091`** | HTTP | **离线记忆迁移服务**（`ogmem migration`，`/memory-viewer/migration`、`/api/migration/*`） | 仅 `127.0.0.1`（SSH 转发访问） | **默认占用 `:8091`，见下方冲突规避表。** |
 | **`1833`** | HTTP | 内置或独立 `agfs-server` | **仅私有回环 / 内网** | 禁止暴露至不可信网络。 |
 | **`5432`** | TCP | openGauss（`GS_PORT`）/ PostgreSQL | **仅内网访问** | 同机并跑两库时，通过 `VECTOR_DB_HOST_PORT`（如 `15432`）与 `STORAGE_DB_HOST_PORT`（如 `5432`）错开。 |
 | **`19530`** | gRPC/HTTP | 外部 Milvus 2.6 | 内网 | 通过 `MILVUS_URI` 与 `MILVUS_TOKEN` 配置。 |
@@ -154,13 +153,12 @@ CREATE DATABASE ogmemory TEMPLATE template0 ENCODING 'UTF8' DBCOMPATIBILITY 'PG'
 
 ### 规避 `:8091` 端口冲突
 
-三个独立组件默认均监听 `8091`，在同一宿主机或同一网络命名空间中切勿重叠绑定：
+两个独立组件默认均监听 `8091`，在同一宿主机或同一网络命名空间中切勿重叠绑定：
 
 | 共部署组合 | 推荐端口分配 |
 | --- | --- |
 | HTTP API + MCP | HTTP 用 `8090`，MCP 用 `8091`（或宿主机映射为 `18090` / `18091`）。 |
 | HTTP API + MCP + 团队空间管理网关（`server.management_app`） | 将 MCP 改至 `OGMEM_MCP_PORT=18091`（或 `8092`），团队空间管理网关通过 Gunicorn 绑定 `127.0.0.1:8091`（或 `8093`）。 |
-| 离线迁移（`ogmem migration`） | 迁移前**必须先停止所有业务 HTTP、MCP 与管理网关进程**；若共用宿主机存在其他占用，通过 `--port 8099` 指定空闲端口。 |
 
 ---
 
@@ -263,6 +261,5 @@ curl -fsS -X POST "${OGMEM_URL}/api/v1/compose" \
 - **镜像构建与容器运行**：[Docker 镜像构建与部署指南](docker_deployment_guide.md)
 - **生产日常运维、安全加固、备份恢复与升级**：[生产部署与运维指南](deployment_operations_guide.md)
 - **无 Docker 的 OpenClaw 单机源码部署**：[OpenClaw Context Engine 源码部署教程](openclaw_context_engine_quickstart_zh.md)
-- **离线跨机/跨后端全量迁移**：[记忆导入导出操作说明](memory-migration.md)
 - **开箱即用 Compose 与 ARM64 方案**：[Compose 部署指南](../../deploy/compose/README_zh.md) · [ARM64 一键部署与体验](../../deploy/user-quickstart/README_zh.md) · [Standalone 升级与向量回填说明](../../deploy/README.standalone-upgrade.md)
 - **配置与集成参考**：[配置参考](../OGMEMORY_ENV.md) · [Milvus 向量索引](../integrations/backends/milvus.md) · [客户端接入总览](../integrations/README_zh.md)

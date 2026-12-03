@@ -15,7 +15,7 @@ oGMemory 是面向 AI Agent 与企业应用的多租户长期记忆与上下文�
 | [使用准备](#使用准备) | 多租户层级（`ROOT` → 租户 → 用户 → Agent）、API Key 鉴权与请求头规范。 | [架构与设计](architecture/README_zh.md) |
 | [记忆写入](#记忆写入) | 单条/轮次/批量写入与回执去重；YAML 分类体系；4 种抽取模式（`fast`/`eager`/`lazy`/`deterministic`）；卡片格式、两阶段节点处理与 Dreaming 后台维护。 | [架构与设计](architecture/README_zh.md) |
 | [记忆检索](#记忆检索) | `compose`/`query`/`read` 与 MCP 检索；`deterministic` 证据片段与 `owner_scope` 消歧；L0/L1/L2 分层读取；openGauss 原生 BM25 / SQLite FTS5 混合 RRF、`vector_free` 与 JEV 重排。 | [决策模型](integrations/backends/decision-models_zh.md) |
-| [记忆管理与缓存加速](#记忆管理与缓存加速) | 记忆分页盘点、软归档遗忘、离线迁移包（`ogmem migration`），以及可选的 AGFS CacheFS（Redis / DynamicProvider）读加速。 | [记忆迁移](deployment/memory-migration.md) |
+| [记忆管理与缓存加速](#记忆管理与缓存加速) | 记忆分页盘点、软归档遗忘，以及可选的 AGFS CacheFS（Redis / DynamicProvider）读加速。 | [CacheFS 接入](integrations/backends/cachefs-redis.md) |
 | [上下文管理](#上下文管理) | 滚动压缩、两阶段压缩、大工具结果外置化 v2 与 Artifact 字节级召回、TTL 缓存延迟与自适应 `Read`/`Bash` 过滤。 | [工具结果外置](../features/tool_result_externalization/README.md) |
 | [技能学习与复用](#技能学习与复用) | 轨迹沉淀与 Worked Examples IR、JSON / 20 MiB ZIP 校验与上传、MCP 技能工具与 `ogmem skill` CLI 同步。 | [架构与设计](architecture/README_zh.md) |
 | [工具与经验记忆](#工具与经验记忆) | 从完整执行轨迹中学习工具约束（`tool_memory`/`tool_evidence`）与可迁移任务经验（`experience`），支持按 `unit_key` 精准溯源。 | [Agent 记忆部署](../deploy/agent-memory.md) |
@@ -119,8 +119,8 @@ curl -fsS -X POST "$BASE/api/v1/call/wait_until_idle" \
 
 | 归属空间 | 记忆类别（`category`） | 典型内容 |
 | --- | --- | --- |
-| 用户空间（`users/{user_id}`） | `profile`、`preference`、`entity`、`event`、`fact`、`relation`、`session_summary`、`session_archive` | 身份背景、工作偏好、项目/系统实体、时间事件、通用事实、会话摘要与原文归档。 |
-| Agent 空间（`agents/{agent_id}`） | `case`、`pattern`、`tool`、`experience`、`skill` | 问题排查案例、可复用规律模式、工具使用约束、任务经验与 Agent Skill。 |
+| 用户空间（`users/{user_id}`） | `profile`、`preference`、`entity`、`event`、`fact`、`pattern`、`relation`、`session_summary`、`session_archive` | 身份背景、工作偏好、项目/系统实体、时间事件、通用事实、可复用规律模式、会话摘要与原文归档。 |
+| Agent 空间（`agents/{agent_id}`） | `case`、`tool`、`experience`、`skill` | 问题排查案例、工具使用约束、任务经验与 Agent Skill。 |
 
 ### 四种记忆抽取选项
 
@@ -289,22 +289,6 @@ curl -fsS -X POST "$BASE/api/v1/memories/delete" \
     "reason": "用户要求撤销该偏好"
   }'
 ```
-
-### 离线记忆导入导出（跨机 / AGFS ↔ SQL 迁移）
-
-`ogmem migration` 通过统一 `.ogmem.tar.gz` 迁移包在任意两台机器以及 AGFS / SQL 四种存储组合之间迁移持久化记忆，保留节点内容、摘要、状态、所属范围、关系、历史归档及声明的本地附件，并在目标端按自身模型配置重建向量与词法索引（不复用旧向量，不迁移运行中会话或密钥）。
-
-维护窗口内停止源/目标业务服务后，在源、目标节点分别启动独立迁移服务（默认端口 `8091`，使用 `auth.root_api_key` 或 `OGMEM_MIGRATION_API_KEY` 登录）：
-
-```bash
-ogmem migration \
-  --config /path/to/ogmem.yaml \
-  --workspace /path/to/migration-work \
-  --asset-root /path/to/persistent-assets \
-  --maintenance-confirmed
-```
-
-随后通过浏览器访问 `http://127.0.0.1:8091` 执行导出、上传预检与导入。完整停写检查、RLS 权限与容量限制见 [记忆导入导出操作说明](deployment/memory-migration.md)。
 
 ### 可选 AGFS CacheFS 读加速
 
@@ -1004,7 +988,6 @@ oGMemory 内置面向运维与终端用户的浏览器工作台，包括用于�
 | --- | --- | --- |
 | 主业务 HTTP 服务（`server.app` / `ogmem start`） | `8090`（`service.http_port`） | `/memory-viewer/`（主页）、`#knowledge`（资源管理）、`#scenes`（场景记忆）、`#bot`（嵌入式 memoryBot）、`/bot`（独立 memoryBot 页面）与 `/api/v1/*`。 |
 | 团队空间管理服务（`server.management_app`） | `8091` | 同源提供 `/memory-viewer/`、`/management/spaces` 与 `/api/spaces/search`。 |
-| 离线迁移控制台（`ogmem migration`） | `8091` | `/memory-viewer/migration`（仅在维护停写窗口内独立启动，不与主服务共用）。 |
 | MCP 服务（`mcp.port`） | `8091` | `/mcp`（Streamable HTTP / SSE）；若与 `management_app` 同机并行运行，请为两者分配不同端口。 |
 
 远程服务器仅监听本机回环地址时，建议通过 SSH 隧道安全访问：

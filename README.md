@@ -708,7 +708,7 @@ The plugin can run in `remote` mode against an existing oGMemory service, or in 
 
 **Dev extensions:** [Code understanding and editing](docs/features_en.md#code-understanding--editing) supports workspace registration, search, and targeted edits when enabled. [Multimodal memory](docs/architecture/multimodal-and-m3.md) uses an [operator service](docs/architecture/multimodal-and-m3.md) for document, image, audio, and video inputs. Compatible hosts can also enable large tool-result externalization.
 
-**Documentation:** [docs/OGMEMORY_ENV_en.md](docs/OGMEMORY_ENV_en.md) (environment setup) | [Client integrations](docs/integrations/README.md) | [Codex](docs/integrations/agents/codex_en.md) | [DeepSeek Harness](docs/integrations/agents/deepseek-harness.md) | [Hermes Agent](docs/integrations/agents/hermes.md) | [Quickstart](docs/QUICKSTART.md) | [Deployment](docs/deployment/deployment_operations_guide_en.md) | [OpenClaw Plugin](plugins/openclaw/README.md) | [Benchmark](tests/e2e/) (LoCoMo evaluation)
+**Documentation:** [Documentation Hub](docs/README.md) | [Feature Usage Guides](docs/guides/README.md) | [Feature Overview](docs/features_en.md) | [Environment & Config](docs/OGMEMORY_ENV_en.md) | [Client Integrations](docs/integrations/README.md) | [Codex](docs/integrations/agents/codex_en.md) | [DeepSeek Harness](docs/integrations/agents/deepseek-harness.md) | [Hermes Agent](docs/integrations/agents/hermes.md) | [Quickstart](docs/QUICKSTART.md) | [Deployment](docs/deployment/deployment_operations_guide_en.md) | [OpenClaw Plugin](plugins/openclaw/README.md) | [Benchmark](tests/e2e/) (LoCoMo evaluation)
 
 **MCP:** [Protocol compatibility](docs/integrations/apis/mcp-protocol-compatibility.md)
 
