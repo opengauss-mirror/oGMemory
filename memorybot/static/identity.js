@@ -3,6 +3,7 @@
 window.createBotIdentity = function ({api, adminApi, state, $, el, button, option, dialog, closeDialog, query, requestId, refreshTarget, changed, embedded}) {
   let actor = {}, target = null, bindings = [], selected = "", context = null;
   let generation = 0, previewRequest = 0, previewTimer, busy = false, initialized = false, error = "";
+  let activeConfigureCleanup = null;
   const cloneScope = value => ({memory_scope: "authorized", memory_owners: [...(value?.memory_owners || [])], resource_ids: [...(value?.resource_ids || [])], knowledge_base_ids: [...(value?.knowledge_base_ids || [])]});
   const targetKey = () => `${target?.account_id || ""}/${target?.user_id || ""}`;
   // 独立 /bot 与嵌入 iframe 可在同一标签页使用不同凭据，身份缓存按入口分命名空间，
@@ -502,7 +503,18 @@ window.createBotIdentity = function ({api, adminApi, state, $, el, button, optio
     clearSource.addEventListener("click", () => { clearTimeout(sourceTimer); sourceQuery.value = ""; clearSource.hidden = true; sourceQuery.focus(); loadSources().catch(showError); });
     moreSources.addEventListener("click", () => run(() => loadSources(true)));
     const actions = el("div", null, "form-actions"), cancel = button("取消", "", undefined, "secondary"), save = button(forPlan ? "用于新建计划会话" : "保存并用于新会话", "", undefined, "primary");
-    const finish = () => { clearTimeout(sourceTimer); sourceRequest += 1; dialogVersion += 1; closeDialog(); if (onClose) onClose(); };
+    // 取消/保存之外，× 与 Esc 会不经按钮直接关闭 <dialog>：借宿主的 close 事件
+    // 统一收尾（幂等、先摘除监听），保证嵌套调用方经 onClose 回到原表单，且
+    // sourceTimer 清理与在途请求失效不因关闭路径不同而遗漏。
+    let finished = false;
+    const detach = () => { $("#dialog").removeEventListener("close", finish); clearTimeout(sourceTimer); sourceRequest += 1; dialogVersion += 1; };
+    const finish = () => { if (finished) return; finished = true; detach(); closeDialog(); if (onClose) onClose(); };
+    $("#dialog").addEventListener("close", finish);
+    // 重入顶替（如"使用所选用户"会再次 configure，而 dialog() 仅替换内容、不
+    // 触发 close）：收尾上一实例的监听与定时器，但不执行其 onClose，避免关闭
+    // 时多个实例重复恢复计划表单。
+    activeConfigureCleanup?.();
+    activeConfigureCleanup = () => { if (!finished) { finished = true; detach(); } };
     cancel.addEventListener("click", finish);
     save.addEventListener("click", () => run(async () => {
       const item = bindings.find(value => value.binding_id === activeBinding);
