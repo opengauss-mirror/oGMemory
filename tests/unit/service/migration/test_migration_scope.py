@@ -116,3 +116,17 @@ def test_shared_space_instance_rejected_before_opening_storage(backend):
     with pytest.raises(PackageError, match="shared-space migration"):
         with storage(SimpleNamespace(storage_backend=backend, shared_spaces_enabled=True)):
             pytest.fail("shared instance must not be opened")
+
+
+def test_legacy_vector_name_uses_factory_normalization():
+    from service.migration.description import compatibility
+
+    source = source_environment()
+    source['vector_storage']['backend'] = ' Milvus '
+    cfg = target_config()
+    cfg.vector_db_type = ' ChRoMa '
+    validate_migration_scope({'source_environment': source}, cfg)
+    target = deepcopy(source)
+    target['vector_storage']['backend'] = 'milvus'
+    assert 'vector_storage.backend' not in compatibility(source, target)['changes']
+    assert source['vector_storage']['backend'] == ' Milvus '

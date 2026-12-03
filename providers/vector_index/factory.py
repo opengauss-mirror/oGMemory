@@ -22,8 +22,12 @@ class VectorProviderConfigurationError(ValueError, WriteRejectedBeforePersistenc
     """Vector configuration rejected before constructing a provider."""
 
 
+def canonical_vector_name(name: str | None) -> str | None:
+    return name.strip().casefold() if name is not None else None
+
+
 def _normalize_provider_name(name: str) -> str:
-    key = name.strip().casefold()
+    key = canonical_vector_name(name)
     if not key:
         raise VectorProviderConfigurationError("vector provider name must not be empty")
     return key
@@ -93,7 +97,7 @@ def _create_milvus(config) -> VectorIndex:
 def vector_migration_binding(name: str | None) -> MigrationBinding | None:
     """Look up a canonical manifest name without creating an SDK client."""
     with _PROVIDER_LOCK:
-        entry = _PROVIDERS.get(name)
+        entry = _PROVIDERS.get(canonical_vector_name(name))
         return entry[1] if entry else None
 
 

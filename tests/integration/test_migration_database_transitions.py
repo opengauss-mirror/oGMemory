@@ -79,13 +79,7 @@ def test_cross_sql_database_type(tmp_path, source_type, target_type, target_vect
         preview = migration.preview(path)
         assert 'content_storage.database_type' in preview['compatibility']['changes']
         assert ('vector_storage.backend' in preview['compatibility']['changes']) == (source.vector_db_type != target_vector)
-        _kill_import_and_recover(target, path, tmp_path)
-        with storage(target) as adapter:
-            assert list(adapter.records('archives')) == original_archives
-            assert list(adapter.records('nodes')) == original_nodes
-            assert list(adapter.records('relations')) == []
-
-        result = migration.import_package(path)
+        result = _kill_recover_and_retry(target, path, tmp_path, original_archives, original_nodes)
         assert result['data']['nodes']['count'] == expected['nodes']['count'] + len(original_nodes)
         assert result['data']['relations'] == expected['relations']
         assert result['index_records'] > 0
@@ -96,11 +90,15 @@ def test_cross_sql_database_type(tmp_path, source_type, target_type, target_vect
             for row in src.records('nodes'):
                 assert nodes[row['uri']]['content'] == row['content']
 
-def _kill_import_and_recover(cfg, package, tmp_path):
+
+def _kill_recover_and_retry(cfg, package, tmp_path, original_archives, original_nodes):
     import multiprocessing
     import time
     from uuid import uuid4
 
+    from flask import Flask
+    from server.migration_api import create_migration_blueprint
+    from service.migration.storage import storage
     from server.service_factory import close_service, create_service
     from service.migration.instance import InstanceMigration
     from service.migration.jobs import InstanceJobs
@@ -151,6 +149,31 @@ def _kill_import_and_recover(cfg, package, tmp_path):
         assert jobs.get(recovery)['result']['outcome'] == 'restored'
         assert migration.gate.status() is None
         assert vectors() == original_vectors
+        with storage(cfg) as adapter:
+            assert list(adapter.records('archives')) == original_archives
+            assert list(adapter.records('nodes')) == original_nodes
+            assert list(adapter.records('relations')) == []
+
+        app = Flask(__name__)
+        app.register_blueprint(create_migration_blueprint(lambda: observer))
+        client = app.test_client()
+        headers = {'X-API-Key': cfg.root_api_key}
+        retry = str(uuid4())
+        response = client.post('/api/v1/migration/jobs', headers=headers, json={
+            'kind': 'import', 'request_id': retry, 'artifact_id': artifact,
+            'preflight_id': preview, 'maintenance_confirmed': True})
+        assert response.status_code == 202 and response.json['job_id'] == retry, response.json
+        deadline = time.monotonic() + 60
+        while time.monotonic() < deadline:
+            response = client.get('/api/v1/migration/jobs/' + retry, headers=headers)
+            assert response.status_code == 200, response.json
+            state = response.json
+            if state['status'] != 'running':
+                assert state['status'] == 'succeeded', state
+                assert state['result']['outcome'] == 'succeeded'
+                return state['result']
+            time.sleep(.05)
+        pytest.fail('retry did not finish in the original migration workspace')
     finally:
         for process in processes:
             if process.is_alive():
