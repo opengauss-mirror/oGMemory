@@ -322,7 +322,7 @@ window.createBotIdentity = function ({api, adminApi, state, $, el, button, optio
       accountsMore.hidden = usersMore.hidden = true;
       const applyTarget = button("使用所选用户", "", undefined, "secondary");
       targets.append(accountLabel, userLabel, accountsMore, usersMore, applyTarget); identitySection.append(targets);
-      let accountAfter, userAfter, userRequest = 0;
+      let accountAfter, userAfter, userRequest = 0, usersForAccount = "";
       async function loadUsers(more = false) {
         const request = ++userRequest;
         if (!more) { user.replaceChildren(); option(user, "", "选择执行用户"); }
@@ -331,13 +331,17 @@ window.createBotIdentity = function ({api, adminApi, state, $, el, button, optio
         if (request !== userRequest || !pane.isConnected) return;
         for (const item of result.users || []) option(user, item.user_id, item.display_name ? `${item.display_name} · ${item.user_id}` : item.user_id, item.user_id === target?.user_id);
         userAfter = result.next_after; usersMore.hidden = !userAfter;
+        usersForAccount = account.value;
       }
       async function loadAccounts(more = false) {
+        const before = account.value;
         const result = await adminApi("/accounts" + query({limit: 30, after: more ? accountAfter : null}));
         for (const item of result.accounts || []) option(account, item.account_id, item.account_id, item.account_id === target?.account_id);
         accountAfter = result.next_after; accountsMore.hidden = !accountAfter;
-        // 追加更多租户不影响当前租户的用户列表：仅首次加载联动重置。
-        if (!more) await loadUsers();
+        // 追加选项可能自动选中目标租户（程序化选中不触发 change）；翻页期间租户的
+        // change 也可能被 pending 守卫丢弃。只要有效选中发生变化、或用户列表不属
+        // 于当前租户，就刷新用户列表保持两者一致。
+        if (!more || account.value !== before || usersForAccount !== account.value) await loadUsers();
       }
       option(account, "", "选择租户");
       if (String(actor.role).toUpperCase() === "ROOT") accountsMore.addEventListener("click", () => run(() => loadAccounts(true)));
@@ -347,6 +351,9 @@ window.createBotIdentity = function ({api, adminApi, state, $, el, button, optio
       applyTarget.addEventListener("click", () => run(async () => {
         if (!account.value || !user.value) throw new Error("请选择租户和执行用户。");
         await selectTarget({account_id: account.value, user_id: user.value});
+        // 加载期间取消已经 finish() 关闭：在途的 selectTarget 完成后不得再执行
+        // configure 重开设置（嵌套场景还会覆盖 onClose 刚恢复的计划表单）。
+        if (finished) return;
         await configure({forPlan, onClose});
       }));
       queueMicrotask(() => run(() => String(actor.role).toUpperCase() === "ROOT" ? loadAccounts() : loadUsers()));

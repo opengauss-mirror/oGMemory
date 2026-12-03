@@ -8,7 +8,7 @@ const puppeteer = require("puppeteer");
 
 for (const role of ["MEMBER", "ADMIN", "ROOT"]) test(`memoryBot ${role} dedicated identity, sources, conversation and plans`, {timeout: 120000}, async () => {
   const bindings = [], sessions = [], writes = [], previews = [], errors = [], sources = [], templates = [];
-  let sequence = 0;
+  let sequence = 0, slowIdentities = false;
   const owner = "user:alice", knowledgeBase = "6363f4f3-41f9-492f-b72c-bf70db287c21";
   // 含失效/暂时不可访问引用资料与已删除归属会话的存量计划：编辑弹窗不得因此打不开。
   const planFixture = {schedule_id: "schedule_9", session_id: "session_1", revision: 1, state: "active", name: "存量周报",
@@ -27,13 +27,17 @@ for (const role of ["MEMBER", "ADMIN", "ROOT"]) test(`memoryBot ${role} dedicate
         const content = await fs.readFile(path.join(__dirname, "../..", name));
         res.writeHead(200, {"Content-Type": name.endsWith(".js") ? "application/javascript" : name.endsWith(".css") ? "text/css" : "text/html"}); res.end(content); return;
       }
+      if (url.pathname === "/_slow-identities") { slowIdentities = !slowIdentities; return json({slowIdentities}); }
       if (url.pathname === "/api/v1/admin/accounts") {
-        // 分页租户：第二页延迟返回，用于"加载更多租户"期间按钮可用性与用户列表保持断言。
+        // 三页租户：后两页延迟返回，用于"加载更多租户"期间按钮可用性、用户列表
+        // 保持与一致性校验（翻页中被丢弃的租户切换）断言。
         const after = url.searchParams.get("after");
-        if (after === "p2") { await new Promise(resolve => setTimeout(resolve, 800)); return json({accounts: [{account_id: "beta"}], next_after: null}); }
+        if (after === "p2") { await new Promise(resolve => setTimeout(resolve, 800)); return json({accounts: [{account_id: "beta"}], next_after: "p3"}); }
+        if (after === "p3") { await new Promise(resolve => setTimeout(resolve, 800)); return json({accounts: [{account_id: "gamma"}], next_after: null}); }
         return json({accounts: [{account_id: "acme"}], next_after: "p2"});
       }
       if (url.pathname === "/api/v1/admin/accounts/acme/users") return json({users: [{user_id: "alice"}], next_after: null});
+      if (url.pathname === "/api/v1/admin/accounts/beta/users") return json({users: [{user_id: "bob"}], next_after: null});
       let raw = ""; for await (const chunk of req) raw += chunk;
       const body = raw ? JSON.parse(raw) : {};
       const route = url.pathname.replace("/api/v1/bot", "");
@@ -52,7 +56,7 @@ for (const role of ["MEMBER", "ADMIN", "ROOT"]) test(`memoryBot ${role} dedicate
         return json({ready: Boolean(binding), issues: [], context: result});
       }
       if (route === "/config") return json({});
-      if (route === "/identities" && req.method === "GET") return json({items: bindings, default_binding_id: bindings[0]?.binding_id});
+      if (route === "/identities" && req.method === "GET") { if (slowIdentities) await new Promise(resolve => setTimeout(resolve, 800)); return json({items: bindings, default_binding_id: bindings[0]?.binding_id}); }
       if (route === "/identities" && req.method === "POST") {
         sequence += 1; const agent_id = `mb_${sequence}`;
         const item = {binding_id: `bi_${sequence}`, account_id: "acme", user_id: "alice", agent_id, display_name: body.display_name, state: "ready", revision: 1, is_default: body.mode === "default", default_scope: {memory_scope: "authorized", memory_owners: body.mode === "default" ? [owner, `agent:${agent_id}`] : [`agent:${agent_id}`], resource_ids: [], knowledge_base_ids: []}};
@@ -184,8 +188,7 @@ for (const role of ["MEMBER", "ADMIN", "ROOT"]) test(`memoryBot ${role} dedicate
     await clickText("保存并用于新会话"); await page.waitForFunction(() => !document.querySelector("#dialog").open);
 
     if (role === "ROOT") {
-      // "加载更多租户"：追加选项期间取消键与页签保持可用（不随加载禁用），
-      // 且不重置已加载/已选中的执行用户列表。
+      // 翻页（无切换）：追加选项期间取消键与页签保持可用，且不重置已选用户。
       await page.click("#identity-configure");
       await page.waitForSelector("#dialog[open] .identity-config");
       await page.waitForFunction(() => [...document.querySelector('[aria-label="执行租户"]').options].some(option => option.value === "acme"));
@@ -207,8 +210,25 @@ for (const role of ["MEMBER", "ADMIN", "ROOT"]) test(`memoryBot ${role} dedicate
       }));
       assert.equal(afterMore.userValue, "alice");
       assert.deepEqual(afterMore.userOptions, ["", "alice"]);
+      // 翻页期间手动切换租户（change 被 pending 丢弃）：结束后用户列表须与当前租户一致。
+      await clickText("加载更多租户");
+      await page.waitForFunction(() => document.querySelector("#dialog .identity-config").getAttribute("aria-busy") === "true");
+      await page.select('[aria-label="执行租户"]', "beta");
+      await page.waitForFunction(() => [...document.querySelector('[aria-label="执行租户"]').options].some(option => option.value === "gamma"));
+      await page.waitForFunction(() => [...document.querySelector('[aria-label="执行用户"]').options].some(option => option.value === "bob"), {timeout: 5000});
+      const afterSwitch = await page.evaluate(() => [...document.querySelector('[aria-label="执行用户"]').options].map(option => option.value));
+      assert.deepEqual(afterSwitch, ["", "bob"]);
+      // 在途 selectTarget（loadBindings 拉取 /identities）期间取消：finish 已关闭
+      // 弹窗，回调完成后不得再 configure 重开。
+      await page.select('[aria-label="执行用户"]', "bob");
+      await fetch(`http://127.0.0.1:${server.address().port}/_slow-identities`);
+      await clickText("使用所选用户");
+      await page.waitForFunction(() => document.querySelector("#dialog .identity-config").getAttribute("aria-busy") === "true");
       await clickText("取消");
       await page.waitForFunction(() => !document.querySelector("#dialog").open);
+      await new Promise(resolve => setTimeout(resolve, 1500));
+      assert.equal(await page.evaluate(() => document.querySelector("#dialog").open), false);
+      await fetch(`http://127.0.0.1:${server.address().port}/_slow-identities`);
     }
 
     await page.click('[data-page="plans"]'); await page.click('[data-action="new-plan"]');
