@@ -16,7 +16,21 @@ let selectedJobId = null;
 let operation = '';
 
 async function api(path, options = {}) {
-  const response = await fetch('/api/migration/' + path, { ...options, credentials: 'same-origin' });
+  // 默认 30 秒超时：连接挂死时及时失败并解除按钮锁定；上传迁移包
+  // （可达数 GiB）不设超时，由调用方传 timeout: 0 关闭。
+  const { timeout = 30000, ...init } = options;
+  let response;
+  try {
+    response = await fetch('/api/migration/' + path, {
+      ...init, credentials: 'same-origin',
+      signal: init.signal || (timeout ? AbortSignal.timeout(timeout) : undefined),
+    });
+  } catch (error) {
+    if (error.name === 'TimeoutError') {
+      throw Object.assign(new Error('请求超时，请检查迁移服务连接后重试。'), { status: 0 });
+    }
+    throw error;
+  }
   const data = await response.json().catch(() => ({}));
   if (!response.ok) {
     const error = new Error(data.error || '请求失败（HTTP ' + response.status + '）。');
@@ -219,8 +233,19 @@ function updateHistory(job) {
 }
 
 async function watch(id) {
+  // 轮询对瞬断做有限次递增延迟重试（2/4/6/8/10 秒，共约 30 秒窗口），
+  // 超出后向上抛错交由 run()/fail() 提示；身份失效或任务不存在不重试。
+  let failures = 0;
   for (;;) {
-    const job = await api('jobs/' + encodeURIComponent(id));
+    let job;
+    try {
+      job = await api('jobs/' + encodeURIComponent(id));
+      failures = 0;
+    } catch (error) {
+      if ([401, 403, 404].includes(error.status) || ++failures > 5) throw error;
+      await new Promise((resolve) => setTimeout(resolve, failures * 2000));
+      continue;
+    }
     updateHistory(job);
     if (selectedJobId === id) showJob(job);
     if (job.status !== 'running') {
@@ -302,7 +327,8 @@ el('connect-form').onsubmit = async (event) => {
   const connect = el('connect');
   if (connect.disabled) return;
   const key = el('key');
-  if (!key.value) {
+  const secret = key.value.trim();
+  if (!secret) {
     setKeyError('请输入管理员密钥。');
     key.focus();
     return;
@@ -312,7 +338,7 @@ el('connect-form').onsubmit = async (event) => {
   setKeyError('');
   showError('');
   try {
-    await api('login', { method: 'POST', headers: { 'X-API-Key': key.value } });
+    await api('login', { method: 'POST', headers: { 'X-API-Key': secret } });
     key.value = '';
     revealKey(false);
     await run('refresh', () => refresh({ focusAfterConnect: true }));
@@ -351,7 +377,7 @@ el('inspect').onclick = () => {
     clearPreflight();
     el('upload').textContent = '上传中…';
     const upload = await api('uploads', {
-      method: 'POST', headers: { 'Content-Type': 'application/octet-stream' }, body: file,
+      method: 'POST', headers: { 'Content-Type': 'application/octet-stream' }, body: file, timeout: 0,
     });
     artifactId = upload.artifact_id;
     el('upload').textContent = '已上传 ' + number.format(upload.size) + ' 字节，等待预检…';

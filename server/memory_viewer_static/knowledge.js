@@ -451,7 +451,9 @@
       link.href = url;
       link.download = record.filename || 'document';
       link.click();
-      setTimeout(() => URL.revokeObjectURL(url), 1000);
+      // 大文件（上限 31 MiB）或浏览器弹出"另存为"对话框期间，1 秒撤销会令下载
+      // 中途失败；与 memoryBot 的下载保持一致的 60 秒回收。
+      setTimeout(() => URL.revokeObjectURL(url), 60000);
       feedback('已开始下载原文。');
     } catch (error) {
       if (current === generation && record === selected) {
@@ -932,6 +934,15 @@
     dialogAction = null;
     dialogTrigger = null;
     file.value = '';
+    // 兜底重置（对齐 libraryDialog 的 setLibraryBusy(false)）：close 事件与
+    // submitDialog 的 finally 存在次序/守卫竞态，异常路径下关闭时确保
+    // mutating 与表单禁用态不残留到下次打开。
+    mutating = false;
+    element('dialog-submit').disabled = false;
+    element('dialog-cancel').disabled = false;
+    file.disabled = false;
+    element('form').removeAttribute('aria-busy');
+    element('dialog-submit').textContent = element('dialog-title').textContent;
   });
 
   window.knowledgeLibrary = {
