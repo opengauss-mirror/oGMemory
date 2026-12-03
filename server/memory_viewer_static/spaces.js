@@ -308,11 +308,14 @@ window.sharedSpaces = (() => {
   function showDelete(kind, id, trigger) {
     const space = model.space;
     const resource = kind === 'rule' ? model.rule : kind === 'source' ? space.sources.find((source) => source.binding_id === id) : space;
+    // 目标可能已被并发操作移除：不弹确认框；分支属性按需求值，避免对象字面量
+    // 同时求值所有分支时读到其他分支的缺失资源。
+    if (!resource) return;
     const details = {
-      space: { title: '删除团队空间', name: space.name, impact: '团队成员的访问将终止，团队记忆由系统归档清理。', revision: space.authz_rev, path: endpoint() },
-      rule: { title: '删除规则', name: resource.name, impact: '停止生成，已有团队记忆由系统归档清理。', revision: resource.rule_rev, path: endpoint(`/rules/${encodeURIComponent(id)}`) },
-      source: { title: '删除来源', name: resource.principal, impact: '撤销来源贡献，系统重算相关团队记忆。', revision: resource.grant_rev, path: endpoint(`/sources/${encodeURIComponent(id)}`) },
-    }[kind];
+      space: () => ({ title: '删除团队空间', name: space.name, impact: '团队成员的访问将终止，团队记忆由系统归档清理。', revision: space.authz_rev, path: endpoint() }),
+      rule: () => ({ title: '删除规则', name: resource.name, impact: '停止生成，已有团队记忆由系统归档清理。', revision: resource.rule_rev, path: endpoint(`/rules/${encodeURIComponent(id)}`) }),
+      source: () => ({ title: '删除来源', name: resource.principal, impact: '撤销来源贡献，系统重算相关团队记忆。', revision: resource.grant_rev, path: endpoint(`/sources/${encodeURIComponent(id)}`) }),
+    }[kind]();
     const changes = kind === 'source' ? changedEdits({
       except: model.source?.binding_id === id ? body.querySelector('[data-space-form="source"]') : null,
       currentOnly: true,
@@ -741,8 +744,8 @@ window.sharedSpaces = (() => {
     }
     const principal = event.target.dataset.memberRole;
     if (principal) {
-      model.members.find((member) => member.principal === principal).role = event.target.value;
-      rememberMembers();
+      const member = model.members.find((entry) => entry.principal === principal);
+      if (member) { member.role = event.target.value; rememberMembers(); }
     }
     if (event.target.name === 'principal' && event.target.form?.dataset.spaceForm === 'source' && !model.source) {
       event.target.form.elements.memory_types.value = event.target.value.startsWith('agent:') ? 'experience, case' : 'event, entity';

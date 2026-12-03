@@ -31,16 +31,16 @@ def test_same_storage_allows_model_and_dimension_changes():
     assert source == before and cfg.st_model == 'new-model'
 
 
-@pytest.mark.parametrize('change', ['content', 'database', 'vector', 'missing', 'unknown_database', 'unknown_vector', 'memorybot'])
+@pytest.mark.parametrize('change', ['content', 'unsupported_vector', 'missing', 'unknown_database', 'unknown_vector', 'memorybot'])
 @pytest.mark.parametrize('operation', ['preview', 'merge'])
 def test_unsupported_source_rejected_before_target_access(tmp_path, change, operation):
     source = source_environment()
     if change == 'content':
         source['content_storage'].update(backend='agfs', database_type=None)
-    elif change in {'database', 'unknown_database'}:
-        source['content_storage']['database_type'] = 'postgresql' if change == 'database' else None
-    elif change in {'vector', 'unknown_vector'}:
-        source['vector_storage']['backend'] = 'chroma' if change == 'vector' else None
+    elif change == 'unknown_database':
+        source['content_storage']['database_type'] = None
+    elif change in {'unsupported_vector', 'unknown_vector'}:
+        source['vector_storage']['backend'] = 'unknown' if change == 'unsupported_vector' else None
     path = tmp_path / 'source.tar.gz'
     write_package(path, {kind: [] for kind in DATASETS},
                   source_backend=source['content_storage']['backend'], source_version='test',
@@ -103,9 +103,19 @@ def test_auto_database_type_is_resolved_before_comparison(monkeypatch, detected)
         return SimpleNamespace(name=detected)
     monkeypatch.setattr('fs.sql_adapter.pool.resolve_connection_dialect', resolve)
     manifest = {'source_backend': 'sql', 'source_environment': source_environment()}
-    if detected == 'opengauss':
-        validate_migration_scope(manifest, cfg)
-    else:
-        with pytest.raises(PackageError, match='SQL 数据库类型必须一致'):
-            validate_migration_scope(manifest, cfg)
+    validate_migration_scope(manifest, cfg)
     assert calls == [('auto', 'isolated-test')]
+
+
+def test_legacy_vector_name_uses_factory_normalization():
+    from service.migration.description import compatibility
+
+    source = source_environment()
+    source['vector_storage']['backend'] = ' Milvus '
+    cfg = target_config()
+    cfg.vector_db_type = ' ChRoMa '
+    validate_migration_scope({'source_environment': source}, cfg)
+    target = deepcopy(source)
+    target['vector_storage']['backend'] = 'milvus'
+    assert 'vector_storage.backend' not in compatibility(source, target)['changes']
+    assert source['vector_storage']['backend'] == ' Milvus '

@@ -39,12 +39,15 @@ class VectorBackup:
     """Select the backup implementation once for the maintained vector target."""
 
     def __init__(self, index: VectorRecoveryIndex, *, sql_recovery_write_scope=nullcontext):
-        if callable(getattr(index, "recovery_table", None)):
+        strategy = getattr(index, "migration_backup_format", None)
+        if strategy == "sql-table":
             self._adapter = _SQLVectorBackup(index, sql_recovery_write_scope)
-        elif callable(getattr(index, "iter_backup_records", None)):
+        elif strategy == "chroma-records":
             self._adapter = _ChromaBackup(index)
-        else:
+        elif strategy == "records":
             self._adapter = _RecordBackup(index)
+        else:
+            raise PackageError("vector provider has no supported migration backup format")
 
     def capture(self, path):
         return self._adapter.capture(path)

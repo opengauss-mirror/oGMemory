@@ -89,11 +89,10 @@ class SQLStorage:
             else:
                 self.dialect = resolve_connection_dialect(cfg.sql_dialect or "auto", cfg.sql_connection_string, 10)
             # Both roles bypass forced tenant RLS on their respective engines.
-            privilege = (
-                "rolsuper OR rolsystemadmin" if self.dialect.name == "opengauss" else "rolsuper"
-            )
+            if self.dialect.migration_admin_query is None:
+                raise PackageError("SQL dialect does not support instance migration")
             with self.conn.cursor() as cur:
-                cur.execute(f"SELECT {privilege} FROM pg_roles WHERE rolname = current_user")
+                cur.execute(self.dialect.migration_admin_query)
                 if not cur.fetchone()[0]:
                     raise PackageError(
                         "all-account SQL migration requires a database administrator with RLS bypass"

@@ -369,7 +369,6 @@ retrieval:
 | `memory.extraction.node_processing_enabled` | `OGMEM_NODE_PROCESSING_ENABLED` | `false` | 在 `eager` 或 `lazy` 抽取后启用两阶段主题节点处理（draft 落盘 + temperature=0 合并决策） |
 | `memory.extraction.dual_pass_enabled` | `OGMEM_DUAL_PASS_ENABLED` | `false` | 启用原生单分片双轮抽取 |
 | `memory.extraction.source_occurrence_reconciliation_enabled` | `OGMEM_SOURCE_OCCURRENCE_RECONCILIATION_ENABLED` | `false` | 启用来源事件归并（eager 专用） |
-| `memory.extraction.read_probability_threshold` | — | `0.70` | JEV 驱动的 Lazy 模式读取旧记忆的概率阈值，取值区间 `(0, 1]` |
 | `memory.extraction.agent_turn_workers` | `OGMEM_AGENT_TURN_WORKERS` | `10` | 每个调度进程并发处理的 Agent 抽取批次上限 |
 | `memory.after_turn_threshold` | `OGMEM_AFTER_TURN_THRESHOLD` | `400` | 会话缓冲区待处理 token 达到该阈值后自动触发 `after_turn` 增量抽取 |
 | `memory.rolling_compress_enabled` | `OGMEM_ROLLING_COMPRESS_ENABLED` | `true` | 启用 Layer 2 滚动会话压缩 |

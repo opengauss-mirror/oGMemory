@@ -16,8 +16,31 @@ let selectedJobId = null;
 let operation = '';
 
 async function api(path, options = {}) {
-  const response = await fetch('/api/migration/' + path, { ...options, credentials: 'same-origin' });
-  const data = await response.json().catch(() => ({}));
+  // 默认 30 秒超时：连接挂死时及时失败并解除按钮锁定；上传迁移包
+  // （可达数 GiB）不设超时，由调用方传 timeout: 0 关闭。
+  const { timeout = 30000, ...init } = options;
+  let response, data;
+  try {
+    response = await fetch('/api/migration/' + path, {
+      ...init, credentials: 'same-origin',
+      signal: init.signal || (timeout ? AbortSignal.timeout(timeout) : undefined),
+    });
+    // 2xx 响应体读取/解析失败（断线 TypeError、超时、中止）一律向上传播进入
+    // watch 的有限重试；非 2xx 的解析失败才兜底为空对象，用 HTTP 状态构造错误。
+    data = await response.json().catch((error) => {
+      if (response.ok || error?.name === 'TimeoutError' || error?.name === 'AbortError') throw error;
+      return {};
+    });
+  } catch (error) {
+    // Chromium 对"已返回响应头、正文被超时中止"抛 AbortError（连接阶段超时为
+    // TimeoutError），两者都按超时处理：响应头已收到时保留原 HTTP 状态
+    // （401/403/404 按既定规则退出轮询并触发重连表单）；仅连接阶段超时才是
+    // 无状态网络失败。当前无调用方传入外部 signal，AbortError 只会来自超时。
+    if (error?.name === 'TimeoutError' || error?.name === 'AbortError') {
+      throw Object.assign(new Error('请求超时，请检查迁移服务连接后重试。'), { status: response ? response.status : 0 });
+    }
+    throw error;
+  }
   if (!response.ok) {
     const error = new Error(data.error || '请求失败（HTTP ' + response.status + '）。');
     error.status = response.status;
@@ -219,8 +242,32 @@ function updateHistory(job) {
 }
 
 async function watch(id) {
+  // 连续失败按覆盖请求与退避的总预算（约 60 秒）收敛：每次请求的超时与每次
+  // 退避都不超过剩余预算，避免逐次全额超时把操作按钮锁死数分钟。预算仅在
+  // 失败期间生效——任一次轮询成功即清零，下次请求前重新武装，正常轮询等待
+  // （含页面休眠恢复）不消耗预算；预算耗尽或第 5 次重试后上抛，交由
+  // run()/fail() 提示并解锁。401/403/404（身份失效/任务不存在）不重试。
+  const failureBudgetMs = 60000;
+  let failures = 0;
+  let deadline = 0;
   for (;;) {
-    const job = await api('jobs/' + encodeURIComponent(id));
+    if (!deadline) deadline = Date.now() + failureBudgetMs;
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) {
+      throw Object.assign(new Error('请求超时，请检查迁移服务连接后重试。'), { status: 0 });
+    }
+    let job;
+    try {
+      job = await api('jobs/' + encodeURIComponent(id), { timeout: Math.min(30000, remaining) });
+      failures = 0;
+      deadline = 0;
+    } catch (error) {
+      if ([401, 403, 404].includes(error.status) || ++failures > 5) throw error;
+      const left = deadline - Date.now();
+      if (left <= 0) throw error;
+      await new Promise((resolve) => setTimeout(resolve, Math.min(failures * 2000, left)));
+      continue;
+    }
     updateHistory(job);
     if (selectedJobId === id) showJob(job);
     if (job.status !== 'running') {
@@ -302,7 +349,8 @@ el('connect-form').onsubmit = async (event) => {
   const connect = el('connect');
   if (connect.disabled) return;
   const key = el('key');
-  if (!key.value) {
+  const secret = key.value.trim();
+  if (!secret) {
     setKeyError('请输入管理员密钥。');
     key.focus();
     return;
@@ -312,7 +360,7 @@ el('connect-form').onsubmit = async (event) => {
   setKeyError('');
   showError('');
   try {
-    await api('login', { method: 'POST', headers: { 'X-API-Key': key.value } });
+    await api('login', { method: 'POST', headers: { 'X-API-Key': secret } });
     key.value = '';
     revealKey(false);
     await run('refresh', () => refresh({ focusAfterConnect: true }));
@@ -351,7 +399,7 @@ el('inspect').onclick = () => {
     clearPreflight();
     el('upload').textContent = '上传中…';
     const upload = await api('uploads', {
-      method: 'POST', headers: { 'Content-Type': 'application/octet-stream' }, body: file,
+      method: 'POST', headers: { 'Content-Type': 'application/octet-stream' }, body: file, timeout: 0,
     });
     artifactId = upload.artifact_id;
     el('upload').textContent = '已上传 ' + number.format(upload.size) + ' 字节，等待预检…';

@@ -18,7 +18,12 @@ from unittest.mock import Mock
 
 import pytest
 
-from core.errors import LLMCallError, LLMOutputTruncatedError, ToolCallProtocolError
+from core.errors import (
+    LLMCallError,
+    LLMOutputTruncatedError,
+    LLMTransientError,
+    ToolCallProtocolError,
+)
 from core.models import RequestContext
 from extraction.schemas.registry import SchemaRegistry
 from extraction.tool_builder import build_extraction_tools, build_tool_to_category
@@ -28,6 +33,43 @@ from providers.llm.mock_llm import MockLLM
 
 class TestExtractorEmptyResults:
     """Tests for Extractor with no tool calls."""
+
+    @pytest.mark.parametrize("original_error", [
+        LLMCallError("upstream rejected", status_code=400),
+        LLMTransientError("provider unavailable"),
+    ])
+    def test_native_lazy_provider_failure_does_not_run_eager(self, original_error):
+        llm = MockLLM()
+        llm.complete_with_tools_messages = Mock(side_effect=original_error)
+        extractor = Extractor(llm, mode="lazy")
+        extractor._structure_span_eager = Mock(return_value=[])
+        ctx = RequestContext(account_id="a", user_id="u", agent_id="g",
+                             session_id="s", trace_id="t")
+
+        with pytest.raises(type(original_error)) as caught:
+            extractor._structure_span_lazy(_Span(start=0, end=0), "I work as an engineer.", ctx)
+
+        assert caught.value is original_error
+        llm.complete_with_tools_messages.assert_called_once()
+        extractor._structure_span_eager.assert_not_called()
+
+    def test_native_lazy_tool_protocol_failure_recovers_complete_source(self):
+        llm = MockLLM()
+        llm.complete_with_tools_messages = Mock(side_effect=ToolCallProtocolError("invalid tool arguments"))
+        extractor = Extractor(llm, mode="lazy")
+        extractor._structure_span_eager = Mock(return_value=[])
+        ctx = RequestContext(account_id="a", user_id="u", agent_id="g",
+                             session_id="s", trace_id="t")
+        source = "I work as an engineer."
+
+        assert extractor._structure_span_lazy(_Span(start=0, end=0), source, ctx) == []
+
+        llm.complete_with_tools_messages.assert_called_once()
+        extractor._structure_span_eager.assert_called_once()
+        recovery_prompt = extractor._structure_span_eager.call_args.args[1]
+        assert source in recovery_prompt
+        assert "invalid tool arguments" in recovery_prompt
+        assert "extracting the entire source again" in recovery_prompt
 
     @pytest.mark.parametrize("original_error", [None, LLMCallError("output truncated")])
     def test_lazy_llm_failure_is_not_successful_empty_extraction(self, monkeypatch, original_error):

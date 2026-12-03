@@ -6,7 +6,8 @@ const fs = require("node:fs/promises");
 const path = require("node:path");
 const puppeteer = require("puppeteer");
 
-for (const scenario of ["invalid-scope", "concurrent-reconnect", "stale-history", "template-error", "stale-pointer-tag", "sse-gap-replay", "selection-deferred-render", "preview-deferred-render", "connection-key-change", "legacy-session-key-change", "legacy-session-blocked", "reconnect-deleted", "reconnect-revoked", "reconnect-binding", "reconnect-files", "setup-provisioning", "setup-legacy-registration", "setup-legacy-registration-ledger-failure", "setup-legacy-registration-copy-failure", "setup-wrapped-registration", "setup-stale-copy", "setup-action-required"]) {
+const firstSendScenarios = ["first-send-click", "first-send-enter", "first-send-blocked"];
+for (const scenario of [...firstSendScenarios, "invalid-scope", "concurrent-reconnect", "stale-history", "template-error", "stale-pointer-tag", "sse-gap-replay", "selection-deferred-render", "preview-deferred-render", "connection-key-change", "legacy-session-key-change", "legacy-session-blocked", "reconnect-deleted", "reconnect-revoked", "reconnect-binding", "reconnect-files", "setup-provisioning", "setup-legacy-registration", "setup-legacy-registration-ledger-failure", "setup-legacy-registration-copy-failure", "setup-wrapped-registration", "setup-stale-copy", "setup-action-required"]) {
   test(`memoryBot session state ${scenario}`, {timeout: 30000}, async () => {
     const requests = [], errors = [];
     const reconnecting = ["concurrent-reconnect", "connection-key-change"].includes(scenario);
@@ -55,6 +56,12 @@ for (const scenario of ["invalid-scope", "concurrent-reconnect", "stale-history"
           // 裸草稿无法确认归属时的兜底：续接服务端已在途的注册。
           if (route === "/identities/bi_pending" && req.method === "GET") return json(200, {data: binding});
           if (route === "/context-preview") {
+            if (firstSendScenarios.includes(scenario) && body.input.text && !pending) {
+              const ready = scenario !== "first-send-blocked";
+              pending = () => json(200, {data: {ready, context: context(ready)}});
+              pendingStarted();
+              return;
+            }
             const ready = body.binding_id !== pendingBinding.binding_id && (body.session_id !== "old" || !["invalid-scope", "template-error"].includes(scenario));
             return json(200, {data: {ready, issues: context(ready).blocking_reasons, context: context(ready)}});
           }
@@ -169,6 +176,46 @@ for (const scenario of ["invalid-scope", "concurrent-reconnect", "stale-history"
         pointer: (() => { const raw = sessionStorage.getItem("memorybot.standalone.session.acme/alice"); if (!raw) return null;
           try { const parsed = JSON.parse(raw); return typeof parsed === "object" && parsed ? (parsed.value ?? null) : parsed; } catch { return raw; } })(),
         history: document.querySelector("#conversation").textContent}));
+      if (firstSendScenarios.includes(scenario)) {
+        const draft = "请整理首条消息";
+        const submissions = suffix => requests.filter(row => row.method === "POST" && row.path.endsWith(suffix));
+        await page.waitForFunction(() => !document.querySelector('[data-action="new-session"]').disabled);
+        if (scenario === "first-send-enter") {
+          await page.focus("#message");
+          await page.keyboard.sendCharacter(draft);
+          await page.keyboard.press("Enter");
+        } else {
+          await page.evaluate(text => {
+            const field = document.querySelector("#message");
+            field.value = text;
+            field.dispatchEvent(new InputEvent("input", {bubbles: true, inputType: "insertFromPaste"}));
+            document.querySelector("#send-button").click();
+          }, draft);
+        }
+        await started;
+        assert.equal(submissions("/sessions").length, 0);
+        if (scenario === "first-send-click") {
+          await page.focus("#message");
+          await page.keyboard.press("Enter");
+        }
+        pending();
+        try {
+          if (scenario === "first-send-blocked") {
+            await page.waitForFunction(() => document.querySelector("#status-banner").textContent.includes("会话资料或身份已不可访问"), {timeout: 2000});
+            assert.equal((await observe()).draft, draft);
+            assert.equal(submissions("/sessions").length, 0);
+            assert.equal(submissions("/tasks").length, 0);
+          } else {
+            await page.waitForFunction(() => document.querySelector("#conversation").textContent.includes("新会话内容已整理"), {timeout: 2000});
+            assert.deepEqual(submissions("/sessions").map(row => row.status), [201]);
+            assert.deepEqual(submissions("/tasks").map(row => [row.status, row.body.text]), [[202, draft]]);
+          }
+        } finally {
+          console.log(JSON.stringify({scenario, requests, ...await observe()}));
+        }
+        assert.deepEqual(errors, []);
+        return;
+      }
       if (setup) {
         await page.waitForFunction(() => /工作空间已连接|MemoryBot 暂时不可用/.test(document.querySelector("#connection-label").textContent));
         if (registrationWriteFailure) {

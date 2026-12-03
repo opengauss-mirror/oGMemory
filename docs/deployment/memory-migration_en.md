@@ -22,7 +22,9 @@ Allow pending business operations such as Agent memory extraction to finish befo
 
 ## Import into the Running Target Service
 
-Online import supports empty and populated targets. The source and target must use the same content storage type, SQL database type where applicable, and vector backend. You can change models. The target rebuilds affected indexes with its own configuration. Export older packages again if they lack a source environment descriptor. Shared spaces migrate as a group into an empty business target with shared spaces enabled, compatible content and SQL backends and schema, active target identities and valid source grants. Preflight reports the counts and skip reason. Changes to the selection require another preflight. Ordinary memories can still migrate unless their evidence depends on skipped shared content. Imported active rules are paused. The existing empty-target offline workflow follows below.
+Online import supports empty and populated targets. The source and target must use the same content storage type. Online imports can switch between persistent openGauss, Chroma and Milvus vector backends and rebuild the index with the target model. SQL content can move between PostgreSQL and openGauss in either direction, subject to the constraints of each deployment. You can change models. The target rebuilds affected indexes with its own configuration. Export older packages again if they lack a source environment descriptor.
+
+Shared spaces migrateas a group into an empty business target with shared spaces enabled, compatible content and SQL backends and schema, active target identities and valid source grants. Preflight reports the counts and skip reason. Changes to the selection require another preflight. Ordinary memories can still migrate unless their evidence depends on skipped shared content. Imported active rules are paused. The existing empty-target offline workflow follows below.
 
 Online preflight and import reject targets with a standalone SQLite lexical projection. AGFS vector-free retrieval can rebuild its full-text cache after import.
 

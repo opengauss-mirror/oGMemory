@@ -174,7 +174,7 @@ flowchart LR
     EXT -->|"engine=deterministic"| DET["spaCy NER + Rules"]
     EXT -->|"mode=fast (default)"| FAST["Single LLM Call<br/>New Cards + Updates + Summary"]
     EXT -->|"mode=eager"| EAGER["Prefetch + Single/Dual Pass"]
-    EXT -->|"mode=lazy"| LAZY["Bounded ReAct Loop<br/>(Native LLM or JEV Controller)"]
+    EXT -->|"mode=lazy"| LAZY["Bounded ReAct Loop<br/>(Native LLM Controller)"]
     EAGER & LAZY -. "node_processing_enabled" .-> NP["Two-Stage Node Processing<br/>Stage A Drafts → Stage B temp=0 Merge"]
     DET & FAST & EAGER & LAZY & NP --> CARD{"Card Validation<br/>(card_format_enabled)"}
     CARD -->|"Malformed"| REC["Durable Source Recovery<br/>2 gen retries / 3 transient retries → Degraded Archive"]
@@ -188,7 +188,7 @@ flowchart LR
 
 - **`fast` (server default)**: Produces new memory cards, updates to read cards, and a session summary in one LLM call per batch; the server validates operations/versions and generates archive summaries locally. When `mode` is unset, enabling dual-pass extraction, two-stage node processing, source occurrence reconciliation, or directory summaries automatically retains `eager`.
 - **`eager`**: Prefetches related memories and executes single- or dual-pass (`dual_pass_enabled`) extraction with bounded parallel spans (`OGMEM_EXTRACT_MAX_WORKERS`, `OGMEM_EXTRACT_SPAN_TIMEOUT`).
-- **`lazy`**: Runs a bounded ReAct tool loop that reads existing memories on demand before writing; configuring a `decision` block selects the JEV controller with `read_probability_threshold` (default `0.70`) for single-round read selection and coverage checking.
+- **`lazy`**: Uses the native LLM controller in a bounded ReAct tool loop to read existing memories on demand before writing. Configuring `decision` does not change extraction control or add a JEV coverage check.
 - **`deterministic`**: Uses spaCy NER (`en_core_web_sm` / `zh_core_web_sm`) and deterministic rules without LLM calls; takes precedence over all LLM extraction modes.
 
 ### 3.3 13 Built-In YAML Schemas & 4 Merge Policies
