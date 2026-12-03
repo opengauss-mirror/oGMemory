@@ -39,7 +39,8 @@ class RecoveryImport:
                 and all(key in old and old[key] == value for key, value in current.items()
                         if key != 'scope_version'))
 
-    def _upgrade_legacy_vector_binding(self, task, previous):
+    def _recover_legacy_vector_binding(self, task, state):
+        previous = state["binding"]
         current, request = json.loads(self.binding)
         old, saved_request = json.loads(previous)
         if not isinstance(current, dict) or not isinstance(old, dict) or old.get('scope_version') != 2:
@@ -61,8 +62,12 @@ class RecoveryImport:
             return False
         active = self.gate.status(task)
         if not active:
-            return False
+            return state['phase'] == 'unchanged'
         if not self.gate.backup_digest(task):
+            # These phases have made no business writes. Only the ordinary
+            # drain/unchanged path may finish; never adopt an unverified locator.
+            if state['phase'] in {'planning', 'unchanged'}:
+                return True
             raise MaintenanceError("legacy vector binding lacks a registered recovery point to verify the target")
         self._stopped()
         point = self._point(task, restoring=True)
@@ -153,7 +158,7 @@ class RecoveryImport:
                 self.gate.start_import(task, self.binding)
                 state = self.gate.outcome(task)
             if (not self._matches_binding(state["binding"], recover=True)
-                    and not self._upgrade_legacy_vector_binding(task, state["binding"])):
+                    and not self._recover_legacy_vector_binding(task, state)):
                 raise MaintenanceError("target configuration differs")
             if state["phase"] == "modifying":
                 self._stopped()

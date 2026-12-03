@@ -368,3 +368,27 @@ def test_recover_legacy_alias_requires_original_collection(stored_vector, tmp_pa
         assert manager.recover(task)["phase"] == "restored"
         assert json.loads(gate.outcome(task)["binding"]) == [current, {"package": "original"}]
         assert gate.status() is None
+
+
+@pytest.mark.parametrize('phase', ['planning', 'modifying'])
+def test_legacy_alias_without_backup_only_reopens_prewrite_task(tmp_path, phase):
+    import json
+
+    gate = MaintenanceStore(tmp_path / 'control.db', 'instance')
+    gate.enter('task', mode='import')
+    old = {'scope_version': 2, 'vector_db_type': ' ChRoMa '}
+    previous = json.dumps([old, {'package': 'original'}])
+    gate.start_import('task', previous)
+    current = {**old, 'chroma_directory': '/data', 'chroma_collection_name': 'docs'}
+    manager = RecoveryImport(gate, tmp_path, lambda: pytest.fail('opened a backup without a digest'),
+                             quiesce=lambda: True, refresh=lambda: None, resource_binding=current)
+    if phase == 'modifying':
+        gate.set_outcome('task', phase)
+        with pytest.raises(MaintenanceError, match='registered recovery point'):
+            manager.recover('task')
+        assert gate.status('task') is not None
+    else:
+        assert manager.recover('task')['phase'] == 'unchanged'
+        assert manager.recover('task')['phase'] == 'unchanged'
+        assert gate.status() is None
+    assert gate.outcome('task')['binding'] == previous
