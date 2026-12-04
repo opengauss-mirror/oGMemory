@@ -88,6 +88,7 @@ def create_memory_viewer_blueprint(
     _VIEWER_ASSETS = frozenset({
         "index.html", "migration-setup.html", "app.js", "knowledge.js", "content.js",
         "spaces.js", "tenants.js", "styles.css", "knowledge.css", "theme.css", "migration.css",
+        "theme.js",
     })
 
     @blueprint.get("/memory-viewer/<path:asset_path>")
