@@ -162,7 +162,20 @@ function sendBotMessage(type) {
   }
 }
 function showBot() {
-  if (!elements.botFrame.hasAttribute('src')) elements.botFrame.src = '/bot?embedded=1';
+  if (elements.botFrame.hasAttribute('src')) return;
+  // 新标签页首次进入且 API Key 还在 BroadcastChannel 同步中：延迟挂载 iframe，
+  // 等同步落定后按最终 Key 加载一次；同步不可达时 1 秒兜底挂载。避免先无 Key
+  // 加载、同步返回后再整框重载的闪烁与多余请求。
+  if (apiKeySyncRequestId) {
+    if (!botFrameMountTimer) botFrameMountTimer = setTimeout(mountBotFrame, 1000);
+    return;
+  }
+  elements.botFrame.src = '/bot?embedded=1';
+}
+function mountBotFrame() {
+  if (botFrameMountTimer) { clearTimeout(botFrameMountTimer); botFrameMountTimer = null; }
+  if (elements.botFrame.hasAttribute('src') || state.view !== 'bot') return;
+  elements.botFrame.src = '/bot?embedded=1';
 }
 function loadTreeAfterApiKeySync() {
   if (!initialTreeLoadPending) return;
@@ -1736,7 +1749,7 @@ elements.knowledgeSetupRetry.addEventListener('click', () => {
 elements.refresh.addEventListener('click', () => {
   if (state.view === 'spaces') window.sharedSpaces.guardNavigation(refreshSpaces, elements.refresh);
   else if (state.view === 'bot') sendBotMessage('memorybot:refresh');
-  else if (state.view === 'dashboard') loadDashboardMetrics();
+  else if (state.view === 'dashboard') { loadTree(); loadDashboardMetrics(); }
   else if (state.view === 'monitoring') loadMonitoring();
   else if (state.view === 'tasks') loadTasks();
   else if (state.view === 'scenes') loadScenes(state.sceneOffset);
@@ -1912,6 +1925,7 @@ $('#settings-form').addEventListener('submit', async (event) => {
   }
 });
 let pendingApiKeyUpdate = null;
+let botFrameMountTimer = null;
 apiKeyChannel?.addEventListener('message', async (event) => {
   const message = event.data;
   if (!message || typeof message !== 'object') return;
@@ -1933,6 +1947,7 @@ apiKeyChannel?.addEventListener('message', async (event) => {
   }
   if (apiKey === state.apiKey) {
     if (initialLoad) loadCurrentScope();
+    mountBotFrame();
     return;
   }
   const update = { apiKey };
@@ -1943,6 +1958,7 @@ apiKeyChannel?.addEventListener('message', async (event) => {
   };
   if (state.view !== 'spaces') {
     applyUpdate();
+    mountBotFrame();
     return;
   }
   pendingApiKeyUpdate = update;
@@ -1968,10 +1984,12 @@ document.addEventListener('DOMContentLoaded', () => {
   } else loadCurrentScope();
 }, { once: true });
 setInterval(() => {
-  if (state.view === 'monitoring' && !$('#monitoring-refresh').disabled) loadMonitoring();
+  // 后台标签页与未连接（含 401 弹设置）时不发周期请求，避免无效轮询。
+  if (state.view === 'monitoring' && !document.hidden && !$('#monitoring-refresh').disabled
+      && elements.connection.classList.contains('online')) loadMonitoring();
 }, 15_000);
 setInterval(() => {
-  if (state.view === 'tasks' && !document.hidden) loadTasks({ silent: true });
+  if (state.view === 'tasks' && !document.hidden && elements.connection.classList.contains('online')) loadTasks({ silent: true });
 }, 5_000);
 document.addEventListener('visibilitychange', () => {
   if (state.view === 'tasks' && !document.hidden) loadTasks({ silent: true });
