@@ -413,7 +413,8 @@ const dialog = el('import-dialog');
 const themeToggle = el('theme-toggle');
 function applyMigrationTheme(next) {
   document.documentElement.dataset.theme = next;
-  localStorage.setItem('ogmemory-viewer-theme', next);
+  // 站点存储配额耗尽或拒绝写入时降级为只应用当前页主题，不阻断迁移操作初始化。
+  try { localStorage.setItem('ogmemory-viewer-theme', next); } catch {}
   themeToggle.textContent = next === 'dark' ? '切换为亮色' : '切换为深色';
 }
 themeToggle.onclick = () => applyMigrationTheme(document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark');
