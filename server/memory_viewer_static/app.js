@@ -448,6 +448,8 @@ function renderAccounts(accounts, selectedAccount = state.accountId) {
 
 async function loadTasks({ silent = false } = {}) {
   const refresh = $('#tasks-refresh');
+  // 同 loadMonitoring：401 处理前核对请求发出时的凭据仍然有效。
+  const credential = state.apiKey;
   if (silent && (refresh.disabled || $('#task-detail-dialog').open)) return;
   const requestId = ++state.tasksRequestId;
   if (!silent) {
@@ -470,7 +472,7 @@ async function loadTasks({ silent = false } = {}) {
     if (requestId !== state.tasksRequestId) return;
     // 同 loadMonitoring：401 清除连接态并进入凭据恢复流程，静默轮询随
     // online 移除而停止，不再对着失效凭据刷新旧数据。
-    if (error.status === 401) {
+    if (error.status === 401 && credential === state.apiKey) {
       setConnection(false);
       openSettings('API Key 无效，请重新填写。');
     }
@@ -1190,6 +1192,9 @@ function renderModelMetrics(metrics) {
 
 async function loadMonitoring() {
   const requestId = ++state.monitoringRequestId;
+  // 换 Key 后旧请求迟到的 401 不得推翻新凭据建立的连接：401 处理前核对
+  // 请求发出时的凭据仍然有效。
+  const credential = state.apiKey;
   const refresh = $('#monitoring-refresh');
   const status = $('#monitoring-status');
   refresh.disabled = true;
@@ -1206,7 +1211,7 @@ async function loadMonitoring() {
     if (requestId !== state.monitoringRequestId) return;
     // 连接后 Key 被撤销/更换时 online 状态残留，会让轮询守卫持续放行失败
     // 请求：认证失效即清除连接态并进入凭据恢复流程。
-    if (error.status === 401) {
+    if (error.status === 401 && credential === state.apiKey) {
       setConnection(false);
       openSettings('API Key 无效，请重新填写。');
     }
@@ -2006,5 +2011,7 @@ setInterval(() => {
   if (state.view === 'tasks' && !document.hidden && elements.connection.classList.contains('online')) loadTasks({ silent: true });
 }, 5_000);
 document.addEventListener('visibilitychange', () => {
-  if (state.view === 'tasks' && !document.hidden) loadTasks({ silent: true });
+  // 恢复可见的静默刷新与定时轮询共用连接态守卫：离线（如 401）后不再
+  // 用失效凭据补发请求。
+  if (state.view === 'tasks' && !document.hidden && elements.connection.classList.contains('online')) loadTasks({ silent: true });
 });
