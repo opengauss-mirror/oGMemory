@@ -103,6 +103,8 @@ def compatibility(source, target):
         notices.append("部分模型维度无法获取，显示为未知；不能据此判断模型维度相同。")
     if not vector_free and target["embedding"]["dimension"] is None:
         notices.append("目标模型维度尚未验证，导入前仍须通过模型探测与索引维度校验。")
+    if "content_storage.backend" in changes:
+        notices.append("正文存储类型发生变化，将按目标存储的约束校验并合并记录。")
     if not vector_free and "vector_storage.backend" in changes:
         notices.append("向量后端发生变化，使用目标配置从迁移正文重建索引。")
     if ("content_storage.database_type" in changes
@@ -128,14 +130,15 @@ def validate_migration_scope(manifest, cfg):
     if source is None:
         raise PackageError("迁移包缺少来源环境描述，无法确认同源迁移；请在源端重新导出。")
     content = source["content_storage"]
-    if content["backend"] != cfg.storage_backend:
-        raise PackageError("当前仅支持同源迁移：内容存储类型必须一致。")
+    from fs.sql_adapter.dialect import migration_dialect_supported
+
+    if content["backend"] == "sql" and not migration_dialect_supported(content["database_type"]):
+        raise PackageError("同源迁移需要已知的 SQL 来源数据库类型。")
     if cfg.storage_backend == "sql":
-        from fs.sql_adapter.dialect import migration_dialect_supported
         from fs.sql_adapter.pool import resolve_connection_dialect
 
         dialect = resolve_connection_dialect(cfg.sql_dialect, getattr(cfg, "sql_connection_string", ""))
-        if not migration_dialect_supported(content["database_type"]) or not migration_dialect_supported(dialect.name):
+        if not migration_dialect_supported(dialect.name):
             raise PackageError("当前仅支持同源迁移：源或目标 SQL 方言未声明在线迁移能力。")
     vector = "none" if getattr(cfg, "agfs_retrieval_enabled", False) else cfg.vector_db_type
     source_vector = source["vector_storage"]["backend"]
