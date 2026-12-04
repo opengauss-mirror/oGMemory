@@ -557,3 +557,76 @@ test('terminal refresh updates history without replacing the tracked failure rep
   assert.equal(v.el('error').textContent,'my error');
   assert.match(v.el('history').children[0].textContent,/导出.*成功/);
 });
+
+test('temporary maintenance defers a missing preflight without replacing its request or archive', async () => {
+  const original = {kind:'preflight', request_id:'pending', artifact_id:'uploaded'};
+  const key = 'ogmemory-migration-pending';
+  const storage = new Map([[key, JSON.stringify(original)]]);
+  const v = await viewer(storage);
+  let maintenance = {id:'another-import', mode:'import'}, posted;
+  v.ctx.fetch = async (url, options) => {
+    if (url.endsWith('/status')) return responseData({...statusData([]), maintenance});
+    if (options.method === 'POST') { posted = JSON.parse(options.body); return {ok:false,status:409,json:async()=>({error:'busy'})}; }
+    return {ok:false, status:404, json:async()=>({error:'missing'})};
+  };
+  await v.el('retry-status').onclick();
+  assert.deepEqual(JSON.parse(storage.get(key)), original);
+  assert.equal(v.el('retry-submit').disabled, true);
+  assert.match(v.el('connection').textContent, /原请求已保留/);
+  maintenance = null;
+  await v.el('retry-status').onclick();
+  assert.equal(posted, undefined);
+  await v.el('retry-submit').onclick();
+  assert.equal(posted.request_id, original.request_id);
+  assert.equal(posted.artifact_id, original.artifact_id);
+  await v.el('retry-status').onclick();
+  assert.equal(v.el('inspect').disabled, false);
+  assert.match(v.el('upload').textContent, /uploaded 已保留/);
+  await v.el('inspect').onclick();
+  assert.equal(posted.artifact_id, original.artifact_id);
+  assert.notEqual(posted.request_id, original.request_id);
+});
+
+test('active maintenance calls for waiting, then offers recovery when the import stops', async () => {
+  const v = await viewer();
+  const job = {id:'import', kind:'import', status:'running'};
+  v.respond({...statusData([job]), maintenance:{id:job.id, mode:'import'}});
+  await v.ctx.refresh({resume:false});
+  assert.match(v.el('connection').textContent, /等待当前任务/);
+  assert.doesNotMatch(v.el('connection').textContent, /恢复维护任务/);
+  assert.equal(v.el('recover').disabled, true);
+  v.respond({...statusData([{id:'old',kind:'import',status:'failed',error:'old failure'}]), maintenance:{id:job.id, mode:'import'}});
+  await v.ctx.refresh();
+  assert.doesNotMatch(v.el('connection').textContent, /恢复维护任务/);
+  assert.doesNotMatch(v.el('progress-label').textContent, /恢复维护任务/);
+  job.status = 'failed';
+  v.respond({...statusData([job]), maintenance:{id:job.id, mode:'import'}});
+  await v.ctx.refresh({resume:false});
+  assert.match(v.el('connection').textContent, /恢复维护任务/);
+  assert.equal(v.el('recover').disabled, false);
+});
+
+test('failed receipt lookup keeps the authenticated connection and retries only the lookup', async () => {
+  const key = 'ogmemory-migration-pending';
+  const storage = new Map([[key, JSON.stringify({kind:'export', request_id:'original'})]]);
+  const v = await viewer(storage);
+  let available = false;
+  v.ctx.fetch = async (url, options) => {
+    assert.notEqual(options.method, 'POST');
+    if (url.endsWith('/status')) return responseData(statusData([]));
+    assert.match(url, /jobs\/original$/);
+    return available ? responseData({id:'original',kind:'export',status:'succeeded'}) :
+      {ok:false,status:503,json:async()=>({error:'receipt unavailable'})};
+  };
+  await v.el('reconnect').onclick();
+  assert.match(v.el('connection').textContent, /已连接/);
+  assert.match(v.el('error').textContent, /刷新任务状态/);
+  assert.equal(v.el('reconnect').hidden, true);
+  assert.equal(v.el('operations').hidden, false);
+  assert.equal(v.el('export').disabled, true);
+  assert.ok(storage.has(key));
+  available = true;
+  await v.el('retry-status').onclick();
+  assert.equal(storage.has(key), false);
+  assert.equal(v.el('export').disabled, false);
+});

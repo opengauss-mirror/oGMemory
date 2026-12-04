@@ -125,7 +125,7 @@ function showJob(job) {
     const done = job.completed ?? job.index_records;
     progress(done, job.total, job.total ? `${done || 0} / ${job.total}` : done ? `已处理 ${done} 条，任务仍在进行` : '处理中，请稍候…');
   } else if (job.status === 'succeeded') progress(1, 1, '此任务已完成');
-  else { el('progress').value = 0; el('progress-label').textContent = job.maintenance?.data_phase === 'restored' ? '导入失败，原数据已恢复。' : maintenanceTask ? '目标仍在维护，请查看失败原因并恢复维护任务。' : '任务失败；请查看原因后重试。'; }
+  else { el('progress').value = 0; el('progress-label').textContent = job.maintenance?.data_phase === 'restored' ? '导入失败，原数据已恢复。' : maintenanceTask ? '目标仍在维护，请查看任务失败原因。' : '任务失败；请查看原因后重试。'; }
   if (job.maintenance_started_at && job.status === 'running') el('progress-label').textContent += ` · 目标维护 ${Math.floor(Date.now()/1000-job.maintenance_started_at)} 秒`;
   if (job.status === 'succeeded' && job.result?.outcome === 'restored') el('phase').textContent = '该任务的原数据已恢复';
 }
@@ -134,11 +134,12 @@ async function resolveMissingSubmission(submission, current) {
   try { return await api('jobs/' + submission.request_id, {}, current); }
   catch (error) { if (error.status !== 404) throw error; }
   if (!current()) return;
-  if (submission.kind === 'recover' ? maintenanceTask !== submission.recover_task : maintenanceTask !== null) {
+  if (submission.kind === 'recover' && maintenanceTask !== submission.recover_task) {
     pendingSubmission = null;
     sessionStorage.removeItem('ogmemory-migration-pending');
     return;
   }
+  if (submission.kind !== 'recover' && maintenanceTask) return;
   retryableRequest = submission.request_id;
   if (submission.kind !== 'import') return;
   const preview = await api('jobs/' + submission.preflight_id, {}, current);
@@ -165,7 +166,6 @@ async function refresh({resume = true, showLatest = true, key} = {}) {
   if (data.maintenance?.mode === 'import') {
     el('connection').textContent += data.maintenance.data_phase === 'restored'
       ? ' · 原数据已恢复，仍在维护中' : ' · 目标维护中，业务读写已暂停';
-    el('connection').textContent += '，请先恢复维护任务。';
   } else if (maintenanceTask) {
     el('connection').textContent += ' · 维护中，请等待维护结束。';
   }
@@ -178,13 +178,29 @@ async function refresh({resume = true, showLatest = true, key} = {}) {
   const trackedId = pendingSubmission?.job_id || pendingSubmission?.request_id;
   retryableRequest = null;
   let tracked = data.jobs.find(job => job.id === trackedId);
-  if (!tracked && pendingSubmission?.job_id) {
-    tracked = await api('jobs/' + trackedId, {}, current);
-  } else if (!tracked && pendingSubmission) {
-    tracked = await resolveMissingSubmission(pendingSubmission, current);
+  try {
+    if (!tracked && pendingSubmission?.job_id) {
+      tracked = await api('jobs/' + trackedId, {}, current);
+    } else if (!tracked && pendingSubmission) {
+      tracked = await resolveMissingSubmission(pendingSubmission, current);
+    }
+  } catch (error) {
+    if (!current()) return;
+    handlePollError(error);
+    return;
   }
   if (!current()) return;
   const running = tracked?.status === 'running' ? tracked : data.jobs.find(job => job.status === 'running');
+  const importGate = data.maintenance?.mode === 'import' && maintenanceTask;
+  const deferred = maintenanceTask && pendingSubmission && !tracked && pendingSubmission.kind !== 'recover';
+  if (importGate) {
+    if (running) el('connection').textContent += '，请等待当前任务结束。';
+    else if (!data.jobs.some(job => job.id === maintenanceTask && job.status === 'failed')) {
+      el('connection').textContent += '，请刷新任务状态确认进度。';
+    } else if (deferred) el('connection').textContent += '，可在新标签页打开迁移页面恢复维护任务。';
+    else el('connection').textContent += '，请先恢复维护任务。';
+  }
+  if (deferred) el('connection').textContent += ' 原请求已保留。维护结束后请刷新任务状态。';
   activeJob = running?.id || null;
   if (tracked && tracked.status !== 'running') finishJob(tracked);
   else if (!running && resume && showLatest && data.jobs.length) {
@@ -295,6 +311,7 @@ async function submit(kind, {retry = false} = {}) {
     if (pendingSubmission) {
       if (kind !== pendingSubmission.kind) throw new Error('上次提交尚未确认，请先刷新任务状态。');
       Object.assign(payload, pendingSubmission);
+      if (kind === 'preflight') artifactId = payload.artifact_id;
     }
     else { pendingSubmission=payload; sessionStorage.setItem('ogmemory-migration-pending',JSON.stringify(payload)); }
     const result = await api('jobs', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(payload)});
