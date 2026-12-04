@@ -97,7 +97,7 @@ class Inventory:
             try:
                 self.db.execute("INSERT INTO locations VALUES(?,?,?)", (uri_to_path(uri), kind, key))
             except sqlite3.IntegrityError as exc:
-                raise PackageError("two records resolve to the same storage path") from exc
+                raise PackageError(f"两条迁移记录映射到同一存储路径：{uri_to_path(uri)}") from exc
         if kind == "archives":
             self.db.execute(
                 "INSERT INTO archives VALUES(?,?,?)", (r["account_id"], r["archive_id"], key)
@@ -417,7 +417,7 @@ class MigrationService:
                 with recovery.gate.receipt_lookup() as applied:
                     plan = MergePlan(package.root / 'merged.sqlite', target, incoming, resolver, applied=applied)
                 lifetime.callback(plan.close)
-                adapter.validate_restore(plan.inventory)
+                adapter.validate_restore(plan.inventory, scanned=(target, incoming))
                 validate_relation_endpoints(self.cfg, plan.inventory)
                 validate_lexical_records(self.cfg, plan.inventory)
                 indexes.validate_records(plan.inventory)

@@ -35,7 +35,7 @@ class MigrationStorage(Protocol):
 
     def check(self, *, empty: bool = False) -> None: ...
     def description(self) -> dict: ...
-    def validate_restore(self, inv, existing=None) -> None: ...
+    def validate_restore(self, inv, existing=None, *, scanned=()) -> None: ...
     def records(self, kind: str) -> Iterator[dict]: ...
     def restore(self, kind: str, records: Iterable[dict]) -> None: ...
     def close(self) -> None: ...
@@ -105,7 +105,7 @@ class SQLStorage:
             self.conn.close()
             raise
 
-    def validate_restore(self, inv, existing=None):
+    def validate_restore(self, inv, existing=None, *, scanned=()):
         from core.sql_payload import validate_sql_strings
 
         for kind in ("nodes", "archives", "relations"):
@@ -551,30 +551,35 @@ class AGFSStorage:
             if empty:
                 raise PackageError("target storage is not empty")
 
-    def validate_restore(self, inv, existing=None):
+    def validate_restore(self, inv, existing=None, *, scanned=()):
         inventories = (inv,) if existing is None else (inv, existing)
         for inventory in inventories:
             for path, kind, key in inventory.storage_paths():
                 if inventory is inv and existing is not None:
                     owner = existing.storage_identity(path)
                     if owner is not None and owner != (kind, key):
-                        raise PackageError(f"two records resolve to the same storage path: {path}")
+                        raise PackageError(f"来源记录与目标记录身份不同，但映射到同一 AGFS 路径：{path}")
                 if any(len(part.encode("utf-8")) > 255 for part in (self.prefix + path).split("/")):
-                    raise PackageError("AGFS target path component exceeds 255 UTF-8 bytes")
+                    raise PackageError(f"目标 AGFS 路径分段超过 255 个 UTF-8 字节，请检查迁移路径：{self.prefix}{path}")
                 parts = path.strip("/").split("/")
                 for index, part in enumerate(parts):
                     if part.startswith("."):
-                        raise PackageError(f"AGFS target uses a reserved directory: {path}")
+                        raise PackageError(f"迁移路径使用了 AGFS 保留目录，请检查来源记录：{path}")
                     if part in self.FILES:
                         parent = "/" + "/".join(parts[:index]) + "/"
                         if any(item.storage_identity(parent) for item in inventories):
-                            raise PackageError(f"AGFS target directory collides with a node payload: {path}")
+                            raise PackageError(f"AGFS 节点文件与目录冲突，请核对来源和目标记录：{path}")
 
+        self._check_payload_directories(inv, scanned)
+
+    def _check_payload_directories(self, inv, scanned):
         # Structural directories (including empty ones) have no inventory row.
         for path, _, _ in inv.storage_paths():
+            if any(previous.storage_identity(path) is not None for previous in scanned):
+                continue
             for entry in self._ls(self.prefix + path):
                 if entry.get("isDir") and entry["name"] in self.FILES:
-                    raise PackageError(f"AGFS target directory collides with a node payload: {path}{entry['name']}")
+                    raise PackageError(f"目标 AGFS 已有目录占用了节点文件路径：{path}{entry['name']}")
 
     def _node(self, path, meta):
         account, _ = identity(meta["uri"])

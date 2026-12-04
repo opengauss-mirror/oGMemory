@@ -327,7 +327,7 @@ def test_uri_aliases_cannot_overwrite_the_same_agfs_path(tmp_path):
         source_version="test",
     )
     target = Files()
-    with pytest.raises(PackageError, match="same storage path"):
+    with pytest.raises(PackageError, match="同一存储路径"):
         service(target).import_package(path)
     assert not target.files
 
@@ -938,7 +938,7 @@ def test_agfs_target_path_byte_capacity_before_restore(tmp_path, kind, component
     migration = service(target)
     if component_bytes == 256:
         for operation in (migration.preview, migration.import_package):
-            with pytest.raises(PackageError, match='AGFS target path component'):
+            with pytest.raises(PackageError, match='目标 AGFS 路径分段'):
                 operation(package)
             assert not target.files
             assert not target.directories
@@ -1058,7 +1058,7 @@ def test_sql_to_agfs_rejects_payload_directory_collision_before_write(tmp_path, 
                   source_backend="sql", source_version="test")
     migration = service(target)
     for operation in (migration.preview, migration.import_package):
-        with pytest.raises(PackageError, match="collides with a node payload"):
+        with pytest.raises(PackageError, match="AGFS 节点文件与目录冲突"):
             operation(package)
         assert (target.files, target.directories) == before
 
@@ -1083,7 +1083,7 @@ def test_sql_to_agfs_rejects_hidden_skill_directory(tmp_path):
                   source_backend="sql", source_version="test")
     target = Files()
     for operation in (service(target).preview, service(target).import_package):
-        with pytest.raises(PackageError, match="AGFS target uses a reserved directory"):
+        with pytest.raises(PackageError, match="AGFS 保留目录"):
             operation(package)
         assert not target.files and not target.directories
 
@@ -1096,11 +1096,11 @@ def test_sql_to_agfs_rejects_existing_physical_path_conflicts(tmp_path, conflict
     incoming = node()
     if conflict == "empty_directory":
         target.mkdir("/local" + uri_to_path(incoming["uri"]) + "content.md")
-        error = "directory collides with a node payload"
+        error = "目标 AGFS 已有目录占用了节点文件路径"
     else:
         AGFSStorage(config(), target).restore("nodes", [incoming])
         incoming = dict(incoming, uri=incoming["uri"].replace("/editor", "/%65ditor"))
-        error = "two records resolve to the same storage path"
+        error = "映射到同一 AGFS 路径"
     before = dict(target.files), set(target.directories)
     package = tmp_path / "source.tar.gz"
     write_package(package, {"nodes": [incoming], "archives": [], "relations": []},
@@ -1110,3 +1110,58 @@ def test_sql_to_agfs_rejects_existing_physical_path_conflicts(tmp_path, conflict
         with pytest.raises(PackageError, match=error):
             operation(package)
         assert (target.files, target.directories) == before
+
+
+def test_agfs_merge_probes_only_paths_absent_from_validated_inventories(tmp_path, monkeypatch):
+    from contextlib import ExitStack
+    from fs.agfs_adapter.agfs_context_fs import uri_to_path
+    from service.migration.engine import inventory
+
+    def row(name):
+        return dict(node(), uri=node()['uri'].rsplit('/', 1)[0] + '/' + name)
+
+    with ExitStack() as stack:
+        def snapshot(label, names):
+            return stack.enter_context(inventory(tmp_path / label, lambda kind:
+                [row(name) for name in names] if kind == 'nodes' else []))
+
+        target = snapshot('target', ['existing'])
+        incoming = snapshot('incoming', ['imported'])
+        merged = snapshot('merged', ['existing', 'imported', 'z-allocated'])
+        visited = []
+        adapter = AGFSStorage(config(), Files())
+        list_directory = adapter._ls
+        def probe(path):
+            visited.append(path)
+            return list_directory(path)
+
+        monkeypatch.setattr(adapter, '_ls', probe)
+        allocated = adapter.prefix + uri_to_path(row('z-allocated')['uri'])
+        adapter.validate_restore(merged, scanned=(target, incoming))
+        assert visited == [allocated]
+        adapter.client.mkdir(allocated + 'content.md')
+        with pytest.raises(PackageError, match='目标 AGFS 已有目录占用了节点文件路径'):
+            adapter.validate_restore(merged, scanned=(target, incoming))
+
+
+def test_merge_does_not_repeat_agfs_directory_probes_after_backup(tmp_path, monkeypatch):
+    from fs.agfs_adapter.agfs_context_fs import uri_to_path
+
+    files = Files()
+    AGFSStorage(config(), files).restore('archives', [archive()])
+    package = tmp_path / 'source.tar.gz'
+    write_package(package, {'nodes': [node()], 'archives': [], 'relations': []},
+                  source_backend='sql', source_version='test')
+    from unittest.mock import patch
+
+    reads = []
+    check = AGFSStorage._check_payload_directories
+
+    def observe(adapter, inv, scanned):
+        with patch.object(adapter, '_ls', wraps=adapter._ls) as ls:
+            check(adapter, inv, scanned)
+        reads.append([call.args[0] for call in ls.call_args_list])
+
+    monkeypatch.setattr(AGFSStorage, '_check_payload_directories', observe)
+    service(files).import_package(package)
+    assert reads == [['/local' + uri_to_path(node()['uri'])], []]
