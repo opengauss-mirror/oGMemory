@@ -127,6 +127,9 @@ def test_shared_catalog_preserves_produced_content_and_evidence(tmp_path, backen
         assert len(completed['result']['items']) == 1
         project_items(repo, ctx)
         assert SharedMemoryRetrievalService(repo).search(replace(ctx, user_id='bob'), 'compact', ['team'])['total'] == 1
+        if workflow in {'ARCHIVED', 'PURGED'}:
+            _verify_deleted_evidence(services, ctx, uri, workflow, tmp_path)
+            return
         if workflow == 'online' and authority == 'same':
             if backend == 'sql':
                 # A pre-epoch installation can still have visible historical evidence.
@@ -473,3 +476,50 @@ def test_shared_catalog_preserves_produced_content_and_evidence(tmp_path, backen
 @pytest.mark.parametrize('backend', ['sql', 'agfs'])
 def test_ordinary_conflict_preserves_target_shared_source_identity(tmp_path, backend, monkeypatch):
     test_shared_catalog_preserves_produced_content_and_evidence(tmp_path, backend, 'same', 'merge', monkeypatch)
+
+
+def _verify_deleted_evidence(services, ctx, uri, state, tmp_path):
+    from service.migration.instance import InstanceMigration
+    from service.migration.package import PackageError, open_package
+
+    source, target = services
+    repo = source.get_space_repository()
+    source._get_context_fs().delete_node(uri, ctx)
+    path = tmp_path / 'historical.tar.gz'
+    exporter = InstanceMigration(source)
+    # The item is still active. An incomplete active dependency must fail.
+    with pytest.raises(PackageError, match='evidence is missing'):
+        exporter.export(path, task='active-missing')
+
+    repo.delete_rule(ctx, 'team', 'preferences', expected_rev=1)
+    assert repo.maintain_due_items(ctx.account_id) == 1
+    if state == 'PURGED':
+        with repo.transaction(ctx.account_id) as cur:
+            cur.execute("UPDATE space_items SET purge_after=NOW() WHERE account_id=%s", (ctx.account_id,))
+        assert repo.maintain_due_items(ctx.account_id) == 1
+    exporter.export(path, task='historical-export')
+    with open_package(path) as package:
+        catalog = list(package.records('spaces'))
+        evidence, = [r['row'] for r in catalog if r['table'] == 'space_item_sources']
+        assert evidence['source_uri'] == uri
+        assert [r['row']['state'] for r in catalog if r['table'] == 'space_items'] == [state]
+
+    importer = InstanceMigration(target)
+    selection = importer.preview(path)['shared_spaces']
+    assert selection['action'] == 'import'
+    assert importer.merge(path, task='historical-import', shared_selection=selection)['phase'] == 'succeeded'
+    with target.get_space_repository().transaction(ctx.account_id, write=False) as cur:
+        cur.execute("SELECT source_uri,source_epoch,source_content_rev FROM space_item_sources WHERE account_id=%s",
+                    (ctx.account_id,))
+        saved, = cur.fetchall()
+        assert dict(saved) == {k: evidence[k] for k in saved}
+        cur.execute("SELECT 1 FROM context_nodes WHERE uri=%s", (uri,))
+        assert cur.fetchone() is None
+    for mode in ('keyword', 'semantic', 'hybrid'):
+        assert not target.get_shared_memory_retrieval(mode).search(
+            replace(ctx, user_id='bob'), 'compact', ['team'], mode=mode)['total']
+
+
+@pytest.mark.parametrize(('backend', 'state'), [('sql', 'ARCHIVED'), ('agfs', 'PURGED')])
+def test_deleted_evidence_survives_as_invisible_history(tmp_path, backend, state, monkeypatch):
+    test_shared_catalog_preserves_produced_content_and_evidence(tmp_path, backend, 'same', state, monkeypatch)

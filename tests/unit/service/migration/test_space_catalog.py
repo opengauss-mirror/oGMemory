@@ -106,3 +106,10 @@ def test_unconfirmed_shared_body_move_stays_pending_after_readback_not_found(tmp
     assert files.client.mv.call_count == 1 and files._read.call_count == 2
     with pytest.raises(TimeoutError):
         gate.wait_drained('task', 0)
+
+
+def test_all_importable_space_tables_have_sql_rollback_coverage():
+    from service.migration.resources import SQL_BUSINESS_TABLES
+    from service.migration.space_catalog import COLUMNS
+
+    assert COLUMNS.keys() <= SQL_BUSINESS_TABLES

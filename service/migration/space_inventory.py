@@ -87,18 +87,25 @@ class SpaceInventory:
                         raise PackageError('shared-space item content owner differs')
                     if row['superseded_by']:
                         self._find('space_items', {**row, 'item_id': row['superseded_by']})
-                if table in {'space_item_sources', 'space_read_acl'}:
-                    self._find('space_items', row)
                 if table == 'space_read_acl':
+                    self._find('space_items', row)
                     self._find('space_members', row)
                 if table == 'space_item_sources':
+                    item = self._find('space_items', row)
                     binding = self._find('space_source_bindings', row)
                     uri = row['source_uri']
-                    if identity(uri)[0] != account:
+                    source_account, parts = identity(uri)
+                    if source_account != account:
                         raise PackageError('cross-account shared-space evidence')
                     found = ordinary.db.execute("SELECT body FROM records WHERE kind='nodes' AND key=?",
                                                 (uri.rstrip('/'),)).fetchone()
                     if found is None:
+                        if item['state'] in {'ARCHIVED', 'PURGED', 'EXPIRED', 'SUPERSEDED'}:
+                            # Historical evidence survives deletion. Its URI must still belong to the grant.
+                            principal_type, _, owner = binding['principal'].partition(':')
+                            if parts[:2] != [principal_type + 's', owner]:
+                                raise PackageError('shared-space evidence does not match its authorized source')
+                            continue
                         raise PackageError('shared-space evidence is missing from ordinary memories')
                     node = json.loads(found[0])
                     if node['uri'] != uri or node['owner_space'] != binding['principal']:
