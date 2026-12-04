@@ -60,6 +60,16 @@ def test_root_api_upload_preflight_import_and_snapshot_download(client, instance
     assert result['result']['outcome'] == 'succeeded'
     assert result['result']['data']['nodes']['count'] == 2
     assert result['maintenance'] is None
+    # A full page of later jobs must not hide the target change.
+    for _ in range(20):
+        migration.gate.save_job(dict(id=str(uuid.uuid4()), kind='export', status='failed', created_at=time.time()))
+    status = client.get('/api/v1/migration/status', headers=HEADERS).json
+    assert all(job['id'] != result['id'] for job in status['jobs'])
+    assert status['latest_successful_import_at'] == result['created_at']
+    stale = client.post('/api/v1/migration/jobs', json=dict(
+        kind='import', request_id=str(uuid.uuid4()), artifact_id=artifact,
+        preflight_id=preview['id'], maintenance_confirmed=True), headers=HEADERS)
+    assert stale.status_code == 409 and '预检已过期' in stale.json['error']
     retried = client.post('/api/v1/migration/jobs', json=dict(
         kind='import', request_id=result['id'], artifact_id=artifact,
         preflight_id=preview['id'], maintenance_confirmed=True), headers=HEADERS)
@@ -73,6 +83,18 @@ def test_root_api_upload_preflight_import_and_snapshot_download(client, instance
     downloaded = client.get(url, headers=HEADERS)
     assert downloaded.status_code == 200
     assert downloaded.data[:2] == b'\x1f\x8b'
+    assert client.post(url, data={'key':'incorrect'}).status_code == 403
+    form = {'key':HEADERS['X-API-Key']}
+    native = client.post(url, data=form)
+    assert native.data == downloaded.data
+    assert native.content_length == len(downloaded.data)
+    assert 'attachment' in native.headers['Content-Disposition']
+    native.close()
+    path = instance[1].gate.export_path(exported['id'])
+    with path.open('r+b') as archive:
+        archive.write(b'X')
+    assert client.post(url, data=form).status_code == 400
+
 
 
 def test_management_remains_available_while_business_is_blocked(client, instance):
@@ -137,10 +159,19 @@ def test_status_reads_gate_after_interrupted_export_cleanup(client, instance):
     with migration.gate.job_execution_lock(), migration.gate.execution_lock():
         migration.gate.save_job(dict(id=identity, kind='export', status='running', created_at=time.time()))
         migration.gate.enter(identity, mode='export')
-    response = client.get('/api/v1/migration/status', headers=HEADERS)
-    assert response.status_code == 200
-    assert response.json['maintenance'] is None
-    assert response.json['jobs'][0]['phase'] == 'interrupted'
+    deadline = time.monotonic() + 10
+    while True:
+        response = client.get('/api/v1/migration/status', headers=HEADERS)
+        assert response.status_code == 200
+        status = response.json
+        job = status['jobs'][0]
+        if job['status'] != 'running':
+            assert job['phase'] == 'interrupted'
+            assert status['maintenance'] is None
+            break
+        # A concurrent participant may temporarily hold the recovery lock.
+        assert time.monotonic() < deadline, status
+        time.sleep(.02)
     assert migration.gate.status() is None
 
 

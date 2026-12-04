@@ -1,0 +1,490 @@
+const assert = require('node:assert/strict');
+const {readFileSync} = require('node:fs');
+const path = require('node:path');
+const test = require('node:test');
+const vm = require('node:vm');
+const script = readFileSync(path.join(__dirname, '../../../server/memory_viewer_static/online-migration.js'), 'utf8');
+class Element {
+  constructor() { this.children = []; this.files = []; this.checked = true; this.attributes = {}; this.click = () => {}; }
+  append(...items) { this.children.push(...items); }
+  replaceChildren(...items) { this.children = items; }
+  setAttribute(key, value) { this.attributes[key] = value; }
+  removeAttribute(key) { delete this.attributes[key]; if (key === 'value') delete this.value; }
+}
+async function viewer(storage = new Map()) {
+  const nodes = new Map();
+  const el = id => { if (!nodes.has(id)) nodes.set(id, new Element()); return nodes.get(id); };
+  let response = {mode:'online', storage:'sql', vector:'opengauss', jobs:[]};
+  let error = null, status = 200;
+  const ctx = vm.createContext({document:{getElementById:el, createElement:() => new Element(), documentElement:{dataset:{}}}, localStorage:{getItem:()=>null},
+    sessionStorage:{getItem:k=>storage.get(k) ?? null,setItem:(k,v)=>storage.set(k,v),removeItem:k=>storage.delete(k)}, crypto:require("node:crypto").webcrypto, confirm:()=>true, setTimeout, fetch:async () => { if (error) throw error; return {ok:status < 400,status,json:async()=>response}; }});
+  vm.runInContext(script, ctx);
+  await new Promise(setImmediate);
+  return {ctx, el, respond:data => {response = data; error = null;}, reject:e => {error = e;}, status:code => {status = code;}};
+}
+test('viewing historical jobs cannot unlock a running migration', async () => {
+  const v = await viewer();
+  v.respond({mode:'online', storage:'sql', vector:'opengauss', jobs:[{id:'old',kind:'export',status:'succeeded'}, {id:'running',kind:'import',status:'running'}]});
+  await v.ctx.refresh({resume:false});
+  v.el('history').children[0].onclick();
+  assert.equal(v.el('export').disabled, true);
+  assert.match(v.el('error').textContent, /当前任务/);
+});
+test('unknown submission outcome stays locked until server status is recovered', async () => {
+  const v = await viewer();
+  v.reject(new Error('connection lost'));
+  await assert.rejects(v.ctx.submit('export'), /connection lost/);
+  assert.equal(v.el('export').disabled, true);
+  v.respond({mode:'online',storage:'sql',vector:'opengauss',jobs:[]});
+  await v.ctx.refresh({resume:false});
+  assert.equal(v.el('export').disabled, true);
+});
+test('restored preflight can be selected, but choosing a new file invalidates it', async () => {
+  const v = await viewer();
+  v.ctx.applyPlan({id:'plan',result:{artifact_id:'old-file',data:{nodes:{count:2}}}});
+  assert.equal(v.el('import').disabled, false);
+  v.el('file').files = [{name:'new.tar.gz'}];
+  v.el('file').onchange();
+  assert.equal(v.el('import').disabled, true);
+  assert.equal(v.el('plan').textContent, '');
+});
+test('unknown totals are indeterminate and successful tasks complete the progress bar', async () => {
+  const v = await viewer();
+  v.ctx.showJob({kind:'import',phase:'reindexing',status:'running',index_records:12});
+  assert.equal(v.el('progress').value, undefined);
+  assert.match(v.el('progress-label').textContent, /12/);
+  v.ctx.showJob({kind:'import',phase:'complete',status:'succeeded'});
+  assert.equal(v.el('progress').value, 100);
+});
+
+test('expired authentication invalidates the import plan and download action', async () => {
+  const v = await viewer();
+  v.ctx.applyPlan({id:'plan',result:{artifact_id:'old-file'}});
+  v.ctx.offerDownload({id:'old-export'});
+  v.status(401);
+  await assert.rejects(v.ctx.refresh(), /HTTP 401/);
+  assert.equal(v.el('operations').hidden, true);
+  assert.equal(v.el('import').disabled, true);
+  assert.equal(v.el('download').hidden, true);
+  assert.equal(v.el('plan').textContent, '');
+  v.status(200);
+  await v.ctx.refresh({resume:false});
+  assert.equal(v.el('import').disabled, true);
+});
+
+const statusData = jobs => ({mode:'online',storage:'sql',vector:'opengauss',jobs});
+const responseData = data => ({ok:true,status:200,json:async()=>data});
+test('a delayed status snapshot cannot unlock a newly submitted task', async () => {
+  const v = await viewer(); let finishStatus;
+  v.ctx.fetch = async url => {
+    if (url.endsWith('/status')) return new Promise(resolve => {finishStatus = resolve;});
+    if (url.endsWith('/jobs')) return responseData({job_id:'new-job'});
+    return new Promise(()=>{});
+  };
+  const stale = v.ctx.refresh();
+  void v.ctx.submit('export');
+  await new Promise(setImmediate);
+  finishStatus(responseData(statusData([]))); await stale;
+  assert.equal(v.el('export').disabled, true);
+  assert.equal(v.el('file').disabled, true);
+  assert.equal(vm.runInContext('activeJob', v.ctx), 'new-job');
+});
+test('a task discovered after completion is watched until controls unlock', async () => {
+  const v = await viewer(); const requests = []; let statuses = 0;
+  v.ctx.fetch = async url => {
+    requests.push(url);
+    if (url.endsWith('/status')) return responseData(statusData(statuses++ === 0 ? [{id:'next',kind:'export',status:'running'}] : []));
+    return responseData({id:url.split('/').pop(),kind:'export',status:'succeeded'});
+  };
+  await v.ctx.watch('old');
+  await new Promise(setImmediate);
+  assert.equal(requests.some(url => url.endsWith('/jobs/next')), true);
+  assert.equal(v.el('export').disabled, false);
+  assert.equal(vm.runInContext('activeJob', v.ctx), null);
+});
+
+test('unknown instance request locks new files and cannot silently reuse another package', async () => {
+  const v = await viewer();
+  vm.runInContext("artifactId='package-a'",v.ctx);
+  v.reject(new Error('connection lost'));
+  await assert.rejects(v.ctx.submit('preflight'), /connection lost/);
+  v.respond({mode:'online',storage:'sql',vector:'opengauss',jobs:[]});
+  await v.ctx.refresh({resume:false});
+  assert.equal(v.el('file').disabled,true);
+  vm.runInContext("artifactId='package-b'",v.ctx);
+  await assert.rejects(v.ctx.submit('preflight'), /上次提交尚未确认/);
+  const sent=[];
+  v.ctx.fetch=async (url,options) => {
+    if(url.endsWith('/jobs')) {sent.push(JSON.parse(options.body));return responseData({job_id:'retry'});}
+    if(url.endsWith('/jobs/retry')) return responseData({id:'retry',kind:'preflight',status:'failed',error:'test'});
+    return responseData({mode:'online',storage:'sql',vector:'opengauss',jobs:[]});
+  };
+  await v.ctx.submit('preflight',{retry:true});
+  assert.equal(sent[0].artifact_id,'package-a');
+});
+
+test('recovery uses the interrupted import ID from the maintenance gate', async () => {
+  const v = await viewer();
+  const failed = {id:'original', kind:'import', status:'failed', error:'导入中断'};
+  v.respond({...statusData([failed]), maintenance:{id:'original',mode:'import'}});
+  await v.ctx.refresh();
+  assert.equal(v.el('recover').hidden, false);
+  assert.equal(v.el('error').textContent, '导入中断');
+  let payload;
+  v.ctx.fetch = async (url, options) => {
+    if (url.endsWith('/jobs')) {
+      payload = JSON.parse(options.body);
+      return responseData({job_id:'recovery'});
+    }
+    if (url.endsWith('/jobs/recovery')) {
+      return responseData({id:'recovery',kind:'recover',status:'succeeded',result:{outcome:'restored'}});
+    }
+    return responseData(statusData([]));
+  };
+  await v.el('recover').onclick();
+  assert.equal(payload.kind, 'recover');
+  assert.equal(payload.recover_task, 'original');
+  assert.equal(v.el('recover').hidden, true);
+});
+
+test('late history selection cannot replace the selected preflight', async () => {
+  const v = await viewer();
+  const plans = ['a', 'b'].map(id => ({id, kind:'preflight',status:'succeeded',result:{artifact_id:id}}));
+  v.respond(statusData(plans)); await v.ctx.refresh();
+  let resolveFirst;
+  v.ctx.fetch = async url => url.endsWith('/a') ? new Promise(resolve=>{resolveFirst=resolve;}) : responseData(plans[1]);
+  const [a,b] = v.el('history').children;
+  const late = a.onclick(); await b.onclick(); resolveFirst(responseData(plans[0])); await late;
+  assert.equal(vm.runInContext('preflightId',v.ctx), 'b');
+});
+
+test('restored data stays distinct from reopening the current gate', async () => {
+  const v = await viewer();
+  v.respond({...statusData([]), maintenance:{id:'current',mode:'import',phase:'refresh',data_phase:'restored'}});
+  await v.ctx.refresh(); v.ctx.showJob({id:'older',kind:'recover',status:'succeeded',result:{outcome:'restored'}});
+  assert.match(v.el('connection').textContent,/仍在维护/);
+  assert.doesNotMatch(v.el('phase').textContent,/业务已开放/);
+});
+
+test('a lost submit response survives a reload with the original request and artifact', async () => {
+  const storage = new Map();
+  const first = await viewer(storage);
+  vm.runInContext("artifactId='original-upload'", first.ctx);
+  let original;
+  first.ctx.fetch = async (_, options) => {
+    original = JSON.parse(options.body);
+    throw new Error('response lost');
+  };
+  await assert.rejects(first.ctx.submit('preflight'), /response lost/);
+  const next = await viewer(storage);
+  let retry;
+  next.ctx.fetch = async (url,options) => {
+    if (url.endsWith('/status')) return responseData(statusData([]));
+    if (options.method === 'POST') {
+      retry = JSON.parse(options.body);
+      return responseData({job_id:original.request_id});
+    }
+    return responseData({id:original.request_id,kind:'preflight',status:'failed',error:'fixture'});
+  };
+  await next.el('retry-status').onclick();
+  assert.deepEqual(retry,original);
+  assert.equal(storage.has('ogmemory-migration-pending'),false);
+});
+
+test('reconnecting during maintenance validates the key against migration status', async () => {
+  const storage = new Map(), v = await viewer(storage);
+  v.status(401);
+  await assert.rejects(v.ctx.refresh());
+  assert.equal(v.el('login-panel').hidden, false);
+  const connect = async key => {
+    v.el('root-key').value = key;
+    await v.el('login-panel').onsubmit({preventDefault() {}});
+    assert.equal(v.el('root-key').value, '');
+  };
+  await connect('wrong');
+  assert.equal(storage.has('ogmemory-viewer-api-key'), false);
+  v.ctx.fetch = async (url, options) => {
+    assert.equal(url, '/api/v1/migration/status');
+    assert.equal(options.headers['X-API-Key'], 'root');
+    return responseData({...statusData([]), maintenance:{mode:'import',id:'interrupted'}});
+  };
+  await connect('root');
+  assert.equal(storage.get('ogmemory-viewer-api-key'), 'root');
+  assert.equal(v.el('login-panel').hidden, true);
+  assert.equal(v.el('recover').hidden, false);
+});
+
+test('refresh applies the completed pending preflight even when another job is newer', async () => {
+  const pending = {kind:'preflight',request_id:'mine',artifact_id:'upload'};
+  const storage = new Map([['ogmemory-migration-pending',JSON.stringify(pending)]]);
+  const v = await viewer(storage);
+  v.respond(statusData(['other','mine'].map(id => ({id,kind:'preflight',status:'succeeded',
+    result:{artifact_id:id === 'mine' ? 'upload' : 'unrelated'}}))));
+  await v.el('retry-status').onclick();
+  assert.equal(v.el('import').disabled, false);
+  assert.equal(vm.runInContext('preflightId', v.ctx), 'mine');
+  assert.equal(vm.runInContext('artifactId', v.ctx), 'upload');
+  assert.equal(storage.has('ogmemory-migration-pending'), false);
+});
+
+test('refresh retires an import plan when its accepted submission lost the response', async () => {
+  const storage = new Map(), v = await viewer(storage);
+  v.ctx.applyPlan({id:'preview',result:{artifact_id:'upload'}});
+  v.reject(new Error('lost'));
+  await assert.rejects(v.ctx.submit('import'), /lost/);
+  const {request_id:id} = JSON.parse(storage.get('ogmemory-migration-pending'));
+  v.respond(statusData([{id,kind:'import',status:'succeeded'}]));
+  await v.el('retry-status').onclick();
+  assert.equal(v.el('import').disabled, true);
+  assert.equal(storage.has('ogmemory-migration-pending'), false);
+});
+
+test('selecting a failed export hides the previous download', async () => {
+  const v = await viewer();
+  v.ctx.offerDownload({id:'previous'});
+  const failed = {id:'failed',kind:'export',status:'failed',error:'failed'};
+  v.respond(statusData([failed]));
+  await v.ctx.refresh();
+  v.respond(failed);
+  await v.el('history').children[0].onclick();
+  assert.equal(v.el('download').hidden, true);
+});
+
+for (const kind of ['preflight', 'export']) {
+  test('a disconnected poll recovers the accepted ' + kind + ' by ID after reload', async () => {
+    const storage = new Map(), first = await viewer(storage);
+    first.ctx.fetch = async (url, options) => {
+      if (options.method === 'POST') return responseData({job_id:'accepted'});
+      throw new Error('poll disconnected');
+    };
+    await assert.rejects(first.ctx.submit(kind), /poll disconnected/);
+    const next = await viewer(storage);
+    const requests = [];
+    next.ctx.fetch = async (url, options) => {
+      assert.notEqual(options.method, 'POST');
+      requests.push(url);
+      return responseData(url.endsWith('/status') ? statusData([]) :
+        {id:'accepted',kind,status:'succeeded',result:{artifact_id:'package'}});
+    };
+    await next.el('retry-status').onclick();
+    assert.ok(requests.includes('/api/v1/migration/jobs/accepted'));
+    assert.equal(storage.has('ogmemory-migration-pending'), false);
+    if (kind === 'export') assert.equal(next.el('download').hidden, false);
+    else assert.equal(next.el('import').disabled, false);
+  });
+}
+
+for (const oldFirst of [true, false]) {
+  test('overlapping ROOT logins ignore stale rejection, oldFirst=' + oldFirst, async () => {
+    const storage = new Map(), v = await viewer(storage), replies = {};
+    v.ctx.fetch = (_, options) => new Promise(resolve => { replies[options.headers['X-API-Key']] = resolve; });
+    const login = key => {
+      v.el('root-key').value = key;
+      return v.el('login-panel').onsubmit({preventDefault() {}});
+    };
+    const old = login('wrong'), current = login('valid');
+    const rejectOld = async () => { replies.wrong({ok:false,status:403,json:async()=>({error:'stale'})}); await old; };
+    if (oldFirst) await rejectOld();
+    replies.valid(responseData(statusData([]))); await current;
+    if (!oldFirst) await rejectOld();
+    assert.equal(storage.get('ogmemory-viewer-api-key'), 'valid');
+    assert.equal(v.el('operations').hidden, false);
+    assert.equal(v.el('error').textContent, '');
+  });
+}
+
+test('selecting a historical preflight replaces the local selection and identifies the submitted archive', async () => {
+  const v = await viewer();
+  vm.runInContext("artifactId = 'archive-A'", v.ctx);
+  v.el('file').value = 'A.tar.gz';
+  v.ctx.applyPlan({id:'plan-A',result:{artifact_id:'archive-A'}});
+  assert.equal(v.el('file').value, 'A.tar.gz');
+
+  const historical = {id:'plan-B',kind:'preflight',status:'succeeded',result:{artifact_id:'archive-B'}};
+  v.respond(statusData([historical]));
+  await v.ctx.refresh();
+  v.respond(historical);
+  await v.el('history').children[0].onclick();
+  assert.equal(v.el('file').value, '');
+  assert.match(v.el('upload').textContent, /archive-B/);
+  assert.equal(v.el('import').disabled, false);
+
+  let prompt, payload;
+  v.ctx.confirm = message => { prompt = message; return true; };
+  v.ctx.fetch = async (url, options) => {
+    if (options.method === 'POST') {
+      payload = JSON.parse(options.body);
+      return responseData({job_id:'import-B'});
+    }
+    return responseData(url.endsWith('/status') ? statusData([]) :
+      {id:'import-B',kind:'import',status:'succeeded'});
+  };
+  await v.el('import').onclick();
+  assert.ok(prompt.includes(payload.artifact_id));
+  assert.equal(payload.artifact_id, 'archive-B');
+  assert.equal(payload.preflight_id, 'plan-B');
+});
+
+test('arrow and boundary keys move the tab stop, selection and visible panel together', async () => {
+  const v = await viewer();
+  let focused;
+  for (const name of ['export','import']) v.el('tab-' + name).focus = () => { focused = name; };
+  for (const [from,key,to] of [['export','ArrowRight','import'],['import','Home','export'],
+                              ['export','ArrowLeft','import'],['import','End','import']]) {
+    let prevented = false;
+    v.el('tab-' + from).onkeydown({key,preventDefault() { prevented = true; }});
+    assert.ok(prevented);
+    assert.equal(focused, to);
+    for (const name of ['export','import']) {
+      assert.equal(v.el('tab-' + name).tabIndex, name === to ? 0 : -1);
+      assert.equal(v.el('tab-' + name).attributes['aria-selected'], String(name === to));
+      assert.equal(v.el(name + '-panel').hidden, name !== to);
+    }
+  }
+});
+
+test('revealed ROOT key is masked and cleared when submitted', async () => {
+  const v = await viewer();
+  v.el('root-key').type = 'password';
+  v.el('root-key').value = 'test';
+  v.el('toggle-key').onclick();
+  assert.equal(v.el('root-key').type, 'text');
+  assert.equal(v.el('toggle-key').attributes['aria-label'], '隐藏 ROOT 密钥');
+  await v.el('login-panel').onsubmit({preventDefault() {}});
+  assert.equal(v.el('root-key').value, '');
+  assert.equal(v.el('root-key').type, 'password');
+  assert.equal(v.el('toggle-key').attributes['aria-label'], '显示 ROOT 密钥');
+});
+
+test('refresh binds download to the latest successful export and hides it after a failed export', async () => {
+  const v = await viewer();
+  v.ctx.offerDownload({id:'older'});
+  v.respond(statusData([{id:'newer',kind:'export',status:'succeeded'}]));
+  await v.ctx.refresh();
+  assert.equal(v.el('download').hidden, false);
+  let posted;
+  v.ctx.document.createElement = () => Object.assign(new Element(), {
+    submit() { posted = this.action; }, remove() {}
+  });
+  v.ctx.document.body = new Element();
+  v.el('download').onclick();
+  assert.equal(posted, '/api/v1/migration/jobs/newer/download');
+  v.respond(statusData([{id:'failed',kind:'export',status:'failed',error:'export failed'}]));
+  await v.ctx.refresh();
+  assert.equal(v.el('download').hidden, true);
+});
+
+test('viewing a completed historical import preserves the selected preflight and upload status', async () => {
+  const v = await viewer();
+  v.ctx.applyPlan({id:'current-plan',created_at:20,result:{artifact_id:'current-archive'}});
+  const upload = v.el('upload').textContent;
+  const past = {id:'old-import',kind:'import',created_at:10,status:'succeeded'};
+  v.respond(statusData([past])); await v.ctx.refresh();
+  v.respond(past); await v.el('history').children[0].onclick();
+  assert.equal(v.el('upload').textContent, upload);
+  assert.equal(v.el('import').disabled, false);
+  assert.equal(vm.runInContext('preflightId', v.ctx), 'current-plan');
+  assert.equal(v.el('phase').textContent, '导入与校验完成');
+});
+
+test('observing another completed preflight does not select its archive for import', async () => {
+  const v = await viewer();
+  v.ctx.applyPlan({id:'my-plan',result:{artifact_id:'my-archive'}});
+  const other = {id:'other-plan',kind:'preflight',status:'succeeded',result:{artifact_id:'other-archive'}};
+  let polls = 0;
+  v.ctx.fetch = async url => {
+    if (url.endsWith('/status')) {
+      return responseData(statusData([polls++ ? other : {...other,status:'running'}]));
+    }
+    return responseData(other);
+  };
+  await v.ctx.refresh();
+  await new Promise(setImmediate);
+  assert.equal(polls, 2);
+  assert.equal(vm.runInContext('preflightId', v.ctx), 'my-plan');
+  assert.equal(vm.runInContext('artifactId', v.ctx), 'my-archive');
+  assert.equal(v.el('import').disabled, false);
+});
+
+test('a later completed import expires an old preflight and rechecks the same server archive', async () => {
+  const v = await viewer();
+  const plan = {id:'preview',kind:'preflight',created_at:10,status:'succeeded',result:{artifact_id:'archive'}};
+  const imported = {id:'elsewhere',kind:'import',created_at:20,status:'succeeded'};
+  v.ctx.applyPlan(plan);
+  v.respond(statusData([imported,plan]));
+  await v.ctx.refresh();
+  assert.match(v.el('upload').textContent, /预检已过期/);
+  assert.equal(v.el('plan').textContent, '');
+  assert.equal(v.el('import').disabled, true);
+  assert.equal(v.el('inspect').disabled, false);
+  v.respond(plan);
+  await v.el('history').children[1].onclick();
+  assert.equal(v.el('import').disabled, true);
+  let request;
+  v.ctx.fetch = async (url, options) => {
+    if (options.method === 'POST') {
+      assert.ok(url.endsWith('/jobs'));
+      request = JSON.parse(options.body);
+      return responseData({job_id:'new-plan'});
+    }
+    const fresh = {...plan,id:'new-plan',created_at:30};
+    return responseData(url.endsWith('/status') ? statusData([fresh,imported]) : fresh);
+  };
+  await v.el('inspect').onclick();
+  assert.equal(request.artifact_id, 'archive');
+  assert.equal(request.kind, 'preflight');
+  assert.equal(v.el('import').disabled, false);
+  assert.equal(vm.runInContext('preflightId',v.ctx),'new-plan');
+});
+
+test('a lost import submission cannot retry an expired preview after reload', async () => {
+  const pending = {kind:'import',request_id:'possibly-lost',preflight_id:'old',artifact_id:'archive'};
+  const storage = new Map([['ogmemory-migration-pending',JSON.stringify(pending)]]);
+  const v = await viewer(storage), requests = [];
+  v.ctx.fetch = async (url, options) => {
+    requests.push([url, options.method]);
+    if (url.endsWith('/status')) return responseData({...statusData([]),latest_successful_import_at:20});
+    if (url.endsWith('/possibly-lost')) return {ok:false,status:404,json:async()=>({error:'missing'})};
+    if (url.endsWith('/old')) return responseData({id:'old',kind:'preflight',created_at:10,status:'succeeded',
+      result:{artifact_id:'archive'}});
+    throw new Error('unexpected request');
+  };
+  await v.el('retry-status').onclick();
+  assert.deepEqual(requests.map(([url])=>url), ['/api/v1/migration/status',
+    '/api/v1/migration/jobs/possibly-lost','/api/v1/migration/jobs/old']);
+  assert.equal(storage.has('ogmemory-migration-pending'),false);
+  assert.equal(v.el('import').disabled,true);
+  assert.equal(v.el('inspect').disabled,false);
+  assert.match(v.el('upload').textContent,/预检已过期/);
+});
+
+test('failed recheck leaves the current archive available without an import action', async () => {
+  const v = await viewer();
+  v.ctx.applyPlan({id:'plan',created_at:5,result:{artifact_id:'archive'}});
+  v.ctx.fetch = async (url, options) => {
+    if (options.method === 'POST') return responseData({job_id:'recheck'});
+    const failed = {kind:'preflight',id:'recheck',status:'failed',error:'invalid package'};
+    return responseData(url.endsWith('/status') ? statusData([failed]) : failed);
+  };
+  await v.el('inspect').onclick();
+  assert.match(v.el('upload').textContent,/预检失败.*archive/);
+  assert.equal(v.el('error').textContent,'invalid package');
+  assert.equal(v.el('inspect').disabled,false);
+  assert.equal(v.el('import').disabled,true);
+});
+
+for (const rejected of [true, false]) {
+  test('recheck reports its submission outcome before a receipt arrives: rejected=' + rejected, async () => {
+    const storage = new Map(), v = await viewer(storage);
+    v.ctx.applyPlan({id:'plan',created_at:5,result:{artifact_id:'archive'}});
+    v.ctx.fetch = async () => {
+      if (rejected) return {ok:false,status:409,json:async()=>({error:'busy'})};
+      throw new Error('disconnected');
+    };
+    await v.el('inspect').onclick();
+    assert.match(v.el('upload').textContent, rejected ? /预检提交失败/ : /预检提交待确认/);
+    assert.equal(v.el('import').disabled,true);
+    assert.equal(vm.runInContext('artifactId',v.ctx),'archive');
+    assert.equal(storage.has('ogmemory-migration-pending'),!rejected);
+  });
+}
