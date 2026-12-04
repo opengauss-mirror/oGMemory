@@ -468,6 +468,12 @@ async function loadTasks({ silent = false } = {}) {
     state.tasksSnapshot = snapshot;
   } catch (error) {
     if (requestId !== state.tasksRequestId) return;
+    // 同 loadMonitoring：401 清除连接态并进入凭据恢复流程，静默轮询随
+    // online 移除而停止，不再对着失效凭据刷新旧数据。
+    if (error.status === 401) {
+      setConnection(false);
+      openSettings('API Key 无效，请重新填写。');
+    }
     if (!silent) {
       elements.tasksPanel.innerHTML = `<div class="tasks-empty error" role="status"><span aria-hidden="true">!</span><strong>任务加载失败</strong><p>${escapeHtml(error.message)}</p></div>`;
       $('#tasks-pagination').hidden = true;
@@ -1198,6 +1204,12 @@ async function loadMonitoring() {
     renderMonitoring();
   } catch (error) {
     if (requestId !== state.monitoringRequestId) return;
+    // 连接后 Key 被撤销/更换时 online 状态残留，会让轮询守卫持续放行失败
+    // 请求：认证失效即清除连接态并进入凭据恢复流程。
+    if (error.status === 401) {
+      setConnection(false);
+      openSettings('API Key 无效，请重新填写。');
+    }
     status.textContent = `监控数据加载失败：${error.message}`;
     status.hidden = false;
     $('#monitoring-summary').innerHTML = '<span class="monitoring-summary-icon">!</span><div><strong>无法获取组件状态</strong><p>请检查服务连接后重试。</p></div>';
@@ -1749,7 +1761,9 @@ elements.knowledgeSetupRetry.addEventListener('click', () => {
 elements.refresh.addEventListener('click', () => {
   if (state.view === 'spaces') window.sharedSpaces.guardNavigation(refreshSpaces, elements.refresh);
   else if (state.view === 'bot') sendBotMessage('memorybot:refresh');
-  else if (state.view === 'dashboard') { loadTree(); loadDashboardMetrics(); }
+  // loadTree 成功后会在 dashboard 分支统一触发统计卡片与模型用量刷新，
+  // 这里不再单独调用，避免 /metrics 每次刷新被请求两次。
+  else if (state.view === 'dashboard') loadTree();
   else if (state.view === 'monitoring') loadMonitoring();
   else if (state.view === 'tasks') loadTasks();
   else if (state.view === 'scenes') loadScenes(state.sceneOffset);

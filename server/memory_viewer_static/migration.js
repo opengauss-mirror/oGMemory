@@ -408,6 +408,16 @@ el('inspect').onclick = () => {
 };
 
 const dialog = el('import-dialog');
+// 离线迁移页与主查看器分属不同 origin（localStorage 互不可见）：提供独立
+// 的主题切换并保存在本源，初始值由 theme.js 按 ?theme= 或本源存储决定。
+const themeToggle = el('theme-toggle');
+function applyMigrationTheme(next) {
+  document.documentElement.dataset.theme = next;
+  localStorage.setItem('ogmemory-viewer-theme', next);
+  themeToggle.textContent = next === 'dark' ? '切换为亮色' : '切换为深色';
+}
+themeToggle.onclick = () => applyMigrationTheme(document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark');
+applyMigrationTheme(document.documentElement.dataset.theme);
 el('import').onclick = () => {
   if (maintenanceConfirmed()) {
     dialog.returnValue = '';
