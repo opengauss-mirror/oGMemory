@@ -1136,12 +1136,16 @@ def test_agfs_merge_probes_only_paths_absent_from_validated_inventories(tmp_path
             return list_directory(path)
 
         monkeypatch.setattr(adapter, '_ls', probe)
+        adapter.validate_restore(target)
+        adapter.validate_restore(incoming, target)
+        assert visited == [adapter.prefix + uri_to_path(row(name)['uri']) for name in ('existing', 'imported')]
+        visited.clear()
         allocated = adapter.prefix + uri_to_path(row('z-allocated')['uri'])
-        adapter.validate_restore(merged, scanned=(target, incoming))
+        adapter.validate_restore(merged, physically_checked_inventories=(target, incoming))
         assert visited == [allocated]
         adapter.client.mkdir(allocated + 'content.md')
         with pytest.raises(PackageError, match='目标 AGFS 已有目录占用了节点文件路径'):
-            adapter.validate_restore(merged, scanned=(target, incoming))
+            adapter.validate_restore(merged, physically_checked_inventories=(target, incoming))
 
 
 def test_merge_does_not_repeat_agfs_directory_probes_after_backup(tmp_path, monkeypatch):
@@ -1157,9 +1161,9 @@ def test_merge_does_not_repeat_agfs_directory_probes_after_backup(tmp_path, monk
     reads = []
     check = AGFSStorage._check_payload_directories
 
-    def observe(adapter, inv, scanned):
+    def observe(adapter, inv, physically_checked_inventories):
         with patch.object(adapter, '_ls', wraps=adapter._ls) as ls:
-            check(adapter, inv, scanned)
+            check(adapter, inv, physically_checked_inventories)
         reads.append([call.args[0] for call in ls.call_args_list])
 
     monkeypatch.setattr(AGFSStorage, '_check_payload_directories', observe)

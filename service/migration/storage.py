@@ -35,7 +35,13 @@ class MigrationStorage(Protocol):
 
     def check(self, *, empty: bool = False) -> None: ...
     def description(self) -> dict: ...
-    def validate_restore(self, inv, existing=None, *, scanned=()) -> None: ...
+    def validate_restore(self, inv, existing=None, *, physically_checked_inventories=()) -> None:
+        """Validate the complete logical layout before writes.
+
+        AGFS may skip directory probes only for paths physically inspected on the
+        same target during this uninterrupted maintenance window. Inventories
+        from a package, a previous preflight or another target alone are not proof.
+        """
     def records(self, kind: str) -> Iterator[dict]: ...
     def restore(self, kind: str, records: Iterable[dict]) -> None: ...
     def close(self) -> None: ...
@@ -105,7 +111,7 @@ class SQLStorage:
             self.conn.close()
             raise
 
-    def validate_restore(self, inv, existing=None, *, scanned=()):
+    def validate_restore(self, inv, existing=None, *, physically_checked_inventories=()):
         from core.sql_payload import validate_sql_strings
 
         for kind in ("nodes", "archives", "relations"):
@@ -551,7 +557,7 @@ class AGFSStorage:
             if empty:
                 raise PackageError("target storage is not empty")
 
-    def validate_restore(self, inv, existing=None, *, scanned=()):
+    def validate_restore(self, inv, existing=None, *, physically_checked_inventories=()):
         inventories = (inv,) if existing is None else (inv, existing)
         for inventory in inventories:
             for path, kind, key in inventory.storage_paths():
@@ -570,12 +576,12 @@ class AGFSStorage:
                         if any(item.storage_identity(parent) for item in inventories):
                             raise PackageError(f"AGFS 节点文件与目录冲突，请核对来源和目标记录：{path}")
 
-        self._check_payload_directories(inv, scanned)
+        self._check_payload_directories(inv, physically_checked_inventories)
 
-    def _check_payload_directories(self, inv, scanned):
+    def _check_payload_directories(self, inv, physically_checked_inventories):
         # Structural directories (including empty ones) have no inventory row.
         for path, _, _ in inv.storage_paths():
-            if any(previous.storage_identity(path) is not None for previous in scanned):
+            if any(previous.storage_identity(path) is not None for previous in physically_checked_inventories):
                 continue
             for entry in self._ls(self.prefix + path):
                 if entry.get("isDir") and entry["name"] in self.FILES:

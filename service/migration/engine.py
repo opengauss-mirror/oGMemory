@@ -417,7 +417,7 @@ class MigrationService:
                 with recovery.gate.receipt_lookup() as applied:
                     plan = MergePlan(package.root / 'merged.sqlite', target, incoming, resolver, applied=applied)
                 lifetime.callback(plan.close)
-                adapter.validate_restore(plan.inventory, scanned=(target, incoming))
+                adapter.validate_restore(plan.inventory, physically_checked_inventories=(target, incoming))
                 validate_relation_endpoints(self.cfg, plan.inventory)
                 validate_lexical_records(self.cfg, plan.inventory)
                 indexes.validate_records(plan.inventory)
