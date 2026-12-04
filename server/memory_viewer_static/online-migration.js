@@ -2,7 +2,7 @@
 const el = (id) => document.getElementById(id);
 const apiBase = '/api/v1/migration/';
 const authHeaders = () => ({'X-API-Key':sessionStorage.getItem('ogmemory-viewer-api-key') || ''});
-let maintenanceTask = null;
+let maintenanceTask = null, retryableRequest = null;
 let pendingSubmission = JSON.parse(sessionStorage.getItem('ogmemory-migration-pending') || 'null');
 const requestId = () => '10000000-1000-4000-8000-100000000000'.replace(/[018]/g, c => (Number(c) ^ crypto.getRandomValues(new Uint8Array(1))[0] & 15 >> Number(c) / 4).toString(16));
 let artifactId = null, preflightId = null, activeJob = null, requestBusy = false;
@@ -21,12 +21,17 @@ function progress(done, total, label) {
 function controls() {
   const locked = requestBusy || activeJob !== null || uncertain || pendingSubmission !== null;
   el('recover').disabled = locked;
+  const blocked = locked || maintenanceTask !== null;
+  const allowRetry = pendingSubmission && pendingSubmission.request_id === retryableRequest;
+  el('retry-submit').hidden = !allowRetry;
+  el('retry-submit').disabled = requestBusy || uncertain || activeJob !== null || !allowRetry;
+  if (allowRetry) el('retry-submit').textContent = '重试' + kinds[pendingSubmission.kind];
   el('retry-status').disabled = requestBusy;
-  el('export').disabled = locked;
-  el('inspect').disabled = locked || (!artifactId && !el('file').files.length);
+  el('export').disabled = blocked;
+  el('inspect').disabled = blocked || (!artifactId && !el('file').files.length);
   el('inspect').textContent = artifactId ? '重新预检' : '上传并预检';
-  el('file').disabled = locked;
-  el('import').disabled = locked || !preflightId;
+  el('file').disabled = blocked;
+  el('import').disabled = blocked || !preflightId;
 }
 function fail(error) { el('error').textContent = error.message || String(error); }
 async function api(path, options = {}, current = () => true) {
@@ -124,10 +129,18 @@ function showJob(job) {
   if (job.maintenance_started_at && job.status === 'running') el('progress-label').textContent += ` · 目标维护 ${Math.floor(Date.now()/1000-job.maintenance_started_at)} 秒`;
   if (job.status === 'succeeded' && job.result?.outcome === 'restored') el('phase').textContent = '该任务的原数据已恢复';
 }
-async function resolveMissingImport(submission, current) {
+async function resolveMissingSubmission(submission, current) {
   // A receipt can fall outside the recent-jobs list; check it before retrying.
   try { return await api('jobs/' + submission.request_id, {}, current); }
   catch (error) { if (error.status !== 404) throw error; }
+  if (!current()) return;
+  if (submission.kind === 'recover' ? maintenanceTask !== submission.recover_task : maintenanceTask !== null) {
+    pendingSubmission = null;
+    sessionStorage.removeItem('ogmemory-migration-pending');
+    return;
+  }
+  retryableRequest = submission.request_id;
+  if (submission.kind !== 'import') return;
   const preview = await api('jobs/' + submission.preflight_id, {}, current);
   if (current() && preview.created_at < latestImportAt) {
     pendingSubmission = null;
@@ -135,12 +148,15 @@ async function resolveMissingImport(submission, current) {
     applyPlan(preview);
   }
 }
-async function refresh({resume = true, key} = {}) {
+async function refresh({resume = true, showLatest = true, key} = {}) {
   const generation = pollGeneration, request = ++statusRequest;
   const current = () => generation === pollGeneration && request === statusRequest;
-  const data = await api('status', key === undefined ? {} : {headers:{'X-API-Key':key}}, current);
+  const options = {signal:AbortSignal.timeout(30000)};
+  if (key !== undefined) options.headers = {'X-API-Key':key};
+  const data = await api('status', options, current);
   if (!current()) return;
   if (key !== undefined) sessionStorage.setItem('ogmemory-viewer-api-key', key);
+  el('reconnect').hidden = true;
   el('login-panel').hidden = true;
   uncertain = false;
   el('operations').hidden = false;
@@ -149,6 +165,9 @@ async function refresh({resume = true, key} = {}) {
   if (data.maintenance?.mode === 'import') {
     el('connection').textContent += data.maintenance.data_phase === 'restored'
       ? ' · 原数据已恢复，仍在维护中' : ' · 目标维护中，业务读写已暂停';
+    el('connection').textContent += '，请先恢复维护任务。';
+  } else if (maintenanceTask) {
+    el('connection').textContent += ' · 维护中，请等待维护结束。';
   }
   el('recover').hidden = !maintenanceTask || data.maintenance?.mode !== 'import';
   if (Number.isFinite(data.latest_successful_import_at)) {
@@ -157,17 +176,18 @@ async function refresh({resume = true, key} = {}) {
   }
   data.jobs.forEach(observeImport);
   const trackedId = pendingSubmission?.job_id || pendingSubmission?.request_id;
+  retryableRequest = null;
   let tracked = data.jobs.find(job => job.id === trackedId);
   if (!tracked && pendingSubmission?.job_id) {
     tracked = await api('jobs/' + trackedId, {}, current);
-  } else if (!tracked && pendingSubmission?.kind === 'import') {
-    tracked = await resolveMissingImport(pendingSubmission, current);
+  } else if (!tracked && pendingSubmission) {
+    tracked = await resolveMissingSubmission(pendingSubmission, current);
   }
   if (!current()) return;
   const running = tracked?.status === 'running' ? tracked : data.jobs.find(job => job.status === 'running');
   activeJob = running?.id || null;
   if (tracked && tracked.status !== 'running') finishJob(tracked);
-  else if (!running && resume && data.jobs.length) {
+  else if (!running && resume && showLatest && data.jobs.length) {
     const latest = data.jobs[0];
     showJob(latest);
     if (latest.status === 'failed') fail(new Error(latest.error));
@@ -256,7 +276,7 @@ async function watch(id) {
     if (job.status !== 'running') {
       activeJob = null;
       finishJob(job);
-      await refresh(); controls(); return;
+      await refresh({showLatest:false}); controls(); return;
     }
     showJob(job);
     await new Promise((resolve) => setTimeout(resolve, 1500));
@@ -265,8 +285,9 @@ async function watch(id) {
 async function submit(kind, {retry = false} = {}) {
   if (pendingSubmission && !retry) throw new Error('上次提交尚未确认，请先刷新任务状态。');
   if (requestBusy && kind !== 'preflight') return;
-  if (kind === 'recover' && !retry && !confirm('将使用恢复点恢复目标原数据，确认接管此任务？')) return;
+  if (kind === 'recover' && !confirm('将使用恢复点恢复目标原数据，确认接管此任务？')) return;
   if (kind === 'import' && !confirm(`确认导入迁移包 ${pendingSubmission?.artifact_id ?? artifactId}？导入期间目标全部业务读写将暂停。系统会先备份原数据，失败时恢复。`)) return;
+  retryableRequest = null;
   el('error').textContent = ''; ++pollGeneration; requestBusy = true; controls();
   if (kind === 'export') el('download').hidden = true;
   try {
@@ -317,14 +338,29 @@ el('inspect').onclick = async () => {
   }
   const file = el('file').files[0]; if (!file) return;
   ++pollGeneration; clearPlan(); requestBusy = true; controls(); el('error').textContent = ''; el('phase').textContent = '上传迁移包';
-  try { const result = await upload(file); artifactId = result.artifact_id; el('upload').textContent = `已上传 ${bytes(result.size)}，正在预检…`; await submit('preflight'); }
-  catch (error) { fail(error); }
+  let result;
+  try { result = await upload(file); }
+  catch (error) {
+    el('phase').textContent = '上传失败';
+    el('progress').value = 0;
+    el('progress-label').textContent = '上传已停止，请重新上传。';
+    el('upload').textContent = `上传失败：${file.name}`;
+    fail(error);
+    return;
+  }
   finally { requestBusy = false; controls(); }
+  artifactId = result.artifact_id;
+  el('upload').textContent = `已上传 ${bytes(result.size)}，正在预检…`;
+  try { await submit('preflight'); } catch (error) { fail(error); }
 };
 el('retry-status').onclick = async () => {
   el('error').textContent = '';
-  try { if (!await refresh()) return; if (pendingSubmission && !pendingSubmission.job_id && !activeJob) await submit(pendingSubmission.kind, {retry:true}); }
+  try { await refresh(); }
   catch (error) { handlePollError(error); }
+};
+el('retry-submit').onclick = () => {
+  if (el('retry-submit').disabled || !pendingSubmission || pendingSubmission.request_id !== retryableRequest) return;
+  return submit(pendingSubmission.kind, {retry:true}).catch(handlePollError);
 };
 for (const name of ['export', 'import']) {
   const tab = el(`tab-${name}`);
@@ -356,4 +392,18 @@ el('login-panel').onsubmit = async event => {
   input.value = ''; showKey(false); el('error').textContent = '';
   try { await refresh({key}); } catch (error) { fail(error); }
 };
-controls(); refresh().catch(fail);
+async function connect() {
+  el('reconnect').hidden = true;
+  el('connection').textContent = '正在连接当前实例';
+  el('error').textContent = '';
+  try { await refresh(); }
+  catch (error) {
+    if (error.status !== 401 && error.status !== 403) {
+      el('connection').textContent = '连接失败，请重新连接。';
+      el('reconnect').hidden = false;
+    }
+    fail(error);
+  }
+}
+el('reconnect').onclick = connect;
+controls(); connect();

@@ -17,7 +17,7 @@ async function viewer(storage = new Map()) {
   let response = {mode:'online', storage:'sql', vector:'opengauss', jobs:[]};
   let error = null, status = 200;
   const ctx = vm.createContext({document:{getElementById:el, createElement:() => new Element(), documentElement:{dataset:{}}}, localStorage:{getItem:()=>null},
-    sessionStorage:{getItem:k=>storage.get(k) ?? null,setItem:(k,v)=>storage.set(k,v),removeItem:k=>storage.delete(k)}, crypto:require("node:crypto").webcrypto, confirm:()=>true, setTimeout, fetch:async () => { if (error) throw error; return {ok:status < 400,status,json:async()=>response}; }});
+    sessionStorage:{getItem:k=>storage.get(k) ?? null,setItem:(k,v)=>storage.set(k,v),removeItem:k=>storage.delete(k)}, crypto:require("node:crypto").webcrypto, confirm:()=>true, setTimeout, AbortSignal, fetch:async () => { if (error) throw error; return {ok:status < 400,status,json:async()=>response}; }});
   vm.runInContext(script, ctx);
   await new Promise(setImmediate);
   return {ctx, el, respond:data => {response = data; error = null;}, reject:e => {error = e;}, status:code => {status = code;}};
@@ -184,9 +184,12 @@ test('a lost submit response survives a reload with the original request and art
       retry = JSON.parse(options.body);
       return responseData({job_id:original.request_id});
     }
+    if (!retry) return {ok:false,status:404,json:async()=>({error:'missing'})};
     return responseData({id:original.request_id,kind:'preflight',status:'failed',error:'fixture'});
   };
   await next.el('retry-status').onclick();
+  assert.equal(retry,undefined);
+  await next.el('retry-submit').onclick();
   assert.deepEqual(retry,original);
   assert.equal(storage.has('ogmemory-migration-pending'),false);
 });
@@ -488,3 +491,69 @@ for (const rejected of [true, false]) {
     assert.equal(storage.has('ogmemory-migration-pending'),!rejected);
   });
 }
+
+test('connection failure exposes a timed retry before authenticating', async () => {
+  const v = await viewer();
+  v.status(503); await v.el('reconnect').onclick();
+  assert.equal(v.el('reconnect').hidden, false);
+  assert.match(v.el('connection').textContent, /连接失败/);
+  v.ctx.fetch = async (_, options) => {
+    assert.ok(options.signal instanceof AbortSignal);
+    return responseData(statusData([]));
+  };
+  await v.el('reconnect').onclick();
+  assert.equal(v.el('operations').hidden, false);
+  assert.equal(v.el('reconnect').hidden, true);
+});
+
+test('maintenance blocks new work and refreshing a missing recovery receipt never submits it', async () => {
+  const payload = {kind:'recover',request_id:'original-request',recover_task:'original-task',maintenance_confirmed:true};
+  const storage = new Map([['ogmemory-migration-pending',JSON.stringify(payload)]]);
+  const v = await viewer(storage);
+  const data = {...statusData([]), maintenance:{mode:'import',id:payload.recover_task}};
+  let posted, confirmations = 0;
+  v.ctx.fetch = async (url, options) => {
+    if (url.endsWith('/status')) return responseData(data);
+    if (options.method === 'POST') { posted = JSON.parse(options.body); return responseData({job_id:payload.request_id}); }
+    return posted ? responseData({id:payload.request_id,kind:'recover',status:'succeeded'}) :
+      {ok:false,status:404,json:async()=>({error:'missing'})};
+  };
+  await v.el('retry-status').onclick();
+  assert.equal(posted, undefined);
+  assert.equal(v.el('retry-submit').textContent, '重试恢复');
+  v.ctx.confirm = () => ++confirmations > 1;
+  await v.el('retry-submit').onclick(); assert.equal(posted, undefined);
+  await v.el('retry-submit').onclick();
+  assert.equal(posted.request_id, payload.request_id);
+  assert.equal(posted.recover_task, payload.recover_task);
+  assert.equal(v.el('recover').disabled, false);
+  v.ctx.applyPlan({id:'plan',result:{artifact_id:'artifact'}});
+  for (const name of ['export','import','file','inspect']) assert.equal(v.el(name).disabled,true);
+});
+
+test('a failed upload stops progress and preserves the chosen file', async () => {
+  const v = await viewer();
+  v.ctx.XMLHttpRequest = class {
+    upload = {};
+    open() {} setRequestHeader() {}
+    send() { this.upload.onprogress({loaded:2,total:8,lengthComputable:true}); this.onerror(); }
+  };
+  v.el('file').files = [{name:'package.gz',size:8}];
+  await v.el('inspect').onclick();
+  assert.equal(v.el('phase').textContent,'上传失败');
+  assert.equal(v.el('progress').value,0);
+  assert.match(v.el('progress-label').textContent,/已停止/);
+  assert.equal(v.el('inspect').disabled,false);
+  assert.equal(v.el('file').files[0].name,'package.gz');
+});
+
+test('terminal refresh updates history without replacing the tracked failure report', async () => {
+  const v = await viewer();
+  v.ctx.fetch = async url => responseData(url.endsWith('/status') ?
+    statusData([{id:'newer',kind:'export',status:'succeeded'}]) :
+    {id:'mine',kind:'import',phase:'merging',status:'failed',error:'my error'});
+  await v.ctx.watch('mine');
+  assert.match(v.el('phase').textContent,/导入.*失败/);
+  assert.equal(v.el('error').textContent,'my error');
+  assert.match(v.el('history').children[0].textContent,/导出.*成功/);
+});
