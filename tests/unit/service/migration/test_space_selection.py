@@ -35,7 +35,7 @@ def test_whole_space_selection(case, reason, monkeypatch):
     spaces.node_count.return_value = 3
     spaces.target_identity_error.return_value = 'target_identity_missing' if case == 'identity' else None
     existing = Mock()
-    existing.db.execute.return_value.fetchone.return_value = (1,) if case == 'business' else None
+    existing.has_records.return_value = case == 'business'
     vector = Mock()
     vector.count.return_value = int(case == 'vector')
     if case == 'vector_free':

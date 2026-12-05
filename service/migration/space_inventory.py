@@ -114,9 +114,8 @@ class SpaceInventory:
                     source_account, parts = identity(uri)
                     if source_account != account:
                         raise PackageError('cross-account shared-space evidence')
-                    found = ordinary.db.execute("SELECT body FROM records WHERE kind='nodes' AND key=?",
-                                                (uri.rstrip('/'),)).fetchone()
-                    if found is None:
+                    node = ordinary.find_node(uri)
+                    if node is None:
                         if item['state'] in {'ARCHIVED', 'PURGED', 'EXPIRED', 'SUPERSEDED'}:
                             # Historical evidence survives deletion. Its URI must still belong to the grant.
                             principal_type, _, owner = binding['principal'].partition(':')
@@ -124,7 +123,6 @@ class SpaceInventory:
                                 raise PackageError('shared-space evidence does not match its authorized source')
                             continue
                         raise PackageError('shared-space evidence is missing from ordinary memories')
-                    node = json.loads(found[0])
                     if node['uri'] != uri or node['owner_space'] != binding['principal']:
                         raise PackageError('shared-space evidence does not match its authorized source')
         for node in self.records('space_nodes'):

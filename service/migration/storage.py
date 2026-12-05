@@ -238,13 +238,14 @@ class SQLStorage:
         self._finish_read()
 
     def node_transaction(self):
+        """Yield a batch-commit callback, or None for one atomic write."""
         return sql_transaction_outcome(self.conn)
 
     def merge_nodes(self, records):
         """Apply planned changes under exclusive maintenance; preserve runtime metadata."""
         from psycopg2.extras import Json
 
-        with self.node_transaction() as commit:
+        with self.node_transaction() as commit_batch:
             columns = [key for key in NODE_FIELDS if key not in {'uri', 'account_id'}]
             for record in records:
                 with self.conn.cursor() as cur:
@@ -257,20 +258,21 @@ class SQLStorage:
                                 [*values, record['uri'], record['account_id']])
                     updated = cur.rowcount
                 if not updated:
-                    self._restore('nodes', [record], commit=commit)
-                    commit()
+                    self._restore('nodes', [record], commit_batch=commit_batch)
+                    if commit_batch is not None:
+                        commit_batch()
 
     def replace_relations(self, records):
         # The merge plan is the union of existing and imported edges. Existing
         # physical rows also own projections and must survive the mirror update.
         with sql_transaction_outcome(self.conn) as commit:
-            self._restore("relations", records, commit=commit, preserve_existing_edges=True)
+            self._restore("relations", records, commit_batch=commit, preserve_existing_edges=True)
 
     def restore(self, kind, records, *, preserve_existing_edges=False):
         with sql_transaction_outcome(self.conn) as commit:
-            self._restore(kind, records, commit=commit, preserve_existing_edges=preserve_existing_edges)
+            self._restore(kind, records, commit_batch=commit, preserve_existing_edges=preserve_existing_edges)
 
-    def _restore(self, kind, records, *, commit, preserve_existing_edges=False):
+    def _restore(self, kind, records, *, commit_batch, preserve_existing_edges=False):
         from psycopg2.extras import Json
 
         columns = {"nodes": NODE_FIELDS, "archives": ARCHIVE_FIELDS, "relations": EDGE_FIELDS}[kind]
@@ -308,8 +310,8 @@ class SQLStorage:
                     else:
                         cur.execute(f"{insert} VALUES ({parameters})", values)
                     n += 1
-                    if n % 256 == 0:
-                        commit()
+                    if commit_batch is not None and n % 256 == 0:
+                        commit_batch()
                 if kind == "relations":
                     # The final insert may have committed and reset the tenant setting.
                     account = identity(source)[0]

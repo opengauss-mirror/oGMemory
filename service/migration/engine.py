@@ -128,6 +128,18 @@ class Inventory:
     def storage_paths(self):
         yield from self.db.execute("SELECT path,kind,key FROM locations")
 
+    def find(self, kind, key):
+        row = self.db.execute(
+            "SELECT body FROM records WHERE kind=? AND key=?", (kind, key)
+        ).fetchone()
+        return json.loads(row[0]) if row else None
+
+    def find_node(self, uri):
+        return self.find("nodes", record_key("nodes", {"uri": uri}))
+
+    def has_records(self):
+        return self.db.execute("SELECT 1 FROM records LIMIT 1").fetchone() is not None
+
     def storage_identity(self, path):
         return self.db.execute("SELECT kind,key FROM locations WHERE path=?", (path,)).fetchone()
 
@@ -421,7 +433,7 @@ class MigrationService:
         The instance controller supplies bound backup adapters and lifecycle
         callbacks.
         """
-        from service.migration.merge import MergePlan, PolicyConflictResolver, lookup
+        from service.migration.merge import MergePlan, PolicyConflictResolver
         from service.migration.rebuild import (
             records_for_node,
             validate_lexical_records,
@@ -502,7 +514,7 @@ class MigrationService:
                 # Delete only obsolete levels of changed nodes. Unchanged vectors
                 # retain their actual values; newly imported vectors use target models.
                 for record in plan.changes('nodes'):
-                    old = lookup(target, 'nodes', record_key('nodes', record))
+                    old = target.find_node(record['uri'])
                     if old and indexes.vector is not None:
                         new_ids = {item.id for item in records_for_node(record)}
                         obsolete = [item.id for item in records_for_node(old) if item.id not in new_ids]

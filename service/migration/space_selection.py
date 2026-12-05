@@ -27,7 +27,7 @@ def select_spaces(manifest, spaces, cfg, adapter, existing, vector):
             elif source['schema_sha256'] != target['schema_sha256']:
                 reason = 'shared_schema_differs'
         if reason is None:
-            if (existing.db.execute('SELECT 1 FROM records LIMIT 1').fetchone()
+            if (existing.has_records()
                     or next(catalog.records(), None) is not None or (vector is not None and vector.count())):
                 reason = 'target_business_not_empty'
             else:

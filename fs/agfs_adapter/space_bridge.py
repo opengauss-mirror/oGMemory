@@ -9,6 +9,7 @@ import threading
 import uuid
 from concurrent.futures import ThreadPoolExecutor, wait
 from dataclasses import replace
+from functools import partial
 from urllib.parse import quote, urlsplit
 
 from psycopg2.extras import Json
@@ -32,6 +33,54 @@ def _content_directory(mount_prefix, uri):
     node_key = hashlib.sha256(uri.encode("utf-8")).hexdigest()
     return (f"{mount_prefix}/accounts/{quote(account, safe='')}/"
             f"{SHARED_CONTENT_DIRECTORY}/{node_key}")
+
+def _body_missing(exc):
+    message = str(exc).lower()
+    return "not found" in message or "no such file" in message
+
+
+def _remove_body(client, path, *, recursive=False):
+    try:
+        client.rm(path, recursive=recursive)
+    except AGFSClientError as exc:
+        if not _body_missing(exc):
+            raise
+
+
+def stage_shared_body(agfs, uri, content, abstract, overview, metadata, *, register_stage=None):
+    """Publish immutable AGFS content and return its SQL pointer and optional GC ID."""
+    package = {key: value for key, value in (metadata or {}).items()
+               if key in {"package_skill_md", "package_files", "fields"}}
+    payload = json.dumps({"uri": uri, "content": content, "abstract": abstract,
+                          "overview": overview, "metadata": package},
+                         ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    digest = hashlib.sha256(payload).hexdigest()
+    directory = _content_directory(agfs._mount_prefix, uri)
+    path = f"{directory}/{digest}.json"
+    stage_id = hashlib.sha256(f"agfs-stage:{path}".encode()).hexdigest()[:32] if register_stage else None
+    client = agfs._client
+    try:
+        existing = client.read(path)
+    except AGFSClientError as exc:
+        if not _body_missing(exc):
+            raise
+        if register_stage is not None:
+            register_stage(stage_id, digest)
+        temporary = f"{path}.{stage_id or uuid.uuid4().hex}.tmp"
+        agfs._mkdir_p(directory)
+        client.write(temporary, payload)
+        try:
+            client.mv(temporary, path)
+        except AGFSClientError:
+            existing = client.read(path)
+            if hashlib.sha256(existing).hexdigest() != digest:
+                raise NodeBrokenError(uri)
+            _remove_body(client, temporary)
+    else:
+        if hashlib.sha256(existing).hexdigest() != digest:
+            raise NodeBrokenError(uri)
+    return {"agfs_content": {"uri": uri, "path": path, "sha256": digest, "bytes": len(payload)}}, stage_id
+
 
 def load_shared_row(row, mount_prefix, read):
     uri = row["uri"]
@@ -99,44 +148,18 @@ class AGFSSpaceBridge(SQLContextFS):
 
     def store_shared(self, uri, content, abstract="", overview="", metadata=None, *, cur=None):
         """Stage a complete body before its SQL pointer becomes visible."""
-        package = {key: value for key, value in (metadata or {}).items()
-                   if key in {"package_skill_md", "package_files", "fields"}}
-        payload = json.dumps({"uri": uri, "content": content, "abstract": abstract,
-                              "overview": overview, "metadata": package},
-                             ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
-        digest = hashlib.sha256(payload).hexdigest()
-        directory = self._content_directory(uri)
-        path = f"{directory}/{digest}.json"
-        pointer = {"uri": uri, "path": path, "sha256": digest, "bytes": len(payload)}
-        stage_id = None
+        register_stage = None
         if cur is not None:
             account = urlsplit(uri).netloc
             self._acquire_resource_mutation_lock(cur, account, uri)
-            stage_id = hashlib.sha256(f"agfs-stage:{path}".encode()).hexdigest()[:32]
-        temporary = f"{path}.{stage_id or uuid.uuid4().hex}.tmp"
-        try:
-            existing = self._agfs._client.read(path)
-        except AGFSClientError as exc:
-            if not self._missing(exc):
-                raise
-            if stage_id:
-                self._record_stage(account, uri, stage_id, digest)
-            self._agfs._mkdir_p(directory)
-            self._agfs._client.write(temporary, payload)
-            try:
-                self._agfs._client.mv(temporary, path)
-            except AGFSClientError:
-                existing = self._agfs._client.read(path)
-                if hashlib.sha256(existing).hexdigest() != digest:
-                    raise NodeBrokenError(uri)
-                self._remove_content(temporary)
-        else:
-            if hashlib.sha256(existing).hexdigest() != digest:
-                raise NodeBrokenError(uri)
-        if stage_id:
+            register_stage = partial(self._record_stage, account, uri)
+        pointer, stage_id = stage_shared_body(
+            self._agfs, uri, content, abstract, overview, metadata, register_stage=register_stage,
+        )
+        if stage_id is not None:
             cur.execute("DELETE FROM outbox_events WHERE event_id=%s AND account_id=%s AND event_type='RECLAIM_AGFS_STAGE'",
                         (stage_id, account))
-        return {"agfs_content": pointer}
+        return pointer
 
     def _record_stage(self, account, uri, stage_id, digest):
         """Commit the reclaim record before staging the body."""
@@ -149,11 +172,6 @@ class AGFSSpaceBridge(SQLContextFS):
                     (stage_id, uri, account, Json({"sha256": digest}), stage_id))
         finally:
             self._stage_pool.return_connection(conn)
-
-    @staticmethod
-    def _missing(exc):
-        message = str(exc).lower()
-        return "not found" in message or "no such file" in message
 
     def _load_row(self, row):
         return load_shared_row(row, self._agfs._mount_prefix, self._agfs._read_blob)
@@ -218,11 +236,7 @@ class AGFSSpaceBridge(SQLContextFS):
         self._remove_content(self._content_directory(uri), recursive=True)
 
     def _remove_content(self, path, *, recursive=False):
-        try:
-            self._agfs._client.rm(path, recursive=recursive)
-        except AGFSClientError as exc:
-            if not self._missing(exc):
-                raise
+        _remove_body(self._agfs._client, path, recursive=recursive)
 
     def reclaim_deleted_content(self, cur, account_id, limit):
         cur.execute("""SELECT event_id,event_type,uri,payload FROM outbox_events

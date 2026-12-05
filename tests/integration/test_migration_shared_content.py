@@ -145,6 +145,10 @@ def test_shared_catalog_preserves_produced_content_and_evidence(tmp_path, backen
     with shared_deployment(tmp_path, backend, authority, monkeypatch, second_space=second_space) as deployment:
         services, configs, ctx, uri, completed = deployment
         repo = services[0].get_space_repository()
+        if workflow == 'adapter':
+            rule = repo.list_rules(ctx, 'team', 'preferences')['items'][0]
+            repo.save_rule(ctx, 'team', 'preferences', {'name': 'Updated preferences', 'spec': rule['spec']},
+                           expected_rev=1)
         if workflow == 'online' and authority == 'same':
             if backend == 'sql':
                 # A pre-epoch installation can still have visible historical evidence.
@@ -372,9 +376,17 @@ def test_shared_catalog_preserves_produced_content_and_evidence(tmp_path, backen
             actual = list(target_catalog.records())
             for table in COLUMNS:
                 expected = list(reader(table))
+                restored = [record['row'] for record in actual if record['table'] == table]
+                if table == 'space_rules':
+                    assert [(row['rule_rev'], row['state']) for row in restored] == [(2, 'PAUSED')]
+                elif table == 'space_rule_revisions':
+                    assert sorted((row['rule_rev'], row['state']) for row in restored) == [(1, 'ACTIVE'), (2, 'PAUSED')]
                 if table in {'space_rules', 'space_rule_revisions'}:
-                    expected = [{**row, 'state': 'PAUSED'} if row['state'] == 'ACTIVE' else row for row in expected]
-                assert [record['row'] for record in actual if record['table'] == table] == expected
+                    assert [{k: v for k, v in row.items() if k != 'state'} for row in restored] == [
+                        {k: v for k, v in row.items() if k != 'state'} for row in expected
+                    ]
+                else:
+                    assert restored == expected
             # This is the normal service content reader, not a SQL text query.
             service = create_service(configs[1])
             services.append(service)

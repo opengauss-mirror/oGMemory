@@ -45,7 +45,7 @@ class SharedStorage(SQLStorage):
     snapshot_events = (*SQLStorage.snapshot_events, 'DELETE_CONTEXT')
 
     def __init__(self, cfg, *, agfs_write_scope=None):
-        self.bridge = self.pool = self.files = None
+        self.body_fs = self.files = None
         self.agfs_write_scope = agfs_write_scope or nullcontext
         super().__init__(cfg)
         self.backend = cfg.storage_backend
@@ -77,7 +77,7 @@ class SharedStorage(SQLStorage):
             enabled = row is not None and row[0] == 'O'
             if enabled:
                 cur.execute('ALTER TABLE context_nodes DISABLE TRIGGER ogmemory_space_source_revision')
-            yield lambda: None
+            yield None
             if enabled:
                 cur.execute('ALTER TABLE context_nodes ENABLE TRIGGER ogmemory_space_source_revision')
 
@@ -106,21 +106,21 @@ class SharedStorage(SQLStorage):
             if self.files is None or is_purged_shared_node(record):
                 yield record
             else:
-                if self.bridge is None:
-                    from fs.agfs_adapter.space_bridge import AGFSSpaceBridge
-                    from fs.sql_adapter.pool import SharedConnectionPool
-                    self.pool = SharedConnectionPool(self.cfg.sql_connection_string, pool_size=1, dialect=self.dialect)
-                    self.bridge = AGFSSpaceBridge(self.pool, SharedBodyClient(self.files, self.agfs_write_scope), self.prefix)
-                pointer = self.bridge.store_shared(record['uri'], record['content'],
-                                                   record['abstract'], record['overview'], record['metadata'])
+                from fs.agfs_adapter.agfs_context_fs import AGFSContextFS
+                from fs.agfs_adapter.space_bridge import stage_shared_body
+
+                if self.body_fs is None:
+                    self.body_fs = AGFSContextFS(SharedBodyClient(self.files, self.agfs_write_scope), self.prefix)
+                pointer, _ = stage_shared_body(self.body_fs, record['uri'], record['content'],
+                                               record['abstract'], record['overview'], record['metadata'])
                 yield {**record, 'metadata': {**record['metadata'], **pointer}}
 
     def restore(self, kind, records):
         if kind in {'nodes', 'space_nodes'}:
             if kind == 'space_nodes':
                 records = (portable_space_node(record) for record in records)
-            with self.node_transaction() as commit:
-                self._restore('nodes', self._stage(records), commit=commit)
+            with self.node_transaction() as commit_batch:
+                self._restore('nodes', self._stage(records), commit_batch=commit_batch)
         else:
             super().restore(kind, records)
 
@@ -182,10 +182,6 @@ class SharedStorage(SQLStorage):
         return self.files._mkdir(path)
 
     def close(self):
-        if self.bridge is not None:
-            self.bridge.close()
-        if self.pool is not None:
-            self.pool.close_all()
         if self.files is not None:
             self.files.close()
         super().close()

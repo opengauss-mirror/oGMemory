@@ -84,12 +84,10 @@ def test_shared_node_uri_is_bound_to_its_account_and_space(tmp_path):
 
 def test_unconfirmed_shared_body_move_stays_pending_after_readback_not_found(tmp_path):
     from unittest.mock import Mock
-    from fs.agfs_adapter.agfs_context_fs import AGFSContextFS
     from fs.agfs_adapter.client import confirmed_rejection
-    from fs.agfs_adapter.space_bridge import AGFSSpaceBridge
     from pyagfs.exceptions import AGFSClientError
     from service.migration.executor import ExecutorStore
-    from service.migration.shared_storage import SharedBodyClient
+    from service.migration.shared_storage import SharedStorage
 
     gate = ExecutorStore(tmp_path / 'gate.db', 'target')
     gate.enter('task', mode='import')
@@ -98,11 +96,15 @@ def test_unconfirmed_shared_body_move_stays_pending_after_readback_not_found(tmp
     files = Mock()
     files.client.mv.side_effect = AGFSClientError('response lost')
     files._read.side_effect = AGFSClientError('not found')
-    client = SharedBodyClient(files, lambda: gate.mutation('task', component='agfs-body', settled=confirmed_rejection))
-    bridge = AGFSSpaceBridge.__new__(AGFSSpaceBridge)
-    bridge._agfs = AGFSContextFS(client, '/local')
+    storage = SharedStorage.__new__(SharedStorage)
+    storage.files = files
+    storage.body_fs = None
+    storage.prefix = '/local'
+    storage.agfs_write_scope = lambda: gate.mutation('task', component='agfs-body', settled=confirmed_rejection)
+    record = {'uri': 'ctx://acme/users/alice/memories/preferences/editor', 'content': 'body',
+              'abstract': '', 'overview': '', 'owner_space': 'user:alice', 'metadata': {}}
     with pytest.raises(AGFSClientError, match='not found'):
-        bridge.store_shared('ctx://acme/users/alice/memories/preferences/editor', 'body')
+        list(storage._stage([record]))
     assert files.client.mv.call_count == 1 and files._read.call_count == 2
     with pytest.raises(TimeoutError):
         gate.wait_drained('task', 0)
