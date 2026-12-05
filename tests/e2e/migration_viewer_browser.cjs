@@ -72,6 +72,8 @@ test('selected task owns its feedback, confirmation, path and download', async t
   await page.locator('#task-error').filter({hasText:'重新选择文件'}).waitFor();
   assert.equal(await page.locator('#download').isVisible(), false);
   assert.equal(await page.locator('#copy-path').isVisible(), false);
+  assert.match(await page.locator('#upload').innerText(), /请选择其他迁移包/);
+  assert.equal(await page.locator('#import').isDisabled(), true);
 });
 
 test('bad upload offers a new file and keeps diagnostic details', async t => {

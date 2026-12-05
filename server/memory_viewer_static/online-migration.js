@@ -281,7 +281,6 @@ async function refresh({resume = true, showLatest = true, key, recheckGate = tru
       if (activeJob || requestBusy || uncertain || pendingSubmission?.kind === 'import') { fail(new Error('请先等待当前任务结束，或刷新任务状态。')); return; }
       const selection = ++historySelection, generation = pollGeneration;
       const selected = () => selection === historySelection && generation === pollGeneration;
-      if (entry.kind === 'preflight') { clearPlan(); controls(); }
       let job;
       try { job = await api('jobs/' + entry.id, {}, selected); } catch (error) {
         if (selected()) fail(error);
@@ -330,9 +329,22 @@ el('download-frame').onload = () => {
   }
 };
 function handlePollError(error) { uncertain = true; controls(); fail(new Error(`${error.message}。任务状态尚未确认，请刷新任务状态，勿重复提交。`)); }
-function presentJob(job, {selectPreflight}) {
+function presentJob(job, {selectPreflight, submittedArtifact}) {
   observeImport(job);
   showJob(job);
+  if (selectPreflight && job.kind === 'preflight' && job.status === 'failed') {
+    const retained = job.artifact_id || submittedArtifact;
+    clearPreflight();
+    if (job.error_action === 'replace_archive' || !retained) {
+      clearPlan(); el('file').value = '';
+      el('upload').textContent = '请选择其他迁移包后重新预检。';
+    } else {
+      if (artifactId !== retained) { el('file').value = ''; archiveName = ''; }
+      artifactId = retained; archiveName = job.archive_name || archiveName;
+      el('upload').textContent = `预检失败，迁移包 ${artifactId} 已保留。请查看原因后再操作。`;
+    }
+    controls();
+  }
   if (job.status !== 'succeeded') return;
   if (job.kind === 'preflight' && selectPreflight) applyPlan(job);
   else if (job.kind === 'import') el('phase').textContent = '导入与校验完成';
@@ -340,25 +352,13 @@ function presentJob(job, {selectPreflight}) {
 function finishJob(job) {
   const submittedHere = job.id === (pendingSubmission?.job_id || pendingSubmission?.request_id);
   if (submittedHere) ++historySelection;
-  presentJob(job, {selectPreflight:submittedHere});
+  presentJob(job, {selectPreflight:submittedHere, submittedArtifact:pendingSubmission?.artifact_id});
   if (submittedHere) {
     if (job.kind === 'import') {
       clearPlan();
       if (job.status === 'succeeded') el('upload').textContent = '本次导入已完成。';
     }
-    if (job.status === 'failed') {
-      preflightId = null;
-      if (job.kind === 'preflight') {
-        artifactId = pendingSubmission.artifact_id;
-        clearPreflight();
-        if (job.error_action === 'replace_archive') {
-          clearPlan(); el('file').value = '';
-          el('upload').textContent = '请选择其他迁移包后重新预检。';
-        } else {
-          el('upload').textContent = `预检失败，迁移包 ${artifactId} 已保留。请查看原因后再操作。`;
-        }
-      }
-    }
+    if (job.status === 'failed') preflightId = null;
     pendingSubmission = null;
     sessionStorage.removeItem('ogmemory-migration-pending');
   }
