@@ -528,6 +528,8 @@ def test_deleted_evidence_survives_as_invisible_history(tmp_path, backend, state
         repo.delete_rule(ctx, 'team', 'preferences', expected_rev=1)
         assert repo.maintain_due_items(ctx.account_id) == 1
         if state == 'PURGED':
+            # Logical purge has committed while the physical reclaim queue is deferred.
+            monkeypatch.setattr(repo.content_store, 'reclaim_deleted_content', lambda *args: None)
             with repo.transaction(ctx.account_id) as cur:
                 cur.execute("UPDATE space_items SET purge_after=NOW() WHERE account_id=%s", (ctx.account_id,))
             assert repo.maintain_due_items(ctx.account_id) == 1

@@ -7,6 +7,7 @@ from fs.agfs_adapter.client import confirmed_rejection
 from fs.sql_adapter.pool import sql_write_settled
 from providers.vector_index.factory import canonical_vector_name
 from service.migration.bundle import backup_components, configuration_binding
+from service.migration.confirmation import PreflightConfirmation
 from service.migration.description import validate_instance_features
 from service.migration.engine import MigrationService
 from service.migration.maintenance import MaintenanceError
@@ -150,11 +151,12 @@ class InstanceMigration:
                                       asset_root=self.asset_root)
             yield engine, recovery_factory
 
-    def merge(self, source, *, task, progress=lambda **kw: None, expected_sha256=None, shared_selection=None):
+    def merge(self, source, *, task, progress=lambda **kw: None, confirmation=None, **preflight_fields):
+        confirmation = PreflightConfirmation.resolve(confirmation, preflight_fields)
         with self._execution(task) as (engine, factory):
             return engine.merge(source, task=task, recovery_factory=factory,
                                 llm=self.service.get_llm(), progress=progress,
-                                expected_sha256=expected_sha256, timeout=self.timeout, shared_selection=shared_selection)
+                                confirmation=confirmation, timeout=self.timeout)
 
     def recover(self, *, task, progress=lambda **kw: None):
         validate_instance_features(self.cfg)

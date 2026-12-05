@@ -12,10 +12,10 @@ from datetime import UTC, datetime
 from psycopg2.extras import Json, execute_values
 
 from core.models import ContextNode, IndexRecord
-from index.index_record_builder import build_index_records
+from index.index_record_builder import build_index_records, set_shared_projection
 from server.space_locks import lock_space_account
 from server.space_privacy import redact_item
-from server.space_rules import digest as fingerprint
+from server.space_rules import digest as fingerprint, source_grantor_predicate
 
 
 def maintenance_state(item, now):
@@ -156,7 +156,7 @@ class SpaceJobRepository:
     def _job_sources(self, cur, job, max_sources=100, lock=False, uris=None, after="", unprocessed=False):
         spec = job["snapshot"]["rule"]["spec"]
         subjects = spec.get("source_subjects")
-        cur.execute("""SELECT b.binding_id,b.grant_rev,n.uri,n.version AS content_rev,n.content,
+        cur.execute(f"""SELECT b.binding_id,b.grant_rev,n.uri,n.version AS content_rev,n.content,
                 n.abstract,n.metadata,n.owner_space,n.category
             FROM space_source_bindings b JOIN space_members m USING(account_id,space_id,principal)
             JOIN context_nodes n ON n.account_id=b.account_id AND n.owner_space=b.principal
@@ -167,8 +167,7 @@ class SpaceJobRepository:
             WHERE b.account_id=%s AND b.space_id=%s AND b.state='ACTIVE'
               AND (%s IS NULL OR b.principal=ANY(%s)) AND n.category=ANY(%s) AND b.memory_types ? n.category
               AND n.status='ACTIVE' AND ((u.status='active') OR (a.status='active' AND au.status='active'))
-              AND grantor.status='active' AND (grantor.role='admin' OR b.principal='user:'||grantor.user_id
-                   OR a.owner_user_id=grantor.user_id)
+              AND grantor.status='active' AND {source_grantor_predicate('b.principal', 'a.owner_user_id')}
               AND (%s IS NULL OR n.uri=ANY(%s)) AND n.uri>%s
               AND (%s=FALSE OR NOT EXISTS (
                   SELECT 1 FROM space_item_sources x JOIN space_items i USING(account_id,space_id,item_id)
@@ -194,7 +193,7 @@ class SpaceJobRepository:
                         (account, space, job["rule_id"]))
             after = cur.fetchone()["source_after"]
             # Stale provenance is repaired in bounded target batches before advancing the source scan.
-            cur.execute("""SELECT DISTINCT i.item_id FROM space_items i
+            cur.execute(f"""SELECT DISTINCT i.item_id FROM space_items i
                 JOIN space_item_sources x USING(account_id,space_id,item_id)
                 LEFT JOIN space_source_bindings b ON b.account_id=x.account_id AND b.space_id=x.space_id AND b.binding_id=x.binding_id
                 LEFT JOIN space_members m ON m.account_id=b.account_id AND m.space_id=b.space_id AND m.principal=b.principal
@@ -207,7 +206,7 @@ class SpaceJobRepository:
                   AND (COALESCE(i.checked_rule_rev,i.rule_rev)<>%s OR b.state<>'ACTIVE' OR b.grant_rev<>x.grant_rev OR m.principal IS NULL
                        OR (u.status IS DISTINCT FROM 'active' AND (a.status IS DISTINCT FROM 'active' OR au.status IS DISTINCT FROM 'active'))
                        OR grantor.status IS DISTINCT FROM 'active'
-                       OR (grantor.role='admin' OR b.principal='user:'||grantor.user_id OR a.owner_user_id=grantor.user_id) IS NOT TRUE
+                       OR {source_grantor_predicate('b.principal', 'a.owner_user_id')} IS NOT TRUE
                        OR n.uri IS NULL OR n.status<>'ACTIVE' OR n.version<>x.source_content_rev
                        OR COALESCE(n.metadata->>'shared_source_epoch','')<>x.source_epoch)
                 ORDER BY i.item_id LIMIT 100""", (account, space, job["rule_id"], job["rule_rev"]))
@@ -445,8 +444,7 @@ class SpaceJobRepository:
         self._replace_contributions(cur, account, space, item_id, evidence)
         self._set_output_acl(cur, account, space, [item_id], acl_mode, readers, acl_origin)
         self._supersede_item(cur, previous, item_id, job["job_id"])
-        filters = {"account_id": account, "owner_space": f"space:{space}", "space_key": space,
-                   "authorization_resource_id": uri, "content_rev": 1, "state": "ACTIVE",
+        filters = {"account_id": account, "owner_space": f"space:{space}",
                    "context_type": 'MEMORY', "category": 'experience'}
         node = ContextNode(uri, filters["context_type"], 'experience', 2,
                            f"space:{space}", plan["abstract"], plan["content"][:2000],
@@ -454,7 +452,7 @@ class SpaceJobRepository:
         records = []
         for record in build_index_records(node):
             record.filters.update(filters)
-            record.metadata["content_rev"] = 1
+            set_shared_projection(record, space, uri, "ACTIVE", 1)
             records.append(asdict(record))
         self._space_event(cur, account, uri, "UPSERT_CONTEXT", {"records": records, "content_rev": 1}, projection_event_id)
         self._system_audit(cur, account, space, job["job_id"], item_id, "GENERATE")

@@ -15,6 +15,7 @@ from index.index_record_builder import (
     build_agfs_lexical_records,
     build_directory_index_records,
     build_index_records,
+    set_shared_projection,
 )
 from service.migration.maintenance import ResourceClosePending
 from service.migration.package import PackageError
@@ -73,9 +74,7 @@ def records_for_node(r, *, leaf_builder=build_index_records):
     records = leaf_builder(node)
     if node.owner_space.startswith('space:'):
         for record in records:
-            record.filters.update(space_key=node.owner_space.removeprefix('space:'),
-                                  authorization_resource_id=node.uri, content_rev=r['version'], state=r['status'])
-            record.metadata['content_rev'] = r['version']
+            set_shared_projection(record, node.owner_space.removeprefix('space:'), node.uri, r['status'], r['version'])
     return records
 
 

@@ -32,7 +32,7 @@ def test_whole_space_selection(case, reason, monkeypatch):
     monkeypatch.setattr('service.migration.space_selection.SpaceCatalog', lambda adapter: catalog)
     spaces = Mock()
     spaces.count.return_value = 2
-    spaces.db.execute.return_value.fetchone.return_value = (3,)
+    spaces.node_count.return_value = 3
     spaces.target_identity_error.return_value = 'target_identity_missing' if case == 'identity' else None
     existing = Mock()
     existing.db.execute.return_value.fetchone.return_value = (1,) if case == 'business' else None
@@ -53,7 +53,7 @@ def test_selection_changes_require_confirmation_in_both_directions(current, conf
 
 
 def test_preflight_confirmation_replays_legacy_receipts_and_binds_new_selections():
-    from service.migration.jobs import PreflightConfirmation
+    from service.migration.confirmation import PreflightConfirmation
 
     preview = {'created_at': 10, 'result': {'archive_sha256': 'digest'}}
     ordinary = PreflightConfirmation.from_preview(preview)

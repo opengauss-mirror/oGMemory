@@ -2,6 +2,7 @@
 import json
 import sqlite3
 
+from server.space_rules import source_grantor_predicate
 from service.migration.package import PackageError
 from service.migration.records import identity, normalize_node, validate_record
 from service.migration.space_catalog import COLUMNS, normalize, record_key
@@ -65,15 +66,22 @@ class SpaceInventory:
         else:
             raise PackageError('unsupported shared-space dataset')
 
-    def _find(self, table, row):
+    def find(self, table, row):
         value = self.db.execute('SELECT body FROM catalog WHERE kind=? AND key=?',
                                 (table, record_key(table, row))).fetchone()
+        return json.loads(value[0]) if value else None
+
+    def _find(self, table, row):
+        value = self.find(table, row)
         if value is None:
             raise PackageError('missing shared-space dependency: ' + table)
-        return json.loads(value[0])
+        return value
 
-    def count(self):
-        return self.db.execute("SELECT count(*) FROM catalog WHERE kind='spaces'").fetchone()[0]
+    def node_count(self):
+        return self.db.execute("SELECT count(*) FROM nodes").fetchone()[0]
+
+    def count(self, table="spaces"):
+        return self.db.execute("SELECT count(*) FROM catalog WHERE kind=?", (table,)).fetchone()[0]
 
     def validate_dependencies(self, ordinary):
         """Check tenant-bound references; identities on the target are separate."""
@@ -152,12 +160,11 @@ class SpaceInventory:
                         if cur.fetchone() is None:
                             return 'target_identity_missing'
                     if table == 'space_source_bindings' and row['deleted_at'] is None and row['state'] == 'ACTIVE':
-                        cur.execute("SELECT 1 FROM cp_users grantor WHERE grantor.account_id=%s "
-                                    "AND grantor.user_id=%s AND (grantor.role='admin' "
-                                    "OR %s='user:'||grantor.user_id OR EXISTS(SELECT 1 FROM cp_agents a "
-                                    "WHERE a.account_id=grantor.account_id AND 'agent:'||a.agent_id=%s "
-                                    "AND a.owner_user_id=grantor.user_id))",
-                                    (account, row['authorized_by'], row['principal'], row['principal']))
+                        cur.execute("SELECT 1 FROM cp_users grantor LEFT JOIN cp_agents a "
+                                    "ON a.account_id=grantor.account_id AND %s='agent:'||a.agent_id "
+                                    "AND a.status='active' WHERE grantor.account_id=%s AND grantor.status='active' "
+                                    f"AND grantor.user_id=%s AND {source_grantor_predicate('%s', 'a.owner_user_id')}",
+                                    (row['principal'], account, row['authorized_by'], row['principal']))
                         if cur.fetchone() is None:
                             return 'target_source_authority_changed'
         return None

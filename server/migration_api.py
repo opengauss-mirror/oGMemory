@@ -15,7 +15,8 @@ from werkzeug.wsgi import get_input_stream
 
 from server.auth import AuthenticationError, AuthService, matches_root_key
 from service.migration.instance import InstanceMigration
-from service.migration.jobs import MAX_UPLOAD_BYTES, InstanceJobs, PreflightConfirmation
+from service.migration.confirmation import PreflightConfirmation
+from service.migration.jobs import MAX_UPLOAD_BYTES, InstanceJobs
 from service.migration.maintenance import MaintenanceError
 from service.migration.package import PackageError
 

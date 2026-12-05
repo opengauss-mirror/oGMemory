@@ -4,8 +4,8 @@ import os
 import threading
 import time
 import uuid
-from dataclasses import dataclass
 
+from service.migration.confirmation import PreflightConfirmation
 from service.migration.durability import sync_directory_and_parent
 from service.migration.executor import job_binding, target_job_result
 from service.migration.maintenance import MaintenanceError
@@ -14,36 +14,6 @@ from service.migration.package import PackageError
 logger = logging.getLogger(__name__)
 
 MAX_UPLOAD_BYTES = 10 * 1024**3
-
-
-@dataclass(frozen=True)
-class PreflightConfirmation:
-    expected_sha256: str | None = None
-    shared_selection: dict | None = None
-    preflight_created_at: float | None = None
-
-    @classmethod
-    def from_preview(cls, preview):
-        result = preview.get('result') or {}
-        if not result.get('archive_sha256'):
-            raise PackageError('请重新预检以确认迁移包摘要。')
-        return cls(result['archive_sha256'], result.get('shared_spaces'), preview['created_at'])
-
-    @classmethod
-    def from_job(cls, job):
-        return cls(job.get('expected_sha256'), job.get('shared_selection'))
-
-    def fields(self):
-        fields = {'expected_sha256': self.expected_sha256}
-        if self.shared_selection is not None:
-            fields['shared_selection'] = self.shared_selection
-        return fields
-
-    def check_replay(self, previous):
-        if self.expected_sha256 is not None and previous.expected_sha256 not in (None, self.expected_sha256):
-            raise PackageError('request identity is already bound to another preflight digest')
-        if previous.shared_selection != self.shared_selection:
-            raise PackageError('request identity is already bound to another shared-space selection')
 
 
 class InstanceJobs:
@@ -106,10 +76,7 @@ class InstanceJobs:
 
     def submit(self, kind, *, identity, artifact=None, recover_task=None, confirmation=None,
                authorize=lambda: None, **preflight_fields):
-        if confirmation is None:
-            confirmation = PreflightConfirmation(**preflight_fields)
-        elif preflight_fields:
-            raise TypeError('pass either confirmation or individual preflight fields')
+        confirmation = PreflightConfirmation.resolve(confirmation, preflight_fields)
         identity = str(uuid.UUID(identity))
         if kind not in {'export', 'preflight', 'import', 'recover'}:
             raise PackageError('unknown migration operation')
@@ -173,7 +140,7 @@ class InstanceJobs:
                 result = {**self.migration.preview(source), 'artifact_id': job['artifact_id']}
             elif kind == 'import':
                 result = self.migration.merge(source, task=task, progress=progress,
-                                              **PreflightConfirmation.from_job(job).fields())
+                                              confirmation=PreflightConfirmation.from_job(job))
             else:
                 result = self.migration.recover(task=job['recover_task'], progress=progress)
             if kind in {'import', 'recover'}:

@@ -5,7 +5,7 @@ from service.migration.space_catalog import SpaceCatalog
 
 def select_spaces(manifest, spaces, cfg, adapter, existing, vector):
     count = spaces.count()
-    nodes = spaces.db.execute('SELECT count(*) FROM nodes').fetchone()[0]
+    nodes = spaces.node_count()
     report = {'spaces': count, 'nodes': nodes, 'action': 'none', 'reason': None}
     if not count:
         return report

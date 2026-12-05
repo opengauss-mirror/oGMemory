@@ -24,6 +24,7 @@ from server.space_rules import (
     digest,
     identifier,
     principal,
+    source_grantor_predicate,
     validate_acl,
     validate_rule,
 )
@@ -690,7 +691,7 @@ WHERE i.account_id=%(account)s AND i.item_id>%(after)s AND n.owner_space LIKE 's
       AND (b.binding_id IS NULL OR b.deleted_at IS NOT NULL OR b.state<>'ACTIVE' OR b.grant_rev<>x.grant_rev
            OR sm.principal IS NULL OR (su.user_id IS NULL AND sa.agent_id IS NULL)
            OR grantor.user_id IS NULL OR (sa.agent_id IS NOT NULL AND agent_owner.user_id IS NULL)
-           OR (grantor.role='admin' OR b.principal='user:'||grantor.user_id OR sa.owner_user_id=grantor.user_id) IS NOT TRUE
+           OR {source_grantor_predicate('b.principal', 'sa.owner_user_id')} IS NOT TRUE
            OR source.uri IS NULL OR source.status<>'ACTIVE' OR source.version<>x.source_content_rev
            OR COALESCE(source.metadata->>'shared_source_epoch','')<>x.source_epoch))
 ORDER BY i.item_id LIMIT %(limit)s

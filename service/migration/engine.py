@@ -13,6 +13,7 @@ from urllib.parse import unquote, urlsplit
 
 from cli import __version__
 from service.migration.assets import Assets
+from service.migration.confirmation import PreflightConfirmation
 from service.migration.description import (
     compatibility,
     describe,
@@ -403,8 +404,8 @@ class MigrationService:
             discard_shared(incoming)
         return selection
 
-    def merge(self, source, *, task, recovery_factory, llm, progress=lambda **kw: None, shared_selection=None,
-              expected_sha256=None, timeout=30):
+    def merge(self, source, *, task, recovery_factory, llm, progress=lambda **kw: None, confirmation=None,
+              timeout=30, **preflight_fields):
         """Merge into a backed-up, exclusively admitted target instance.
 
         The instance controller supplies bound backup adapters and lifecycle
@@ -419,8 +420,9 @@ class MigrationService:
             validate_vector_target,
         )
 
+        confirmation = PreflightConfirmation.resolve(confirmation, preflight_fields)
         with (
-            self._validated_input(source, expected_sha256=expected_sha256) as (package, incoming, assets),
+            self._validated_input(source, expected_sha256=confirmation.expected_sha256) as (package, incoming, assets),
             ExitStack() as lifetime,
         ):
             request_identity = package_identity(package.manifest)
@@ -454,7 +456,7 @@ class MigrationService:
                 selection = self._select_spaces(package, incoming, adapter, target, indexes.vector)
                 if selection:
                     from service.migration.space_selection import confirm_selection
-                    confirm_selection(selection, shared_selection)
+                    confirm_selection(selection, confirmation.shared_selection)
                 assets.validate(package, incoming, check_declared=False)
                 adapter.validate_restore(incoming, target)
                 indexes.validate_existing()

@@ -13,6 +13,12 @@ def portable_space_node(record):
                                  if key not in runtime}}
 
 
+def _purged_tombstone(row):
+    return (row['owner_space'].startswith('space:') and row['status'] == 'ARCHIVED'
+            and row['metadata'].get('state') == 'PURGED' and 'agfs_content' not in row['metadata']
+            and all(row[key] == '' for key in ('content', 'abstract', 'overview')))
+
+
 class SharedBodyClient:
     """Settle each remote mutation before the bridge performs any readback."""
     def __init__(self, files, mutation):
@@ -77,31 +83,29 @@ class SharedStorage(SQLStorage):
             if enabled:
                 cur.execute('ALTER TABLE context_nodes ENABLE TRIGGER ogmemory_space_source_revision')
 
-    def _rows(self, table, columns, where=''):
-        if table == 'context_nodes' and tuple(columns) == NODE_FIELDS and not where:
-            where = "WHERE owner_space NOT LIKE 'space:%'"
-        for row in super()._rows(table, columns, where):
-            if table == 'context_nodes' and tuple(columns) == NODE_FIELDS:
-                if self.files is not None and not row['metadata'].get('agfs_purged'):
-                    from fs.agfs_adapter.space_bridge import load_shared_row
-                    load_shared_row(row, self.prefix, self.files._read)
-                row['metadata'] = {key: value for key, value in row['metadata'].items()
-                                   if key != 'agfs_content'}
+    def _node_rows(self, *, shared):
+        where = "WHERE owner_space LIKE 'space:%'" if shared else "WHERE owner_space NOT LIKE 'space:%'"
+        for row in self._rows('context_nodes', NODE_FIELDS, where):
+            if self.files is not None and not _purged_tombstone(row):
+                from fs.agfs_adapter.space_bridge import load_shared_row
+                load_shared_row(row, self.prefix, self.files._read)
+            row['metadata'] = {key: value for key, value in row['metadata'].items() if key != 'agfs_content'}
             yield row
+
+    def _ordinary_node_rows(self):
+        return self._node_rows(shared=False)
 
     def records(self, kind):
         if kind == 'space_nodes':
-            for row in self._rows('context_nodes', NODE_FIELDS, "WHERE owner_space LIKE 'space:%'"):
+            for row in self._node_rows(shared=True):
                 yield portable_space_node(normalize_node(row))
             self._finish_read()
-            return
-        for row in super().records(kind):
-            if kind != 'nodes' or not row['owner_space'].startswith('space:'):
-                yield row
+        else:
+            yield from super().records(kind)
 
     def _stage(self, records):
         for record in records:
-            if self.files is None or record['metadata'].get('agfs_purged'):
+            if self.files is None or _purged_tombstone(record):
                 yield record
             else:
                 if self.bridge is None:
@@ -152,12 +156,11 @@ class SharedStorage(SQLStorage):
         SpaceCatalog(self).restore(spaces, validate_identities=spaces.target_identity_error)
 
     def verify_space_catalog(self, expected_inventory):
-        import json
         import tempfile
         from pathlib import Path
 
         from service.migration.package import PackageError
-        from service.migration.space_catalog import COLUMNS, SpaceCatalog, record_key
+        from service.migration.space_catalog import COLUMNS, SpaceCatalog
         from service.migration.space_inventory import SpaceInventory
 
         with tempfile.TemporaryDirectory() as root:
@@ -167,11 +170,9 @@ class SharedStorage(SQLStorage):
                     expected_count = 0
                     for expected in expected_inventory.restored_rows(table):
                         expected_count += 1
-                        found = actual.db.execute('SELECT body FROM catalog WHERE kind=? AND key=?',
-                                                  (table, record_key(table, expected))).fetchone()
-                        if found is None or json.loads(found[0]) != expected:
+                        if actual.find(table, expected) != expected:
                             raise PackageError('restored shared-space catalog differs from package')
-                    if actual.db.execute('SELECT count(*) FROM catalog WHERE kind=?', (table,)).fetchone()[0] != expected_count:
+                    if actual.count(table) != expected_count:
                         raise PackageError('restored shared-space catalog count differs from package')
             finally:
                 actual.close()

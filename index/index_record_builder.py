@@ -25,6 +25,12 @@ _URI_ACCOUNT_PATTERN: Final[re.Pattern[str]] = re.compile(
 _REQUIRED_FILTER_KEYS: Final[tuple[str, ...]] = ("account_id", "owner_space")
 
 
+def set_shared_projection(record, space, uri, state, content_rev):
+    record.filters.update(space_key=space, authorization_resource_id=uri,
+                          state=state, content_rev=content_rev)
+    record.metadata['content_rev'] = content_rev
+
+
 class FilterValidationError(Exception):
     """Raised when IndexRecord filters fail validation."""
 

@@ -193,9 +193,12 @@ class SQLStorage:
                         raise PackageError("target storage is not empty")
         self._finish_read()
 
+    def _ordinary_node_rows(self):
+        return self._rows("context_nodes", NODE_FIELDS)
+
     def records(self, kind):
         if kind == "nodes":
-            for r in self._rows("context_nodes", NODE_FIELDS):
+            for r in self._ordinary_node_rows():
                 if runtime_node(r):
                     parts = identity(r['uri'])[1]
                     if (getattr(self, 'content_snapshot', False) and len(parts) == 3
