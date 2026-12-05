@@ -74,7 +74,8 @@ class InstanceJobs:
             raise PackageError('request identity is already bound to another preflight digest')
         return previous
 
-    def submit(self, kind, *, identity, artifact=None, recover_task=None, expected_sha256=None, authorize=lambda: None):
+    def submit(self, kind, *, identity, artifact=None, recover_task=None, expected_sha256=None,
+               preflight_created_at=None, authorize=lambda: None):
         identity = str(uuid.UUID(identity))
         if kind not in {'export', 'preflight', 'import', 'recover'}:
             raise PackageError('unknown migration operation')
@@ -103,6 +104,9 @@ class InstanceJobs:
             if previous:
                 lease.__exit__(None, None, None)
                 return previous
+            if kind == 'import' and preflight_created_at is not None:
+                if preflight_created_at < self.gate.latest_successful_import_at():
+                    raise MaintenanceError('目标已完成新的导入，原预检已过期，请重新预检迁移包。')
             self.gate.save_job(job)
             thread = threading.Thread(target=self._run, args=(job, source, authorize, lease), daemon=True)
             thread.start()

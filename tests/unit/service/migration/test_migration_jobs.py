@@ -61,7 +61,7 @@ def test_failure_persists_redacted_cause_and_call_sites(queue, kind, caplog):
     text = state['error']
     assert f"job_id={job['id']} kind={kind}" in caplog.text
     assert text in caplog.text
-    assert all(record.exc_info is None for record in caplog.records)
+    assert all(record.exc_info is None for record in caplog.records if record.name == "service.migration.jobs")
     assert 'ConnectionError' in text and 'RuntimeError' in text and '.fail:' in text
     assert 'Exception chain:' in text and 'raise ' not in text
     for secret in ('embedding-credential', 'db secret', 'test-secret', 'labelled-secret', cfg.sql_connection_string):

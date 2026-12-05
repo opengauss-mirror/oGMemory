@@ -124,6 +124,19 @@ class ExecutorStore(MaintenanceStore):
             return [self._decode_job(row[0]) for row in db.execute(
                 "SELECT body FROM migration_jobs ORDER BY json_extract(body,'$.created_at') DESC LIMIT 20")]
 
+    def latest_successful_import_at(self):
+        # Import outcomes are durable before the worker publishes its final job
+        # receipt. Include that window even if the previous worker exited.
+        with self._connection() as db:
+            row = db.execute("""
+                SELECT json_extract(j.body,'$.created_at')
+                FROM migration_jobs j LEFT JOIN imports i ON i.id=j.id
+                WHERE json_extract(j.body,'$.kind')='import'
+                  AND (json_extract(j.body,'$.status')='succeeded' OR i.phase='succeeded')
+                ORDER BY json_extract(j.body,'$.created_at') DESC LIMIT 1
+            """).fetchone()
+        return row[0] if row else 0
+
     @property
     def workspace(self):
         return self.path.parent

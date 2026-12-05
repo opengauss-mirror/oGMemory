@@ -79,7 +79,7 @@ ogmem migration \
 
 Default URL: `http://127.0.0.1:8091` (`/` or `/memory-viewer/migration`). Authentication requires `auth.root_api_key` or `OGMEM_MIGRATION_API_KEY`; **anonymous access is forbidden, account Admin keys cannot substitute**, and non-GET requests enforce same-origin validation.
 
-The "Import/Export" entry inside the standard Memory Viewer provides launch instructions only. Migration mode intentionally never imports `MemoryService` and exposes only the migration UI and `/api/migration/*` endpoints.
+The Import/Export page in the standard Memory Viewer accepts a ROOT key directly, including in a fresh session during maintenance. It supports online export, upload, preflight, import, job status and recovery. For browser downloads the server verifies a temporary copy in the migration jobs directory. Allow disk space for one archive per concurrent download. The page also links to the offline setup instructions. Migration mode intentionally never imports `MemoryService` and exposes only the migration UI and `/api/migration/*` endpoints.
 
 ---
 
