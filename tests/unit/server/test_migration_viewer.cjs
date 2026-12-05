@@ -787,23 +787,29 @@ test('an export rejected by a competing task stops waiting for acceptance', asyn
   assert.equal(v.el('export').disabled, false);
 });
 
-test('replaying an older preflight uses its archive and drops the current file name', async () => {
-  const storage = new Map(), v = await viewer(storage);
-  v.ctx.applyPlan({id:'current',archive_name:'current.tar.gz',result:{artifact_id:'current-archive'}});
-  v.el('file').value = 'current.tar.gz';
-  vm.runInContext("pendingSubmission = {kind:'preflight',request_id:'pending',artifact_id:'original'}", v.ctx);
-  let payload;
-  v.ctx.fetch = async (url, options) => {
-    if (options.method === 'POST') {
-      payload = JSON.parse(options.body);
-      return responseData({job_id:'pending'});
-    }
-    if (url.endsWith('/status')) return responseData(statusData([]));
-    return responseData({id:'pending',kind:'preflight',status:'succeeded',result:{artifact_id:'original'}});
-  };
-  await v.ctx.submit('preflight', {retry:true});
-  assert.equal(payload.artifact_id, 'original');
-  assert.equal(payload.archive_name, undefined);
-  assert.equal(v.el('file').value, '');
-  assert.equal(vm.runInContext('archiveName', v.ctx), '');
-});
+for (const selectedArchive of ['current-archive', 'original']) {
+  test('replaying a nameless preflight clears the current name: ' + selectedArchive, async () => {
+    const storage = new Map(), v = await viewer(storage);
+    v.ctx.applyPlan({id:'current',archive_name:'current.tar.gz',result:{artifact_id:selectedArchive}});
+    v.el('file').value = 'current.tar.gz';
+    vm.runInContext("pendingSubmission = {kind:'preflight',request_id:'pending',artifact_id:'original'}", v.ctx);
+    let payload;
+    v.ctx.fetch = async (url, options) => {
+      if (options.method === 'POST') {
+        payload = JSON.parse(options.body);
+        return responseData({job_id:'pending'});
+      }
+      if (url.endsWith('/status')) return responseData(statusData([]));
+      return responseData({id:'pending',kind:'preflight',status:'succeeded',result:{artifact_id:'original'}});
+    };
+    await v.ctx.submit('preflight', {retry:true});
+    assert.equal(payload.artifact_id, 'original');
+    assert.equal(payload.archive_name, undefined);
+    assert.equal(v.el('file').value, '');
+    let confirmation;
+    v.ctx.confirm = message => { confirmation = message; return false; };
+    await v.el('import').onclick();
+    assert.match(confirmation, /迁移包 ID：original/);
+    assert.doesNotMatch(confirmation, /current[.]tar[.]gz/);
+  });
+}

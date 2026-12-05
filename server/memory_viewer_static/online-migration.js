@@ -83,12 +83,10 @@ function showCompatibility(info) {
   for (const notice of info.notices || []) { const line = document.createElement('p'); line.textContent = notice; container.append(line); }
 }
 function selectArchive(id, name, {keepFile = false} = {}) {
-  if (id !== artifactId) {
-    if (!keepFile) el('file').value = '';
-    archiveName = '';
-  }
+  const changed = id !== artifactId;
+  if (!keepFile && (changed || name === '')) el('file').value = '';
+  archiveName = name ?? (changed ? '' : archiveName);
   artifactId = id;
-  archiveName = name || archiveName;
 }
 function clearPlan() {
   selectArchive(null, '', {keepFile:true});
@@ -414,7 +412,7 @@ async function submit(kind, {retry = false} = {}) {
     if (pendingSubmission) {
       if (kind !== pendingSubmission.kind) throw new Error('上次提交尚未确认，请先刷新任务状态。');
       Object.assign(payload, pendingSubmission);
-      if (kind === 'preflight') selectArchive(payload.artifact_id, payload.archive_name);
+      if (kind === 'preflight') selectArchive(payload.artifact_id, payload.archive_name ?? '');
     }
     else { pendingSubmission=payload; sessionStorage.setItem('ogmemory-migration-pending',JSON.stringify(payload)); }
     const result = await api('jobs', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(payload)});
