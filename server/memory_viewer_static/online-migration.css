@@ -45,3 +45,10 @@
 @media(max-width:700px) { .mobile-links { display: block; } }
 
 .migration-shell #theme-button:hover { background: var(--violet-soft); }
+
+#operations > #recover { grid-column: 1 / -1; justify-self: start; padding: 10px 16px; }
+.migration-progress, .migration-history button { overflow-wrap: anywhere; }
+@media(max-width:1100px) {
+  #operations[data-gate="import"] .migration-progress { order: -1; }
+  #operations[data-gate="import"] > #recover { order: -2; }
+}

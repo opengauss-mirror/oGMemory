@@ -22,6 +22,7 @@ This guide covers how to run every end-to-end (E2E) test suite, live smoke test,
 | **MCP / Deep Agents Eval** | `run_mcp_locomo.py`, `run_deepagents_locomo.py` | Streamable HTTP MCP + OpenClaw Gateway, or `--host-factory` | See Section 5 |
 | **Judge, Audit & Retrieval** | `judge_parallel.py`, `evaluation_audit.py`, `evaluation_settlement.py`, `eval_retrieval.py` | Resumable parallel LLM judge, read-only durable settlement, retrieval diagnostics | See Section 5.5 |
 | **Browser UI E2E (Shared Spaces & memoryBot)** | `shared_spaces_browser.cjs`, `shared_spaces_live_browser.cjs`, `shared_spaces_permissions.cjs`, `memorybot_identity_browser.cjs` | Node.js `node --test` + Chrome + Puppeteer / Playwright (`shared_spaces_ux_contract.md`, `premium-ui.json`) | `node --test tests/e2e/shared_spaces_browser.cjs` · `node --test tests/e2e/memorybot_identity_browser.cjs` |
+| **Migration viewer browser E2E** | `migration_viewer_browser.cjs` | Node.js, Playwright and Chromium with mocked migration API | `node --test tests/e2e/migration_viewer_browser.cjs` |
 
 > **Pytest Marker Note**: `pyproject.toml` registers **only one** pytest marker: **`integration`** (tests requiring AGFS, OpenClaw CLI, or external services). Do not pass unregistered `-m` markers.
 
@@ -292,3 +293,14 @@ Browser verification for Shared Team Spaces runs via Node's built-in test runner
 | Live stack browser flow | `SPACE_QA_CONFIG=/path/qa.json NODE_PATH=<puppeteer-dir> CHROME_PATH=<chrome> node --test tests/e2e/shared_spaces_live_browser.cjs` | Live openGauss + AGFS; `qa.json` with `{url, alice_key, bob_key}` (auto-skips if unset) |
 | Multi-user RBAC browser acceptance | `SPACE_QA_CONFIG=/path/qa.json CHROME_PATH=<chrome> node --test tests/e2e/shared_spaces_permissions.cjs` | `playwright-core` + Chrome; `qa.json` with `{url, alice_key, bob_key, carol_key, other_key}` (optional `SPACE_QA_REPORT`) |
 | memoryBot dedicated identity & scope UI | `NODE_PATH=<puppeteer-dir> CHROME_PATH=<chrome> node --test tests/e2e/memorybot_identity_browser.cjs` | Chrome/Chromium + `puppeteer`; verifies `MEMBER` / `ADMIN` / `ROOT` identity setup, sources, KBs, chat, and plans |
+
+### Migration viewer browser regression
+
+Install Playwright in an isolated directory and install its Chromium. Run from the repository root. If Playwright is already resolvable by Node.js, omit `NODE_PATH`. To use an existing Chromium executable, set `CHROME_PATH` to its absolute path and skip the browser install.
+
+```bash
+browser_deps=$(mktemp -d)
+npm install --prefix "$browser_deps" playwright
+"$browser_deps/node_modules/.bin/playwright" install chromium
+NODE_PATH="$browser_deps/node_modules" node --test tests/e2e/migration_viewer_browser.cjs
+```

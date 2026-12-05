@@ -22,6 +22,7 @@
 | **MCP / Deep Agents 评测** | `run_mcp_locomo.py`、`run_deepagents_locomo.py` | Streamable HTTP MCP + OpenClaw Gateway，或 `--host-factory` | 见第 5 节 |
 | **判分、审计与检索诊断** | `judge_parallel.py`、`evaluation_audit.py`、`evaluation_settlement.py`、`eval_retrieval.py` | 并行 LLM Judge、隔离账户只读落盘审计、直连检索诊断 | 见第 5.5 节 |
 | **浏览器 UI E2E（团队空间与 memoryBot）** | `shared_spaces_browser.cjs`、`shared_spaces_live_browser.cjs`、`shared_spaces_permissions.cjs`、`memorybot_identity_browser.cjs` | Node.js `node --test` + Chrome + Puppeteer / Playwright（契约见 `shared_spaces_ux_contract.md`、`premium-ui.json`） | `node --test tests/e2e/shared_spaces_browser.cjs` · `node --test tests/e2e/memorybot_identity_browser.cjs` |
+| **迁移查看器浏览器 E2E** | `migration_viewer_browser.cjs` | Node.js、Playwright、Chromium 和模拟迁移 API | `node --test tests/e2e/migration_viewer_browser.cjs` |
 
 > **pytest 标记说明**：仓库 `pyproject.toml` 仅注册了一个 pytest marker：**`integration`**（用于需要 AGFS、OpenClaw CLI 或完整外部环境的集成用例）。请勿使用未注册的自定义 `-m` 标记。
 
@@ -294,3 +295,14 @@ python tests/e2e/eval.py stat "$OUT/qa_judged.csv" \
 | 真实服务浏览器端到端 | `SPACE_QA_CONFIG=/path/qa.json NODE_PATH=<puppeteer-dir> CHROME_PATH=<chrome> node --test tests/e2e/shared_spaces_live_browser.cjs` | 已部署 openGauss + AGFS；`qa.json` 含 `{url, alice_key, bob_key}`（未设置自动跳过） |
 | 多用户真实权限浏览器验收 | `SPACE_QA_CONFIG=/path/qa.json CHROME_PATH=<chrome> node --test tests/e2e/shared_spaces_permissions.cjs` | `playwright-core` + Chrome；`qa.json` 含 `{url, alice_key, bob_key, carol_key, other_key}`（可选 `SPACE_QA_REPORT`） |
 | memoryBot 专用身份与范围 UI 回归 | `NODE_PATH=<puppeteer-dir> CHROME_PATH=<chrome> node --test tests/e2e/memorybot_identity_browser.cjs` | Chrome/Chromium + `puppeteer`；覆盖 `MEMBER` / `ADMIN` / `ROOT` 专用身份注册、来源/知识库选择、对话与计划 |
+
+### 迁移查看器浏览器回归
+
+在独立目录安装 Playwright 及其 Chromium，然后从仓库根目录执行。若 Node.js 已能找到 Playwright，可省略 `NODE_PATH`。若使用现有 Chromium，可跳过浏览器安装，并将 `CHROME_PATH` 设为可执行文件的绝对路径。
+
+```bash
+browser_deps=$(mktemp -d)
+npm install --prefix "$browser_deps" playwright
+"$browser_deps/node_modules/.bin/playwright" install chromium
+NODE_PATH="$browser_deps/node_modules" node --test tests/e2e/migration_viewer_browser.cjs
+```

@@ -9,7 +9,7 @@ import uuid
 from service.migration.durability import sync_directory_and_parent
 from service.migration.executor import job_binding, target_job_result
 from service.migration.maintenance import MaintenanceError
-from service.migration.package import PackageError
+from service.migration.package import InvalidArchive, PackageError
 
 logger = logging.getLogger(__name__)
 
@@ -81,7 +81,7 @@ class InstanceJobs:
         return previous
 
     def submit(self, kind, *, identity, artifact=None, recover_task=None, expected_sha256=None,
-               preflight_created_at=None, authorize=lambda: None):
+               preflight_created_at=None, archive_name=None, authorize=lambda: None):
         identity = str(uuid.UUID(identity))
         if kind not in {'export', 'preflight', 'import', 'recover'}:
             raise PackageError('unknown migration operation')
@@ -113,6 +113,8 @@ class InstanceJobs:
             if kind == 'import' and preflight_created_at is not None:
                 if preflight_created_at < self.gate.latest_successful_import_at():
                     raise MaintenanceError('目标已完成新的导入，原预检已过期，请重新预检迁移包。')
+            if archive_name and kind in {'preflight', 'import'}:
+                job['archive_name'] = archive_name
             if kind == 'export':
                 try:
                     directory = self.export_directory.expanduser().resolve()
@@ -180,6 +182,9 @@ class InstanceJobs:
             logger.error('migration job_id=%s kind=%s phase=%s failed: %s',
                          job['id'], job['kind'], job['phase'], diagnostic)
             job.update(status='failed', error=diagnostic)
+            if job['kind'] == 'preflight' and isinstance(exc, InvalidArchive):
+                job['error_action'] = 'replace_archive'
+                job['error_hint'] = '迁移包无法读取或校验未通过，请重新选择文件。'
             add_export_error_hint(job, exc)
             self.gate.save_job(job)
         finally:
