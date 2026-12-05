@@ -549,8 +549,15 @@ def test_deleted_evidence_survives_as_invisible_history(tmp_path, backend, state
                         (ctx.account_id,))
             saved, = cur.fetchall()
             assert dict(saved) == {k: evidence[k] for k in saved}
+            if state == 'PURGED':
+                cur.execute("SELECT content,abstract,overview,metadata FROM context_nodes WHERE owner_space='space:team'")
+                tombstone, = cur.fetchall()
+                assert all(tombstone[key] == '' for key in ('content', 'abstract', 'overview'))
+                assert tombstone['metadata']['state'] == 'PURGED' and 'agfs_content' not in tombstone['metadata']
             cur.execute("SELECT 1 FROM context_nodes WHERE uri=%s", (uri,))
             assert cur.fetchone() is None
+        if state == 'PURGED':
+            assert importer.preview(path)['shared_spaces']['reason'] == 'target_business_not_empty'
         for mode in ('keyword', 'semantic', 'hybrid'):
             assert not target.get_shared_memory_retrieval(mode).search(
                 replace(ctx, user_id='bob'), 'compact', ['team'], mode=mode)['total']
