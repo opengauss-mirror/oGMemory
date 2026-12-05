@@ -322,6 +322,12 @@ def test_shared_catalog_preserves_produced_content_and_evidence(tmp_path, backen
                 assert preflight['result']['shared_spaces'] == choice
                 imported = submit('import', task, preflight_id=preflight['id'], maintenance_confirmed=True)
                 assert imported['result']['shared_spaces'] == choice
+                # A receipt stays replayable, but this same preflight cannot start another import.
+                confirmation = dict(preflight_id=preflight['id'], maintenance_confirmed=True)
+                assert submit('import', task, **confirmation)['shared_selection'] == choice
+                stale = client.post('/api/v1/migration/jobs', headers=headers, json={
+                    'kind': 'import', 'request_id': str(uuid4()), 'artifact_id': artifact, **confirmation})
+                assert stale.status_code == 409 and '预检已过期' in stale.json['error']
             else:
                 assert migration.merge(package_path, task=task, shared_selection=choice)['phase'] == 'succeeded'
             assert migration.merge(package_path, task=task, shared_selection=choice)['phase'] == 'succeeded'
