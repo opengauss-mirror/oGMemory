@@ -671,3 +671,61 @@ test('history selection during maintenance lookup preserves both the selected de
   assert.match(v.el('connection').textContent, /请先恢复维护任务/);
   assert.match(v.el('result').textContent, /selected/);
 });
+
+for (const login of [false, true]) {
+  test('503 during gate recheck keeps authentication and allows status retry: login=' + login, async () => {
+    const v = await viewer(), gate = {mode:'import',id:'original'};
+    let reads = 0;
+    v.ctx.fetch = async url => {
+      if (url.endsWith('/jobs/original')) return responseData({id:gate.id,kind:'import',status:'failed',maintenance:null});
+      assert.ok(url.endsWith('/status'));
+      if (++reads === 2) return {ok:false,status:503,json:async()=>({error:'temporary failure'})};
+      return responseData({...statusData([]),maintenance:reads === 1 ? gate : null});
+    };
+    if (login) {
+      v.el('root-key').value = 'root';
+      await v.el('login-panel').onsubmit({preventDefault() {}});
+    } else await v.el('reconnect').onclick();
+    assert.equal(reads, 2);
+    assert.match(v.el('connection').textContent, /已连接.*维护状态待确认/);
+    assert.match(v.el('error').textContent, /刷新任务状态/);
+    assert.equal(v.el('reconnect').hidden, true);
+    assert.equal(v.el('operations').hidden, false);
+    assert.equal(v.el('export').disabled, true);
+    assert.equal(v.el('recover').disabled, true);
+    await v.el('retry-status').onclick();
+    assert.equal(reads, 3);
+    assert.equal(v.el('export').disabled, false);
+  });
+}
+
+for (const receiptFirst of [true, false]) {
+  test('successful export receipt takes precedence over history: receiptFirst=' + receiptFirst, async () => {
+    const v = await viewer(), old = {id:'old',kind:'export',status:'failed',error:'old failure'};
+    v.respond(statusData([old])); await v.ctx.refresh();
+    v.reject(new Error('response lost')); await assert.rejects(v.ctx.submit('export'), /response lost/);
+    let receipt, history;
+    v.ctx.fetch = async url => {
+      if (url.endsWith('/status')) return responseData(statusData([old]));
+      return new Promise(resolve => {
+        if (url.endsWith('/old')) history = () => resolve(responseData(old));
+        else receipt = () => resolve(responseData({id:url.split('/').pop(),kind:'export',status:'succeeded',phase:'complete'}));
+      });
+    };
+    const refresh = v.el('retry-status').onclick();
+    await new Promise(setImmediate);
+    const selection = v.el('history').children[0].onclick();
+    if (receiptFirst) {
+      receipt(); await refresh;
+      assert.equal(v.el('download').hidden, false);
+      history(); await selection;
+    } else {
+      history(); await selection;
+      assert.equal(v.el('error').textContent, old.error);
+      receipt(); await refresh;
+    }
+    assert.match(v.el('phase').textContent, /成功/);
+    assert.equal(v.el('download').hidden, false);
+    assert.notEqual(v.el('error').textContent, old.error);
+  });
+}

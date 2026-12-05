@@ -155,7 +155,13 @@ async function refresh({resume = true, showLatest = true, key, recheckGate = tru
   const current = () => generation === pollGeneration && request === statusRequest;
   const options = {signal:AbortSignal.timeout(30000)};
   if (key !== undefined) options.headers = {'X-API-Key':key};
-  const data = await api('status', options, current);
+  let data;
+  try { data = await api('status', options, current); }
+  catch (error) {
+    if (recheckGate) throw error;
+    if (current()) handlePollError(error);
+    return;
+  }
   if (!current()) return;
   if (key !== undefined) sessionStorage.setItem('ogmemory-viewer-api-key', key);
   el('reconnect').hidden = true;
@@ -195,6 +201,9 @@ async function refresh({resume = true, showLatest = true, key, recheckGate = tru
       owner = tracked?.id === importGate ? tracked : await api('jobs/' + importGate, {}, current);
       if (!current()) return;
       if (owner.maintenance?.id !== importGate) {
+        uncertain = true;
+        controls();
+        el('connection').textContent = '已连接 · 维护状态待确认';
         if (recheckGate) return refresh({resume, showLatest:showLatest && selectionAtStart === historySelection, recheckGate:false});
         throw new Error('维护状态已变化');
       }
@@ -282,6 +291,10 @@ function presentJob(job, {selectPreflight}) {
 }
 function finishJob(job) {
   const submittedHere = job.id === (pendingSubmission?.job_id || pendingSubmission?.request_id);
+  if (submittedHere) {
+    ++historySelection;
+    el('error').textContent = '';
+  }
   presentJob(job, {selectPreflight:submittedHere});
   if (submittedHere) {
     if (job.kind === 'import') {
