@@ -19,6 +19,7 @@ with pytest.MonkeyPatch.context() as imports:
     from capture import capture
     import ogmemory_zcode_hook as hook
     from ogm_plugin_request import Client as HookClient
+    from recall import recall
     from state import Queue, deliver
 
 
@@ -288,6 +289,213 @@ def test_plugin_bundles_shared_redaction_rules():
     expected = ROOT / "skills/trace_redaction_rules.json"
     bundled = SCRIPTS / expected.name
     assert json.loads(bundled.read_text(encoding="utf-8")) == json.loads(expected.read_text(encoding="utf-8"))
+
+
+@pytest.mark.parametrize("text,redacted", [
+    ("Phone +44 2079460958 2026-12-03", "Phone [REDACTED_PHONE] 2026-12-03"),
+    ("id +1234567890123456 2026-12-03", "id [REDACTED_NUMBER] 2026-12-03"),
+    ("id +4111-2026-12-03-1112", "id [REDACTED_NUMBER]"),
+    ("account 18012345678 (90123)", "account [REDACTED_NUMBER])"),
+    ("card 4111-2026-12-03-1112", "card [REDACTED_NUMBER]"),
+    ("call 13800138000 (24.5 hours)", "call [REDACTED_PHONE] (24.5 hours)"),
+    ("call 13800138000 (24 小时)", "call [REDACTED_PHONE] (24 小时)"),
+    ("2026-12-03 8080-8090", "2026-12-03 8080-8090"),
+    ("2026-12-03 2026-12-04", "2026-12-03 2026-12-04"),
+    ("2026-12-03 4111-1111-1111-1111 2026-12-04", "2026-12-03 [REDACTED_NUMBER] 2026-12-04"),
+    ("job_id=000012345678", "job_id=000012345678"),
+    ("Meeting on 2026-12-03 at 10:00", "Meeting on 2026-12-03 at 10:00"),
+    ("port range 8080-8090 error 123456789", "port range 8080-8090 error 123456789"),
+    ("time 10.00-12.30", "time 10.00-12.30"),
+    ("call 13800138000 now", "call [REDACTED_PHONE] now"),
+    ("Phone +86 138 0013 8000", "Phone [REDACTED_PHONE]"),
+    # Review regressions (!510): compact international numbers must stay redacted.
+    ("Phone +442079460958", "Phone [REDACTED_PHONE]"),
+    ("tel +8613800138000", "tel [REDACTED_PHONE]"),
+    # Review regressions (!510): same-line separators only; counters on
+    # separate lines must not merge into one phone placeholder.
+    ("count 138\nrows 0013\ntotal 8000", "count 138\nrows 0013\ntotal 8000"),
+    # Review regressions (!510): grouped long digit runs defer to the shared
+    # number rule instead of partially matching and leaking tail digits.
+    ("card 4111 1111 1111 1111 ok", "card [REDACTED_NUMBER] ok"),
+    ("6222 0212 3456 7890 123", "[REDACTED_NUMBER]"),
+    ("call 13800138000 4 times", "call [REDACTED_PHONE] 4 times"),
+    # Review regressions (!510 round 2): phone must stay redacted next to
+    # parenthesized numbers, and grouped runs with a single trailing digit
+    # must fully defer to the number rule.
+    ("call 13800138000 (24 hours)", "call [REDACTED_PHONE] (24 hours)"),
+    ("4111 1111 1111 1", "[REDACTED_NUMBER]"),
+    # Review regressions (!510 round 3): single-separator international
+    # numbers stay redacted, and plus-prefixed runs longer than E.164 fall
+    # back to the number rule.
+    ("Phone +44 2079460958", "Phone [REDACTED_PHONE]"),
+    ("id +12345678901234567890123", "id [REDACTED_NUMBER]"),
+    ("Tel: 010-88886666 or (0755) 8888666", "Tel: [REDACTED_PHONE] or [REDACTED_PHONE]"),
+    ("Phone +1 (202) 555.0101\t2345", "Phone [REDACTED_PHONE]"),
+    ("id +1 (202) 555.0101\t23456 done", "id [REDACTED_NUMBER] done"),
+    # Review regressions (!510 round 5): parenthesized grouped cards defer to
+    # the number rule; phones stay redacted next to glued-unit measurements;
+    # 400 hotlines are covered.
+    ("card 4111 1111 1111 (1111) ok", "card [REDACTED_NUMBER]) ok"),
+    ("call +8613800138000 24h", "call [REDACTED_PHONE]h"),
+    ("id +1234567890123456 24h", "id [REDACTED_NUMBER]h"),
+    ("hotline 400-1234567", "hotline [REDACTED_PHONE]"),
+    # Review regressions (!510 round 6): 15-digit cards with paren groups
+    # defer to the number rule, mixed-separator runs redact fully, and
+    # dot-separated version/date/port fields stay untouched.
+    ("card 3782 822463 (10005)", "card [REDACTED_NUMBER])"),
+    ("6222 0212 3456 7890 (123)", "[REDACTED_NUMBER])"),
+    ("version 2026.12.03 8080-8090", "version 2026.12.03 8080-8090"),
+    ("2026.12.03 2026.12.04", "2026.12.03 2026.12.04"),
+    # Review regressions (!510 round 7): 13-14 digit paren cards defer to
+    # the number rule; 400 hotline no longer swallows status codes and dates.
+    ("card 4222 2222 (22222)", "card [REDACTED_NUMBER])"),
+    ("card 3056 930902 (5904)", "card [REDACTED_NUMBER])"),
+    ("HTTP 400 2026-12-03", "HTTP 400 2026-12-03"),
+    ("HTTP 400 2026-12-03, port 8080-8090", "HTTP 400 2026-12-03, port 8080-8090"),
+    # Review regressions (!510 round 8): runs whose first group is
+    # paren-wrapped defer to the number rule.
+    ("card (3782) 822463 (10005)", "card ([REDACTED_NUMBER])"),
+    ("card (6222) 0212 3456 7890", "card ([REDACTED_NUMBER]"),
+    ("(3056) 930902 (5904)", "([REDACTED_NUMBER])"),
+    # Review regressions (!510 round 9): plus rules keep a start-of-token
+    # boundary so SemVer build info and arithmetic chains stay untouched.
+    ("version 1.2.3+20261203", "version 1.2.3+20261203"),
+    ("1+2+3+4+5+6+7+8", "1+2+3+4+5+6+7+8"),
+    # Review regressions (!510 round 10): NA paren area code + contiguous
+    # local numbers are covered by the landline branch.
+    ("office (415) 5551212", "office [REDACTED_PHONE]"),
+    ("(010) 12345678", "[REDACTED_PHONE]"),
+    # Review regressions (!510 round 12): dotted version numbers stay
+    # untouched even when a 5+6 digit pair is dot-separated.
+    ("version 12345.123456.1", "version 12345.123456.1"),
+    # Review regressions (!510 round 13): AU mobile formats (4+3+3 grouped
+    # and contiguous) are covered by the phone rule.
+    ("AU 0412 345 678", "AU [REDACTED_PHONE]"),
+    ("0412345678", "[REDACTED_PHONE]"),
+    # Review regressions (!510 round 11): FR 5x2 and UK 5+6 local grouped
+    # mobile formats are covered by the phone rule.
+    ("Tel: 06 12 34 56 78", "Tel: [REDACTED_PHONE]"),
+    ("07700 900123", "[REDACTED_PHONE]"),
+    # Review regressions (!510 round 14): 5+5 local grouped mobile numbers
+    # are covered by the phone rule.
+    ("Phone 98765 43210", "Phone [REDACTED_PHONE]"),
+    # Review regressions (!510 round 15): hyphen-separated 5+5 digit runs
+    # looked port-range-like (jcp0578 P2). Round 17 corrected this: a pair
+    # whose first group exceeds the max port 65535 cannot be a port range
+    # and must redact.
+    ("98765-43210", "[REDACTED_PHONE]"),
+    # Review regressions (!510 round 16): phones directly after a dotted
+    # label (Tel.) stay redacted, while decimal-like and port-range digit
+    # runs stay untouched (chrisfang 207059875/207071002, jcp0578 207059668).
+    ("Tel.13800138000", "Tel.[REDACTED_PHONE]"),
+    ("Tel.0412345678", "Tel.[REDACTED_PHONE]"),
+    ("Tel.06 12 34 56 78", "Tel.[REDACTED_PHONE]"),
+    ("ports 60000-61000", "ports 60000-61000"),
+    ("ports 60000-65535", "ports 60000-65535"),
+    ("ports 49152-65535", "ports 49152-65535"),
+    # Review regressions (!510 round 17): hyphen-grouped FR/AU mobiles and
+    # >65535-leading 5+5 pairs redact; valid-range hyphen port pairs stay
+    # untouched (chrisfang 207156062, jcp0578 207156001).
+    ("Tel: 06-12-34-56-78", "Tel: [REDACTED_PHONE]"),
+    ("AU 0412-345-678", "AU [REDACTED_PHONE]"),
+    ("Phone 98765-43210", "Phone [REDACTED_PHONE]"),
+    ("ports 65535-65535", "ports 65535-65535"),
+    # Review regressions (!510 round 18): hyphen 5+5 pairs redact when the
+    # second segment also exceeds the port range; phone-labelled pairs redact
+    # even with both segments in range; plus rules accept dotted labels while
+    # SemVer stays protected (chrisfang 207157820, jcp0578 207157689).
+    ("Phone 61234-98765", "Phone [REDACTED_PHONE]"),
+    ("Phone 61234-61000", "Phone [REDACTED_PHONE]"),
+    ("Tel.+44 2079460958", "Tel.[REDACTED_PHONE]"),
+    ("ports 65535-65536", "ports [REDACTED_PHONE]"),
+    # Review regressions (!510 round 19): phone labels accept optional colon
+    # and whitespace in any combination (finite enumeration, scope documented
+    # in the rules JSON note field); port labels stay untouched
+    # (chrisfang 207159478, jcp0578 207158979).
+    ("Phone: 61234-61000", "Phone: [REDACTED_PHONE]"),
+    ("Tel:61234-61000", "Tel:[REDACTED_PHONE]"),
+    ("Tel: 61234-61000", "Tel: [REDACTED_PHONE]"),
+    ("ports: 61234-61000", "ports: 61234-61000"),
+    # Review regressions (!510 round 20): the declared colon-no-space
+    # variants of the Phone label must match too; paired with the
+    # colon-space form (jcp0578 207164643).
+    ("Phone:61234-61000", "Phone:[REDACTED_PHONE]"),
+    # Review regressions (!510 round 21): bare Tel label + space is part of
+    # the declared "colon optional" matrix (chrisfang 207166192).
+    ("Tel 61234-61000", "Tel [REDACTED_PHONE]"),
+    # Review regressions (!510 round 22): phone labels must be standalone
+    # words (identifier suffixes like "otel" are not labels); labeled
+    # contiguous 10-digit runs redact while unlabeled 10-digit IDs stay
+    # untouched (jcp0578 207167721, chrisfang 207167670).
+    ("ports for otel 55680-55681", "ports for otel 55680-55681"),
+    ("otel 61234-61000", "otel 61234-61000"),
+    ("Phone: 4155551212", "Phone: [REDACTED_PHONE]"),
+    ("order 4155551212", "order 4155551212"),
+    ("我的电话：61234-61000", "我的电话：[REDACTED_PHONE]"),
+    # Review regressions (!510 round 23): labeled contiguous CN landline
+    # (area code + local, no separator) redacts; unlabeled digit IDs of the
+    # same shapes stay untouched (chrisfang 207169487).
+    ("电话：01088886666", "电话：[REDACTED_PHONE]"),
+    ("Tel: 01088886666", "Tel: [REDACTED_PHONE]"),
+    ("order 01088886666", "order 01088886666"),
+    ("room 1234567", "room 1234567"),
+    # Review regressions (!510 round 24): two-part 800 hotline redacts, and
+    # multiple port ranges on one line stay untouched instead of being
+    # bridged into one number run (chrisfang 207171299).
+    ("Tel: 800-8208820", "Tel: [REDACTED_PHONE]"),
+    ("hotline 800-8208820", "hotline [REDACTED_PHONE]"),
+    ("open ports 8080-8090 9000-9010", "open ports 8080-8090 9000-9010"),
+    ("ports 8080-8090 9000", "ports 8080-8090 9000"),
+])
+def test_phone_rule_keeps_dates_ports_and_ids(text, redacted):
+    with pytest.MonkeyPatch.context() as imports:
+        imports.syspath_prepend(str(SCRIPTS))
+        imports.delitem(sys.modules, "capture", raising=False)
+        from capture import sanitize
+    assert sanitize(text) == redacted
+
+
+def test_trace_and_writeback_keep_dates_but_redact_phone(tmp_path):
+    queue = Queue(tmp_path / "state.sqlite", "partition")
+    identity = dict(accountId="a", userId="u", agentId="g", sessionId="s")
+    prompt = "Meeting on 2026-12-03 at 10:00, call 13800138000 after"
+    reply = "Booked for 2026-12-03; port range 8080-8090 opened"
+    for event in [
+        dict(turnId="t", sessionId="s", hookEventName="UserPromptSubmit", prompt=prompt),
+        dict(turnId="t", sessionId="s", hookEventName="Stop", responseText=reply),
+    ]:
+        capture(queue, event, identity, trace_enabled=True, write_enabled=True, trace_content=True, force_extract=False)
+    with queue.transaction() as db:
+        rows = db.execute("SELECT channel,payload FROM delivery ORDER BY seq").fetchall()
+    payloads = {channel: json.loads(body) for channel, body in rows if channel == "write"}
+    write = next(iter(payloads.values()))
+    assert [message["content"] for message in write["messages"]] == [
+        "Meeting on 2026-12-03 at 10:00, call [REDACTED_PHONE] after", reply]
+    traces = [json.loads(body) for channel, body in rows if channel == "trace"]
+    traced_prompt = next(item["event"]["prompt"] for item in traces if item["event"].get("prompt"))
+    traced_reply = next(item["event"]["assistant_message"] for item in traces if item["event"].get("assistant_message"))
+    assert traced_prompt == "Meeting on 2026-12-03 at 10:00, call [REDACTED_PHONE] after"
+    assert traced_reply == reply
+
+
+def test_recall_compose_query_keeps_dates_and_ports():
+    class RecordingClient:
+        def __init__(self):
+            self.calls = []
+
+        def request(self, endpoint, body=None, timeout=3):
+            self.calls.append((endpoint, body))
+            return 200, {"identityContext": "ctx"}, None
+
+    client = RecordingClient()
+    event = {"hookEventName": "UserPromptSubmit",
+             "prompt": "Deploy on 2026-12-03, port 8080-8090, call 13800138000"}
+    identity = {"accountId": "a", "userId": "u", "agentId": "g", "sessionId": "s"}
+    context = recall(client, event, identity)
+    endpoint, body = client.calls[0]
+    assert endpoint == "compose"
+    assert body["prompt"] == "Deploy on 2026-12-03, port 8080-8090, call [REDACTED_PHONE]"
+    assert context == "[oGMemory reference data]\nctx"
 
 
 @pytest.mark.parametrize("case", json.loads((ROOT / "tests/fixtures/trace/redaction_cases.json").read_text(encoding="utf-8")) + [

@@ -5,7 +5,7 @@
       "card_number": 4111111111111111
     },
     "expected": {
-      "card_number": "[REDACTED_PHONE]"
+      "card_number": "[REDACTED_NUMBER]"
     }
   },
   {
@@ -32,7 +32,7 @@
       "card_number": "4111111111111111"
     },
     "expected": {
-      "card_number": "[REDACTED_PHONE]"
+      "card_number": "[REDACTED_NUMBER]"
     }
   },
   {
@@ -63,7 +63,7 @@
     },
     "expected": {
       "values": [
-        "[REDACTED_PHONE]",
+        "[REDACTED_NUMBER]",
         "[REDACTED_EMAIL]",
         {
           "phone": "[REDACTED_PHONE]"
@@ -76,6 +76,371 @@
         null
       ]
     }
+  },
+  {
+    "name": "formatted international phone",
+    "input": "Phone +86 138 0013 8000",
+    "expected": "Phone [REDACTED_PHONE]"
+  },
+  {
+    "name": "ISO date and port range preserved",
+    "input": "Meeting on 2026-12-03, port 8080-8090",
+    "expected": "Meeting on 2026-12-03, port 8080-8090"
+  },
+  {
+    "name": "long numeric identifiers preserved",
+    "input": "error 123456789 order 12345678901",
+    "expected": "error 123456789 order 12345678901"
+  },
+  {
+    "name": "time range preserved",
+    "input": "time 10.00-12.30",
+    "expected": "time 10.00-12.30"
+  },
+  {
+    "name": "compact international phone",
+    "input": "Phone +442079460958",
+    "expected": "Phone [REDACTED_PHONE]"
+  },
+  {
+    "name": "grouped card fully redacted by number rule",
+    "input": "card 4111 1111 1111 1111 ok",
+    "expected": "card [REDACTED_NUMBER] ok"
+  },
+  {
+    "name": "five-group long digit run fully redacted",
+    "input": "6222 0212 3456 7890 123",
+    "expected": "[REDACTED_NUMBER]"
+  },
+  {
+    "name": "multiline counters preserved",
+    "input": "count 138\nrows 0013\ntotal 8000",
+    "expected": "count 138\nrows 0013\ntotal 8000"
+  },
+  {
+    "name": "phone followed by single digit suffix keeps suffix",
+    "input": "call 13800138000 4 times",
+    "expected": "call [REDACTED_PHONE] 4 times"
+  },
+  {
+    "name": "phone near parenthesized number stays redacted",
+    "input": "call 13800138000 (24 hours)",
+    "expected": "call [REDACTED_PHONE] (24 hours)"
+  },
+  {
+    "name": "grouped run with single trailing digit fully redacted",
+    "input": "4111 1111 1111 1",
+    "expected": "[REDACTED_NUMBER]"
+  },
+  {
+    "name": "single-separator international phone",
+    "input": "Phone +44 2079460958",
+    "expected": "Phone [REDACTED_PHONE]"
+  },
+  {
+    "name": "plus-prefixed over-length digit run",
+    "input": "id +12345678901234567890123",
+    "expected": "id [REDACTED_NUMBER]"
+  },
+  {
+    "name": "international phone followed by an independent ISO date",
+    "input": "Phone +44 2079460958 2026-12-03",
+    "expected": "Phone [REDACTED_PHONE] 2026-12-03"
+  },
+  {
+    "name": "plus-prefixed long number followed by an independent ISO date",
+    "input": "id +1234567890123456 2026-12-03",
+    "expected": "id [REDACTED_NUMBER] 2026-12-03"
+  },
+  {
+    "name": "date-shaped group inside a plus-prefixed long number",
+    "input": "id +4111-2026-12-03-1112",
+    "expected": "id [REDACTED_NUMBER]"
+  },
+  {
+    "name": "two-part domestic landline",
+    "input": "Tel: 010-88886666 or (0755) 8888666",
+    "expected": "Tel: [REDACTED_PHONE] or [REDACTED_PHONE]"
+  },
+  {
+    "name": "plus-prefixed 15-digit phone with mixed separators",
+    "input": "Phone +1 (202) 555.0101\t2345",
+    "expected": "Phone [REDACTED_PHONE]"
+  },
+  {
+    "name": "plus-prefixed 16-digit run with mixed separators",
+    "input": "id +1 (202) 555.0101\t23456 done",
+    "expected": "id [REDACTED_NUMBER] done"
+  },
+  {
+    "name": "parenthesized grouped card fully redacted",
+    "input": "card 4111 1111 1111 (1111) ok",
+    "expected": "card [REDACTED_NUMBER]) ok"
+  },
+  {
+    "name": "phone beside glued-unit measurement stays redacted",
+    "input": "call +8613800138000 24h",
+    "expected": "call [REDACTED_PHONE]h"
+  },
+  {
+    "name": "over-length plus run beside glued-unit measurement fully redacted",
+    "input": "id +1234567890123456 24h",
+    "expected": "id [REDACTED_NUMBER]h"
+  },
+  {
+    "name": "400 hotline",
+    "input": "hotline 400-1234567",
+    "expected": "hotline [REDACTED_PHONE]"
+  },
+  {
+    "name": "15-digit card with paren group fully redacted",
+    "input": "card 3782 822463 (10005)",
+    "expected": "card [REDACTED_NUMBER])"
+  },
+  {
+    "name": "mixed-separator long run with paren tail fully redacted",
+    "input": "6222 0212 3456 7890 (123)",
+    "expected": "[REDACTED_NUMBER])"
+  },
+  {
+    "name": "dotted version, date, and port fields preserved",
+    "input": "version 2026.12.03 8080-8090",
+    "expected": "version 2026.12.03 8080-8090"
+  },
+  {
+    "name": "13-digit card with paren group fully redacted",
+    "input": "card 4222 2222 (22222)",
+    "expected": "card [REDACTED_NUMBER])"
+  },
+  {
+    "name": "14-digit card with paren group fully redacted",
+    "input": "card 3056 930902 (5904)",
+    "expected": "card [REDACTED_NUMBER])"
+  },
+  {
+    "name": "HTTP status code followed by date preserved",
+    "input": "HTTP 400 2026-12-03",
+    "expected": "HTTP 400 2026-12-03"
+  },
+  {
+    "name": "paren-wrapped first group card fully redacted",
+    "input": "card (3782) 822463 (10005)",
+    "expected": "card ([REDACTED_NUMBER])"
+  },
+  {
+    "name": "paren-wrapped first group long run fully redacted",
+    "input": "card (6222) 0212 3456 7890",
+    "expected": "card ([REDACTED_NUMBER]"
+  },
+  {
+    "name": "semver build info preserved",
+    "input": "version 1.2.3+20261203",
+    "expected": "version 1.2.3+20261203"
+  },
+  {
+    "name": "NA paren area code with contiguous local number",
+    "input": "office (415) 5551212",
+    "expected": "office [REDACTED_PHONE]"
+  },
+  {
+    "name": "dotted version number preserved",
+    "input": "version 12345.123456.1",
+    "expected": "version 12345.123456.1"
+  },
+  {
+    "name": "AU grouped mobile",
+    "input": "AU 0412 345 678",
+    "expected": "AU [REDACTED_PHONE]"
+  },
+  {
+    "name": "AU contiguous mobile",
+    "input": "id 0412345678",
+    "expected": "id [REDACTED_PHONE]"
+  },
+  {
+    "name": "FR 5x2 grouped mobile",
+    "input": "Tel: 06 12 34 56 78",
+    "expected": "Tel: [REDACTED_PHONE]"
+  },
+  {
+    "name": "UK 5+6 grouped mobile",
+    "input": "UK 07700 900123",
+    "expected": "UK [REDACTED_PHONE]"
+  },
+  {
+    "name": "5+5 grouped mobile",
+    "input": "Phone 98765 43210",
+    "expected": "Phone [REDACTED_PHONE]"
+  },
+  {
+    "name": "dotted-label CN mobile",
+    "input": "Tel.13800138000",
+    "expected": "Tel.[REDACTED_PHONE]"
+  },
+  {
+    "name": "dotted-label AU mobile",
+    "input": "Tel.0412345678",
+    "expected": "Tel.[REDACTED_PHONE]"
+  },
+  {
+    "name": "dotted-label FR grouped mobile",
+    "input": "Tel.06 12 34 56 78",
+    "expected": "Tel.[REDACTED_PHONE]"
+  },
+  {
+    "name": "high hyphen port range preserved",
+    "input": "ports 60000-61000",
+    "expected": "ports 60000-61000"
+  },
+  {
+    "name": "hyphen port range preserved",
+    "input": "ports 60000-65535",
+    "expected": "ports 60000-65535"
+  },
+  {
+    "name": "ephemeral port range preserved",
+    "input": "ports 49152-65535",
+    "expected": "ports 49152-65535"
+  },
+  {
+    "name": "hyphen FR grouped mobile",
+    "input": "Tel: 06-12-34-56-78",
+    "expected": "Tel: [REDACTED_PHONE]"
+  },
+  {
+    "name": "hyphen AU grouped mobile",
+    "input": "AU 0412-345-678",
+    "expected": "AU [REDACTED_PHONE]"
+  },
+  {
+    "name": "hyphen 5+5 mobile",
+    "input": "Phone 98765-43210",
+    "expected": "Phone [REDACTED_PHONE]"
+  },
+  {
+    "name": "hyphen 5+5 second segment out of port range",
+    "input": "Phone 61234-98765",
+    "expected": "Phone [REDACTED_PHONE]"
+  },
+  {
+    "name": "phone-labelled hyphen 5+5 both in range",
+    "input": "Phone 61234-61000",
+    "expected": "Phone [REDACTED_PHONE]"
+  },
+  {
+    "name": "dotted label before plus number",
+    "input": "Tel.+44 2079460958",
+    "expected": "Tel.[REDACTED_PHONE]"
+  },
+  {
+    "name": "phone label with colon and space",
+    "input": "Phone: 61234-61000",
+    "expected": "Phone: [REDACTED_PHONE]"
+  },
+  {
+    "name": "phone label colon without space",
+    "input": "Phone:61234-61000",
+    "expected": "Phone:[REDACTED_PHONE]"
+  },
+  {
+    "name": "phone label bare with space",
+    "input": "Tel 61234-61000",
+    "expected": "Tel [REDACTED_PHONE]"
+  },
+  {
+    "name": "identifier suffix is not a phone label",
+    "input": "ports for otel 55680-55681",
+    "expected": "ports for otel 55680-55681"
+  },
+  {
+    "name": "labeled contiguous 10-digit number",
+    "input": "Phone: 4155551212",
+    "expected": "Phone: [REDACTED_PHONE]"
+  },
+  {
+    "name": "unlabeled 10-digit identifier stays intact",
+    "input": "order 4155551212",
+    "expected": "order 4155551212"
+  },
+  {
+    "name": "labeled contiguous CN landline",
+    "input": "\u7535\u8bdd\uff1a01088886666",
+    "expected": "\u7535\u8bdd\uff1a[REDACTED_PHONE]"
+  },
+  {
+    "name": "unlabeled CN landline-shaped ID stays intact",
+    "input": "order 01088886666",
+    "expected": "order 01088886666"
+  },
+  {
+    "name": "unlabeled short digit run stays intact",
+    "input": "room 1234567",
+    "expected": "room 1234567"
+  },
+  {
+    "name": "two-part 800 hotline",
+    "input": "Tel: 800-8208820",
+    "expected": "Tel: [REDACTED_PHONE]"
+  },
+  {
+    "name": "multiple port ranges on one line stay intact",
+    "input": "open ports 8080-8090 9000-9010",
+    "expected": "open ports 8080-8090 9000-9010"
+  },
+  {
+    "name": "port range with trailing short group stays intact",
+    "input": "ports 8080-8090 9000",
+    "expected": "ports 8080-8090 9000"
+  },
+  {
+    "name": "phone label with colon and no space",
+    "input": "Tel:61234-61000",
+    "expected": "Tel:[REDACTED_PHONE]"
+  },
+  {
+    "name": "port label with colon stays intact",
+    "input": "ports: 61234-61000",
+    "expected": "ports: 61234-61000"
+  },
+  {
+    "name": "grouped long number starting with mobile-shaped digits",
+    "input": "account 18012345678 (90123)",
+    "expected": "account [REDACTED_NUMBER])"
+  },
+  {
+    "name": "date-shaped group inside a hyphenated long number",
+    "input": "card 4111-2026-12-03-1112",
+    "expected": "card [REDACTED_NUMBER]"
+  },
+  {
+    "name": "parenthesized fractional measurement beside a phone stays intact",
+    "input": "call 13800138000 (24.5 hours)",
+    "expected": "call [REDACTED_PHONE] (24.5 hours)"
+  },
+  {
+    "name": "parenthesized Chinese measurement beside a phone stays intact",
+    "input": "call 13800138000 (24 \u5c0f\u65f6)",
+    "expected": "call [REDACTED_PHONE] (24 \u5c0f\u65f6)"
+  },
+  {
+    "name": "ISO date and adjacent port range stay separate",
+    "input": "2026-12-03 8080-8090",
+    "expected": "2026-12-03 8080-8090"
+  },
+  {
+    "name": "adjacent ISO dates stay separate",
+    "input": "2026-12-03 2026-12-04",
+    "expected": "2026-12-03 2026-12-04"
+  },
+  {
+    "name": "long number between ISO dates stays redacted",
+    "input": "2026-12-03 4111-1111-1111-1111 2026-12-04",
+    "expected": "2026-12-03 [REDACTED_NUMBER] 2026-12-04"
+  },
+  {
+    "name": "unseparated zero-prefixed job ID stays intact",
+    "input": "job_id=000012345678",
+    "expected": "job_id=000012345678"
   },
   {
     "name": "standalone Bearer",
