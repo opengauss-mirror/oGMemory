@@ -1,6 +1,7 @@
 """Migration content adapter for SQL catalogs used by shared-space deployments."""
 from contextlib import contextmanager, nullcontext
 
+from core.shared_space_content import is_purged_shared_node
 from service.migration.records import NODE_FIELDS, normalize_node
 from service.migration.storage import AGFSStorage, SQLStorage
 
@@ -11,12 +12,6 @@ def portable_space_node(record):
                'shared_projection_event_id', 'job_id'}
     return {**record, 'metadata': {key: value for key, value in record['metadata'].items()
                                  if key not in runtime}}
-
-
-def _purged_tombstone(row):
-    return (row['owner_space'].startswith('space:') and row['status'] == 'ARCHIVED'
-            and row['metadata'].get('state') == 'PURGED' and 'agfs_content' not in row['metadata']
-            and all(row[key] == '' for key in ('content', 'abstract', 'overview')))
 
 
 class SharedBodyClient:
@@ -86,7 +81,7 @@ class SharedStorage(SQLStorage):
     def _node_rows(self, *, shared):
         where = "WHERE owner_space LIKE 'space:%'" if shared else "WHERE owner_space NOT LIKE 'space:%'"
         for row in self._rows('context_nodes', NODE_FIELDS, where):
-            if self.files is not None and not _purged_tombstone(row):
+            if self.files is not None and not is_purged_shared_node(row):
                 from fs.agfs_adapter.space_bridge import load_shared_row
                 load_shared_row(row, self.prefix, self.files._read)
             row['metadata'] = {key: value for key, value in row['metadata'].items() if key != 'agfs_content'}
@@ -105,7 +100,7 @@ class SharedStorage(SQLStorage):
 
     def _stage(self, records):
         for record in records:
-            if self.files is None or _purged_tombstone(record):
+            if self.files is None or is_purged_shared_node(record):
                 yield record
             else:
                 if self.bridge is None:

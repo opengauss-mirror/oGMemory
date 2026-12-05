@@ -12,6 +12,7 @@ from datetime import UTC, datetime
 from psycopg2.extras import Json, execute_values
 
 from core.models import ContextNode, IndexRecord
+from core.shared_space_content import PURGED_BODY, PURGED_NODE_STATUS, PURGED_STATE
 from index.index_record_builder import build_index_records, set_shared_projection
 from server.space_locks import lock_space_account
 from server.space_privacy import redact_item
@@ -496,18 +497,19 @@ class SpaceJobRepository:
              Json({"job_id": job_id, "space_id": space, "item_id": item_id})))
 
     def _transition_item(self, cur, item, state, job_id):
-        purge = state == "PURGED"
+        purge = state == PURGED_STATE
         cur.execute("""UPDATE space_items SET state=%s,purge_after=COALESCE(purge_after,
             NOW()+(%s * INTERVAL '1 day')),updated_at=NOW()
             WHERE account_id=%s AND space_id=%s AND item_id=%s""",
             (state, item["policy_snapshot"]["archive_keep_days"], item["account_id"], item["space_id"], item["item_id"]))
-        cur.execute("""UPDATE context_nodes SET status='ARCHIVED',version=version+1,updated_at=NOW(),
-            content=CASE WHEN %s THEN '' ELSE content END,abstract=CASE WHEN %s THEN '' ELSE abstract END,
-            overview=CASE WHEN %s THEN '' ELSE overview END,
+        cur.execute("""UPDATE context_nodes SET status=%s,version=version+1,updated_at=NOW(),
+            content=CASE WHEN %s THEN %s ELSE content END,abstract=CASE WHEN %s THEN %s ELSE abstract END,
+            overview=CASE WHEN %s THEN %s ELSE overview END,
             metadata=CASE WHEN %s THEN json_build_object('topic',metadata->>'topic',
                 'source_window',metadata->>'source_window','job_id',%s::text,'state',%s::text)::jsonb ELSE metadata END
             WHERE account_id=%s AND uri=%s""",
-            (purge, purge, purge, purge, job_id, state, item["account_id"], item["uri"]))
+            (PURGED_NODE_STATUS, purge, PURGED_BODY, purge, PURGED_BODY, purge, PURGED_BODY,
+             purge, job_id, state, item["account_id"], item["uri"]))
         self._space_event(cur, item["account_id"], item["uri"], "DELETE_CONTEXT",
                           {"ids_to_delete": [IndexRecord.generate_id(item['uri'], 0),
                                              IndexRecord.generate_id(item['uri'] + '/content.md', 2)]})

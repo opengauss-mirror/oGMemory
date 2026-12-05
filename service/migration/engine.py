@@ -415,7 +415,7 @@ class MigrationService:
         return selection
 
     def merge(self, source, *, task, recovery_factory, llm, progress=lambda **kw: None, confirmation=None,
-              timeout=30, **preflight_fields):
+              timeout=30):
         """Merge into a backed-up, exclusively admitted target instance.
 
         The instance controller supplies bound backup adapters and lifecycle
@@ -430,7 +430,7 @@ class MigrationService:
             validate_vector_target,
         )
 
-        confirmation = PreflightConfirmation.resolve(confirmation, preflight_fields)
+        confirmation = confirmation if confirmation is not None else PreflightConfirmation()
         with (
             self._validated_input(source, expected_sha256=confirmation.expected_sha256) as (package, incoming, assets),
             ExitStack() as lifetime,
