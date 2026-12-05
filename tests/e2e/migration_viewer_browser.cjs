@@ -138,3 +138,32 @@ test('mobile recovery prioritizes the gate owner and separates restoration from 
   await page.locator('#connection').filter({hasText:'业务已开放'}).waitFor();
   assert.equal(await button.isVisible(),false);
 });
+
+test('failed recovery keeps its report while the original import still owns maintenance', async t => {
+  const gate = {id:'original', mode:'import', data_phase:'modifying'};
+  const owner = {id:gate.id, kind:'import', status:'failed', phase:'interrupted',
+    maintenance:gate, error:'原导入进程中断'};
+  const failure = {id:'recovery', kind:'recover', recover_task:gate.id, status:'failed',
+    phase:'recovering', error:'备份目录无法读取'};
+  let submitted = false;
+  const page = await viewer(t, (route, endpoint) => {
+    if (endpoint === 'status') return route.fulfill({json:status(submitted ? [failure] : [preflight], gate)});
+    if (endpoint === 'jobs/original') return route.fulfill({json:owner});
+    if (endpoint === 'jobs') {
+      assert.equal(route.request().postDataJSON().recover_task, gate.id);
+      submitted = true;
+      return route.fulfill({status:202, json:{job_id:failure.id}});
+    }
+    assert.equal(endpoint, 'jobs/recovery');
+    return route.fulfill({json:failure});
+  });
+  const recover = page.getByRole('button', {name:'恢复维护任务'});
+  await recover.waitFor();
+  page.once('dialog', dialog => dialog.accept());
+  await recover.click();
+  await page.getByRole('button', {name:/恢复.*失败/}).waitFor();
+  assert.equal(await page.locator('#task-error').textContent(), failure.error);
+  assert.equal(await page.locator('#result').textContent(), failure.error);
+  assert.match(await page.locator('#connection').textContent(), /业务读写已暂停/);
+  assert.equal(await recover.isEnabled(), true);
+});

@@ -82,8 +82,16 @@ function showCompatibility(info) {
   container.append(table);
   for (const notice of info.notices || []) { const line = document.createElement('p'); line.textContent = notice; container.append(line); }
 }
+function selectArchive(id, name, {keepFile = false} = {}) {
+  if (id !== artifactId) {
+    if (!keepFile) el('file').value = '';
+    archiveName = '';
+  }
+  artifactId = id;
+  archiveName = name || archiveName;
+}
 function clearPlan() {
-  artifactId = null; archiveName = '';
+  selectArchive(null, '', {keepFile:true});
   clearPreflight();
 }
 function clearPreflight() {
@@ -103,9 +111,8 @@ function observeImport(job) {
   }
 }
 function applyPlan(job) {
-  if (artifactId !== job.result.artifact_id) { el('file').value = ''; archiveName = ''; }
-  archiveName = job.archive_name || archiveName;
-  artifactId = job.result.artifact_id; preflightId = job.id; preflightAt = job.created_at || 0;
+  selectArchive(job.result.artifact_id, job.archive_name);
+  preflightId = job.id; preflightAt = job.created_at || 0;
   el('upload').textContent = `预检通过，待导入迁移包 ID：${artifactId}。请核对目标配置后确认导入。`;
   el('plan').textContent = JSON.stringify(job.result, null, 2);
   showCompatibility(job.result.compatibility); el('plan-summary').textContent = summary(job.result) + (job.result.counts ? ` · 新增 ${job.result.counts.new} · 重复 ${job.result.counts.unchanged} · 冲突 ${job.result.counts.conflicts}` : '');
@@ -249,6 +256,7 @@ async function refresh({resume = true, showLatest = true, key, recheckGate = tru
   el('recover').hidden = !canRecover;
   const deferred = maintenanceTask && pendingSubmission && !tracked && pendingSubmission.kind !== 'recover';
   if (importGate) {
+    el('connection').textContent += ` · 原导入任务 ${importGate.slice(0,8)}`;
     if (running) el('connection').textContent += '，请等待当前任务结束。';
     else if (!canRecover) {
       el('connection').textContent += '，请刷新任务状态确认进度。';
@@ -258,7 +266,7 @@ async function refresh({resume = true, showLatest = true, key, recheckGate = tru
   if (deferred) el('connection').textContent += ' 原请求已保留。维护结束后请刷新任务状态。';
   activeJob = running?.id || null;
   if (tracked && tracked.status !== 'running') finishJob(tracked);
-  if (!running && importGate && selectionAtStart === historySelection) {
+  if (!running && importGate && showLatest && selectionAtStart === historySelection) {
     if (owner?.kind === 'import') showJob(owner);
     else {
       startTaskDisplay('正在确认维护任务', '请刷新任务状态确认进度。');
@@ -346,8 +354,7 @@ function presentJob(job, {selectPreflight, submittedArtifact}) {
       clearPlan(); el('file').value = '';
       el('upload').textContent = '请选择其他迁移包后重新预检。';
     } else {
-      if (artifactId !== retained) { el('file').value = ''; archiveName = ''; }
-      artifactId = retained; archiveName = job.archive_name || archiveName;
+      selectArchive(retained, job.archive_name);
       el('upload').textContent = `预检失败，迁移包 ${artifactId} 已保留。请查看原因后再操作。`;
     }
     controls();
@@ -403,11 +410,11 @@ async function submit(kind, {retry = false} = {}) {
   startTaskDisplay(`正在提交${kinds[kind]}任务`, '正在等待服务端受理…');
   try {
     const payload = {kind, request_id:requestId(), artifact_id:artifactId, preflight_id:preflightId, recover_task:maintenanceTask, maintenance_confirmed:true};
-    if (kind === 'preflight' && archiveName) payload.archive_name = archiveName;
+    if (!pendingSubmission && kind === 'preflight' && archiveName) payload.archive_name = archiveName;
     if (pendingSubmission) {
       if (kind !== pendingSubmission.kind) throw new Error('上次提交尚未确认，请先刷新任务状态。');
       Object.assign(payload, pendingSubmission);
-      if (kind === 'preflight') { artifactId = payload.artifact_id; archiveName = payload.archive_name || ''; }
+      if (kind === 'preflight') selectArchive(payload.artifact_id, payload.archive_name);
     }
     else { pendingSubmission=payload; sessionStorage.setItem('ogmemory-migration-pending',JSON.stringify(payload)); }
     const result = await api('jobs', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(payload)});
@@ -471,7 +478,7 @@ el('inspect').onclick = async () => {
     return;
   }
   finally { requestBusy = false; controls(); }
-  artifactId = result.artifact_id; archiveName = file.name;
+  selectArchive(result.artifact_id, file.name, {keepFile:true});
   el('upload').textContent = `已上传 ${bytes(result.size)}，正在预检…`;
   try { await submit('preflight'); } catch (error) { fail(error); }
 };
