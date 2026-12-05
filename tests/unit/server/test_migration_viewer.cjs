@@ -729,3 +729,22 @@ for (const receiptFirst of [true, false]) {
     assert.notEqual(v.el('error').textContent, old.error);
   });
 }
+
+for (const status of [401, 403]) {
+  test('authentication rejected during gate recheck shows the server reason: ' + status, async () => {
+    const v = await viewer(), gate = {mode:'import',id:'original'};
+    const reason = status === 401 ? '凭据已失效' : '需要 ROOT 权限';
+    let reads = 0;
+    v.ctx.fetch = async url => {
+      if (url.endsWith('/jobs/original')) return responseData({id:gate.id,kind:'import',status:'failed',maintenance:null});
+      assert.ok(url.endsWith('/status'));
+      if (++reads === 1) return responseData({...statusData([]),maintenance:gate});
+      return {ok:false,status,json:async()=>({error:reason})};
+    };
+    await v.el('reconnect').onclick();
+    assert.equal(reads, 2);
+    assert.equal(v.el('login-panel').hidden, false);
+    assert.equal(v.el('operations').hidden, true);
+    assert.equal(v.el('error').textContent, reason);
+  });
+}

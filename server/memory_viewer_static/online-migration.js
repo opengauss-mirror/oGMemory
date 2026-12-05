@@ -42,13 +42,16 @@ async function api(path, options = {}, current = () => true) {
   const data = await response.json().catch(() => ({error:`服务返回异常响应（HTTP ${response.status}）`}));
   if (!current()) return;
   if (!response.ok) {
+    const error = new Error(data.error || `HTTP ${response.status}`);
+    error.status = response.status;
     if (response.status === 401 || response.status === 403) {
       ++pollGeneration; uncertain = true; clearPlan();
       el('download').hidden = true;
       el('login-panel').hidden = false; el('operations').hidden = true; el('connection').textContent = '请使用实例管理员身份连接。';
+      fail(error);
       controls();
     }
-    const error = new Error(data.error || `HTTP ${response.status}`); error.status = response.status; throw error;
+    throw error;
   }
   return data;
 }
