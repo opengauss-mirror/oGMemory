@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import { readFileSync } from 'node:fs'
 import { collectTurnTraces, traceEnvelope } from '../lib/trace.js'
+import { redactString } from '../lib/redaction.js'
 import { resolveConfig } from '../lib/config.js'
 
 const config = resolveConfig()
@@ -256,6 +257,8 @@ for (const [label, wrap] of [
 }
 
 
+const benignQuotedProse = 'user said "hello world" then "testing 123" and "meeting notes"'.repeat(161).slice(0, 10000)
+
 for (const [name, input, expected] of [
   ['truncated password', '{"password":"hunter2', '[REDACTED]'],
   ['truncated credential container', 'Config: {"credentials":{"value":"opaque-example"', '[REDACTED]'],
@@ -263,6 +266,7 @@ for (const [name, input, expected] of [
   ['truncated field', '"password":"hunter2', '[REDACTED]'],
   ['escaped sensitive key', '{"pass\\u0077ord":"hunter2', '[REDACTED]'],
   ['scan budget', '['.repeat(14000), '[REDACTED_SCAN_LIMIT]'],
+  ['large benign quoted prose stays intact (issue #107)', benignQuotedProse, benignQuotedProse],
 ]) {
   test(`persists a safe placeholder for ${name}`, () => {
     const events = turnEvents()
@@ -278,6 +282,21 @@ for (const [name, input, expected] of [
     assert.equal(trace[4].assistant_message, expected)
   })
 }
+
+
+test('scan budget charges short failed fragments and parent scans before nested work', () => {
+  const markerLog = '[INFO] started [OK] done '.repeat(120)
+  assert.equal(redactString(markerLog), markerLog)
+  const embedded = 'text prefix "ignored" {"k":"v"}'
+  assert.equal(redactString(embedded, 10000, 0, { remaining: 15 }), '[REDACTED_SCAN_LIMIT]')
+  assert.equal(redactString(embedded, 10000, 0, { remaining: 500 }), embedded)
+})
+
+test('mid-scan bail debits already-scanned characters from the shared budget', () => {
+  const budget = { remaining: 3 }
+  assert.equal(redactString('[' + 'x'.repeat(200), 10000, 0, budget), '[REDACTED_SCAN_LIMIT]')
+  assert.ok(budget.remaining < 0, 'bail must debit the scanned characters so sibling fields cannot reuse them')
+})
 
 
 for (const [label, wrap] of [
