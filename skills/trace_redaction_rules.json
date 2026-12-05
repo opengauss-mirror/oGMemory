@@ -67,7 +67,7 @@
     "replacement": "$1[REDACTED_PHONE]"
   },
   {
-    "pattern": "((?<!\\\\)(\\\\*)\"(?:[Pp][Hh][Oo][Nn][Ee]|[Tt][Ee][Ll]|\\u7535\\u8bdd|\\\\u7535\\\\u8bdd)\\2\"[ \\t\\r\\n]*:[ \\t\\r\\n]*)\\d{7,12}(?=[ \\t\\r\\n]*(?:[,;}\\]]|$))",
+    "pattern": "((?<!\\\\)(\\\\*)\"(?:[Pp][Hh][Oo][Nn][Ee]|[Tt][Ee][Ll]|\\u7535\\u8bdd|\\\\u7535\\\\u8bdd)\\2\"(?:[ \\t\\r\\n]|\\\\+[nrt])*:(?:[ \\t\\r\\n]|\\\\+[nrt])*)\\d{7,12}(?=(?:[ \\t\\r\\n]|\\\\+[nrt])*(?:[,;}\\]]|$))",
     "flags": "g",
     "note": "Group 2 carries the field name quote escaping to the replacement value.",
     "replacement": "$1$2\"[REDACTED_PHONE]$2\""

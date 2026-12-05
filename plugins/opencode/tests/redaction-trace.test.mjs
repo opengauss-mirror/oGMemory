@@ -345,14 +345,19 @@ test("integer telephone fields redact in semicolon-delimited diagnostic text", (
 
 test("embedded JSON containing integer telephone fields stays decodable at each level", () => {
   const number = 861088886666;
-  const value = { phone: number, order_id: number };
+  const value = { order_id: number, phone: number };
   const expected = { ...value, phone: "[REDACTED_PHONE]" };
   const prefix = "result ";
-  let encoded = JSON.stringify(value);
-  for (let depth = 2; depth <= 3; depth++) {
-    encoded = JSON.stringify(encoded);
-    let decoded = redactString(prefix + encoded).slice(prefix.length);
-    for (let layer = 0; layer < depth; layer++) decoded = JSON.parse(decoded);
-    assert.deepEqual(decoded, expected);
+  for (const indent of [undefined, 2, "\t"]) {
+    let encoded = JSON.stringify(value, null, indent);
+    let expectedEncoded = JSON.stringify(expected, null, indent);
+    for (let depth = 2; depth <= 3; depth++) {
+      encoded = JSON.stringify(encoded);
+      expectedEncoded = JSON.stringify(expectedEncoded);
+      let decoded = redactString(prefix + encoded).slice(prefix.length);
+      assert.equal(decoded, expectedEncoded);
+      for (let layer = 0; layer < depth; layer++) decoded = JSON.parse(decoded);
+      assert.deepEqual(decoded, expected);
+    }
   }
 });

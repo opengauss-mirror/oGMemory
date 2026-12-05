@@ -600,13 +600,17 @@ def test_embedded_integer_phone_fields_keep_json_escaping_and_field_boundaries()
     expected_fragment = "result \"phone\":\"[REDACTED_PHONE]\"; \"Tel\":\"[REDACTED_PHONE]\"; \"order_id\":861088886666; \"status\":\"ok\""
     assert sanitize(fragment) == expected_fragment
 
-    value = {"phone": 861088886666, "order_id": 861088886666}
+    value = {"order_id": 861088886666, "phone": 861088886666}
     expected = {**value, "phone": "[REDACTED_PHONE]"}
     prefix = "result "
-    encoded = json.dumps(value)
-    for depth in (2, 3):
-        encoded = json.dumps(encoded)
-        decoded = sanitize(prefix + encoded).removeprefix(prefix)
-        for _ in range(depth):
-            decoded = json.loads(decoded)
-        assert decoded == expected
+    for indent in (None, 2, "\t"):
+        encoded = json.dumps(value, indent=indent)
+        expected_encoded = json.dumps(expected, indent=indent)
+        for depth in (2, 3):
+            encoded = json.dumps(encoded)
+            expected_encoded = json.dumps(expected_encoded)
+            decoded = sanitize(prefix + encoded).removeprefix(prefix)
+            assert decoded == expected_encoded
+            for _ in range(depth):
+                decoded = json.loads(decoded)
+            assert decoded == expected
