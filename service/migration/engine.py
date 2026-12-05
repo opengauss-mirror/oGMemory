@@ -241,10 +241,8 @@ class MigrationService:
                 environment = describe(self.cfg, adapter, load_model=False)
                 inv = Inventory(Path(tmp) / "source.sqlite")
                 lifetime.callback(inv.close)
-                stream = (adapter.export_records() if hasattr(adapter, 'export_records') else
-                          ((kind, record) for kind in DATASETS for record in adapter.records(kind)))
                 next_report = time.monotonic() + 1
-                for completed, (kind, record) in enumerate(stream, 1):
+                for completed, (kind, record) in enumerate(adapter.export_records(DATASETS), 1):
                     if callable(check_snapshot):
                         check_snapshot()
                     inv.add(kind, assets.capture(record) if kind == "nodes" else record)

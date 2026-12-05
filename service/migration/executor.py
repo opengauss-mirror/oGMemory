@@ -8,6 +8,7 @@ import threading
 import time
 import uuid
 
+from service.migration.diagnostics import add_export_error_hint
 from service.migration.durability import discard_export_artifacts
 from service.migration.file_lock import exclusive_file
 from service.migration.maintenance import MaintenanceError, MaintenanceStore, ResourceClosePending, sqlite_lock_contended
@@ -96,6 +97,7 @@ class ExecutorStore(MaintenanceStore):
     def _decode_job(body):
         job = json.loads(body)
         if job['kind'] == 'export':
+            add_export_error_hint(job)
             for field in ('artifact_id', 'recover_task', 'expected_sha256', 'cleanup_complete'):
                 job.pop(field, None)
         else:

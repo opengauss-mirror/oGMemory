@@ -757,7 +757,7 @@ test('export shows server destination, live counts, and an actionable snapshot t
   v.ctx.showJob({kind:'export',phase:'snapshotting',status:'running',completed:24});
   assert.match(v.el('progress-label').textContent, /24 条/);
   const job = {id:'failed',kind:'export',phase:'snapshotting',status:'failed',
-    error:'OperationDeadlineExceededError: AGFS source snapshot read exceeded its deadline'};
+    error_hint:'源端快照读取超时，请检查存储。',error:'raw diagnostic'};
   v.respond(statusData([job])); await v.ctx.refresh();
   assert.match(v.el('error').textContent, /源端快照读取超时/);
   assert.equal(v.el('result').textContent, job.error);
@@ -770,5 +770,18 @@ test('invalid export directory leaves the authenticated page ready to retry', as
   assert.match(v.el('error').textContent, /导出目录/);
   assert.equal(v.el('progress-label').textContent, '未启动导出任务');
   assert.equal(v.el('operations').hidden, false);
+  assert.equal(v.el('export').disabled, false);
+});
+
+test('an export rejected by a competing task stops waiting for acceptance', async () => {
+  const storage = new Map(), v = await viewer(storage);
+  v.ctx.fetch = async () => ({ok:false,status:409,json:async()=>({error:'已有迁移任务正在运行'})});
+  await v.el('export').onclick();
+  assert.equal(v.el('error').textContent, '已有迁移任务正在运行');
+  assert.match(v.el('progress-label').textContent, /未启动导出任务.*刷新任务状态/);
+  assert.equal(storage.has('ogmemory-migration-pending'), false);
+  assert.equal(v.el('export').disabled, true);
+  v.ctx.fetch = async () => responseData(statusData([]));
+  await v.el('retry-status').onclick();
   assert.equal(v.el('export').disabled, false);
 });

@@ -322,3 +322,21 @@ def test_failed_export_cannot_clean_another_workspaces_archive(queue, tmp_path):
     other.gate.clean_failed_exports()
     assert not other.gate.export_path(identity).exists()
     assert queue.gate.export_path(identity).read_bytes() == b'first archive'
+
+
+def test_legacy_snapshot_failure_and_new_timeout_share_a_hint(queue):
+    def timeout(path, *, progress, **kwargs):
+        progress(phase='snapshotting')
+        raise TimeoutError('new backend timeout')
+    queue.migration.export = timeout
+    live_id = str(uuid.uuid4())
+    queue.submit_export(identity=live_id)
+    hint = wait(queue, live_id)['error_hint']
+    assert 'migration_snapshot_timeout_seconds' in hint
+    legacy_id = str(uuid.uuid4())
+    diagnostic = 'OperationDeadlineExceededError: AGFS source snapshot read exceeded its deadline'
+    queue.gate.save_job(dict(id=legacy_id,kind='export',status='failed',error=diagnostic,created_at=time.time()))
+    detail = queue.get(legacy_id)
+    recent = next(job for job in queue.recent() if job['id'] == legacy_id)
+    assert detail['error_hint'] == recent['error_hint'] == hint
+    assert detail['error'] == recent['error'] == diagnostic

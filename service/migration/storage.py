@@ -42,6 +42,7 @@ class MigrationStorage(Protocol):
         same target during this uninterrupted maintenance window. Inventories
         from a package, a previous preflight or another target alone are not proof.
         """
+    def export_records(self, kinds: tuple[str, ...]) -> Iterator[tuple[str, dict]]: ...
     def records(self, kind: str) -> Iterator[dict]: ...
     def restore(self, kind: str, records: Iterable[dict]) -> None: ...
     def close(self) -> None: ...
@@ -193,6 +194,11 @@ class SQLStorage:
                         raise PackageError("target storage is not empty")
         self._finish_read()
 
+    def export_records(self, kinds):
+        for kind in kinds:
+            for record in self.records(kind):
+                yield kind, record
+
     def records(self, kind):
         if kind == "nodes":
             for r in self._rows("context_nodes", NODE_FIELDS):
@@ -210,7 +216,7 @@ class SQLStorage:
         elif kind == "archives":
             for r in self._rows("session_archives", ARCHIVE_FIELDS):
                 yield normalize_archive(r)
-        else:
+        elif kind == "relations":
             yield from self._rows("relation_edges", EDGE_FIELDS)
             # Match SQLRelationStore: use embedded edges only when this source
             # has no authoritative rows, rather than merging stale copies.
@@ -224,6 +230,8 @@ class SQLStorage:
                     if edge["from_uri"] != row["uri"]:
                         raise PackageError("embedded relation source differs from node")
                     yield _stored_edge(edge)
+        else:
+            raise PackageError(f"unsupported SQL dataset: {kind}")
         self._finish_read()
 
     def merge_nodes(self, records):
@@ -612,9 +620,11 @@ class AGFSStorage:
         for _, record in self.export_records((kind,)):
             yield record
 
-    def export_records(self, kinds=("nodes", "archives", "relations")):
+    def export_records(self, kinds):
         from fs.agfs_adapter.agfs_context_fs import uri_to_path
 
+        if not set(kinds) <= {"nodes", "archives", "relations"}:
+            raise PackageError(f"unsupported AGFS datasets: {kinds}")
         for path, meta in self._walk(self.prefix + "/accounts"):
             archive = identity(meta["uri"])[1][0] == "sessions" and meta["category"] == "history"
             kind = "archives" if archive else "nodes"

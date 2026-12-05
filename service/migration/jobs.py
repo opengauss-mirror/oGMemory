@@ -172,17 +172,15 @@ class InstanceJobs:
                                job['id'], type(exc).__name__)
                 return
             job.pop('result', None)
-            from service.migration.diagnostics import _failure_diagnostic
+            from service.migration.diagnostics import _failure_diagnostic, add_export_error_hint
             try:
                 diagnostic = _failure_diagnostic(exc, self.migration.cfg)
             except Exception:
                 diagnostic = 'Migration failed; diagnostic unavailable.'
             logger.error('migration job_id=%s kind=%s phase=%s failed: %s',
                          job['id'], job['kind'], job['phase'], diagnostic)
-            if job['kind'] == 'export' and job['phase'] == 'snapshotting' and isinstance(exc, TimeoutError):
-                job['error_hint'] = ('源端快照读取超时。请检查存储响应，或在业务低峰调大 '
-                                     'storage.migration_snapshot_timeout_seconds 后重试。')
             job.update(status='failed', error=diagnostic)
+            add_export_error_hint(job, exc)
             self.gate.save_job(job)
         finally:
             lease.__exit__(None, None, None)

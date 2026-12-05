@@ -1188,3 +1188,11 @@ def test_export_caps_archive_permissions_before_publication(tmp_path, monkeypatc
     path = tmp_path / 'export.tar.gz'
     service(Files()).export(path)
     assert path.stat().st_mode & 0o777 == expected
+
+
+def test_export_adapters_reject_an_unhandled_package_dataset():
+    from service.migration.storage import SQLStorage
+
+    for adapter in (AGFSStorage(config(), Files()), SQLStorage.__new__(SQLStorage)):
+        with pytest.raises(PackageError, match='unsupported'):
+            list(adapter.export_records(('future_dataset',)))

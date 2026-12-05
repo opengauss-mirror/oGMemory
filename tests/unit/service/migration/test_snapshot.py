@@ -104,7 +104,7 @@ def test_source_model_discovery_runs_after_writes_reopen(tmp_path):
     def adapter_factory(cfg):
         yield SimpleNamespace(backend='sql', check=lambda: None,
             description=lambda: dict(backend='sql', database_type='opengauss', database_version='7'),
-            records=lambda kind: iter(()))
+            export_records=lambda kinds: iter(()))
     snapshot = SourceSnapshot(gate, 'export-model', timeout=1)
     destination = tmp_path / 'model.tar.gz'
     MigrationService(cfg, adapter_factory=adapter_factory, snapshot_scope=snapshot.scope).export(destination)

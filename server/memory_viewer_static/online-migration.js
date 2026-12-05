@@ -120,8 +120,6 @@ function selectTab(name) {
 function jobError(job) {
   if (job.kind !== 'export') return job.error;
   if (job.error_hint) return '导出失败：' + job.error_hint;
-  if (/AGFS source snapshot read exceeded its deadline|source snapshot exceeded its write-pause budget/.test(job.error || ''))
-    return '导出失败：源端快照读取超时。请检查存储响应，或在业务低峰调大 storage.migration_snapshot_timeout_seconds 后重试。';
   return '导出失败：' + (job.error || '请查看完整报告。').trim().split('\n').pop();
 }
 function showJob(job) {
@@ -367,9 +365,11 @@ async function submit(kind, {retry = false} = {}) {
   } catch (error) {
     const rejected = [400,401,403,404,409,413,422].includes(error.status);
     if (rejected) { pendingSubmission=null; sessionStorage.removeItem('ogmemory-migration-pending'); }
-    if (kind === 'export' && error.status === 400) {
+    if (kind === 'export' && rejected) {
+      const conflict = error.status === 409;
+      if (conflict) uncertain = true;
       el('phase').textContent = '导出请求被拒绝';
-      progress(0, 1, '未启动导出任务');
+      progress(0, 1, conflict ? '未启动导出任务，请刷新任务状态。' : '未启动导出任务');
       fail(error);
       return;
     }
