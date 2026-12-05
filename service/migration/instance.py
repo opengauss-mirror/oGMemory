@@ -6,6 +6,7 @@ from pathlib import Path
 from fs.agfs_adapter.client import confirmed_rejection
 from fs.sql_adapter.pool import sql_write_settled
 from providers.vector_index.factory import canonical_vector_name
+from providers.unified_config import DEFAULT_MIGRATION_SNAPSHOT_TIMEOUT_SECONDS
 from service.migration.bundle import backup_components, configuration_binding
 from service.migration.description import validate_instance_features
 from service.migration.engine import MigrationService
@@ -28,7 +29,8 @@ class InstanceMigration:
         self.workspace = self.gate.workspace
         self.asset_root = asset_root
         self.timeout = 30 if timeout is None else timeout
-        self.snapshot_timeout = getattr(self.cfg, "migration_snapshot_timeout_seconds", 30) if timeout is None else timeout
+        self.snapshot_timeout = (getattr(self.cfg, "migration_snapshot_timeout_seconds",
+                                         DEFAULT_MIGRATION_SNAPSHOT_TIMEOUT_SECONDS) if timeout is None else timeout)
 
     def export(self, destination, *, task, progress=lambda **kw: None):
         snapshot = SourceSnapshot(self.gate, task, timeout=self.snapshot_timeout)

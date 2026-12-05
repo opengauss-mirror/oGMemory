@@ -14,7 +14,7 @@ All HTTP, MCP, and standalone indexing processes for the instance must use the s
 ogmem migration --base-url http://127.0.0.1:8090 export --output ./ogmemory-snapshot.tar.gz
 ```
 
-Set `storage.migration_export_directory` to a writable server directory for completed exports. The default is the migration workspace’s `jobs` subdirectory. Mount a host directory there for container deployments. The page shows the server path and also offers a browser download. Source snapshots may pause content writes for up to 30 seconds by default. For larger instances, increase `storage.migration_snapshot_timeout_seconds` during a quiet period. Writes resume once the snapshot is fixed.
+Set `storage.migration_export_directory` to a writable server directory for completed exports. The default is the migration workspace’s `jobs` subdirectory. Mount a host directory there for container deployments. The page shows the server path and also offers a browser download. Source snapshots may pause content writes for up to 120 seconds by default. For larger instances, increase `storage.migration_snapshot_timeout_seconds` during a quiet period. Writes resume once the snapshot is fixed.
 
 The service briefly pauses writes to persisted business content while capturing the snapshot. Reads continue, and writes resume before the archive is compressed and published. If the export process exits unexpectedly, a surviving or restarted service participant identifies the interrupted job and reopens writes. Use `ogmem migration status <job-id>` to check progress. The CLI downloads only completed exports and verifies their checksum.
 
