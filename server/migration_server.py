@@ -173,6 +173,7 @@ def create_app(
             "/memory-viewer/migration.css",
             "/memory-viewer/styles.css",
             "/memory-viewer/theme.css",
+            "/memory-viewer/theme.js",
         }:
             return None
         supplied = request.headers.get("X-API-Key", "")
@@ -218,6 +219,10 @@ def create_app(
     @app.get("/memory-viewer/migration.js")
     def javascript():
         return send_file(static / "migration.js")
+
+    @app.get("/memory-viewer/theme.js")
+    def theme_script():
+        return send_file(static / "theme.js")
 
     @app.get("/memory-viewer/styles.css")
     @app.get("/memory-viewer/theme.css")

@@ -78,8 +78,8 @@ def create_memory_viewer_blueprint(
         return send_from_directory(_STATIC_DIR, "index.html")
 
     @blueprint.get("/memory-viewer/migration")
-    def migration_instructions():
-        return send_from_directory(_STATIC_DIR, "migration-setup.html")
+    def online_migration():
+        return send_from_directory(_STATIC_DIR, "online-migration.html")
 
     # 业务查看器实际发布的静态资源白名单（含迁移说明页引用的 migration.css）。
     # migration.html / migration.js 属独立迁移服务（ogmem migration），业务服务
@@ -87,7 +87,9 @@ def create_memory_viewer_blueprint(
     # 百分号编码段、大小写差异）一律拒绝，避免黑名单被等价路径绕过。
     _VIEWER_ASSETS = frozenset({
         "index.html", "migration-setup.html", "app.js", "knowledge.js", "content.js",
+        "online-migration.js", "online-migration.css",
         "spaces.js", "tenants.js", "styles.css", "knowledge.css", "theme.css", "migration.css",
+        "theme.js",
     })
 
     @blueprint.get("/memory-viewer/<path:asset_path>")

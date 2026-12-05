@@ -62,7 +62,7 @@ class Inventory:
             "CREATE TABLE refs (source TEXT, target TEXT, account TEXT, archive INTEGER)"
         )
         self.db.execute("CREATE TABLE archives (account TEXT, id TEXT, uri TEXT)")
-        self.db.execute("CREATE TABLE locations (path TEXT PRIMARY KEY)")
+        self.db.execute("CREATE TABLE locations (path TEXT PRIMARY KEY, kind TEXT NOT NULL, key TEXT NOT NULL)")
         self.db.execute("CREATE INDEX archive_identity ON archives(account,id)")
         self.db.execute(
             "CREATE INDEX record_scope ON records "
@@ -98,9 +98,9 @@ class Inventory:
 
             uri = r["uri"] if kind == "nodes" else archive_uri(r)
             try:
-                self.db.execute("INSERT INTO locations VALUES(?)", (uri_to_path(uri),))
+                self.db.execute("INSERT INTO locations VALUES(?,?,?)", (uri_to_path(uri), kind, key))
             except sqlite3.IntegrityError as exc:
-                raise PackageError("two records resolve to the same storage path") from exc
+                raise PackageError(f"两条迁移记录映射到同一存储路径：{uri_to_path(uri)}") from exc
         if kind == "archives":
             self.db.execute(
                 "INSERT INTO archives VALUES(?,?,?)", (r["account_id"], r["archive_id"], key)
@@ -117,6 +117,12 @@ class Inventory:
                 )
         elif kind == "nodes":
             self._references(r["metadata"], key, r["account_id"])
+
+    def storage_paths(self):
+        yield from self.db.execute("SELECT path,kind,key FROM locations")
+
+    def storage_identity(self, path):
+        return self.db.execute("SELECT kind,key FROM locations WHERE path=?", (path,)).fetchone()
 
     def _references(self, value, source, account):
         if isinstance(value, dict):
@@ -355,7 +361,7 @@ class MigrationService:
                 with target_inventory(package.root / 'target.sqlite', adapter, assets) as existing:
                     selection = self._select_spaces(package, incoming, adapter, existing, vector)
                     assets.validate(package, incoming, check_declared=False)
-                    adapter.validate_restore(incoming)
+                    adapter.validate_restore(incoming, existing)
                     if not vector_free:
                         validate_vector_records(vector, embedder, self.cfg.to_provider_config().embedding_dimension, incoming)
                         verify_vector_inventory(vector, existing, include_embedding=False)
@@ -445,7 +451,7 @@ class MigrationService:
                     from service.migration.space_selection import confirm_selection
                     confirm_selection(selection, shared_selection)
                 assets.validate(package, incoming, check_declared=False)
-                adapter.validate_restore(incoming)
+                adapter.validate_restore(incoming, target)
                 indexes.validate_existing()
                 from service.migration.rebuild import verify_vector_inventory
                 if indexes.vector is not None:
@@ -464,7 +470,7 @@ class MigrationService:
                 lifetime.callback(plan.close)
                 if getattr(self.cfg, 'shared_spaces_enabled', False):
                     plan.bind_shared_source_epochs(target, preserve=bool(selection and selection['action'] == 'import'))
-                adapter.validate_restore(plan.inventory)
+                adapter.validate_restore(plan.inventory, physically_checked_inventories=(target, incoming))
                 validate_relation_endpoints(self.cfg, plan.inventory)
                 validate_lexical_records(self.cfg, plan.inventory)
                 indexes.validate_records(plan.inventory)

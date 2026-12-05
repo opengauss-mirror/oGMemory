@@ -31,13 +31,11 @@ def test_same_storage_allows_model_and_dimension_changes():
     assert source == before and cfg.st_model == 'new-model'
 
 
-@pytest.mark.parametrize('change', ['content', 'unsupported_vector', 'missing', 'unknown_database', 'unknown_vector', 'memorybot'])
+@pytest.mark.parametrize('change', ['unsupported_vector', 'missing', 'unknown_database', 'unknown_vector', 'memorybot'])
 @pytest.mark.parametrize('operation', ['preview', 'merge'])
 def test_unsupported_source_rejected_before_target_access(tmp_path, change, operation):
     source = source_environment()
-    if change == 'content':
-        source['content_storage'].update(backend='agfs', database_type=None)
-    elif change == 'unknown_database':
+    if change == 'unknown_database':
         source['content_storage']['database_type'] = None
     elif change in {'unsupported_vector', 'unknown_vector'}:
         source['vector_storage']['backend'] = 'unknown' if change == 'unsupported_vector' else None

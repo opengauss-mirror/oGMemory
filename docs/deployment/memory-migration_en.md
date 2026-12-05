@@ -22,7 +22,7 @@ Allow pending business operations such as Agent memory extraction to finish befo
 
 ## Import into the Running Target Service
 
-Online import supports empty and populated targets. The source and target must use the same content storage type. Online imports can switch between persistent openGauss, Chroma and Milvus vector backends and rebuild the index with the target model. SQL content can move between PostgreSQL and openGauss in either direction, subject to the constraints of each deployment. You can change models. The target rebuilds affected indexes with its own configuration. Export older packages again if they lack a source environment descriptor.
+Online import supports empty and populated targets. Ordinary memories support AGFS and SQL content conversion in both directions. Online imports can switch between persistent openGauss, Chroma and Milvus vector backends and rebuild the index with the target model. SQL content can move between PostgreSQL and openGauss in either direction, subject to the constraints of each deployment. You can change models. The target rebuilds affected indexes with its own configuration. Export older packages again if they lack a source environment descriptor.
 
 Shared spaces migrate as a group into an empty business target with shared spaces enabled, compatible content and SQL backends and schema, active target identities and valid source grants. Preflight reports the counts and skip reason. Changes to the selection require another preflight. Ordinary memories can still migrate unless their evidence depends on skipped shared content. Imported active rules are paused. The existing empty-target offline workflow follows below.
 
@@ -81,7 +81,7 @@ ogmem migration \
 
 Default URL: `http://127.0.0.1:8091` (`/` or `/memory-viewer/migration`). Authentication requires `auth.root_api_key` or `OGMEM_MIGRATION_API_KEY`; **anonymous access is forbidden, account Admin keys cannot substitute**, and non-GET requests enforce same-origin validation.
 
-The "Import/Export" entry inside the standard Memory Viewer provides launch instructions only. Migration mode intentionally never imports `MemoryService` and exposes only the migration UI and `/api/migration/*` endpoints.
+The Import/Export page in the standard Memory Viewer accepts a ROOT key directly, including in a fresh session during maintenance. It supports online export, upload, preflight, import, job status and recovery. For browser downloads the server verifies a temporary copy in the migration jobs directory. Allow disk space for one archive per concurrent download. The page also links to the offline setup instructions. Migration mode intentionally never imports `MemoryService` and exposes only the migration UI and `/api/migration/*` endpoints.
 
 ---
 

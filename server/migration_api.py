@@ -1,4 +1,7 @@
 """ROOT-only migration routes on the normal Memory Viewer server."""
+import hashlib
+from tempfile import TemporaryFile
+from urllib.parse import parse_qs
 from uuid import UUID
 
 from flask import Blueprint, current_app, jsonify, request, send_file
@@ -37,7 +40,14 @@ def create_migration_blueprint(get_service):
 
     @api.before_request
     def check_identity():
-        authorize()
+        if request.endpoint == 'instance_migration.download' and request.method == 'POST':
+            if request.mimetype != 'application/x-www-form-urlencoded':
+                raise UnsupportedMediaType()
+            raw = get_input_stream(request.environ, max_content_length=16 * 1024).read()
+            values = parse_qs(raw.decode('ascii'), max_num_fields=1).get('key', [])
+            authorize({'X-API-Key': values[0] if values else ''})
+        else:
+            authorize()
 
     @api.errorhandler(AuthenticationError)
     def authentication_error(exc):
@@ -82,7 +92,8 @@ def create_migration_blueprint(get_service):
         active = queue.gate.status()
         return jsonify(mode='online', storage=cfg.storage_backend,
                        vector='none' if getattr(cfg, 'agfs_retrieval_enabled', False) else cfg.vector_db_type,
-                       maintenance=public_state(queue.gate, active), jobs=recent)
+                       maintenance=public_state(queue.gate, active), jobs=recent,
+                       latest_successful_import_at=queue.gate.latest_successful_import_at())
 
     @api.post('/uploads')
     def upload():
@@ -119,7 +130,7 @@ def create_migration_blueprint(get_service):
                 raise PackageError(f'{field} must be a UUID string')
             body[field] = str(UUID(body[field]))
         queue = jobs()
-        expected_sha256 = None
+        expected_sha256 = preflight_created_at = None
         selection = None
         if kind == 'import':
             if body.get('maintenance_confirmed') is not True:
@@ -128,6 +139,7 @@ def create_migration_blueprint(get_service):
             if (preview['kind'] != 'preflight' or preview['status'] != 'succeeded'
                     or preview['artifact_id'] != body.get('artifact_id')):
                 raise PackageError('请先对选中的迁移包完成预检。')
+            preflight_created_at = preview['created_at']
             selection = preview.get('result', {}).get('shared_spaces')
             expected_sha256 = preview.get('result', {}).get('archive_sha256')
             if not expected_sha256:
@@ -135,7 +147,8 @@ def create_migration_blueprint(get_service):
         headers = dict(request.headers)
         job = queue.submit(kind, identity=body.get('request_id', ''), artifact=body.get('artifact_id'),
                            recover_task=body.get('recover_task'), expected_sha256=expected_sha256,
-                           authorize=lambda: authorize(headers), **({"shared_selection": selection} if selection else {}))
+                           preflight_created_at=preflight_created_at, shared_selection=selection,
+                           authorize=lambda: authorize(headers))
         return jsonify(job_id=job['id']), 202
 
     @api.get('/jobs/<identity>')
@@ -146,13 +159,35 @@ def create_migration_blueprint(get_service):
         result['maintenance'] = public_state(queue.gate, queue.gate.status(task))
         return jsonify(result)
 
-    @api.get('/jobs/<identity>/download')
+    @api.route('/jobs/<identity>/download', methods=['GET', 'POST'])
     def download(identity):
         queue = jobs()
         task = queue.get(identity)
         if task['kind'] != 'export' or task['status'] != 'succeeded':
             raise PackageError('导出任务尚未完成。')
         path = queue.gate.export_path(task['id'])
-        return send_file(path, as_attachment=True, download_name='ogmemory-snapshot.tar.gz')
+        if request.method != 'POST':
+            return send_file(path, as_attachment=True, download_name='ogmemory-snapshot.tar.gz')
+        # Publish only the exact bytes verified against the export receipt.
+        result = task['result']
+        verified = TemporaryFile(dir=path.parent)
+        try:
+            digest = hashlib.sha256()
+            with path.open('rb') as source:
+                while chunk := source.read(1024 * 1024):
+                    if verified.tell() + len(chunk) > result['archive_bytes']:
+                        raise PackageError('下载失败，迁移包长度与导出回执不符。')
+                    digest.update(chunk)
+                    verified.write(chunk)
+            size = verified.tell()
+            if size != result['archive_bytes'] or digest.hexdigest() != result['archive_sha256']:
+                raise PackageError('下载失败，迁移包与导出回执不符。')
+            verified.seek(0)
+            response = send_file(verified, as_attachment=True, download_name='ogmemory-snapshot.tar.gz')
+            response.content_length = size
+            return response
+        except BaseException:
+            verified.close()
+            raise
 
     return api

@@ -294,6 +294,7 @@ def test_memory_viewer_static_assets_use_allowlist(monkeypatch):
     assert client.get("/memory-viewer/app.js").status_code == 200
     assert client.get("/memory-viewer/migration-setup.html").status_code == 200
     assert client.get("/memory-viewer/migration.css").status_code == 200
+    assert client.get("/memory-viewer/theme.js").status_code == 200
     assert client.get("/memory-viewer/migration").status_code == 200
     # 迁移专用资源（migration.html / migration.js）属独立迁移服务，业务服务不发布。
     assert client.get("/memory-viewer/migration.html").status_code == 404
