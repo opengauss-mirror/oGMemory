@@ -7,7 +7,7 @@ let pendingSubmission = JSON.parse(sessionStorage.getItem('ogmemory-migration-pe
 const requestId = () => '10000000-1000-4000-8000-100000000000'.replace(/[018]/g, c => (Number(c) ^ crypto.getRandomValues(new Uint8Array(1))[0] & 15 >> Number(c) / 4).toString(16));
 let artifactId = null, preflightId = null, activeJob = null, requestBusy = false;
 let latestImportAt = 0, preflightAt = 0;
-let uncertain = false, pollGeneration = 0, statusRequest = 0;
+let uncertain = false, pollGeneration = 0, statusRequest = 0, historySelection = 0;
 const phases = {queued:'等待执行', validating:'预检', snapshotting:'创建快照', exporting:'打包', preparing:'准备数据', resolving:'处理记忆冲突', restoring:'写入数据', reindexing:'构建索引', verifying:'校验结果', publishing:'恢复业务', draining:'暂停目标业务', backing_up:'备份原数据', planning:'检查合并条件', merging:'合并记忆', recovering:'恢复备份', complete:'完成', interrupted:'进程中断'};
 const kinds = {export:'导出', preflight:'预检', import:'导入', recover:'恢复'};
 const states = {running:'进行中', succeeded:'成功', failed:'失败'};
@@ -150,8 +150,8 @@ async function resolveMissingSubmission(submission, current) {
     applyPlan(preview);
   }
 }
-async function refresh({resume = true, showLatest = true, key} = {}) {
-  const generation = pollGeneration, request = ++statusRequest;
+async function refresh({resume = true, showLatest = true, key, recheckGate = true} = {}) {
+  const generation = pollGeneration, request = ++statusRequest, selectionAtStart = historySelection;
   const current = () => generation === pollGeneration && request === statusRequest;
   const options = {signal:AbortSignal.timeout(30000)};
   if (key !== undefined) options.headers = {'X-API-Key':key};
@@ -193,7 +193,12 @@ async function refresh({resume = true, showLatest = true, key} = {}) {
     if (tracked?.status === 'running') running = tracked;
     if (importGate && !running && !owner) {
       owner = tracked?.id === importGate ? tracked : await api('jobs/' + importGate, {}, current);
-      if (owner?.status === 'running') running = owner;
+      if (!current()) return;
+      if (owner.maintenance?.id !== importGate) {
+        if (recheckGate) return refresh({resume, showLatest:showLatest && selectionAtStart === historySelection, recheckGate:false});
+        throw new Error('维护状态已变化');
+      }
+      if (owner.status === 'running') running = owner;
     }
   } catch (error) {
     if (!current()) return;
@@ -214,7 +219,7 @@ async function refresh({resume = true, showLatest = true, key} = {}) {
   if (deferred) el('connection').textContent += ' 原请求已保留。维护结束后请刷新任务状态。';
   activeJob = running?.id || null;
   if (tracked && tracked.status !== 'running') finishJob(tracked);
-  else if (!running && resume && showLatest && data.jobs.length) {
+  else if (!running && resume && showLatest && selectionAtStart === historySelection && data.jobs.length) {
     const latest = data.jobs[0];
     showJob(latest);
     if (latest.status === 'failed') fail(new Error(latest.error));
@@ -226,15 +231,16 @@ async function refresh({resume = true, showLatest = true, key} = {}) {
     button.textContent = `${kinds[entry.kind] || entry.kind} · ${states[entry.status] || entry.status} · ${entry.id.slice(0,8)}`;
     button.onclick = async () => {
       if (activeJob || requestBusy || uncertain) { fail(new Error('请先等待当前任务结束，或刷新任务状态。')); return; }
-      const selection = ++pollGeneration;
+      const selection = ++historySelection, generation = pollGeneration;
+      const selected = () => selection === historySelection && generation === pollGeneration;
       el('download').hidden = true;
       if (entry.kind === 'preflight') { clearPlan(); controls(); }
       let job;
-      try { job = await api('jobs/' + entry.id, {}, () => selection === pollGeneration); } catch (error) {
-        if (selection === pollGeneration) fail(error);
+      try { job = await api('jobs/' + entry.id, {}, selected); } catch (error) {
+        if (selected()) fail(error);
         return;
       }
-      if (selection !== pollGeneration) return;
+      if (!selected()) return;
       presentJob(job, {selectPreflight:true});
     };
     el('history').append(button);

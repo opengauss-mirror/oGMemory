@@ -566,7 +566,7 @@ test('temporary maintenance defers a missing preflight without replacing its req
   let maintenance = {id:'another-import', mode:'import'}, posted;
   v.ctx.fetch = async (url, options) => {
     if (url.endsWith('/status')) return responseData({...statusData([]), maintenance});
-    if (url.endsWith('/jobs/another-import')) return responseData({id:'another-import',kind:'import',status:'failed'});
+    if (url.endsWith('/jobs/another-import')) return responseData({id:'another-import',kind:'import',status:'failed',maintenance});
     if (options.method === 'POST') { posted = JSON.parse(options.body); return {ok:false,status:409,json:async()=>({error:'busy'})}; }
     return {ok:false, status:404, json:async()=>({error:'missing'})};
   };
@@ -632,4 +632,42 @@ test('failed receipt lookup keeps the authenticated connection and retries only 
   await v.el('retry-status').onclick();
   assert.equal(storage.has(key), false);
   assert.equal(v.el('export').disabled, false);
+});
+
+for (const nextGate of [null, {mode:'export',id:'replacement'}]) {
+  test('rechecks global maintenance when owner lookup races recovery: ' + (nextGate?.id || 'released'), async () => {
+    const v = await viewer(), gate = {mode:'import',id:'original'};
+    let reads = 0;
+    v.ctx.fetch = async url => {
+      if (url.endsWith('/status')) return responseData({...statusData([]), maintenance:++reads === 1 ? gate : nextGate});
+      assert.ok(url.endsWith('/jobs/original'));
+      return responseData({id:gate.id, kind:'import', status:'failed', maintenance:null});
+    };
+    await v.ctx.refresh();
+    assert.equal(reads, 2);
+    assert.equal(v.el('recover').hidden, true);
+    assert.equal(v.el('export').disabled, !!nextGate);
+    assert.doesNotMatch(v.el('connection').textContent, /恢复维护任务|业务读写已暂停/);
+  });
+}
+
+test('history selection during maintenance lookup preserves both the selected details and recovery action', async () => {
+  const v = await viewer(), gate = {mode:'import',id:'owner'};
+  const jobs = ['latest','selected'].map(id => ({id, kind:'export', status:'failed',error:id,counts:{id}}));
+  v.respond(statusData(jobs)); await v.ctx.refresh();
+  let release;
+  v.ctx.fetch = async url => {
+    if (url.endsWith('/status')) return responseData({...statusData(jobs), maintenance:gate});
+    if (url.endsWith('/jobs/selected')) return responseData(jobs[1]);
+    assert.ok(url.endsWith('/jobs/owner'));
+    return new Promise(resolve => {release = () => resolve(responseData({id:gate.id, kind:'import', status:'failed', maintenance:gate}));});
+  };
+  const refresh = v.ctx.refresh();
+  await new Promise(setImmediate);
+  await v.el('history').children[1].onclick();
+  release(); await refresh;
+  assert.equal(v.el('recover').hidden, false);
+  assert.equal(v.el('recover').disabled, false);
+  assert.match(v.el('connection').textContent, /请先恢复维护任务/);
+  assert.match(v.el('result').textContent, /selected/);
 });
