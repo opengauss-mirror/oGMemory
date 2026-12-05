@@ -17,7 +17,7 @@ async function viewer(storage = new Map()) {
   let response = {mode:'online', storage:'sql', vector:'opengauss', jobs:[]};
   let error = null, status = 200;
   const ctx = vm.createContext({document:{getElementById:el, createElement:() => new Element(), documentElement:{dataset:{}}}, localStorage:{getItem:()=>null},
-    sessionStorage:{getItem:k=>storage.get(k) ?? null,setItem:(k,v)=>storage.set(k,v),removeItem:k=>storage.delete(k)}, crypto:require("node:crypto").webcrypto, confirm:()=>true, setTimeout, AbortSignal, fetch:async () => { if (error) throw error; return {ok:status < 400,status,json:async()=>response}; }});
+    sessionStorage:{getItem:k=>storage.get(k) ?? null,setItem:(k,v)=>storage.set(k,v),removeItem:k=>storage.delete(k)}, location:{origin:"http://target.test"},crypto:require("node:crypto").webcrypto, confirm:()=>true, setTimeout, AbortSignal, fetch:async () => { if (error) throw error; return {ok:status < 400,status,json:async()=>response}; }});
   vm.runInContext(script, ctx);
   await new Promise(setImmediate);
   return {ctx, el, respond:data => {response = data; error = null;}, reject:e => {error = e;}, status:code => {status = code;}};
@@ -129,7 +129,7 @@ test('recovery uses the interrupted import ID from the maintenance gate', async 
   v.respond({...statusData([failed]), maintenance:{id:'original',mode:'import'}});
   await v.ctx.refresh();
   assert.equal(v.el('recover').hidden, false);
-  assert.equal(v.el('error').textContent, '导入中断');
+  assert.equal(v.el('task-error').textContent, '导入中断');
   let payload;
   v.ctx.fetch = async (url, options) => {
     if (url.endsWith('/jobs')) {
@@ -471,7 +471,7 @@ test('failed recheck leaves the current archive available without an import acti
   };
   await v.el('inspect').onclick();
   assert.match(v.el('upload').textContent,/预检失败.*archive/);
-  assert.equal(v.el('error').textContent,'invalid package');
+  assert.equal(v.el('task-error').textContent,'invalid package');
   assert.equal(v.el('inspect').disabled,false);
   assert.equal(v.el('import').disabled,true);
 });
@@ -554,7 +554,7 @@ test('terminal refresh updates history without replacing the tracked failure rep
     {id:'mine',kind:'import',phase:'merging',status:'failed',error:'my error'});
   await v.ctx.watch('mine');
   assert.match(v.el('phase').textContent,/导入.*失败/);
-  assert.equal(v.el('error').textContent,'my error');
+  assert.equal(v.el('task-error').textContent,'my error');
   assert.match(v.el('history').children[0].textContent,/导出.*成功/);
 });
 
@@ -721,12 +721,12 @@ for (const receiptFirst of [true, false]) {
       history(); await selection;
     } else {
       history(); await selection;
-      assert.equal(v.el('error').textContent, '导出失败：' + old.error);
+      assert.equal(v.el('task-error').textContent, '导出失败：' + old.error);
       receipt(); await refresh;
     }
     assert.match(v.el('phase').textContent, /成功/);
     assert.equal(v.el('download').hidden, false);
-    assert.doesNotMatch(v.el('error').textContent, /old failure/);
+    assert.doesNotMatch(v.el('task-error').textContent, /old failure/);
   });
 }
 
@@ -759,7 +759,7 @@ test('export shows server destination, live counts, and an actionable snapshot t
   const job = {id:'failed',kind:'export',phase:'snapshotting',status:'failed',
     error_hint:'源端快照读取超时，请检查存储。',error:'raw diagnostic'};
   v.respond(statusData([job])); await v.ctx.refresh();
-  assert.match(v.el('error').textContent, /源端快照读取超时/);
+  assert.match(v.el('task-error').textContent, /源端快照读取超时/);
   assert.equal(v.el('result').textContent, job.error);
 });
 
