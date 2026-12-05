@@ -18,7 +18,8 @@ BODY_FIELDS = {
 }
 TRACE_RULES = tuple(
     (re.compile(rule["pattern"], re.ASCII | (re.IGNORECASE if "i" in rule["flags"] else 0)),
-     rule["replacement"].replace("$1", r"\g<1>"), rule.get("validator"))
+     rule["replacement"].replace("$1", r"\g<1>").replace("$2", r"\g<2>"),
+     rule.get("validator"), rule.get("preserve_group"))
     for rule in json.loads(Path(__file__).with_name("trace_redaction_rules.json").read_text(encoding="utf-8"))
 )
 SECRET = re.compile(
@@ -33,6 +34,11 @@ KEY_LITERAL = re.compile(
 CLI_SECRET = re.compile(r"""(?i)(--(?:api[-_]?key|password|secret|token)[=\s]+)(?:"[^"]*"|'[^']*'|[^\s,;]+)""")
 IDENTITY_DOCUMENT = re.compile(r"\b(?:[1-9]\d{16}[\dXx]|[EeGg]\d{8})\b", re.ASCII)
 HOOK_IDENTIFIER = re.compile(r"[A-Za-z0-9._:-]{1,512}")
+PHONE_FIELD_PREFIX = '"phone":"'
+NUMERIC_FIELD_PREFIXES = {
+    "port": '"ports":"', "ports": '"ports":"',
+    "phone": PHONE_FIELD_PREFIX, "tel": PHONE_FIELD_PREFIX, "电话": PHONE_FIELD_PREFIX,
+}
 
 
 def get(event, *names):
@@ -47,19 +53,37 @@ def redact_ipv6(match):
     return "[REDACTED_IP]"
 
 
-def sanitize(value):
+def sanitize(value, *, field_name=""):
     if isinstance(value, str):
-        for pattern, replacement, validator in TRACE_RULES:
-            value = pattern.sub(redact_ipv6 if validator == "ipv6" else replacement, value)
+        prefix = NUMERIC_FIELD_PREFIXES.get(field_name.lower())
+        field_prefix = prefix if prefix and re.fullmatch(r"[0-9, \t-]+", value) else ""
+        if field_prefix:
+            value = f'{field_prefix}{value}"'
+        for pattern, replacement, validator, preserve_group in TRACE_RULES:
+            if preserve_group is not None:
+                value = pattern.sub(
+                    lambda match, group=preserve_group, redaction=replacement: match[group] or redaction,
+                    value,
+                )
+            else:
+                value = pattern.sub(redact_ipv6 if validator == "ipv6" else replacement, value)
+        if field_prefix:
+            value = value[len(field_prefix):-1]
         value = CLI_SECRET.sub(r"\1[REDACTED]", value)
         value = SECRET.sub(r"\1[REDACTED]", value)
         value = KEY_LITERAL.sub("[REDACTED]", value)
         return IDENTITY_DOCUMENT.sub("[REDACTED]", value)
     if isinstance(value, dict):
-        return {sanitize(key): "[REDACTED]" if SENSITIVE_KEY.search(key) else sanitize(item)
+        return {sanitize(key): "[REDACTED]" if SENSITIVE_KEY.search(key)
+                else sanitize(item, field_name=key)
                 for key, item in value.items()}
     if isinstance(value, list):
         return [sanitize(item) for item in value]
+    if (isinstance(value, int) and not isinstance(value, bool)
+            and NUMERIC_FIELD_PREFIXES.get(field_name.lower()) == PHONE_FIELD_PREFIX):
+        text = str(value)
+        cleaned = sanitize(text, field_name=field_name)
+        return value if cleaned == text else cleaned
     return value
 
 
