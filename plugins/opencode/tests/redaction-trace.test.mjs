@@ -319,3 +319,12 @@ test("structured port fields keep range lists while other fields are redacted", 
   assert.deepEqual(redact({ ports: "70000-71000 72000-73000" }), { ports: "[REDACTED_NUMBER]" });
   assert.deepEqual(redact({ ports: "4111-1111 1111-1111 extra" }), { ports: "[REDACTED_NUMBER] extra" });
 });
+
+
+test("structured telephone fields redact contiguous landlines without changing numeric IDs", () => {
+  const input = {"contact": {"phone": "01088886666", "Tel": "075588886666"}, "order_id": "01088886666"};
+  const expected = {"contact": {"phone": "[REDACTED_PHONE]", "Tel": "[REDACTED_PHONE]"}, "order_id": "01088886666"};
+  assert.deepEqual(redact(input), expected);
+  assert.equal(redactString(JSON.stringify(input)), JSON.stringify(expected));
+  assert.equal(redactString("result \"ports\":\"8080-8090 9000-9010\"; \"telephone_id\":\"01088886666\"; \"phone\":\"01088886666\""), "result \"ports\":\"8080-8090 9000-9010\"; \"telephone_id\":\"01088886666\"; \"phone\":\"[REDACTED_PHONE]\"");
+});

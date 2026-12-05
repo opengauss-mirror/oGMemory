@@ -24,7 +24,11 @@ _SECRET_KEY = re.compile(
     r"secret(?:[_-]access[_-]key)?|token)",
     re.IGNORECASE,
 )
-_QUOTED_JSON_FIELD = re.compile(r'("(?:\\.|[^"\\])*")\s*:\s*("(?:\\.|[^"\\])*")')
+_QUOTED_JSON_FIELD = re.compile(r'("(?:\\.|[^"\\])*")(\s*:\s*)("(?:\\.|[^"\\])*")')
+_NUMERIC_FIELD_PREFIXES = {
+    "port": '"ports":"', "ports": '"ports":"',
+    "phone": '"phone":"', "tel": '"phone":"', "电话": '"phone":"',
+}
 _SECRET_VALUE = (
     r'''(?:"(?:\\[\s\S]|[^"\\])*(?:"|\\?$)|'''
     r"'(?:''|\\[\s\S]|[^'\\])*(?:'|\\?$)|"
@@ -304,7 +308,7 @@ def sanitize_trace_text(value: str) -> str:
             return match[0]
         return "[REDACTED_IP]"
 
-    def redact_text(text, port_field=False):
+    def redact_text(text, field_name=""):
         if any(_SECRET_KEY.search(next(group for group in match.groups() if group is not None))
                for match in _YAML_MULTILINE_KEY.finditer(text)):
             return _REDACTED
@@ -320,9 +324,10 @@ def sanitize_trace_text(value: str) -> str:
                 position = match.start() + len(key) + (2 if match[1] else 0)
         parts.append(result[cursor:])
         result = "".join(parts)
-        port_prefix = '"ports":"' if port_field and re.fullmatch(r"[0-9, \t-]+", result) else ""
-        if port_prefix:
-            result = f'{port_prefix}{result}"'
+        prefix = _NUMERIC_FIELD_PREFIXES.get(field_name.lower())
+        field_prefix = prefix if prefix and re.fullmatch(r"[0-9, \t-]+", result) else ""
+        if field_prefix:
+            result = f'{field_prefix}{result}"'
         for pattern, replacement, validator, preserve_group in _TRACE_RULES:
             if preserve_group is not None:
                 result = pattern.sub(
@@ -331,7 +336,7 @@ def sanitize_trace_text(value: str) -> str:
                 )
             else:
                 result = pattern.sub(redact_ipv6 if validator == "ipv6" else replacement, result)
-        return result[len(port_prefix):-1] if port_prefix else result
+        return result[len(field_prefix):-1] if field_prefix else result
 
     def has_sensitive_json_key(text):
         for match in re.finditer(r'("(?:\\.|[^"\\])*")\s*:', text):
@@ -365,14 +370,21 @@ def sanitize_trace_text(value: str) -> str:
                 continue
             except RecursionError:
                 return _REDACTED
-            if isinstance(parsed, str) and _SECRET_KEY.search(parsed) and text[end:].lstrip().startswith(":"):
-                return _REDACTED
+            if isinstance(parsed, str):
+                if _SECRET_KEY.search(parsed) and text[end:].lstrip().startswith(":"):
+                    return _REDACTED
+                if parsed.lower() in _NUMERIC_FIELD_PREFIXES:
+                    field = _QUOTED_JSON_FIELD.match(text, match.start())
+                    if field is not None:
+                        parts.extend((text[cursor:match.start()], redact_field(field, depth)))
+                        cursor = field.end()
+                        continue
             parts.extend((text[cursor:match.start()], json.dumps(redact(parsed, depth + 1), ensure_ascii=False)))
             cursor = end
         parts.append(text[cursor:])
         return "".join(parts)
 
-    def redact(value, depth=0, port_field=False):
+    def redact(value, depth=0, field_name=""):
         if depth >= 32:
             return _REDACTED
         if isinstance(value, dict):
@@ -385,7 +397,7 @@ def sanitize_trace_text(value: str) -> str:
                     safe_key = f"{base_key}_{suffix}"
                     suffix += 1
                 result[safe_key] = _REDACTED if _SECRET_KEY.search(key) else redact(
-                    item, depth + 1, key.lower() in ("port", "ports"),
+                    item, depth + 1, key,
                 )
             return result
         if isinstance(value, list):
@@ -402,9 +414,9 @@ def sanitize_trace_text(value: str) -> str:
             except ValueError:
                 return redact_text(_QUOTED_JSON_FIELD.sub(
                     lambda match: redact_field(match, depth + 1), redact_embedded(value, depth + 1),
-                ), port_field)
+                ), field_name)
             if not isinstance(parsed, (dict, list, str)):
-                return redact_text(value, port_field)
+                return redact_text(value, field_name)
             return json.dumps(redact(parsed, depth + 1), ensure_ascii=False)
         return value
 
@@ -419,11 +431,11 @@ def sanitize_trace_text(value: str) -> str:
         if _SECRET_KEY.search(name):
             return f'{key}: "{_REDACTED}"'
         try:
-            original = json.loads(match[2])
+            original = json.loads(match[3])
         except ValueError:
             return match[0]
-        cleaned = redact(original, depth + 1, name.lower() in ("port", "ports"))
-        return match[0] if cleaned == original else f'{key}: {json.dumps(cleaned, ensure_ascii=False)}'
+        cleaned = redact(original, depth + 1, name)
+        return match[0] if cleaned == original else f'{key}{match[2]}{json.dumps(cleaned, ensure_ascii=False)}'
 
     try:
         parsed = json.loads(value)

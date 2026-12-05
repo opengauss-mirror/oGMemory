@@ -1,5 +1,27 @@
 [
   {
+    "name": "structured phone fields redact continuous landlines while IDs stay intact",
+    "input": {
+      "contact": {
+        "phone": "01088886666",
+        "Tel": "075588886666"
+      },
+      "order_id": "01088886666"
+    },
+    "expected": {
+      "contact": {
+        "phone": "[REDACTED_PHONE]",
+        "Tel": "[REDACTED_PHONE]"
+      },
+      "order_id": "01088886666"
+    }
+  },
+  {
+    "name": "embedded quoted fields keep port and phone context",
+    "input": "result \"ports\":\"8080-8090 9000-9010\"; \"telephone_id\":\"01088886666\"; \"phone\":\"01088886666\"",
+    "expected": "result \"ports\":\"8080-8090 9000-9010\"; \"telephone_id\":\"01088886666\"; \"phone\":\"[REDACTED_PHONE]\""
+  },
+  {
     "name": "structured port ranges and card numbers retain field context",
     "input": {
       "network": {

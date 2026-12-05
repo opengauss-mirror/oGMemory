@@ -33,6 +33,10 @@ KEY_LITERAL = re.compile(
 CLI_SECRET = re.compile(r"""(?i)(--(?:api[-_]?key|password|secret|token)[=\s]+)(?:"[^"]*"|'[^']*'|[^\s,;]+)""")
 IDENTITY_DOCUMENT = re.compile(r"\b(?:[1-9]\d{16}[\dXx]|[EeGg]\d{8})\b", re.ASCII)
 HOOK_IDENTIFIER = re.compile(r"[A-Za-z0-9._:-]{1,512}")
+NUMERIC_FIELD_PREFIXES = {
+    "port": '"ports":"', "ports": '"ports":"',
+    "phone": '"phone":"', "tel": '"phone":"', "电话": '"phone":"',
+}
 
 
 def get(event, *names):
@@ -47,11 +51,12 @@ def redact_ipv6(match):
     return "[REDACTED_IP]"
 
 
-def sanitize(value, *, port_field=False):
+def sanitize(value, *, field_name=""):
     if isinstance(value, str):
-        port_prefix = '"ports":"' if port_field and re.fullmatch(r"[0-9, \t-]+", value) else ""
-        if port_prefix:
-            value = f'{port_prefix}{value}"'
+        prefix = NUMERIC_FIELD_PREFIXES.get(field_name.lower())
+        field_prefix = prefix if prefix and re.fullmatch(r"[0-9, \t-]+", value) else ""
+        if field_prefix:
+            value = f'{field_prefix}{value}"'
         for pattern, replacement, validator, preserve_group in TRACE_RULES:
             if preserve_group is not None:
                 value = pattern.sub(
@@ -60,15 +65,15 @@ def sanitize(value, *, port_field=False):
                 )
             else:
                 value = pattern.sub(redact_ipv6 if validator == "ipv6" else replacement, value)
-        if port_prefix:
-            value = value[len(port_prefix):-1]
+        if field_prefix:
+            value = value[len(field_prefix):-1]
         value = CLI_SECRET.sub(r"\1[REDACTED]", value)
         value = SECRET.sub(r"\1[REDACTED]", value)
         value = KEY_LITERAL.sub("[REDACTED]", value)
         return IDENTITY_DOCUMENT.sub("[REDACTED]", value)
     if isinstance(value, dict):
         return {sanitize(key): "[REDACTED]" if SENSITIVE_KEY.search(key)
-                else sanitize(item, port_field=key.lower() in ("port", "ports"))
+                else sanitize(item, field_name=key)
                 for key, item in value.items()}
     if isinstance(value, list):
         return [sanitize(item) for item in value]

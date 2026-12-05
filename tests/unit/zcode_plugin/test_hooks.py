@@ -563,3 +563,15 @@ def test_structured_port_ranges_preserve_field_context():
     assert sanitize(value) == expected
     assert sanitize(json.dumps(value)) == json.dumps(expected)
     assert sanitize({"ports": "70000-71000 72000-73000"}) == {"ports": "[REDACTED_NUMBER]"}
+
+
+def test_structured_phone_fields_preserve_field_context():
+    with pytest.MonkeyPatch.context() as imports:
+        imports.syspath_prepend(str(SCRIPTS))
+        imports.delitem(sys.modules, "capture", raising=False)
+        from capture import sanitize
+
+    value = {"contact": {"phone": "01088886666", "Tel": "075588886666"}, "order_id": "01088886666"}
+    expected = {"contact": {"phone": "[REDACTED_PHONE]", "Tel": "[REDACTED_PHONE]"}, "order_id": "01088886666"}
+    assert sanitize(value) == expected
+    assert sanitize(json.dumps(value)) == json.dumps(expected)
