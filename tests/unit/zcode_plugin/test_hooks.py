@@ -588,3 +588,25 @@ def test_integer_phone_fields_preserve_field_context():
     expected = {**value, "contact": {"phone": "[REDACTED_PHONE]", "TEL": "[REDACTED_PHONE]"}}
     assert sanitize(value) == expected
     assert sanitize(json.dumps(value)) == json.dumps(expected)
+
+
+def test_embedded_integer_phone_fields_keep_json_escaping_and_field_boundaries():
+    with pytest.MonkeyPatch.context() as imports:
+        imports.syspath_prepend(str(SCRIPTS))
+        imports.delitem(sys.modules, "capture", raising=False)
+        from capture import sanitize
+
+    fragment = "result \"phone\":861088886666; \"Tel\":\"861088886666\"; \"order_id\":861088886666; \"status\":\"ok\""
+    expected_fragment = "result \"phone\":\"[REDACTED_PHONE]\"; \"Tel\":\"[REDACTED_PHONE]\"; \"order_id\":861088886666; \"status\":\"ok\""
+    assert sanitize(fragment) == expected_fragment
+
+    value = {"phone": 861088886666, "order_id": 861088886666}
+    expected = {**value, "phone": "[REDACTED_PHONE]"}
+    prefix = "result "
+    encoded = json.dumps(value)
+    for depth in (2, 3):
+        encoded = json.dumps(encoded)
+        decoded = sanitize(prefix + encoded).removeprefix(prefix)
+        for _ in range(depth):
+            decoded = json.loads(decoded)
+        assert decoded == expected

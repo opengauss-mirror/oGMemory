@@ -72,7 +72,7 @@ _SECRET_PATTERNS = (
 _TRACE_RULES = tuple(
     (
         re.compile(rule["pattern"], re.ASCII | (re.I if "i" in rule["flags"] else 0)),
-        rule["replacement"].replace("$1", r"\g<1>"),
+        rule["replacement"].replace("$1", r"\g<1>").replace("$2", r"\g<2>"),
         rule.get("validator"),
         rule.get("preserve_group"),
     )

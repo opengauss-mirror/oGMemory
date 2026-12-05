@@ -337,3 +337,22 @@ test("integer telephone fields redact without changing the same number in ID fie
   assert.deepEqual(redact(input), expected);
   assert.equal(redactString(JSON.stringify(input)), JSON.stringify(expected));
 });
+
+
+test("integer telephone fields redact in semicolon-delimited diagnostic text", () => {
+  assert.equal(redactString("result \"phone\":861088886666; \"Tel\":\"861088886666\"; \"order_id\":861088886666; \"status\":\"ok\""), "result \"phone\":\"[REDACTED_PHONE]\"; \"Tel\":\"[REDACTED_PHONE]\"; \"order_id\":861088886666; \"status\":\"ok\"");
+});
+
+test("embedded JSON containing integer telephone fields stays decodable at each level", () => {
+  const number = 861088886666;
+  const value = { phone: number, order_id: number };
+  const expected = { ...value, phone: "[REDACTED_PHONE]" };
+  const prefix = "result ";
+  let encoded = JSON.stringify(value);
+  for (let depth = 2; depth <= 3; depth++) {
+    encoded = JSON.stringify(encoded);
+    let decoded = redactString(prefix + encoded).slice(prefix.length);
+    for (let layer = 0; layer < depth; layer++) decoded = JSON.parse(decoded);
+    assert.deepEqual(decoded, expected);
+  }
+});

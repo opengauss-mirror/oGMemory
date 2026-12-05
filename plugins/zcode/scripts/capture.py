@@ -18,7 +18,8 @@ BODY_FIELDS = {
 }
 TRACE_RULES = tuple(
     (re.compile(rule["pattern"], re.ASCII | (re.IGNORECASE if "i" in rule["flags"] else 0)),
-     rule["replacement"].replace("$1", r"\g<1>"), rule.get("validator"), rule.get("preserve_group"))
+     rule["replacement"].replace("$1", r"\g<1>").replace("$2", r"\g<2>"),
+     rule.get("validator"), rule.get("preserve_group"))
     for rule in json.loads(Path(__file__).with_name("trace_redaction_rules.json").read_text(encoding="utf-8"))
 )
 SECRET = re.compile(

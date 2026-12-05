@@ -1,5 +1,10 @@
 [
   {
+    "name": "semicolon-delimited integer and string telephone fields redact while an ID stays intact",
+    "input": "result \"phone\":861088886666; \"Tel\":\"861088886666\"; \"order_id\":861088886666; \"status\":\"ok\"",
+    "expected": "result \"phone\":\"[REDACTED_PHONE]\"; \"Tel\":\"[REDACTED_PHONE]\"; \"order_id\":861088886666; \"status\":\"ok\""
+  },
+  {
     "name": "integer telephone fields redact while the same numeric ID stays intact",
     "input": {
       "contact": {
