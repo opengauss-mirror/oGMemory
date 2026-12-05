@@ -50,3 +50,20 @@ def test_whole_space_selection(case, reason, monkeypatch):
 def test_selection_changes_require_confirmation_in_both_directions(current, confirmed):
     with pytest.raises(PackageError, match='preflight'):
         confirm_selection({'spaces': 1, 'action': current}, {'spaces': 1, 'action': confirmed})
+
+
+def test_preflight_confirmation_replays_legacy_receipts_and_binds_new_selections():
+    from service.migration.jobs import PreflightConfirmation
+
+    preview = {'created_at': 10, 'result': {'archive_sha256': 'digest'}}
+    ordinary = PreflightConfirmation.from_preview(preview)
+    ordinary.check_replay(PreflightConfirmation.from_job({'expected_sha256': 'digest'}))
+    selection = {'action': 'import', 'spaces': 1}
+    preview['result']['shared_spaces'] = selection
+    confirmed = PreflightConfirmation.from_preview(preview)
+    saved = PreflightConfirmation.from_job(confirmed.fields())
+    confirmed.check_replay(saved)
+    with pytest.raises(PackageError, match='selection'):
+        ordinary.check_replay(saved)
+    with pytest.raises(PackageError, match='digest'):
+        PreflightConfirmation('another', selection).check_replay(saved)

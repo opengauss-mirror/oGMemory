@@ -113,3 +113,19 @@ def test_all_importable_space_tables_have_sql_rollback_coverage():
     from service.migration.space_catalog import COLUMNS
 
     assert COLUMNS.keys() <= SQL_BUSINESS_TABLES
+
+
+def test_restoring_an_active_rule_only_pauses_its_current_revision(tmp_path):
+    from contextlib import closing
+    from server.space_rules import digest
+
+    common = dict(account_id='acme', space_id='team', rule_id='r', name='Rule',
+                  state='ACTIVE', created_at=space()['created_at'], updated_at=space()['updated_at'])
+    rule = dict(common, rule_rev=2, deleted_at=None)
+    revisions = [dict(common, rule_rev=n, spec={}, spec_hash=digest({})) for n in (1, 2)]
+    catalog = [entry('space_rules', rule), *(entry('space_rule_revisions', row) for row in revisions)]
+    with closing(SpaceInventory(tmp_path / 'catalog.db', catalog)) as inv:
+        assert next(inv.restored_rows('space_rules'))['state'] == 'PAUSED'
+        assert [(r['rule_rev'], r['state']) for r in inv.restored_rows('space_rule_revisions')] == [
+            (1, 'ACTIVE'), (2, 'PAUSED')]
+        assert list(inv.rows('space_rule_revisions')) == revisions
