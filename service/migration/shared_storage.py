@@ -23,9 +23,6 @@ class SharedBodyClient:
     def read(self, path):
         return self.files._read(path)
 
-    def mkdir(self, path):
-        return self.files._mkdir(path)
-
     def write(self, path, data):
         return self.files._write(path, data)
 
@@ -45,7 +42,7 @@ class SharedStorage(SQLStorage):
     snapshot_events = (*SQLStorage.snapshot_events, 'DELETE_CONTEXT')
 
     def __init__(self, cfg, *, agfs_write_scope=None):
-        self.body_fs = self.files = None
+        self.files = None
         self.agfs_write_scope = agfs_write_scope or nullcontext
         super().__init__(cfg)
         self.backend = cfg.storage_backend
@@ -102,17 +99,20 @@ class SharedStorage(SQLStorage):
             yield from super().records(kind)
 
     def _stage(self, records):
+        if self.files is None:
+            yield from records
+            return
+        from fs.agfs_adapter.space_bridge import stage_shared_body
+
+        client = SharedBodyClient(self.files, self.agfs_write_scope)
         for record in records:
-            if self.files is None or is_purged_shared_node(record):
+            if is_purged_shared_node(record):
                 yield record
             else:
-                from fs.agfs_adapter.agfs_context_fs import AGFSContextFS
-                from fs.agfs_adapter.space_bridge import stage_shared_body
-
-                if self.body_fs is None:
-                    self.body_fs = AGFSContextFS(SharedBodyClient(self.files, self.agfs_write_scope), self.prefix)
-                pointer, _ = stage_shared_body(self.body_fs, record['uri'], record['content'],
-                                               record['abstract'], record['overview'], record['metadata'])
+                pointer, _ = stage_shared_body(
+                    client, self.prefix, record['uri'], record['content'], record['abstract'],
+                    record['overview'], record['metadata'], mkdir=self.files._mkdir,
+                )
                 yield {**record, 'metadata': {**record['metadata'], **pointer}}
 
     def restore(self, kind, records):

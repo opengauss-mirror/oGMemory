@@ -57,6 +57,7 @@ from fs.access_control import check_uri_access
 from fs.agfs_adapter.client import (
     confirmed_rejection,
     enable_registration_fence,
+    ensure_agfs_directory,
     publish_staged_file,
     rejection_status,
 )
@@ -878,37 +879,7 @@ class AGFSContextFS:
                 raise AccessDeniedError(uri, ctx.account_id, "Invalid URI format")
 
     def _mkdir_p(self, path: str) -> None:
-        """Create a directory recursively, ignoring if it exists.
-
-        Args:
-            path: Directory path to create
-        """
-        # Remove trailing slash for processing
-        path = path.rstrip("/")
-
-        # If path is just the mount prefix, it already exists
-        if path == self._mount_prefix:
-            return
-
-        # Build path components and create recursively.
-        # Skip any component that falls within the mount prefix —
-        # the mount point already exists and AGFS forbids mkdir on it.
-        prefix_parts = self._mount_prefix.strip("/").split("/") if self._mount_prefix else []
-        parts = [p for p in path.split("/") if p]  # skip empty strings
-        current_path = ""
-
-        for idx, part in enumerate(parts):
-            current_path += "/" + part
-            # Skip mkdir for components within the mount prefix
-            if idx < len(prefix_parts):
-                continue
-            try:
-                self._client.mkdir(current_path)
-            except AGFSClientError as e:
-                # Ignore "already exists" errors
-                if "exists" not in str(e).lower():
-                    # Re-raise if it's not an "exists" error
-                    raise
+        ensure_agfs_directory(self._client, path, existing_root=self._mount_prefix)
 
     def _write_file(self, path: str, content: str) -> None:
         """Write content to a file.

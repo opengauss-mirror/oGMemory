@@ -19,6 +19,7 @@ from core.agfs_layout import SHARED_CONTENT_DIRECTORY
 from core.errors import NodeBrokenError
 from core.operation_deadline import check_deadline, current_deadline, operation_deadline_at
 from fs.agfs_adapter.agfs_context_fs import AGFSContextFS
+from fs.agfs_adapter.client import ensure_agfs_directory
 from fs.sql_adapter.pool import SharedConnectionPool
 from fs.sql_adapter.sql_context_fs import SQLContextFS, _resource_mutation_lock_key
 
@@ -47,7 +48,7 @@ def _remove_body(client, path, *, recursive=False):
             raise
 
 
-def stage_shared_body(agfs, uri, content, abstract, overview, metadata, *, register_stage=None):
+def stage_shared_body(client, prefix, uri, content, abstract, overview, metadata, *, mkdir, register_stage=None):
     """Publish immutable AGFS content and return its SQL pointer and optional GC ID."""
     package = {key: value for key, value in (metadata or {}).items()
                if key in {"package_skill_md", "package_files", "fields"}}
@@ -55,10 +56,9 @@ def stage_shared_body(agfs, uri, content, abstract, overview, metadata, *, regis
                           "overview": overview, "metadata": package},
                          ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
     digest = hashlib.sha256(payload).hexdigest()
-    directory = _content_directory(agfs._mount_prefix, uri)
+    directory = _content_directory(prefix, uri)
     path = f"{directory}/{digest}.json"
     stage_id = hashlib.sha256(f"agfs-stage:{path}".encode()).hexdigest()[:32] if register_stage else None
-    client = agfs._client
     try:
         existing = client.read(path)
     except AGFSClientError as exc:
@@ -67,7 +67,7 @@ def stage_shared_body(agfs, uri, content, abstract, overview, metadata, *, regis
         if register_stage is not None:
             register_stage(stage_id, digest)
         temporary = f"{path}.{stage_id or uuid.uuid4().hex}.tmp"
-        agfs._mkdir_p(directory)
+        mkdir(directory)
         client.write(temporary, payload)
         try:
             client.mv(temporary, path)
@@ -153,8 +153,11 @@ class AGFSSpaceBridge(SQLContextFS):
             account = urlsplit(uri).netloc
             self._acquire_resource_mutation_lock(cur, account, uri)
             register_stage = partial(self._record_stage, account, uri)
+        client, prefix = self._agfs._client, self._agfs._mount_prefix
+        mkdir = partial(ensure_agfs_directory, client, existing_root=prefix)
         pointer, stage_id = stage_shared_body(
-            self._agfs, uri, content, abstract, overview, metadata, register_stage=register_stage,
+            client, prefix, uri, content, abstract, overview, metadata,
+            mkdir=mkdir, register_stage=register_stage,
         )
         if stage_id is not None:
             cur.execute("DELETE FROM outbox_events WHERE event_id=%s AND account_id=%s AND event_type='RECLAIM_AGFS_STAGE'",

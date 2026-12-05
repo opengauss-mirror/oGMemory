@@ -63,6 +63,23 @@ def write_recovery_file(client, path, data, *, write_scope=nullcontext):
             response.close()
 
 
+def ensure_agfs_directory(client, path, *, existing_root):
+    """Create parents below a mount or another directory known to exist."""
+    if path.rstrip("/") == existing_root:
+        return
+    depth = len(existing_root.strip("/").split("/")) if existing_root else 0
+    current = ""
+    for index, part in enumerate(part for part in path.split("/") if part):
+        current += "/" + part
+        if index < depth:
+            continue
+        try:
+            client.mkdir(current)
+        except AGFSClientError as exc:
+            if "exists" not in str(exc).lower():
+                raise
+
+
 def enable_registration_fence(client):
     """Tag SDK requests in the registering context, including lifecycle binding writes."""
     if not isinstance(client, AGFSClient):

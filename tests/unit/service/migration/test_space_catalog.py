@@ -98,13 +98,14 @@ def test_unconfirmed_shared_body_move_stays_pending_after_readback_not_found(tmp
     files._read.side_effect = AGFSClientError('not found')
     storage = SharedStorage.__new__(SharedStorage)
     storage.files = files
-    storage.body_fs = None
-    storage.prefix = '/local'
+    storage.prefix = '/local/tenant'
     storage.agfs_write_scope = lambda: gate.mutation('task', component='agfs-body', settled=confirmed_rejection)
     record = {'uri': 'ctx://acme/users/alice/memories/preferences/editor', 'content': 'body',
               'abstract': '', 'overview': '', 'owner_space': 'user:alice', 'metadata': {}}
     with pytest.raises(AGFSClientError, match='not found'):
         list(storage._stage([record]))
+    files._mkdir.assert_called_once()
+    assert files._mkdir.call_args.args[0].startswith('/local/tenant/accounts/acme/.space-content/')
     assert files.client.mv.call_count == 1 and files._read.call_count == 2
     with pytest.raises(TimeoutError):
         gate.wait_drained('task', 0)
