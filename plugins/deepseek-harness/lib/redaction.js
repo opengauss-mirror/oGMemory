@@ -82,7 +82,11 @@ const RULES = JSON.parse(readFileSync(new URL("./trace_redaction_rules.json", im
     return [regex, replacement];
   });
 
-export function redactString(value, maxLength = MAX_STRING, jsonDepth = 0, budget = { remaining: 262144 }) {
+function isPortField(key) {
+  return ["port", "ports"].includes(key.toLowerCase());
+}
+
+export function redactString(value, maxLength = MAX_STRING, jsonDepth = 0, budget = { remaining: 262144 }, portField = false) {
   if (jsonDepth > MAX_DEPTH) return "[REDACTED_NESTED_JSON]";
   let output;
   try {
@@ -126,7 +130,7 @@ export function redactString(value, maxLength = MAX_STRING, jsonDepth = 0, budge
     let original;
     try { original = JSON.parse(encoded); }
     catch { return field; }
-    const cleaned = redactString(original, maxLength, jsonDepth + 1, budget);
+    const cleaned = redactString(original, maxLength, jsonDepth + 1, budget, isPortField(name));
     return cleaned === original ? field : `${key}:${JSON.stringify(cleaned)}`;
   });
   const assignments = /(?:--([A-Za-z_][A-Za-z0-9_.-]*)\s+|\b([A-Za-z_][A-Za-z0-9_.-]*)[ \t]*[:=][ \t]*)(?:(?:Bearer|Basic)\s+)?(?:"(?:\\[\s\S]|[^"\\])*(?:"|\\?$)|'(?:''|\\[\s\S]|[^'\\])*(?:'|\\?$)|\\[\s\S]?|[^\s,;'"\\])+/gi;
@@ -143,7 +147,11 @@ export function redactString(value, maxLength = MAX_STRING, jsonDepth = 0, budge
     cursor = assignments.lastIndex;
   }
   output = cleaned + output.slice(cursor);
+  // Use the same quoted field syntax as serialized JSON for a scalar port field.
+  const portPrefix = portField && /^[\d, \t-]+$/.test(output) ? '"ports":"' : "";
+  if (portPrefix) output = `${portPrefix}${output}"`;
   for (const [pattern, replacement] of RULES) output = output.replace(pattern, replacement);
+  if (portPrefix) output = output.slice(portPrefix.length, -1);
   output = output
     .replace(/\b[A-Z0-9._%+-]+@[A-Z0-9.-]*$/i, "[REDACTED_TRUNCATED]")
     .replace(/\b(?:sk-(?:proj-)?|gh[pousr]_|github_pat_|glpat-|xox[baprs]-)[A-Za-z0-9_-]*$/i, "[REDACTED_TRUNCATED]");
@@ -157,7 +165,7 @@ export function redact(value, options = {}) {
   state.nodes += 1;
   if (state.nodes > (options.maxNodes || MAX_NODES)) return "[NODE_LIMIT]";
   if (depth > (options.maxDepth || MAX_DEPTH)) return "[DEPTH_LIMIT]";
-  if (typeof value === "string") return redactString(value, MAX_STRING, depth + 1, budget);
+  if (typeof value === "string") return redactString(value, MAX_STRING, depth + 1, budget, options.portField);
   if (typeof value === "number") {
     const text = String(value);
     const cleaned = redactString(text, MAX_STRING, depth + 1, budget);
@@ -171,7 +179,7 @@ export function redact(value, options = {}) {
     const result = [];
     for (const item of value) {
       if (state.nodes >= (options.maxNodes || MAX_NODES)) { result.push("[NODE_LIMIT]"); break; }
-      result.push(redact(item, { ...options, state, budget, depth: depth + 1 }));
+      result.push(redact(item, { ...options, state, budget, depth: depth + 1, portField: false }));
     }
     return result;
   }
@@ -188,7 +196,8 @@ export function redact(value, options = {}) {
       for (let suffix = 2; Object.hasOwn(result, safeKey); suffix++) safeKey = `${baseKey}_${suffix}`;
       const item = descriptor.value;
       const redacted = !("value" in descriptor) ? "[GETTER]" :
-        isSecretKey(key) ? "[REDACTED]" : redact(item, { ...options, state, budget, depth: depth + 1 });
+        isSecretKey(key) ? "[REDACTED]" :
+          redact(item, { ...options, state, budget, depth: depth + 1, portField: isPortField(key) });
       if (redacted !== undefined) Object.defineProperty(result, safeKey, {
         value: redacted, enumerable: true, configurable: true, writable: true,
       });

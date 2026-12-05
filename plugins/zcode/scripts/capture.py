@@ -47,8 +47,11 @@ def redact_ipv6(match):
     return "[REDACTED_IP]"
 
 
-def sanitize(value):
+def sanitize(value, *, port_field=False):
     if isinstance(value, str):
+        port_prefix = '"ports":"' if port_field and re.fullmatch(r"[0-9, \t-]+", value) else ""
+        if port_prefix:
+            value = f'{port_prefix}{value}"'
         for pattern, replacement, validator, preserve_group in TRACE_RULES:
             if preserve_group is not None:
                 value = pattern.sub(
@@ -57,12 +60,15 @@ def sanitize(value):
                 )
             else:
                 value = pattern.sub(redact_ipv6 if validator == "ipv6" else replacement, value)
+        if port_prefix:
+            value = value[len(port_prefix):-1]
         value = CLI_SECRET.sub(r"\1[REDACTED]", value)
         value = SECRET.sub(r"\1[REDACTED]", value)
         value = KEY_LITERAL.sub("[REDACTED]", value)
         return IDENTITY_DOCUMENT.sub("[REDACTED]", value)
     if isinstance(value, dict):
-        return {sanitize(key): "[REDACTED]" if SENSITIVE_KEY.search(key) else sanitize(item)
+        return {sanitize(key): "[REDACTED]" if SENSITIVE_KEY.search(key)
+                else sanitize(item, port_field=key.lower() in ("port", "ports"))
                 for key, item in value.items()}
     if isinstance(value, list):
         return [sanitize(item) for item in value]

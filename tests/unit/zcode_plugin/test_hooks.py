@@ -546,3 +546,20 @@ def test_stop_uses_one_reply_and_trace_id_across_outputs(tmp_path, trace_fields,
     stop, write = deliveries[-2:]
     assert stop["trace_id"] == stop["event"]["trace_id"] == (next(iter(trace_fields.values()), stop["request_id"]))
     assert stop["event"]["assistant_message"] == write["messages"][-1]["content"] == "reply"
+
+
+def test_structured_port_ranges_preserve_field_context():
+    with pytest.MonkeyPatch.context() as imports:
+        imports.syspath_prepend(str(SCRIPTS))
+        imports.delitem(sys.modules, "capture", raising=False)
+        from capture import sanitize
+
+    value = {
+        "network": {"ports": "8080-8090 9000-9010", "Port": "49152-65535 60000-61000"},
+        "card": "4111-1111 1111-1111",
+        "unrelated_ports": "8080-8090 9000-9010",
+    }
+    expected = {**value, "card": "[REDACTED_NUMBER]", "unrelated_ports": "[REDACTED_NUMBER]"}
+    assert sanitize(value) == expected
+    assert sanitize(json.dumps(value)) == json.dumps(expected)
+    assert sanitize({"ports": "70000-71000 72000-73000"}) == {"ports": "[REDACTED_NUMBER]"}

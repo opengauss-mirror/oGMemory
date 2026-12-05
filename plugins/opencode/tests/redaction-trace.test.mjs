@@ -305,3 +305,17 @@ test("credential-like and private key fields are redacted by key name", () => {
   assert.equal(redact({ credentials: "super-secret-value" }).credentials, "[REDACTED]");
   assert.equal(redact({ private_key: "raw-key-material" }).private_key, "[REDACTED]");
 });
+
+
+test("structured port fields keep range lists while other fields are redacted", () => {
+  const input = {
+    network: { ports: "8080-8090 9000-9010", Port: "49152-65535 60000-61000" },
+    card: "4111-1111 1111-1111",
+    unrelated_ports: "8080-8090 9000-9010",
+  };
+  const expected = { ...input, card: "[REDACTED_NUMBER]", unrelated_ports: "[REDACTED_NUMBER]" };
+  assert.deepEqual(redact(input), expected);
+  assert.equal(redactString(JSON.stringify(input)), JSON.stringify(expected));
+  assert.deepEqual(redact({ ports: "70000-71000 72000-73000" }), { ports: "[REDACTED_NUMBER]" });
+  assert.deepEqual(redact({ ports: "4111-1111 1111-1111 extra" }), { ports: "[REDACTED_NUMBER] extra" });
+});

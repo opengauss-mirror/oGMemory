@@ -1,5 +1,35 @@
 [
   {
+    "name": "structured port ranges and card numbers retain field context",
+    "input": {
+      "network": {
+        "ports": "8080-8090 9000-9010",
+        "Port": "49152-65535 60000-61000"
+      },
+      "card": "4111-1111 1111-1111",
+      "unrelated_ports": "8080-8090 9000-9010"
+    },
+    "expected": {
+      "network": {
+        "ports": "8080-8090 9000-9010",
+        "Port": "49152-65535 60000-61000"
+      },
+      "card": "[REDACTED_NUMBER]",
+      "unrelated_ports": "[REDACTED_NUMBER]"
+    }
+  },
+  {
+    "name": "structured ports require a valid range list",
+    "input": {
+      "ports": "70000-71000 72000-73000",
+      "port": "4111-1111 1111-1111 extra"
+    },
+    "expected": {
+      "ports": "[REDACTED_NUMBER]",
+      "port": "[REDACTED_NUMBER] extra"
+    }
+  },
+  {
     "name": "numeric card",
     "input": {
       "card_number": 4111111111111111
