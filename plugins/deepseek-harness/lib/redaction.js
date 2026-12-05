@@ -37,15 +37,27 @@ function redactEmbeddedJson(text, maxLength, depth, budget) {
   let result = "";
   let cursor = 0;
   const quotedField = /("(?:\\.|[^"\\])*")(\s*:\s*)("(?:\\.|[^"\\])*")/y;
+  let sensitiveKeyScan;
+  const hasSensitiveKey = () => {
+    if (sensitiveKeyScan === undefined) {
+      budget.remaining -= text.length;
+      sensitiveKeyScan = budget.remaining < 0 ? "[REDACTED_SCAN_LIMIT]" : hasSensitiveJsonKey(text);
+    }
+    return sensitiveKeyScan;
+  };
   for (let match; (match = starts.exec(text));) {
-    budget.remaining -= text.length;
-    if (budget.remaining < 0) return "[REDACTED_SCAN_LIMIT]";
     const start = match.index;
     let parsedFragment = false;
     let nesting = 0;
     let quoted = false;
     let escaped = false;
+    let scanned = 0;
     for (let end = start; end < text.length; end++) {
+      scanned += 1;
+      if (budget.remaining - scanned < 0) {
+        budget.remaining -= scanned;
+        return "[REDACTED_SCAN_LIMIT]";
+      }
       const char = text[end];
       if (quoted) {
         if (escaped) escaped = false;
@@ -59,6 +71,9 @@ function redactEmbeddedJson(text, maxLength, depth, budget) {
         if (nesting !== 0) continue;
       }
       try {
+        budget.remaining -= scanned;
+        scanned = 0;
+        if (budget.remaining < 0) return "[REDACTED_SCAN_LIMIT]";
         const parsed = JSON.parse(text.slice(start, end + 1));
         if (typeof parsed === "string") {
           if (isSecretKey(parsed) && /^\s*:/.test(text.slice(end + 1))) return "[REDACTED]";
@@ -81,7 +96,13 @@ function redactEmbeddedJson(text, maxLength, depth, budget) {
       } catch { /* Continue scanning text for the next JSON fragment. */ }
       break;
     }
-    if (!parsedFragment && hasSensitiveJsonKey(text)) return "[REDACTED]";
+    budget.remaining -= scanned;
+    if (budget.remaining < 0) return "[REDACTED_SCAN_LIMIT]";
+    if (!parsedFragment) {
+      const keyScan = hasSensitiveKey();
+      if (keyScan === "[REDACTED_SCAN_LIMIT]") return keyScan;
+      if (keyScan) return "[REDACTED]";
+    }
   }
   return result + text.slice(cursor);
 }
