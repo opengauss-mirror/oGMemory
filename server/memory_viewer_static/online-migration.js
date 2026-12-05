@@ -5,7 +5,7 @@ const authHeaders = () => ({'X-API-Key':sessionStorage.getItem('ogmemory-viewer-
 let maintenanceTask = null, retryableRequest = null, connectionSummary = '';
 let pendingSubmission = JSON.parse(sessionStorage.getItem('ogmemory-migration-pending') || 'null');
 const requestId = () => '10000000-1000-4000-8000-100000000000'.replace(/[018]/g, c => (Number(c) ^ crypto.getRandomValues(new Uint8Array(1))[0] & 15 >> Number(c) / 4).toString(16));
-let archiveName = '', artifactId = null, preflightId = null, activeJob = null, requestBusy = false;
+let downloadEndpoint = '', archiveName = '', artifactId = null, preflightId = null, activeJob = null, requestBusy = false;
 let latestImportAt = 0, preflightAt = 0;
 let uncertain = false, pollGeneration = 0, statusRequest = 0, historySelection = 0;
 const phases = {queued:'等待执行', validating:'预检', snapshotting:'创建快照', exporting:'打包', preparing:'准备数据', resolving:'处理记忆冲突', restoring:'写入数据', reindexing:'构建索引', verifying:'校验结果', publishing:'恢复业务', draining:'暂停目标业务', backing_up:'备份原数据', planning:'检查合并条件', merging:'合并记忆', recovering:'恢复备份', complete:'完成', interrupted:'进程中断'};
@@ -127,6 +127,12 @@ function jobError(job) {
 function archiveLabel(job) {
   return job.archive_name || job.result?.export_path?.split(/[\\/]/).pop() || '';
 }
+function startTaskDisplay(label, progressLabel) {
+  el('task-context').textContent = el('task-error').textContent = el('result-summary').textContent = el('result').textContent = '';
+  el('download').hidden = el('copy-path').hidden = true;
+  el('phase').textContent = label;
+  progress(null, null, progressLabel);
+}
 function showJob(job) {
   el('task-context').textContent = [archiveLabel(job), job.id?.slice(0,8)].filter(Boolean).join(' · ');
   el('task-error').textContent = job.status === 'failed' ? jobError(job) : '';
@@ -141,7 +147,7 @@ function showJob(job) {
     const done = job.completed ?? job.index_records;
     progress(done, job.total, job.total ? `${done || 0} / ${job.total}` : done ? `已处理 ${done} 条，任务仍在进行` : '处理中，请稍候…');
   } else if (job.status === 'succeeded') progress(1, 1, job.result?.export_path ? '已保存到服务端：' + job.result.export_path : '此任务已完成');
-  else { el('progress').value = 0; el('progress-label').textContent = job.maintenance?.data_phase === 'restored' ? '导入失败，原数据已恢复。' : maintenanceTask ? '目标仍在维护，请查看任务失败原因。' : '任务失败；请查看原因后重试。'; }
+  else { el('progress').value = 0; el('progress-label').textContent = job.maintenance?.data_phase === 'restored' ? '导入失败，原数据已恢复。' : maintenanceTask ? '目标仍在维护，请查看任务失败原因。' : '任务失败，请查看原因。'; }
   if (job.maintenance_started_at && job.status === 'running') el('progress-label').textContent += ` · 目标维护 ${Math.floor(Date.now()/1000-job.maintenance_started_at)} 秒`;
   if (job.error_action === 'replace_archive') el('progress-label').textContent = '请选择其他迁移包。';
   if (job.status === 'succeeded' && job.result?.outcome === 'restored') el('phase').textContent = '该任务的原数据已恢复';
@@ -255,10 +261,7 @@ async function refresh({resume = true, showLatest = true, key, recheckGate = tru
   if (!running && importGate && selectionAtStart === historySelection) {
     if (owner?.kind === 'import') showJob(owner);
     else {
-      el('phase').textContent = '正在确认维护任务';
-      el('download').hidden = el('copy-path').hidden = true;
-      el('task-context').textContent = el('task-error').textContent = el('result-summary').textContent = el('result').textContent = '';
-      progress(null, null, '请刷新任务状态确认进度。');
+      startTaskDisplay('正在确认维护任务', '请刷新任务状态确认进度。');
     }
   } else if (!running && !importGate && !tracked && resume && showLatest && selectionAtStart === historySelection && data.jobs.length) {
     showJob(data.jobs[0]);
@@ -296,6 +299,7 @@ async function refresh({resume = true, showLatest = true, key, recheckGate = tru
   return true;
 }
 function offerDownload({id, result}) {
+  downloadEndpoint = apiBase + 'jobs/' + encodeURIComponent(id) + '/download';
   const copy = el('copy-path');
   copy.textContent = '复制服务端路径';
   async function copyPath() {
@@ -312,7 +316,8 @@ function offerDownload({id, result}) {
   button.onclick = () => {
     // A native attachment download streams to disk even on plain HTTP.
     const form = document.createElement('form');
-    form.method = 'post'; form.action = apiBase + 'jobs/' + encodeURIComponent(id) + '/download';
+    el('task-error').textContent = '';
+    form.method = 'post'; form.action = downloadEndpoint;
     form.target = 'archive-download';
     const key = document.createElement('input');
     key.type = 'hidden'; key.name = 'key'; key.value = authHeaders()['X-API-Key'];
@@ -321,11 +326,13 @@ function offerDownload({id, result}) {
   };
 }
 el('download-frame').onload = () => {
-  const body = el('download-frame').contentDocument?.body?.textContent;
+  const doc = el('download-frame').contentDocument;
+  if (el('operations').hidden || el('download').hidden || !doc || doc.URL !== location.origin + downloadEndpoint) return;
+  const body = doc.body?.textContent;
   if (body) {
     let message;
     try { message = JSON.parse(body).error; } catch {}
-    fail(new Error(message || '下载失败，请重新检查连接。'));
+    el('task-error').textContent = message || '下载失败，请重新检查连接。';
   }
 };
 function handlePollError(error) { uncertain = true; controls(); fail(new Error(`${error.message}。任务状态尚未确认，请刷新任务状态，勿重复提交。`)); }
@@ -393,12 +400,7 @@ async function submit(kind, {retry = false} = {}) {
   }
   retryableRequest = null;
   el('error').textContent = ''; ++pollGeneration; requestBusy = true; controls();
-  el('task-context').textContent = el('task-error').textContent = '';
-  el('download').hidden = el('copy-path').hidden = true;
-  if (kind === 'export') {
-    el('phase').textContent = '正在提交导出任务';
-    progress(null, null, '正在等待服务端受理…');
-  }
+  startTaskDisplay(`正在提交${kinds[kind]}任务`, '正在等待服务端受理…');
   try {
     const payload = {kind, request_id:requestId(), artifact_id:artifactId, preflight_id:preflightId, recover_task:maintenanceTask, maintenance_confirmed:true};
     if (kind === 'preflight' && archiveName) payload.archive_name = archiveName;
@@ -456,7 +458,7 @@ el('inspect').onclick = async () => {
     return;
   }
   const file = el('file').files[0]; if (!file) return;
-  ++pollGeneration; clearPlan(); requestBusy = true; controls(); el('error').textContent = ''; el('phase').textContent = '上传迁移包';
+  ++pollGeneration; clearPlan(); requestBusy = true; controls(); el('error').textContent = ''; startTaskDisplay('上传迁移包', '正在上传…');
   let result;
   try { result = await upload(file); }
   catch (error) {

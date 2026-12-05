@@ -40,10 +40,12 @@ test('selected task owns its feedback, confirmation, path and download', async t
   const exported = {id:'export-id',kind:'export',status:'succeeded',phase:'complete',created_at:time-30,
     updated_at:time-15,result:{export_path:'/exports/saved.tar.gz'}};
   const jobs = [invalid, preflight, exported];
+  let refuseDownload = false;
   const page = await viewer(t, (route, endpoint) => {
     if (endpoint === 'status') return route.fulfill({json:status(jobs)});
     if (endpoint === 'jobs/export-id/download') {
       assert.equal(route.request().method(), 'POST');
+      if (refuseDownload) return route.fulfill({status:400,json:{error:'下载失败：包摘要不一致'}});
       return route.fulfill({headers:{'Content-Disposition':'attachment; filename=saved.tar.gz'},body:'test archive'});
     }
     const job = jobs.find(item => endpoint === 'jobs/' + item.id);
@@ -68,6 +70,13 @@ test('selected task owns its feedback, confirmation, path and download', async t
   const download = page.waitForEvent('download');
   await page.getByRole('button',{name:'下载到本机'}).click();
   assert.equal((await download).suggestedFilename(), 'saved.tar.gz');
+  refuseDownload = true;
+  await page.getByRole('button',{name:'下载到本机'}).click();
+  await page.locator('#task-error').filter({hasText:'包摘要不一致'}).waitFor();
+  await plan.click();
+  await page.waitForFunction(()=>document.querySelector('#task-context').textContent.includes('team.tar.gz'));
+  assert.equal(await page.locator('#task-error').textContent(), '');
+  assert.equal(await page.locator('#error').textContent(), '');
   await page.getByRole('button',{name:/预检.*broken\.tar\.gz/}).click();
   await page.locator('#task-error').filter({hasText:'重新选择文件'}).waitFor();
   assert.equal(await page.locator('#download').isVisible(), false);
