@@ -1,5 +1,12 @@
-const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '::1'])
 const ENV_REF = /^[A-Za-z_][A-Za-z0-9_]*$/
+
+// WHATWG url.hostname keeps IPv6 brackets, canonicalizes every textual form
+// of "::1" to "[::1]", and has already parsed and validated IPv4 dotted
+// quads before this point, so loopback detection reduces to three checks.
+function isLoopbackHost(hostname) {
+  const host = hostname.toLowerCase()
+  return host === 'localhost' || host === '[::1]' || /^127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(host)
+}
 
 export const DEFAULT_CONFIG = Object.freeze({
   baseUrl: 'http://127.0.0.1:8090',
@@ -111,7 +118,7 @@ function normalizeBaseUrl(value, allowInsecureHttp) {
   if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password || url.search || url.hash) {
     throw new TypeError('ogmemory: baseUrl must be a credential-free HTTP(S) origin or path')
   }
-  if (url.protocol === 'http:' && !LOOPBACK_HOSTS.has(url.hostname) && allowInsecureHttp !== true) {
+  if (url.protocol === 'http:' && !isLoopbackHost(url.hostname) && allowInsecureHttp !== true) {
     throw new TypeError(
       'ogmemory: non-loopback HTTP requires allowInsecureHttp=true; prefer HTTPS outside localhost',
     )
