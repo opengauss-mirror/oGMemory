@@ -486,6 +486,7 @@ for (const rejected of [true, false]) {
     };
     await v.el('inspect').onclick();
     assert.match(v.el('upload').textContent, rejected ? /预检提交失败/ : /预检提交待确认/);
+    assert.match(v.el('phase').textContent, rejected ? /请求被拒绝/ : /结果待确认/);
     assert.equal(v.el('import').disabled,true);
     assert.equal(vm.runInContext('artifactId',v.ctx),'archive');
     assert.equal(storage.has('ogmemory-migration-pending'),!rejected);

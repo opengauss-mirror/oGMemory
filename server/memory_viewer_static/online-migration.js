@@ -417,19 +417,20 @@ async function submit(kind, {retry = false} = {}) {
     if (kind === 'import') preflightId = null;
   } catch (error) {
     const rejected = [400,401,403,404,409,413,422].includes(error.status);
-    if (rejected) { pendingSubmission=null; sessionStorage.removeItem('ogmemory-migration-pending'); }
-    if (kind === 'export' && rejected) {
-      const conflict = error.status === 409;
-      if (conflict) uncertain = true;
-      el('phase').textContent = '导出请求被拒绝';
-      progress(0, 1, conflict ? '未启动导出任务，请刷新任务状态。' : '未启动导出任务');
-      fail(error);
-      return;
-    }
     if (kind === 'preflight' && artifactId) {
       el('upload').textContent = rejected ? `预检提交失败，迁移包 ${artifactId} 已保留。` :
         `迁移包 ${artifactId} 的预检提交待确认，请刷新任务状态。`;
     }
+    if (rejected) {
+      pendingSubmission = null; sessionStorage.removeItem('ogmemory-migration-pending');
+      if (error.status === 409 || kind !== 'export') uncertain = true;
+      el('phase').textContent = kinds[kind] + '请求被拒绝';
+      progress(0, 1, '未启动' + kinds[kind] + '任务' + (uncertain ? '，请刷新任务状态。' : ''));
+      fail(error);
+      return;
+    }
+    el('phase').textContent = kinds[kind] + '提交结果待确认';
+    progress(null, null, '请刷新任务状态核对原请求。');
     uncertain = true; throw error;
   }
   finally { requestBusy = false; controls(); }
