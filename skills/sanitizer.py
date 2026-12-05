@@ -404,7 +404,7 @@ def sanitize_trace_text(value: str) -> str:
             return [redact(item, depth + 1) for item in value]
         if isinstance(value, (int, float)) and not isinstance(value, bool):
             text = str(value)
-            cleaned = redact_text(text)
+            cleaned = redact_text(text, field_name if isinstance(value, int) else "")
             return value if cleaned == text else cleaned
         if isinstance(value, str):
             try:

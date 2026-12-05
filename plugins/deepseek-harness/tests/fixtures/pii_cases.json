@@ -1,5 +1,34 @@
 [
   {
+    "name": "integer telephone fields redact while the same numeric ID stays intact",
+    "input": {
+      "contact": {
+        "phone": 861088886666,
+        "TEL": 861088886666
+      },
+      "order_id": 861088886666,
+      "metadata": {
+        "phone": 12
+      },
+      "active": {
+        "phone": true
+      }
+    },
+    "expected": {
+      "contact": {
+        "phone": "[REDACTED_PHONE]",
+        "TEL": "[REDACTED_PHONE]"
+      },
+      "order_id": 861088886666,
+      "metadata": {
+        "phone": 12
+      },
+      "active": {
+        "phone": true
+      }
+    }
+  },
+  {
     "name": "structured phone fields redact continuous landlines while IDs stay intact",
     "input": {
       "contact": {

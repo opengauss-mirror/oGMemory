@@ -328,3 +328,12 @@ test("structured telephone fields redact contiguous landlines without changing n
   assert.equal(redactString(JSON.stringify(input)), JSON.stringify(expected));
   assert.equal(redactString("result \"ports\":\"8080-8090 9000-9010\"; \"telephone_id\":\"01088886666\"; \"phone\":\"01088886666\""), "result \"ports\":\"8080-8090 9000-9010\"; \"telephone_id\":\"01088886666\"; \"phone\":\"[REDACTED_PHONE]\"");
 });
+
+
+test("integer telephone fields redact without changing the same number in ID fields", () => {
+  const number = 861088886666;
+  const input = { contact: { phone: number, TEL: number }, order_id: number, short: { phone: 12 } };
+  const expected = { ...input, contact: { phone: "[REDACTED_PHONE]", TEL: "[REDACTED_PHONE]" } };
+  assert.deepEqual(redact(input), expected);
+  assert.equal(redactString(JSON.stringify(input)), JSON.stringify(expected));
+});

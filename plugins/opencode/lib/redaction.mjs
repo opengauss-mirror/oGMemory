@@ -4,9 +4,10 @@ const MAX_NODES = 2000;
 const MAX_DEPTH = 16;
 const MAX_STRING = 10000;
 const REDACTION_OVERLAP = 4096;
+const PHONE_FIELD_PREFIX = '"phone":"';
 const NUMERIC_FIELD_PREFIXES = new Map([
   ["port", '"ports":"'], ["ports", '"ports":"'],
-  ["phone", '"phone":"'], ["tel", '"phone":"'], ["电话", '"phone":"'],
+  ["phone", PHONE_FIELD_PREFIX], ["tel", PHONE_FIELD_PREFIX], ["电话", PHONE_FIELD_PREFIX],
 ]);
 function isSecretKey(key) {
   const segments = String(key).replace(/([a-z0-9])([A-Z])/g, "$1_$2").toLowerCase().split(/[^a-z0-9]+/).filter(Boolean);
@@ -33,6 +34,7 @@ const RULES = [
   // The first group preserves only explicitly labeled, valid port ranges.
   [/(\\*"[Pp][Oo][Rr][Tt][Ss]?\\*"[ \t\r\n]*:[ \t\r\n]*\\*"(?:[ \t]|\\+t)*(?:\d{1,4}|[0-5]\d{4}|6[0-4]\d{3}|65[0-4]\d{2}|655[0-2]\d|6553[0-5])-(?:\d{1,4}|[0-5]\d{4}|6[0-4]\d{3}|65[0-4]\d{2}|655[0-2]\d|6553[0-5])(?![\w-])(?:(?:(?:[ \t]|\\+t)*,(?:[ \t]|\\+t)*|(?:[ \t]|\\+t)+)(?:\d{1,4}|[0-5]\d{4}|6[0-4]\d{3}|65[0-4]\d{2}|655[0-2]\d|6553[0-5])-(?:\d{1,4}|[0-5]\d{4}|6[0-4]\d{3}|65[0-4]\d{2}|655[0-2]\d|6553[0-5])(?![\w-]))*(?:[ \t]|\\+t)*\\*"|\b[Pp][Oo][Rr][Tt][Ss]?(?:[ \t]+[Rr][Aa][Nn][Gg][Ee][Ss]?)?(?:[ \t]*[:=][ \t]*|[ \t]+)(?:\d{1,4}|[0-5]\d{4}|6[0-4]\d{3}|65[0-4]\d{2}|655[0-2]\d|6553[0-5])-(?:\d{1,4}|[0-5]\d{4}|6[0-4]\d{3}|65[0-4]\d{2}|655[0-2]\d|6553[0-5])(?![\w-])(?:(?:[ \t]*,[ \t]*|[ \t]+)(?:\d{1,4}|[0-5]\d{4}|6[0-4]\d{3}|65[0-4]\d{2}|655[0-2]\d|6553[0-5])-(?:\d{1,4}|[0-5]\d{4}|6[0-4]\d{3}|65[0-4]\d{2}|655[0-2]\d|6553[0-5])(?![\w-]))*)|(?:\b(?!(?<![\w-])\d{4}-(?:0[1-9]|1[0-2])-(?:0[1-9]|[12]\d|3[01])(?![\d-]))(?!(?<=(?<![\w-])\d{4}-)(?:0[1-9]|1[0-2])-(?:0[1-9]|[12]\d|3[01])(?![\d-])|(?<=(?<![\w-])\d{4}-(?:0[1-9]|1[0-2])-)(?:0[1-9]|[12]\d|3[01])(?![\d-]))(?!1[3-9]\d{9}[ \t]*\([ \t]*\d+(?:[.,]\d+)?[ \t]*[A-Za-z\u3400-\u4DBF\u4E00-\u9FFF]+(?:[ \t]+[A-Za-z\u3400-\u4DBF\u4E00-\u9FFF]+)*[ \t]*\))\d(?:[ \t()-]*(?!(?<![\w-])\d{4}-(?:0[1-9]|1[0-2])-(?:0[1-9]|[12]\d|3[01])(?![\d-]))\d){12,}\b)/g, (_match, ports) => ports ?? "[REDACTED_NUMBER]"],
   [/(\\*"(?:[Pp][Hh][Oo][Nn][Ee]|[Tt][Ee][Ll]|\u7535\u8bdd|\\u7535\\u8bdd)\\*"[ \t\r\n]*:[ \t\r\n]*\\*"(?:[ \t]|\\+t)*)(?:\d{5}(?:(?:[ \t]|\\+t)|-)\d{5}|\d{7,12})(?=(?:[ \t]|\\+t)*\\*")/g, "$1[REDACTED_PHONE]"],
+  [/(\\*"(?:[Pp][Hh][Oo][Nn][Ee]|[Tt][Ee][Ll]|\u7535\u8bdd|\\u7535\\u8bdd)\\*"[ \t\r\n]*:[ \t\r\n]*)\d{7,12}(?=[ \t\r\n]*(?:[,}\]]|$))/g, "$1\"[REDACTED_PHONE]\""],
   // Phone-label branch is a finite, documented enumeration (Phone/phone/PHONE, Tel:/TEL:/tel:/Tel bare forms, Tel./tel., full-width colon variants; colon optional, optional space after colon; labels must be standalone words - otel-style suffixes are not labels). CN numbers/area codes are the current scope; unlisted labels and overseas formats are out of scope. Labeled 7–12 digit or 5+5 grouped runs are treated as phones; >=13-digit runs fall back to the NUMBER rule.
   [/(\\*"[Pp][Oo][Rr][Tt][Ss]?\\*"[ \t\r\n]*:[ \t\r\n]*\\*"(?:[ \t]|\\+t)*(?:\d{1,4}|[0-5]\d{4}|6[0-4]\d{3}|65[0-4]\d{2}|655[0-2]\d|6553[0-5])-(?:\d{1,4}|[0-5]\d{4}|6[0-4]\d{3}|65[0-4]\d{2}|655[0-2]\d|6553[0-5])(?![\w-])(?:(?:(?:[ \t]|\\+t)*,(?:[ \t]|\\+t)*|(?:[ \t]|\\+t)+)(?:\d{1,4}|[0-5]\d{4}|6[0-4]\d{3}|65[0-4]\d{2}|655[0-2]\d|6553[0-5])-(?:\d{1,4}|[0-5]\d{4}|6[0-4]\d{3}|65[0-4]\d{2}|655[0-2]\d|6553[0-5])(?![\w-]))*(?:[ \t]|\\+t)*\\*"|\b[Pp][Oo][Rr][Tt][Ss]?(?:[ \t]+[Rr][Aa][Nn][Gg][Ee][Ss]?)?(?:[ \t]*[:=][ \t]*|[ \t]+)(?:\d{1,4}|[0-5]\d{4}|6[0-4]\d{3}|65[0-4]\d{2}|655[0-2]\d|6553[0-5])-(?:\d{1,4}|[0-5]\d{4}|6[0-4]\d{3}|65[0-4]\d{2}|655[0-2]\d|6553[0-5])(?![\w-])(?:(?:[ \t]*,[ \t]*|[ \t]+)(?:\d{1,4}|[0-5]\d{4}|6[0-4]\d{3}|65[0-4]\d{2}|655[0-2]\d|6553[0-5])-(?:\d{1,4}|[0-5]\d{4}|6[0-4]\d{3}|65[0-4]\d{2}|655[0-2]\d|6553[0-5])(?![\w-]))*)|(?:(?<![\w])(?<!\d\.)(?!(?<![\w-])\d{4}-(?:0[1-9]|1[0-2])-(?:0[1-9]|[12]\d|3[01])(?![\d-]))(?!(?<=(?<![\w-])\d{4}-)(?:0[1-9]|1[0-2])-(?:0[1-9]|[12]\d|3[01])(?![\d-])|(?<=(?<![\w-])\d{4}-(?:0[1-9]|1[0-2])-)(?:0[1-9]|[12]\d|3[01])(?![\d-]))(?:(?:400|800)[ \t.-]?(?!(?<![\w-])\d{4}-(?:0[1-9]|1[0-2])-(?:0[1-9]|[12]\d|3[01])(?![\d-]))\d{3}[ \t.-]?(?!(?<![\w-])\d{4}-(?:0[1-9]|1[0-2])-(?:0[1-9]|[12]\d|3[01])(?![\d-]))\d{4}|1[3-9]\d{9}|\b04\d{2}[ \t-]\d{3}[ \t-]\d{3}(?!\w)|\b04\d{8}(?!\w)|\b\d{2}([ \t-]\d{2}){4}(?!\w)|\b\d{5}[ \t-]\d{6}(?!\w)|\b[6-9]\d{4}[ \t]\d{5}(?!\w)|\b(?:6553[6-9]|655[4-9]\d|65[6-9]\d{2}|6[6-9]\d{3}|[7-9]\d{4})[ \t-]\d{5}(?!\w)|\b\d{5}[ \t-](?:6553[6-9]|655[4-9]\d|65[6-9]\d{2}|6[6-9]\d{3}|[7-9]\d{4})(?!\w)|(?:(?<=\bPhone: |\bPHONE: |\bphone: )|(?<=\bPhone |\bPHONE |\bphone |\bPhone:|\bPHONE:|\bphone:)|(?<=\bTel: |\bTEL: |\btel: )|(?<=\bTel:|\bTEL:|\btel:|\bTel |\bTEL |\btel )|(?<=\bTel\.|\btel\.)|(?<=电话： |电话: )|(?<=电话：|电话:))\b(?:\d{5}[ \t-]\d{5}|\d{7,12})(?!\w)|(?:\(\d{2,4}\)[ \t.-]*|0\d{2,3}[ \t.-]+)\d{7,8}|\d{2,4}[ \t().-]+(?!(?<![\w-])\d{4}-(?:0[1-9]|1[0-2])-(?:0[1-9]|[12]\d|3[01])(?![\d-]))\d{3,4}[ \t().-]+(?!(?<![\w-])\d{4}-(?:0[1-9]|1[0-2])-(?:0[1-9]|[12]\d|3[01])(?![\d-]))\d{4})(?!\w))/g, (_match, ports) => ports ?? "[REDACTED_PHONE]"],
   [/(?<![\w:])(?:[0-9A-Fa-f]{0,4}:){2,}(?:(?:\d{1,3}\.){3}\d{1,3}|[0-9A-Fa-f]{0,4})(?![\w:.])/g, (value) => isIP(value) === 6 ? "[REDACTED_IP]" : value],
@@ -91,6 +93,11 @@ export function redact(value, options = {}) {
   if (state.nodes > (options.maxNodes || MAX_NODES)) return "[NODE_LIMIT]";
   if (depth > (options.maxDepth || MAX_DEPTH)) return "[DEPTH_LIMIT]";
   if (typeof value === "string") return redactString(value, MAX_STRING, 0, options.fieldName);
+  if (Number.isInteger(value) && NUMERIC_FIELD_PREFIXES.get(options.fieldName?.toLowerCase()) === PHONE_FIELD_PREFIX) {
+    const text = String(value);
+    const cleaned = redactString(text, MAX_STRING, 0, options.fieldName);
+    return cleaned === text ? value : cleaned;
+  }
   if (typeof value === "bigint") return value.toString();
   if (["function", "symbol", "undefined"].includes(typeof value)) return undefined;
   if (Array.isArray(value)) {

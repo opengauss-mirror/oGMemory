@@ -183,7 +183,8 @@ export function redact(value, options = {}) {
   if (typeof value === "string") return redactString(value, MAX_STRING, depth + 1, budget, options.fieldName);
   if (typeof value === "number") {
     const text = String(value);
-    const cleaned = redactString(text, MAX_STRING, depth + 1, budget);
+    const fieldName = Number.isInteger(value) ? options.fieldName : undefined;
+    const cleaned = redactString(text, MAX_STRING, depth + 1, budget, fieldName);
     return cleaned === text ? value : cleaned;
   }
   if (typeof value === "bigint") return value.toString();

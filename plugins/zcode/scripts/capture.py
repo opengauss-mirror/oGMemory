@@ -33,9 +33,10 @@ KEY_LITERAL = re.compile(
 CLI_SECRET = re.compile(r"""(?i)(--(?:api[-_]?key|password|secret|token)[=\s]+)(?:"[^"]*"|'[^']*'|[^\s,;]+)""")
 IDENTITY_DOCUMENT = re.compile(r"\b(?:[1-9]\d{16}[\dXx]|[EeGg]\d{8})\b", re.ASCII)
 HOOK_IDENTIFIER = re.compile(r"[A-Za-z0-9._:-]{1,512}")
+PHONE_FIELD_PREFIX = '"phone":"'
 NUMERIC_FIELD_PREFIXES = {
     "port": '"ports":"', "ports": '"ports":"',
-    "phone": '"phone":"', "tel": '"phone":"', "电话": '"phone":"',
+    "phone": PHONE_FIELD_PREFIX, "tel": PHONE_FIELD_PREFIX, "电话": PHONE_FIELD_PREFIX,
 }
 
 
@@ -77,6 +78,11 @@ def sanitize(value, *, field_name=""):
                 for key, item in value.items()}
     if isinstance(value, list):
         return [sanitize(item) for item in value]
+    if (isinstance(value, int) and not isinstance(value, bool)
+            and NUMERIC_FIELD_PREFIXES.get(field_name.lower()) == PHONE_FIELD_PREFIX):
+        text = str(value)
+        cleaned = sanitize(text, field_name=field_name)
+        return value if cleaned == text else cleaned
     return value
 
 

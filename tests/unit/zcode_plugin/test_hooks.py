@@ -575,3 +575,16 @@ def test_structured_phone_fields_preserve_field_context():
     expected = {"contact": {"phone": "[REDACTED_PHONE]", "Tel": "[REDACTED_PHONE]"}, "order_id": "01088886666"}
     assert sanitize(value) == expected
     assert sanitize(json.dumps(value)) == json.dumps(expected)
+
+
+def test_integer_phone_fields_preserve_field_context():
+    with pytest.MonkeyPatch.context() as imports:
+        imports.syspath_prepend(str(SCRIPTS))
+        imports.delitem(sys.modules, "capture", raising=False)
+        from capture import sanitize
+
+    number = 861088886666
+    value = {"contact": {"phone": number, "TEL": number}, "order_id": number, "short": {"phone": 12}}
+    expected = {**value, "contact": {"phone": "[REDACTED_PHONE]", "TEL": "[REDACTED_PHONE]"}}
+    assert sanitize(value) == expected
+    assert sanitize(json.dumps(value)) == json.dumps(expected)
