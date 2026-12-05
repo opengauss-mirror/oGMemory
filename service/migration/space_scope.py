@@ -23,9 +23,7 @@ def incoming_scope(package):
 
 def discard_shared(incoming):
     """Skip the entire shared scope, but never strand an ordinary dependency."""
-    predicate = "kind='nodes' AND json_extract(body,'$.owner_space') LIKE 'space:%'"
-    incoming.db.execute('DELETE FROM refs WHERE source IN (SELECT key FROM records WHERE ' + predicate + ')')
-    incoming.db.execute('DELETE FROM records WHERE ' + predicate)
+    incoming.remove_shared_nodes()
     try:
         incoming.finish()
     except PackageError as exc:

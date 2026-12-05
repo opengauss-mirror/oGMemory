@@ -1,7 +1,7 @@
 """Real shared-catalog producer/adapter/reader contract on isolated databases."""
 import os
 import time
-from contextlib import closing
+from contextlib import closing, contextmanager
 from dataclasses import replace
 from uuid import uuid4
 
@@ -11,10 +11,8 @@ import pytest
 pytestmark = pytest.mark.integration
 
 
-@pytest.mark.parametrize('backend', ['sql', 'agfs'])
-@pytest.mark.parametrize('authority', ['same', 'admin_changed', 'agent_owner_changed'])
-@pytest.mark.parametrize('workflow', ['adapter', 'online', 'dependency'])
-def test_shared_catalog_preserves_produced_content_and_evidence(tmp_path, backend, authority, workflow, monkeypatch):
+@contextmanager
+def shared_deployment(tmp_path, backend, authority, monkeypatch, *, second_space=False):
     dsn = os.environ.get('MIGRATION_TEST_ADMIN_DSN')
     if not dsn:
         pytest.skip('MIGRATION_TEST_ADMIN_DSN selects a dedicated admin database')
@@ -28,14 +26,6 @@ def test_shared_catalog_preserves_produced_content_and_evidence(tmp_path, backen
     from core.models import RequestContext, Role
     from providers.unified_config import OgMemConfig
     from server.service_factory import close_service, create_service
-    from service.migration.engine import MigrationService, inventory
-    from service.migration.instance import InstanceMigration
-    from service.migration.package import PackageError, open_package
-    from service.migration.rebuild import Rebuilder
-    from service.migration.shared_storage import SharedStorage
-    from service.migration.space_catalog import COLUMNS, SpaceCatalog, record_key
-    from service.migration.space_inventory import SpaceInventory
-    from service.migration.space_selection import select_spaces
     from service.shared_memory import SharedMemoryRetrievalService
     from service.space_lifecycle import SpaceMemoryWorker
     from tests.integration.test_shared_space_lifecycle import EvidenceLLM, project_items
@@ -94,10 +84,8 @@ def test_shared_catalog_preserves_produced_content_and_evidence(tmp_path, backen
             {'principal': 'user:alice', 'role': 'manager'},
             {'principal': 'user:bob', 'role': 'member'},
         ]}, expected_rev=1)
-        space_count = 1
-        if workflow == 'online' and authority != 'same':
+        if second_space:
             repo.create_space(ctx, {'space_id': 'independent', 'name': 'Independent'})
-            space_count = 2
         grantor = replace(ctx, user_id='bob', role=Role.ADMIN) if authority == 'admin_changed' else ctx
         repo.put_source(grantor, 'team', 'alice-source', {'principal': 'user:alice', 'memory_types': ['preference']}, expected_rev=0)
         if authority == 'agent_owner_changed':
@@ -127,9 +115,36 @@ def test_shared_catalog_preserves_produced_content_and_evidence(tmp_path, backen
         assert len(completed['result']['items']) == 1
         project_items(repo, ctx)
         assert SharedMemoryRetrievalService(repo).search(replace(ctx, user_id='bob'), 'compact', ['team'])['total'] == 1
-        if workflow in {'ARCHIVED', 'PURGED'}:
-            _verify_deleted_evidence(services, ctx, uri, workflow, tmp_path)
-            return
+        yield services, configs, ctx, uri, completed
+    finally:
+        for service in services:
+            close_service(service)
+        with admin.cursor() as cur:
+            for name in reversed(names):
+                cur.execute(sql.SQL('DROP DATABASE {}').format(sql.Identifier(name)))
+        admin.close()
+
+
+@pytest.mark.parametrize('backend', ['sql', 'agfs'])
+@pytest.mark.parametrize('authority', ['same', 'admin_changed', 'agent_owner_changed'])
+@pytest.mark.parametrize('workflow', ['adapter', 'online', 'dependency'])
+def test_shared_catalog_preserves_produced_content_and_evidence(tmp_path, backend, authority, workflow, monkeypatch):
+    from server.service_factory import close_service, create_service
+    from service.shared_memory import SharedMemoryRetrievalService
+    from tests.unit.commit.test_memory_identity import memory
+    from service.migration.engine import MigrationService, inventory
+    from service.migration.instance import InstanceMigration
+    from service.migration.package import PackageError, open_package
+    from service.migration.rebuild import Rebuilder
+    from service.migration.shared_storage import SharedStorage
+    from service.migration.space_catalog import COLUMNS, SpaceCatalog, record_key
+    from service.migration.space_inventory import SpaceInventory
+    from service.migration.space_selection import select_spaces
+
+    second_space = workflow == 'online' and authority != 'same'
+    with shared_deployment(tmp_path, backend, authority, monkeypatch, second_space=second_space) as deployment:
+        services, configs, ctx, uri, completed = deployment
+        repo = services[0].get_space_repository()
         if workflow == 'online' and authority == 'same':
             if backend == 'sql':
                 # A pre-epoch installation can still have visible historical evidence.
@@ -178,7 +193,7 @@ def test_shared_catalog_preserves_produced_content_and_evidence(tmp_path, backen
         services.clear()
         if workflow == 'adapter':
             report = MigrationService(configs[0]).export(package_path)
-        assert report['shared_spaces'] == {'spaces': space_count, 'action': 'exported'}
+        assert report['shared_spaces'] == {'spaces': 2 if second_space else 1, 'action': 'exported'}
         with open_package(package_path) as package:
             assert package.manifest['format_version'] == 2
             packaged_nodes = list(package.records('space_nodes'))
@@ -187,68 +202,6 @@ def test_shared_catalog_preserves_produced_content_and_evidence(tmp_path, backen
             service = create_service(configs[1])
             services.append(service)
             migration = InstanceMigration(service)
-            if workflow == 'merge':
-                service.get_write_api().write_memory(
-                    replace(memory('editor', category='preference', content='Prefer detailed explanations.'), provenance_ids=[]), ctx)
-                target_repo = service.get_space_repository()
-                target_repo.create_space(ctx, {'space_id': 'existing', 'name': 'Existing'})
-                target_repo.set_members(ctx, 'existing', {'members': [
-                    {'principal': 'user:alice', 'role': 'manager'},
-                    {'principal': 'user:bob', 'role': 'member'},
-                ]}, expected_rev=1)
-                target_repo.put_source(ctx, 'existing', 'alice-source',
-                    {'principal': 'user:alice', 'memory_types': ['preference']}, expected_rev=0)
-                target_repo.save_rule(ctx, 'existing', 'preferences', {'name': 'Preferences', 'spec': {
-                    'memory_types': ['preference'], 'description': 'Reusable preferences',
-                    'trigger_policy': {'debounce_seconds': 0, 'min_interval_seconds': 0, 'reconcile_seconds': 1},
-                }}, expected_rev=0)
-
-                def recompute(*, background=False):
-                    target_repo.dispatch_source_events('acme')
-                    with target_repo.transaction('acme') as cur:
-                        cur.execute('UPDATE space_rule_runtime SET next_run_at=NOW() WHERE account_id=%s', ('acme',))
-                    target_repo.reconcile_due_rules('acme')
-                    job = target_repo.claim_job('acme')
-                    assert job is not None
-                    SpaceMemoryWorker(target_repo, EvidenceLLM(), worker_count=1)._execute(job)
-                    assert next(row for row in target_repo.list_jobs(ctx, 'existing')['items']
-                                if row['job_id'] == job['job_id'])['state'] == 'SUCCEEDED'
-                    if not background:
-                        project_items(target_repo, ctx)
-
-                recompute()
-                with closing(SharedStorage(configs[1])) as existing:
-                    before = next(row for row in existing.records('nodes') if row['uri'] == uri)
-                    with inventory(tmp_path / 'seed-index.sqlite', existing.records,
-                                   shared_records=existing.records('space_nodes')) as inv:
-                        with closing(Rebuilder(configs[1])) as index:
-                            index.probe()
-                            index.rebuild(inv, lambda **kw: None)
-                search = SharedMemoryRetrievalService(target_repo)
-                assert search.search(replace(ctx, user_id='bob'), 'detailed', ['existing'])['total'] == 1
-                choice = migration.preview(package_path)['shared_spaces']
-                assert choice['reason'] == 'target_business_not_empty'
-                assert migration.merge(package_path, task='ordinary-merge-' + uuid4().hex,
-                                       shared_selection=choice)['phase'] == 'succeeded'
-                target_repo = service.get_space_repository()
-                search = SharedMemoryRetrievalService(target_repo)
-                with closing(SharedStorage(configs[1])) as existing:
-                    after = next(row for row in existing.records('nodes') if row['uri'] == uri)
-                assert after['metadata']['shared_source_epoch'] == before['metadata']['shared_source_epoch']
-                assert after['version'] > before['version']
-                assert search.search(replace(ctx, user_id='bob'), 'detailed', ['existing'])['total'] == 0
-                recompute(background=True)
-                search = service.get_shared_memory_retrieval(mode='semantic')
-                # Verify the resumed real worker and the configured vector
-                # backend, waiting for normal asynchronous publication.
-                deadline = time.monotonic() + 45
-                while True:
-                    result = search.search(replace(ctx, user_id='bob'), 'compact', ['existing'], mode='semantic')
-                    if result['total'] == 1 or time.monotonic() >= deadline:
-                        break
-                    time.sleep(.05)
-                assert result['total'] == 1, result
-                return
             if dependent_uri and authority != 'same':
                 with pytest.raises(PackageError, match='depend on skipped'):
                     migration.preview(package_path)
@@ -359,7 +312,7 @@ def test_shared_catalog_preserves_produced_content_and_evidence(tmp_path, backen
                     v1 = tmp_path / 'ordinary.tar.gz'
                     write_described_package(v1, {'nodes': [ordinary], 'archives': [], 'relations': []},
                                             source_backend=backend, source_version='test',
-                                            vector_backend=configs[1].vector_db_type, database_type=dialect)
+                                            vector_backend=configs[1].vector_db_type, database_type=configs[1].sql_dialect)
                     with pytest.raises(PackageError, match='online import'):
                         MigrationService(configs[1]).preflight(v1)
                     assert migration.merge(v1, task=str(uuid4()))['phase'] == 'succeeded'
@@ -413,7 +366,8 @@ def test_shared_catalog_preserves_produced_content_and_evidence(tmp_path, backen
             target.restore('space_nodes', shared_nodes)
             def reader(table):
                 return (record['row'] for record in catalog if record['table'] == table)
-            target_catalog.restore(reader)
+            with closing(SpaceInventory(tmp_path / 'restore.sqlite', catalog)) as restore_inventory:
+                target_catalog.restore(restore_inventory)
             actual = list(target_catalog.records())
             for table in COLUMNS:
                 expected = list(reader(table))
@@ -466,66 +420,135 @@ def test_shared_catalog_preserves_produced_content_and_evidence(tmp_path, backen
                 with target.conn.cursor() as cur:
                     cur.execute('SELECT metadata FROM context_nodes WHERE uri=%s', (uri,))
                     pointer = cur.fetchone()[0]['agfs_content']
-                assert pointer['path'].startswith(mount + '/target/')
+                assert pointer['path'].startswith(configs[1].agfs_mount_prefix + '/')
         finally:
             source.close()
             target.close()
-    finally:
-        for service in services:
-            close_service(service)
-        with admin.cursor() as cur:
-            for name in reversed(names):
-                cur.execute(sql.SQL('DROP DATABASE {}').format(sql.Identifier(name)))
-        admin.close()
-
 
 @pytest.mark.parametrize('backend', ['sql', 'agfs'])
 def test_ordinary_conflict_preserves_target_shared_source_identity(tmp_path, backend, monkeypatch):
-    test_shared_catalog_preserves_produced_content_and_evidence(tmp_path, backend, 'same', 'merge', monkeypatch)
-
-
-def _verify_deleted_evidence(services, ctx, uri, state, tmp_path):
+    from server.service_factory import close_service, create_service
+    from service.shared_memory import SharedMemoryRetrievalService
+    from tests.unit.commit.test_memory_identity import memory
+    from service.migration.engine import inventory
     from service.migration.instance import InstanceMigration
-    from service.migration.package import PackageError, open_package
+    from service.migration.rebuild import Rebuilder
+    from service.migration.shared_storage import SharedStorage
+    from service.space_lifecycle import SpaceMemoryWorker
+    from tests.integration.test_shared_space_lifecycle import EvidenceLLM, project_items
 
-    source, target = services
-    repo = source.get_space_repository()
-    source._get_context_fs().delete_node(uri, ctx)
-    path = tmp_path / 'historical.tar.gz'
-    exporter = InstanceMigration(source)
-    # The item is still active. An incomplete active dependency must fail.
-    with pytest.raises(PackageError, match='evidence is missing'):
-        exporter.export(path, task='active-missing')
+    with shared_deployment(tmp_path, backend, 'same', monkeypatch) as deployment:
+        services, configs, ctx, uri, _ = deployment
+        package_path = tmp_path / 'shared.tar.gz'
+        InstanceMigration(services[0]).export(package_path, task='snapshot-' + uuid4().hex)
+        for service in services:
+            close_service(service)
+        services.clear()
+        service = create_service(configs[1])
+        services.append(service)
+        migration = InstanceMigration(service)
+        service.get_write_api().write_memory(
+            replace(memory('editor', category='preference', content='Prefer detailed explanations.'), provenance_ids=[]), ctx)
+        target_repo = service.get_space_repository()
+        target_repo.create_space(ctx, {'space_id': 'existing', 'name': 'Existing'})
+        target_repo.set_members(ctx, 'existing', {'members': [
+            {'principal': 'user:alice', 'role': 'manager'},
+            {'principal': 'user:bob', 'role': 'member'},
+        ]}, expected_rev=1)
+        target_repo.put_source(ctx, 'existing', 'alice-source',
+            {'principal': 'user:alice', 'memory_types': ['preference']}, expected_rev=0)
+        target_repo.save_rule(ctx, 'existing', 'preferences', {'name': 'Preferences', 'spec': {
+            'memory_types': ['preference'], 'description': 'Reusable preferences',
+            'trigger_policy': {'debounce_seconds': 0, 'min_interval_seconds': 0, 'reconcile_seconds': 1},
+        }}, expected_rev=0)
 
-    repo.delete_rule(ctx, 'team', 'preferences', expected_rev=1)
-    assert repo.maintain_due_items(ctx.account_id) == 1
-    if state == 'PURGED':
-        with repo.transaction(ctx.account_id) as cur:
-            cur.execute("UPDATE space_items SET purge_after=NOW() WHERE account_id=%s", (ctx.account_id,))
-        assert repo.maintain_due_items(ctx.account_id) == 1
-    exporter.export(path, task='historical-export')
-    with open_package(path) as package:
-        catalog = list(package.records('spaces'))
-        evidence, = [r['row'] for r in catalog if r['table'] == 'space_item_sources']
-        assert evidence['source_uri'] == uri
-        assert [r['row']['state'] for r in catalog if r['table'] == 'space_items'] == [state]
+        def recompute(*, background=False):
+            target_repo.dispatch_source_events('acme')
+            with target_repo.transaction('acme') as cur:
+                cur.execute('UPDATE space_rule_runtime SET next_run_at=NOW() WHERE account_id=%s', ('acme',))
+            target_repo.reconcile_due_rules('acme')
+            job = target_repo.claim_job('acme')
+            assert job is not None
+            SpaceMemoryWorker(target_repo, EvidenceLLM(), worker_count=1)._execute(job)
+            assert next(row for row in target_repo.list_jobs(ctx, 'existing')['items']
+                        if row['job_id'] == job['job_id'])['state'] == 'SUCCEEDED'
+            if not background:
+                project_items(target_repo, ctx)
 
-    importer = InstanceMigration(target)
-    selection = importer.preview(path)['shared_spaces']
-    assert selection['action'] == 'import'
-    assert importer.merge(path, task='historical-import', shared_selection=selection)['phase'] == 'succeeded'
-    with target.get_space_repository().transaction(ctx.account_id, write=False) as cur:
-        cur.execute("SELECT source_uri,source_epoch,source_content_rev FROM space_item_sources WHERE account_id=%s",
-                    (ctx.account_id,))
-        saved, = cur.fetchall()
-        assert dict(saved) == {k: evidence[k] for k in saved}
-        cur.execute("SELECT 1 FROM context_nodes WHERE uri=%s", (uri,))
-        assert cur.fetchone() is None
-    for mode in ('keyword', 'semantic', 'hybrid'):
-        assert not target.get_shared_memory_retrieval(mode).search(
-            replace(ctx, user_id='bob'), 'compact', ['team'], mode=mode)['total']
+        recompute()
+        with closing(SharedStorage(configs[1])) as existing:
+            before = next(row for row in existing.records('nodes') if row['uri'] == uri)
+            with inventory(tmp_path / 'seed-index.sqlite', existing.records,
+                           shared_records=existing.records('space_nodes')) as inv:
+                with closing(Rebuilder(configs[1])) as index:
+                    index.probe()
+                    index.rebuild(inv, lambda **kw: None)
+        search = SharedMemoryRetrievalService(target_repo)
+        assert search.search(replace(ctx, user_id='bob'), 'detailed', ['existing'])['total'] == 1
+        choice = migration.preview(package_path)['shared_spaces']
+        assert choice['reason'] == 'target_business_not_empty'
+        assert migration.merge(package_path, task='ordinary-merge-' + uuid4().hex,
+                               shared_selection=choice)['phase'] == 'succeeded'
+        target_repo = service.get_space_repository()
+        search = SharedMemoryRetrievalService(target_repo)
+        with closing(SharedStorage(configs[1])) as existing:
+            after = next(row for row in existing.records('nodes') if row['uri'] == uri)
+        assert after['metadata']['shared_source_epoch'] == before['metadata']['shared_source_epoch']
+        assert after['version'] > before['version']
+        assert search.search(replace(ctx, user_id='bob'), 'detailed', ['existing'])['total'] == 0
+        recompute(background=True)
+        search = service.get_shared_memory_retrieval(mode='semantic')
+        # Verify the resumed real worker and the configured vector
+        # backend, waiting for normal asynchronous publication.
+        deadline = time.monotonic() + 45
+        while True:
+            result = search.search(replace(ctx, user_id='bob'), 'compact', ['existing'], mode='semantic')
+            if result['total'] == 1 or time.monotonic() >= deadline:
+                break
+            time.sleep(.05)
+        assert result['total'] == 1, result
 
 
 @pytest.mark.parametrize(('backend', 'state'), [('sql', 'ARCHIVED'), ('agfs', 'PURGED')])
 def test_deleted_evidence_survives_as_invisible_history(tmp_path, backend, state, monkeypatch):
-    test_shared_catalog_preserves_produced_content_and_evidence(tmp_path, backend, 'same', state, monkeypatch)
+    from service.migration.instance import InstanceMigration
+    from service.migration.package import PackageError, open_package
+
+    with shared_deployment(tmp_path, backend, 'same', monkeypatch) as deployment:
+        services, _, ctx, uri, _ = deployment
+        source, target = services
+        repo = source.get_space_repository()
+        source._get_context_fs().delete_node(uri, ctx)
+        path = tmp_path / 'historical.tar.gz'
+        exporter = InstanceMigration(source)
+        # The item is still active. An incomplete active dependency must fail.
+        with pytest.raises(PackageError, match='evidence is missing'):
+            exporter.export(path, task='active-missing')
+
+        repo.delete_rule(ctx, 'team', 'preferences', expected_rev=1)
+        assert repo.maintain_due_items(ctx.account_id) == 1
+        if state == 'PURGED':
+            with repo.transaction(ctx.account_id) as cur:
+                cur.execute("UPDATE space_items SET purge_after=NOW() WHERE account_id=%s", (ctx.account_id,))
+            assert repo.maintain_due_items(ctx.account_id) == 1
+        exporter.export(path, task='historical-export')
+        with open_package(path) as package:
+            catalog = list(package.records('spaces'))
+            evidence, = [r['row'] for r in catalog if r['table'] == 'space_item_sources']
+            assert evidence['source_uri'] == uri
+            assert [r['row']['state'] for r in catalog if r['table'] == 'space_items'] == [state]
+
+        importer = InstanceMigration(target)
+        selection = importer.preview(path)['shared_spaces']
+        assert selection['action'] == 'import'
+        assert importer.merge(path, task='historical-import', shared_selection=selection)['phase'] == 'succeeded'
+        with target.get_space_repository().transaction(ctx.account_id, write=False) as cur:
+            cur.execute("SELECT source_uri,source_epoch,source_content_rev FROM space_item_sources WHERE account_id=%s",
+                        (ctx.account_id,))
+            saved, = cur.fetchall()
+            assert dict(saved) == {k: evidence[k] for k in saved}
+            cur.execute("SELECT 1 FROM context_nodes WHERE uri=%s", (uri,))
+            assert cur.fetchone() is None
+        for mode in ('keyword', 'semantic', 'hybrid'):
+            assert not target.get_shared_memory_retrieval(mode).search(
+                replace(ctx, user_id='bob'), 'compact', ['team'], mode=mode)['total']

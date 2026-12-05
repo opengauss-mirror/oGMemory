@@ -149,7 +149,7 @@ class SharedStorage(SQLStorage):
 
     def restore_space_catalog(self, spaces):
         from service.migration.space_catalog import SpaceCatalog
-        SpaceCatalog(self).restore(spaces.rows, validate_identities=spaces.target_identity_error)
+        SpaceCatalog(self).restore(spaces, validate_identities=spaces.target_identity_error)
 
     def verify_space_catalog(self, expected_inventory):
         import json
@@ -165,17 +165,10 @@ class SharedStorage(SQLStorage):
             try:
                 for table in COLUMNS:
                     expected_count = 0
-                    for record in expected_inventory.rows(table):
+                    for expected in expected_inventory.restored_rows(table):
                         expected_count += 1
-                        expected = dict(record)
-                        if table == 'space_rules' and expected['state'] == 'ACTIVE':
-                            expected['state'] = 'PAUSED'
-                        if table == 'space_rule_revisions':
-                            rule = expected_inventory._find('space_rules', record)
-                            if expected['rule_rev'] == rule['rule_rev'] and rule['state'] == 'ACTIVE':
-                                expected['state'] = 'PAUSED'
                         found = actual.db.execute('SELECT body FROM catalog WHERE kind=? AND key=?',
-                                                  (table, record_key(table, record))).fetchone()
+                                                  (table, record_key(table, expected))).fetchone()
                         if found is None or json.loads(found[0]) != expected:
                             raise PackageError('restored shared-space catalog differs from package')
                     if actual.db.execute('SELECT count(*) FROM catalog WHERE kind=?', (table,)).fetchone()[0] != expected_count:

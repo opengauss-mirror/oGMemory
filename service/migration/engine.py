@@ -118,6 +118,11 @@ class Inventory:
         elif kind == "nodes":
             self._references(r["metadata"], key, r["account_id"])
 
+    def remove_shared_nodes(self):
+        predicate = "kind='nodes' AND json_extract(body,'$.owner_space') LIKE 'space:%'"
+        self.db.execute('DELETE FROM refs WHERE source IN (SELECT key FROM records WHERE ' + predicate + ')')
+        self.db.execute('DELETE FROM records WHERE ' + predicate)
+
     def storage_paths(self):
         yield from self.db.execute("SELECT path,kind,key FROM locations")
 

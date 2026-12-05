@@ -45,6 +45,15 @@ class SpaceInventory:
         for (body,) in self.db.execute('SELECT body FROM catalog WHERE kind=? ORDER BY key', (table,)):
             yield json.loads(body)
 
+    def restored_rows(self, table):
+        """Pause imported active rules and their current published revision."""
+        for row in self.rows(table):
+            if table in {'space_rules', 'space_rule_revisions'}:
+                rule = row if table == 'space_rules' else self._find('space_rules', row)
+                if rule['state'] == 'ACTIVE' and row['rule_rev'] == rule['rule_rev']:
+                    row['state'] = 'PAUSED'
+            yield row
+
     def records(self, kind):
         if kind == 'space_nodes':
             for (body,) in self.db.execute('SELECT body FROM nodes ORDER BY uri'):

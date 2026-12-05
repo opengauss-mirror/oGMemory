@@ -4,6 +4,7 @@ import os
 import threading
 import time
 import uuid
+from dataclasses import dataclass
 
 from service.migration.durability import sync_directory_and_parent
 from service.migration.executor import job_binding, target_job_result
@@ -13,6 +14,36 @@ from service.migration.package import PackageError
 logger = logging.getLogger(__name__)
 
 MAX_UPLOAD_BYTES = 10 * 1024**3
+
+
+@dataclass(frozen=True)
+class PreflightConfirmation:
+    expected_sha256: str | None = None
+    shared_selection: dict | None = None
+    preflight_created_at: float | None = None
+
+    @classmethod
+    def from_preview(cls, preview):
+        result = preview.get('result') or {}
+        if not result.get('archive_sha256'):
+            raise PackageError('请重新预检以确认迁移包摘要。')
+        return cls(result['archive_sha256'], result.get('shared_spaces'), preview['created_at'])
+
+    @classmethod
+    def from_job(cls, job):
+        return cls(job.get('expected_sha256'), job.get('shared_selection'))
+
+    def fields(self):
+        fields = {'expected_sha256': self.expected_sha256}
+        if self.shared_selection is not None:
+            fields['shared_selection'] = self.shared_selection
+        return fields
+
+    def check_replay(self, previous):
+        if self.expected_sha256 is not None and previous.expected_sha256 not in (None, self.expected_sha256):
+            raise PackageError('request identity is already bound to another preflight digest')
+        if previous.shared_selection != self.shared_selection:
+            raise PackageError('request identity is already bound to another shared-space selection')
 
 
 class InstanceJobs:
@@ -63,21 +94,22 @@ class InstanceJobs:
             raise
         return {'artifact_id': identity, 'size': size}
 
-    def _existing(self, identity, kind, artifact, recover_task, expected_sha256, shared_selection=None):
+    def _existing(self, identity, kind, artifact, recover_task, confirmation):
         try:
             previous = self.get(identity)
         except FileNotFoundError:
             return None
         if (previous['kind'], previous.get('artifact_id'), previous.get('recover_task')) != (kind, artifact, recover_task):
             raise PackageError('request identity is already bound to another operation')
-        if expected_sha256 is not None and previous.get('expected_sha256') not in (None, expected_sha256):
-            raise PackageError('request identity is already bound to another preflight digest')
-        if previous.get('shared_selection') != shared_selection:
-            raise PackageError('request identity is already bound to another shared-space selection')
+        confirmation.check_replay(PreflightConfirmation.from_job(previous))
         return previous
 
-    def submit(self, kind, *, identity, artifact=None, recover_task=None, expected_sha256=None,
-               preflight_created_at=None, shared_selection=None, authorize=lambda: None):
+    def submit(self, kind, *, identity, artifact=None, recover_task=None, confirmation=None,
+               authorize=lambda: None, **preflight_fields):
+        if confirmation is None:
+            confirmation = PreflightConfirmation(**preflight_fields)
+        elif preflight_fields:
+            raise TypeError('pass either confirmation or individual preflight fields')
         identity = str(uuid.UUID(identity))
         if kind not in {'export', 'preflight', 'import', 'recover'}:
             raise PackageError('unknown migration operation')
@@ -89,7 +121,7 @@ class InstanceJobs:
                 raise PackageError('only an import task can be recovered')
             recover_task = original['id']
             artifact = original['artifact_id']
-        previous = self._existing(identity, kind, artifact, recover_task, expected_sha256, shared_selection)
+        previous = self._existing(identity, kind, artifact, recover_task, confirmation)
         if previous:
             if previous['status'] == 'running':
                 return self.get_after_recovery(identity)
@@ -100,14 +132,14 @@ class InstanceJobs:
         except OSError as exc:
             raise MaintenanceError('another migration task is running') from exc
         job = dict(id=identity, kind=kind, artifact_id=artifact, recover_task=recover_task,
-                   expected_sha256=expected_sha256, shared_selection=shared_selection, status='running', phase='queued', created_at=time.time())
+                   **confirmation.fields(), status='running', phase='queued', created_at=time.time())
         try:
-            previous = self._existing(identity, kind, artifact, recover_task, expected_sha256, shared_selection)
+            previous = self._existing(identity, kind, artifact, recover_task, confirmation)
             if previous:
                 lease.__exit__(None, None, None)
                 return previous
-            if kind == 'import' and preflight_created_at is not None:
-                if preflight_created_at < self.gate.latest_successful_import_at():
+            if kind == 'import' and confirmation.preflight_created_at is not None:
+                if confirmation.preflight_created_at < self.gate.latest_successful_import_at():
                     raise MaintenanceError('目标已完成新的导入，原预检已过期，请重新预检迁移包。')
             self.gate.save_job(job)
             thread = threading.Thread(target=self._run, args=(job, source, authorize, lease), daemon=True)
@@ -141,8 +173,7 @@ class InstanceJobs:
                 result = {**self.migration.preview(source), 'artifact_id': job['artifact_id']}
             elif kind == 'import':
                 result = self.migration.merge(source, task=task, progress=progress,
-                                              expected_sha256=job.get("expected_sha256"),
-                                              **({"shared_selection": job["shared_selection"]} if job.get("shared_selection") else {}))
+                                              **PreflightConfirmation.from_job(job).fields())
             else:
                 result = self.migration.recover(task=job['recover_task'], progress=progress)
             if kind in {'import', 'recover'}:

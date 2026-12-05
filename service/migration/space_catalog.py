@@ -124,11 +124,10 @@ class SpaceCatalog:
             for row in self.adapter._rows(table, columns):
                 yield {'table': table, 'row': normalize(table, row)}
 
-    def restore(self, reader, *, validate_identities=None):
+    def restore(self, inventory, *, validate_identities=None):
         """Restore a prevalidated catalog on an empty, exclusively maintained target.
 
-        reader(table) must repeatably yield business row dictionaries; the caller
-        validates references, target identities and the full target-empty condition.
+        The caller validates references and the full target-empty condition.
         """
         from fs.sql_adapter.pool import sql_transaction_outcome
 
@@ -147,20 +146,11 @@ class SpaceCatalog:
                 command = sql.SQL('INSERT INTO {} ({}) VALUES ({})').format(
                     sql.Identifier(table), sql.SQL(',').join(map(sql.Identifier, columns)),
                     sql.SQL(',').join(sql.Placeholder() for _ in columns))
-                for raw in reader(table):
-                    row = normalize(table, raw)
-                    if table == 'space_rules' and row['state'] == 'ACTIVE':
-                        row = {**row, 'state': 'PAUSED'}
+                for row in inventory.restored_rows(table):
                     cur.execute("SELECT set_config('app.account_id',%s,true)", (row['account_id'],))
                     cur.execute(command, [Json(row[key]) if key in JSON_FIELDS else row[key] for key in columns])
             # Fresh paused rules have no inherited queue, lease or progress.
-            for rule in reader('space_rules'):
+            for rule in inventory.rows('space_rules'):
                 cur.execute("SELECT set_config('app.account_id',%s,true)", (rule['account_id'],))
-                if rule['state'] == 'ACTIVE':
-                    # list_rules reads the current revision's state. Keep
-                    # its published snapshot consistent with the paused rule.
-                    cur.execute("UPDATE space_rule_revisions SET state='PAUSED' "
-                                "WHERE account_id=%s AND space_id=%s AND rule_id=%s AND rule_rev=%s",
-                                (rule['account_id'], rule['space_id'], rule['rule_id'], rule['rule_rev']))
                 cur.execute('INSERT INTO space_rule_runtime(account_id,space_id,rule_id) VALUES(%s,%s,%s)',
                             (rule['account_id'], rule['space_id'], rule['rule_id']))

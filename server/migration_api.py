@@ -15,7 +15,7 @@ from werkzeug.wsgi import get_input_stream
 
 from server.auth import AuthenticationError, AuthService, matches_root_key
 from service.migration.instance import InstanceMigration
-from service.migration.jobs import MAX_UPLOAD_BYTES, InstanceJobs
+from service.migration.jobs import MAX_UPLOAD_BYTES, InstanceJobs, PreflightConfirmation
 from service.migration.maintenance import MaintenanceError
 from service.migration.package import PackageError
 
@@ -130,8 +130,7 @@ def create_migration_blueprint(get_service):
                 raise PackageError(f'{field} must be a UUID string')
             body[field] = str(UUID(body[field]))
         queue = jobs()
-        expected_sha256 = preflight_created_at = None
-        selection = None
+        confirmation = None
         if kind == 'import':
             if body.get('maintenance_confirmed') is not True:
                 raise PackageError('请确认暂停目标业务并导入。')
@@ -139,15 +138,10 @@ def create_migration_blueprint(get_service):
             if (preview['kind'] != 'preflight' or preview['status'] != 'succeeded'
                     or preview['artifact_id'] != body.get('artifact_id')):
                 raise PackageError('请先对选中的迁移包完成预检。')
-            preflight_created_at = preview['created_at']
-            selection = preview.get('result', {}).get('shared_spaces')
-            expected_sha256 = preview.get('result', {}).get('archive_sha256')
-            if not expected_sha256:
-                raise PackageError('请重新预检以确认迁移包摘要。')
+            confirmation = PreflightConfirmation.from_preview(preview)
         headers = dict(request.headers)
         job = queue.submit(kind, identity=body.get('request_id', ''), artifact=body.get('artifact_id'),
-                           recover_task=body.get('recover_task'), expected_sha256=expected_sha256,
-                           preflight_created_at=preflight_created_at, shared_selection=selection,
+                           recover_task=body.get('recover_task'), confirmation=confirmation,
                            authorize=lambda: authorize(headers))
         return jsonify(job_id=job['id']), 202
 
