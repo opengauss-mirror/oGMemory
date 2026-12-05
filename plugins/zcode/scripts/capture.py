@@ -18,7 +18,7 @@ BODY_FIELDS = {
 }
 TRACE_RULES = tuple(
     (re.compile(rule["pattern"], re.ASCII | (re.IGNORECASE if "i" in rule["flags"] else 0)),
-     rule["replacement"].replace("$1", r"\g<1>"), rule.get("validator"))
+     rule["replacement"].replace("$1", r"\g<1>"), rule.get("validator"), rule.get("preserve_group"))
     for rule in json.loads(Path(__file__).with_name("trace_redaction_rules.json").read_text(encoding="utf-8"))
 )
 SECRET = re.compile(
@@ -49,8 +49,14 @@ def redact_ipv6(match):
 
 def sanitize(value):
     if isinstance(value, str):
-        for pattern, replacement, validator in TRACE_RULES:
-            value = pattern.sub(redact_ipv6 if validator == "ipv6" else replacement, value)
+        for pattern, replacement, validator, preserve_group in TRACE_RULES:
+            if preserve_group is not None:
+                value = pattern.sub(
+                    lambda match, group=preserve_group, redaction=replacement: match[group] or redaction,
+                    value,
+                )
+            else:
+                value = pattern.sub(redact_ipv6 if validator == "ipv6" else replacement, value)
         value = CLI_SECRET.sub(r"\1[REDACTED]", value)
         value = SECRET.sub(r"\1[REDACTED]", value)
         value = KEY_LITERAL.sub("[REDACTED]", value)

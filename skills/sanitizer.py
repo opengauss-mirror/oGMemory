@@ -70,6 +70,7 @@ _TRACE_RULES = tuple(
         re.compile(rule["pattern"], re.ASCII | (re.I if "i" in rule["flags"] else 0)),
         rule["replacement"].replace("$1", r"\g<1>"),
         rule.get("validator"),
+        rule.get("preserve_group"),
     )
     for rule in json.loads(Path(__file__).with_name("trace_redaction_rules.json").read_text(encoding="utf-8"))
 )
@@ -319,8 +320,14 @@ def sanitize_trace_text(value: str) -> str:
                 position = match.start() + len(key) + (2 if match[1] else 0)
         parts.append(result[cursor:])
         result = "".join(parts)
-        for pattern, replacement, validator in _TRACE_RULES:
-            result = pattern.sub(redact_ipv6 if validator == "ipv6" else replacement, result)
+        for pattern, replacement, validator, preserve_group in _TRACE_RULES:
+            if preserve_group is not None:
+                result = pattern.sub(
+                    lambda match, group=preserve_group, redaction=replacement: match[group] or redaction,
+                    result,
+                )
+            else:
+                result = pattern.sub(redact_ipv6 if validator == "ipv6" else replacement, result)
         return result
 
     def has_sensitive_json_key(text):

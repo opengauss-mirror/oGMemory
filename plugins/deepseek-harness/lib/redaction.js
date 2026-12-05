@@ -71,10 +71,16 @@ function redactEmbeddedJson(text, depth, budget) {
 }
 
 const RULES = JSON.parse(readFileSync(new URL("./trace_redaction_rules.json", import.meta.url), "utf8"))
-  .map(({ pattern, flags, replacement, validator }) => [
-    new RegExp(pattern, flags),
-    validator === "ipv6" ? value => isIP(value) === 6 ? replacement : value : replacement,
-  ]);
+  .map(({ pattern, flags, replacement, validator, preserve_group }) => {
+    const regex = new RegExp(pattern, flags);
+    if (preserve_group !== undefined) {
+      return [regex, (...match) => match[preserve_group] ?? replacement];
+    }
+    if (validator === "ipv6") {
+      return [regex, value => isIP(value) === 6 ? replacement : value];
+    }
+    return [regex, replacement];
+  });
 
 export function redactString(value, maxLength = MAX_STRING, jsonDepth = 0, budget = { remaining: 262144 }) {
   if (jsonDepth > MAX_DEPTH) return "[REDACTED_NESTED_JSON]";

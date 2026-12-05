@@ -445,6 +445,13 @@ def test_plugin_bundles_shared_redaction_rules():
     ("Tel: 800-8208820", "Tel: [REDACTED_PHONE]"),
     ("hotline 800-8208820", "hotline [REDACTED_PHONE]"),
     ("open ports 8080-8090 9000-9010", "open ports 8080-8090 9000-9010"),
+    ("card: 4111-1111 1111-1111", "card: [REDACTED_NUMBER]"),
+    ("4111-1111 1111-1111", "[REDACTED_NUMBER]"),
+    ("card 4111-1111 1111-1111", "card [REDACTED_NUMBER]"),
+    ("open ports 49152-65535 60000-61000", "open ports 49152-65535 60000-61000"),
+    ("Ports: 8080-8090\t60000-61000", "Ports: 8080-8090\t60000-61000"),
+    ("ports 49152-65535 60000-61000; card 4111-1111 1111-1111", "ports 49152-65535 60000-61000; card [REDACTED_NUMBER]"),
+    ("ports 70000-71000 72000-73000", "ports [REDACTED_NUMBER]"),
     ("ports 8080-8090 9000", "ports 8080-8090 9000"),
 ])
 def test_phone_rule_keeps_dates_ports_and_ids(text, redacted):

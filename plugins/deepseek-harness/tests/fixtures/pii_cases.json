@@ -388,6 +388,41 @@
     "expected": "open ports 8080-8090 9000-9010"
   },
   {
+    "name": "mixed separators in a labeled card",
+    "input": "card: 4111-1111 1111-1111",
+    "expected": "card: [REDACTED_NUMBER]"
+  },
+  {
+    "name": "mixed separators in an unlabeled card",
+    "input": "4111-1111 1111-1111",
+    "expected": "[REDACTED_NUMBER]"
+  },
+  {
+    "name": "mixed separators in a card with a space label",
+    "input": "card 4111-1111 1111-1111",
+    "expected": "card [REDACTED_NUMBER]"
+  },
+  {
+    "name": "multiple five-digit port ranges",
+    "input": "open ports 49152-65535 60000-61000",
+    "expected": "open ports 49152-65535 60000-61000"
+  },
+  {
+    "name": "mixed-width port ranges after a port label",
+    "input": "Ports: 8080-8090\t60000-61000",
+    "expected": "Ports: 8080-8090\t60000-61000"
+  },
+  {
+    "name": "card on same line as port ranges",
+    "input": "ports 49152-65535 60000-61000; card 4111-1111 1111-1111",
+    "expected": "ports 49152-65535 60000-61000; card [REDACTED_NUMBER]"
+  },
+  {
+    "name": "out-of-range numeric fields after port label",
+    "input": "ports 70000-71000 72000-73000",
+    "expected": "ports [REDACTED_NUMBER]"
+  },
+  {
     "name": "port range with trailing short group stays intact",
     "input": "ports 8080-8090 9000",
     "expected": "ports 8080-8090 9000"

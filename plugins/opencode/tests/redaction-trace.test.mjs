@@ -256,6 +256,13 @@ test("labels must be standalone words; labeled 10-digit runs redact; unlabeled I
   assert.equal(redactString("room 1234567"), "room 1234567");
   assert.equal(redactString("Tel: 800-8208820"), "Tel: [REDACTED_PHONE]");
   assert.equal(redactString("open ports 8080-8090 9000-9010"), "open ports 8080-8090 9000-9010");
+  assert.equal(redactString("card: 4111-1111 1111-1111"), "card: [REDACTED_NUMBER]");
+  assert.equal(redactString("4111-1111 1111-1111"), "[REDACTED_NUMBER]");
+  assert.equal(redactString("card 4111-1111 1111-1111"), "card [REDACTED_NUMBER]");
+  assert.equal(redactString("open ports 49152-65535 60000-61000"), "open ports 49152-65535 60000-61000");
+  assert.equal(redactString("Ports: 8080-8090\t60000-61000"), "Ports: 8080-8090\t60000-61000");
+  assert.equal(redactString("ports 49152-65535 60000-61000; card 4111-1111 1111-1111"), "ports 49152-65535 60000-61000; card [REDACTED_NUMBER]");
+  assert.equal(redactString("ports 70000-71000 72000-73000"), "ports [REDACTED_NUMBER]");
   assert.equal(redactString("ports 8080-8090 9000"), "ports 8080-8090 9000");
 });
 
