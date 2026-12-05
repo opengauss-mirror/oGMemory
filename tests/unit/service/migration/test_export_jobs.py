@@ -294,6 +294,31 @@ def test_archives_keep_the_configured_server_directory_after_restart(queue, tmp_
     identity = str(uuid.uuid4())
     queue.submit_export(identity=identity)
     saved = wait(queue, identity)
-    assert saved['result']['export_path'] == str(directory / f'export-{identity}.tar.gz')
+    assert saved['result']['export_path'] == str(directory / f"export-{saved['export_artifact_id']}.tar.gz")
     queue.migration.cfg.migration_export_directory = str(tmp_path / 'new-exports')
     assert InstanceJobs(queue.migration).gate.export_path(identity).read_bytes() == b'archive'
+
+
+def test_failed_export_cannot_clean_another_workspaces_archive(queue, tmp_path):
+    directory = tmp_path / 'exports'
+    identity = str(uuid.uuid4())
+    queue.migration.cfg.migration_export_directory = str(directory)
+    def publish(path, **kwargs):
+        with path.open('xb') as output:
+            output.write(b'first archive')
+        return {}
+    queue.migration.export = publish
+    queue.submit_export(identity=identity)
+    assert wait(queue, identity)['status'] == 'succeeded'
+
+    other = InstanceJobs(SimpleNamespace(gate=MaintenanceStore(tmp_path / 'other.db', 'other'),
+                                         cfg=queue.migration.cfg))
+    def fail_after_write(path, **kwargs):
+        publish(path)
+        raise OSError('failed to sync archive')
+    other.migration.export = fail_after_write
+    other.submit_export(identity=identity)
+    assert wait(other, identity)['status'] == 'failed'
+    other.gate.clean_failed_exports()
+    assert not other.gate.export_path(identity).exists()
+    assert queue.gate.export_path(identity).read_bytes() == b'first archive'

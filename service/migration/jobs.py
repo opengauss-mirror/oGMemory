@@ -26,7 +26,7 @@ class InstanceJobs:
     @property
     def export_directory(self):
         configured = getattr(self.migration.cfg, 'migration_export_directory', None)
-        return Path(configured).expanduser().resolve() if configured else self.root
+        return Path(configured).expanduser().absolute() if configured else self.root
 
     def get(self, identity):
         return self.gate.get_job(str(uuid.UUID(identity)))
@@ -114,9 +114,15 @@ class InstanceJobs:
                 if preflight_created_at < self.gate.latest_successful_import_at():
                     raise MaintenanceError('目标已完成新的导入，原预检已过期，请重新预检迁移包。')
             if kind == 'export':
-                directory = self.export_directory
-                directory.mkdir(parents=True, exist_ok=True, mode=0o700)
+                try:
+                    directory = self.export_directory.resolve()
+                    directory.mkdir(parents=True, exist_ok=True, mode=0o700)
+                except (OSError, RuntimeError) as exc:
+                    raise PackageError('无法使用服务端导出目录，请检查路径及服务进程的权限。') from exc
                 job['export_directory'] = str(directory)
+                if getattr(self.migration.cfg, 'migration_export_directory', None):
+                    # Multiple workspaces may publish the same request ID to a shared directory.
+                    job['export_artifact_id'] = str(uuid.uuid4())
             self.gate.save_job(job)
             thread = threading.Thread(target=self._run, args=(job, source, authorize, lease), daemon=True)
             thread.start()

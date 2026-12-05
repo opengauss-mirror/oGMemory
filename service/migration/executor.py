@@ -149,10 +149,12 @@ class ExecutorStore(MaintenanceStore):
     def export_path(self, task):
         identity = str(uuid.UUID(task))
         try:
-            directory = self.get_job(identity).get('export_directory')
+            job = self.get_job(identity)
         except FileNotFoundError:
-            directory = None
-        return (Path(directory) if directory else self.jobs_path) / f'export-{identity}.tar.gz'
+            job = {}
+        directory = Path(job.get('export_directory') or self.jobs_path)
+        artifact_id = uuid.UUID(job.get('export_artifact_id', identity))
+        return directory / f'export-{artifact_id}.tar.gz'
 
     def job_execution_lock(self):
         return exclusive_file(self.jobs_path / 'execution.lock')

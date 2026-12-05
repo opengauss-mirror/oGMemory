@@ -256,7 +256,8 @@ class MigrationService:
             inv.finish()
             if environment["embedding"]["provider"] == "st":
                 environment["embedding"]["dimension"] = model_dimension(self.cfg, "st")
-            progress(phase="exporting", counts=inv.summary())
+            counts = inv.summary()
+            progress(phase="exporting", counts=counts, completed=sum(v["count"] for v in counts.values()))
             staged = Path(tmp) / "package.tar.gz"
             datasets = {kind: inv.records(kind) for kind in DATASETS}
             write_package(
@@ -269,13 +270,15 @@ class MigrationService:
             )
             with open_package(staged, staging_parent=Path(tmp)) as package:
                 digest = package.archive_sha256
+            # A configured directory may be traversable by other local users.
+            staged.chmod(staged.stat().st_mode & 0o640)
             with staged.open("rb+") as stream:
                 os.fsync(stream.fileno())
             os.link(staged, destination)
             try:
                 sync_directory_and_parent(destination.parent)
                 return {
-                    "data": inv.summary(),
+                    "data": counts,
                     "source_backend": source_backend,
                     "archive_bytes": destination.stat().st_size,
                     "archive_sha256": digest,

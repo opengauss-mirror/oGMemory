@@ -367,6 +367,12 @@ async function submit(kind, {retry = false} = {}) {
   } catch (error) {
     const rejected = [400,401,403,404,409,413,422].includes(error.status);
     if (rejected) { pendingSubmission=null; sessionStorage.removeItem('ogmemory-migration-pending'); }
+    if (kind === 'export' && error.status === 400) {
+      el('phase').textContent = '导出请求被拒绝';
+      progress(0, 1, '未启动导出任务');
+      fail(error);
+      return;
+    }
     if (kind === 'preflight' && artifactId) {
       el('upload').textContent = rejected ? `预检提交失败，迁移包 ${artifactId} 已保留。` :
         `迁移包 ${artifactId} 的预检提交待确认，请刷新任务状态。`;

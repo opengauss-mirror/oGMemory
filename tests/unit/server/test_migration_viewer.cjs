@@ -762,3 +762,13 @@ test('export shows server destination, live counts, and an actionable snapshot t
   assert.match(v.el('error').textContent, /源端快照读取超时/);
   assert.equal(v.el('result').textContent, job.error);
 });
+
+test('invalid export directory leaves the authenticated page ready to retry', async () => {
+  const v = await viewer();
+  v.ctx.fetch = async () => ({ok:false,status:400,json:async()=>({error:'无法使用服务端导出目录'})});
+  await v.el('export').onclick();
+  assert.match(v.el('error').textContent, /导出目录/);
+  assert.equal(v.el('progress-label').textContent, '未启动导出任务');
+  assert.equal(v.el('operations').hidden, false);
+  assert.equal(v.el('export').disabled, false);
+});
