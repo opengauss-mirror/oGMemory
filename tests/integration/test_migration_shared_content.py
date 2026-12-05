@@ -271,10 +271,11 @@ def test_shared_catalog_preserves_produced_content_and_evidence(tmp_path, backen
                             return job
                         time.sleep(.05)
                     pytest.fail('shared migration job timed out')
-                preflight = submit('preflight', str(uuid4()))
+                preflight = submit('preflight', str(uuid4()), archive_name=package_path.name)
                 assert preflight['result']['shared_spaces'] == choice
                 imported = submit('import', task, preflight_id=preflight['id'], maintenance_confirmed=True)
                 assert imported['result']['shared_spaces'] == choice
+                assert imported['archive_name'] == preflight['archive_name'] == package_path.name
                 # A receipt stays replayable, but this same preflight cannot start another import.
                 confirmation = dict(preflight_id=preflight['id'], maintenance_confirmed=True)
                 assert submit('import', task, **confirmation)['shared_selection'] == choice
