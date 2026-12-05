@@ -38,7 +38,7 @@ if os.path.isfile(_dotenv_path):
 
 logger = logging.getLogger("ogmem.config")
 DEFAULT_AGENT_TURN_WORKERS = 10
-DEFAULT_MIGRATION_SNAPSHOT_TIMEOUT_SECONDS = 120
+DEFAULT_MIGRATION_SNAPSHOT_TIMEOUT_SECONDS = 300
 
 # Hard-coded allowlist for secret helper executables. Keep empty by default so
 # command-based API key helpers are disabled until an explicit code change
