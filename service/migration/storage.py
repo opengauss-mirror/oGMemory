@@ -9,7 +9,7 @@ from contextlib import contextmanager, nullcontext
 from itertools import groupby
 from typing import Protocol
 
-from core.agfs_layout import LEXICAL_OUTBOX_DIR
+from core.agfs_layout import LEXICAL_OUTBOX_DIR, SHARED_CONTENT_DIRECTORY
 from fs.sql_adapter.pool import sql_transaction_outcome
 from service.migration.package import PackageError
 from service.migration.records import (
@@ -401,7 +401,7 @@ class AGFSStorage:
                 return []
             raise
 
-    def _walk(self, path, *, include_runtime=False):
+    def _walk(self, path, *, include_runtime=False, catalog_managed=False):
         entries = self._ls(path)
         lock_named_nodes = set()
         if getattr(self, 'content_snapshot', False) and not include_runtime:
@@ -452,7 +452,8 @@ class AGFSStorage:
                         yield from self._walk(path + "/" + name, include_runtime=True)
                     continue
                 parts = relative.split("/")
-                if len(parts) == 2 and name in self.RUNTIME_DIRS:
+                if len(parts) == 2 and (name in self.RUNTIME_DIRS or
+                                        (catalog_managed and name == SHARED_CONTENT_DIRECTORY)):
                     continue
                 if len(parts) == 4 and parts[1] == "sessions" and name == "stage_results":
                     if include_runtime:
@@ -464,7 +465,8 @@ class AGFSStorage:
                     continue
                 if name.startswith(".") and name not in lock_named_nodes:
                     raise PackageError("unrecognized AGFS state directory")
-                yield from self._walk(path + "/" + name, include_runtime=include_runtime)
+                yield from self._walk(path + "/" + name, include_runtime=include_runtime,
+                                      catalog_managed=catalog_managed)
 
     def _is_coordination_directory(self, path, names):
         from fs.agfs_adapter.agfs_context_fs import (
@@ -565,9 +567,12 @@ class AGFSStorage:
         # A nonexistent source prefix is a configuration error, not an empty export.
         if not empty:
             self._call('ls', self.prefix or '/')
+        self.check_account_data(empty=empty)
+
+    def check_account_data(self, *, empty=False, catalog_managed=False):
         self._check_skill_data()
         # Consume the scan before publishing a package or writing a target.
-        for _ in self._walk(self.prefix + "/accounts", include_runtime=empty):
+        for _ in self._walk(self.prefix + "/accounts", include_runtime=empty, catalog_managed=catalog_managed):
             if empty:
                 raise PackageError("target storage is not empty")
 

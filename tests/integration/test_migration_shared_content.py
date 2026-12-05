@@ -562,3 +562,48 @@ def test_deleted_evidence_survives_as_invisible_history(tmp_path, backend, state
         for mode in ('keyword', 'semantic', 'hybrid'):
             assert not target.get_shared_memory_retrieval(mode).search(
                 replace(ctx, user_id='bob'), 'compact', ['team'], mode=mode)['total']
+
+
+@pytest.mark.parametrize('business_data, error', [
+    ('skill-candidate', 'unsupported AGFS business data: candidates'),
+    ('tool-result', 'unrecognized AGFS business files'),
+])
+def test_shared_agfs_rejects_unsupported_business_data(tmp_path, monkeypatch, business_data, error):
+    from service.migration.instance import InstanceMigration
+    from service.migration.package import PackageError
+
+    with shared_deployment(tmp_path, 'agfs', 'same', monkeypatch) as (services, _, ctx, _, _):
+        source, target = map(InstanceMigration, services)
+        package = tmp_path / 'clean.tar.gz'
+        source.export(package, task='clean-export')
+        assert target.preview(package)['shared_spaces']['action'] == 'import'
+        ctx = replace(ctx, agent_id='main', session_id='s')
+        for service in services:
+            if business_data == 'skill-candidate':
+                store = service._get_trace_event_store()
+                trace_scope = dict(account_id=ctx.account_id, owner_space='user:alice',
+                                   agent_id=ctx.agent_id, session_id=ctx.session_id)
+                stop = store.insert(**trace_scope, event_id='stop', hook_type='Stop', content={})
+                turn = store.finalize_session(**trace_scope, stop_event_index=stop['event_index'])
+                store.enqueue_skill_candidate_from_trace(
+                    account_id=ctx.account_id, agent_id=ctx.agent_id, session_id=ctx.session_id,
+                    turn_id=turn['turn_id'], trace_uri=turn['uri'],
+                )
+                assert store.list_pending_skill_accounts() == [ctx.account_id]
+            else:
+                from tests.unit.features.test_tool_result_externalization import _foundation_metadata
+
+                payload = 'persisted tool output'
+                metadata = replace(_foundation_metadata(payload), account_id=ctx.account_id,
+                                   owner_user_id=ctx.user_id, owner_agent_id=ctx.agent_id,
+                                   session_id=ctx.session_id)
+                store = service._create_tool_result_store()
+                store.write(metadata, payload, ctx)
+                assert store.read_all(metadata.artifact_id, ctx.session_id, ctx)[1] == payload
+
+        rejected = tmp_path / 'unsupported.tar.gz'
+        with pytest.raises(PackageError, match=error):
+            source.export(rejected, task='rejected-export')
+        assert not rejected.exists()
+        with pytest.raises(PackageError, match=error):
+            target.preview(package)

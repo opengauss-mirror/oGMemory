@@ -14,6 +14,7 @@ from urllib.parse import quote, urlsplit
 from psycopg2.extras import Json
 from pyagfs.exceptions import AGFSClientError
 
+from core.agfs_layout import SHARED_CONTENT_DIRECTORY
 from core.errors import NodeBrokenError
 from core.operation_deadline import check_deadline, current_deadline, operation_deadline_at
 from fs.agfs_adapter.agfs_context_fs import AGFSContextFS
@@ -30,7 +31,7 @@ def _content_directory(mount_prefix, uri):
         raise ValueError("AGFS content requires a tenant-scoped ctx URI")
     node_key = hashlib.sha256(uri.encode("utf-8")).hexdigest()
     return (f"{mount_prefix}/accounts/{quote(account, safe='')}/"
-            f".space-content/{node_key}")
+            f"{SHARED_CONTENT_DIRECTORY}/{node_key}")
 
 def load_shared_row(row, mount_prefix, read):
     uri = row["uri"]

@@ -62,6 +62,9 @@ class SharedStorage(SQLStorage):
             from service.migration.package import PackageError
             raise PackageError('shared-space targets require online import')
         super().check()
+        if self.files is not None:
+            self.files.content_snapshot = getattr(self, "content_snapshot", False)
+            self.files.check_account_data(catalog_managed=True)
 
     @contextmanager
     def node_transaction(self):
