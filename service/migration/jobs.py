@@ -1,6 +1,7 @@
 """Durable migration jobs shared by the normal server's local worker processes."""
 import logging
 import os
+from pathlib import Path
 import threading
 import time
 import uuid
@@ -21,6 +22,11 @@ class InstanceJobs:
         self.gate = migration.gate
         self.root = self.gate.jobs_path
         self.root.mkdir(parents=True, exist_ok=True, mode=0o700)
+
+    @property
+    def export_directory(self):
+        configured = getattr(self.migration.cfg, 'migration_export_directory', None)
+        return Path(configured).expanduser().resolve() if configured else self.root
 
     def get(self, identity):
         return self.gate.get_job(str(uuid.UUID(identity)))
@@ -107,6 +113,10 @@ class InstanceJobs:
             if kind == 'import' and preflight_created_at is not None:
                 if preflight_created_at < self.gate.latest_successful_import_at():
                     raise MaintenanceError('目标已完成新的导入，原预检已过期，请重新预检迁移包。')
+            if kind == 'export':
+                directory = self.export_directory
+                directory.mkdir(parents=True, exist_ok=True, mode=0o700)
+                job['export_directory'] = str(directory)
             self.gate.save_job(job)
             thread = threading.Thread(target=self._run, args=(job, source, authorize, lease), daemon=True)
             thread.start()
@@ -133,7 +143,9 @@ class InstanceJobs:
             authorize()
             kind, task = job['kind'], job['id']
             if kind == 'export':
-                result = self.migration.export(self.gate.export_path(task), task=task, progress=progress)
+                destination = self.gate.export_path(task)
+                result = self.migration.export(destination, task=task, progress=progress)
+                result['export_path'] = str(destination)
             elif kind == 'preflight':
                 progress(phase='validating')
                 result = {**self.migration.preview(source), 'artifact_id': job['artifact_id']}
@@ -161,6 +173,9 @@ class InstanceJobs:
                 diagnostic = 'Migration failed; diagnostic unavailable.'
             logger.error('migration job_id=%s kind=%s phase=%s failed: %s',
                          job['id'], job['kind'], job['phase'], diagnostic)
+            if job['kind'] == 'export' and job['phase'] == 'snapshotting' and isinstance(exc, TimeoutError):
+                job['error_hint'] = ('源端快照读取超时。请检查存储响应，或在业务低峰调大 '
+                                     'storage.migration_snapshot_timeout_seconds 后重试。')
             job.update(status='failed', error=diagnostic)
             self.gate.save_job(job)
         finally:

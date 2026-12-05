@@ -2,6 +2,7 @@
 from contextlib import contextmanager
 import json
 import logging
+from pathlib import Path
 import sqlite3
 import threading
 import time
@@ -146,7 +147,12 @@ class ExecutorStore(MaintenanceStore):
         return self.workspace / 'jobs'
 
     def export_path(self, task):
-        return self.jobs_path / f'export-{uuid.UUID(task)}.tar.gz'
+        identity = str(uuid.UUID(task))
+        try:
+            directory = self.get_job(identity).get('export_directory')
+        except FileNotFoundError:
+            directory = None
+        return (Path(directory) if directory else self.jobs_path) / f'export-{identity}.tar.gz'
 
     def job_execution_lock(self):
         return exclusive_file(self.jobs_path / 'execution.lock')

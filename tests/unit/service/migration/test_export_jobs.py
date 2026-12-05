@@ -280,3 +280,20 @@ def test_job_recovery_leaves_unrelated_maintenance_alone(queue, mode):
     queue.gate.save_job(dict(id=str(uuid.uuid4()), kind='export', status='running', created_at=time.time()))
     assert queue.recent()[0]['phase'] == 'interrupted'
     assert queue.gate.status()['id'] == 'separate-maintenance'
+
+
+def test_archives_keep_the_configured_server_directory_after_restart(queue, tmp_path):
+    from service.migration.jobs import InstanceJobs
+
+    directory = tmp_path / 'server-exports'
+    queue.migration.cfg.migration_export_directory = str(directory)
+    def export(path, **kwargs):
+        path.write_bytes(b'archive')
+        return {}
+    queue.migration.export = export
+    identity = str(uuid.uuid4())
+    queue.submit_export(identity=identity)
+    saved = wait(queue, identity)
+    assert saved['result']['export_path'] == str(directory / f'export-{identity}.tar.gz')
+    queue.migration.cfg.migration_export_directory = str(tmp_path / 'new-exports')
+    assert InstanceJobs(queue.migration).gate.export_path(identity).read_bytes() == b'archive'

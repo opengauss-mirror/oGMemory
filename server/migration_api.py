@@ -90,7 +90,7 @@ def create_migration_blueprint(get_service):
         cfg = queue.migration.cfg
         recent = queue.recent()
         active = queue.gate.status()
-        return jsonify(mode='online', storage=cfg.storage_backend,
+        return jsonify(mode='online', storage=cfg.storage_backend, export_directory=str(queue.export_directory),
                        vector='none' if getattr(cfg, 'agfs_retrieval_enabled', False) else cfg.vector_db_type,
                        maintenance=public_state(queue.gate, active), jobs=recent,
                        latest_successful_import_at=queue.gate.latest_successful_import_at())

@@ -18,7 +18,7 @@ from service.migration.storage import storage
 
 
 class InstanceMigration:
-    def __init__(self, service, *, asset_root=None, timeout=30):
+    def __init__(self, service, *, asset_root=None, timeout=None):
         participant = getattr(service, '_migration_participant', None)
         if participant is None:
             raise MaintenanceError('server is not registered for coordinated migration')
@@ -27,10 +27,11 @@ class InstanceMigration:
         self.gate = participant.store
         self.workspace = self.gate.workspace
         self.asset_root = asset_root
-        self.timeout = timeout
+        self.timeout = 30 if timeout is None else timeout
+        self.snapshot_timeout = getattr(self.cfg, "migration_snapshot_timeout_seconds", 30) if timeout is None else timeout
 
     def export(self, destination, *, task, progress=lambda **kw: None):
-        snapshot = SourceSnapshot(self.gate, task, timeout=self.timeout)
+        snapshot = SourceSnapshot(self.gate, task, timeout=self.snapshot_timeout)
         engine = MigrationService(self.cfg, asset_root=self.asset_root, snapshot_scope=snapshot.scope)
         result = engine.export(destination, progress)
         return {**result, 'snapshot_at': snapshot.timestamp}

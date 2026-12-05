@@ -7,6 +7,7 @@ import json
 import os
 import sqlite3
 import tempfile
+import time
 from contextlib import ExitStack, contextmanager, nullcontext
 from pathlib import Path
 from urllib.parse import unquote, urlsplit
@@ -234,19 +235,22 @@ class MigrationService:
             assets = Assets(self.asset_root, tmp)
             with self.snapshot_scope() as check_snapshot, self.adapter_factory(self.cfg) as adapter:
                 adapter.content_snapshot = callable(check_snapshot)
+                progress(phase="snapshotting", completed=0)
                 adapter.check()
-                progress(phase="snapshotting")
                 source_backend = adapter.backend
                 environment = describe(self.cfg, adapter, load_model=False)
-
-                def read(kind):
-                    for record in adapter.records(kind):
-                        if callable(check_snapshot):
-                            check_snapshot()
-                        yield assets.capture(record) if kind == "nodes" else record
-
-                inv = lifetime.enter_context(inventory(Path(tmp) / "source.sqlite", read,
-                                                       validate_references=False))
+                inv = Inventory(Path(tmp) / "source.sqlite")
+                lifetime.callback(inv.close)
+                stream = (adapter.export_records() if hasattr(adapter, 'export_records') else
+                          ((kind, record) for kind in DATASETS for record in adapter.records(kind)))
+                next_report = time.monotonic() + 1
+                for completed, (kind, record) in enumerate(stream, 1):
+                    if callable(check_snapshot):
+                        check_snapshot()
+                    inv.add(kind, assets.capture(record) if kind == "nodes" else record)
+                    if time.monotonic() >= next_report:
+                        progress(phase="snapshotting", completed=completed)
+                        next_report = time.monotonic() + 1
             # All records and attachment bytes are fixed. Release the source write
             # barrier before compression; later source changes are not included.
             inv.finish()

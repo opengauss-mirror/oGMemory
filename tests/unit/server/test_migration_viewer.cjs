@@ -721,12 +721,12 @@ for (const receiptFirst of [true, false]) {
       history(); await selection;
     } else {
       history(); await selection;
-      assert.equal(v.el('error').textContent, old.error);
+      assert.equal(v.el('error').textContent, '导出失败：' + old.error);
       receipt(); await refresh;
     }
     assert.match(v.el('phase').textContent, /成功/);
     assert.equal(v.el('download').hidden, false);
-    assert.notEqual(v.el('error').textContent, old.error);
+    assert.doesNotMatch(v.el('error').textContent, /old failure/);
   });
 }
 
@@ -748,3 +748,17 @@ for (const status of [401, 403]) {
     assert.equal(v.el('error').textContent, reason);
   });
 }
+
+test('export shows server destination, live counts, and an actionable snapshot timeout', async () => {
+  const v = await viewer();
+  v.respond({...statusData([]),export_directory:'/srv/exports'});
+  await v.ctx.refresh();
+  assert.match(v.el('export-directory').textContent, /\/srv\/exports/);
+  v.ctx.showJob({kind:'export',phase:'snapshotting',status:'running',completed:24});
+  assert.match(v.el('progress-label').textContent, /24 条/);
+  const job = {id:'failed',kind:'export',phase:'snapshotting',status:'failed',
+    error:'OperationDeadlineExceededError: AGFS source snapshot read exceeded its deadline'};
+  v.respond(statusData([job])); await v.ctx.refresh();
+  assert.match(v.el('error').textContent, /源端快照读取超时/);
+  assert.equal(v.el('result').textContent, job.error);
+});
