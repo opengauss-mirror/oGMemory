@@ -20,9 +20,10 @@ function progress(done, total, label) {
 }
 function controls() {
   const locked = requestBusy || activeJob !== null || uncertain || pendingSubmission !== null;
-  el('recover').disabled = locked;
+  el('recover').disabled = locked || el('recover').hidden;
   const blocked = locked || maintenanceTask !== null;
-  const allowRetry = pendingSubmission && pendingSubmission.request_id === retryableRequest;
+  const allowRetry = pendingSubmission && pendingSubmission.request_id === retryableRequest &&
+    (pendingSubmission.kind !== 'recover' || !el('recover').hidden);
   el('retry-submit').hidden = !allowRetry;
   el('retry-submit').disabled = requestBusy || uncertain || activeJob !== null || !allowRetry;
   if (allowRetry) el('retry-submit').textContent = '重试' + kinds[pendingSubmission.kind];
@@ -169,20 +170,30 @@ async function refresh({resume = true, showLatest = true, key} = {}) {
   } else if (maintenanceTask) {
     el('connection').textContent += ' · 维护中，请等待维护结束。';
   }
-  el('recover').hidden = !maintenanceTask || data.maintenance?.mode !== 'import';
+  const importGate = data.maintenance?.mode === 'import' && maintenanceTask;
+  el('recover').hidden = true;
+  retryableRequest = null;
+  controls();
   if (Number.isFinite(data.latest_successful_import_at)) {
     latestImportAt = Math.max(latestImportAt, data.latest_successful_import_at);
     expireStalePlan();
   }
   data.jobs.forEach(observeImport);
   const trackedId = pendingSubmission?.job_id || pendingSubmission?.request_id;
-  retryableRequest = null;
   let tracked = data.jobs.find(job => job.id === trackedId);
+  let owner = data.jobs.find(job => job.id === importGate);
+  let running = data.jobs.find(job => job.status === 'running');
   try {
     if (!tracked && pendingSubmission?.job_id) {
       tracked = await api('jobs/' + trackedId, {}, current);
     } else if (!tracked && pendingSubmission) {
       tracked = await resolveMissingSubmission(pendingSubmission, current);
+    }
+    if (!current()) return;
+    if (tracked?.status === 'running') running = tracked;
+    if (importGate && !running && !owner) {
+      owner = tracked?.id === importGate ? tracked : await api('jobs/' + importGate, {}, current);
+      if (owner?.status === 'running') running = owner;
     }
   } catch (error) {
     if (!current()) return;
@@ -190,12 +201,12 @@ async function refresh({resume = true, showLatest = true, key} = {}) {
     return;
   }
   if (!current()) return;
-  const running = tracked?.status === 'running' ? tracked : data.jobs.find(job => job.status === 'running');
-  const importGate = data.maintenance?.mode === 'import' && maintenanceTask;
+  const canRecover = importGate && !running && owner?.kind === 'import' && owner.status === 'failed';
+  el('recover').hidden = !canRecover;
   const deferred = maintenanceTask && pendingSubmission && !tracked && pendingSubmission.kind !== 'recover';
   if (importGate) {
     if (running) el('connection').textContent += '，请等待当前任务结束。';
-    else if (!data.jobs.some(job => job.id === maintenanceTask && job.status === 'failed')) {
+    else if (!canRecover) {
       el('connection').textContent += '，请刷新任务状态确认进度。';
     } else if (deferred) el('connection').textContent += '，可在新标签页打开迁移页面恢复维护任务。';
     else el('connection').textContent += '，请先恢复维护任务。';

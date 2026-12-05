@@ -209,7 +209,7 @@ test('reconnecting during maintenance validates the key against migration status
   v.ctx.fetch = async (url, options) => {
     assert.equal(url, '/api/v1/migration/status');
     assert.equal(options.headers['X-API-Key'], 'root');
-    return responseData({...statusData([]), maintenance:{mode:'import',id:'interrupted'}});
+    return responseData({...statusData([{id:'interrupted',kind:'import',status:'failed'}]), maintenance:{mode:'import',id:'interrupted'}});
   };
   await connect('root');
   assert.equal(storage.get('ogmemory-viewer-api-key'), 'root');
@@ -510,7 +510,7 @@ test('maintenance blocks new work and refreshing a missing recovery receipt neve
   const payload = {kind:'recover',request_id:'original-request',recover_task:'original-task',maintenance_confirmed:true};
   const storage = new Map([['ogmemory-migration-pending',JSON.stringify(payload)]]);
   const v = await viewer(storage);
-  const data = {...statusData([]), maintenance:{mode:'import',id:payload.recover_task}};
+  const data = {...statusData([{id:payload.recover_task,kind:'import',status:'failed'}]), maintenance:{mode:'import',id:payload.recover_task}};
   let posted, confirmations = 0;
   v.ctx.fetch = async (url, options) => {
     if (url.endsWith('/status')) return responseData(data);
@@ -566,12 +566,15 @@ test('temporary maintenance defers a missing preflight without replacing its req
   let maintenance = {id:'another-import', mode:'import'}, posted;
   v.ctx.fetch = async (url, options) => {
     if (url.endsWith('/status')) return responseData({...statusData([]), maintenance});
+    if (url.endsWith('/jobs/another-import')) return responseData({id:'another-import',kind:'import',status:'failed'});
     if (options.method === 'POST') { posted = JSON.parse(options.body); return {ok:false,status:409,json:async()=>({error:'busy'})}; }
     return {ok:false, status:404, json:async()=>({error:'missing'})};
   };
   await v.el('retry-status').onclick();
   assert.deepEqual(JSON.parse(storage.get(key)), original);
   assert.equal(v.el('retry-submit').disabled, true);
+  assert.match(v.el('connection').textContent, /新标签页.*恢复维护任务/);
+  assert.equal(v.el('recover').disabled, true);
   assert.match(v.el('connection').textContent, /原请求已保留/);
   maintenance = null;
   await v.el('retry-status').onclick();
