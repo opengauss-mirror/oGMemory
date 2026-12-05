@@ -280,3 +280,63 @@ def test_job_recovery_leaves_unrelated_maintenance_alone(queue, mode):
     queue.gate.save_job(dict(id=str(uuid.uuid4()), kind='export', status='running', created_at=time.time()))
     assert queue.recent()[0]['phase'] == 'interrupted'
     assert queue.gate.status()['id'] == 'separate-maintenance'
+
+
+def test_archives_keep_the_configured_server_directory_after_restart(queue, tmp_path):
+    from service.migration.jobs import InstanceJobs
+
+    directory = tmp_path / 'server-exports'
+    queue.migration.cfg.migration_export_directory = str(directory)
+    def export(path, **kwargs):
+        path.write_bytes(b'archive')
+        return {}
+    queue.migration.export = export
+    identity = str(uuid.uuid4())
+    queue.submit_export(identity=identity)
+    saved = wait(queue, identity)
+    assert saved['result']['export_path'] == str(directory / f"export-{saved['export_artifact_id']}.tar.gz")
+    queue.migration.cfg.migration_export_directory = str(tmp_path / 'new-exports')
+    assert InstanceJobs(queue.migration).gate.export_path(identity).read_bytes() == b'archive'
+
+
+def test_failed_export_cannot_clean_another_workspaces_archive(queue, tmp_path):
+    directory = tmp_path / 'exports'
+    identity = str(uuid.uuid4())
+    queue.migration.cfg.migration_export_directory = str(directory)
+    def publish(path, **kwargs):
+        with path.open('xb') as output:
+            output.write(b'first archive')
+        return {}
+    queue.migration.export = publish
+    queue.submit_export(identity=identity)
+    assert wait(queue, identity)['status'] == 'succeeded'
+
+    other = InstanceJobs(SimpleNamespace(gate=MaintenanceStore(tmp_path / 'other.db', 'other'),
+                                         cfg=queue.migration.cfg))
+    def fail_after_write(path, **kwargs):
+        publish(path)
+        raise OSError('failed to sync archive')
+    other.migration.export = fail_after_write
+    other.submit_export(identity=identity)
+    assert wait(other, identity)['status'] == 'failed'
+    other.gate.clean_failed_exports()
+    assert not other.gate.export_path(identity).exists()
+    assert queue.gate.export_path(identity).read_bytes() == b'first archive'
+
+
+def test_legacy_snapshot_failure_and_new_timeout_share_a_hint(queue):
+    def timeout(path, *, progress, **kwargs):
+        progress(phase='snapshotting')
+        raise TimeoutError('new backend timeout')
+    queue.migration.export = timeout
+    live_id = str(uuid.uuid4())
+    queue.submit_export(identity=live_id)
+    hint = wait(queue, live_id)['error_hint']
+    assert 'migration_snapshot_timeout_seconds' in hint
+    legacy_id = str(uuid.uuid4())
+    diagnostic = 'OperationDeadlineExceededError: AGFS source snapshot read exceeded its deadline'
+    queue.gate.save_job(dict(id=legacy_id,kind='export',status='failed',error=diagnostic,created_at=time.time()))
+    detail = queue.get(legacy_id)
+    recent = next(job for job in queue.recent() if job['id'] == legacy_id)
+    assert detail['error_hint'] == recent['error_hint'] == hint
+    assert detail['error'] == recent['error'] == diagnostic

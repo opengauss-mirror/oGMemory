@@ -4,6 +4,7 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from datetime import UTC, datetime
 
+from providers.unified_config import DEFAULT_MIGRATION_SNAPSHOT_TIMEOUT_SECONDS
 from service.migration.file_lock import exclusive_file
 from service.migration.maintenance import MaintenanceError
 
@@ -12,7 +13,7 @@ source_snapshot_reader_path = ContextVar('source_snapshot_reader_path', default=
 
 
 class SourceSnapshot:
-    def __init__(self, gate, task, *, timeout=30):
+    def __init__(self, gate, task, *, timeout=DEFAULT_MIGRATION_SNAPSHOT_TIMEOUT_SECONDS):
         self.gate = gate
         self.task = task
         self.timeout = timeout

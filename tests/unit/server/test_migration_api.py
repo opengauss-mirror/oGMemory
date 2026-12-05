@@ -239,3 +239,16 @@ def test_get_job_and_status_while_sqlite_writer_holds_uncommitted_progress(clien
         status = client.get('/api/v1/migration/status', headers=HEADERS)
         assert status.status_code == 200 and status.json['jobs'][0]['phase'] == 'queued'
     assert client.get('/api/v1/migration/jobs/' + job_id, headers=HEADERS).json['phase'] == 'interrupted'
+
+
+@pytest.mark.parametrize("unknown_user", [False, True])
+def test_invalid_export_directory_is_a_configuration_error(client, instance, tmp_path, unknown_user):
+    cfg = instance[0]._cfg
+    destination = tmp_path / 'not-a-directory'
+    destination.touch()
+    cfg.migration_export_directory = "~nonexistent-ogmemory-user/exports" if unknown_user else str(destination)
+    response = client.post('/api/v1/migration/jobs', headers=HEADERS, json={
+        'kind': 'export', 'request_id': str(uuid.uuid4())})
+    assert response.status_code == 400
+    assert '导出目录' in response.json['error']
+    assert client.get('/api/v1/migration/status', headers=HEADERS).status_code == 200

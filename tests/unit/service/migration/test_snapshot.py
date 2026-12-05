@@ -104,7 +104,7 @@ def test_source_model_discovery_runs_after_writes_reopen(tmp_path):
     def adapter_factory(cfg):
         yield SimpleNamespace(backend='sql', check=lambda: None,
             description=lambda: dict(backend='sql', database_type='opengauss', database_version='7'),
-            records=lambda kind: iter(()))
+            export_records=lambda kinds: iter(()))
     snapshot = SourceSnapshot(gate, 'export-model', timeout=1)
     destination = tmp_path / 'model.tar.gz'
     MigrationService(cfg, adapter_factory=adapter_factory, snapshot_scope=snapshot.scope).export(destination)
@@ -304,3 +304,24 @@ def test_admitted_agfs_update_can_renew_while_snapshot_drains(make_admission, tm
     assert writes == [path]
     gate.wait_drained('snapshot', 0)
     gate.reopen('snapshot')
+
+
+def test_snapshot_budget_defaults_and_overrides(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from providers.unified_config import OgMemConfig
+    from service.migration.instance import InstanceMigration
+
+    path = tmp_path / 'config.yaml'
+    path.write_text('{}')
+    monkeypatch.delenv('OGMEM_MIGRATION_SNAPSHOT_TIMEOUT_SECONDS', raising=False)
+    service = SimpleNamespace(_cfg=OgMemConfig.load(str(path)),
+                              _migration_participant=SimpleNamespace(store=SimpleNamespace(workspace=tmp_path)))
+    migration = InstanceMigration(service)
+    assert OgMemConfig().migration_snapshot_timeout_seconds == migration.snapshot_timeout == 300
+    assert SourceSnapshot(None, 'task').timeout == 300 and migration.timeout == 30
+    monkeypatch.setenv('OGMEM_MIGRATION_SNAPSHOT_TIMEOUT_SECONDS', '65')
+    assert OgMemConfig.load(str(path)).migration_snapshot_timeout_seconds == 65
+    path.write_text('storage:\n  migration_snapshot_timeout_seconds: 120\n')
+    service._cfg = OgMemConfig.load(str(path))
+    assert InstanceMigration(service).snapshot_timeout == 120
+    assert InstanceMigration(service, timeout=2).snapshot_timeout == 2

@@ -117,6 +117,11 @@ function selectTab(name) {
     el(`${key}-panel`).hidden = name !== key;
   }
 }
+function jobError(job) {
+  if (job.kind !== 'export') return job.error;
+  if (job.error_hint) return '导出失败：' + job.error_hint;
+  return '导出失败：' + (job.error || '请查看完整报告。').trim().split('\n').pop();
+}
 function showJob(job) {
   if (job.kind === 'export') {
     if (job.status === 'succeeded') offerDownload(job);
@@ -124,11 +129,11 @@ function showJob(job) {
   }
   el('phase').textContent = `${kinds[job.kind] || job.kind} · ${phases[job.phase] || job.phase} · ${states[job.status] || job.status}`;
   el('result-summary').textContent = summary(job.result || job.counts || {index_records:job.index_records});
-  el('result').textContent = JSON.stringify(job.result || job.counts || {index_records:job.index_records || 0}, null, 2);
+  el('result').textContent = job.error || JSON.stringify(job.result || job.counts || {index_records:job.index_records || 0}, null, 2);
   if (job.status === 'running') {
     const done = job.completed ?? job.index_records;
     progress(done, job.total, job.total ? `${done || 0} / ${job.total}` : done ? `已处理 ${done} 条，任务仍在进行` : '处理中，请稍候…');
-  } else if (job.status === 'succeeded') progress(1, 1, '此任务已完成');
+  } else if (job.status === 'succeeded') progress(1, 1, job.result?.export_path ? '已保存到服务端：' + job.result.export_path : '此任务已完成');
   else { el('progress').value = 0; el('progress-label').textContent = job.maintenance?.data_phase === 'restored' ? '导入失败，原数据已恢复。' : maintenanceTask ? '目标仍在维护，请查看任务失败原因。' : '任务失败；请查看原因后重试。'; }
   if (job.maintenance_started_at && job.status === 'running') el('progress-label').textContent += ` · 目标维护 ${Math.floor(Date.now()/1000-job.maintenance_started_at)} 秒`;
   if (job.status === 'succeeded' && job.result?.outcome === 'restored') el('phase').textContent = '该任务的原数据已恢复';
@@ -171,6 +176,7 @@ async function refresh({resume = true, showLatest = true, key, recheckGate = tru
   el('login-panel').hidden = true;
   uncertain = false;
   el('operations').hidden = false;
+  el('export-directory').textContent = data.export_directory ? '服务端导出目录：' + data.export_directory : '';
   el('connection').textContent = `已连接 · ${data.storage.toUpperCase()} 内容存储 · ${data.vector === 'none' ? '无 Embedding 检索' : data.vector + ' 向量存储'}`;
   maintenanceTask = data.maintenance?.id || null;
   if (data.maintenance?.mode === 'import') {
@@ -234,7 +240,7 @@ async function refresh({resume = true, showLatest = true, key, recheckGate = tru
   else if (!running && resume && showLatest && selectionAtStart === historySelection && data.jobs.length) {
     const latest = data.jobs[0];
     showJob(latest);
-    if (latest.status === 'failed') fail(new Error(latest.error));
+    if (latest.status === 'failed') fail(new Error(jobError(latest)));
   }
   el('history').replaceChildren();
   if (!data.jobs.length) el('history').textContent = '还没有迁移任务';
@@ -287,7 +293,7 @@ function handlePollError(error) { uncertain = true; controls(); fail(new Error(`
 function presentJob(job, {selectPreflight}) {
   observeImport(job);
   showJob(job);
-  if (job.status === 'failed') fail(new Error(job.error));
+  if (job.status === 'failed') fail(new Error(jobError(job)));
   if (job.status !== 'succeeded') return;
   if (job.kind === 'preflight' && selectPreflight) applyPlan(job);
   else if (job.kind === 'import') el('phase').textContent = '导入与校验完成';
@@ -338,7 +344,11 @@ async function submit(kind, {retry = false} = {}) {
   if (kind === 'import' && !confirm(`确认导入迁移包 ${pendingSubmission?.artifact_id ?? artifactId}？导入期间目标全部业务读写将暂停。系统会先备份原数据，失败时恢复。`)) return;
   retryableRequest = null;
   el('error').textContent = ''; ++pollGeneration; requestBusy = true; controls();
-  if (kind === 'export') el('download').hidden = true;
+  if (kind === 'export') {
+    el('download').hidden = true;
+    el('phase').textContent = '正在提交导出任务';
+    progress(null, null, '正在等待服务端受理…');
+  }
   try {
     const payload = {kind, request_id:requestId(), artifact_id:artifactId, preflight_id:preflightId, recover_task:maintenanceTask, maintenance_confirmed:true};
     if (pendingSubmission) {
@@ -355,6 +365,14 @@ async function submit(kind, {retry = false} = {}) {
   } catch (error) {
     const rejected = [400,401,403,404,409,413,422].includes(error.status);
     if (rejected) { pendingSubmission=null; sessionStorage.removeItem('ogmemory-migration-pending'); }
+    if (kind === 'export' && rejected) {
+      const conflict = error.status === 409;
+      if (conflict) uncertain = true;
+      el('phase').textContent = '导出请求被拒绝';
+      progress(0, 1, conflict ? '未启动导出任务，请刷新任务状态。' : '未启动导出任务');
+      fail(error);
+      return;
+    }
     if (kind === 'preflight' && artifactId) {
       el('upload').textContent = rejected ? `预检提交失败，迁移包 ${artifactId} 已保留。` :
         `迁移包 ${artifactId} 的预检提交待确认，请刷新任务状态。`;

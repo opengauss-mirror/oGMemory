@@ -7,6 +7,7 @@ import json
 import os
 import sqlite3
 import tempfile
+import time
 from contextlib import ExitStack, contextmanager, nullcontext
 from pathlib import Path
 from urllib.parse import unquote, urlsplit
@@ -234,25 +235,27 @@ class MigrationService:
             assets = Assets(self.asset_root, tmp)
             with self.snapshot_scope() as check_snapshot, self.adapter_factory(self.cfg) as adapter:
                 adapter.content_snapshot = callable(check_snapshot)
+                progress(phase="snapshotting", completed=0)
                 adapter.check()
-                progress(phase="snapshotting")
                 source_backend = adapter.backend
                 environment = describe(self.cfg, adapter, load_model=False)
-
-                def read(kind):
-                    for record in adapter.records(kind):
-                        if callable(check_snapshot):
-                            check_snapshot()
-                        yield assets.capture(record) if kind == "nodes" else record
-
-                inv = lifetime.enter_context(inventory(Path(tmp) / "source.sqlite", read,
-                                                       validate_references=False))
+                inv = Inventory(Path(tmp) / "source.sqlite")
+                lifetime.callback(inv.close)
+                next_report = time.monotonic() + 1
+                for completed, (kind, record) in enumerate(adapter.export_records(DATASETS), 1):
+                    if callable(check_snapshot):
+                        check_snapshot()
+                    inv.add(kind, assets.capture(record) if kind == "nodes" else record)
+                    if time.monotonic() >= next_report:
+                        progress(phase="snapshotting", completed=completed)
+                        next_report = time.monotonic() + 1
             # All records and attachment bytes are fixed. Release the source write
             # barrier before compression; later source changes are not included.
             inv.finish()
             if environment["embedding"]["provider"] == "st":
                 environment["embedding"]["dimension"] = model_dimension(self.cfg, "st")
-            progress(phase="exporting", counts=inv.summary())
+            counts = inv.summary()
+            progress(phase="exporting", counts=counts, completed=sum(v["count"] for v in counts.values()))
             staged = Path(tmp) / "package.tar.gz"
             datasets = {kind: inv.records(kind) for kind in DATASETS}
             write_package(
@@ -265,13 +268,15 @@ class MigrationService:
             )
             with open_package(staged, staging_parent=Path(tmp)) as package:
                 digest = package.archive_sha256
+            # A configured directory may be traversable by other local users.
+            staged.chmod(staged.stat().st_mode & 0o640)
             with staged.open("rb+") as stream:
                 os.fsync(stream.fileno())
             os.link(staged, destination)
             try:
                 sync_directory_and_parent(destination.parent)
                 return {
-                    "data": inv.summary(),
+                    "data": counts,
                     "source_backend": source_backend,
                     "archive_bytes": destination.stat().st_size,
                     "archive_sha256": digest,
