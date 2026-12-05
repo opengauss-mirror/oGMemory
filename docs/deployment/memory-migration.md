@@ -14,6 +14,8 @@
 ogmem migration --base-url http://127.0.0.1:8090 export --output ./ogmemory-snapshot.tar.gz
 ```
 
+管理员可通过 `storage.migration_export_directory` 指定固定的服务端导出目录，默认使用迁移工作区的 `jobs` 子目录。目录须允许服务进程写入；容器部署请将该目录挂载到宿主机。页面显示服务端路径，浏览器仍可下载。源端快照默认最多暂停内容写入 300 秒。大实例可在业务低峰增大 `storage.migration_snapshot_timeout_seconds`，快照固定后即恢复写入。
+
 导出只在固定副本时暂停持久化业务内容，正常读取继续。副本固定后会先恢复写入，再压缩和发布迁移包。若导出进程异常退出，仍在运行或随后重启的服务参与者会识别已中断的任务并自动恢复写入。使用 `ogmem migration status <任务 ID>` 查询任务。CLI 仅下载已完成且校验和匹配的迁移包。
 
 如果源端还有需要处理的业务事件，例如待提取的 Agent 记忆，先让后台任务处理完成，再重新导出。

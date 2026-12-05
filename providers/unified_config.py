@@ -38,6 +38,7 @@ if os.path.isfile(_dotenv_path):
 
 logger = logging.getLogger("ogmem.config")
 DEFAULT_AGENT_TURN_WORKERS = 10
+DEFAULT_MIGRATION_SNAPSHOT_TIMEOUT_SECONDS = 300
 
 # Hard-coded allowlist for secret helper executables. Keep empty by default so
 # command-based API key helpers are disabled until an explicit code change
@@ -724,6 +725,8 @@ class OgMemConfig:
     # -- Storage backend -------------------------------------------------------
     storage_backend: str = "agfs"  # "agfs" | "sql"
     migration_workspace: str = ".ogmemory/migration"
+    migration_export_directory: str | None = None
+    migration_snapshot_timeout_seconds: int = DEFAULT_MIGRATION_SNAPSHOT_TIMEOUT_SECONDS
     migration_asset_root: str | None = None
     sql_dialect: str | None = None  # Shared vector databases are identified at startup when omitted.
     sql_connection_string: str | None = None
@@ -918,6 +921,8 @@ class OgMemConfig:
         return url.scheme == "http" and url.hostname in {"127.0.0.1", "localhost"} and url.port == 1833
 
     def __post_init__(self) -> None:
+        if type(self.migration_snapshot_timeout_seconds) is not int or self.migration_snapshot_timeout_seconds <= 0:
+            raise ValueError("storage.migration_snapshot_timeout_seconds must be a positive integer")
         if self.extraction_engine not in {"llm", "deterministic"}:
             raise ValueError("memory.extraction.engine must be llm or deterministic")
         self.deterministic_config()
@@ -2209,6 +2214,9 @@ class OgMemConfig:
             migration_workspace=_resolve(
                 storage.get("migration_workspace"), "OGMEM_MIGRATION_WORKSPACE", ".ogmemory/migration",
             ),
+            migration_export_directory=_resolve(storage.get('migration_export_directory'), 'OGMEM_MIGRATION_EXPORT_DIRECTORY', None),
+            migration_snapshot_timeout_seconds=_resolve(storage.get('migration_snapshot_timeout_seconds'), 'OGMEM_MIGRATION_SNAPSHOT_TIMEOUT_SECONDS',
+                                                       DEFAULT_MIGRATION_SNAPSHOT_TIMEOUT_SECONDS, int),
             migration_asset_root=_resolve(storage.get('migration_asset_root'), 'OGMEM_MIGRATION_ASSET_ROOT', None),
             sql_dialect=_resolve(
                 storage.get("dialect"),

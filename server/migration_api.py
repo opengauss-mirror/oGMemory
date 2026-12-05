@@ -91,7 +91,7 @@ def create_migration_blueprint(get_service):
         cfg = queue.migration.cfg
         recent = queue.recent()
         active = queue.gate.status()
-        return jsonify(mode='online', storage=cfg.storage_backend,
+        return jsonify(mode='online', storage=cfg.storage_backend, export_directory=str(queue.export_directory),
                        vector='none' if getattr(cfg, 'agfs_retrieval_enabled', False) else cfg.vector_db_type,
                        maintenance=public_state(queue.gate, active), jobs=recent,
                        latest_successful_import_at=queue.gate.latest_successful_import_at())
@@ -132,6 +132,14 @@ def create_migration_blueprint(get_service):
             body[field] = str(UUID(body[field]))
         queue = jobs()
         confirmation = None
+        archive_name = None
+        if kind == 'preflight' and 'archive_name' in body:
+            name = body['archive_name']
+            if not isinstance(name, str):
+                raise PackageError('迁移包文件名无效。')
+            # A display label only; archive lookup always uses the server-issued UUID.
+            basename = name.replace('\\', '/').rsplit('/', 1)[-1]
+            archive_name = ''.join(c for c in basename if c.isprintable())[:255]
         if kind == 'import':
             if body.get('maintenance_confirmed') is not True:
                 raise PackageError('请确认暂停目标业务并导入。')
@@ -139,10 +147,11 @@ def create_migration_blueprint(get_service):
             if (preview['kind'] != 'preflight' or preview['status'] != 'succeeded'
                     or preview['artifact_id'] != body.get('artifact_id')):
                 raise PackageError('请先对选中的迁移包完成预检。')
+            archive_name = preview.get('archive_name')
             confirmation = PreflightConfirmation.from_preview(preview)
         headers = dict(request.headers)
         job = queue.submit(kind, identity=body.get('request_id', ''), artifact=body.get('artifact_id'),
-                           recover_task=body.get('recover_task'), confirmation=confirmation,
+                           recover_task=body.get('recover_task'), confirmation=confirmation, archive_name=archive_name,
                            authorize=lambda: authorize(headers))
         return jsonify(job_id=job['id']), 202
 

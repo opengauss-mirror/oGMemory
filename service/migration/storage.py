@@ -42,6 +42,7 @@ class MigrationStorage(Protocol):
         same target during this uninterrupted maintenance window. Inventories
         from a package, a previous preflight or another target alone are not proof.
         """
+    def export_records(self, kinds: tuple[str, ...]) -> Iterator[tuple[str, dict]]: ...
     def records(self, kind: str) -> Iterator[dict]: ...
     def restore(self, kind: str, records: Iterable[dict]) -> None: ...
     def close(self) -> None: ...
@@ -193,6 +194,11 @@ class SQLStorage:
                         raise PackageError("target storage is not empty")
         self._finish_read()
 
+    def export_records(self, kinds):
+        for kind in kinds:
+            for record in self.records(kind):
+                yield kind, record
+
     def _ordinary_node_rows(self):
         return self._rows("context_nodes", NODE_FIELDS)
 
@@ -213,7 +219,7 @@ class SQLStorage:
         elif kind == "archives":
             for r in self._rows("session_archives", ARCHIVE_FIELDS):
                 yield normalize_archive(r)
-        else:
+        elif kind == "relations":
             yield from self._rows("relation_edges", EDGE_FIELDS)
             # Match SQLRelationStore: use embedded edges only when this source
             # has no authoritative rows, rather than merging stale copies.
@@ -227,6 +233,8 @@ class SQLStorage:
                     if edge["from_uri"] != row["uri"]:
                         raise PackageError("embedded relation source differs from node")
                     yield _stored_edge(edge)
+        else:
+            raise PackageError(f"unsupported SQL dataset: {kind}")
         self._finish_read()
 
     def node_transaction(self):
@@ -615,27 +623,30 @@ class AGFSStorage:
         return r
 
     def records(self, kind):
+        for _, record in self.export_records((kind,)):
+            yield record
+
+    def export_records(self, kinds):
         from fs.agfs_adapter.agfs_context_fs import uri_to_path
 
+        if not set(kinds) <= {"nodes", "archives", "relations"}:
+            raise PackageError(f"unsupported AGFS datasets: {kinds}")
         for path, meta in self._walk(self.prefix + "/accounts"):
-            r = self._node(path, meta)
-            is_archive = identity(r["uri"])[1][0] == "sessions" and r["category"] == "history"
-            if kind == "nodes" and not is_archive:
-                yield normalize_node(r)
-            elif kind == "archives" and is_archive:
-                yield node_to_archive(r)
-            elif kind == "relations":
-                names = {e["name"] for e in self._ls(path)}
-                if ".relations.json" in names:
-                    edges = json.loads(self._read(path + "/.relations.json"))
-                    if not isinstance(edges, list):
-                        raise PackageError("invalid relations file")
-                    for edge in edges:
-                        identity(edge["from_uri"])
-                        source_path = self.prefix + uri_to_path(edge["from_uri"])
-                        if source_path.rstrip("/") != path.rstrip("/"):
-                            raise PackageError("relation source differs from owning node")
-                        yield _stored_edge(edge)
+            archive = identity(meta["uri"])[1][0] == "sessions" and meta["category"] == "history"
+            kind = "archives" if archive else "nodes"
+            if kind in kinds:
+                node = self._node(path, meta)
+                yield kind, node_to_archive(node) if archive else normalize_node(node)
+            if "relations" in kinds and ".relations.json" in {e["name"] for e in self._ls(path)}:
+                edges = json.loads(self._read(path + "/.relations.json"))
+                if not isinstance(edges, list):
+                    raise PackageError("invalid relations file")
+                for edge in edges:
+                    identity(edge["from_uri"])
+                    source_path = self.prefix + uri_to_path(edge["from_uri"])
+                    if source_path.rstrip("/") != path.rstrip("/"):
+                        raise PackageError("relation source differs from owning node")
+                    yield "relations", _stored_edge(edge)
 
     def _write(self, path, data):
         with self._write_scope():

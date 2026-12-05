@@ -53,10 +53,11 @@ def test_root_api_upload_preflight_import_and_snapshot_download(client, instance
     uploaded = client.post('/api/v1/migration/uploads', data=content, content_type='application/octet-stream', headers=HEADERS)
     assert uploaded.status_code == 201, uploaded.json
     artifact = uploaded.json['artifact_id']
-    preview = submit(client, 'preflight', artifact_id=artifact)
+    preview = submit(client, 'preflight', artifact_id=artifact, archive_name='example.tar.gz')
     assert preview['status'] == 'succeeded', preview
     result = submit(client, 'import', artifact_id=artifact, preflight_id=preview['id'], maintenance_confirmed=True)
     assert result['status'] == 'succeeded', result
+    assert result['archive_name'] == preview['archive_name'] == 'example.tar.gz'
     assert result['result']['outcome'] == 'succeeded'
     assert result['result']['data']['nodes']['count'] == 2
     assert result['maintenance'] is None
@@ -239,3 +240,25 @@ def test_get_job_and_status_while_sqlite_writer_holds_uncommitted_progress(clien
         status = client.get('/api/v1/migration/status', headers=HEADERS)
         assert status.status_code == 200 and status.json['jobs'][0]['phase'] == 'queued'
     assert client.get('/api/v1/migration/jobs/' + job_id, headers=HEADERS).json['phase'] == 'interrupted'
+
+
+@pytest.mark.parametrize("unknown_user", [False, True])
+def test_invalid_export_directory_is_a_configuration_error(client, instance, tmp_path, unknown_user):
+    cfg = instance[0]._cfg
+    destination = tmp_path / 'not-a-directory'
+    destination.touch()
+    cfg.migration_export_directory = "~nonexistent-ogmemory-user/exports" if unknown_user else str(destination)
+    response = client.post('/api/v1/migration/jobs', headers=HEADERS, json={
+        'kind': 'export', 'request_id': str(uuid.uuid4())})
+    assert response.status_code == 400
+    assert '导出目录' in response.json['error']
+    assert client.get('/api/v1/migration/status', headers=HEADERS).status_code == 200
+
+
+def test_invalid_upload_is_actionable_without_losing_diagnostics(client):
+    uploaded = client.post('/api/v1/migration/uploads', headers=HEADERS,
+                           content_type='application/octet-stream', data=b'not a migration archive')
+    job = submit(client, 'preflight', artifact_id=uploaded.json['artifact_id'], archive_name='broken.tar.gz')
+    assert job['status'] == 'failed' and job['error_action'] == 'replace_archive'
+    assert '重新选择文件' in job['error_hint']
+    assert 'invalid or truncated archive' in job['error']

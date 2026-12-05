@@ -1169,3 +1169,30 @@ def test_merge_does_not_repeat_agfs_directory_probes_after_backup(tmp_path, monk
     monkeypatch.setattr(AGFSStorage, '_check_payload_directories', observe)
     service(files).import_package(package)
     assert reads == [['/local' + uri_to_path(node()['uri'])], []]
+
+
+@pytest.mark.parametrize('initial, expected', [(0o644, 0o640), (0o600, 0o600)])
+def test_export_caps_archive_permissions_before_publication(tmp_path, monkeypatch, initial, expected):
+    import os
+    from service.migration import engine
+
+    if os.name != 'posix':
+        pytest.skip('POSIX archive permission bits')
+    write = engine.write_package
+    def staged(path, *args, **kwargs):
+        result = write(path, *args, **kwargs)
+        path.chmod(initial)
+        return result
+    monkeypatch.setattr(engine, 'write_package', staged)
+    tmp_path.chmod(0o755)
+    path = tmp_path / 'export.tar.gz'
+    service(Files()).export(path)
+    assert path.stat().st_mode & 0o777 == expected
+
+
+def test_export_adapters_reject_an_unhandled_package_dataset():
+    from service.migration.storage import SQLStorage
+
+    for adapter in (AGFSStorage(config(), Files()), SQLStorage.__new__(SQLStorage)):
+        with pytest.raises(PackageError, match='unsupported'):
+            list(adapter.export_records(('future_dataset',)))

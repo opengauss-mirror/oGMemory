@@ -31,6 +31,10 @@ class PackageError(ValueError):
     """The archive is invalid or exceeds the configured resource limits."""
 
 
+class InvalidArchive(PackageError):
+    """The uploaded archive itself could not be decoded or verified."""
+
+
 @dataclass(frozen=True)
 class PackageLimits:
     max_bytes: int = 10 * 1024**3
@@ -439,6 +443,8 @@ def open_package(
                     observed[name] = {"size": size, "sha256": digest.hexdigest()}
                 decompressed.finish(archive.fileobj)
             manifest = _validate(root, observed, limits)
+        except PackageError as exc:
+            raise InvalidArchive(str(exc)) from exc
         except (tarfile.TarError, EOFError, gzip.BadGzipFile, zlib.error) as exc:
-            raise PackageError("invalid or truncated archive") from exc
+            raise InvalidArchive("invalid or truncated archive") from exc
         yield ValidatedPackage(root, manifest, limits, decompressed.digest.hexdigest())

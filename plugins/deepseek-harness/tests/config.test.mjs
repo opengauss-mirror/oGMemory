@@ -51,6 +51,28 @@ test('requires explicit opt-in for WSL address over plaintext HTTP', () => {
   }).baseUrl, 'http://172.24.16.1:8090')
 })
 
+test('accepts IPv6 and full 127.0.0.0/8 loopback base URLs over plaintext HTTP (issue #108)', () => {
+  for (const baseUrl of [
+    'http://[::1]:8090',
+    'http://[0:0:0:0:0:0:0:1]:8090',
+    'http://127.0.0.2:8090',
+    'http://127.255.255.254:8090',
+  ]) {
+    assert.equal(resolveConfig({ baseUrl }).baseUrl, baseUrl)
+  }
+})
+
+test('keeps rejecting non-loopback hosts over plaintext HTTP', () => {
+  for (const baseUrl of [
+    'http://[::2]:8090',
+    'http://[0:0:0:0:0:0:0:2]:8090',
+    'http://128.0.0.1:8090',
+    'http://example.com:8090',
+  ]) {
+    assert.throws(() => resolveConfig({ baseUrl }), /allowInsecureHttp=true/)
+  }
+})
+
 test('rejects invalid queue and identity configuration', () => {
   assert.throws(() => resolveConfig({ accountId: '' }), /accountId/)
   assert.throws(() => resolveConfig({ apiKeyEnv: 'not-an-env-ref' }), /apiKeyEnv/)

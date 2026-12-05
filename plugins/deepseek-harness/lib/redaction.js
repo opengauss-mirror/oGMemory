@@ -6,6 +6,10 @@ const MAX_NODES = 2000;
 const MAX_DEPTH = 16;
 const MAX_STRING = 10000;
 const REDACTION_OVERLAP = 4096;
+const NUMERIC_FIELD_PREFIXES = new Map([
+  ["port", '"ports":"'], ["ports", '"ports":"'],
+  ["phone", '"phone":"'], ["tel", '"phone":"'], ["电话", '"phone":"'],
+]);
 function isSecretKey(key) {
   const segments = String(key).replace(/([a-z0-9])([A-Z])/g, "$1_$2").toLowerCase().split(/[^a-z0-9]+/).filter(Boolean);
   const joined = segments.join("");
@@ -25,22 +29,35 @@ function hasSensitiveJsonKey(text) {
   return false;
 }
 
-function redactEmbeddedJson(text, depth, budget) {
+function redactEmbeddedJson(text, maxLength, depth, budget) {
   for (const match of text.matchAll(/'([^'\\\r\n]*)'\s*:/g)) {
     if (isSecretKey(match[1])) return "[REDACTED]";
   }
   const starts = /[\[{"]/g;
   let result = "";
   let cursor = 0;
+  const quotedField = /("(?:\\.|[^"\\])*")(\s*:\s*)("(?:\\.|[^"\\])*")/y;
+  let sensitiveKeyScan;
+  const hasSensitiveKey = () => {
+    if (sensitiveKeyScan === undefined) {
+      budget.remaining -= text.length;
+      sensitiveKeyScan = budget.remaining < 0 ? "[REDACTED_SCAN_LIMIT]" : hasSensitiveJsonKey(text);
+    }
+    return sensitiveKeyScan;
+  };
   for (let match; (match = starts.exec(text));) {
-    budget.remaining -= text.length;
-    if (budget.remaining < 0) return "[REDACTED_SCAN_LIMIT]";
     const start = match.index;
     let parsedFragment = false;
     let nesting = 0;
     let quoted = false;
     let escaped = false;
+    let scanned = 0;
     for (let end = start; end < text.length; end++) {
+      scanned += 1;
+      if (budget.remaining - scanned < 0) {
+        budget.remaining -= scanned;
+        return "[REDACTED_SCAN_LIMIT]";
+      }
       const char = text[end];
       if (quoted) {
         if (escaped) escaped = false;
@@ -54,9 +71,23 @@ function redactEmbeddedJson(text, depth, budget) {
         if (nesting !== 0) continue;
       }
       try {
+        budget.remaining -= scanned;
+        scanned = 0;
+        if (budget.remaining < 0) return "[REDACTED_SCAN_LIMIT]";
         const parsed = JSON.parse(text.slice(start, end + 1));
-        if (typeof parsed === "string" && isSecretKey(parsed) && /^\s*:/.test(text.slice(end + 1))) {
-          return "[REDACTED]";
+        if (typeof parsed === "string") {
+          if (isSecretKey(parsed) && /^\s*:/.test(text.slice(end + 1))) return "[REDACTED]";
+          if (NUMERIC_FIELD_PREFIXES.has(parsed.toLowerCase())) {
+            quotedField.lastIndex = start;
+            const field = quotedField.exec(text);
+            if (field) {
+              result += text.slice(cursor, start) + redactQuotedField(...field, maxLength, depth, budget);
+              cursor = quotedField.lastIndex;
+              starts.lastIndex = cursor;
+              parsedFragment = true;
+              break;
+            }
+          }
         }
         result += text.slice(cursor, start) + JSON.stringify(redact(parsed, { depth: depth + 1, budget }));
         cursor = end + 1;
@@ -65,18 +96,43 @@ function redactEmbeddedJson(text, depth, budget) {
       } catch { /* Continue scanning text for the next JSON fragment. */ }
       break;
     }
-    if (!parsedFragment && hasSensitiveJsonKey(text)) return "[REDACTED]";
+    budget.remaining -= scanned;
+    if (budget.remaining < 0) return "[REDACTED_SCAN_LIMIT]";
+    if (!parsedFragment) {
+      const keyScan = hasSensitiveKey();
+      if (keyScan === "[REDACTED_SCAN_LIMIT]") return keyScan;
+      if (keyScan) return "[REDACTED]";
+    }
   }
   return result + text.slice(cursor);
 }
 
 const RULES = JSON.parse(readFileSync(new URL("./trace_redaction_rules.json", import.meta.url), "utf8"))
-  .map(({ pattern, flags, replacement, validator }) => [
-    new RegExp(pattern, flags),
-    validator === "ipv6" ? value => isIP(value) === 6 ? replacement : value : replacement,
-  ]);
+  .map(({ pattern, flags, replacement, validator, preserve_group }) => {
+    const regex = new RegExp(pattern, flags);
+    if (preserve_group !== undefined) {
+      return [regex, (...match) => match[preserve_group] ?? replacement];
+    }
+    if (validator === "ipv6") {
+      return [regex, value => isIP(value) === 6 ? replacement : value];
+    }
+    return [regex, replacement];
+  });
 
-export function redactString(value, maxLength = MAX_STRING, jsonDepth = 0, budget = { remaining: 262144 }) {
+function redactQuotedField(field, key, separator, encoded, maxLength, depth, budget) {
+  let name;
+  try { name = JSON.parse(key); }
+  catch { name = key; }
+  if (/^\[REDACTED(?:_[A-Z]+)?\](?:_\d+)?$/.test(name)) return field;
+  if (isSecretKey(name)) return `${key}:"[REDACTED]"`;
+  let original;
+  try { original = JSON.parse(encoded); }
+  catch { return field; }
+  const cleaned = redactString(original, maxLength, depth + 1, budget, name);
+  return cleaned === original ? field : `${key}${separator}${JSON.stringify(cleaned)}`;
+}
+
+export function redactString(value, maxLength = MAX_STRING, jsonDepth = 0, budget = { remaining: 262144 }, fieldName = "") {
   if (jsonDepth > MAX_DEPTH) return "[REDACTED_NESTED_JSON]";
   let output;
   try {
@@ -110,19 +166,9 @@ export function redactString(value, maxLength = MAX_STRING, jsonDepth = 0, budge
   for (const match of output.matchAll(yamlMultiline)) {
     if (isSecretKey(match[1] ?? match[2] ?? match[3])) return "[REDACTED_SECRET]";
   }
-  output = redactEmbeddedJson(output, jsonDepth, budget);
-  output = output.replace(/("(?:\\.|[^"\\])*")\s*:\s*("(?:\\.|[^"\\])*")/g, (field, key, encoded) => {
-    let name;
-    try { name = JSON.parse(key); }
-    catch { name = key; }
-    if (/^\[REDACTED(?:_[A-Z]+)?\](?:_\d+)?$/.test(name)) return field;
-    if (isSecretKey(name)) return `${key}:"[REDACTED]"`;
-    let original;
-    try { original = JSON.parse(encoded); }
-    catch { return field; }
-    const cleaned = redactString(original, maxLength, jsonDepth + 1, budget);
-    return cleaned === original ? field : `${key}:${JSON.stringify(cleaned)}`;
-  });
+  output = redactEmbeddedJson(output, maxLength, jsonDepth, budget);
+  output = output.replace(/("(?:\\.|[^"\\])*")(\s*:\s*)("(?:\\.|[^"\\])*")/g,
+    (field, key, separator, encoded) => redactQuotedField(field, key, separator, encoded, maxLength, jsonDepth, budget));
   const assignments = /(?:--([A-Za-z_][A-Za-z0-9_.-]*)\s+|\b([A-Za-z_][A-Za-z0-9_.-]*)[ \t]*[:=][ \t]*)(?:(?:Bearer|Basic)\s+)?(?:"(?:\\[\s\S]|[^"\\])*(?:"|\\?$)|'(?:''|\\[\s\S]|[^'\\])*(?:'|\\?$)|\\[\s\S]?|[^\s,;'"\\])+/gi;
   let cursor = 0;
   let cleaned = "";
@@ -137,7 +183,11 @@ export function redactString(value, maxLength = MAX_STRING, jsonDepth = 0, budge
     cursor = assignments.lastIndex;
   }
   output = cleaned + output.slice(cursor);
+  const prefix = NUMERIC_FIELD_PREFIXES.get(fieldName.toLowerCase());
+  const fieldPrefix = prefix && /^[\d, \t-]+$/.test(output) ? prefix : "";
+  if (fieldPrefix) output = `${fieldPrefix}${output}"`;
   for (const [pattern, replacement] of RULES) output = output.replace(pattern, replacement);
+  if (fieldPrefix) output = output.slice(fieldPrefix.length, -1);
   output = output
     .replace(/\b[A-Z0-9._%+-]+@[A-Z0-9.-]*$/i, "[REDACTED_TRUNCATED]")
     .replace(/\b(?:sk-(?:proj-)?|gh[pousr]_|github_pat_|glpat-|xox[baprs]-)[A-Za-z0-9_-]*$/i, "[REDACTED_TRUNCATED]");
@@ -151,10 +201,11 @@ export function redact(value, options = {}) {
   state.nodes += 1;
   if (state.nodes > (options.maxNodes || MAX_NODES)) return "[NODE_LIMIT]";
   if (depth > (options.maxDepth || MAX_DEPTH)) return "[DEPTH_LIMIT]";
-  if (typeof value === "string") return redactString(value, MAX_STRING, depth + 1, budget);
+  if (typeof value === "string") return redactString(value, MAX_STRING, depth + 1, budget, options.fieldName);
   if (typeof value === "number") {
     const text = String(value);
-    const cleaned = redactString(text, MAX_STRING, depth + 1, budget);
+    const fieldName = Number.isInteger(value) ? options.fieldName : undefined;
+    const cleaned = redactString(text, MAX_STRING, depth + 1, budget, fieldName);
     return cleaned === text ? value : cleaned;
   }
   if (typeof value === "bigint") return value.toString();
@@ -165,7 +216,7 @@ export function redact(value, options = {}) {
     const result = [];
     for (const item of value) {
       if (state.nodes >= (options.maxNodes || MAX_NODES)) { result.push("[NODE_LIMIT]"); break; }
-      result.push(redact(item, { ...options, state, budget, depth: depth + 1 }));
+      result.push(redact(item, { ...options, state, budget, depth: depth + 1, fieldName: "" }));
     }
     return result;
   }
@@ -182,7 +233,8 @@ export function redact(value, options = {}) {
       for (let suffix = 2; Object.hasOwn(result, safeKey); suffix++) safeKey = `${baseKey}_${suffix}`;
       const item = descriptor.value;
       const redacted = !("value" in descriptor) ? "[GETTER]" :
-        isSecretKey(key) ? "[REDACTED]" : redact(item, { ...options, state, budget, depth: depth + 1 });
+        isSecretKey(key) ? "[REDACTED]" :
+          redact(item, { ...options, state, budget, depth: depth + 1, fieldName: key });
       if (redacted !== undefined) Object.defineProperty(result, safeKey, {
         value: redacted, enumerable: true, configurable: true, writable: true,
       });

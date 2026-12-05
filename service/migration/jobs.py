@@ -1,6 +1,7 @@
 """Durable migration jobs shared by the normal server's local worker processes."""
 import logging
 import os
+from pathlib import Path
 import threading
 import time
 import uuid
@@ -9,7 +10,7 @@ from service.migration.confirmation import PreflightConfirmation
 from service.migration.durability import sync_directory_and_parent
 from service.migration.executor import job_binding, target_job_result
 from service.migration.maintenance import MaintenanceError
-from service.migration.package import PackageError
+from service.migration.package import InvalidArchive, PackageError
 
 logger = logging.getLogger(__name__)
 
@@ -22,6 +23,11 @@ class InstanceJobs:
         self.gate = migration.gate
         self.root = self.gate.jobs_path
         self.root.mkdir(parents=True, exist_ok=True, mode=0o700)
+
+    @property
+    def export_directory(self):
+        configured = getattr(self.migration.cfg, 'migration_export_directory', None)
+        return Path(configured) if configured else self.root
 
     def get(self, identity):
         return self.gate.get_job(str(uuid.UUID(identity)))
@@ -74,7 +80,7 @@ class InstanceJobs:
         confirmation.check_replay(PreflightConfirmation.from_job(previous))
         return previous
 
-    def submit(self, kind, *, identity, artifact=None, recover_task=None, confirmation=None,
+    def submit(self, kind, *, identity, artifact=None, recover_task=None, confirmation=None, archive_name=None,
                authorize=lambda: None, **preflight_fields):
         confirmation = PreflightConfirmation.resolve(confirmation, preflight_fields)
         identity = str(uuid.UUID(identity))
@@ -108,6 +114,18 @@ class InstanceJobs:
             if kind == 'import' and confirmation.preflight_created_at is not None:
                 if confirmation.preflight_created_at < self.gate.latest_successful_import_at():
                     raise MaintenanceError('目标已完成新的导入，原预检已过期，请重新预检迁移包。')
+            if archive_name and kind in {'preflight', 'import'}:
+                job['archive_name'] = archive_name
+            if kind == 'export':
+                try:
+                    directory = self.export_directory.expanduser().resolve()
+                    directory.mkdir(parents=True, exist_ok=True, mode=0o700)
+                except (OSError, RuntimeError) as exc:
+                    raise PackageError('无法使用服务端导出目录，请检查路径及服务进程的权限。') from exc
+                job['export_directory'] = str(directory)
+                if getattr(self.migration.cfg, 'migration_export_directory', None):
+                    # Multiple workspaces may publish the same request ID to a shared directory.
+                    job['export_artifact_id'] = str(uuid.uuid4())
             self.gate.save_job(job)
             thread = threading.Thread(target=self._run, args=(job, source, authorize, lease), daemon=True)
             thread.start()
@@ -134,7 +152,9 @@ class InstanceJobs:
             authorize()
             kind, task = job['kind'], job['id']
             if kind == 'export':
-                result = self.migration.export(self.gate.export_path(task), task=task, progress=progress)
+                destination = self.gate.export_path(task)
+                result = self.migration.export(destination, task=task, progress=progress)
+                result['export_path'] = str(destination)
             elif kind == 'preflight':
                 progress(phase='validating')
                 result = {**self.migration.preview(source), 'artifact_id': job['artifact_id']}
@@ -155,7 +175,7 @@ class InstanceJobs:
                                job['id'], type(exc).__name__)
                 return
             job.pop('result', None)
-            from service.migration.diagnostics import _failure_diagnostic
+            from service.migration.diagnostics import _failure_diagnostic, add_export_error_hint
             try:
                 diagnostic = _failure_diagnostic(exc, self.migration.cfg)
             except Exception:
@@ -163,6 +183,10 @@ class InstanceJobs:
             logger.error('migration job_id=%s kind=%s phase=%s failed: %s',
                          job['id'], job['kind'], job['phase'], diagnostic)
             job.update(status='failed', error=diagnostic)
+            if job['kind'] == 'preflight' and isinstance(exc, InvalidArchive):
+                job['error_action'] = 'replace_archive'
+                job['error_hint'] = '迁移包无法读取或校验未通过，请重新选择文件。'
+            add_export_error_hint(job, exc)
             self.gate.save_job(job)
         finally:
             lease.__exit__(None, None, None)
