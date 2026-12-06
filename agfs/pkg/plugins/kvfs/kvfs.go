@@ -176,7 +176,7 @@ func (kvfs *kvFS) Create(path string) error {
 	defer kvfs.plugin.mu.Unlock()
 
 	if _, exists := kvfs.plugin.store[key]; exists {
-		return fmt.Errorf("key already exists: %s", key)
+		return filesystem.NewAlreadyExistsError("key", key)
 	}
 
 	kvfs.plugin.store[key] = []byte{}
@@ -204,7 +204,7 @@ func (kvfs *kvFS) Remove(path string) error {
 	defer kvfs.plugin.mu.Unlock()
 
 	if _, exists := kvfs.plugin.store[key]; !exists {
-		return fmt.Errorf("key not found: %s", key)
+		return fmt.Errorf("key %w: %s", filesystem.ErrNotFound, key)
 	}
 
 	delete(kvfs.plugin.store, key)
@@ -241,7 +241,7 @@ func (kvfs *kvFS) Read(path string, offset int64, size int64) ([]byte, error) {
 		kvfs.plugin.mu.RUnlock()
 
 		if !exists {
-			return nil, fmt.Errorf("key not found: %s", key)
+			return nil, fmt.Errorf("key %w: %s", filesystem.ErrNotFound, key)
 		}
 		data = value
 	} else {
@@ -373,7 +373,7 @@ func (kvfs *kvFS) Stat(path string) (*filesystem.FileInfo, error) {
 
 	value, exists := kvfs.plugin.store[key]
 	if !exists {
-		return nil, fmt.Errorf("key not found: %s", key)
+		return nil, fmt.Errorf("key %w: %s", filesystem.ErrNotFound, key)
 	}
 
 	return &filesystem.FileInfo{
@@ -406,11 +406,11 @@ func (kvfs *kvFS) Rename(oldPath, newPath string) error {
 
 	value, exists := kvfs.plugin.store[oldKey]
 	if !exists {
-		return fmt.Errorf("key not found: %s", oldKey)
+		return fmt.Errorf("key %w: %s", filesystem.ErrNotFound, oldKey)
 	}
 
 	if _, exists := kvfs.plugin.store[newKey]; exists {
-		return fmt.Errorf("key already exists: %s", newKey)
+		return filesystem.NewAlreadyExistsError("key", newKey)
 	}
 
 	kvfs.plugin.store[newKey] = value

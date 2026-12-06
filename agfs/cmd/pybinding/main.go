@@ -637,7 +637,7 @@ func AGFS_HandleRead(handleID C.int64_t, size C.int64_t, offset C.int64_t, hasOf
 	id := int64(handleID)
 	handle := getHandle(id)
 	if handle == nil {
-		errJSON := fmt.Sprintf(`{"error_id": %d}`, storeError(fmt.Errorf("handle not found")))
+		errJSON := fmt.Sprintf(`{"error_id": %d}`, storeError(fmt.Errorf("handle %w", filesystem.ErrNotFound)))
 		return C.CString(errJSON), 0, -1
 	}
 
@@ -664,7 +664,7 @@ func AGFS_HandleWrite(handleID C.int64_t, data unsafe.Pointer, dataSize C.int64_
 	id := int64(handleID)
 	handle := getHandle(id)
 	if handle == nil {
-		return C.CString(fmt.Sprintf(`{"error_id": %d}`, storeError(fmt.Errorf("handle not found"))))
+		return C.CString(fmt.Sprintf(`{"error_id": %d}`, storeError(fmt.Errorf("handle %w", filesystem.ErrNotFound))))
 	}
 
 	bytesData := C.GoBytes(data, C.int(dataSize))
@@ -689,7 +689,7 @@ func AGFS_HandleSeek(handleID C.int64_t, offset C.int64_t, whence C.int) *C.char
 	id := int64(handleID)
 	handle := getHandle(id)
 	if handle == nil {
-		return C.CString(fmt.Sprintf(`{"error_id": %d}`, storeError(fmt.Errorf("handle not found"))))
+		return C.CString(fmt.Sprintf(`{"error_id": %d}`, storeError(fmt.Errorf("handle %w", filesystem.ErrNotFound))))
 	}
 
 	newPos, err := handle.Seek(int64(offset), int(whence))
@@ -705,7 +705,7 @@ func AGFS_HandleSync(handleID C.int64_t) *C.char {
 	id := int64(handleID)
 	handle := getHandle(id)
 	if handle == nil {
-		return C.CString(fmt.Sprintf(`{"error_id": %d}`, storeError(fmt.Errorf("handle not found"))))
+		return C.CString(fmt.Sprintf(`{"error_id": %d}`, storeError(fmt.Errorf("handle %w", filesystem.ErrNotFound))))
 	}
 
 	err := handle.Sync()
@@ -721,7 +721,7 @@ func AGFS_HandleStat(handleID C.int64_t) *C.char {
 	id := int64(handleID)
 	handle := getHandle(id)
 	if handle == nil {
-		return C.CString(fmt.Sprintf(`{"error_id": %d}`, storeError(fmt.Errorf("handle not found"))))
+		return C.CString(fmt.Sprintf(`{"error_id": %d}`, storeError(fmt.Errorf("handle %w", filesystem.ErrNotFound))))
 	}
 
 	info, err := handle.Stat()
@@ -762,7 +762,7 @@ func AGFS_GetHandleInfo(handleID C.int64_t) *C.char {
 	id := int64(handleID)
 	handle := getHandle(id)
 	if handle == nil {
-		return C.CString(fmt.Sprintf(`{"error_id": %d}`, storeError(fmt.Errorf("handle not found"))))
+		return C.CString(fmt.Sprintf(`{"error_id": %d}`, storeError(fmt.Errorf("handle %w", filesystem.ErrNotFound))))
 	}
 
 	result := map[string]interface{}{

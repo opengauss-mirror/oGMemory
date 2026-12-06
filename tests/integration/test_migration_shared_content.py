@@ -632,6 +632,7 @@ def test_shared_agfs_snapshot_retains_path_error_classification(tmp_path, monkey
         root = cfg.agfs_mount_prefix
         with storage(cfg) as adapter:
             adapter.files._mkdir(root + '/not found')
+            adapter.files._mkdir(root + '/dir: permission denied (archive)')
             adapter.files._write(root + '/not found/file', b'stored content')
             adapter.files._write(root + '/file: permission denied (archive)', b'stored content')
 
@@ -641,6 +642,8 @@ def test_shared_agfs_snapshot_retains_path_error_classification(tmp_path, monkey
                 assert adapter.files._ls(root + '/missing: permission denied (archive)') == []
                 with pytest.raises(AGFSUnclassifiedError, match='not a directory'):
                     adapter.files._ls(root + '/file: permission denied (archive)')
+                with pytest.raises(AGFSUnclassifiedError, match='is a directory'):
+                    adapter.files._read(root + '/dir: permission denied (archive)')
                 with pytest.raises(AGFSUnclassifiedError, match='not a directory'):
                     adapter.files._ls(root + '/not found/file/child')
 
@@ -649,3 +652,27 @@ def test_shared_agfs_snapshot_retains_path_error_classification(tmp_path, monkey
             with storage(invalid_config) as adapter:
                 with pytest.raises(AGFSUnclassifiedError, match='missing-native.yaml'):
                     adapter.files._ls(root + '/accounts')
+
+
+def test_native_memfs_rename_preserves_confirmed_directory_conflict(tmp_path):
+    import yaml
+
+    from fs.agfs_adapter.client import NativeAGFSClient, NativeAGFSHTTPError, rejection_status
+
+    library = os.environ.get('AGFS_NATIVE_LIBRARY')
+    if not library:
+        pytest.skip('AGFS_NATIVE_LIBRARY selects a real native AGFS runtime')
+    mount = '/migration-memfs-' + uuid4().hex
+    config = tmp_path / 'memfs.yaml'
+    config.write_text(yaml.safe_dump({'plugins': {'memfs': {
+        'enabled': True, 'path': mount, 'config': {},
+    }}}))
+    with closing(NativeAGFSClient(library, config)) as client:
+        candidate, existing = mount + '/candidate', mount + '/existing'
+        client.mkdir(candidate)
+        client.mkdir(existing)
+        with pytest.raises(NativeAGFSHTTPError) as conflict:
+            client.mv(candidate, existing)
+        assert rejection_status(conflict.value) == 409
+        assert client.stat(candidate)['isDir']
+        assert client.stat(existing)['isDir']

@@ -415,7 +415,7 @@ class NativeAGFSClient:
             for status, phrases in matches:
                 if any(header == phrase or header.endswith(" " + phrase) for phrase in phrases):
                     raise NativeAGFSHTTPError(message, status_code=status)
-        if header != "not a directory":
+        if header not in {"not a directory", "is a directory"}:
             reason = lower.rsplit(": ", 1)[-1].strip()
             if reason.startswith("permission denied (") and reason.endswith(")"):
                 raise NativeAGFSHTTPError(message, status_code=403)
