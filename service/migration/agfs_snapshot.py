@@ -12,7 +12,13 @@ from pyagfs.exceptions import AGFSClientError
 
 from core.errors import OperationDeadlineExceededError
 from core.operation_deadline import current_deadline, operation_deadline_at, remaining_seconds
-from fs.agfs_adapter.client import NativeAGFSHTTPError, create_agfs_client, rejection_status
+from fs.agfs_adapter.client import (
+    AGFSUnclassifiedError,
+    NativeAGFSHTTPError,
+    create_agfs_client,
+    is_agfs_path_missing,
+    rejection_status,
+)
 from service.migration.file_lock import exclusive_file
 
 
@@ -43,7 +49,12 @@ def _read_snapshot(connection, cfg, deadline, result_path, reader_path):
                     client.timeout = min(client.timeout, remaining_seconds())
                 result = getattr(client, method)(*args, **kwargs)
             except Exception as exc:
-                response = False, (str(exc), rejection_status(exc), isinstance(exc, TimeoutError))
+                status = None
+                if client is not None:
+                    status = rejection_status(exc)
+                    if status is None and is_agfs_path_missing(exc):
+                        status = 404
+                response = False, (str(exc), status, isinstance(exc, TimeoutError))
             else:
                 response = True, result
             # Signal only after the complete reply is available. Receiving a
@@ -95,7 +106,7 @@ class AGFSSnapshotReader:
             raise OperationDeadlineExceededError(message)
         if status is not None:
             raise NativeAGFSHTTPError(message, status_code=status)
-        raise AGFSClientError(message)
+        raise AGFSUnclassifiedError(message)
 
     def close(self):
         self._connection.close()

@@ -119,3 +119,14 @@ def test_native_agfs_classifies_error_reason_without_searching_paths(message, st
         client._error(1)
     assert rejection_status(failure.value) == status
     assert is_agfs_path_missing(failure.value) is (status == 404)
+
+
+def test_native_agfs_missing_backing_directory_is_a_volume_error(tmp_path):
+    from fs.agfs_adapter.client import AGFSUnclassifiedError, NativeAGFSClient, is_agfs_path_missing
+
+    client = NativeAGFSClient.__new__(NativeAGFSClient)
+    client._volumes = (('/local', str(tmp_path / 'missing-volume')),)
+    with pytest.raises(AGFSUnclassifiedError, match='cannot open AGFS volume lock') as failure:
+        with client._volume_lock('/local/accounts', shared=True):
+            pytest.fail('cannot read without the volume lock')
+    assert not is_agfs_path_missing(failure.value)

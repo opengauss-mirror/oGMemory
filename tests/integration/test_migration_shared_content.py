@@ -619,3 +619,30 @@ def test_shared_agfs_rejects_unsupported_business_data(tmp_path, monkeypatch, bu
         assert not rejected.exists()
         with pytest.raises(PackageError, match=error):
             target.preview(package)
+
+
+def test_shared_agfs_snapshot_retains_path_error_classification(tmp_path, monkeypatch):
+    from fs.agfs_adapter.client import AGFSUnclassifiedError
+    from service.migration.instance import InstanceMigration
+    from service.migration.snapshot import SourceSnapshot
+    from service.migration.storage import storage
+
+    with shared_deployment(tmp_path, 'agfs', 'same', monkeypatch) as (services, configs, _, _, _):
+        cfg = configs[0]
+        root = cfg.agfs_mount_prefix
+        with storage(cfg) as adapter:
+            adapter.files._mkdir(root + '/not found')
+            adapter.files._write(root + '/not found/file', b'stored content')
+
+        migration = InstanceMigration(services[0])
+        with SourceSnapshot(migration.gate, 'path-errors', timeout=20).scope():
+            with storage(cfg) as adapter:
+                assert adapter.files._ls(root + '/missing: permission denied (archive)') == []
+                with pytest.raises(AGFSUnclassifiedError, match='not a directory'):
+                    adapter.files._ls(root + '/not found/file/child')
+
+        invalid_config = replace(cfg, agfs_native_config=str(tmp_path / 'missing-native.yaml'))
+        with SourceSnapshot(migration.gate, 'missing-config', timeout=20).scope():
+            with storage(invalid_config) as adapter:
+                with pytest.raises(AGFSUnclassifiedError, match='missing-native.yaml'):
+                    adapter.files._ls(root + '/accounts')

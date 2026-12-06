@@ -65,6 +65,36 @@ def test_snapshot_checks_deadline_inside_agfs_scan(tmp_path, monkeypatch):
     assert client.timeout == 10
 
 
+def test_agfs_http_snapshot_does_not_treat_server_error_as_missing(tmp_path):
+    from contextlib import closing
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    from threading import Thread
+
+    from fs.agfs_adapter.client import AGFSUnclassifiedError
+    from providers.unified_config import OgMemConfig
+    from service.migration.storage import AGFSStorage
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            self.send_response(500)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(b'{"error": "upstream object not found"}')
+
+    with ThreadingHTTPServer(('127.0.0.1', 0), Handler) as server:
+        worker = Thread(target=server.serve_forever, daemon=True)
+        worker.start()
+        try:
+            cfg = OgMemConfig(agfs_transport='http', agfs_base_url=f'http://127.0.0.1:{server.server_port}')
+            gate = MaintenanceStore(tmp_path / 'gate.db', 'instance')
+            with SourceSnapshot(gate, 'http-500', timeout=15).scope(), closing(AGFSStorage(cfg)) as adapter:
+                with pytest.raises(AGFSUnclassifiedError, match='upstream object not found'):
+                    adapter._ls('/local/accounts')
+        finally:
+            server.shutdown()
+            worker.join()
+
+
 def test_attachment_hash_checks_each_chunk(tmp_path, monkeypatch):
     from core.errors import OperationDeadlineExceededError
     from service.migration.assets import _file_digest

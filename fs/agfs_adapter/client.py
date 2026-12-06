@@ -68,19 +68,25 @@ def is_not_found_error(exc):
     return any(marker in message for marker in ("no such file", "no such directory", "not found"))
 
 
+def _agfs_http_response(exc):
+    from requests.exceptions import HTTPError
+
+    error = (exc.__cause__ or exc.__context__) if isinstance(exc, AGFSClientError) else exc
+    return error.response if isinstance(error, HTTPError) else None
+
+
 def is_agfs_path_missing(exc):
     """Give the transport's status precedence over legacy SDK error strings."""
-    from requests.exceptions import HTTPError
 
     if isinstance(exc, FileNotFoundError):
         return True
-    if not isinstance(exc, AGFSClientError) or isinstance(exc, _NativeAGFSUnclassifiedError):
+    if not isinstance(exc, AGFSClientError) or isinstance(exc, AGFSUnclassifiedError):
         return False
     if isinstance(exc, AGFSHTTPError) and exc.status_code is not None:
         return exc.status_code == 404
-    cause = exc.__cause__ or exc.__context__
-    if isinstance(cause, HTTPError) and cause.response is not None:
-        return not cause.response.history and cause.response.status_code == 404
+    response = _agfs_http_response(exc)
+    if response is not None:
+        return not response.history and response.status_code == 404
     return is_not_found_error(exc)
 
 
@@ -215,8 +221,8 @@ def publish_staged_file(client, staged, target, payload=None):
             pass  # Publication succeeded; the unlisted staging file is safe to leave.
 
 
-class _NativeAGFSUnclassifiedError(AGFSClientError):
-    """A native error whose text does not identify a confirmed rejection."""
+class AGFSUnclassifiedError(AGFSClientError):
+    """An AGFS error that must not be reclassified by inspecting its message."""
 
 
 class NativeAGFSHTTPError(AGFSHTTPError):
@@ -225,14 +231,11 @@ class NativeAGFSHTTPError(AGFSHTTPError):
 
 def rejection_status(exc):
     """Return a confirmed filesystem rejection status for one AGFS request."""
-    from requests.exceptions import HTTPError
-
     if isinstance(exc, NativeAGFSHTTPError):
         return exc.status_code
-    cause = exc.__context__ if isinstance(exc, AGFSClientError) else exc
-    if isinstance(cause, HTTPError) and cause.response is not None and not cause.response.history:
-        if cause.response.status_code in {403, 404, 409}:
-            return cause.response.status_code
+    response = _agfs_http_response(exc)
+    if response is not None and not response.history and response.status_code in {403, 404, 409}:
+        return response.status_code
     return None
 
 
@@ -359,7 +362,10 @@ class NativeAGFSClient:
             return
         import fcntl
 
-        fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
+        except OSError as exc:
+            raise AGFSUnclassifiedError(f"cannot open AGFS volume lock: {exc}") from exc
         try:
             fcntl.flock(fd, fcntl.LOCK_SH if shared else fcntl.LOCK_EX)
             yield
@@ -388,13 +394,19 @@ class NativeAGFSClient:
             (403, ("permission denied", "access denied")),
         )
         header = lower.split(": ", 1)[0]
+        # Some Go errors name their category first and put an arbitrary path last.
+        if "/" not in header:
+            for status, phrases in matches:
+                if any(header == phrase or header.endswith(" " + phrase) for phrase in phrases):
+                    raise NativeAGFSHTTPError(message, status_code=status)
         reason = lower.rsplit(": ", 1)[-1].strip()
         if reason.startswith("permission denied (") and reason.endswith(")"):
             raise NativeAGFSHTTPError(message, status_code=403)
-        for status, phrases in matches:
-            if reason in phrases or any(header == phrase or header.endswith(" " + phrase) for phrase in phrases):
-                raise NativeAGFSHTTPError(message, status_code=status)
-        raise _NativeAGFSUnclassifiedError(message)
+        if header != "not a directory":
+            for status, phrases in matches:
+                if reason in phrases:
+                    raise NativeAGFSHTTPError(message, status_code=status)
+        raise AGFSUnclassifiedError(message)
 
     def _json(self, method, *args):
         value = json.loads(
