@@ -189,3 +189,34 @@ def test_preflight_retry_reuses_task_and_rejects_changed_package(client, tmp_pat
         with pytest.raises(ValueError, match='package differs'):
             execute(args, api)
         assert len(api.request('GET', 'status')['jobs']) == 1
+
+
+def test_cli_wait_prints_drain_blockers(capsys, monkeypatch):
+    identity = str(uuid.uuid4())
+    monkeypatch.setattr('cli.commands.migration.time.sleep', lambda _: None)
+    running = {'status': 'running', 'phase': 'draining', 'maintenance': {'drain': {
+        'pending_participants': [{'id': 'writer', 'pid': 42}], 'pending_writes': 3, 'elapsed_seconds': 8,
+    }}}
+    responses = iter([running, {'status': 'succeeded', 'phase': 'complete'}])
+    with httpx.Client(base_url='http://test/', transport=httpx.MockTransport(
+            lambda _: httpx.Response(200, json=next(responses)))) as client:
+        assert MigrationClient(client).wait(identity, 1)['status'] == 'succeeded'
+    assert 'waiting 8s; pending write registrations: 3; participants awaiting acknowledgement: writer (PID 42)' in capsys.readouterr().err
+
+
+def test_cli_bad_package_keeps_json_and_prints_action_on_stderr(client, tmp_path, monkeypatch, capsys):
+    archive = tmp_path / 'broken.tar.gz'
+    archive.write_bytes(b'not a migration archive')
+    transport = httpx.WSGITransport(app=client.application)
+    client_class = httpx.Client
+    monkeypatch.setenv('OGMEM_ROOT_API_KEY', 'test-root-key')
+    monkeypatch.setattr('httpx.Client', lambda **kwargs: client_class(transport=transport, **kwargs))
+
+    assert run(arguments('--base-url', 'http://test', 'preflight', str(archive))) == 1
+    output = capsys.readouterr()
+    job = json.loads(output.out)
+    assert job['status'] == 'failed'
+    assert job['error_action'] == 'replace_archive'
+    assert 'InvalidArchive:' in output.err
+    assert job['error_hint'] in output.err
+    assert 'service.migration.jobs._run' not in output.err

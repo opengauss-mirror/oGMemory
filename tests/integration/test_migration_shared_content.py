@@ -687,3 +687,158 @@ def test_native_memfs_rename_preserves_confirmed_directory_conflict(tmp_path):
         assert rejection_status(conflict.value) == 409
         assert client.stat(candidate)['isDir']
         assert client.stat(existing)['isDir']
+
+
+def _serve_shared_recovery_browser(cfg, ready, checkpoints, *, port=0, interrupt=False):
+    import signal
+
+    from werkzeug.serving import make_server
+
+    from providers import unified_config
+    from service.migration.backup_set import BackupSet
+    from server.migration_lifecycle import ServiceLifecycle
+    from service.migration.instance import InstanceMigration
+
+    # These checkpoints delay or terminate only this isolated HTTP worker.
+    if interrupt:
+        track = InstanceMigration._track
+
+        def track_until_permissions_commit(self, obj, names, task, *, component, **kwargs):
+            tracked = track(self, obj, names, task, component=component, **kwargs)
+            if component == 'shared-catalog':
+                restore_catalog = tracked.restore_space_catalog
+
+                def crash_after_catalog(*args, **kwargs):
+                    restore_catalog(*args, **kwargs)
+                    # The tracked operation returned and its durable write permit was released.
+                    os.kill(os.getpid(), signal.SIGKILL)
+
+                tracked.restore_space_catalog = crash_after_catalog
+            return tracked
+
+        InstanceMigration._track = track_until_permissions_commit
+    else:
+        restore = BackupSet.restore
+        refresh = ServiceLifecycle.refresh
+
+        def pause_at(stage, task):
+            path = checkpoints / stage
+            path.write_text(task)
+            deadline = time.monotonic() + 20
+            while not path.with_suffix('.release').exists():
+                if time.monotonic() >= deadline:
+                    raise TimeoutError(f'browser did not release {stage}')
+                time.sleep(.05)
+
+        def pause_recovery(self, *args, **kwargs):
+            pause_at('restoring', self.task)
+            return restore(self, *args, **kwargs)
+
+        def pause_refresh(self):
+            active = self.service._migration_participant.store.status()
+            pause_at('refreshing', active['id'])
+            return refresh(self)
+
+        BackupSet.restore = pause_recovery
+        ServiceLifecycle.refresh = pause_refresh
+
+    unified_config._global_config = cfg
+    from server import app
+
+    app._get_service()
+    with make_server('127.0.0.1', port, app.app, threaded=True) as server:
+        ready.write_text(str(server.server_port))
+        server.serve_forever()
+
+
+@pytest.mark.skipif(not os.environ.get('OGMEM_TEST_BROWSER'), reason='OGMEM_TEST_BROWSER enables live Playwright tests')
+def test_web_recovers_after_shared_permissions_are_committed(tmp_path, monkeypatch):
+    import json
+    import multiprocessing
+    import signal
+    import subprocess
+    from contextlib import ExitStack
+    from pathlib import Path
+
+    import psycopg2
+    from psycopg2 import sql
+
+    from server.service_factory import close_service
+    from service.migration.instance import InstanceMigration
+    from service.migration.space_catalog import COLUMNS
+
+    def rows(cfg, table, columns):
+        with closing(psycopg2.connect(cfg.sql_connection_string)) as conn, conn.cursor() as cur:
+            cur.execute(sql.SQL('SELECT {} FROM {} ORDER BY 1').format(
+                sql.SQL(', ').join(map(sql.Identifier, columns)), sql.Identifier(table)))
+            return cur.fetchall()
+
+    with shared_deployment(tmp_path, 'agfs', 'same', monkeypatch) as (services, configs, ctx, _, completed):
+        repo = services[0].get_space_repository()
+        item_id = completed['result']['items'][0]['item_id']
+        repo.set_acl(ctx, 'team', {'item_id': item_id, 'mode': 'restricted', 'readers': ['user:bob']},
+                     expected_rev=repo.permissions(ctx, 'team')['authz_rev'])
+        target = configs[1]
+        member_key = services[1].get_key_manager().get_member_key('acme', 'bob')
+        assert member_key
+        archive = tmp_path / 'team.tar.gz'
+        InstanceMigration(services[0]).export(archive, task='browser-source-snapshot')
+        for service in services:
+            close_service(service)
+        services.clear()
+        assert all(not rows(target, table, ('space_id',)) for table in COLUMNS)
+
+        script = Path(__file__).resolve().parents[1] / 'e2e' / 'migration_shared_recovery_browser.cjs'
+        with ExitStack() as cleanup:
+            def start(ready, *, port=0, interrupt=False):
+                process = multiprocessing.get_context('spawn').Process(
+                    target=_serve_shared_recovery_browser, args=(target, ready, tmp_path),
+                    kwargs={'port': port, 'interrupt': interrupt},
+                )
+                process.start()
+
+                def stop():
+                    if process.is_alive():
+                        process.terminate()
+                        process.join(5)
+                    if process.is_alive():
+                        process.kill()
+                    process.join(5)
+
+                cleanup.callback(stop)
+                deadline = time.monotonic() + 20
+                while not ready.exists() or not ready.read_text():
+                    if not process.is_alive() or time.monotonic() >= deadline:
+                        pytest.fail(f'migration HTTP process did not start: exit code {process.exitcode}')
+                    time.sleep(.05)
+                return process, int(ready.read_text())
+
+            original, port = start(tmp_path / 'ready', interrupt=True)
+            restarted = tmp_path / 'restarted'
+            with (tmp_path / 'browser.log').open('w+') as log, subprocess.Popen(
+                ['node', str(script)], stdin=subprocess.PIPE, stdout=log, stderr=subprocess.STDOUT, text=True,
+            ) as browser:
+                try:
+                    browser.stdin.write(json.dumps({
+                        'baseUrl': f'http://127.0.0.1:{port}', 'rootKey': target.root_api_key,
+                        'memberKey': member_key, 'archive': str(archive), 'restarted': str(restarted),
+                        'checkpoints': str(tmp_path),
+                    }))
+                    browser.stdin.close()
+                    original.join(40)
+                    assert original.exitcode == -signal.SIGKILL
+                    assert rows(target, 'space_members', ('principal', 'role')) == [
+                        ('user:alice', 'manager'), ('user:bob', 'member')]
+                    assert rows(target, 'space_read_acl', ('principal', 'item_id')) == [('user:bob', item_id)]
+                    assert rows(target, 'space_items', ('acl_mode',)) == [('restricted',)]
+                    start(restarted, port=port)
+                    if browser.wait(timeout=60) != 0:
+                        log.seek(0)
+                        pytest.fail(log.read())
+                finally:
+                    if browser.poll() is None:
+                        browser.kill()
+
+            assert all(not rows(target, table, ('space_id',)) for table in COLUMNS)
+            assert not rows(target, 'context_nodes', ('uri',))
+            assert ('bob',) in rows(target, 'cp_users', ('user_id',))

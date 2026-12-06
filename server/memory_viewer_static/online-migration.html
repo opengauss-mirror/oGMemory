@@ -8,6 +8,7 @@
 <div class="app-main"><header class="topbar"><div class="topbar-inner"><strong>导入导出</strong><span class="migration-status">当前实例 · 全部账号</span><nav class="mobile-links" aria-label="相关页面"><a href="/memory-viewer/">记忆查看器</a> · <a href="/memory-viewer/migration-setup.html">离线迁移说明</a></nav><button id="theme-button" class="secondary-button" type="button">◐ 外观</button></div></header>
 <main class="migration-main"><h1>记忆导入导出</h1><p>迁移持久化记忆、关系、历史归档及附件。仅限实例管理员操作。</p>
 <p id="connection" role="status">正在连接当前实例</p>
+<p id="drain-diagnostics" role="status" hidden></p>
 <button type="button" id="reconnect" class="secondary-button" hidden>重新连接</button>
 <form id="login-panel" class="migration-card" hidden><label for="root-key">实例 ROOT 密钥</label> <input id="root-key" type="password" autocomplete="current-password" required> <button type="button" id="toggle-key" aria-controls="root-key" aria-label="显示 ROOT 密钥">显示</button> <button type="submit">连接当前实例</button></form>
 <p id="error" class="migration-error" role="alert"></p>

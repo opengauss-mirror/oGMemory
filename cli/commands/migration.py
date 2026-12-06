@@ -33,6 +33,20 @@ def add_arguments(parser):
     recover.add_argument('--yes', action='store_true', help='Confirm restoring the import backup')
 
 
+def drain_progress(result):
+    drain = (result.get('maintenance') or {}).get('drain')
+    if drain is None:
+        return None
+    participants = ', '.join(
+        f"{entry['id']} (PID {entry['pid']})" if entry.get('pid') else entry['id']
+        for entry in drain['pending_participants']
+    ) or 'none'
+    elapsed = drain.get('elapsed_seconds')
+    waiting = f'{elapsed}s' if elapsed is not None else 'unknown'
+    return (f"waiting {waiting}; pending write registrations: {drain['pending_writes']}; "
+            f"participants awaiting acknowledgement: {participants}")
+
+
 class MigrationClient:
     def __init__(self, client):
         self.client = client
@@ -59,9 +73,11 @@ class MigrationClient:
         deadline, last = time.monotonic() + timeout, None
         while True:
             job = self.job(identity)
-            progress = (job.get('status'), job.get('phase'), job.get('index_records'))
+            drain = drain_progress(job)
+            progress = (job.get('status'), job.get('phase'), job.get('index_records'), drain)
             if progress != last:
-                print(f"{identity}: {job.get('phase')} ({job.get('status')})", file=sys.stderr)
+                detail = f' · {drain}' if drain else ''
+                print(f"{identity}: {job.get('phase')} ({job.get('status')}){detail}", file=sys.stderr)
                 last = progress
             if job['status'] != 'running':
                 return job
@@ -169,8 +185,18 @@ def run(args):
         with httpx.Client(base_url=base.rstrip('/') + '/api/v1/migration/',
                           headers={'X-API-Key': key}, timeout=30, follow_redirects=False) as client:
             result = execute(args, MigrationClient(client))
+        if args.migration_action == 'status' and not args.wait:
+            drain = drain_progress(result)
+            if drain:
+                print(f'ogmem migration: {drain}', file=sys.stderr)
         print(json.dumps(result, ensure_ascii=False, indent=2))
-        return 1 if result.get('status') == 'failed' else 2 if result.get('status') == 'running' else 0
+        if result.get('status') == 'failed':
+            reason = next((line.strip() for line in (result.get('error') or '').splitlines()
+                           if line.strip() and not line[0].isspace()), 'Migration task failed.')
+            message = ' '.join(filter(None, (reason, result.get('error_hint'))))
+            print('ogmem migration: ' + ' '.join(message.split()), file=sys.stderr)
+            return 1
+        return 2 if result.get('status') == 'running' else 0
     except (ValueError, OSError, httpx.HTTPError) as exc:
         print(f'ogmem migration: {exc}', file=sys.stderr)
         return 1

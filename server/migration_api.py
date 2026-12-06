@@ -75,7 +75,7 @@ def create_migration_blueprint(get_service):
     def http_error(exc):
         return jsonify(error=exc.description), exc.code
 
-    def public_state(gate, state):
+    def public_state(gate, state, owner=None):
         if state is None:
             return None
         public = dict(id=state['id'], mode=state['mode'], phase=state['phase'])
@@ -83,6 +83,18 @@ def create_migration_blueprint(get_service):
             outcome = gate.outcome(state['id'])
             data_phase = outcome['phase'] if outcome else None
             public.update(data_phase=data_phase, modified=data_phase in {'modifying', 'succeeded', 'restored'})
+            # The gate stays in drain through backup, import and recovery.
+            # Diagnose only the initial wait, or an interrupted initial wait.
+            if state['phase'] == 'drain' and data_phase in {None, 'planning', 'unchanged'}:
+                if owner is None:
+                    try:
+                        owner = gate.get_job(state['id'])
+                    except FileNotFoundError:
+                        owner = {}
+                if not owner or owner.get('phase') in {'draining', 'interrupted'}:
+                    drain = gate.drain_diagnostics(state['id'])
+                    if drain is not None:
+                        public['drain'] = drain
         return public
 
     @api.get('/status')
@@ -160,7 +172,8 @@ def create_migration_blueprint(get_service):
         queue = jobs()
         result = queue.get_after_recovery(identity)
         task = result.get('recover_task') or result['id']
-        result['maintenance'] = public_state(queue.gate, queue.gate.status(task))
+        result['maintenance'] = public_state(queue.gate, queue.gate.status(task),
+                                             owner=result if result['kind'] == 'import' else None)
         return jsonify(result)
 
     @api.route('/jobs/<identity>/download', methods=['GET', 'POST'])

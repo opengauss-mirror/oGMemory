@@ -262,3 +262,59 @@ def test_invalid_upload_is_actionable_without_losing_diagnostics(client):
     assert job['status'] == 'failed' and job['error_action'] == 'replace_archive'
     assert '重新选择文件' in job['error_hint']
     assert 'invalid or truncated archive' in job['error']
+
+
+def test_root_drain_diagnostics_reports_current_blockers(client, instance):
+    import os
+    from service.migration.maintenance import OperationKind
+
+    gate = instance[1].gate
+    identity = str(uuid.uuid4())
+    gate.register_participant('writer')
+    gate.register_participant('reader')
+    writing = gate.admit(participant_id='writer', kind=OperationKind.CONTENT_WRITE)
+    reading = gate.admit(participant_id='reader')
+    gate.enter(identity, mode='import')
+    gate.start_import(identity, 'binding')
+    job = dict(id=identity, kind='import', phase='draining', status='running', created_at=time.time())
+    gate.save_job(job)
+    status_path = '/api/v1/migration/status'
+    job_path = '/api/v1/migration/jobs/' + identity
+    try:
+        # A held executor lease makes this the same state as live polling.
+        with gate.job_execution_lock():
+            with gate._transaction() as db:
+                db.execute("UPDATE tasks SET started_at=? WHERE id=?", (time.time() - 6, identity))
+            assert client.get(status_path).status_code == 401
+            for path in (status_path, job_path):
+                state = client.get(path, headers=HEADERS).json['maintenance']
+                drain = state['drain']
+                assert drain['elapsed_seconds'] >= 6
+                assert drain['pending_writes'] == 1
+                participants = {entry['id']: entry['pid'] for entry in drain['pending_participants']}
+                assert participants['writer'] == participants['reader'] == os.getpid()
+
+            gate.save_job({**job, 'phase': 'interrupted', 'status': 'failed'})
+            recover_id = str(uuid.uuid4())
+            gate.save_job(dict(id=recover_id, kind='recover', recover_task=identity, phase='queued',
+                               status='running', created_at=time.time()))
+            for path in (status_path, job_path, '/api/v1/migration/jobs/' + recover_id):
+                assert client.get(path, headers=HEADERS).json['maintenance']['drain']['pending_writes'] == 1
+
+            gate.finish_operation(writing)
+            gate.acknowledge('writer', identity, 'drain')
+            drain = client.get(job_path, headers=HEADERS).json['maintenance']['drain']
+            assert drain['pending_writes'] == 0
+            assert 'writer' not in {entry['id'] for entry in drain['pending_participants']}
+            gate.save_job({**job, 'phase': 'backing_up'})
+            assert 'drain' not in client.get(job_path, headers=HEADERS).json['maintenance']
+            assert 'drain' not in client.get(status_path, headers=HEADERS).json['maintenance']
+    finally:
+        gate.finish_operation(writing)
+        gate.finish_operation(reading)
+        gate.remove_participant('writer')
+        gate.remove_participant('reader')
+        gate.wait_drained(identity, 3)
+        gate.request_refresh(identity)
+        gate.wait_drained(identity, 3)
+        gate.reopen(identity)

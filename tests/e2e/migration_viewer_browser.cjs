@@ -167,3 +167,22 @@ test('failed recovery keeps its report while the original import still owns main
   assert.match(await page.locator('#connection').textContent(), /业务读写已暂停/);
   assert.equal(await recover.isEnabled(), true);
 });
+
+test('draining diagnostics update during polling and disappear when draining ends', async t => {
+  const job = {id:'import-job',kind:'import',status:'running',phase:'draining'};
+  const maintenance = {id:job.id,mode:'import',phase:'drain',data_phase:'planning',drain:{
+    pending_participants:[{id:'observer',pid:42}],pending_writes:2,elapsed_seconds:8,
+  }};
+  const page = await viewer(t, (route, endpoint) => {
+    if (endpoint === 'status') return route.fulfill({json:status([job], maintenance)});
+    assert.equal(endpoint, 'jobs/' + job.id);
+    return route.fulfill({json:{...job,maintenance}});
+  });
+  const diagnostics = page.locator('#drain-diagnostics');
+  await diagnostics.filter({hasText:'已等待 8 秒 · 待处理写入登记 2 条 · 未确认参与者：observer（PID 42）'}).waitFor();
+  maintenance.drain = {pending_participants:[],pending_writes:1,elapsed_seconds:10};
+  await diagnostics.filter({hasText:'已等待 10 秒 · 待处理写入登记 1 条 · 未确认参与者：无'}).waitFor();
+  delete maintenance.drain;
+  job.phase = 'backing_up';
+  await diagnostics.waitFor({state:'hidden'});
+});

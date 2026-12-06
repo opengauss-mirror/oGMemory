@@ -3,6 +3,7 @@
 .migration-shell .app-main { background: var(--canvas); }
 .migration-main { max-width: 1360px; padding: 28px 32px; }
 .migration-main > p { margin: 8px 0 20px; }
+#drain-diagnostics { overflow-wrap: anywhere; }
 .migration-main h1 { font-size: 22px; letter-spacing: -.025em; }
 .migration-main #operations { display: grid; grid-template-columns: minmax(0, 1fr) 320px; gap: 20px; align-items: start; }
 .migration-main .migration-note { grid-column: 1 / -1; margin: 0; border: 1px solid var(--line); background: var(--surface-soft); font-size: 13px; }
