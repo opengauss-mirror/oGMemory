@@ -622,7 +622,7 @@ def test_shared_agfs_rejects_unsupported_business_data(tmp_path, monkeypatch, bu
 
 
 def test_shared_agfs_snapshot_retains_path_error_classification(tmp_path, monkeypatch):
-    from fs.agfs_adapter.client import AGFSUnclassifiedError
+    from fs.agfs_adapter.client import AGFSUnclassifiedError, NativeAGFSHTTPError, rejection_status
     from service.migration.instance import InstanceMigration
     from service.migration.snapshot import SourceSnapshot
     from service.migration.storage import storage
@@ -631,6 +631,11 @@ def test_shared_agfs_snapshot_retains_path_error_classification(tmp_path, monkey
         cfg = configs[0]
         root = cfg.agfs_mount_prefix
         with storage(cfg) as adapter:
+            missing_mount = 'unmounted-' + uuid4().hex
+            with pytest.raises(NativeAGFSHTTPError) as missing:
+                adapter.files.client.rm(missing_mount)
+            assert rejection_status(missing.value) == 404
+
             adapter.files._mkdir(root + '/not found')
             directory = root + '/dir: permission denied (archive)'
             adapter.files._mkdir(directory)

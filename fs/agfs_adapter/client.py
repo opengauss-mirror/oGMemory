@@ -424,8 +424,10 @@ class NativeAGFSClient:
         # Only Go's operation/path formats put the reason after the path.
         detail = lower.partition(": ")[2] if header.startswith("failed to ") else lower
         operation, _, path = detail.partition(" ")
-        absolute_path = path.startswith(("/", "\\")) or path[1:3] in {":/", ":\\"}
-        if operation.removesuffix(":") in _LEGACY_PATH_ERROR_OPERATIONS and absolute_path:
+        # AGFS errors use "op: path: reason" and keep the caller's relative
+        # path. Go system errors use "op /physical/path: errno".
+        path_format = operation.endswith(":") or path.startswith(("/", "\\")) or path[1:3] in {":/", ":\\"}
+        if operation.removesuffix(":") in _LEGACY_PATH_ERROR_OPERATIONS and path_format and ": " in path:
             reason = detail.rsplit(": ", 1)[-1].strip()
             if reason.startswith("permission denied (") and reason.endswith(")"):
                 raise NativeAGFSHTTPError(message, status_code=403)

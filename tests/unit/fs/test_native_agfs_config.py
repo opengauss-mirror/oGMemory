@@ -111,6 +111,8 @@ def test_native_client_without_cache_settings_preserves_existing_consumers(tmp_p
     ("directory not empty: /local/file: permission denied (archive)", None),
     ("remove: /local/file: permission denied (archive)", 403),
     ("remove: /local/file: not found", 404),
+    ("remove: missing: not found", 404),
+    ("mkdir: relative path: permission denied (use a mounted directory)", 403),
 ])
 def test_native_agfs_classifies_error_reason_without_searching_paths(message, status, monkeypatch):
     from types import SimpleNamespace
