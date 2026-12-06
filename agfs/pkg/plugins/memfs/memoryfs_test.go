@@ -321,6 +321,18 @@ func TestMemoryFSRename(t *testing.T) {
 	}
 }
 
+func TestMemoryFSRenameConflictingDirectoriesReturnsAlreadyExists(t *testing.T) {
+	fs := NewMemoryFS()
+	for _, path := range []string{"/candidate", "/existing"} {
+		if err := fs.Mkdir(path, 0755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := fs.Rename("/candidate", "/existing"); !errors.Is(err, filesystem.ErrAlreadyExists) {
+		t.Fatalf("expected an already-exists error, got %v", err)
+	}
+}
+
 func TestMemoryFSRenameReplacesFile(t *testing.T) {
 	for _, target := range []string{"/target.txt", "/source.txt"} {
 		t.Run(target, func(t *testing.T) {

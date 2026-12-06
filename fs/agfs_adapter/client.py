@@ -19,6 +19,12 @@ from .pathlock_request import encode_bounded_request
 DEFAULT_WRITE_CHUNK_SIZE = 1024 * 1024
 
 _AGFS_READ_METHODS = frozenset({'ls', 'read', 'stat'})
+_LEGACY_PATH_ERROR_OPERATIONS = frozenset({
+    "access", "chmod", "create", "getnode", "getstream", "grep", "link", "lstat",
+    "mkdir", "open", "openhandle", "openstream", "openwrite", "read", "readdir",
+    "readdirent", "readlink", "remove", "removeall", "rename", "stat", "symlink",
+    "touch", "unlink", "write",
+})
 # Third-party SDK classes have no project-owned migration declarations.
 AGFS_SDK_MIGRATION_READ_METHODS = {AGFSClient: _AGFS_READ_METHODS | {'cat'}}
 
@@ -415,8 +421,12 @@ class NativeAGFSClient:
             for status, phrases in matches:
                 if any(header == phrase or header.endswith(" " + phrase) for phrase in phrases):
                     raise NativeAGFSHTTPError(message, status_code=status)
-        if header not in {"not a directory", "is a directory"}:
-            reason = lower.rsplit(": ", 1)[-1].strip()
+        # Only Go's operation/path formats put the reason after the path.
+        detail = lower.partition(": ")[2] if header.startswith("failed to ") else lower
+        operation, _, path = detail.partition(" ")
+        absolute_path = path.startswith(("/", "\\")) or path[1:3] in {":/", ":\\"}
+        if operation.removesuffix(":") in _LEGACY_PATH_ERROR_OPERATIONS and absolute_path:
+            reason = detail.rsplit(": ", 1)[-1].strip()
             if reason.startswith("permission denied (") and reason.endswith(")"):
                 raise NativeAGFSHTTPError(message, status_code=403)
             for status, phrases in matches:

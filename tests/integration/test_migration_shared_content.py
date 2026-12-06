@@ -632,7 +632,11 @@ def test_shared_agfs_snapshot_retains_path_error_classification(tmp_path, monkey
         root = cfg.agfs_mount_prefix
         with storage(cfg) as adapter:
             adapter.files._mkdir(root + '/not found')
-            adapter.files._mkdir(root + '/dir: permission denied (archive)')
+            directory = root + '/dir: permission denied (archive)'
+            adapter.files._mkdir(directory)
+            adapter.files._write(directory + '/child', b'keep')
+            with pytest.raises(AGFSUnclassifiedError, match='directory not empty'):
+                adapter.files.client.rm(directory)
             adapter.files._write(root + '/not found/file', b'stored content')
             adapter.files._write(root + '/file: permission denied (archive)', b'stored content')
 
@@ -668,6 +672,8 @@ def test_native_memfs_rename_preserves_confirmed_directory_conflict(tmp_path):
         'enabled': True, 'path': mount, 'config': {},
     }}}))
     with closing(NativeAGFSClient(library, config)) as client:
+        if not hasattr(client.lib, 'AGFS_GetLastErrorWithStatus'):
+            pytest.skip('MemFS conflict regression requires the structured native error interface')
         candidate, existing = mount + '/candidate', mount + '/existing'
         client.mkdir(candidate)
         client.mkdir(existing)

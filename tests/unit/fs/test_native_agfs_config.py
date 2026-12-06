@@ -108,6 +108,9 @@ def test_native_client_without_cache_settings_preserves_existing_consumers(tmp_p
     ("failed to stat: stat /data/not found/account: not a directory", None),
     ("not a directory: /local/file: permission denied (archive)", None),
     ("is a directory: /local/file: permission denied (archive)", None),
+    ("directory not empty: /local/file: permission denied (archive)", None),
+    ("remove: /local/file: permission denied (archive)", 403),
+    ("remove: /local/file: not found", 404),
 ])
 def test_native_agfs_classifies_error_reason_without_searching_paths(message, status, monkeypatch):
     from types import SimpleNamespace
