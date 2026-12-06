@@ -1,5 +1,6 @@
 """Migration content adapter for SQL catalogs used by shared-space deployments."""
 from contextlib import contextmanager, nullcontext
+from functools import partial
 
 from core.shared_space_content import is_purged_shared_node
 from service.migration.records import NODE_FIELDS, normalize_node
@@ -22,6 +23,10 @@ class SharedBodyClient:
 
     def read(self, path):
         return self.files._read(path)
+
+    def mkdir(self, path):
+        with self.mutation():
+            return self.files.client.mkdir(path)
 
     def write(self, path, data):
         return self.files._write(path, data)
@@ -102,16 +107,20 @@ class SharedStorage(SQLStorage):
         if self.files is None:
             yield from records
             return
+        from fs.agfs_adapter.client import ensure_agfs_directory
         from fs.agfs_adapter.space_bridge import stage_shared_body
 
         client = SharedBodyClient(self.files, self.agfs_write_scope)
+        mount_root = '/' + self.prefix.lstrip('/').split('/', 1)[0] if self.prefix else ''
+        mkdir = partial(ensure_agfs_directory, client, existing_root=mount_root,
+                        stat=partial(self.files._call, 'stat'))
         for record in records:
             if is_purged_shared_node(record):
                 yield record
             else:
                 pointer, _ = stage_shared_body(
                     client, self.prefix, record['uri'], record['content'], record['abstract'],
-                    record['overview'], record['metadata'], mkdir=self.files._mkdir,
+                    record['overview'], record['metadata'], mkdir=mkdir,
                 )
                 yield {**record, 'metadata': {**record['metadata'], **pointer}}
 

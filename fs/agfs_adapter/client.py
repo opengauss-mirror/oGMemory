@@ -63,8 +63,13 @@ def write_recovery_file(client, path, data, *, write_scope=nullcontext):
             response.close()
 
 
-def ensure_agfs_directory(client, path, *, existing_root):
-    """Create parents below a mount or another directory known to exist."""
+def is_not_found_error(exc):
+    message = str(exc).lower()
+    return any(marker in message for marker in ("no such file", "no such directory", "not found"))
+
+
+def ensure_agfs_directory(client, path, *, existing_root, stat=None):
+    """Create parents below a known root, optionally probing each path before writing."""
     if path.rstrip("/") == existing_root:
         return
     depth = len(existing_root.strip("/").split("/")) if existing_root else 0
@@ -73,10 +78,20 @@ def ensure_agfs_directory(client, path, *, existing_root):
         current += "/" + part
         if index < depth:
             continue
+        if stat is not None:
+            try:
+                info = stat(current)
+            except Exception as exc:
+                if rejection_status(exc) != 404 and not is_not_found_error(exc):
+                    raise
+            else:
+                if info.get("isDir") is not True:
+                    raise NotADirectoryError(current)
+                continue
         try:
             client.mkdir(current)
         except AGFSClientError as exc:
-            if "exists" not in str(exc).lower():
+            if stat is not None or "exists" not in str(exc).lower():
                 raise
 
 

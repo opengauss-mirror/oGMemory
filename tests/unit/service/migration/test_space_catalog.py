@@ -96,6 +96,14 @@ def test_unconfirmed_shared_body_move_stays_pending_after_readback_not_found(tmp
     files = Mock()
     files.client.mv.side_effect = AGFSClientError('response lost')
     files._read.side_effect = AGFSClientError('not found')
+
+    def stat_directory(method, path):
+        assert method == 'stat'
+        if path.startswith('/local/tenant/accounts/acme/.space-content/'):
+            raise AGFSClientError('not found')
+        return {'isDir': True}
+
+    files._call.side_effect = stat_directory
     storage = SharedStorage.__new__(SharedStorage)
     storage.files = files
     storage.prefix = '/local/tenant'
@@ -104,8 +112,11 @@ def test_unconfirmed_shared_body_move_stays_pending_after_readback_not_found(tmp
               'abstract': '', 'overview': '', 'owner_space': 'user:alice', 'metadata': {}}
     with pytest.raises(AGFSClientError, match='not found'):
         list(storage._stage([record]))
-    files._mkdir.assert_called_once()
-    assert files._mkdir.call_args.args[0].startswith('/local/tenant/accounts/acme/.space-content/')
+    files.client.ls.assert_not_called()
+    paths = [call.args[1] for call in files._call.call_args_list]
+    assert paths[:-1] == ['/local/tenant', '/local/tenant/accounts', '/local/tenant/accounts/acme',
+                          '/local/tenant/accounts/acme/.space-content']
+    files.client.mkdir.assert_called_once_with(paths[-1])
     assert files.client.mv.call_count == 1 and files._read.call_count == 2
     with pytest.raises(TimeoutError):
         gate.wait_drained('task', 0)

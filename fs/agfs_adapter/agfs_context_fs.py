@@ -58,6 +58,7 @@ from fs.agfs_adapter.client import (
     confirmed_rejection,
     enable_registration_fence,
     ensure_agfs_directory,
+    is_not_found_error as _is_not_found_error,
     publish_staged_file,
     rejection_status,
 )
@@ -157,11 +158,6 @@ def is_resource_lock_name(name):
 def resource_mutation_lock_path(node_path):
     final_path = PurePosixPath(node_path.rstrip('/'))
     return str(final_path.parent) + f'/.{final_path.name}{RESOURCE_LOCK_SUFFIX}'
-
-
-def _is_not_found_error(exc: AGFSClientError) -> bool:
-    message = str(exc).lower()
-    return any(marker in message for marker in ("no such file", "no such directory", "not found"))
 
 
 def _read_with_deadline_check(read, *args):
