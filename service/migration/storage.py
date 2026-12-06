@@ -397,9 +397,9 @@ class AGFSStorage:
                 entry_directory(entry)
             return entries
         except Exception as exc:
-            from fs.agfs_adapter.agfs_context_fs import _is_not_found_error
+            from fs.agfs_adapter.client import is_agfs_path_missing
 
-            if _is_not_found_error(exc):
+            if is_agfs_path_missing(exc):
                 return []
             raise
 
@@ -667,9 +667,9 @@ class AGFSStorage:
                 self.client.ls(current)  # Mount roots already exist and cannot be mkdir'ed.
                 continue
             except Exception as exc:
-                from fs.agfs_adapter.agfs_context_fs import _is_not_found_error
+                from fs.agfs_adapter.client import is_agfs_path_missing
 
-                if not _is_not_found_error(exc):
+                if not is_agfs_path_missing(exc):
                     raise
             with self._write_scope():
                 self.client.mkdir(current)

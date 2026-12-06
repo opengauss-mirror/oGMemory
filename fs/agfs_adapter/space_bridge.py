@@ -19,7 +19,7 @@ from core.agfs_layout import SHARED_CONTENT_DIRECTORY
 from core.errors import NodeBrokenError
 from core.operation_deadline import check_deadline, current_deadline, operation_deadline_at
 from fs.agfs_adapter.agfs_context_fs import AGFSContextFS
-from fs.agfs_adapter.client import ensure_agfs_directory
+from fs.agfs_adapter.client import ensure_agfs_directory, is_agfs_path_missing
 from fs.sql_adapter.pool import SharedConnectionPool
 from fs.sql_adapter.sql_context_fs import SQLContextFS, _resource_mutation_lock_key
 
@@ -35,16 +35,11 @@ def _content_directory(mount_prefix, uri):
     return (f"{mount_prefix}/accounts/{quote(account, safe='')}/"
             f"{SHARED_CONTENT_DIRECTORY}/{node_key}")
 
-def _body_missing(exc):
-    message = str(exc).lower()
-    return "not found" in message or "no such file" in message
-
-
 def _remove_body(client, path, *, recursive=False):
     try:
         client.rm(path, recursive=recursive)
-    except AGFSClientError as exc:
-        if not _body_missing(exc):
+    except (AGFSClientError, FileNotFoundError) as exc:
+        if not is_agfs_path_missing(exc):
             raise
 
 
@@ -61,8 +56,8 @@ def stage_shared_body(client, prefix, uri, content, abstract, overview, metadata
     stage_id = hashlib.sha256(f"agfs-stage:{path}".encode()).hexdigest()[:32] if register_stage else None
     try:
         existing = client.read(path)
-    except AGFSClientError as exc:
-        if not _body_missing(exc):
+    except (AGFSClientError, FileNotFoundError) as exc:
+        if not is_agfs_path_missing(exc):
             raise
         if register_stage is not None:
             register_stage(stage_id, digest)

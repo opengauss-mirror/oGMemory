@@ -68,6 +68,22 @@ def is_not_found_error(exc):
     return any(marker in message for marker in ("no such file", "no such directory", "not found"))
 
 
+def is_agfs_path_missing(exc):
+    """Give the transport's status precedence over legacy SDK error strings."""
+    from requests.exceptions import HTTPError
+
+    if isinstance(exc, FileNotFoundError):
+        return True
+    if not isinstance(exc, AGFSClientError):
+        return False
+    if isinstance(exc, AGFSHTTPError) and exc.status_code is not None:
+        return exc.status_code == 404
+    cause = exc.__cause__ or exc.__context__
+    if isinstance(cause, HTTPError) and cause.response is not None:
+        return not cause.response.history and cause.response.status_code == 404
+    return is_not_found_error(exc)
+
+
 def ensure_agfs_directory(client, path, *, existing_root, stat=None):
     """Create parents below a known root, optionally probing each path before writing."""
     if path.rstrip("/") == existing_root:
@@ -81,11 +97,8 @@ def ensure_agfs_directory(client, path, *, existing_root, stat=None):
         if stat is not None:
             try:
                 info = stat(current)
-            except FileNotFoundError:
-                pass
-            except AGFSClientError as exc:
-                status = rejection_status(exc)
-                if status != 404 and (status is not None or not is_not_found_error(exc)):
+            except (AGFSClientError, FileNotFoundError) as exc:
+                if not is_agfs_path_missing(exc):
                     raise
             else:
                 if info.get("isDir") is not True:
@@ -364,12 +377,19 @@ class NativeAGFSClient:
     def _error(self, error_id):
         message = self._string(self.lib.AGFS_GetLastError(error_id))
         lower = message.lower()
-        if "not found" in lower or "no such file" in lower:
-            raise NativeAGFSHTTPError(message, status_code=404)
-        if "already exists" in lower or "file exists" in lower:
-            raise NativeAGFSHTTPError(message, status_code=409)
-        if "permission denied" in lower or "access denied" in lower:
-            raise NativeAGFSHTTPError(message, status_code=403)
+        # Go's PathError includes the physical path before the actual OS error.
+        matches = (
+            (404, ("not found", "no such file", "no such file or directory", "no such directory")),
+            (409, ("already exists", "file exists")),
+            (403, ("permission denied", "access denied")),
+        )
+        reason = lower.rsplit(":", 1)[-1].strip()
+        for status, phrases in matches:
+            if reason in phrases:
+                raise NativeAGFSHTTPError(message, status_code=status)
+        for status, phrases in matches:
+            if any(phrase in lower for phrase in phrases):
+                raise NativeAGFSHTTPError(message, status_code=status)
         raise AGFSClientError(message)
 
     def _json(self, method, *args):

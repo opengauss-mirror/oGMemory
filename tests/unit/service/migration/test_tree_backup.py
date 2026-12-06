@@ -34,6 +34,56 @@ def test_raw_tree_restore_preserves_runtime_and_binary_files(tmp_path):
     backup.restore(destination, manifest)
 
 
+@pytest.mark.parametrize("operation", ["capture", "restore"])
+def test_agfs_backup_propagates_confirmed_denial(tmp_path, monkeypatch, operation):
+    from unittest.mock import Mock
+
+    from pyagfs.exceptions import AGFSClientError
+    from requests import Response
+    from requests.exceptions import HTTPError
+
+    client = LocalClient(tmp_path / "remote")
+    root = "/local/accounts/acme/.space-content"
+    client.path(root).mkdir(parents=True)
+    original = client.path(root) / "old-body.json"
+    original.write_bytes(b"before migration")
+    backup = AGFSTreeBackup(client, [root], lambda: {})
+    destination = tmp_path / "backup"
+    response = Response()
+    response.status_code = 403
+
+    def denied(*args, **kwargs):
+        try:
+            raise HTTPError(response=response)
+        except HTTPError:
+            raise AGFSClientError("resource not found or forbidden")
+
+    if operation == "capture":
+        probe = client.ls
+        monkeypatch.setattr(client, "ls", lambda path: denied() if path == root else probe(path))
+        invoke = lambda: backup.capture(destination)
+    else:
+        manifest = backup.capture(destination)
+        remove = client.rm
+
+        def remove_root(path, *args, **kwargs):
+            if path == root:
+                denied()
+            return remove(path, *args, **kwargs)
+
+        monkeypatch.setattr(client, "rm", remove_root)
+        mkdir = Mock(wraps=client.mkdir)
+        monkeypatch.setattr(client, "mkdir", mkdir)
+        invoke = lambda: backup.restore(destination, manifest)
+
+    with pytest.raises(AGFSClientError, match="not found or forbidden"):
+        invoke()
+    assert original.read_bytes() == b"before migration"
+    if operation == "restore":
+        # The recoverability probe may create its own sibling, never the root.
+        assert all(call.args[0] != root for call in mkdir.call_args_list)
+
+
 def test_retry_after_root_removal_and_reject_changed_backing_directory(tmp_path):
     client = LocalClient(tmp_path / "remote")
     root = client.path("/local/accounts")

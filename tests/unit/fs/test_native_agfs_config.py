@@ -96,3 +96,20 @@ def test_native_client_without_cache_settings_preserves_existing_consumers(tmp_p
     config.write_text("plugins: {}\n")
     clients.NativeAGFSClient(tmp_path / "library.so", config)
     native_library.AGFS_ConfigureCache.assert_called_once()
+
+
+@pytest.mark.parametrize(("message", "status"), [
+    ("failed to stat: stat /data/not found/account: permission denied", 403),
+    ("failed to stat: stat /data/permission denied/account: no such file or directory", 404),
+])
+def test_native_agfs_uses_os_error_after_physical_path(message, status, monkeypatch):
+    from types import SimpleNamespace
+
+    from fs.agfs_adapter.client import NativeAGFSClient, NativeAGFSHTTPError
+
+    client = NativeAGFSClient.__new__(NativeAGFSClient)
+    client.lib = SimpleNamespace(AGFS_GetLastError=lambda _: None)
+    monkeypatch.setattr(client, "_string", lambda _: message)
+    with pytest.raises(NativeAGFSHTTPError) as failure:
+        client._error(1)
+    assert failure.value.status_code == status
