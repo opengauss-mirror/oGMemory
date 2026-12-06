@@ -74,7 +74,7 @@ def is_agfs_path_missing(exc):
 
     if isinstance(exc, FileNotFoundError):
         return True
-    if not isinstance(exc, AGFSClientError):
+    if not isinstance(exc, AGFSClientError) or isinstance(exc, _NativeAGFSUnclassifiedError):
         return False
     if isinstance(exc, AGFSHTTPError) and exc.status_code is not None:
         return exc.status_code == 404
@@ -213,6 +213,10 @@ def publish_staged_file(client, staged, target, payload=None):
             client.rm(staged)
         except AGFSClientError:
             pass  # Publication succeeded; the unlisted staging file is safe to leave.
+
+
+class _NativeAGFSUnclassifiedError(AGFSClientError):
+    """A native error whose text does not identify a confirmed rejection."""
 
 
 class NativeAGFSHTTPError(AGFSHTTPError):
@@ -383,14 +387,14 @@ class NativeAGFSClient:
             (409, ("already exists", "file exists")),
             (403, ("permission denied", "access denied")),
         )
-        reason = lower.rsplit(":", 1)[-1].strip()
+        header = lower.split(": ", 1)[0]
+        reason = lower.rsplit(": ", 1)[-1].strip()
+        if reason.startswith("permission denied (") and reason.endswith(")"):
+            raise NativeAGFSHTTPError(message, status_code=403)
         for status, phrases in matches:
-            if reason in phrases:
+            if reason in phrases or any(header == phrase or header.endswith(" " + phrase) for phrase in phrases):
                 raise NativeAGFSHTTPError(message, status_code=status)
-        for status, phrases in matches:
-            if any(phrase in lower for phrase in phrases):
-                raise NativeAGFSHTTPError(message, status_code=status)
-        raise AGFSClientError(message)
+        raise _NativeAGFSUnclassifiedError(message)
 
     def _json(self, method, *args):
         value = json.loads(

@@ -101,15 +101,21 @@ def test_native_client_without_cache_settings_preserves_existing_consumers(tmp_p
 @pytest.mark.parametrize(("message", "status"), [
     ("failed to stat: stat /data/not found/account: permission denied", 403),
     ("failed to stat: stat /data/permission denied/account: no such file or directory", 404),
+    ("mkdir: /not found: permission denied (use a mounted directory)", 403),
+    ("not found: no such directory: /local/tenant", 404),
+    ("already exists: directory already exists: /local/not found", 409),
+    ("failed to stat: stat /data/not found/account: input/output error", None),
+    ("failed to stat: stat /data/not found/account: not a directory", None),
 ])
-def test_native_agfs_uses_os_error_after_physical_path(message, status, monkeypatch):
+def test_native_agfs_classifies_error_reason_without_searching_paths(message, status, monkeypatch):
     from types import SimpleNamespace
 
-    from fs.agfs_adapter.client import NativeAGFSClient, NativeAGFSHTTPError
+    from fs.agfs_adapter.client import NativeAGFSClient, is_agfs_path_missing, rejection_status
 
     client = NativeAGFSClient.__new__(NativeAGFSClient)
     client.lib = SimpleNamespace(AGFS_GetLastError=lambda _: None)
     monkeypatch.setattr(client, "_string", lambda _: message)
-    with pytest.raises(NativeAGFSHTTPError) as failure:
+    with pytest.raises(AGFSClientError) as failure:
         client._error(1)
-    assert failure.value.status_code == status
+    assert rejection_status(failure.value) == status
+    assert is_agfs_path_missing(failure.value) is (status == 404)
