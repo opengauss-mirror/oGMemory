@@ -138,3 +138,17 @@ def test_target_job_reconstructs_result_after_success_receipt_write_fails(queue,
         time.sleep(.01)
     assert state['status'] == 'succeeded'
     assert state['result'] == {'outcome': 'succeeded' if kind == 'import' else 'restored', 'count': 2}
+
+
+def test_failure_summary_is_sanitized_and_keeps_details_in_report():
+    from types import SimpleNamespace
+
+    from service.migration.diagnostics import failure_details
+
+    secret = 'fixture-only-root-key'
+    error = ValueError(f'upload rejected for {secret}')
+    error.add_note(f'additional diagnostic for {secret}')
+    report, summary = failure_details(error, SimpleNamespace(root_api_key=secret))
+    assert summary == 'ValueError: upload rejected for [REDACTED_SECRET]'
+    assert 'additional diagnostic for [REDACTED_SECRET]' in report
+    assert secret not in report

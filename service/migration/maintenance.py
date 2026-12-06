@@ -75,8 +75,8 @@ class MaintenanceStore:
             task_columns = {column["name"] for column in db.execute("PRAGMA table_info(tasks)")}
             if "generation" not in task_columns:
                 db.execute("ALTER TABLE tasks ADD COLUMN generation TEXT")
-            if "started_at" not in task_columns:
-                db.execute("ALTER TABLE tasks ADD COLUMN started_at REAL")
+            if "drain_started_at" not in task_columns:
+                db.execute("ALTER TABLE tasks ADD COLUMN drain_started_at REAL")
             db.execute("UPDATE tasks SET generation=? WHERE generation IS NULL", (uuid.uuid4().hex,))
             db.execute("CREATE TABLE IF NOT EXISTS backup_digests (task TEXT PRIMARY KEY, digest TEXT NOT NULL)")
             db.execute("CREATE TABLE IF NOT EXISTS gate (id INTEGER PRIMARY KEY CHECK(id=1), task TEXT)")
@@ -157,8 +157,8 @@ class MaintenanceStore:
             if self._active(db) is not None:
                 raise MaintenanceError("another migration owns maintenance")
             db.execute(
-                "INSERT INTO tasks(id,mode,phase,generation,started_at) VALUES(?,?,?,?,?)",
-                (task_id, mode, "drain", uuid.uuid4().hex, time.time()),
+                "INSERT INTO tasks(id,mode,phase,generation,drain_started_at) VALUES(?,?,?,?,?)",
+                (task_id, mode, "drain", uuid.uuid4().hex, time.time() if mode == "import" else None),
             )
             db.execute("UPDATE gate SET task=? WHERE id=1", (task_id,))
             if mode == "import":
@@ -176,7 +176,7 @@ class MaintenanceStore:
         with self._connection() as db, db:
             db.execute("BEGIN")
             task = self._active(db)
-            if not task or task["id"] != task_id or task["mode"] != "import" or task["phase"] != "drain":
+            if not task or task["id"] != task_id or task["phase"] != "drain" or task["drain_started_at"] is None:
                 return None
             participants = db.execute(
                 "SELECT participants.id, participants.pid FROM participants JOIN tasks ON tasks.id=participants.task "
@@ -185,12 +185,17 @@ class MaintenanceStore:
             )
             pending = [dict(row) for row in participants]
             writes = db.execute("SELECT count(*) FROM operations WHERE writing=1").fetchone()[0]
-            started = task["started_at"]
+            started = task["drain_started_at"]
             return {
                 "pending_participants": pending,
                 "pending_writes": writes,
-                "elapsed_seconds": max(0, int(time.time() - started)) if started is not None else None,
+                "elapsed_seconds": max(0, int(time.time() - started)),
             }
+
+    def complete_initial_drain(self, task_id):
+        with self._transaction() as db:
+            self._owned(db, task_id)
+            db.execute("UPDATE tasks SET drain_started_at=NULL WHERE id=?", (task_id,))
 
     def _owned(self, db, task_id):
         task = self._active(db)

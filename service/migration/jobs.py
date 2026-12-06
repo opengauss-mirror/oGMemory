@@ -10,7 +10,9 @@ from service.migration.confirmation import PreflightConfirmation
 from service.migration.durability import sync_directory_and_parent
 from service.migration.executor import job_binding, target_job_result
 from service.migration.maintenance import MaintenanceError
-from service.migration.package import InvalidArchive, PackageError, VectorProjectionMismatch
+from service.migration.package import InvalidArchive, PackageError
+from service.migration.rebuild import TargetVectorProjectionMismatch
+from service.migration.space_reasons import SpaceSkipReason
 
 logger = logging.getLogger(__name__)
 
@@ -32,17 +34,40 @@ class InstanceJobs:
     def get(self, identity):
         return self.gate.get_job(str(uuid.UUID(identity)))
 
+    @staticmethod
+    def _describe_job(job):
+        result = job.get('result') or {}
+        selection = result.get('shared_spaces') or {}
+        labels = SpaceSkipReason.describe(selection.get('reason'))
+        if labels:
+            job['result'] = {**result, 'shared_space_reason': labels}
+        return job
+
+    def maintenance(self, task=None):
+        active = self.gate.status(task)
+        if not active:
+            return None
+        state = {key: active[key] for key in ('id', 'mode', 'phase')}
+        if active['mode'] == 'import':
+            outcome = self.gate.outcome(active['id'])
+            phase = outcome['phase'] if outcome else None
+            state.update(data_phase=phase, modified=phase in {'modifying', 'succeeded', 'restored'})
+            drain = self.gate.drain_diagnostics(active['id'])
+            if drain is not None:
+                state['drain'] = drain
+        return state
+
     def _refresh_interrupted_jobs(self):
         self.gate.retire_interrupted_exports()
         self.gate.repair_interrupted_target_jobs()
 
     def get_after_recovery(self, identity):
         self._refresh_interrupted_jobs()
-        return self.get(identity)
+        return self._describe_job(self.get(identity))
 
     def recent(self):
         self._refresh_interrupted_jobs()
-        return self.gate.recent_jobs()
+        return [self._describe_job(job) for job in self.gate.recent_jobs()]
 
     def artifact(self, identity):
         path = self.root / f'upload-{uuid.UUID(identity)}.tar.gz'
@@ -175,20 +200,19 @@ class InstanceJobs:
                                job['id'], type(exc).__name__)
                 return
             job.pop('result', None)
-            from service.migration.diagnostics import _failure_diagnostic, add_export_error_hint
+            from service.migration.diagnostics import add_export_error_hint, failure_details
             try:
-                diagnostic = _failure_diagnostic(exc, self.migration.cfg)
+                diagnostic, summary = failure_details(exc, self.migration.cfg)
             except Exception:
-                diagnostic = 'Migration failed; diagnostic unavailable.'
+                diagnostic = summary = 'Migration failed; diagnostic unavailable.'
             logger.error('migration job_id=%s kind=%s phase=%s failed: %s',
                          job['id'], job['kind'], job['phase'], diagnostic)
-            job.update(status='failed', error=diagnostic)
+            job.update(status='failed', error=diagnostic, error_summary=summary)
             if job['kind'] == 'preflight' and isinstance(exc, InvalidArchive):
                 job['error_action'] = 'replace_archive'
                 job['error_hint'] = '迁移包无法读取或校验未通过，请重新选择文件。'
-            if isinstance(exc, VectorProjectionMismatch) and job['phase'] in {'validating', 'planning'}:
-                job['error_hint'] = ('目标向量索引与正文数据不一致。请检查目标的索引任务：'
-                                     '若仍在构建，等待完成后重新预检；若已完成仍报错，修复目标向量索引后重新预检。')
+            if isinstance(exc, TargetVectorProjectionMismatch):
+                job['error_hint'] = exc.hint
             add_export_error_hint(job, exc)
             self.gate.save_job(job)
         finally:

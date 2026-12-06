@@ -179,9 +179,25 @@ test('draining diagnostics update during polling and disappear when draining end
     return route.fulfill({json:{...job,maintenance}});
   });
   const diagnostics = page.locator('#drain-diagnostics');
+  const announce = page.locator('#drain-status');
+  const details = page.getByText('排空等待详情', {exact:true});
+  await details.waitFor();
+  assert.equal(await diagnostics.isVisible(), false);
+  await details.click();
   await diagnostics.filter({hasText:'已等待 8 秒 · 待处理写入登记 2 条 · 未确认参与者：observer（PID 42）'}).waitFor();
+  await announce.evaluate(node => {
+    window.drainAnnouncements = 0;
+    new MutationObserver(() => { window.drainAnnouncements++; }).observe(node, {childList:true});
+  });
+  maintenance.drain.elapsed_seconds = 9;
+  await diagnostics.filter({hasText:'已等待 9 秒'}).waitFor();
+  assert.equal(await page.evaluate(() => window.drainAnnouncements), 0);
+  await details.click();
+  assert.equal(await diagnostics.isVisible(), false);
+  await details.click();
   maintenance.drain = {pending_participants:[],pending_writes:1,elapsed_seconds:10};
   await diagnostics.filter({hasText:'已等待 10 秒 · 待处理写入登记 1 条 · 未确认参与者：无'}).waitFor();
+  assert.equal(await page.evaluate(() => window.drainAnnouncements), 1);
   delete maintenance.drain;
   job.phase = 'backing_up';
   await diagnostics.waitFor({state:'hidden'});
@@ -191,9 +207,10 @@ for (const action of ['import', 'skipped']) {
   test(`shared spaces are visible in preflight, confirmation and result when action is ${action}`, async t => {
     const skipped = action === 'skipped';
     const selection = {action, spaces:2, reason:skipped ? 'target_source_authority_changed' : null};
-    const plan = {...preflight, result:{...preflight.result, shared_spaces:selection}};
+    const result = {shared_spaces:selection, shared_space_reason:skipped ? {zh:'目标授权主体权限已变化'} : undefined};
+    const plan = {...preflight, result:{...preflight.result, ...result}};
     const imported = {id:'shared-import',kind:'import',status:'succeeded',phase:'complete',
-      created_at:time+1,result:{shared_spaces:selection}};
+      created_at:time+1,result};
     let submitted = false;
     const page = await viewer(t, (route, endpoint) => {
       if (endpoint === 'status') return route.fulfill({json:status(submitted ? [imported, plan] : [plan])});

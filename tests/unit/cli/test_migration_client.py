@@ -217,7 +217,8 @@ def test_cli_bad_package_keeps_json_and_prints_action_on_stderr(client, tmp_path
     job = json.loads(output.out)
     assert job['status'] == 'failed'
     assert job['error_action'] == 'replace_archive'
-    assert 'InvalidArchive:' in output.err
+    assert job['error_summary'] == 'InvalidArchive: invalid or truncated archive'
+    assert job['error_summary'] in output.err
     assert job['error_hint'] in output.err
     assert 'service.migration.jobs._run' not in output.err
 
@@ -231,8 +232,10 @@ def test_cli_bad_package_keeps_json_and_prints_action_on_stderr(client, tmp_path
 def test_cli_shared_space_summary_preserves_success_json(kind, action, notice, capsys, monkeypatch):
     identity = str(uuid.uuid4())
     reason = 'target_source_authority_changed' if action == 'skipped' else None
-    job = {'id': identity, 'kind': kind, 'status': 'succeeded',
-           'result': {'shared_spaces': {'spaces': 2, 'action': action, 'reason': reason}}}
+    result = {'shared_spaces': {'spaces': 2, 'action': action, 'reason': reason}}
+    if reason:
+        result['shared_space_reason'] = {'en': 'authorization on the target has changed'}
+    job = {'id': identity, 'kind': kind, 'status': 'succeeded', 'result': result}
     transport = httpx.MockTransport(lambda request: httpx.Response(200, json=job))
     client_class = httpx.Client
     monkeypatch.setenv('OGMEM_ROOT_API_KEY', 'test-root-key')

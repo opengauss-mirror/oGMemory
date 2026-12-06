@@ -192,7 +192,8 @@ class ExecutorStore(MaintenanceStore):
                     interrupted = db.execute(self._running_exports).fetchall()
                     for row in interrupted:
                         job = self._decode_job(row['body'])
-                        job.update(status='failed', phase='interrupted', error='导出进程已退出，请重新导出。')
+                        summary = '导出进程已退出，请重新导出。'
+                        job.update(status='failed', phase='interrupted', error=summary, error_summary=summary)
                         self._write_job(db, job)
                     if active:
                         self._reopen(db, active['id'])
@@ -211,14 +212,15 @@ class ExecutorStore(MaintenanceStore):
                 active = self._active(db)
                 for row in db.execute(self._running_target_jobs).fetchall():
                     job = self._decode_job(row['body'])
-                    job.update(status='failed', phase='interrupted',
-                               error='任务执行进程已退出，请检查维护状态并恢复。')
+                    summary = '任务执行进程已退出，请检查维护状态并恢复。'
+                    job.update(status='failed', phase='interrupted', error=summary, error_summary=summary)
                     if job['kind'] in {'import', 'recover'}:
                         task = job['recover_task'] or job['id']
                         outcome = db.execute('SELECT phase,result FROM imports WHERE id=?', (task,)).fetchone()
                         terminal = {'succeeded'} if job['kind'] == 'import' else {'restored', 'unchanged', 'succeeded'}
                         if (not active or active['id'] != task) and outcome and outcome['phase'] in terminal:
                             job.pop('error')
+                            job.pop('error_summary')
                             job.update(status='succeeded', phase='complete', result=target_job_result(outcome))
                     self._write_job(db, job)
         except BlockingIOError:

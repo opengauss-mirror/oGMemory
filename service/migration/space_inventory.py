@@ -6,6 +6,7 @@ from server.space_rules import source_grantor_predicate
 from service.migration.package import PackageError
 from service.migration.records import identity, normalize_node, validate_record
 from service.migration.space_catalog import COLUMNS, normalize, record_key
+from service.migration.space_reasons import SpaceSkipReason
 
 
 class SpaceInventory:
@@ -156,7 +157,7 @@ class SpaceInventory:
                                         "WHERE g.account_id=%s AND g.agent_id=%s AND g.status='active' "
                                         "AND u.status='active' AND a.status='active'", (account, ident))
                         if cur.fetchone() is None:
-                            return 'target_identity_missing'
+                            return SpaceSkipReason.IDENTITY.value
                     if table == 'space_source_bindings' and row['deleted_at'] is None and row['state'] == 'ACTIVE':
                         cur.execute("SELECT 1 FROM cp_users grantor LEFT JOIN cp_agents a "
                                     "ON a.account_id=grantor.account_id AND %s='agent:'||a.agent_id "
@@ -164,5 +165,5 @@ class SpaceInventory:
                                     f"AND grantor.user_id=%s AND {source_grantor_predicate('%s', 'a.owner_user_id')}",
                                     (row['principal'], account, row['authorized_by'], row['principal']))
                         if cur.fetchone() is None:
-                            return 'target_source_authority_changed'
+                            return SpaceSkipReason.AUTHORITY.value
         return None

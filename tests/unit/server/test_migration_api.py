@@ -284,7 +284,7 @@ def test_root_drain_diagnostics_reports_current_blockers(client, instance):
         # A held executor lease makes this the same state as live polling.
         with gate.job_execution_lock():
             with gate._transaction() as db:
-                db.execute("UPDATE tasks SET started_at=? WHERE id=?", (time.time() - 6, identity))
+                db.execute("UPDATE tasks SET drain_started_at=? WHERE id=?", (time.time() - 6, identity))
             assert client.get(status_path).status_code == 401
             for path in (status_path, job_path):
                 state = client.get(path, headers=HEADERS).json['maintenance']
@@ -306,7 +306,8 @@ def test_root_drain_diagnostics_reports_current_blockers(client, instance):
             drain = client.get(job_path, headers=HEADERS).json['maintenance']['drain']
             assert drain['pending_writes'] == 0
             assert 'writer' not in {entry['id'] for entry in drain['pending_participants']}
-            gate.save_job({**job, 'phase': 'backing_up'})
+            # The persisted wait ends even if the job receipt still shows an interrupted drain.
+            gate.complete_initial_drain(identity)
             assert 'drain' not in client.get(job_path, headers=HEADERS).json['maintenance']
             assert 'drain' not in client.get(status_path, headers=HEADERS).json['maintenance']
     finally:
@@ -339,7 +340,30 @@ def test_target_vector_mismatch_has_retry_guidance(client, instance, tmp_path, m
     assert job['status'] == 'failed'
     assert job['artifact_id'] == upload.json['artifact_id']
     assert job.get('error_action') != 'replace_archive'
-    assert 'VectorProjectionMismatch:' in job['error']
+    assert job['error_summary'].startswith('TargetVectorProjectionMismatch:')
+    assert job['error_summary'] in job['error']
     assert '等待完成后重新预检' in job['error_hint']
     assert '修复目标向量索引后重新预检' in job['error_hint']
     assert job['maintenance'] is None
+
+
+def test_job_labels_shared_skip_for_current_and_historical_receipts(client, instance):
+    from service.migration.space_reasons import SpaceSkipReason
+
+    gate = instance[1].gate
+    for index, reason in enumerate([*SpaceSkipReason, 'future_reason']):
+        identity = str(uuid.uuid4())
+        code = reason.value if isinstance(reason, SpaceSkipReason) else reason
+        selection = {'action': 'skipped', 'spaces': 2, 'reason': code}
+        gate.save_job(dict(id=identity, kind='import', status='succeeded', phase='complete',
+                           created_at=time.time() + index, result={'shared_spaces': selection}))
+        status = client.get('/api/v1/migration/status', headers=HEADERS).json
+        job = client.get('/api/v1/migration/jobs/' + identity, headers=HEADERS).json
+        listed = next(entry for entry in status['jobs'] if entry['id'] == identity)
+        assert listed['result'] == job['result']
+        assert job['result']['shared_spaces'] == selection
+        if isinstance(reason, SpaceSkipReason):
+            assert job['result']['shared_space_reason'] == reason.labels
+        else:
+            assert 'shared_space_reason' not in job['result']
+        assert gate.get_job(identity)['result'] == {'shared_spaces': selection}

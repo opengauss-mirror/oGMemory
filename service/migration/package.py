@@ -31,10 +31,6 @@ class PackageError(ValueError):
     """The archive is invalid or exceeds the configured resource limits."""
 
 
-class VectorProjectionMismatch(PackageError):
-    """The persisted vector projection differs from canonical content."""
-
-
 class InvalidArchive(PackageError):
     """The uploaded archive itself could not be decoded or verified."""
 

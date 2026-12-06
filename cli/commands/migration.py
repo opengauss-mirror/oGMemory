@@ -47,19 +47,9 @@ def drain_progress(result):
             f"participants awaiting acknowledgement: {participants}")
 
 
-_SHARED_SKIP_REASONS = {
-    'target_shared_spaces_disabled': 'shared spaces are disabled on the target',
-    'content_backend_differs': 'source and target content backends differ',
-    'database_type_differs': 'source and target database types differ',
-    'shared_schema_differs': 'shared-space schemas are incompatible',
-    'target_business_not_empty': 'the target already contains business data',
-    'target_identity_missing': 'the target lacks an active member or authorization principal',
-    'target_source_authority_changed': 'authorization on the target has changed',
-}
-
-
 def _shared_space_summary(job):
-    selection = (job.get('result') or {}).get('shared_spaces')
+    result = job.get('result') or {}
+    selection = result.get('shared_spaces')
     if job.get('status') != 'succeeded' or job.get('kind') not in {'preflight', 'import'} or not selection:
         return None
     count = selection.get('spaces', 0)
@@ -70,7 +60,7 @@ def _shared_space_summary(job):
         return f"Shared spaces {'to import' if preflight else 'imported'}: {count}"
     if selection['action'] == 'skipped':
         code = selection.get('reason')
-        reason = _SHARED_SKIP_REASONS.get(code, code or 'reason unavailable')
+        reason = (result.get('shared_space_reason') or {}).get('en') or code or 'reason unavailable'
         if preflight:
             return f"Shared spaces to skip (entire batch): {count}. Reason: {reason}"
         return f"Ordinary memory import completed. Shared spaces skipped (entire batch): {count}. Reason: {reason}"
@@ -224,7 +214,7 @@ def run(args):
             print(f'ogmem migration: {shared}', file=sys.stderr)
         print(json.dumps(result, ensure_ascii=False, indent=2))
         if result.get('status') == 'failed':
-            reason = next((line.strip() for line in (result.get('error') or '').splitlines()
+            reason = result.get('error_summary') or next((line.strip() for line in (result.get('error') or '').splitlines()
                            if line.strip() and not line[0].isspace()), 'Migration task failed.')
             message = ' '.join(filter(None, (reason, result.get('error_hint'))))
             print('ogmem migration: ' + ' '.join(message.split()), file=sys.stderr)

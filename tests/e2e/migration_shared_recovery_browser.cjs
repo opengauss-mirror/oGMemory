@@ -55,6 +55,10 @@ async function run() {
     const getStatus = async () => (await recovery.request.get(config.baseUrl + '/api/v1/migration/status',
       {headers:root})).json();
     assert.equal(await waitForFile(checkpoint('restoring')), task);
+    const restoring = (await getStatus()).maintenance;
+    assert.equal(restoring.phase, 'drain');
+    assert.equal(restoring.data_phase, 'modifying');
+    assert.equal(restoring.drain, undefined);
     assert.equal((await query()).status(), 503);
     fs.writeFileSync(checkpoint('restoring.release'), '');
     assert.equal(await waitForFile(checkpoint('refreshing')), task);

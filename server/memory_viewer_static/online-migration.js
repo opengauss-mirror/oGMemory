@@ -18,13 +18,24 @@ function progress(done, total, label) {
   else bar.removeAttribute('value');
   el('progress-label').textContent = label;
 }
+let drainAnnouncementKey = null;
 function showDrain(maintenance) {
-  const detail = el('drain-diagnostics'), drain = maintenance?.drain;
-  detail.hidden = !drain;
-  if (!drain) { detail.textContent = ''; return; }
+  const details = el('drain-details'), detail = el('drain-diagnostics'), drain = maintenance?.drain;
+  details.hidden = !drain;
+  if (!drain) {
+    detail.textContent = '';
+    if (drainAnnouncementKey !== null) el('drain-status').textContent = '排空等待详情已不可用。';
+    drainAnnouncementKey = null;
+    return;
+  }
   const participants = drain.pending_participants.map(({id, pid}) => pid ? `${id}（PID ${pid}）` : id);
   const elapsed = Number.isFinite(drain.elapsed_seconds) ? `${drain.elapsed_seconds} 秒` : '未知';
   detail.textContent = `已等待 ${elapsed} · 待处理写入登记 ${drain.pending_writes} 条 · 未确认参与者：${participants.join('、') || '无'}`;
+  const key = JSON.stringify([maintenance.id, drain.pending_writes, participants]);
+  if (key !== drainAnnouncementKey) {
+    el('drain-status').textContent = `等待目标排空。待处理写入登记 ${drain.pending_writes} 条，未确认参与者 ${participants.length} 个。`;
+    drainAnnouncementKey = key;
+  }
 }
 function controls() {
   const locked = requestBusy || activeJob !== null || uncertain || pendingSubmission !== null;
@@ -64,21 +75,12 @@ async function api(path, options = {}, current = () => true) {
   }
   return data;
 }
-const sharedSkipReasons = {
-  target_shared_spaces_disabled:'目标未启用共享空间',
-  content_backend_differs:'源端和目标的内容存储后端不同',
-  database_type_differs:'源端和目标的数据库类型不同',
-  shared_schema_differs:'共享空间目录结构不兼容',
-  target_business_not_empty:'目标已有业务数据',
-  target_identity_missing:'目标缺少有效的成员或授权主体',
-  target_source_authority_changed:'目标授权主体权限已变化',
-};
-function sharedSummary(selection, kind) {
+function sharedSummary({shared_spaces:selection, shared_space_reason:labels}, kind) {
   if (!selection?.spaces) return '';
   if (selection.action === 'import')
     return `${kind === 'preflight' ? '将迁入' : '已迁入'} ${selection.spaces} 个共享空间`;
   if (selection.action === 'skipped') {
-    const reason = sharedSkipReasons[selection.reason] || selection.reason || '原因未知';
+    const reason = labels?.zh || selection.reason || '原因未知';
     return `${kind === 'preflight' ? '将整批跳过' : '已整批跳过'} ${selection.spaces} 个共享空间（${reason}）`;
   }
   return '';
@@ -90,7 +92,7 @@ function summary(data, kind) {
     .map(([key, value]) => `${labels[key]} ${value.count ?? value} 条`);
   if (data.index_records !== undefined) parts.push(`索引 ${data.index_records} 条`);
   if (data.archive_bytes !== undefined) parts.push(`迁移包 ${bytes(data.archive_bytes)}`);
-  const shared = sharedSummary(data.shared_spaces, kind);
+  const shared = sharedSummary(data, kind);
   if (shared) parts.push(shared);
   return parts.join(' · ') || '等待统计';
 }
@@ -155,6 +157,7 @@ function selectTab(name) {
 }
 function jobError(job) {
   if (job.error_hint) return job.kind === 'export' ? '导出失败：' + job.error_hint : job.error_hint;
+  if (job.error_summary) return job.kind === 'export' ? '导出失败：' + job.error_summary : job.error_summary;
   const diagnostic = (job.error || '请查看完整报告。').trim().split('\n');
   const reason = diagnostic.find(line => /^[\w.]+(?:Error|Exception):/.test(line)) || diagnostic.at(-1);
   return job.kind === 'export' ? '导出失败：' + reason : reason;
