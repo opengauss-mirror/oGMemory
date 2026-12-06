@@ -64,13 +64,34 @@ async function api(path, options = {}, current = () => true) {
   }
   return data;
 }
-function summary(data) {
+const sharedSkipReasons = {
+  target_shared_spaces_disabled:'目标未启用共享空间',
+  content_backend_differs:'源端和目标的内容存储后端不同',
+  database_type_differs:'源端和目标的数据库类型不同',
+  shared_schema_differs:'共享空间目录结构不兼容',
+  target_business_not_empty:'目标已有业务数据',
+  target_identity_missing:'目标缺少有效的成员或授权主体',
+  target_source_authority_changed:'目标授权主体权限已变化',
+};
+function sharedSummary(selection, kind) {
+  if (!selection?.spaces) return '';
+  if (selection.action === 'import')
+    return `${kind === 'preflight' ? '将迁入' : '已迁入'} ${selection.spaces} 个共享空间`;
+  if (selection.action === 'skipped') {
+    const reason = sharedSkipReasons[selection.reason] || selection.reason || '原因未知';
+    return `${kind === 'preflight' ? '将整批跳过' : '已整批跳过'} ${selection.spaces} 个共享空间（${reason}）`;
+  }
+  return '';
+}
+function summary(data, kind) {
   if (!data) return '等待统计';
   const labels = {nodes:'记忆节点', relations:'关系', archives:'历史归档'};
   const parts = Object.entries(data.data || data).filter(([key]) => key in labels)
     .map(([key, value]) => `${labels[key]} ${value.count ?? value} 条`);
   if (data.index_records !== undefined) parts.push(`索引 ${data.index_records} 条`);
   if (data.archive_bytes !== undefined) parts.push(`迁移包 ${bytes(data.archive_bytes)}`);
+  const shared = sharedSummary(data.shared_spaces, kind);
+  if (shared) parts.push(shared);
   return parts.join(' · ') || '等待统计';
 }
 function showCompatibility(info) {
@@ -122,7 +143,7 @@ function applyPlan(job) {
   preflightId = job.id; preflightAt = job.created_at || 0;
   el('upload').textContent = `预检通过，待导入迁移包 ID：${artifactId}。请核对目标配置后确认导入。`;
   el('plan').textContent = JSON.stringify(job.result, null, 2);
-  showCompatibility(job.result.compatibility); el('plan-summary').textContent = summary(job.result) + (job.result.counts ? ` · 新增 ${job.result.counts.new} · 重复 ${job.result.counts.unchanged} · 冲突 ${job.result.counts.conflicts}` : '');
+  showCompatibility(job.result.compatibility); el('plan-summary').textContent = summary(job.result, job.kind) + (job.result.counts ? ` · 新增 ${job.result.counts.new} · 重复 ${job.result.counts.unchanged} · 冲突 ${job.result.counts.conflicts}` : '');
   expireStalePlan(); selectTab('import'); controls();
 }
 function selectTab(name) {
@@ -155,7 +176,7 @@ function showJob(job) {
   el('copy-path').hidden = !downloadable || !job.result?.export_path;
   if (downloadable) offerDownload(job);
   el('phase').textContent = `${kinds[job.kind] || job.kind} · ${phases[job.phase] || job.phase} · ${states[job.status] || job.status}`;
-  el('result-summary').textContent = summary(job.result || job.counts || {index_records:job.index_records});
+  el('result-summary').textContent = summary(job.result || job.counts || {index_records:job.index_records}, job.kind);
   el('result').textContent = job.error || JSON.stringify(job.result || job.counts || {index_records:job.index_records || 0}, null, 2);
   if (job.status === 'running') {
     const done = job.completed ?? job.index_records;

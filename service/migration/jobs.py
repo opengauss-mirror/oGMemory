@@ -10,7 +10,7 @@ from service.migration.confirmation import PreflightConfirmation
 from service.migration.durability import sync_directory_and_parent
 from service.migration.executor import job_binding, target_job_result
 from service.migration.maintenance import MaintenanceError
-from service.migration.package import InvalidArchive, PackageError
+from service.migration.package import InvalidArchive, PackageError, VectorProjectionMismatch
 
 logger = logging.getLogger(__name__)
 
@@ -186,6 +186,9 @@ class InstanceJobs:
             if job['kind'] == 'preflight' and isinstance(exc, InvalidArchive):
                 job['error_action'] = 'replace_archive'
                 job['error_hint'] = '迁移包无法读取或校验未通过，请重新选择文件。'
+            if isinstance(exc, VectorProjectionMismatch) and job['phase'] in {'validating', 'planning'}:
+                job['error_hint'] = ('目标向量索引与正文数据不一致。请检查目标的索引任务：'
+                                     '若仍在构建，等待完成后重新预检；若已完成仍报错，修复目标向量索引后重新预检。')
             add_export_error_hint(job, exc)
             self.gate.save_job(job)
         finally:

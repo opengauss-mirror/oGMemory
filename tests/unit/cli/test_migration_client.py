@@ -220,3 +220,27 @@ def test_cli_bad_package_keeps_json_and_prints_action_on_stderr(client, tmp_path
     assert 'InvalidArchive:' in output.err
     assert job['error_hint'] in output.err
     assert 'service.migration.jobs._run' not in output.err
+
+
+@pytest.mark.parametrize(('kind', 'action', 'notice'), [
+    ('preflight', 'import', 'Shared spaces to import: 2'),
+    ('preflight', 'skipped', 'Shared spaces to skip (entire batch): 2'),
+    ('import', 'import', 'Shared spaces imported: 2'),
+    ('import', 'skipped', 'Ordinary memory import completed. Shared spaces skipped (entire batch): 2'),
+])
+def test_cli_shared_space_summary_preserves_success_json(kind, action, notice, capsys, monkeypatch):
+    identity = str(uuid.uuid4())
+    reason = 'target_source_authority_changed' if action == 'skipped' else None
+    job = {'id': identity, 'kind': kind, 'status': 'succeeded',
+           'result': {'shared_spaces': {'spaces': 2, 'action': action, 'reason': reason}}}
+    transport = httpx.MockTransport(lambda request: httpx.Response(200, json=job))
+    client_class = httpx.Client
+    monkeypatch.setenv('OGMEM_ROOT_API_KEY', 'test-root-key')
+    monkeypatch.setattr('httpx.Client', lambda **kwargs: client_class(transport=transport, **kwargs))
+
+    assert run(arguments('--base-url', 'http://test', 'status', identity)) == 0
+    output = capsys.readouterr()
+    assert json.loads(output.out) == job
+    assert notice in output.err
+    if reason:
+        assert 'authorization on the target has changed' in output.err

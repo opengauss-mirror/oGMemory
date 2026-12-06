@@ -186,3 +186,55 @@ test('draining diagnostics update during polling and disappear when draining end
   job.phase = 'backing_up';
   await diagnostics.waitFor({state:'hidden'});
 });
+
+for (const action of ['import', 'skipped']) {
+  test(`shared spaces are visible in preflight, confirmation and result when action is ${action}`, async t => {
+    const skipped = action === 'skipped';
+    const selection = {action, spaces:2, reason:skipped ? 'target_source_authority_changed' : null};
+    const plan = {...preflight, result:{...preflight.result, shared_spaces:selection}};
+    const imported = {id:'shared-import',kind:'import',status:'succeeded',phase:'complete',
+      created_at:time+1,result:{shared_spaces:selection}};
+    let submitted = false;
+    const page = await viewer(t, (route, endpoint) => {
+      if (endpoint === 'status') return route.fulfill({json:status(submitted ? [imported, plan] : [plan])});
+      if (endpoint === 'jobs/plan') return route.fulfill({json:plan});
+      if (endpoint === 'jobs/shared-import') return route.fulfill({json:imported});
+      assert.equal(endpoint, 'jobs');
+      assert.equal(route.request().postDataJSON().preflight_id, plan.id);
+      submitted = true;
+      return route.fulfill({status:202,json:{job_id:imported.id}});
+    });
+    await page.getByRole('button',{name:/预检.*成功.*team\.tar\.gz/}).click();
+    await page.waitForFunction(() => !document.querySelector('#import').disabled);
+    const planned = skipped ? '将整批跳过 2 个共享空间（目标授权主体权限已变化）' : '将迁入 2 个共享空间';
+    assert.ok((await page.locator('#plan-summary').innerText()).includes(planned));
+    const dialog = page.waitForEvent('dialog');
+    const clicking = page.click('#import');
+    const confirmation = await dialog;
+    assert.ok(confirmation.message().includes(planned));
+    await confirmation.accept();
+    await clicking;
+    const completed = skipped ? '已整批跳过 2 个共享空间（目标授权主体权限已变化）' : '已迁入 2 个共享空间';
+    await page.locator('#result-summary').filter({hasText:completed}).waitFor();
+    await page.getByRole('button',{name:/导入.*成功/}).click();
+    await page.locator('#result-summary').filter({hasText:completed}).waitFor();
+  });
+}
+
+test('target index mismatch offers rechecking the retained archive', async t => {
+  const hint = '目标向量索引与正文数据不一致。若仍在构建，等待完成后重新预检；若已完成仍报错，修复目标向量索引后重新预检。';
+  const failed = {...invalid, id:'index-mismatch', artifact_id:'keep-package', archive_name:'usable.tar.gz',
+    error_action:undefined, error_hint:hint, error:'VectorProjectionMismatch: index record count differs from canonical data'};
+  const page = await viewer(t, (route, endpoint) => {
+    if (endpoint === 'status') return route.fulfill({json:status([failed])});
+    assert.equal(endpoint, 'jobs/' + failed.id);
+    return route.fulfill({json:failed});
+  });
+  await page.getByRole('button',{name:/预检.*失败.*usable\.tar\.gz/}).click();
+  await page.locator('#task-error').filter({hasText:hint}).waitFor();
+  await page.click('#tab-import');
+  assert.match(await page.locator('#upload').innerText(), /keep-package.*已保留/);
+  assert.equal(await page.getByRole('button',{name:'重新预检'}).isEnabled(), true);
+  assert.equal(await page.locator('#import').isDisabled(), true);
+  assert.match(await page.locator('#result').textContent(), /VectorProjectionMismatch/);
+});

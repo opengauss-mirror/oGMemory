@@ -318,3 +318,28 @@ def test_root_drain_diagnostics_reports_current_blockers(client, instance):
         gate.request_refresh(identity)
         gate.wait_drained(identity, 3)
         gate.reopen(identity)
+
+
+@pytest.mark.parametrize('mismatch', ['missing_projection', 'extra_projection'])
+def test_target_vector_mismatch_has_retry_guidance(client, instance, tmp_path, mismatch):
+    from dataclasses import replace
+
+    service, migration, _ = instance
+    archive = package(tmp_path)
+    migration.merge(archive, task='seed-index')
+    vector = service._get_shared_vector_index()
+    record = next(iter(vector.iter_records()))
+    if mismatch == 'missing_projection':
+        vector.delete([record.id])
+    else:
+        vector.upsert([replace(record, id='extra-vector')])
+    upload = client.post('/api/v1/migration/uploads', headers=HEADERS,
+                         content_type='application/octet-stream', data=archive.read_bytes())
+    job = submit(client, 'preflight', artifact_id=upload.json['artifact_id'])
+    assert job['status'] == 'failed'
+    assert job['artifact_id'] == upload.json['artifact_id']
+    assert job.get('error_action') != 'replace_archive'
+    assert 'VectorProjectionMismatch:' in job['error']
+    assert '等待完成后重新预检' in job['error_hint']
+    assert '修复目标向量索引后重新预检' in job['error_hint']
+    assert job['maintenance'] is None

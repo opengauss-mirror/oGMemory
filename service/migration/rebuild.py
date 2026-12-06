@@ -18,7 +18,7 @@ from index.index_record_builder import (
     set_shared_projection,
 )
 from service.migration.maintenance import ResourceClosePending
-from service.migration.package import PackageError
+from service.migration.package import PackageError, VectorProjectionMismatch
 from service.migration.records import archive_uri, identity, node_object
 
 
@@ -363,8 +363,8 @@ def verify_vector_inventory(vector, inv, *, include_embedding=True):
     for node in inv.records('nodes'):
         expected += verify_node_projection(vector, node, include_embedding=include_embedding)
     if vector.count() != expected:
-        raise PackageError('index record count differs from canonical data; '
-                           'wait for indexing or repair the target index before importing')
+        raise VectorProjectionMismatch('index record count differs from canonical data; '
+                                       'wait for indexing or repair the target index before importing')
 
 
 def verify_node_projection(vector, node, *, include_embedding=True):
@@ -376,6 +376,6 @@ def verify_node_projection(vector, node, *, include_embedding=True):
                 or ('canonical_revision' in record.metadata and
                     str(actual.metadata.get('canonical_revision')) != str(record.metadata['canonical_revision']))
                 or any(actual.filters.get(key) != value for key, value in record.filters.items())):
-            raise PackageError('index record is not queryable or differs from canonical data; '
-                               'wait for indexing or repair the target index before importing')
+            raise VectorProjectionMismatch('index record is not queryable or differs from canonical data; '
+                                           'wait for indexing or repair the target index before importing')
     return len(records)
