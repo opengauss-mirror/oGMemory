@@ -106,6 +106,7 @@ def test_native_client_without_cache_settings_preserves_existing_consumers(tmp_p
     ("already exists: directory already exists: /local/not found", 409),
     ("failed to stat: stat /data/not found/account: input/output error", None),
     ("failed to stat: stat /data/not found/account: not a directory", None),
+    ("not a directory: /local/file: permission denied (archive)", None),
 ])
 def test_native_agfs_classifies_error_reason_without_searching_paths(message, status, monkeypatch):
     from types import SimpleNamespace

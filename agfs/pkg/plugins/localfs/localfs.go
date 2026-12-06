@@ -96,7 +96,7 @@ func (fs *LocalFS) Create(path string) error {
 
 	f, err := os.OpenFile(localPath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0666)
 	if os.IsExist(err) {
-		return fmt.Errorf("file already exists: %s", path)
+		return filesystem.NewAlreadyExistsError("file", path)
 	}
 	if err != nil {
 		return fmt.Errorf("failed to create file: %w", err)

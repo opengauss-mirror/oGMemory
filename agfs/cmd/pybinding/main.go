@@ -11,9 +11,11 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"github.com/c4pt0r/agfs/agfs-server/pkg/config"
 	"github.com/ogmemory/cache-runtime/pathlock"
+	"io/fs"
 	"path"
 	"regexp"
 	"sync"
@@ -50,7 +52,7 @@ var (
 	handleMap         = make(map[int64]filesystem.FileHandle)
 	handleMapMu       sync.RWMutex
 	handleIDGen       int64
-	errorBuffer       = make(map[int64]string)
+	errorBuffer       = make(map[int64]nativeErrorInfo)
 	errorBufferMu     sync.RWMutex
 	errorIDGen        int64
 )
@@ -83,27 +85,43 @@ func registerBuiltinPlugins() {
 	registerFunc("gptfs", func() plugin.ServicePlugin { return gptfs.NewGptfs() })
 }
 
+type nativeErrorInfo struct {
+	message string
+	status  C.int
+}
+
 func storeError(err error) int64 {
 	if err == nil {
 		return 0
 	}
+	info := nativeErrorInfo{message: err.Error(), status: nativeErrorStatus(err)}
 	errorBufferMu.Lock()
 	errorIDGen++
 	id := errorIDGen
-	errorBuffer[id] = err.Error()
+	errorBuffer[id] = info
 	errorBufferMu.Unlock()
 	return id
 }
 
-func getAndClearError(id int64) string {
-	if id == 0 {
-		return ""
-	}
+func takeError(id int64) nativeErrorInfo {
 	errorBufferMu.Lock()
-	msg := errorBuffer[id]
+	info := errorBuffer[id]
 	delete(errorBuffer, id)
 	errorBufferMu.Unlock()
-	return msg
+	return info
+}
+
+func nativeErrorStatus(err error) C.int {
+	switch {
+	case errors.Is(err, filesystem.ErrNotFound), errors.Is(err, fs.ErrNotExist):
+		return 404
+	case errors.Is(err, filesystem.ErrAlreadyExists), errors.Is(err, fs.ErrExist):
+		return 409
+	case errors.Is(err, filesystem.ErrPermissionDenied), errors.Is(err, fs.ErrPermission):
+		return 403
+	default:
+		return 0
+	}
 }
 
 func storeHandle(handle filesystem.FileHandle) int64 {
@@ -178,8 +196,16 @@ func AGFS_FreeClient(clientID int64) {
 
 //export AGFS_GetLastError
 func AGFS_GetLastError(errorID int64) *C.char {
-	msg := getAndClearError(errorID)
-	return C.CString(msg)
+	return AGFS_GetLastErrorWithStatus(errorID, nil)
+}
+
+//export AGFS_GetLastErrorWithStatus
+func AGFS_GetLastErrorWithStatus(errorID int64, status *C.int) *C.char {
+	info := takeError(errorID)
+	if status != nil {
+		*status = info.status
+	}
+	return C.CString(info.message)
 }
 
 //export AGFS_FreeString

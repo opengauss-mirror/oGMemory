@@ -80,7 +80,9 @@ def is_agfs_path_missing(exc):
 
     if isinstance(exc, FileNotFoundError):
         return True
-    if not isinstance(exc, AGFSClientError) or isinstance(exc, AGFSUnclassifiedError):
+    if isinstance(exc, AGFSUnclassifiedError):
+        return exc.path_missing
+    if not isinstance(exc, AGFSClientError):
         return False
     if isinstance(exc, AGFSHTTPError) and exc.status_code is not None:
         return exc.status_code == 404
@@ -222,7 +224,11 @@ def publish_staged_file(client, staged, target, payload=None):
 
 
 class AGFSUnclassifiedError(AGFSClientError):
-    """An AGFS error that must not be reclassified by inspecting its message."""
+    """An AGFS error without a confirmed status, with an optional read-side hint."""
+
+    def __init__(self, message, *, path_missing=False):
+        super().__init__(message)
+        self.path_missing = path_missing
 
 
 class NativeAGFSHTTPError(AGFSHTTPError):
@@ -280,6 +286,9 @@ class NativeAGFSClient:
             fn = getattr(self.lib, "AGFS_" + name)
             fn.argtypes = args
             fn.restype = result
+        if hasattr(self.lib, "AGFS_GetLastErrorWithStatus"):
+            self.lib.AGFS_GetLastErrorWithStatus.argtypes = [c.c_int64, c.POINTER(c.c_int)]
+            self.lib.AGFS_GetLastErrorWithStatus.restype = c.c_void_p
         if hasattr(self.lib, "AGFS_LsFresh"):
             self.lib.AGFS_LsFresh.argtypes = signatures["Ls"][0]
             self.lib.AGFS_LsFresh.restype = c.c_void_p
@@ -385,6 +394,13 @@ class NativeAGFSClient:
             self.lib.AGFS_FreeString(pointer)
 
     def _error(self, error_id):
+        get_error = getattr(self.lib, "AGFS_GetLastErrorWithStatus", None)
+        if get_error is not None:
+            status = c.c_int()
+            message = self._string(get_error(error_id, c.byref(status)))
+            if status.value in {403, 404, 409}:
+                raise NativeAGFSHTTPError(message, status_code=status.value)
+            raise AGFSUnclassifiedError(message)
         message = self._string(self.lib.AGFS_GetLastError(error_id))
         lower = message.lower()
         # Go's PathError includes the physical path before the actual OS error.
@@ -399,10 +415,10 @@ class NativeAGFSClient:
             for status, phrases in matches:
                 if any(header == phrase or header.endswith(" " + phrase) for phrase in phrases):
                     raise NativeAGFSHTTPError(message, status_code=status)
-        reason = lower.rsplit(": ", 1)[-1].strip()
-        if reason.startswith("permission denied (") and reason.endswith(")"):
-            raise NativeAGFSHTTPError(message, status_code=403)
         if header != "not a directory":
+            reason = lower.rsplit(": ", 1)[-1].strip()
+            if reason.startswith("permission denied (") and reason.endswith(")"):
+                raise NativeAGFSHTTPError(message, status_code=403)
             for status, phrases in matches:
                 if reason in phrases:
                     raise NativeAGFSHTTPError(message, status_code=status)

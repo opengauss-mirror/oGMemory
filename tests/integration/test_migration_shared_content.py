@@ -633,11 +633,14 @@ def test_shared_agfs_snapshot_retains_path_error_classification(tmp_path, monkey
         with storage(cfg) as adapter:
             adapter.files._mkdir(root + '/not found')
             adapter.files._write(root + '/not found/file', b'stored content')
+            adapter.files._write(root + '/file: permission denied (archive)', b'stored content')
 
         migration = InstanceMigration(services[0])
         with SourceSnapshot(migration.gate, 'path-errors', timeout=20).scope():
             with storage(cfg) as adapter:
                 assert adapter.files._ls(root + '/missing: permission denied (archive)') == []
+                with pytest.raises(AGFSUnclassifiedError, match='not a directory'):
+                    adapter.files._ls(root + '/file: permission denied (archive)')
                 with pytest.raises(AGFSUnclassifiedError, match='not a directory'):
                     adapter.files._ls(root + '/not found/file/child')
 
