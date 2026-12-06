@@ -9,7 +9,7 @@ from contextlib import contextmanager, nullcontext
 from itertools import groupby
 from typing import Protocol
 
-from core.agfs_layout import LEXICAL_OUTBOX_DIR
+from core.agfs_layout import LEXICAL_OUTBOX_DIR, SHARED_CONTENT_DIRECTORY
 from fs.sql_adapter.pool import sql_transaction_outcome
 from service.migration.package import PackageError
 from service.migration.records import (
@@ -171,7 +171,7 @@ class SQLStorage:
                 "skill_example_evidence",
                 "tool_result_artifacts", "spaces", "space_items", "space_jobs",
             }
-            for table in sorted(tables & unsupported):
+            for table in sorted((tables & unsupported) - getattr(self, 'supported_extra_tables', frozenset())):
                 cur.execute(f"SELECT 1 FROM {table} LIMIT 1")
                 if cur.fetchone():
                     raise PackageError(f"unsupported business data: {table}")
@@ -199,9 +199,12 @@ class SQLStorage:
             for record in self.records(kind):
                 yield kind, record
 
+    def _ordinary_node_rows(self):
+        return self._rows("context_nodes", NODE_FIELDS)
+
     def records(self, kind):
         if kind == "nodes":
-            for r in self._rows("context_nodes", NODE_FIELDS):
+            for r in self._ordinary_node_rows():
                 if runtime_node(r):
                     parts = identity(r['uri'])[1]
                     if (getattr(self, 'content_snapshot', False) and len(parts) == 3
@@ -234,11 +237,15 @@ class SQLStorage:
             raise PackageError(f"unsupported SQL dataset: {kind}")
         self._finish_read()
 
+    def node_transaction(self):
+        """Yield a batch-commit callback, or None for one atomic write."""
+        return sql_transaction_outcome(self.conn)
+
     def merge_nodes(self, records):
         """Apply planned changes under exclusive maintenance; preserve runtime metadata."""
         from psycopg2.extras import Json
 
-        with sql_transaction_outcome(self.conn) as commit:
+        with self.node_transaction() as commit_batch:
             columns = [key for key in NODE_FIELDS if key not in {'uri', 'account_id'}]
             for record in records:
                 with self.conn.cursor() as cur:
@@ -251,20 +258,21 @@ class SQLStorage:
                                 [*values, record['uri'], record['account_id']])
                     updated = cur.rowcount
                 if not updated:
-                    self._restore('nodes', [record], commit=commit)
-                    commit()
+                    self._restore('nodes', [record], commit_batch=commit_batch)
+                    if commit_batch is not None:
+                        commit_batch()
 
     def replace_relations(self, records):
         # The merge plan is the union of existing and imported edges. Existing
         # physical rows also own projections and must survive the mirror update.
         with sql_transaction_outcome(self.conn) as commit:
-            self._restore("relations", records, commit=commit, preserve_existing_edges=True)
+            self._restore("relations", records, commit_batch=commit, preserve_existing_edges=True)
 
     def restore(self, kind, records, *, preserve_existing_edges=False):
         with sql_transaction_outcome(self.conn) as commit:
-            self._restore(kind, records, commit=commit, preserve_existing_edges=preserve_existing_edges)
+            self._restore(kind, records, commit_batch=commit, preserve_existing_edges=preserve_existing_edges)
 
-    def _restore(self, kind, records, *, commit, preserve_existing_edges=False):
+    def _restore(self, kind, records, *, commit_batch, preserve_existing_edges=False):
         from psycopg2.extras import Json
 
         columns = {"nodes": NODE_FIELDS, "archives": ARCHIVE_FIELDS, "relations": EDGE_FIELDS}[kind]
@@ -302,8 +310,8 @@ class SQLStorage:
                     else:
                         cur.execute(f"{insert} VALUES ({parameters})", values)
                     n += 1
-                    if n % 256 == 0:
-                        commit()
+                    if commit_batch is not None and n % 256 == 0:
+                        commit_batch()
                 if kind == "relations":
                     # The final insert may have committed and reset the tenant setting.
                     account = identity(source)[0]
@@ -389,13 +397,13 @@ class AGFSStorage:
                 entry_directory(entry)
             return entries
         except Exception as exc:
-            from fs.agfs_adapter.agfs_context_fs import _is_not_found_error
+            from fs.agfs_adapter.client import is_agfs_path_missing
 
-            if _is_not_found_error(exc):
+            if is_agfs_path_missing(exc):
                 return []
             raise
 
-    def _walk(self, path, *, include_runtime=False):
+    def _walk(self, path, *, include_runtime=False, catalog_managed=False):
         entries = self._ls(path)
         lock_named_nodes = set()
         if getattr(self, 'content_snapshot', False) and not include_runtime:
@@ -446,7 +454,8 @@ class AGFSStorage:
                         yield from self._walk(path + "/" + name, include_runtime=True)
                     continue
                 parts = relative.split("/")
-                if len(parts) == 2 and name in self.RUNTIME_DIRS:
+                if len(parts) == 2 and (name in self.RUNTIME_DIRS or
+                                        (catalog_managed and name == SHARED_CONTENT_DIRECTORY)):
                     continue
                 if len(parts) == 4 and parts[1] == "sessions" and name == "stage_results":
                     if include_runtime:
@@ -458,7 +467,8 @@ class AGFSStorage:
                     continue
                 if name.startswith(".") and name not in lock_named_nodes:
                     raise PackageError("unrecognized AGFS state directory")
-                yield from self._walk(path + "/" + name, include_runtime=include_runtime)
+                yield from self._walk(path + "/" + name, include_runtime=include_runtime,
+                                      catalog_managed=catalog_managed)
 
     def _is_coordination_directory(self, path, names):
         from fs.agfs_adapter.agfs_context_fs import (
@@ -559,9 +569,12 @@ class AGFSStorage:
         # A nonexistent source prefix is a configuration error, not an empty export.
         if not empty:
             self._call('ls', self.prefix or '/')
+        self.check_account_data(empty=empty)
+
+    def check_account_data(self, *, empty=False, catalog_managed=False):
         self._check_skill_data()
         # Consume the scan before publishing a package or writing a target.
-        for _ in self._walk(self.prefix + "/accounts", include_runtime=empty):
+        for _ in self._walk(self.prefix + "/accounts", include_runtime=empty, catalog_managed=catalog_managed):
             if empty:
                 raise PackageError("target storage is not empty")
 
@@ -654,9 +667,9 @@ class AGFSStorage:
                 self.client.ls(current)  # Mount roots already exist and cannot be mkdir'ed.
                 continue
             except Exception as exc:
-                from fs.agfs_adapter.agfs_context_fs import _is_not_found_error
+                from fs.agfs_adapter.client import is_agfs_path_missing
 
-                if not _is_not_found_error(exc):
+                if not is_agfs_path_missing(exc):
                     raise
             with self._write_scope():
                 self.client.mkdir(current)
@@ -716,7 +729,8 @@ class AGFSStorage:
 @contextmanager
 def storage(cfg, *, agfs_write_scope=None):
     if getattr(cfg, 'shared_spaces_enabled', False):
-        raise PackageError('shared-space migration is not supported')
+        from service.migration.shared_storage import SharedStorage
+        adapter = SharedStorage(cfg, agfs_write_scope=agfs_write_scope)
     elif cfg.storage_backend == "sql":
         adapter = SQLStorage(cfg)
     elif cfg.storage_backend == "agfs":

@@ -2,6 +2,7 @@ package memfs
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"io"
 	"path/filepath"
@@ -132,7 +133,7 @@ func (mfs *MemoryFS) Create(path string) error {
 	}
 
 	if _, exists := parent.Children[name]; exists {
-		return fmt.Errorf("file already exists: %s", path)
+		return filesystem.NewAlreadyExistsError("file", path)
 	}
 
 	parent.Children[name] = &Node{
@@ -158,7 +159,7 @@ func (mfs *MemoryFS) Mkdir(path string, perm uint32) error {
 	}
 
 	if _, exists := parent.Children[name]; exists {
-		return fmt.Errorf("directory already exists: %s", path)
+		return filesystem.NewAlreadyExistsError("directory", path)
 	}
 
 	parent.Children[name] = &Node{
@@ -258,12 +259,12 @@ func (mfs *MemoryFS) Write(path string, data []byte, offset int64, flags filesys
 
 	// Handle exclusive flag
 	if exists && flags&filesystem.WriteFlagExclusive != 0 {
-		return 0, fmt.Errorf("file already exists: %s", path)
+		return 0, filesystem.NewAlreadyExistsError("file", path)
 	}
 
 	if !exists {
 		if flags&filesystem.WriteFlagCreate == 0 {
-			return 0, fmt.Errorf("file not found: %s", path)
+			return 0, fmt.Errorf("file %w: %s", filesystem.ErrNotFound, path)
 		}
 		// Create the file
 		node = &Node{
@@ -397,7 +398,7 @@ func (mfs *MemoryFS) Rename(oldPath, newPath string) error {
 	}
 
 	if target, exists := newParent.Children[newName]; exists && (node.IsDir || target.IsDir) {
-		return fmt.Errorf("file already exists: %s", newPath)
+		return filesystem.NewAlreadyExistsError("file", newPath)
 	}
 
 	// Move the node
@@ -727,18 +728,24 @@ func (mfs *MemoryFS) OpenHandle(path string, flags filesystem.OpenFlag, mode uin
 
 	// Check if file exists
 	node, err := mfs.getNode(path)
-	fileExists := err == nil && node != nil
+	if err != nil && !errors.Is(err, filesystem.ErrNotFound) {
+		return nil, err
+	}
+	fileExists := node != nil
 
 	// Handle O_EXCL: fail if file exists
 	if flags&filesystem.O_EXCL != 0 && fileExists {
-		return nil, fmt.Errorf("file already exists: %s", path)
+		return nil, filesystem.NewAlreadyExistsError("file", path)
 	}
 
 	// Handle O_CREATE: create file if it doesn't exist
 	if flags&filesystem.O_CREATE != 0 && !fileExists {
 		parent, name, err := mfs.getParentNode(path)
 		if err != nil {
-			return nil, fmt.Errorf("parent directory not found: %s", path)
+			if errors.Is(err, filesystem.ErrNotFound) {
+				return nil, fmt.Errorf("parent directory %w: %s", filesystem.ErrNotFound, path)
+			}
+			return nil, err
 		}
 		node = &Node{
 			Name:     name,
@@ -750,7 +757,7 @@ func (mfs *MemoryFS) OpenHandle(path string, flags filesystem.OpenFlag, mode uin
 		}
 		parent.Children[name] = node
 	} else if !fileExists {
-		return nil, fmt.Errorf("file not found: %s", path)
+		return nil, fmt.Errorf("file %w: %s", filesystem.ErrNotFound, path)
 	}
 
 	if node.IsDir {

@@ -19,6 +19,12 @@ from .pathlock_request import encode_bounded_request
 DEFAULT_WRITE_CHUNK_SIZE = 1024 * 1024
 
 _AGFS_READ_METHODS = frozenset({'ls', 'read', 'stat'})
+_LEGACY_PATH_ERROR_OPERATIONS = frozenset({
+    "access", "chmod", "create", "getnode", "getstream", "grep", "link", "lstat",
+    "mkdir", "open", "openhandle", "openstream", "openwrite", "read", "readdir",
+    "readdirent", "readlink", "remove", "removeall", "rename", "stat", "symlink",
+    "touch", "unlink", "write",
+})
 # Third-party SDK classes have no project-owned migration declarations.
 AGFS_SDK_MIGRATION_READ_METHODS = {AGFSClient: _AGFS_READ_METHODS | {'cat'}}
 
@@ -61,6 +67,62 @@ def write_recovery_file(client, path, data, *, write_scope=nullcontext):
     finally:
         if response is not None:
             response.close()
+
+
+def is_not_found_error(exc):
+    message = str(exc).lower()
+    return any(marker in message for marker in ("no such file", "no such directory", "not found"))
+
+
+def _agfs_http_response(exc):
+    from requests.exceptions import HTTPError
+
+    error = (exc.__cause__ or exc.__context__) if isinstance(exc, AGFSClientError) else exc
+    return error.response if isinstance(error, HTTPError) else None
+
+
+def is_agfs_path_missing(exc):
+    """Give the transport's status precedence over legacy SDK error strings."""
+
+    if isinstance(exc, FileNotFoundError):
+        return True
+    if isinstance(exc, AGFSUnclassifiedError):
+        return exc.path_missing
+    if not isinstance(exc, AGFSClientError):
+        return False
+    if isinstance(exc, AGFSHTTPError) and exc.status_code is not None:
+        return exc.status_code == 404
+    response = _agfs_http_response(exc)
+    if response is not None:
+        return not response.history and response.status_code == 404
+    return is_not_found_error(exc)
+
+
+def ensure_agfs_directory(client, path, *, existing_root, stat=None):
+    """Create parents below a known root, optionally probing each path before writing."""
+    if path.rstrip("/") == existing_root:
+        return
+    depth = len(existing_root.strip("/").split("/")) if existing_root else 0
+    current = ""
+    for index, part in enumerate(part for part in path.split("/") if part):
+        current += "/" + part
+        if index < depth:
+            continue
+        if stat is not None:
+            try:
+                info = stat(current)
+            except (AGFSClientError, FileNotFoundError) as exc:
+                if not is_agfs_path_missing(exc):
+                    raise
+            else:
+                if info.get("isDir") is not True:
+                    raise NotADirectoryError(current)
+                continue
+        try:
+            client.mkdir(current)
+        except AGFSClientError as exc:
+            if stat is not None or "exists" not in str(exc).lower():
+                raise
 
 
 def enable_registration_fence(client):
@@ -167,20 +229,25 @@ def publish_staged_file(client, staged, target, payload=None):
             pass  # Publication succeeded; the unlisted staging file is safe to leave.
 
 
+class AGFSUnclassifiedError(AGFSClientError):
+    """An AGFS error without a confirmed status, with an optional read-side hint."""
+
+    def __init__(self, message, *, path_missing=False):
+        super().__init__(message)
+        self.path_missing = path_missing
+
+
 class NativeAGFSHTTPError(AGFSHTTPError):
     """A completed filesystem rejection from the synchronous native client."""
 
 
 def rejection_status(exc):
     """Return a confirmed filesystem rejection status for one AGFS request."""
-    from requests.exceptions import HTTPError
-
     if isinstance(exc, NativeAGFSHTTPError):
         return exc.status_code
-    cause = exc.__context__ if isinstance(exc, AGFSClientError) else exc
-    if isinstance(cause, HTTPError) and cause.response is not None and not cause.response.history:
-        if cause.response.status_code in {403, 404, 409}:
-            return cause.response.status_code
+    response = _agfs_http_response(exc)
+    if response is not None and not response.history and response.status_code in {403, 404, 409}:
+        return response.status_code
     return None
 
 
@@ -225,6 +292,9 @@ class NativeAGFSClient:
             fn = getattr(self.lib, "AGFS_" + name)
             fn.argtypes = args
             fn.restype = result
+        if hasattr(self.lib, "AGFS_GetLastErrorWithStatus"):
+            self.lib.AGFS_GetLastErrorWithStatus.argtypes = [c.c_int64, c.POINTER(c.c_int)]
+            self.lib.AGFS_GetLastErrorWithStatus.restype = c.c_void_p
         if hasattr(self.lib, "AGFS_LsFresh"):
             self.lib.AGFS_LsFresh.argtypes = signatures["Ls"][0]
             self.lib.AGFS_LsFresh.restype = c.c_void_p
@@ -307,7 +377,10 @@ class NativeAGFSClient:
             return
         import fcntl
 
-        fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
+        except OSError as exc:
+            raise AGFSUnclassifiedError(f"cannot open AGFS volume lock: {exc}") from exc
         try:
             fcntl.flock(fd, fcntl.LOCK_SH if shared else fcntl.LOCK_EX)
             yield
@@ -327,15 +400,41 @@ class NativeAGFSClient:
             self.lib.AGFS_FreeString(pointer)
 
     def _error(self, error_id):
+        get_error = getattr(self.lib, "AGFS_GetLastErrorWithStatus", None)
+        if get_error is not None:
+            status = c.c_int()
+            message = self._string(get_error(error_id, c.byref(status)))
+            if status.value in {403, 404, 409}:
+                raise NativeAGFSHTTPError(message, status_code=status.value)
+            raise AGFSUnclassifiedError(message)
         message = self._string(self.lib.AGFS_GetLastError(error_id))
         lower = message.lower()
-        if "not found" in lower or "no such file" in lower:
-            raise NativeAGFSHTTPError(message, status_code=404)
-        if "already exists" in lower or "file exists" in lower:
-            raise NativeAGFSHTTPError(message, status_code=409)
-        if "permission denied" in lower or "access denied" in lower:
-            raise NativeAGFSHTTPError(message, status_code=403)
-        raise AGFSClientError(message)
+        # Go's PathError includes the physical path before the actual OS error.
+        matches = (
+            (404, ("not found", "no such file", "no such file or directory", "no such directory")),
+            (409, ("already exists", "file exists")),
+            (403, ("permission denied", "access denied")),
+        )
+        header = lower.split(": ", 1)[0]
+        # Some Go errors name their category first and put an arbitrary path last.
+        if "/" not in header:
+            for status, phrases in matches:
+                if any(header == phrase or header.endswith(" " + phrase) for phrase in phrases):
+                    raise NativeAGFSHTTPError(message, status_code=status)
+        # Only Go's operation/path formats put the reason after the path.
+        detail = lower.partition(": ")[2] if header.startswith("failed to ") else lower
+        operation, _, path = detail.partition(" ")
+        # AGFS errors use "op: path: reason" and keep the caller's relative
+        # path. Go system errors use "op /physical/path: errno".
+        path_format = operation.endswith(":") or path.startswith(("/", "\\")) or path[1:3] in {":/", ":\\"}
+        if operation.removesuffix(":") in _LEGACY_PATH_ERROR_OPERATIONS and path_format and ": " in path:
+            reason = detail.rsplit(": ", 1)[-1].strip()
+            if reason.startswith("permission denied (") and reason.endswith(")"):
+                raise NativeAGFSHTTPError(message, status_code=403)
+            for status, phrases in matches:
+                if reason in phrases:
+                    raise NativeAGFSHTTPError(message, status_code=status)
+        raise AGFSUnclassifiedError(message)
 
     def _json(self, method, *args):
         value = json.loads(

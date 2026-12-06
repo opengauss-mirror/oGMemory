@@ -14,6 +14,7 @@ from urllib.parse import unquote, urlsplit
 
 from cli import __version__
 from service.migration.assets import Assets
+from service.migration.confirmation import PreflightConfirmation
 from service.migration.description import (
     compatibility,
     describe,
@@ -75,6 +76,9 @@ class Inventory:
 
     def add(self, kind, r):
         validate_record(kind, r)
+        shared = kind == "space_nodes"
+        if shared:
+            kind = "nodes"
         r = {
             "nodes": normalize_node,
             "archives": normalize_archive,
@@ -91,7 +95,7 @@ class Inventory:
             if kind == "relations" and old == body:
                 return
             raise PackageError(f"duplicate {kind} identity") from exc
-        if kind in {"nodes", "archives"}:
+        if kind in {"nodes", "archives"} and not shared:
             from fs.agfs_adapter.agfs_context_fs import uri_to_path
 
             uri = r["uri"] if kind == "nodes" else archive_uri(r)
@@ -116,8 +120,25 @@ class Inventory:
         elif kind == "nodes":
             self._references(r["metadata"], key, r["account_id"])
 
+    def remove_shared_nodes(self):
+        predicate = "kind='nodes' AND json_extract(body,'$.owner_space') LIKE 'space:%'"
+        self.db.execute('DELETE FROM refs WHERE source IN (SELECT key FROM records WHERE ' + predicate + ')')
+        self.db.execute('DELETE FROM records WHERE ' + predicate)
+
     def storage_paths(self):
         yield from self.db.execute("SELECT path,kind,key FROM locations")
+
+    def find(self, kind, key):
+        row = self.db.execute(
+            "SELECT body FROM records WHERE kind=? AND key=?", (kind, key)
+        ).fetchone()
+        return json.loads(row[0]) if row else None
+
+    def find_node(self, uri):
+        return self.find("nodes", record_key("nodes", {"uri": uri}))
+
+    def has_records(self):
+        return self.db.execute("SELECT 1 FROM records LIMIT 1").fetchone() is not None
 
     def storage_identity(self, path):
         return self.db.execute("SELECT kind,key FROM locations WHERE path=?", (path,)).fetchone()
@@ -199,12 +220,14 @@ class Inventory:
 
 
 @contextmanager
-def inventory(path, reader, *, validate_references=True):
+def inventory(path, reader, *, validate_references=True, shared_records=()):
     inv = Inventory(path)
     try:
         for kind in DATASETS:
             for r in reader(kind):
                 inv.add(kind, r)
+        for node in shared_records:
+            inv.add('space_nodes', node)
         if validate_references:
             inv.finish()
         yield inv
@@ -216,7 +239,8 @@ def target_inventory(path, adapter, assets):
     def read(kind):
         for record in adapter.records(kind):
             yield assets.capture(record, copy_bytes=False) if kind == 'nodes' else record
-    return inventory(path, read)
+    shared = (assets.capture(row, copy_bytes=False) for row in adapter.records("space_nodes")) if hasattr(adapter, "restore_space_catalog") else ()
+    return inventory(path, read, shared_records=shared)
 
 
 class MigrationService:
@@ -233,6 +257,7 @@ class MigrationService:
         progress(phase="validating")
         with tempfile.TemporaryDirectory(dir=destination.parent, prefix=export_staging_prefix(destination)) as tmp, ExitStack() as lifetime:
             assets = Assets(self.asset_root, tmp)
+            spaces = shared_description = None
             with self.snapshot_scope() as check_snapshot, self.adapter_factory(self.cfg) as adapter:
                 adapter.content_snapshot = callable(check_snapshot)
                 progress(phase="snapshotting", completed=0)
@@ -249,6 +274,27 @@ class MigrationService:
                     if time.monotonic() >= next_report:
                         progress(phase="snapshotting", completed=completed)
                         next_report = time.monotonic() + 1
+                if getattr(self.cfg, 'shared_spaces_enabled', False):
+                    from service.migration.space_catalog import SpaceCatalog
+                    from service.migration.space_inventory import SpaceInventory
+                    catalog = SpaceCatalog(adapter)
+                    shared_description = catalog.description()
+                    def catalog_rows():
+                        for row in catalog.records():
+                            if callable(check_snapshot):
+                                check_snapshot()
+                            yield row
+                    def shared_nodes():
+                        for row in adapter.records('space_nodes'):
+                            if callable(check_snapshot):
+                                check_snapshot()
+                            yield assets.capture(row)
+                    spaces = SpaceInventory(Path(tmp) / 'spaces.sqlite', catalog_rows(), shared_nodes())
+                    lifetime.callback(spaces.close)
+            if spaces is not None:
+                for node in spaces.records('space_nodes'):
+                    inv.add('space_nodes', node)
+                spaces.validate_dependencies(inv)
             # All records and attachment bytes are fixed. Release the source write
             # barrier before compression; later source changes are not included.
             inv.finish()
@@ -258,11 +304,15 @@ class MigrationService:
             progress(phase="exporting", counts=counts, completed=sum(v["count"] for v in counts.values()))
             staged = Path(tmp) / "package.tar.gz"
             datasets = {kind: inv.records(kind) for kind in DATASETS}
+            if spaces is not None:
+                datasets['nodes'] = (row for row in inv.records('nodes') if not row['owner_space'].startswith('space:'))
+                datasets.update({kind: spaces.records(kind) for kind in ('spaces', 'space_nodes')})
             write_package(
                 staged,
                 datasets,
                 source_backend=source_backend,
                 source_version="ogmem/" + __version__,
+                shared_spaces=shared_description,
                 source_environment=environment,
                 blobs=assets.files.values(),
             )
@@ -280,6 +330,7 @@ class MigrationService:
                     "source_backend": source_backend,
                     "archive_bytes": destination.stat().st_size,
                     "archive_sha256": digest,
+                    **({"shared_spaces": {"spaces": spaces.count(), "action": "exported"}} if spaces else {}),
                 }
             except BaseException:
                 destination.unlink(missing_ok=True)
@@ -291,7 +342,13 @@ class MigrationService:
         with open_package(source) as package:
             if expected_sha256 is not None and package.archive_sha256 != expected_sha256:
                 raise PackageError("uploaded package differs from preflight")
-            with inventory(package.root / "incoming.sqlite", package.records) as inv:
+            scope = inventory(package.root / "incoming.sqlite", package.records)
+            if "shared_spaces" in package.manifest:
+                if not online:
+                    raise PackageError("shared-space packages require online migration")
+                from service.migration.space_scope import incoming_scope
+                scope = incoming_scope(package)
+            with scope as inv:
                 if online:
                     validate_migration_scope(package.manifest, self.cfg)
                 assets = Assets(self.asset_root, package.root)
@@ -330,6 +387,7 @@ class MigrationService:
                 if not vector_free:
                     validate_vector_target(vector, include_embedding=False)
                 with target_inventory(package.root / 'target.sqlite', adapter, assets) as existing:
+                    selection = self._select_spaces(package, incoming, adapter, existing, vector)
                     assets.validate(package, incoming, check_declared=False)
                     adapter.validate_restore(incoming, existing)
                     if not vector_free:
@@ -337,7 +395,8 @@ class MigrationService:
                         verify_vector_inventory(vector, existing, include_embedding=False)
                     counts = preview_counts(incoming, existing, applied)
             return {'archive_sha256': package.archive_sha256, 'data': incoming.summary(), 'counts': counts,
-                    'compatibility': compatibility(package.manifest.get('source_environment'), target)}
+                    'compatibility': compatibility(package.manifest.get('source_environment'), target),
+                    **({'shared_spaces': selection} if selection else {})}
 
     @contextmanager
     def _indexes(self):
@@ -356,14 +415,25 @@ class MigrationService:
         finally:
             obj.close()
 
-    def merge(self, source, *, task, recovery_factory, llm, progress=lambda **kw: None,
-              expected_sha256=None, timeout=30):
+    def _select_spaces(self, package, incoming, adapter, existing, vector):
+        spaces = getattr(incoming, 'spaces', None)
+        if spaces is None:
+            return None
+        from service.migration.space_scope import discard_shared
+        from service.migration.space_selection import select_spaces
+        selection = select_spaces(package.manifest, spaces, self.cfg, adapter, existing, vector)
+        if selection['action'] != 'import':
+            discard_shared(incoming)
+        return selection
+
+    def merge(self, source, *, task, recovery_factory, llm, progress=lambda **kw: None, confirmation=None,
+              timeout=30):
         """Merge into a backed-up, exclusively admitted target instance.
 
         The instance controller supplies bound backup adapters and lifecycle
         callbacks.
         """
-        from service.migration.merge import MergePlan, PolicyConflictResolver, lookup
+        from service.migration.merge import MergePlan, PolicyConflictResolver
         from service.migration.rebuild import (
             records_for_node,
             validate_lexical_records,
@@ -372,8 +442,9 @@ class MigrationService:
             validate_vector_target,
         )
 
+        confirmation = confirmation if confirmation is not None else PreflightConfirmation()
         with (
-            self._validated_input(source, expected_sha256=expected_sha256) as (package, incoming, assets),
+            self._validated_input(source, expected_sha256=confirmation.expected_sha256) as (package, incoming, assets),
             ExitStack() as lifetime,
         ):
             request_identity = package_identity(package.manifest)
@@ -381,7 +452,7 @@ class MigrationService:
             if recovery.request_identity != request_identity:
                 raise PackageError('recovery task must be bound to the validated package')
             plan = adapter = indexes = None
-            target = None
+            target = selection = None
             refresh = recovery.refresh
 
             def release_and_refresh():
@@ -392,7 +463,7 @@ class MigrationService:
             recovery.refresh = release_and_refresh
 
             def prepare():
-                nonlocal adapter, indexes, target, plan
+                nonlocal adapter, indexes, target, plan, selection
                 progress(phase='planning')
                 adapter = lifetime.enter_context(self.adapter_factory(self.cfg))
                 adapter.check()
@@ -404,6 +475,10 @@ class MigrationService:
 
 
                 target = lifetime.enter_context(target_inventory(package.root / 'target.sqlite', adapter, assets))
+                selection = self._select_spaces(package, incoming, adapter, target, indexes.vector)
+                if selection:
+                    from service.migration.space_selection import confirm_selection
+                    confirm_selection(selection, confirmation.shared_selection)
                 assets.validate(package, incoming, check_declared=False)
                 adapter.validate_restore(incoming, target)
                 indexes.validate_existing()
@@ -422,6 +497,8 @@ class MigrationService:
                 with recovery.gate.receipt_lookup() as applied:
                     plan = MergePlan(package.root / 'merged.sqlite', target, incoming, resolver, applied=applied)
                 lifetime.callback(plan.close)
+                if getattr(self.cfg, 'shared_spaces_enabled', False):
+                    plan.bind_shared_source_epochs(target, preserve=bool(selection and selection['action'] == 'import'))
                 adapter.validate_restore(plan.inventory, physically_checked_inventories=(target, incoming))
                 validate_relation_endpoints(self.cfg, plan.inventory)
                 validate_lexical_records(self.cfg, plan.inventory)
@@ -430,25 +507,32 @@ class MigrationService:
                 # Resolve attachments before entering the backend mutation scope;
                 # preparation failures must not become unknown remote writes.
                 adapter.merge_nodes(plan.prepared_nodes(lambda record: assets.restore(package, record)))
+                if selection and selection['action'] == 'import':
+                    adapter.restore_space_catalog(incoming.spaces)
                 adapter.restore('archives', plan.changes('archives'))
                 adapter.replace_relations(plan.affected_relations())
                 # Delete only obsolete levels of changed nodes. Unchanged vectors
                 # retain their actual values; newly imported vectors use target models.
                 for record in plan.changes('nodes'):
-                    old = lookup(target, 'nodes', record_key('nodes', record))
+                    old = target.find_node(record['uri'])
                     if old and indexes.vector is not None:
                         new_ids = {item.id for item in records_for_node(record)}
                         obsolete = [item.id for item in records_for_node(old) if item.id not in new_ids]
                         if obsolete:
                             indexes.vector.delete(obsolete)
                 count = indexes.rebuild(plan.inventory, progress, changed=lambda: plan.changes('nodes'))
-                return {'data': plan.inventory.summary(), 'changes': plan.counts, 'index_records': count}
+                if selection and selection['action'] == 'import':
+                    adapter.publish_space_projections(incoming.spaces.records('space_nodes'), indexes.vector)
+                return {'data': plan.inventory.summary(), 'changes': plan.counts, 'index_records': count,
+                        **({'shared_spaces': selection} if selection else {})}
 
             def verify():
                 with target_inventory(package.root / 'verified.sqlite', adapter, assets) as actual:
                     if actual.summary() != plan.inventory.summary():
                         raise PackageError('merged data differs from the validated plan')
                 indexes.verify(plan.inventory)
+                if selection and selection["action"] == "import":
+                    adapter.verify_space_catalog(incoming.spaces)
 
             return recovery.run(task, apply, verify, prepare=prepare, timeout=timeout,
                                 receipts=lambda: plan.receipts(), progress=progress)

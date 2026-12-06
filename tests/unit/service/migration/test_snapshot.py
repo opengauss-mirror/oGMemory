@@ -65,6 +65,66 @@ def test_snapshot_checks_deadline_inside_agfs_scan(tmp_path, monkeypatch):
     assert client.timeout == 10
 
 
+def test_snapshot_preserves_legacy_missing_hint_without_confirming_a_rejection(tmp_path, monkeypatch):
+    from time import monotonic
+    from types import SimpleNamespace
+    from unittest.mock import MagicMock, Mock
+
+    from pyagfs.exceptions import AGFSClientError
+
+    from fs.agfs_adapter.client import AGFSUnclassifiedError, is_agfs_path_missing, rejection_status
+    from service.migration import agfs_snapshot
+    from service.migration.storage import AGFSStorage
+
+    child = MagicMock()
+    child.recv.side_effect = [('ls', ('/local/accounts',), {}), EOFError()]
+    client = SimpleNamespace(ls=Mock(side_effect=AGFSClientError('legacy path not found')))
+    monkeypatch.setattr(agfs_snapshot, 'create_agfs_client', lambda *args, **kwargs: client)
+    monkeypatch.setattr(agfs_snapshot, 'multiprocessing', SimpleNamespace(parent_process=lambda: Mock()))
+    monkeypatch.setattr(agfs_snapshot, 'threading', SimpleNamespace(Thread=Mock()))
+    reply = tmp_path / 'reply'
+    agfs_snapshot._read_snapshot(child, None, monotonic() + 2, reply, tmp_path / 'reader.lock')
+
+    reader = agfs_snapshot.AGFSSnapshotReader.__new__(agfs_snapshot.AGFSSnapshotReader)
+    reader._connection, reader._result = Mock(), reply
+    with pytest.raises(AGFSUnclassifiedError) as error:
+        reader.call('ls', '/local/accounts')
+    assert is_agfs_path_missing(error.value)
+    assert rejection_status(error.value) is None
+    assert not AGFSStorage._missing(error.value)
+    assert AGFSStorage(SimpleNamespace(agfs_mount_prefix='/local'), reader)._ls('/local/accounts') == []
+
+
+def test_agfs_http_snapshot_does_not_treat_server_error_as_missing(tmp_path):
+    from contextlib import closing
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    from threading import Thread
+
+    from fs.agfs_adapter.client import AGFSUnclassifiedError
+    from providers.unified_config import OgMemConfig
+    from service.migration.storage import AGFSStorage
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            self.send_response(500)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(b'{"error": "upstream object not found"}')
+
+    with ThreadingHTTPServer(('127.0.0.1', 0), Handler) as server:
+        worker = Thread(target=server.serve_forever, daemon=True)
+        worker.start()
+        try:
+            cfg = OgMemConfig(agfs_transport='http', agfs_base_url=f'http://127.0.0.1:{server.server_port}')
+            gate = MaintenanceStore(tmp_path / 'gate.db', 'instance')
+            with SourceSnapshot(gate, 'http-500', timeout=15).scope(), closing(AGFSStorage(cfg)) as adapter:
+                with pytest.raises(AGFSUnclassifiedError, match='upstream object not found'):
+                    adapter._ls('/local/accounts')
+        finally:
+            server.shutdown()
+            worker.join()
+
+
 def test_attachment_hash_checks_each_chunk(tmp_path, monkeypatch):
     from core.errors import OperationDeadlineExceededError
     from service.migration.assets import _file_digest

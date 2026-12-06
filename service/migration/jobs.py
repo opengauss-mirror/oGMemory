@@ -6,6 +6,7 @@ import threading
 import time
 import uuid
 
+from service.migration.confirmation import PreflightConfirmation
 from service.migration.durability import sync_directory_and_parent
 from service.migration.executor import job_binding, target_job_result
 from service.migration.maintenance import MaintenanceError
@@ -69,19 +70,19 @@ class InstanceJobs:
             raise
         return {'artifact_id': identity, 'size': size}
 
-    def _existing(self, identity, kind, artifact, recover_task, expected_sha256):
+    def _existing(self, identity, kind, artifact, recover_task, confirmation):
         try:
             previous = self.get(identity)
         except FileNotFoundError:
             return None
         if (previous['kind'], previous.get('artifact_id'), previous.get('recover_task')) != (kind, artifact, recover_task):
             raise PackageError('request identity is already bound to another operation')
-        if expected_sha256 is not None and previous.get('expected_sha256') not in (None, expected_sha256):
-            raise PackageError('request identity is already bound to another preflight digest')
+        confirmation.check_replay(PreflightConfirmation.from_job(previous))
         return previous
 
-    def submit(self, kind, *, identity, artifact=None, recover_task=None, expected_sha256=None,
-               preflight_created_at=None, archive_name=None, authorize=lambda: None):
+    def submit(self, kind, *, identity, artifact=None, recover_task=None, confirmation=None, archive_name=None,
+               authorize=lambda: None, **preflight_fields):
+        confirmation = PreflightConfirmation.resolve(confirmation, preflight_fields)
         identity = str(uuid.UUID(identity))
         if kind not in {'export', 'preflight', 'import', 'recover'}:
             raise PackageError('unknown migration operation')
@@ -93,7 +94,7 @@ class InstanceJobs:
                 raise PackageError('only an import task can be recovered')
             recover_task = original['id']
             artifact = original['artifact_id']
-        previous = self._existing(identity, kind, artifact, recover_task, expected_sha256)
+        previous = self._existing(identity, kind, artifact, recover_task, confirmation)
         if previous:
             if previous['status'] == 'running':
                 return self.get_after_recovery(identity)
@@ -104,14 +105,14 @@ class InstanceJobs:
         except OSError as exc:
             raise MaintenanceError('another migration task is running') from exc
         job = dict(id=identity, kind=kind, artifact_id=artifact, recover_task=recover_task,
-                   expected_sha256=expected_sha256, status='running', phase='queued', created_at=time.time())
+                   **confirmation.fields(), status='running', phase='queued', created_at=time.time())
         try:
-            previous = self._existing(identity, kind, artifact, recover_task, expected_sha256)
+            previous = self._existing(identity, kind, artifact, recover_task, confirmation)
             if previous:
                 lease.__exit__(None, None, None)
                 return previous
-            if kind == 'import' and preflight_created_at is not None:
-                if preflight_created_at < self.gate.latest_successful_import_at():
+            if kind == 'import' and confirmation.preflight_created_at is not None:
+                if confirmation.preflight_created_at < self.gate.latest_successful_import_at():
                     raise MaintenanceError('目标已完成新的导入，原预检已过期，请重新预检迁移包。')
             if archive_name and kind in {'preflight', 'import'}:
                 job['archive_name'] = archive_name
@@ -159,7 +160,7 @@ class InstanceJobs:
                 result = {**self.migration.preview(source), 'artifact_id': job['artifact_id']}
             elif kind == 'import':
                 result = self.migration.merge(source, task=task, progress=progress,
-                                              expected_sha256=job.get("expected_sha256"))
+                                              confirmation=PreflightConfirmation.from_job(job))
             else:
                 result = self.migration.recover(task=job['recover_task'], progress=progress)
             if kind in {'import', 'recover'}:

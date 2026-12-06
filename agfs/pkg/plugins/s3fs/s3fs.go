@@ -83,7 +83,7 @@ func (fs *S3FS) Create(path string) error {
 		return fmt.Errorf("failed to check if file exists: %w", err)
 	}
 	if exists {
-		return fmt.Errorf("file already exists: %s", path)
+		return filesystem.NewAlreadyExistsError("file", path)
 	}
 
 	// Check if parent directory exists
@@ -121,7 +121,7 @@ func (fs *S3FS) Mkdir(path string, perm uint32) error {
 		return fmt.Errorf("failed to check if directory exists: %w", err)
 	}
 	if exists {
-		return fmt.Errorf("directory already exists: %s", path)
+		return filesystem.NewAlreadyExistsError("directory", path)
 	}
 
 	// Check if parent directory exists

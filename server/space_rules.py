@@ -27,6 +27,12 @@ def principal(value: str) -> tuple[str, str]:
     return kind, identity
 
 
+def source_grantor_predicate(principal, agent_owner):
+    """SQL expressions are fixed by the caller; principal values stay bound parameters."""
+    return (f"(grantor.role='admin' OR {principal}='user:'||grantor.user_id "
+            f"OR {agent_owner}=grantor.user_id)")
+
+
 def digest(value) -> str:
     return hashlib.sha256(json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(',', ':'), allow_nan=False).encode()).hexdigest()
 

@@ -8,8 +8,7 @@ from contextlib import closing, nullcontext
 from pathlib import Path
 from functools import partial
 
-from fs.agfs_adapter.agfs_context_fs import _is_not_found_error
-from fs.agfs_adapter.client import write_recovery_file
+from fs.agfs_adapter.client import is_agfs_path_missing, write_recovery_file
 from service.migration.durability import file_digest, open_readonly_backup_db, sync_directory_and_parent
 from service.migration.package import PackageError
 
@@ -82,7 +81,7 @@ class AGFSTreeBackup:
         try:
             entries = self.client.ls(root)
         except Exception as exc:
-            if _is_not_found_error(exc):
+            if is_agfs_path_missing(exc):
                 return
             raise
         yield "", True
@@ -216,7 +215,7 @@ class AGFSTreeBackup:
             try:
                 mode = self.client.stat(root).get("mode")
             except Exception as exc:
-                if not _is_not_found_error(exc):
+                if not is_agfs_path_missing(exc):
                     raise
                 root_modes.append(None)
                 continue
@@ -275,7 +274,7 @@ class AGFSTreeBackup:
                 self._make_removable(root)
                 self._restore_write("rm", root, recursive=True)
             except Exception as exc:
-                if not _is_not_found_error(exc):
+                if not is_agfs_path_missing(exc):
                     raise
         with open_readonly_backup_db(destination / "inventory.sqlite") as db:
             for root, relative, directory, blob, _, mode in db.execute("SELECT root, path, directory, blob, digest, mode FROM files ORDER BY root,length(path),path"):

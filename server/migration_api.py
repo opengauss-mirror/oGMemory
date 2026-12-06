@@ -15,6 +15,7 @@ from werkzeug.wsgi import get_input_stream
 
 from server.auth import AuthenticationError, AuthService, matches_root_key
 from service.migration.instance import InstanceMigration
+from service.migration.confirmation import PreflightConfirmation
 from service.migration.jobs import MAX_UPLOAD_BYTES, InstanceJobs
 from service.migration.maintenance import MaintenanceError
 from service.migration.package import PackageError
@@ -130,7 +131,7 @@ def create_migration_blueprint(get_service):
                 raise PackageError(f'{field} must be a UUID string')
             body[field] = str(UUID(body[field]))
         queue = jobs()
-        expected_sha256 = preflight_created_at = None
+        confirmation = None
         archive_name = None
         if kind == 'preflight' and 'archive_name' in body:
             name = body['archive_name']
@@ -147,14 +148,10 @@ def create_migration_blueprint(get_service):
                     or preview['artifact_id'] != body.get('artifact_id')):
                 raise PackageError('请先对选中的迁移包完成预检。')
             archive_name = preview.get('archive_name')
-            preflight_created_at = preview['created_at']
-            expected_sha256 = preview.get('result', {}).get('archive_sha256')
-            if not expected_sha256:
-                raise PackageError('请重新预检以确认迁移包摘要。')
+            confirmation = PreflightConfirmation.from_preview(preview)
         headers = dict(request.headers)
         job = queue.submit(kind, identity=body.get('request_id', ''), artifact=body.get('artifact_id'),
-                           recover_task=body.get('recover_task'), expected_sha256=expected_sha256,
-                           preflight_created_at=preflight_created_at, archive_name=archive_name,
+                           recover_task=body.get('recover_task'), confirmation=confirmation, archive_name=archive_name,
                            authorize=lambda: authorize(headers))
         return jsonify(job_id=job['id']), 202
 

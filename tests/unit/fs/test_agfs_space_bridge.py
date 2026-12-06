@@ -100,6 +100,41 @@ def test_source_publication_stages_agfs_before_sql_and_reads_body(bridge, monkey
     assert read.abstract == source_node().abstract
 
 
+@pytest.mark.parametrize("status", [403, 500])
+def test_shared_body_read_error_does_not_start_staging(bridge, monkeypatch, status):
+    from requests import Response
+    from requests.exceptions import HTTPError
+
+    client = bridge._agfs._client
+    response = Response()
+    response.status_code = status
+
+    def read(_):
+        try:
+            raise HTTPError(response=response)
+        except HTTPError:
+            raise AGFSClientError("resource not found")
+
+    monkeypatch.setattr(client, "read", read)
+    monkeypatch.setattr(client, "mkdir", Mock())
+    monkeypatch.setattr(client, "write", Mock())
+    with pytest.raises(AGFSClientError, match="resource not found"):
+        bridge.store_shared(source_node().uri, "正文")
+    client.mkdir.assert_not_called()
+    client.write.assert_not_called()
+
+
+def test_shared_body_cleanup_propagates_confirmed_access_denial(bridge, monkeypatch):
+    from fs.agfs_adapter.client import NativeAGFSHTTPError
+
+    client = bridge._agfs._client
+    failure = NativeAGFSHTTPError("resource not found", status_code=403)
+    monkeypatch.setattr(client, "rm", Mock(side_effect=failure))
+    with pytest.raises(NativeAGFSHTTPError) as denied:
+        bridge.cleanup_shared(source_node().uri)
+    assert denied.value is failure
+
+
 def test_immutable_revisions_reuse_content_and_preserve_old_reads(bridge):
     node = source_node()
     old = bridge.store_shared(node.uri, "版本一", "摘要", "概览")

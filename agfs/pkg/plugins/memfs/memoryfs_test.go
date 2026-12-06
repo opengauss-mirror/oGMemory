@@ -2,6 +2,7 @@ package memfs
 
 import (
 	"bytes"
+	"errors"
 	"io"
 	"testing"
 
@@ -320,6 +321,18 @@ func TestMemoryFSRename(t *testing.T) {
 	}
 }
 
+func TestMemoryFSRenameConflictingDirectoriesReturnsAlreadyExists(t *testing.T) {
+	fs := NewMemoryFS()
+	for _, path := range []string{"/candidate", "/existing"} {
+		if err := fs.Mkdir(path, 0755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := fs.Rename("/candidate", "/existing"); !errors.Is(err, filesystem.ErrAlreadyExists) {
+		t.Fatalf("expected an already-exists error, got %v", err)
+	}
+}
+
 func TestMemoryFSRenameReplacesFile(t *testing.T) {
 	for _, target := range []string{"/target.txt", "/source.txt"} {
 		t.Run(target, func(t *testing.T) {
@@ -453,6 +466,20 @@ func TestMemoryFSOpenHandleCreate(t *testing.T) {
 	_, err = fs.Stat("/newfile.txt")
 	if err != nil {
 		t.Error("File should exist after O_CREATE")
+	}
+}
+
+func TestMemoryFSOpenHandleDistinguishesMissingAndNonDirectoryParents(t *testing.T) {
+	fs := NewMemoryFS()
+	if err := fs.Create("/file"); err != nil {
+		t.Fatal(err)
+	}
+	flags := filesystem.O_RDWR | filesystem.O_CREATE
+	if _, err := fs.OpenHandle("/file/child", flags, 0644); err == nil || errors.Is(err, filesystem.ErrNotFound) {
+		t.Fatalf("expected a non-directory error, got %v", err)
+	}
+	if _, err := fs.OpenHandle("/missing/child", flags, 0644); !errors.Is(err, filesystem.ErrNotFound) {
+		t.Fatalf("expected a missing parent, got %v", err)
 	}
 }
 

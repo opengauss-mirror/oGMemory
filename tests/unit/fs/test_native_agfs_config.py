@@ -96,3 +96,44 @@ def test_native_client_without_cache_settings_preserves_existing_consumers(tmp_p
     config.write_text("plugins: {}\n")
     clients.NativeAGFSClient(tmp_path / "library.so", config)
     native_library.AGFS_ConfigureCache.assert_called_once()
+
+
+@pytest.mark.parametrize(("message", "status"), [
+    ("failed to stat: stat /data/not found/account: permission denied", 403),
+    ("failed to stat: stat /data/permission denied/account: no such file or directory", 404),
+    ("mkdir: /not found: permission denied (use a mounted directory)", 403),
+    ("not found: no such directory: /local/tenant", 404),
+    ("already exists: directory already exists: /local/not found", 409),
+    ("failed to stat: stat /data/not found/account: input/output error", None),
+    ("failed to stat: stat /data/not found/account: not a directory", None),
+    ("not a directory: /local/file: permission denied (archive)", None),
+    ("is a directory: /local/file: permission denied (archive)", None),
+    ("directory not empty: /local/file: permission denied (archive)", None),
+    ("remove: /local/file: permission denied (archive)", 403),
+    ("remove: /local/file: not found", 404),
+    ("remove: missing: not found", 404),
+    ("mkdir: relative path: permission denied (use a mounted directory)", 403),
+])
+def test_native_agfs_classifies_error_reason_without_searching_paths(message, status, monkeypatch):
+    from types import SimpleNamespace
+
+    from fs.agfs_adapter.client import NativeAGFSClient, is_agfs_path_missing, rejection_status
+
+    client = NativeAGFSClient.__new__(NativeAGFSClient)
+    client.lib = SimpleNamespace(AGFS_GetLastError=lambda _: None)
+    monkeypatch.setattr(client, "_string", lambda _: message)
+    with pytest.raises(AGFSClientError) as failure:
+        client._error(1)
+    assert rejection_status(failure.value) == status
+    assert is_agfs_path_missing(failure.value) is (status == 404)
+
+
+def test_native_agfs_missing_backing_directory_is_a_volume_error(tmp_path):
+    from fs.agfs_adapter.client import AGFSUnclassifiedError, NativeAGFSClient, is_agfs_path_missing
+
+    client = NativeAGFSClient.__new__(NativeAGFSClient)
+    client._volumes = (('/local', str(tmp_path / 'missing-volume')),)
+    with pytest.raises(AGFSUnclassifiedError, match='cannot open AGFS volume lock') as failure:
+        with client._volume_lock('/local/accounts', shared=True):
+            pytest.fail('cannot read without the volume lock')
+    assert not is_agfs_path_missing(failure.value)

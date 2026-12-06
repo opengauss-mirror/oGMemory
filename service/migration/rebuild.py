@@ -15,6 +15,7 @@ from index.index_record_builder import (
     build_agfs_lexical_records,
     build_directory_index_records,
     build_index_records,
+    set_shared_projection,
 )
 from service.migration.maintenance import ResourceClosePending
 from service.migration.package import PackageError
@@ -70,7 +71,11 @@ def records_for_node(r, *, leaf_builder=build_index_records):
     node = node_object(r)
     if node.uri.endswith("/"):
         return [record for record in build_directory_index_records(node, r['account_id']) if record.text]
-    return leaf_builder(node)
+    records = leaf_builder(node)
+    if node.owner_space.startswith('space:'):
+        for record in records:
+            set_shared_projection(record, node.owner_space.removeprefix('space:'), node.uri, r['status'], r['version'])
+    return records
 
 
 def lexical_records(cfg, inv, scope=None):

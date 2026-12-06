@@ -8,6 +8,7 @@ from fs.sql_adapter.pool import sql_write_settled
 from providers.vector_index.factory import canonical_vector_name
 from providers.unified_config import DEFAULT_MIGRATION_SNAPSHOT_TIMEOUT_SECONDS
 from service.migration.bundle import backup_components, configuration_binding
+from service.migration.confirmation import PreflightConfirmation
 from service.migration.description import validate_instance_features
 from service.migration.engine import MigrationService
 from service.migration.maintenance import MaintenanceError
@@ -85,9 +86,12 @@ class InstanceMigration:
                 nonlocal adapter
                 agfs_write = partial(self.gate.mutation, task, settled=confirmed_rejection, component="agfs-import")
                 adapter = resources.enter_context(storage(cfg, agfs_write_scope=agfs_write))
-                if adapter.backend == 'sql':
+                if adapter.backend == 'sql' or cfg.shared_spaces_enabled:
                     self._track(adapter, ('merge_nodes', 'restore', 'replace_relations'), task,
                                 component='sql-content', settled=sql_write_settled)
+                if cfg.shared_spaces_enabled:
+                    self._track(adapter, ('restore_space_catalog', 'publish_space_projections'), task,
+                                component='shared-catalog', settled=sql_write_settled)
                 yield adapter
 
             def index_factory(cfg):
@@ -150,11 +154,12 @@ class InstanceMigration:
                                       asset_root=self.asset_root)
             yield engine, recovery_factory
 
-    def merge(self, source, *, task, progress=lambda **kw: None, expected_sha256=None):
+    def merge(self, source, *, task, progress=lambda **kw: None, confirmation=None, **preflight_fields):
+        confirmation = PreflightConfirmation.resolve(confirmation, preflight_fields)
         with self._execution(task) as (engine, factory):
             return engine.merge(source, task=task, recovery_factory=factory,
                                 llm=self.service.get_llm(), progress=progress,
-                                expected_sha256=expected_sha256, timeout=self.timeout)
+                                confirmation=confirmation, timeout=self.timeout)
 
     def recover(self, *, task, progress=lambda **kw: None):
         validate_instance_features(self.cfg)

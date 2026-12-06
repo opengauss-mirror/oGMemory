@@ -49,7 +49,7 @@ RUNTIME_META = {
 }
 
 
-def identity(uri):
+def identity(uri, *, shared=False):
     if not isinstance(uri, str) or len(uri) > 512 or any(ord(c) < 32 or ord(c) == 127 for c in uri):
         raise PackageError("invalid node URI")
     parsed = urlsplit(uri)
@@ -66,7 +66,11 @@ def identity(uri):
         raise PackageError("invalid node URI")
     from fs.agfs_adapter.agfs_context_fs import uri_to_path
 
-    uri_to_path(uri)  # Require a URI representable by both adapters.
+    if shared or parts[0] == "spaces":
+        if len(parts) != 5 or parts[0] != "spaces" or parts[2] != "memories":
+            raise PackageError("invalid shared-space content URI")
+    else:
+        uri_to_path(uri)
     return parsed.netloc, parts
 
 
@@ -208,7 +212,7 @@ def runtime_node(r, *, inspect_session_state=False):
 
 
 def validate_record(kind, r):
-    fields = {"nodes": NODE_FIELDS, "archives": ARCHIVE_FIELDS, "relations": EDGE_FIELDS}[kind]
+    fields = {"space_nodes": NODE_FIELDS, "nodes": NODE_FIELDS, "archives": ARCHIVE_FIELDS, "relations": EDGE_FIELDS}[kind]
     if kind == "relations" and "target_created_at" in r:
         fields = (*fields, "target_created_at")
         if not isinstance(r["target_created_at"], str):
@@ -256,10 +260,13 @@ def validate_record(kind, r):
         if not all(isinstance(m, dict) for m in r["messages"]):
             raise PackageError("invalid archived message")
         return
-    account, parts = identity(r["uri"])
-    if account != r["account_id"] or runtime_node(r) or parts[0] == "sessions":
+    shared = kind == "space_nodes"
+    account, parts = identity(r["uri"], shared=shared)
+    if account != r["account_id"] or (not shared and runtime_node(r)) or parts[0] == "sessions":
         raise PackageError("invalid or runtime-only node")
     expected = {"users": "user:", "agents": "agent:", "resources": "resource:"}.get(parts[0])
+    if shared:
+        expected = "space:"
     owner = account if parts[0] == "resources" else parts[1]
     if expected is None or r["owner_space"] != expected + owner:
         raise PackageError("node owner does not match URI")

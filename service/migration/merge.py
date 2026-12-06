@@ -19,11 +19,6 @@ def fingerprint(record):
                                     separators=(',', ':'), allow_nan=False).encode()).hexdigest()
 
 
-def lookup(inv, kind, key):
-    row = inv.db.execute('SELECT body FROM records WHERE kind=? AND key=?', (kind, key)).fetchone()
-    return json.loads(row[0]) if row else None
-
-
 def node_incarnation(record):
     from core.dreaming_evidence import node_created_at
 
@@ -80,8 +75,8 @@ def remap_relation(record, source, target, mappings):
               'to_uri': mapped_target or source_uri}
     bound = record.get('target_created_at')
     if bound and mapped_target:
-        old = lookup(source, 'nodes', source_uri.rstrip('/'))
-        final = lookup(target, 'nodes', record['to_uri'].rstrip('/'))
+        old = source.find_node(source_uri)
+        final = target.find_node(record['to_uri'])
         if old and final:
             old_time, new_time = node_incarnation(old), node_incarnation(final)
             if bound == old_time:
@@ -95,7 +90,7 @@ def remap_relation(record, source, target, mappings):
 
 def receipt_target(inventory, receipt, source):
     uri, saved_incarnation = receipt
-    record = lookup(inventory, 'nodes', uri.rstrip('/'))
+    record = inventory.find_node(uri)
     if record is None:
         raise PackageError('previous migration receipt points to missing data')
     current = node_incarnation(record)
@@ -130,7 +125,7 @@ def preview_counts(incoming, existing, applied):
             elif kind == 'relations' and applied is not None:
                 record = remap_relation(record, incoming, existing, db)
                 key = record_key(kind, record)
-            previous = lookup(existing, kind, key)
+            previous = existing.find(kind, key)
             if previous is None:
                 counts['new'] += 1
             elif not bound and fingerprint(previous) != fingerprint(record):
@@ -180,7 +175,7 @@ class DirectorySources:
     def read_node(self, uri, ctx):
         from core.errors import NodeNotFoundError
 
-        record = lookup(self.inventory, 'nodes', uri.rstrip('/'))
+        record = self.inventory.find_node(uri)
         if record is None or record['account_id'] != ctx.account_id or record['status'] != 'ACTIVE':
             raise NodeNotFoundError(uri)
         return node_object(record)
@@ -214,10 +209,10 @@ class PolicyConflictResolver:
                                       card_format_enabled=card_format_enabled)
 
     def exists(self, uri, ctx):
-        return identity(uri)[0] == ctx.account_id and lookup(self.target, 'nodes', uri.rstrip('/')) is not None
+        return identity(uri)[0] == ctx.account_id and self.target.find_node(uri) is not None
 
     def read_node(self, uri, ctx):
-        record = lookup(self.target, 'nodes', uri.rstrip('/'))
+        record = self.target.find_node(uri)
         if record is None or record['account_id'] != ctx.account_id:
             raise PackageError('merge policy selected an unavailable node')
         return node_object(record)
@@ -276,7 +271,7 @@ class PolicyConflictResolver:
             raise PackageError('unsupported memory merge action')
         if plan.action == 'merge' and plan.target_uri.rstrip('/') != existing['uri'].rstrip('/'):
             raise PackageError('merge policy selected a different existing node')
-        if plan.action == 'create' and lookup(self.target, 'nodes', plan.target_uri.rstrip('/')):
+        if plan.action == 'create' and self.target.find_node(plan.target_uri):
             raise PackageError('merge policy allocated an occupied identity')
         if identity(plan.target_uri)[0] != incoming['account_id']:
             raise PackageError('merge policy crossed account boundary')
@@ -354,7 +349,7 @@ class MergePlan:
         for record in source.records('nodes'):
             key, digest = record_key('nodes', record), fingerprint(record)
             previous = applied(digest)
-            existing = lookup(target, 'nodes', key)
+            existing = target.find('nodes', key)
             if previous is not None:
                 result, action = receipt_target(target, previous, record), 'skipped'
             elif existing is not None and fingerprint(existing) == digest:
@@ -364,7 +359,7 @@ class MergePlan:
             else:
                 result, action = resolve(existing, record), 'merged'
             result_key = record_key('nodes', result)
-            if result_key != key and previous is None and (lookup(self.inventory, 'nodes', result_key) is not None or lookup(source, 'nodes', result_key) is not None):
+            if result_key != key and previous is None and (self.inventory.find('nodes', result_key) is not None or source.find('nodes', result_key) is not None):
                 raise PackageError('allocated migration identity already exists')
             self.counts[action] += 1
             self.db.execute('INSERT INTO mappings VALUES(?,?,?)',
@@ -383,7 +378,7 @@ class MergePlan:
                 # Archive metadata is opaque session data, not memory references.
                 # Preserve notes and historical identifiers exactly as exported.
                 key = record_key(kind, record)
-                existing = lookup(self.inventory, kind, key)
+                existing = self.inventory.find(kind, key)
                 if existing is not None and fingerprint(existing) != fingerprint(record):
                     raise PackageError(f'conflicting {kind} cannot be merged')
                 self.counts['skipped' if existing else 'inserted'] += 1
@@ -396,9 +391,9 @@ class MergePlan:
                 "SELECT source,target,action FROM mappings WHERE action IN ('inserted','merged') OR ?",
                 (bool(remapped),)):
             key = target_uri.rstrip('/')
-            record = lookup(self.inventory, 'nodes', key)
+            record = self.inventory.find('nodes', key)
             if action == 'replayed':
-                source_node = lookup(source, 'nodes', source_key)
+                source_node = source.find('nodes', source_key)
                 rewritten = replayed_evidence(self.db, record['metadata'], source_node['metadata'])
             else:
                 rewritten = self._merged_metadata(record, target, source, key, source_key)
@@ -417,7 +412,9 @@ class MergePlan:
         self.db.execute('CREATE TABLE records(kind TEXT,key TEXT,body TEXT,PRIMARY KEY(kind,key))')
         for kind in DATASETS:
             for (body,) in self.db.execute('SELECT body FROM staged_records WHERE kind=? ORDER BY key', (kind,)):
-                self.inventory.add(kind, json.loads(body))
+                row = json.loads(body)
+                shared = kind == "nodes" and row["owner_space"].startswith("space:")
+                self.inventory.add("space_nodes" if shared else kind, row)
         self.db.execute('DROP TABLE staged_records')
         self.db.execute("CREATE INDEX record_scope ON records "
                         "(kind,json_extract(body,'$.account_id'),json_extract(body,'$.owner_space'),key)")
@@ -425,11 +422,11 @@ class MergePlan:
 
     def _merged_metadata(self, record, target, source, key, source_key):
         rewritten = rewrite_value(self.db, record['metadata'])
-        original = lookup(target, 'nodes', key)
+        original = target.find('nodes', key)
         if original is not None:
             # Existing provenance belongs to the target occurrence. Only
             # incoming evidence is remapped to a newly allocated identity.
-            source_node = lookup(source, 'nodes', source_key)
+            source_node = source.find('nodes', source_key)
             old_ids = original['metadata'].get('provenance_ids', [])
             incoming_ids = source_node['metadata'].get('provenance_ids', []) if source_node else []
             ids = record['metadata'].get('provenance_ids', [])
@@ -465,7 +462,7 @@ class MergePlan:
             account, parts = identity(record['uri'])
             for length in range(1, len(parts)):
                 parent = f'ctx://{account}/' + '/'.join(parts[:length])
-                existing = lookup(self.inventory, 'nodes', parent)
+                existing = self.inventory.find('nodes', parent)
                 if existing and existing['uri'].endswith('/'):
                     self.db.execute('INSERT OR IGNORE INTO directories VALUES(?)', (parent,))
         from core.errors import NodeNotFoundError
@@ -476,7 +473,7 @@ class MergePlan:
         summarizer = DirectorySummarizer(None, getattr(getattr(resolve, 'builder', None), '_llm', None))
         # Children first; ancestors read the already-updated child summaries.
         for (key,) in self.db.execute('SELECT key FROM directories ORDER BY length(key) DESC,key'):
-            record = lookup(self.inventory, 'nodes', key)
+            record = self.inventory.find('nodes', key)
             if record['status'] != 'ACTIVE' or record['metadata'].get('indexing_disabled'):
                 continue
             owner_type, _, owner = record['owner_space'].partition(':')
@@ -503,6 +500,24 @@ class MergePlan:
                           version=record['version'] + 1, updated_at=datetime.now(UTC).isoformat())
             record['metadata'].update(metadata)
             self._put('nodes', record, changed=True)
+
+    def bind_shared_source_epochs(self, target, *, preserve):
+        """A recreated ordinary source must never inherit a previous target grant."""
+        from uuid import uuid4
+
+        for row in self.changes('nodes'):
+            _, parts = identity(row['uri'])
+            if len(parts) < 3 or parts[0] not in {'users', 'agents'} or parts[2] != 'memories':
+                continue
+            key = record_key('nodes', row)
+            old = target.find('nodes', key)
+            if preserve and old is None:
+                # The whole catalog comes with its original evidence bindings.
+                # Old schemas match an absent node epoch to an empty evidence epoch.
+                continue
+            epoch = old['metadata'].get('shared_source_epoch') if old else None
+            self.db.execute("UPDATE records SET body=json_set(body,'$.metadata.shared_source_epoch',?) "
+                            "WHERE kind='nodes' AND key=?", (epoch or uuid4().hex, key))
 
     def prepared_nodes(self, prepare):
         self.db.execute('CREATE TABLE restored_nodes(body TEXT NOT NULL)')

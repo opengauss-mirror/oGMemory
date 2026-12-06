@@ -325,7 +325,7 @@ func (hfs *heartbeatFS) Mkdir(path string, perm uint32) error {
 	defer hfs.plugin.mu.Unlock()
 
 	if _, exists := hfs.plugin.items[name]; exists {
-		return fmt.Errorf("heartbeat item already exists: %s", name)
+		return filesystem.NewAlreadyExistsError("heartbeat item", name)
 	}
 
 	now := time.Now()
@@ -373,7 +373,7 @@ func (hfs *heartbeatFS) RemoveAll(path string) error {
 	item, exists := hfs.plugin.items[name]
 	if !exists {
 		hfs.plugin.mu.Unlock()
-		return fmt.Errorf("heartbeat item not found: %s", name)
+		return fmt.Errorf("heartbeat item %w: %s", filesystem.ErrNotFound, name)
 	}
 	delete(hfs.plugin.items, name)
 	hfs.plugin.mu.Unlock()
@@ -411,7 +411,7 @@ func (hfs *heartbeatFS) Read(path string, offset int64, size int64) ([]byte, err
 	hfs.plugin.mu.RUnlock()
 
 	if !exists {
-		return nil, fmt.Errorf("heartbeat item not found: %s", name)
+		return nil, fmt.Errorf("heartbeat item %w: %s", filesystem.ErrNotFound, name)
 	}
 
 	var data []byte
@@ -456,7 +456,7 @@ func (hfs *heartbeatFS) Write(path string, data []byte, offset int64, flags file
 	hfs.plugin.mu.RUnlock()
 
 	if !exists {
-		return 0, fmt.Errorf("heartbeat item not found: %s", name)
+		return 0, fmt.Errorf("heartbeat item %w: %s", filesystem.ErrNotFound, name)
 	}
 
 	now := time.Now()
@@ -566,7 +566,7 @@ func (hfs *heartbeatFS) ReadDir(path string) ([]filesystem.FileInfo, error) {
 	hfs.plugin.mu.RUnlock()
 
 	if !exists {
-		return nil, fmt.Errorf("heartbeat item not found: %s", name)
+		return nil, fmt.Errorf("heartbeat item %w: %s", filesystem.ErrNotFound, name)
 	}
 
 	item.mu.RLock()
@@ -636,7 +636,7 @@ func (hfs *heartbeatFS) Stat(path string) (*filesystem.FileInfo, error) {
 	hfs.plugin.mu.RUnlock()
 
 	if !exists {
-		return nil, fmt.Errorf("heartbeat item not found: %s", name)
+		return nil, fmt.Errorf("heartbeat item %w: %s", filesystem.ErrNotFound, name)
 	}
 
 	// If requesting the directory itself
@@ -689,7 +689,7 @@ func (hfs *heartbeatFS) Stat(path string) (*filesystem.FileInfo, error) {
 			},
 		}, nil
 	default:
-		return nil, fmt.Errorf("file not found: %s", file)
+		return nil, fmt.Errorf("file %w: %s", filesystem.ErrNotFound, file)
 	}
 }
 
@@ -749,7 +749,7 @@ func (hfs *heartbeatFS) Touch(path string) error {
 	hfs.plugin.mu.RUnlock()
 
 	if !exists {
-		return fmt.Errorf("heartbeat item not found: %s", name)
+		return fmt.Errorf("heartbeat item %w: %s", filesystem.ErrNotFound, name)
 	}
 
 	// Update heartbeat timestamp efficiently (no content read/write)

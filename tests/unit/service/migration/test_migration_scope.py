@@ -105,17 +105,6 @@ def test_auto_database_type_is_resolved_before_comparison(monkeypatch, detected)
     assert calls == [('auto', 'isolated-test')]
 
 
-
-@pytest.mark.parametrize("backend", ["agfs", "sql"])
-def test_shared_space_instance_rejected_before_opening_storage(backend):
-    from types import SimpleNamespace
-    from service.migration.storage import storage
-    from service.migration.package import PackageError
-    with pytest.raises(PackageError, match="shared-space migration"):
-        with storage(SimpleNamespace(storage_backend=backend, shared_spaces_enabled=True)):
-            pytest.fail("shared instance must not be opened")
-
-
 def test_legacy_vector_name_uses_factory_normalization():
     from service.migration.description import compatibility
 

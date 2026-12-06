@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from contextlib import nullcontext
 
-from core.agfs_layout import LEXICAL_OUTBOX_DIR
+from core.agfs_layout import LEXICAL_OUTBOX_DIR, SHARED_CONTENT_DIRECTORY
 from service.migration.package import PackageError
 
 SQL_BUSINESS_TABLES = frozenset({
@@ -17,7 +17,7 @@ SQL_BUSINESS_TABLES = frozenset({
     'space_item_sources', 'space_read_acl', 'space_jobs', 'space_requests',
 })
 AGFS_ACCOUNT_ROOTS = frozenset({'users', 'agents', 'sessions', 'resources',
-                                '.outbox', '.outbox-done', LEXICAL_OUTBOX_DIR, '.trace', '.space-content'})
+                                '.outbox', '.outbox-done', LEXICAL_OUTBOX_DIR, '.trace', SHARED_CONTENT_DIRECTORY})
 
 
 def _component(value):
