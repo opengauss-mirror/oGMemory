@@ -81,8 +81,11 @@ def ensure_agfs_directory(client, path, *, existing_root, stat=None):
         if stat is not None:
             try:
                 info = stat(current)
-            except Exception as exc:
-                if rejection_status(exc) != 404 and not is_not_found_error(exc):
+            except FileNotFoundError:
+                pass
+            except AGFSClientError as exc:
+                status = rejection_status(exc)
+                if status != 404 and (status is not None or not is_not_found_error(exc)):
                     raise
             else:
                 if info.get("isDir") is not True:

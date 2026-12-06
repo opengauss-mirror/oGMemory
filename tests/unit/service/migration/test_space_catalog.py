@@ -122,6 +122,19 @@ def test_unconfirmed_shared_body_move_stays_pending_after_readback_not_found(tmp
         gate.wait_drained('task', 0)
 
 
+def test_agfs_directory_probe_preserves_confirmed_access_denial():
+    from unittest.mock import Mock
+
+    from fs.agfs_adapter.client import NativeAGFSHTTPError, ensure_agfs_directory
+
+    client = Mock()
+    client.stat.side_effect = NativeAGFSHTTPError('resource not found or forbidden', status_code=403)
+    with pytest.raises(NativeAGFSHTTPError) as denied:
+        ensure_agfs_directory(client, '/local/tenant', existing_root='/local', stat=client.stat)
+    assert denied.value.status_code == 403
+    client.mkdir.assert_not_called()
+
+
 def test_all_importable_space_tables_have_sql_rollback_coverage():
     from service.migration.resources import SQL_BUSINESS_TABLES
     from service.migration.space_catalog import COLUMNS
