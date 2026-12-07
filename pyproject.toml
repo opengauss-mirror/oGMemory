@@ -140,6 +140,7 @@ Issues = "https://gitcode.com/opengauss/oGMemory/issues"
 
 [tool.hatch.build.targets.wheel]
 only-include = [
+    "billing",
     "memorybot",
     "cli",
     "core",
@@ -170,6 +171,7 @@ exclude = [
 
 [tool.hatch.build.targets.sdist]
 include = [
+    "/billing",
     "/memorybot",
     "/cli",
     "/README.md",
@@ -201,7 +203,7 @@ markers = [
 ]
 
 [tool.coverage.run]
-source = ["core", "fs", "extraction", "commit", "index", "retrieval", "providers", "service", "server"]
+source = ["billing", "core", "fs", "extraction", "commit", "index", "retrieval", "providers", "service", "server"]
 omit = ["tests/*"]
 
 # Ruff linting configuration
@@ -214,7 +216,7 @@ select = ["E", "F", "I", "N", "W", "UP"]
 ignore = ["E501"]  # line-length handled by formatter
 
 [tool.ruff.lint.isort]
-known-first-party = ["core", "fs", "extraction", "commit", "index", "retrieval", "providers", "service", "server", "plugins"]
+known-first-party = ["billing", "core", "fs", "extraction", "commit", "index", "retrieval", "providers", "service", "server", "plugins"]
 
 # MyPy configuration
 [tool.mypy]
