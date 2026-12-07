@@ -537,6 +537,7 @@ class _SQLBillingAdminMixin:
             )
 
     def upsert_plan(self, plan: BillingPlan) -> BillingPlan:
+        plan.validate_quota()
         dialect = self._pool.sql_dialect
         with self._connection(write=True) as conn:
             with conn.cursor() as cur:
@@ -573,6 +574,7 @@ class _SQLBillingAdminMixin:
         return [_plan_from_row(r) for r in rows]
 
     def upsert_subscription(self, subscription: AccountSubscription) -> AccountSubscription:
+        subscription.validate_quota()
         dialect = self._pool.sql_dialect
         with self._connection(write=True) as conn:
             with conn.cursor() as cur:

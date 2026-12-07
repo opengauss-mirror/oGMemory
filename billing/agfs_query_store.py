@@ -618,6 +618,7 @@ class _AGFSBillingQueryMixin:
                 self._write_json(self._plans_path(), {"plans": plans})
 
     def upsert_plan(self, plan: BillingPlan) -> BillingPlan:
+        plan.validate_quota()
         with self._config_lock:
             plans = dict((self._read_dict_or_raise_corrupt(self._plans_path(), "plans") or {"plans": {}}).get("plans") or {})
             plans[plan.plan_id] = plan.to_dict()
@@ -635,6 +636,7 @@ class _AGFSBillingQueryMixin:
         return [BillingPlan.from_dict(v) for _, v in sorted(plans.items()) if isinstance(v, dict)]
 
     def upsert_subscription(self, subscription: AccountSubscription) -> AccountSubscription:
+        subscription.validate_quota()
         with self._account_lock(subscription.account_id):
             self._recover_ledger_unlocked(subscription.account_id)
             existing_raw = self._read_dict_or_raise_corrupt(self._subscription_path(subscription.account_id), "subscription")

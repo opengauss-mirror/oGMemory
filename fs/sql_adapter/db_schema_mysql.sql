@@ -713,3 +713,50 @@ CREATE TABLE IF NOT EXISTS billing_known_accounts (
     account_id VARCHAR(128) NOT NULL PRIMARY KEY,
     updated_at DATETIME(6)  NOT NULL DEFAULT CURRENT_TIMESTAMP(6)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_bin;
+
+CREATE TABLE IF NOT EXISTS billing_storage_accounts (
+    account_id VARCHAR(128) NOT NULL PRIMARY KEY
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_bin;
+
+CREATE TRIGGER trg_billing_storage_account_nodes_insert AFTER INSERT ON context_nodes FOR EACH ROW
+    INSERT IGNORE INTO billing_storage_accounts (account_id) SELECT NEW.account_id WHERE NEW.account_id <> '';
+CREATE TRIGGER trg_billing_storage_account_nodes_update AFTER UPDATE ON context_nodes FOR EACH ROW
+    INSERT IGNORE INTO billing_storage_accounts (account_id)
+    SELECT NEW.account_id WHERE NEW.account_id <> '' AND NEW.account_id <> OLD.account_id;
+
+CREATE TRIGGER trg_billing_storage_account_relations_insert AFTER INSERT ON relation_edges FOR EACH ROW
+    INSERT IGNORE INTO billing_storage_accounts (account_id) SELECT NEW.account_id WHERE NEW.account_id <> '';
+CREATE TRIGGER trg_billing_storage_account_relations_update AFTER UPDATE ON relation_edges FOR EACH ROW
+    INSERT IGNORE INTO billing_storage_accounts (account_id)
+    SELECT NEW.account_id WHERE NEW.account_id <> '' AND NEW.account_id <> OLD.account_id;
+
+CREATE TRIGGER trg_billing_storage_account_archives_insert AFTER INSERT ON session_archives FOR EACH ROW
+    INSERT IGNORE INTO billing_storage_accounts (account_id) SELECT NEW.account_id WHERE NEW.account_id <> '';
+CREATE TRIGGER trg_billing_storage_account_archives_update AFTER UPDATE ON session_archives FOR EACH ROW
+    INSERT IGNORE INTO billing_storage_accounts (account_id)
+    SELECT NEW.account_id WHERE NEW.account_id <> '' AND NEW.account_id <> OLD.account_id;
+
+CREATE TRIGGER trg_billing_storage_account_events_insert AFTER INSERT ON trace_events FOR EACH ROW
+    INSERT IGNORE INTO billing_storage_accounts (account_id) SELECT NEW.account_id WHERE NEW.account_id <> '';
+CREATE TRIGGER trg_billing_storage_account_events_update AFTER UPDATE ON trace_events FOR EACH ROW
+    INSERT IGNORE INTO billing_storage_accounts (account_id)
+    SELECT NEW.account_id WHERE NEW.account_id <> '' AND NEW.account_id <> OLD.account_id;
+
+CREATE TRIGGER trg_billing_storage_account_sessions_insert AFTER INSERT ON trace_sessions FOR EACH ROW
+    INSERT IGNORE INTO billing_storage_accounts (account_id) SELECT NEW.account_id WHERE NEW.account_id <> '';
+CREATE TRIGGER trg_billing_storage_account_sessions_update AFTER UPDATE ON trace_sessions FOR EACH ROW
+    INSERT IGNORE INTO billing_storage_accounts (account_id)
+    SELECT NEW.account_id WHERE NEW.account_id <> '' AND NEW.account_id <> OLD.account_id;
+
+CREATE TRIGGER trg_billing_storage_account_session_events_insert AFTER INSERT ON trace_session_events FOR EACH ROW
+    INSERT IGNORE INTO billing_storage_accounts (account_id) SELECT NEW.account_id WHERE NEW.account_id <> '';
+CREATE TRIGGER trg_billing_storage_account_session_events_update AFTER UPDATE ON trace_session_events FOR EACH ROW
+    INSERT IGNORE INTO billing_storage_accounts (account_id)
+    SELECT NEW.account_id WHERE NEW.account_id <> '' AND NEW.account_id <> OLD.account_id;
+
+INSERT IGNORE INTO billing_storage_accounts (account_id)
+SELECT account_id FROM (
+    SELECT account_id FROM context_nodes UNION SELECT account_id FROM relation_edges
+    UNION SELECT account_id FROM session_archives UNION SELECT account_id FROM trace_events
+    UNION SELECT account_id FROM trace_sessions UNION SELECT account_id FROM trace_session_events
+) AS storage_accounts WHERE account_id <> '';

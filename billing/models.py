@@ -413,6 +413,41 @@ class StorageSnapshot:
         )
 
 
+_QUOTA_INTEGER_RANGES = {
+    "alert_threshold_pct": (0, 100),
+    "monthly_milli_credits": (0, 2**63 - 1),
+    "reject_http_status": (400, 499),
+}
+
+
+def _validate_quota_integer(name: str, value: Any) -> None:
+    lower, upper = _QUOTA_INTEGER_RANGES[name]
+    error = f"{name} must be an integer between {lower} and {upper}"
+    if isinstance(value, str):
+        try:
+            value = int(value)
+        except ValueError as exc:
+            raise ValueError(error) from exc
+    if type(value) is not int or not lower <= value <= upper:
+        raise ValueError(error)
+
+
+def validate_quota_policy(policy: dict[str, Any]) -> None:
+    if not isinstance(policy, dict):
+        raise ValueError("quota policy must be an object")
+    for name in _QUOTA_INTEGER_RANGES:
+        if (value := policy.get(name)) is not None:
+            _validate_quota_integer(name, value)
+    action = policy.get("overage_action")
+    if action is not None and (not isinstance(action, str) or action.strip().lower() not in {"degrade", "reject"}):
+        raise ValueError("overage_action must be degrade or reject")
+    flags = policy.get("degraded_disable")
+    if flags is not None and (
+        not isinstance(flags, (list, tuple)) or any(not isinstance(flag, str) or not flag.strip() for flag in flags)
+    ):
+        raise ValueError("degraded_disable must be a list of non-empty strings")
+
+
 @dataclass(frozen=True)
 class BillingPlan:
     """Subscription plan definition with progressive quota protection policy."""
@@ -425,6 +460,10 @@ class BillingPlan:
     quota_policy: dict[str, Any] = field(default_factory=dict)
     is_active: bool = True
     created_at: datetime = field(default_factory=utc_now)
+
+    def validate_quota(self) -> None:
+        _validate_quota_integer("monthly_milli_credits", self.monthly_milli_credits)
+        validate_quota_policy(self.quota_policy)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -460,6 +499,10 @@ class AccountSubscription:
     quota_overrides: dict[str, Any] = field(default_factory=dict)
     webhook_url: str = ""
     updated_at: datetime = field(default_factory=utc_now)
+
+    def validate_quota(self) -> None:
+        _validate_quota_integer("alert_threshold_pct", self.alert_threshold_pct)
+        validate_quota_policy(self.quota_overrides)
 
     def to_dict(self) -> dict[str, Any]:
         return {
