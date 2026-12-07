@@ -20,7 +20,6 @@ Start here to choose a deployment path for oGMemory, or jump directly to the [De
 | **Custom Docker Images & Containers** | [Docker Build & Deployment Guide](deployment/docker_deployment_guide_en.md) | Build `Dockerfile.standalone` (`standalone-no-agfs` default vs `--target standalone-agfs`, `VECTOR_DB_EXTRA=opengauss\|milvus`), `Dockerfile.compose`, and `Dockerfile.openclaw`. |
 | **OpenClaw Source Deployment (No Docker)** | [OpenClaw Context Engine Quickstart](deployment/openclaw_context_engine_quickstart.md) | Run OpenClaw `2026.6.9`, source-built AGFS, oGMemory, and Chroma directly on a Linux server without Docker. |
 | **Day-2 Production Operations** | [Production Operations Guide](deployment/deployment_operations_guide_en.md) | Unified `ogmem` CLI, health/observability, AGFS CacheFS monitoring & rollback, RBAC security hardening, backup/restore, upgrades, and troubleshooting. |
-| **Offline Memory Migration** | [Memory Import & Export Guide](deployment/memory-migration_en.md) | Cross-machine / cross-backend migration (`ogmem migration`), maintenance coordination, and target backup/recovery. |
 
 > **Default Extraction Mode**: Server deployments default to **Fast** extraction (`memory.extraction.mode: fast`), completing new memory cards, updates to read cards, and session summaries in one LLM call per batch. See [Configuration Reference — Memory & Compression](OGMEMORY_ENV_en.md#memory--compression-memory) for switching to `eager`/`lazy` or raising `llm.max_tokens`.
 
@@ -43,8 +42,7 @@ Related references: [Configuration Reference](OGMEMORY_ENV_en.md) · [Feature Gu
 | **ARM64 一键体验与手动容器** | [用户一键部署与体验](../deploy/user-quickstart/README_zh.md) · [openGauss 容器部署说明](../deploy/ogmem_opengauss_deploy.md) | ARM64 独立四容器体验（openGauss、oGMemory、OpenClaw CE、OpenClaw MCP）或手动分步部署。 |
 | **自定义 Docker 镜像与运行** | [Docker 镜像构建与部署指南](deployment/docker_deployment_guide.md) | 构建 `Dockerfile.standalone`（默认 `standalone-no-agfs` 与 `--target standalone-agfs`、`VECTOR_DB_EXTRA=opengauss\|milvus`）、`Dockerfile.compose` 与 `Dockerfile.openclaw`。 |
 | **OpenClaw 源码部署（无 Docker）** | [OpenClaw Context Engine 源码部署教程](deployment/openclaw_context_engine_quickstart_zh.md) | 在 Linux 主机直接源码编译 AGFS 并运行 OpenClaw `2026.6.9`、oGMemory 与 Chroma。 |
-| **生产日常运维（Day-2）** | [生产部署与运维指南](deployment/deployment_operations_guide.md) | 统一 `ogmem` CLI、健康检查与可观测性、AGFS CacheFS 监控回滚、安全加固、备份恢复、升级迁移与故障排查。 |
-| **离线记忆导入导出** | [记忆导入导出操作说明](deployment/memory-migration.md) | 使用 `ogmem migration` 在维护窗口内跨机器、跨存储后端全量迁移，含维护协调与目标备份恢复机制。 |
+| **生产日常运维（Day-2）** | [生产部署与运维指南](deployment/deployment_operations_guide.md) | 统一 `ogmem` CLI、健康检查与可观测性、AGFS CacheFS 监控回滚、安全加固、备份恢复、升级与故障排查。 |
 
 > **默认抽取模式说明**：服务端默认使用 **Fast** 抽取模式（`memory.extraction.mode: fast`），每批通过一次 LLM 调用完成新卡生成、已读取卡片更新和会话摘要。切换 `eager`/`lazy` 模式或调整输出上限见 [配置参考 — 记忆与压缩](OGMEMORY_ENV.md#记忆与压缩)。
 

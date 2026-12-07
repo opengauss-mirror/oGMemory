@@ -15,7 +15,7 @@ oGMemory is a multi-tenant long-term memory and context management engine for AI
 | [Prerequisites: Tenant Setup & Authentication](#prerequisites-tenant-setup--authentication) | Multi-tenant hierarchy (`ROOT` → accounts → users → agents), API Key authentication, and identity headers. | [Architecture & Design](architecture/README.md) |
 | [Memory Write](#memory-write) | Single-item, per-turn, and batch ingestion with idempotent write receipts; YAML schema categories; 4 extraction options (`fast`/`eager`/`lazy`/`deterministic`); Card Format, Two-Stage Node Processing, and Dreaming background maintenance. | [Architecture & Design](architecture/README.md) |
 | [Memory Retrieval](#memory-retrieval) | `compose` / `query` / `read` and MCP retrieval; `deterministic` `message_evidence` and `owner_scope` disambiguation; L0/L1/L2 hierarchy; openGauss native BM25 / SQLite FTS5 hybrid RRF, `vector_free`, and JEV reranking. | [Decision Models](integrations/backends/decision-models.md) |
-| [Memory Management & Cache Acceleration](#memory-management--cache-acceleration) | Paginated memory listing, soft-archive deletion, offline migration packages (`ogmem migration`), and opt-in AGFS CacheFS (Redis / DynamicProvider) read acceleration. | [Memory Migration](deployment/memory-migration_en.md) |
+| [Memory Management & Cache Acceleration](#memory-management--cache-acceleration) | Paginated memory listing, soft-archive deletion, and opt-in AGFS CacheFS (Redis / DynamicProvider) read acceleration. | [CacheFS Setup](integrations/backends/cachefs-redis_en.md) |
 | [Context Management](#context-management) | Rolling compression, Two-Stage Compaction, Large Tool-Result Externalization v2 with Artifact byte-range recall, TTL Cache-Delay, and Adaptive `Read`/`Bash` Output Filtering. | [Tool-Result Externalization](../features/tool_result_externalization/README.md) |
 | [Skill Learning & Reuse](#skill-learning--reuse) | Trace sedimentation with Worked Examples IR, JSON & 20 MiB ZIP package validation/upload, MCP skill tools, and `ogmem skill` CLI synchronization. | [Architecture & Design](architecture/README.md) |
 | [Tool & Experience Memory](#tool--experience-memory) | Distill tool parameter constraints (`tool_memory`/`tool_evidence`) and transferable problem-solving strategies (`experience`) from finalized traces, with exact `unit_key` grounding. | [Agent Memory Deployment](../deploy/agent-memory.md) |
@@ -119,8 +119,8 @@ Memory schemas are defined under `extraction/schemas/definitions/*.yaml` and `ag
 
 | Owner Scope | Categories (`category`) | Typical Content |
 | --- | --- | --- |
-| User Space (`users/{user_id}`) | `profile`, `preference`, `entity`, `event`, `fact`, `relation`, `session_summary`, `session_archive` | Identity/background, workflow preferences, projects/systems, dated events, general facts, session summaries, and raw turn archives. |
-| Agent Space (`agents/{agent_id}`) | `case`, `pattern`, `tool`, `experience`, `skill` | Troubleshooting cases, reusable patterns, tool usage constraints, transferable task experience, and Agent Skills. |
+| User Space (`users/{user_id}`) | `profile`, `preference`, `entity`, `event`, `fact`, `pattern`, `relation`, `session_summary`, `session_archive` | Identity/background, workflow preferences, projects/systems, dated events, general facts, reusable patterns, session summaries, and raw turn archives. |
+| Agent Space (`agents/{agent_id}`) | `case`, `tool`, `experience`, `skill` | Troubleshooting cases, tool usage constraints, transferable task experience, and Agent Skills. |
 
 ### Four Extraction Options
 
@@ -289,22 +289,6 @@ curl -fsS -X POST "$BASE/api/v1/memories/delete" \
     "reason": "User requested removal of this preference"
   }'
 ```
-
-### Offline Memory Migration (`ogmem migration`)
-
-Migrate persisted memories across hosts and across all four AGFS / SQL storage backend combinations via portable `.ogmem.tar.gz` bundles. Migration preserves nodes, summaries, status, scopes, relations, archives, and declared local attachments, then rebuilds vector and lexical indexes on the target using the target's own model config (old vectors, active sessions, and credentials are never copied).
-
-Stop source and target business traffic during the maintenance window, then start the standalone migration console on each host (default port `8091`; sign in with `auth.root_api_key` or `OGMEM_MIGRATION_API_KEY`):
-
-```bash
-ogmem migration \
-  --config /path/to/ogmem.yaml \
-  --workspace /path/to/migration-work \
-  --asset-root /path/to/persistent-assets \
-  --maintenance-confirmed
-```
-
-Open `http://127.0.0.1:8091` to run export, preflight validation, and import. See [Memory Migration Guide](deployment/memory-migration_en.md) for RLS privileges, attachment rules, and size limits.
 
 ### Opt-In AGFS CacheFS Read Acceleration
 
@@ -1005,7 +989,6 @@ oGMemory ships with two integrated browser experiences: **Memory Viewer** for in
 | --- | --- | --- |
 | Primary HTTP Server (`server.app` / `ogmem start`) | `8090` (`service.http_port`) | `/memory-viewer/` (console), `#knowledge` (Knowledge Base), `#scenes` (Scene Memory), `#bot` (embedded memoryBot), `/bot` (standalone memoryBot), and `/api/v1/*`. |
 | Team Spaces Gateway (`server.management_app`) | `8091` | Same-origin `/memory-viewer/`, `/management/spaces`, and `/api/spaces/search`. |
-| Offline Migration Console (`ogmem migration`) | `8091` | `/memory-viewer/migration` (run standalone during maintenance windows only). |
 | MCP Server (`mcp.port`) | `8091` | `/mcp` (Streamable HTTP / SSE). Assign distinct ports if co-locating with `management_app`. |
 
 When the HTTP server binds to loopback only on a remote host, tunnel securely via SSH:
