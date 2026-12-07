@@ -1,0 +1,369 @@
+"""Fixed-point CreditCalculator for customer Memory Credits and internal provider costs."""
+
+from __future__ import annotations
+
+import logging
+import threading
+from datetime import datetime
+from pathlib import Path
+from typing import Any
+
+from billing.models import (
+    MILLI_CREDITS_PER_CREDIT,
+    MeterKey,
+    RateCardRule,
+    TokenKind,
+    _require_int,
+    ceil_div,
+    ensure_utc,
+    utc_now,
+)
+
+logger = logging.getLogger("ogmem.billing.calculator")
+
+_DEFAULT_RATE_CARD_FILE = Path(__file__).parent / "default_rate_cards.yaml"
+_DEFAULT_CREDIT_PRICE_MICROS = 1000  # $0.001 per Credit benchmark for ROOT margin reporting
+_DEFAULT_MODE_MULTIPLIERS = {"managed": 1000, "byok": 400}
+
+
+def load_rate_card_yaml(
+    path: str | Path | None = None,
+) -> tuple[list[RateCardRule], dict[str, Any]]:
+    """Load versioned credit rules and internal cost rules from YAML."""
+    import yaml
+
+    resolved = Path(path) if path else _DEFAULT_RATE_CARD_FILE
+    if not resolved.is_file():
+        raise FileNotFoundError(f"billing rate card file not found: {resolved}")
+    raw = yaml.safe_load(resolved.read_text(encoding="utf-8")) or {}
+    if not isinstance(raw, dict):
+        raise ValueError(f"invalid billing rate card YAML: {resolved}")
+
+    rate_card_id = str(raw.get("rate_card_id") or "default")
+    version = _require_int(raw.get("version", 1), "version", min_value=1)
+    currency = str(raw.get("currency") or "USD")
+    now = utc_now()
+    default_eff_from = ensure_utc(raw["effective_from"]) if raw.get("effective_from") is not None else now
+    default_eff_to = ensure_utc(raw["effective_to"]) if raw.get("effective_to") is not None else None
+    rules: list[RateCardRule] = []
+
+    for item in raw.get("credit_rules") or []:
+        eff_from = ensure_utc(item["effective_from"]) if item.get("effective_from") is not None else default_eff_from
+        eff_to = ensure_utc(item["effective_to"]) if item.get("effective_to") is not None else default_eff_to
+        rules.append(
+            RateCardRule(
+                rate_card_id=str(item.get("rate_card_id") or rate_card_id),
+                version=_require_int(item.get("version", version), "version", min_value=1),
+                card_kind="credit_rule",
+                meter_key=str(item["meter_key"]),
+                match_provider=str(item.get("match_provider") or "*"),
+                match_model=str(item.get("match_model") or "*"),
+                base_milli_credits=item.get("base_milli_credits", 0),
+                unit_step=item.get("unit_step", 1),
+                step_milli_credits=item.get("step_milli_credits", 0),
+                internal_cost_micros=0,
+                currency=str(item.get("currency") or currency),
+                effective_from=eff_from,
+                effective_to=eff_to,
+            )
+        )
+
+    for item in raw.get("internal_costs") or []:
+        eff_from = ensure_utc(item["effective_from"]) if item.get("effective_from") is not None else default_eff_from
+        eff_to = ensure_utc(item["effective_to"]) if item.get("effective_to") is not None else default_eff_to
+        rules.append(
+            RateCardRule(
+                rate_card_id=str(item.get("rate_card_id") or rate_card_id),
+                version=_require_int(item.get("version", version), "version", min_value=1),
+                card_kind="internal_cost",
+                meter_key=str(item["meter_key"]),
+                match_provider=str(item.get("match_provider") or "*"),
+                match_model=str(item.get("match_model") or "*"),
+                base_milli_credits=0,
+                unit_step=item.get("unit_step", 1_000_000),
+                step_milli_credits=0,
+                internal_cost_micros=item.get("internal_cost_micros", 0),
+                currency=str(item.get("currency") or currency),
+                effective_from=eff_from,
+                effective_to=eff_to,
+            )
+        )
+
+    meta = {
+        "rate_card_id": rate_card_id,
+        "version": version,
+        "currency": currency,
+        "credit_price_micros": _require_int(
+            raw.get("credit_price_micros", _DEFAULT_CREDIT_PRICE_MICROS),
+            "credit_price_micros",
+            min_value=0,
+        ),
+        "billing_mode_multipliers": {
+            str(k): _require_int(v, f"billing_mode_multipliers[{k}]", min_value=0)
+            for k, v in (raw.get("billing_mode_multipliers") or _DEFAULT_MODE_MULTIPLIERS).items()
+        },
+    }
+    return rules, meta
+
+
+class CreditCalculator:
+    """Deterministic fixed-point calculator for Memory Credits and internal costs.
+
+    Customer-facing credit calculations depend ONLY on ``(meter_key, sub_operation,
+    input_units, billing_mode)`` — never on underlying LLM token jitter.
+    """
+
+    def __init__(
+        self,
+        *,
+        rate_card_path: str | Path | None = None,
+        store: Any | None = None,
+        rules: list[RateCardRule] | None = None,
+        credit_price_micros: int | None = None,
+    ) -> None:
+        self._lock = threading.RLock()
+        self._sync_lock = threading.Lock()
+        self._sync_generation = 0
+        self._next_transition_at: datetime | None = None
+        self._store = store
+        self._rate_card_path = rate_card_path
+        yaml_rules, meta = load_rate_card_yaml(rate_card_path)
+        self._default_rules: list[RateCardRule] = list(rules) if rules is not None else yaml_rules
+        self._rule_entries: list[tuple[RateCardRule, int]] = [(r, 1) for r in self._default_rules]
+        self._credit_price_micros = (
+            int(credit_price_micros)
+            if credit_price_micros is not None
+            else int(meta.get("credit_price_micros", _DEFAULT_CREDIT_PRICE_MICROS))
+        )
+        self._currency = str(meta.get("currency") or "USD")
+        self._mode_multipliers: dict[str, int] = dict(
+            meta.get("billing_mode_multipliers") or _DEFAULT_MODE_MULTIPLIERS
+        )
+        self._index_rules_unlocked()
+        if store is not None:
+            self.sync_from_store()
+
+    def _index_rules_unlocked(self, now: datetime | None = None) -> None:
+        ref = now if now is not None else utc_now()
+        by_key: dict[tuple[str, str, str, str, str], tuple[tuple[int, int, datetime], RateCardRule]] = {}
+        latest_versions: dict[tuple[str, str], int] = {}
+        future_boundaries: list[datetime] = []
+        for rule, source_prio in self._rule_entries:
+            if rule.effective_from > ref:
+                future_boundaries.append(rule.effective_from)
+                continue
+            if rule.effective_to is not None:
+                if rule.effective_to <= ref:
+                    continue
+                future_boundaries.append(rule.effective_to)
+            lookup = (rule.rate_card_id, rule.card_kind, rule.meter_key, rule.match_provider, rule.match_model)
+            rank = (source_prio, rule.version, rule.effective_from)
+            prev = by_key.get(lookup)
+            if prev is None or rank >= prev[0]:
+                by_key[lookup] = (rank, rule)
+        self._active_index = {k: v[1] for k, v in by_key.items()}
+        for rule in self._active_index.values():
+            pair = (rule.rate_card_id, rule.card_kind)
+            if rule.version > latest_versions.get(pair, 0):
+                latest_versions[pair] = rule.version
+        self._latest_versions = latest_versions
+        self._next_transition_at = min(future_boundaries) if future_boundaries else None
+
+    def _ensure_fresh_index_unlocked(self) -> None:
+        if self._next_transition_at is not None and utc_now() >= self._next_transition_at:
+            self._index_rules_unlocked()
+
+    @property
+    def default_rules(self) -> list[RateCardRule]:
+        return list(self._default_rules)
+
+    @property
+    def credit_price_micros(self) -> int:
+        return self._credit_price_micros
+
+    def sync_from_store(self) -> None:
+        """Load persisted rate cards from BillingStore, seeding defaults if empty."""
+        if self._store is None:
+            return
+        with self._sync_lock:
+            with self._lock:
+                start_gen = self._sync_generation
+            try:
+                stored = self._store.list_rate_cards(active_only=False)
+                if not stored and self._default_rules:
+                    self._store.publish_rate_cards(self._default_rules, preserve_version=True)
+                    stored = self._store.list_rate_cards(active_only=False)
+                if stored:
+                    entries = [(r, 0) for r in self._default_rules] + [(r, 1) for r in stored]
+                    with self._lock:
+                        if self._sync_generation != start_gen:
+                            return
+                        self._sync_generation += 1
+                        self._rule_entries = entries
+                        self._index_rules_unlocked()
+            except Exception as exc:
+                logger.warning("Failed to sync billing rate cards from store: %s", exc)
+
+    def set_rules(self, rules: list[RateCardRule]) -> None:
+        with self._lock:
+            self._sync_generation += 1
+            self._rule_entries = [(r, 1) for r in rules]
+            self._index_rules_unlocked()
+
+    def active_version(self, rate_card_id: str = "default", card_kind: str = "credit_rule") -> int:
+        with self._lock:
+            self._ensure_fresh_index_unlocked()
+            return int(self._latest_versions.get((rate_card_id, card_kind), 1))
+
+    def _find_credit_rule(
+        self,
+        meter_key: str,
+        *,
+        billing_mode: str = "managed",
+        sub_operation: str = "*",
+        rate_card_id: str = "default",
+    ) -> RateCardRule | None:
+        candidates = (
+            (rate_card_id, "credit_rule", meter_key, billing_mode, sub_operation),
+            (rate_card_id, "credit_rule", meter_key, "*", sub_operation),
+            (rate_card_id, "credit_rule", meter_key, billing_mode, "*"),
+            (rate_card_id, "credit_rule", meter_key, "*", "*"),
+            ("default", "credit_rule", meter_key, billing_mode, sub_operation),
+            ("default", "credit_rule", meter_key, "*", sub_operation),
+            ("default", "credit_rule", meter_key, billing_mode, "*"),
+            ("default", "credit_rule", meter_key, "*", "*"),
+        )
+        with self._lock:
+            self._ensure_fresh_index_unlocked()
+            for key in candidates:
+                rule = self._active_index.get(key)
+                if rule is not None:
+                    return rule
+        return None
+
+    def _find_internal_cost_rule(
+        self,
+        meter_key: str,
+        *,
+        provider: str = "*",
+        model: str = "*",
+        rate_card_id: str = "default",
+    ) -> RateCardRule | None:
+        prov = (provider or "*").strip().lower() or "*"
+        mod = (model or "*").strip() or "*"
+        mod_suffix = mod.rsplit("/", 1)[-1] if "/" in mod else mod
+        candidates: list[tuple[str, str, str, str, str]] = []
+        for card_id in (rate_card_id,) if rate_card_id == "default" else (rate_card_id, "default"):
+            candidates.append((card_id, "internal_cost", meter_key, prov, mod))
+            candidates.append((card_id, "internal_cost", meter_key, "*", mod))
+            if mod_suffix != mod:
+                candidates.append((card_id, "internal_cost", meter_key, prov, mod_suffix))
+                candidates.append((card_id, "internal_cost", meter_key, "*", mod_suffix))
+            candidates.append((card_id, "internal_cost", meter_key, prov, "*"))
+            candidates.append((card_id, "internal_cost", meter_key, "*", "*"))
+        with self._lock:
+            self._ensure_fresh_index_unlocked()
+            for key in candidates:
+                rule = self._active_index.get(key)
+                if rule is not None:
+                    return rule
+        return None
+
+    def calculate_operation_credits(
+        self,
+        meter_key: str,
+        input_units: int = 0,
+        *,
+        sub_operation: str = "*",
+        billing_mode: str = "managed",
+        rate_card_id: str = "default",
+    ) -> tuple[int, int]:
+        """Return ``(milli_credits, rate_card_version)`` for a customer operation."""
+        if meter_key == MeterKey.OP_MEMORY_DELETE:
+            return 0, self.active_version(rate_card_id, "credit_rule")
+
+        rule = self._find_credit_rule(
+            meter_key,
+            billing_mode=billing_mode,
+            sub_operation=sub_operation or "*",
+            rate_card_id=rate_card_id,
+        )
+        if rule is None:
+            return 0, self.active_version(rate_card_id, "credit_rule")
+
+        units = max(0, int(input_units or 0))
+        steps = ceil_div(units, rule.unit_step) if rule.step_milli_credits > 0 else 0
+        raw_milli = int(rule.base_milli_credits) + steps * int(rule.step_milli_credits)
+
+        # Apply billing_mode discount only when rule did not match an explicit mode override.
+        if rule.match_provider == "*" and billing_mode in self._mode_multipliers:
+            multiplier = self._mode_multipliers[billing_mode]
+            if multiplier != 1000:
+                raw_milli = (raw_milli * multiplier + 500) // 1000
+
+        return max(0, raw_milli), int(rule.version)
+
+    def calculate_storage_hourly_credits(
+        self,
+        meter_key: str,
+        quantity_units: int,
+        *,
+        billing_mode: str = "managed",
+        rate_card_id: str = "default",
+    ) -> tuple[int, int]:
+        """Return ``(hourly_milli_credits, rate_card_version)`` for one hourly snapshot."""
+        qty = max(0, int(quantity_units or 0))
+        rule = self._find_credit_rule(
+            meter_key,
+            billing_mode=billing_mode,
+            sub_operation="*",
+            rate_card_id=rate_card_id,
+        )
+        if rule is None or qty == 0:
+            return 0, (int(rule.version) if rule else self.active_version(rate_card_id, "credit_rule"))
+
+        multiplier = (
+            self._mode_multipliers[billing_mode]
+            if rule.match_provider == "*" and billing_mode in self._mode_multipliers
+            else 1000
+        )
+        denominator = int(rule.unit_step) * 24 * 1000
+        numerator = qty * int(rule.step_milli_credits) * multiplier
+        # Single exact half-up rounding across hourly amortization and billing_mode multiplier.
+        hourly_milli = (numerator * 2 + denominator) // (2 * denominator)
+        return max(0, hourly_milli), int(rule.version)
+
+    def calculate_internal_cost(
+        self,
+        token_kind: str,
+        tokens: int,
+        *,
+        provider: str = "*",
+        model: str = "*",
+        local_cache_hit: bool = False,
+        rate_card_id: str = "default",
+    ) -> tuple[int, str, int]:
+        """Return ``(internal_cost_micros, currency, rate_card_version)`` for dark-ledger cost."""
+        meter_key = TokenKind.METER_BY_KIND.get(token_kind, f"internal.{token_kind}")
+        rule = self._find_internal_cost_rule(
+            meter_key,
+            provider=provider,
+            model=model,
+            rate_card_id=rate_card_id,
+        )
+        version = int(rule.version) if rule else self.active_version(rate_card_id, "internal_cost")
+        currency = rule.currency if rule else self._currency
+        if local_cache_hit or tokens <= 0 or rule is None:
+            return 0, currency, version
+        toks = max(0, int(tokens))
+        cost_micros = (toks * int(rule.internal_cost_micros) * 2 + rule.unit_step) // (2 * rule.unit_step)
+        return max(0, cost_micros), currency, version
+
+    def credit_value_micros(self, milli_credits: int) -> int:
+        """Convert billed milli-credits to benchmark internal revenue micros (ROOT margin view)."""
+        mc = int(milli_credits)
+        sign = -1 if mc < 0 else 1
+        mag = (abs(mc) * self._credit_price_micros * 2 + MILLI_CREDITS_PER_CREDIT) // (
+            2 * MILLI_CREDITS_PER_CREDIT
+        )
+        return sign * mag
