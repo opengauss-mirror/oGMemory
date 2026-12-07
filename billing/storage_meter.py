@@ -7,7 +7,7 @@ import json
 import logging
 import re
 import threading
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
@@ -40,6 +40,8 @@ class StorageMeteringJob:
     - ``skills`` (managed & generated skills) -> ``storage.memory``
     - ``vector_index`` (L0/L1/L2 vector records) -> ``storage.vector``
     - ``traces`` (trace_events + trace_sessions) -> ``storage.trace``
+
+    Hybrid deployments use SQL for cataloged content and AGFS for trace data.
     """
 
     def __init__(
@@ -58,9 +60,12 @@ class StorageMeteringJob:
         self._store = store
         self._calculator = calculator
         self._backend = str(backend or "sql").lower()
+        if self._backend == "hybrid" and (sql_pool is None or agfs_client is None):
+            raise ValueError("Hybrid storage metering requires a SQL pool and an AGFS client")
         self._sql_pool = sql_pool
         self._agfs_client = agfs_client
         self._agfs_mount_prefix = str(agfs_mount_prefix or "/local").rstrip("/")
+        self._agfs_trace_root = f"{self._agfs_mount_prefix}/.ogmemory/trace-store/accounts"
         self._vector_count = vector_count
         self._interval_sec = max(10, int(interval_sec))
         self._stop = threading.Event()
@@ -111,7 +116,9 @@ class StorageMeteringJob:
     ) -> list[StorageSnapshot]:
         """Collect one hourly storage snapshot across accounts (or a single account)."""
         snap_hour = floor_hour(ensure_utc(snapshot_time) if snapshot_time else utc_now())
-        if self._backend == "sql" and self._sql_pool is not None:
+        if self._backend == "hybrid":
+            raw_metrics = self._scan_hybrid(account_id=account_id)
+        elif self._backend == "sql" and self._sql_pool is not None:
             raw_metrics = self._scan_sql(account_id=account_id)
         elif self._agfs_client is not None:
             raw_metrics = self._scan_agfs(account_id=account_id)
@@ -176,17 +183,18 @@ class StorageMeteringJob:
                 logger.warning("Storage metering account discovery failed for %s: %s", table, exc)
         return sorted(accounts)
 
-    def _scan_sql(self, *, account_id: str | None = None) -> dict[str, list[_StorageMetric]]:
-        known_accounts = {account_id} if account_id is not None else set(self._store.list_known_accounts())
+    def _scan_sql(
+        self, *, account_id: str | None = None, extra_accounts: Iterable[str] = (),
+    ) -> dict[str, list[_StorageMetric]]:
+        known_accounts = {account_id} if account_id is not None else set(self._store.list_known_accounts()).union(extra_accounts)
         metrics = {}
         conn = self._sql_pool.get_connection()
         try:
             with conn.cursor() as cur:
                 dialect = self._sql_pool.sql_dialect
-                tables = {
-                    table for table in ("context_nodes", *(row[0] for row in _SQL_STORAGE_FIELDS))
-                    if dialect.table_exists(cur, table)
-                }
+                source_tables = (name for name, resource, _, _ in _SQL_STORAGE_FIELDS
+                                 if self._backend != "hybrid" or resource != "traces")
+                tables = {table for table in ("context_nodes", *source_tables) if dialect.table_exists(cur, table)}
                 accounts = [account_id] if account_id is not None else self._discover_sql_accounts(conn, cur, known_accounts)
                 for acct in accounts:
                     try:
@@ -205,7 +213,10 @@ class StorageMeteringJob:
 
     def _scan_sql_account(self, cur: Any, account_id: str, tables: set[str]) -> list[_StorageMetric]:
         json_text = self._sql_pool.sql_dialect.json_text_cast
-        totals = dict.fromkeys(("memory_nodes", "skills", "archives", "traces"), (0, 0))
+        resources = ("memory_nodes", "skills", "archives")
+        if self._backend != "hybrid":
+            resources += ("traces",)
+        totals = dict.fromkeys(resources, (0, 0))
         if "context_nodes" in tables:
             cur.execute(
                 f"""
@@ -298,12 +309,18 @@ class StorageMeteringJob:
             return account_id
         return None
 
-    def _discover_agfs_accounts(self, accounts_root: str, trace_root: str) -> list[str]:
+    def _discover_agfs_accounts(self, accounts_root: str) -> list[str]:
         accounts = set(self._store.list_known_accounts())
         for entry in self._ls_agfs(accounts_root, optional=True):
             name, is_dir, _ = self._agfs_entry(entry)
             if is_dir and self._safe_component(name) and not name.startswith("."):
                 accounts.add(name)
+        accounts.update(self._discover_agfs_trace_accounts())
+        return sorted(accounts)
+
+    def _discover_agfs_trace_accounts(self) -> set[str]:
+        accounts = set()
+        trace_root = self._agfs_trace_root
         for entry in self._ls_agfs(trace_root, optional=True):
             shard, is_dir, _ = self._agfs_entry(entry)
             if not is_dir or not isinstance(shard, str) or not re.fullmatch(r"[0-9a-f]{64}", shard):
@@ -314,12 +331,27 @@ class StorageMeteringJob:
                     accounts.add(account_id)
             except Exception as exc:
                 logger.warning("Storage metering trace account discovery deferred for %s: %s", shard, exc)
-        return sorted(accounts)
+        return accounts
+
+    def _scan_hybrid(self, *, account_id: str | None) -> dict[str, list[_StorageMetric]]:
+        trace_accounts = self._discover_agfs_trace_accounts() if account_id is None else ()
+        sql_metrics = self._scan_sql(account_id=account_id, extra_accounts=trace_accounts)
+        measurements = {}
+        for acct, metrics in sql_metrics.items():
+            shard = hashlib.sha256(acct.encode()).hexdigest()
+            try:
+                count, size = self._walk_agfs_bytes(f"{self._agfs_trace_root}/{shard}")
+                measurements[acct] = [*metrics, ("traces", count, size)]
+            except Exception as exc:
+                if account_id is not None:
+                    raise
+                logger.warning("Storage metering deferred for account %r: %s", acct, exc)
+        return measurements
 
     def _scan_agfs(self, *, account_id: str | None = None) -> dict[str, list[_StorageMetric]]:
         accounts_root = f"{self._agfs_mount_prefix}/accounts"
-        trace_root = f"{self._agfs_mount_prefix}/.ogmemory/trace-store/accounts"
-        accounts = [account_id] if account_id is not None else self._discover_agfs_accounts(accounts_root, trace_root)
+        trace_root = self._agfs_trace_root
+        accounts = [account_id] if account_id is not None else self._discover_agfs_accounts(accounts_root)
         metrics = {}
         for acct in accounts:
             try:

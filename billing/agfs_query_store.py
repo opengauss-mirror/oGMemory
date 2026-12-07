@@ -22,6 +22,7 @@ from billing.models import (
     micros_to_amount,
     milli_credits_to_credits,
     utc_now,
+    validate_milli_credits,
 )
 from billing.store import (
     VALID_COST_MARGIN_GROUP_BY,
@@ -657,8 +658,7 @@ class _AGFSBillingQueryMixin:
         return AccountSubscription.from_dict(raw) if raw is not None else None
 
     def append_ledger_entry(self, entry: CreditLedgerEntry) -> tuple[CreditLedgerEntry, AccountSubscription]:
-        if isinstance(entry.delta_milli_credits, bool) or not isinstance(entry.delta_milli_credits, int):
-            raise ValueError("delta_milli_credits must be an integer")
+        delta = validate_milli_credits(entry.delta_milli_credits, field="delta_milli_credits")
         if not isinstance(entry.idempotency_key, str) or not entry.idempotency_key.strip():
             raise ValueError("idempotency_key must be a non-empty string")
         if not isinstance(entry.ledger_id, str) or not entry.ledger_id.strip():
@@ -690,6 +690,7 @@ class _AGFSBillingQueryMixin:
             if lid_exists:
                 raise ValueError(f"duplicate ledger_id: {entry.ledger_id}")
 
+            new_balance = validate_milli_credits(sub.milli_credit_balance + delta, field="milli_credit_balance")
             prev_seq = self._valid_seq(raw_sub.get("_ledger_seq")) if raw_sub is not None else None
             if prev_seq is None:
                 all_rows, clean = self._read_clean_ledger_rows_unlocked(entry.account_id)
@@ -698,7 +699,6 @@ class _AGFSBillingQueryMixin:
                 prev_seq = max((self._valid_seq(r.get("_commit_seq")) or 0 for r in all_rows), default=0)
             next_seq = prev_seq + 1
 
-            new_balance = int(sub.milli_credit_balance) + int(entry.delta_milli_credits)
             recorded = replace(entry, balance_after=new_balance)
             updated_sub = replace(sub, milli_credit_balance=new_balance, quota_overrides=dict(sub.quota_overrides), updated_at=utc_now())
             sub_payload = {**updated_sub.to_dict(), "_ledger_seq": next_seq}

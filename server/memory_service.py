@@ -798,6 +798,8 @@ class MemoryService:
         # Shared embedding provider for the read API and outbox worker.
         self._embedder = None
         self._model_usage_store = None
+        self._billing_service = None
+        self._billing_paused = False
         # Candidate-local retrieval owns a distinct provider client whose
         # embedding-result cache is disabled.  It deliberately shares no
         # vectors or corpus state with the durable read/outbox path.
@@ -834,6 +836,8 @@ class MemoryService:
             from service.migration.service_admission import install
             install(self, admission)
         if not defer_start and (admission is None or admission.store.status() is None):
+            if getattr(self._cfg, "billing_enabled", False):
+                self.get_billing_service()
             if getattr(self._cfg, "tool_result_externalization_enabled", False):
                 self._initialize_tool_result_externalization(tool_result_store)
             if self._cfg.skill_sedimentation_enabled:
@@ -916,6 +920,12 @@ class MemoryService:
             self._extraction_discovery = None
 
     def _resume_after_migration(self):
+        if getattr(self, "_billing_paused", False):
+            if not self._stop_billing(5.0):
+                return False
+            self._billing_paused = False
+        if getattr(self._cfg, "billing_enabled", False):
+            self.get_billing_service()
         self._outbox_stop.clear()
         self._extraction_retry._stop.clear()
         if self._extraction_discovery is not None:
@@ -1190,6 +1200,73 @@ class MemoryService:
         if tracker is not None:
             tracker.set_usage_store(self._get_model_usage_store())
         return provider
+
+    @_serialize_lazy_initialization("_billing_service")
+    def get_billing_service(self):
+        if self._billing_paused or not getattr(self._cfg, "billing_enabled", False):
+            return None
+        if self._billing_service is not None:
+            return self._billing_service
+
+        from billing.calculator import CreditCalculator
+        from billing.models import BillingConfig
+        from billing.service import BillingService
+        from billing.storage_meter import StorageMeteringJob
+        from fs.sql_adapter.dialect import infer_sql_driver_for_dialect_or_dsn
+
+        config = BillingConfig.from_ogmem_config(self._cfg)
+        scan_backend = "agfs"
+        if self._use_sql_metadata:
+            scan_backend = "sql" if self._use_sql else "hybrid"
+        sql_ledger = config.storage_backend == "sql" or (
+            config.storage_backend == "auto" and scan_backend == "sql" and infer_sql_driver_for_dialect_or_dsn(
+                self._cfg.sql_dialect, self._cfg.sql_connection_string,
+            ).name == "psycopg2"
+        )
+        sql_pool = self._get_shared_sql_pool() if scan_backend != "agfs" or sql_ledger else None
+        agfs_client = self._get_agfs_client() if scan_backend != "sql" or not sql_ledger else None
+        if sql_ledger:
+            from billing.sql_store import SQLBillingStore
+
+            if sql_pool is None:
+                raise ValueError("SQL billing requires an openGauss or PostgreSQL connection")
+            store = SQLBillingStore(pool=sql_pool)
+        else:
+            from billing.agfs_store import AGFSBillingStore
+
+            store = AGFSBillingStore(client=agfs_client, mount_prefix=self._mount_prefix)
+            if not store.supports_trace_accounting:
+                raise ValueError("AGFS billing requires a LocalFS mount")
+
+        calculator = CreditCalculator(rate_card_path=config.rate_card_path, store=store)
+
+        def vector_count(account):
+            return self._get_shared_vector_index().count(filters={"account_id": account})
+
+        meter = StorageMeteringJob(
+            store=store, calculator=calculator, backend=scan_backend,
+            sql_pool=sql_pool, agfs_client=agfs_client, agfs_mount_prefix=self._mount_prefix,
+            vector_count=None if self._agfs_retrieval_enabled else vector_count,
+            interval_sec=config.storage_snapshot_interval_sec,
+        )
+        self._billing_service = BillingService(
+            config=config, store=store, calculator=calculator, storage_meter=meter,
+            audit_service=self.get_audit_service(),
+        )
+        if config.storage_snapshot_enabled:
+            meter.start()
+        return self._billing_service
+
+    def _stop_billing(self, timeout):
+        with self._init_lock:
+            self._billing_paused = True
+            billing = getattr(self, "_billing_service", None)
+        if billing is not None:
+            if not billing.shutdown(timeout=timeout):
+                return False
+            with self._init_lock:
+                self._billing_service = None
+        return True
 
     def _get_outbox_store(self, fs):
         """Create the appropriate OutboxStore implementation based on config."""
@@ -3563,6 +3640,8 @@ class MemoryService:
         if self._tool_result_io_runner is not None and not self._tool_result_io_runner.wait_idle(remaining()):
             return False
         if self._space_content_store is not None and not self._space_content_store.close(timeout=remaining()):
+            return False
+        if not self._stop_billing(remaining()):
             return False
         return self._agfs_fts is None or self._agfs_fts.close(remaining())
 

@@ -745,7 +745,7 @@ class OpenGaussDialect(PostgreSQLDialect):
             MERGE INTO billing_account_subscriptions target
             USING (
                 SELECT %s::varchar AS account_id, %s::varchar AS plan_id, %s::varchar AS billing_mode,
-                       %s::varchar AS status, %s::bigint AS milli_credit_balance,
+                       %s::varchar AS status, CAST(%s AS BIGINT) AS milli_credit_balance,
                        %s::integer AS alert_threshold_pct, %s::jsonb AS quota_overrides, %s::varchar AS webhook_url
             ) source ON (target.account_id = source.account_id)
             WHEN MATCHED THEN UPDATE SET
@@ -769,7 +769,8 @@ class OpenGaussDialect(PostgreSQLDialect):
             MERGE INTO billing_credit_ledger target
             USING (
                 SELECT %s::varchar AS ledger_id, %s::varchar AS account_id, %s::varchar AS idempotency_key,
-                       %s::varchar AS entry_type, %s::bigint AS delta_milli_credits, %s::bigint AS balance_after,
+                       %s::varchar AS entry_type, CAST(%s AS BIGINT) AS delta_milli_credits,
+                       CAST(%s AS BIGINT) AS balance_after,
                        %s::varchar AS ref_type, %s::varchar AS ref_id, %s::text AS note, %s::timestamptz AS created_at
             ) source ON (target.account_id = source.account_id AND target.idempotency_key = source.idempotency_key)
             WHEN NOT MATCHED THEN INSERT

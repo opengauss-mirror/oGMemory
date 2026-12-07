@@ -8,6 +8,8 @@ import psycopg2
 import pytest
 from psycopg2.extensions import cursor
 
+from billing.models import CreditLedgerEntry
+from billing.sql_store import SQLBillingStore
 from commit.sql_outbox_store import SQLOutboxStore
 from core.errors import ConcurrentModificationError, NodeNotFoundError
 from core.models import CandidateMemory, ContextNode, RelationEdge, RequestContext
@@ -23,6 +25,37 @@ def opengauss_sql_dsn():
     if not dsn:
         pytest.skip("OGMEM_OPENGAUSS_SQL_DSN is not configured")
     return dsn
+
+
+def test_opengauss_wallet_persists_minimum_bigint(opengauss_sql_dsn):
+    account_id = f"ogmem-wallet-{uuid.uuid4().hex[:12]}"
+    minimum = -(1 << 63)
+    pool = SharedConnectionPool(opengauss_sql_dsn, dialect="opengauss")
+    try:
+        store = SQLBillingStore(pool=pool)
+        change = CreditLedgerEntry(account_id=account_id, idempotency_key="minimum", entry_type="adjust",
+                                   delta_milli_credits=minimum)
+        entry, subscription = store.append_ledger_entry(change)
+        assert entry.delta_milli_credits == entry.balance_after == minimum
+        assert subscription.milli_credit_balance == minimum
+        retry, _ = store.append_ledger_entry(change)
+        assert retry.ledger_id == entry.ledger_id
+        assert store.list_ledger_entries(account_id)["count"] == 1
+
+        updated = store.upsert_subscription(replace(subscription, alert_threshold_pct=63))
+        assert updated.milli_credit_balance == store.get_subscription(account_id).milli_credit_balance == minimum
+        assert updated.alert_threshold_pct == 63
+    finally:
+        conn = pool.get_connection()
+        try:
+            SQLContextFS.bind_tenant(conn, account_id)
+            with conn.cursor() as cur:
+                for table in ("billing_credit_ledger", "billing_account_subscriptions", "billing_known_accounts"):
+                    cur.execute(f"DELETE FROM {table} WHERE account_id = %s", (account_id,))
+            conn.commit()
+        finally:
+            pool.return_connection(conn)
+            pool.close_all()
 
 
 def test_opengauss_sql_context_storage_round_trip(opengauss_sql_dsn):
