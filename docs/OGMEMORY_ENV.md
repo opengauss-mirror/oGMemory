@@ -131,6 +131,8 @@ cache:
 
 ### 决策模型配置（`decision`）
 
+抽取选型需有效 `decision` 并显式启用 `memory.extraction.decision_tool_selection_enabled`（环境变量 `OGMEM_EXTRACTION_DECISION_TOOL_SELECTION_ENABLED`，默认 `false`），独立于检索重排。发送的数据见 [决策模型参考](integrations/backends/decision-models_zh.md#抽取模式)。
+
 `decision` 独立于生成式 `llm`，采用显式 opt-in 机制（仅设置环境变量不会启用）。适用于 Jev 协议兼容服务（TypeSafe / Vercel AI Gateway / 自托管 Laya）。详细协议、重排与 Lazy 控制器说明见 [Jev 兼容决策模型参考](integrations/backends/decision-models_zh.md)。
 
 | YAML 路径 | 环境变量 | 默认值 | 说明 |
@@ -385,7 +387,7 @@ retrieval:
 **抽取模式行为说明：**
 - **`fast`（默认）**：每批单次 LLM 调用同时生成新记忆卡、已读取旧卡更新及会话摘要，服务端校验操作与旧卡版本，并按本地规则写归档摘要。支持已注册的 profile、entity、preference、event、pattern、case、tool、skill、fact 等类型。若长批次出现截断，可将 `llm.max_tokens` 从 `4096` 调至模型支持的 `8192`。
 - **`eager`**：预取已有相关记忆后执行原生单轮或双轮抽取，兼容目录摘要与两阶段节点处理。
-- **`lazy`**：通过有轮次上限的 ReAct 循环按需读取旧记忆并写入；配置 `decision` 块后自动切换为 JEV 决策控制器。
+- **`lazy`**：通过有轮次上限的原生 LLM ReAct 循环按需读取旧记忆；显式启用抽取选型开关后，在循环前使用 JEV 选工具。
 
 ### 工具结果外化与缓存延迟优化（`tool_result_externalization` / `tool_result_optimization`）
 

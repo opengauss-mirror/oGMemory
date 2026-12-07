@@ -36,6 +36,7 @@ from extraction.incremental_edit import (
     coalesce_incremental_edits,
     incremental_read_key,
 )
+from extraction.occurrence_qualification import prompt_fits
 from extraction.prefetch import MemoryPrefetcher, PrefetchResult
 from extraction.schemas.registry import SchemaRegistry
 from extraction.tool_builder import (
@@ -240,7 +241,10 @@ class ExtractionReActLoop(ReactLoop):
         )
         selected_sections = None
         if self._activation_enabled or not supports_assembly(self._prompt_manager):
-            assembly_contract = AssemblyContract(available, (), "lazy", "full", "unsupported_template")
+            assembly_contract = AssemblyContract(
+                available, (), "lazy", "full", "unsupported_template",
+                system_prompt_filtered=False, examples_filtered=False,
+            )
         elif assembly_contract is None:
             if categories is None:
                 selection = select_assembly(
@@ -255,7 +259,11 @@ class ExtractionReActLoop(ReactLoop):
                 scope, reason = selection.scope, selection.reason
             else:
                 scope, reason = "scoped" if categories else "no_task", None
-            assembly_contract = AssemblyContract(categories, (), "lazy", scope, reason)
+            assembly_contract = AssemblyContract(
+                categories, (), "lazy", scope, reason,
+                system_prompt_filtered=scope == "scoped",
+                examples_filtered=scope == "scoped",
+            )
             if scope == "scoped":
                 variables = prompt_parts.template_variables if prompt_parts is not None else {}
                 try:
@@ -263,11 +271,16 @@ class ExtractionReActLoop(ReactLoop):
                         "extraction", assembly_contract, variables)
                 except UnsupportedAssemblyTemplateError:
                     assembly_contract = AssemblyContract(
-                        available, (), "lazy", "full", "unsupported_template")
+                        available, (), "lazy", "full", "unsupported_template",
+                        system_prompt_filtered=False, examples_filtered=False,
+                    )
         self._assembly_categories = (None if assembly_contract.scope == "full"
                                      else assembly_contract.categories)
         self._extraction_tools = (self._base_extraction_tools if self._assembly_categories is None
             else tools_for_categories(self._base_extraction_tools, self._registry, self._assembly_categories))
+        if assembled_tools is not None:
+            self._extraction_tools = [tool for tool in assembled_tools
+                                      if tool["name"] in {t["name"] for t in self._base_extraction_tools}]
         self._prompt_parts = prompt_parts
         self._update_instruction = build_update_instruction(
             self._registry, self._assembly_categories
@@ -337,7 +350,8 @@ class ExtractionReActLoop(ReactLoop):
     def _render_selected_sections(self, template, contract, variables):
         render = self._prompt_manager.render
         return (
-            render(template, "system_prompt", categories=contract.categories, **variables),
+            render(template, "system_prompt",
+                   categories=contract.categories if contract.system_prompt_filtered else None, **variables),
             render(template, "examples", categories=contract.categories),
             render(template, "lazy_tools_instruction", categories=contract.categories),
         )
@@ -373,8 +387,9 @@ class ExtractionReActLoop(ReactLoop):
             examples = ""
         if self._prompt_parts is not None and self._prompt_parts.output_instruction:
             output_instruction = self._prompt_parts.output_instruction
-        system_content = f"{system_prompt}\n\n{identity_block}\n\n{lazy_tools}\n\n{examples}\n\n{output_instruction}"
-        system_content += "\n\n" + self._update_instruction
+        system_prefix = f"{system_prompt}\n\n{identity_block}\n\n{lazy_tools}\n\n"
+        system_suffix = f"\n\n{output_instruction}\n\n{self._update_instruction}"
+        system_content = f"{system_prefix}{examples}{system_suffix}"
 
         messages = [{"role": "system", "content": system_content}]
 
@@ -399,6 +414,15 @@ class ExtractionReActLoop(ReactLoop):
             "content": f"## Conversation\n\n{conversation_text}",
         })
 
+        # Prepared JEV assembly retains available demonstrations. Native Lazy
+        # instructions and prefetch can consume the remaining budget at send time.
+        if (examples and self._prompt_parts is not None
+                and self._assembly_contract.scope == "scoped"
+                and not self._assembly_contract.system_prompt_filtered
+                and not prompt_fits(messages, {"tools": self._all_tools})):
+            messages[0]["content"] = system_prefix + system_suffix
+            self._prompt_parts = replace(self._prompt_parts, include_examples=False)
+            self._assembly_contract = replace(self._assembly_contract, examples_filtered=False)
         return messages
 
     def _format_prefetch_hints(self, uri_hints: list[dict]) -> str:

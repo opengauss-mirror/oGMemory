@@ -90,6 +90,7 @@ internal_tool_usage_tracker=None,
         relation_candidate_service=None,
         extraction_engine: str = "llm",
         deterministic_config=None,
+        decision_client=None,
     ):
         """Initialize the API with required dependencies.
 
@@ -105,6 +106,7 @@ internal_tool_usage_tracker: Optional tracker for oGMem internal tool calls
             extraction_mode: Extraction mode — "eager", "lazy", or "fast". Defaults to "eager".
             directory_summary_enabled: Whether to register directory summary events
         """
+        self._decision_client = decision_client
         self._fs = fs
         self._llm = llm
         self._outbox_store = outbox_store
@@ -206,6 +208,7 @@ internal_tool_usage_tracker: Optional tracker for oGMem internal tool calls
             pm = PromptManager()
             return [Extractor(
                 self._llm,
+                decision_client=self._decision_client,
                 prompt_manager=pm,
                 mode=self._extraction_mode,
                 source_occurrence_reconciliation_enabled=self._source_occurrence_reconciliation_enabled,
@@ -228,6 +231,7 @@ internal_tool_usage_tracker: Optional tracker for oGMem internal tool calls
             # Fall back to default prompt construction if the template system is unavailable.
             return [Extractor(
                 self._llm,
+                decision_client=self._decision_client,
                 mode=self._extraction_mode,
                 source_occurrence_reconciliation_enabled=self._source_occurrence_reconciliation_enabled,
                 defer_semantic=self._defer_semantic,

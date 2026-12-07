@@ -899,6 +899,7 @@ class OgMemConfig:
     deterministic_spacy_model_zh: str = DeterministicConfig.spacy_model_zh
     deterministic_on_model_missing: str = DeterministicConfig.on_model_missing
     knowledge_base: KnowledgeBaseConfig = field(default_factory=KnowledgeBaseConfig)
+    decision_tool_selection_enabled: bool = False
 
     @property
     def evidence_enabled(self) -> bool:
@@ -940,6 +941,10 @@ class OgMemConfig:
             raise ValueError("retrieval.decision_rerank_enabled must be a boolean")
         if self.retrieval_decision_rerank_enabled and self.decision is None:
             raise ValueError("retrieval.decision_rerank_enabled requires decision configuration")
+        if type(self.decision_tool_selection_enabled) is not bool:
+            raise ValueError("memory.extraction.decision_tool_selection_enabled must be a boolean")
+        if self.decision_tool_selection_enabled and self.decision is None:
+            raise ValueError("memory.extraction.decision_tool_selection_enabled requires decision configuration")
         if type(self.source_occurrence_reconciliation_enabled) is not bool:
             raise ValueError("source_occurrence_reconciliation_enabled must be a boolean")
         if type(self.card_format_enabled) is not bool:
@@ -2403,6 +2408,10 @@ class OgMemConfig:
             node_processing_enabled=_resolve_bool(
                 memory.get("extraction", {}).get("node_processing_enabled"),
                 "OGMEM_NODE_PROCESSING_ENABLED", False,
+            ),
+            decision_tool_selection_enabled=_resolve_bool(
+                memory.get("extraction", {}).get("decision_tool_selection_enabled"),
+                "OGMEM_EXTRACTION_DECISION_TOOL_SELECTION_ENABLED", False,
             ),
             source_occurrence_reconciliation_enabled=_resolve_bool(
                 memory.get("extraction", {}).get("source_occurrence_reconciliation_enabled"),

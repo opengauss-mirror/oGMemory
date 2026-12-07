@@ -248,6 +248,7 @@ sharing:
 # ---- Memory Extraction [all] ----
 memory:
   extraction:
+    decision_tool_selection_enabled: false # Opt in to sending conversation/user/tool statistics to decision for eager/lazy tool selection.
     card_format_enabled: false  # Validate entity/preference cards and recover malformed output in background.
     mode: fast                    # [all] fast (one extraction and decision call per batch) / eager / lazy
     node_processing_enabled: false # [all] eager or lazy extraction followed by topic node processing

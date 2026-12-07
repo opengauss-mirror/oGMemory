@@ -3598,7 +3598,7 @@ class MemoryService:
 
     @_serialize_lazy_initialization("_decision_client")
     def get_decision_client(self):
-        """One optional protocol client for retrieval reranking."""
+        """One optional protocol client for retrieval reranking and extraction selection."""
         config = getattr(self._cfg, "decision", None)
         if config is None:
             return None
@@ -3838,6 +3838,7 @@ class MemoryService:
                     vector_index,embedder,ContextReader(fs=fs,storage_backend=self._cfg.storage_backend))))
 
         write_api = MemoryWriteAPI(
+            decision_client=(self.get_decision_client() if self._cfg.decision_tool_selection_enabled else None),
             fs=fs,
             llm=self.get_llm(),
             outbox_store=outbox,
