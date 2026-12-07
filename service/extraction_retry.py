@@ -328,19 +328,26 @@ class ExtractionRetryWorker:
             ctx.session_id, request_id, archive_id, ready_at_ms, started_ms, ready_wait_ms, task["attempts"],
         )
         @contextmanager
-        def publication_scope():
+        def _lease_scope():
             with service._session_mutation_scope(ctx):
                 current = journal.batch.get("retry_task", {})
                 if current.get("lease_token") != token or current.get("lease_until", 0) <= time.time():
                     raise SessionMutationBusyError("agent extraction lease is no longer owned")
                 yield
 
+        @contextmanager
+        def publication_scope():
+            with journal.acquire_publication_scope(_lease_scope, lease_token=token, stop_event=self._stop):
+                yield
+
+        publication_scope._retries_settled_agfs_lock = True
+
         done = threading.Event()
 
         def renew():
             while not done.wait(AGENT_LEASE_SECONDS / 3):
                 try:
-                    with publication_scope():
+                    with _lease_scope():
                         def extend(batch):
                             batch["retry_task"]["lease_until"] = time.time() + AGENT_LEASE_SECONDS
                         journal.mutate(extend, capture_events=False)
