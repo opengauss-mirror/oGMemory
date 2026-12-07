@@ -15,6 +15,148 @@ from fs.sql_adapter.dialect import SQLDialect, resolve_sql_dialect
 logger = logging.getLogger(__name__)
 
 _SCHEMA_SQL = (Path(__file__).parent / "db_schema.sql").read_text(encoding="utf-8")
+_MYSQL_SCHEMA_SQL = (Path(__file__).parent / "db_schema_mysql.sql").read_text(encoding="utf-8")
+_MYSQL_TRIGGER_ALREADY_EXISTS_ERRNO = 1359
+_MYSQL_COMPOUND_DDL_OBJECTS = frozenset({"TRIGGER", "PROCEDURE", "FUNCTION", "EVENT"})
+_MYSQL_END_MODIFIERS = frozenset({"IF", "LOOP", "WHILE", "REPEAT"})
+
+
+def _tokenize_mysql_ddl(sql: str) -> list[tuple[str, str, int, int]]:
+    """Tokenize MySQL DDL into (kind, text, start, end), skipping whitespace and comments."""
+    tokens: list[tuple[str, str, int, int]] = []
+    i, n = 0, len(sql)
+    while i < n:
+        ch = sql[i]
+        if ch.isspace():
+            i += 1
+        elif ch == "-" and i + 1 < n and sql[i + 1] == "-" and (i + 2 == n or sql[i + 2] in " \t\r\n"):
+            nl = sql.find("\n", i + 2)
+            i = n if nl == -1 else nl + 1
+        elif ch == "#":
+            nl = sql.find("\n", i + 1)
+            i = n if nl == -1 else nl + 1
+        elif ch == "/" and i + 1 < n and sql[i + 1] == "*":
+            end = sql.find("*/", i + 2)
+            i = n if end == -1 else end + 2
+        elif ch in ("'", '"', "`"):
+            start, quote = i, ch
+            i += 1
+            while i < n:
+                if quote != "`" and sql[i] == "\\" and i + 1 < n:
+                    i += 2
+                elif sql[i] == quote:
+                    if i + 1 < n and sql[i + 1] == quote:
+                        i += 2
+                    else:
+                        i += 1
+                        break
+                else:
+                    i += 1
+            tokens.append(("OTHER", sql[start:i], start, i))
+        elif ch == ";":
+            tokens.append(("SEMI", ";", i, i + 1))
+            i += 1
+        elif ch.isalpha() or ch == "_":
+            start = i
+            i += 1
+            while i < n and (sql[i].isalnum() or sql[i] in "_$"):
+                i += 1
+            tokens.append(("WORD", sql[start:i], start, i))
+        else:
+            tokens.append(("OTHER", ch, i, i + 1))
+            i += 1
+    return tokens
+
+
+def _mysql_create_object_kind(tokens: list[tuple[str, str, int, int]]) -> str | None:
+    if len(tokens) < 2 or tokens[0][0] != "WORD" or tokens[0][1].upper() != "CREATE":
+        return None
+    idx = 1
+    if idx + 1 < len(tokens) and tokens[idx][1].upper() == "OR" and tokens[idx + 1][1].upper() == "REPLACE":
+        idx += 2
+    if idx < len(tokens) and tokens[idx][0] == "WORD" and tokens[idx][1].upper() == "DEFINER":
+        idx += 1
+        if idx < len(tokens) and tokens[idx][1] == "=":
+            idx += 1
+        if idx < len(tokens):
+            idx += 1
+            if idx + 1 < len(tokens) and tokens[idx][1] == "(" and tokens[idx + 1][1] == ")":
+                idx += 2
+            elif idx + 1 < len(tokens) and tokens[idx][1] == "@":
+                idx += 2
+    return tokens[idx][1].upper() if idx < len(tokens) and tokens[idx][0] == "WORD" else None
+
+
+def split_mysql_schema_statements(sql: str | None = None) -> list[str]:
+    """Split a MySQL DDL script into executable statements, keeping BEGIN...END triggers intact."""
+    script = _MYSQL_SCHEMA_SQL if sql is None else sql
+    tokens = _tokenize_mysql_ddl(script)
+    stmts: list[str] = []
+    stmt_start: int | None = None
+    stmt_tokens: list[tuple[str, str, int, int]] = []
+    compound_stack: list[str] = []
+    i, n = 0, len(tokens)
+    while i < n:
+        kind, text, start, end = tokens[i]
+        if stmt_start is None:
+            stmt_start = start
+        stmt_tokens.append(tokens[i])
+        if kind == "WORD" and not (len(stmt_tokens) >= 2 and stmt_tokens[-2][1] == "."):
+            up = text.upper()
+            if up == "BEGIN" and _mysql_create_object_kind(stmt_tokens) in _MYSQL_COMPOUND_DDL_OBJECTS:
+                compound_stack.append("BEGIN")
+            elif up == "CASE" and compound_stack:
+                compound_stack.append("CASE")
+            elif up == "END" and compound_stack:
+                nxt = tokens[i + 1][1].upper() if i + 1 < n and tokens[i + 1][0] == "WORD" else ""
+                if nxt in _MYSQL_END_MODIFIERS:
+                    i += 1
+                    stmt_tokens.append(tokens[i])
+                elif nxt == "CASE":
+                    i += 1
+                    stmt_tokens.append(tokens[i])
+                    if compound_stack[-1] == "CASE":
+                        compound_stack.pop()
+                else:
+                    compound_stack.pop()
+        elif kind == "SEMI" and not compound_stack:
+            stmt = script[stmt_start:start].strip()
+            if stmt:
+                stmts.append(stmt)
+            stmt_start = None
+            stmt_tokens = []
+        i += 1
+    if stmt_start is not None:
+        tail = script[stmt_start:].strip()
+        if tail:
+            stmts.append(tail)
+    return stmts
+
+
+def _is_mysql_trigger_already_exists_error(exc: BaseException) -> bool:
+    args = getattr(exc, "args", ())
+    return bool(args) and type(args[0]) is int and args[0] == _MYSQL_TRIGGER_ALREADY_EXISTS_ERRNO
+
+
+def apply_mysql_schema(cur, sql: str | None = None) -> int:
+    """Execute MySQL schema DDL statement-by-statement.
+
+    Only ``CREATE TRIGGER`` statements tolerate MySQL errno 1359
+    (``ER_TRG_ALREADY_EXISTS``), allowing recovery from partially initialized
+    schemas without dropping existing triggers during routine initialization.
+    """
+    stmts = split_mysql_schema_statements(sql)
+    for stmt in stmts:
+        try:
+            cur.execute(stmt)
+        except Exception as exc:
+            if (
+                _mysql_create_object_kind(_tokenize_mysql_ddl(stmt)) == "TRIGGER"
+                and _is_mysql_trigger_already_exists_error(exc)
+            ):
+                continue
+            raise
+    return len(stmts)
 
 # Serialize DDL only for the same resolved storage target, across store pools.
 _schema_ensured: set[tuple] = set()
