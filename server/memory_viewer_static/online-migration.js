@@ -19,24 +19,33 @@ function progress(done, total, label) {
   el('progress-label').textContent = label;
 }
 let drainAnnouncementKey = null;
-function showDrain(maintenance) {
+function showDrain(maintenance, focusTarget = el('progress-heading')) {
   const details = el('drain-details'), detail = el('drain-diagnostics'), drain = maintenance?.drain;
-  details.hidden = !drain;
   if (!drain) {
+    if (details.contains(document.activeElement)) focusTarget.focus();
+    details.hidden = true;
+    details.open = false;
     detail.textContent = '';
-    if (drainAnnouncementKey !== null) el('drain-status').textContent = '排空等待详情已不可用。';
-    drainAnnouncementKey = null;
+    clearDrainAnnouncement();
     return;
   }
+  details.hidden = false;
   const participants = drain.pending_participants.map(({id, pid}) => pid ? `${id}（PID ${pid}）` : id);
   const elapsed = Number.isFinite(drain.elapsed_seconds) ? `${drain.elapsed_seconds} 秒` : '未知';
   detail.textContent = `已等待 ${elapsed} · 待处理写入登记 ${drain.pending_writes} 条 · 未确认参与者：${participants.join('、') || '无'}`;
   const key = JSON.stringify([maintenance.id, drain.pending_writes, participants]);
-  if (key !== drainAnnouncementKey) {
+  if (details.open && key !== drainAnnouncementKey) {
     el('drain-status').textContent = `等待目标排空。待处理写入登记 ${drain.pending_writes} 条，未确认参与者 ${participants.length} 个。`;
     drainAnnouncementKey = key;
   }
 }
+function clearDrainAnnouncement() {
+  if (drainAnnouncementKey !== null) el('drain-status').textContent = '';
+  drainAnnouncementKey = null;
+}
+el('drain-details').addEventListener('toggle', event => {
+  if (!event.currentTarget.open) clearDrainAnnouncement();
+});
 function controls() {
   const locked = requestBusy || activeJob !== null || uncertain || pendingSubmission !== null;
   el('recover').disabled = locked || el('recover').hidden;
@@ -66,8 +75,8 @@ async function api(path, options = {}, current = () => true) {
     if (response.status === 401 || response.status === 403) {
       ++pollGeneration; uncertain = true; clearPlan();
       el('download').hidden = true;
-      showDrain(null);
       el('login-panel').hidden = false; el('operations').hidden = true; el('connection').textContent = '请使用实例管理员身份连接。';
+      showDrain(null, el('root-key'));
       fail(error);
       controls();
     }

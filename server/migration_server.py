@@ -20,7 +20,7 @@ from werkzeug.exceptions import (
     UnsupportedMediaType,
 )
 
-from service.migration.diagnostics import _failure_diagnostic
+from service.migration.diagnostics import failure_details
 from service.migration.engine import MigrationService
 from service.migration.package import PackageError
 
@@ -115,7 +115,9 @@ class MigrationJobs:
                     else f"{type(exc).__name__}: operation failed; inspect isolated target before retrying"
                 )
                 try:
-                    diagnostic = _failure_diagnostic(exc, self.cfg, extra_secrets=(os.environ.get("OGMEM_MIGRATION_API_KEY", ""),))
+                    diagnostic, _ = failure_details(
+                        exc, self.cfg, extra_secrets=(os.environ.get("OGMEM_MIGRATION_API_KEY", ""),),
+                    )
                 except Exception:
                     diagnostic = f"{type(exc).__name__}: diagnostic unavailable"
                 # Only sanitized strings reach logging handlers; no raw exc_info.

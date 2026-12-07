@@ -183,8 +183,11 @@ test('draining diagnostics update during polling and disappear when draining end
   const details = page.getByText('排空等待详情', {exact:true});
   await details.waitFor();
   assert.equal(await diagnostics.isVisible(), false);
-  await details.click();
+  assert.equal(await announce.textContent(), '');
+  await details.focus();
+  await details.press('Enter');
   await diagnostics.filter({hasText:'已等待 8 秒 · 待处理写入登记 2 条 · 未确认参与者：observer（PID 42）'}).waitFor();
+  await announce.filter({hasText:'待处理写入登记 2 条'}).waitFor({state:'attached'});
   await announce.evaluate(node => {
     window.drainAnnouncements = 0;
     new MutationObserver(() => { window.drainAnnouncements++; }).observe(node, {childList:true});
@@ -192,15 +195,20 @@ test('draining diagnostics update during polling and disappear when draining end
   maintenance.drain.elapsed_seconds = 9;
   await diagnostics.filter({hasText:'已等待 9 秒'}).waitFor();
   assert.equal(await page.evaluate(() => window.drainAnnouncements), 0);
-  await details.click();
+  await details.press('Enter');
   assert.equal(await diagnostics.isVisible(), false);
-  await details.click();
+  await page.waitForFunction(() => !document.querySelector('#drain-status').textContent);
+  const afterClosing = await page.evaluate(() => window.drainAnnouncements);
   maintenance.drain = {pending_participants:[],pending_writes:1,elapsed_seconds:10};
-  await diagnostics.filter({hasText:'已等待 10 秒 · 待处理写入登记 1 条 · 未确认参与者：无'}).waitFor();
-  assert.equal(await page.evaluate(() => window.drainAnnouncements), 1);
+  await diagnostics.filter({hasText:'已等待 10 秒 · 待处理写入登记 1 条 · 未确认参与者：无'}).waitFor({state:'attached'});
+  assert.equal(await page.evaluate(() => window.drainAnnouncements), afterClosing);
+  await details.press('Enter');
+  await announce.filter({hasText:'待处理写入登记 1 条'}).waitFor({state:'attached'});
+  assert.equal(await page.evaluate(() => document.activeElement.tagName), 'SUMMARY');
   delete maintenance.drain;
   job.phase = 'backing_up';
-  await diagnostics.waitFor({state:'hidden'});
+  await details.waitFor({state:'hidden'});
+  assert.equal(await page.evaluate(() => document.activeElement.id), 'progress-heading');
 });
 
 for (const action of ['import', 'skipped']) {

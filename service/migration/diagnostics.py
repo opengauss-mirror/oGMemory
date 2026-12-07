@@ -19,10 +19,6 @@ def add_export_error_hint(job, exc=None):
                              'storage.migration_snapshot_timeout_seconds 后重试。')
 
 
-def _failure_diagnostic(error, cfg, *, extra_secrets=()):
-    return failure_details(error, cfg, extra_secrets=extra_secrets)[0]
-
-
 def failure_details(error, cfg, *, extra_secrets=()):
     from skills.sanitizer import sanitize_trace_text
 

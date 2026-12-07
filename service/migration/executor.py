@@ -80,6 +80,7 @@ class ExecutorStore(MaintenanceStore):
             db.execute("CREATE INDEX IF NOT EXISTS recent_jobs ON migration_jobs(json_extract(body,'$.created_at') DESC)")
 
             db.execute("CREATE TABLE IF NOT EXISTS imports (id TEXT PRIMARY KEY, binding TEXT NOT NULL, phase TEXT NOT NULL, result TEXT)")
+            self._adopt_legacy_drain(db)
             db.execute("CREATE TABLE IF NOT EXISTS migration_receipts (digest TEXT PRIMARY KEY, target TEXT NOT NULL)")
             # Earlier workers insert two positional values. Keep that table's
             # shape during rolling upgrades. Also read the short-lived inline format.
@@ -92,6 +93,30 @@ class ExecutorStore(MaintenanceStore):
                            "(digest TEXT PRIMARY KEY, created_at TEXT NOT NULL)")
                 self._lookup_receipt = ("SELECT r.target,i.created_at FROM migration_receipts r "
                                         "LEFT JOIN migration_receipt_incarnations i USING(digest) WHERE r.digest=?")
+
+    @staticmethod
+    def _adopt_legacy_drain(db):
+        if not any(column["name"] == "started_at" for column in db.execute("PRAGMA table_info(tasks)")):
+            return
+        # Earlier receipts lost the stage on interruption. Adopt those only
+        # when the gate is still blocked and no target data has been changed.
+        # Consume the old timestamp so a later restart cannot resurrect it.
+        db.execute("""
+            UPDATE tasks SET drain_started_at=started_at, started_at=NULL
+            WHERE id=(SELECT task FROM gate WHERE id=1) AND mode='import' AND phase='drain'
+              AND started_at IS NOT NULL AND drain_started_at IS NULL
+              AND COALESCE((SELECT phase FROM imports WHERE imports.id=tasks.id), 'planning')
+                  IN ('planning', 'unchanged')
+              AND EXISTS (
+                  SELECT 1 FROM migration_jobs WHERE migration_jobs.id=tasks.id
+                    AND (json_extract(body, '$.phase')='draining'
+                         OR (json_extract(body, '$.phase')='interrupted' AND (
+                             EXISTS (SELECT 1 FROM operations)
+                             OR EXISTS (SELECT 1 FROM participants WHERE participants.task=tasks.id
+                                 AND (participants.stage IS NOT tasks.phase OR participants.error IS NOT NULL))
+                         )))
+              )
+        """)
 
     @staticmethod
     def _decode_job(body):
