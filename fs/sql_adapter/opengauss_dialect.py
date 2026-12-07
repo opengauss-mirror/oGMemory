@@ -7,7 +7,7 @@ import re
 from collections.abc import Callable
 from typing import Any
 
-from fs.sql_adapter.dialect import OPENGAUSS
+from fs.sql_adapter.dialect import OPENGAUSS, DialectCapabilities
 from fs.sql_adapter.postgresql_dialect import PostgreSQLDialect
 
 _POLICY_TABLE_RE = re.compile(r"CREATE POLICY\s+\w+\s+ON\s+(\w+)", re.IGNORECASE)
@@ -53,11 +53,23 @@ END $$;
 class OpenGaussDialect(PostgreSQLDialect):
     migration_admin_query = "SELECT rolsuper OR rolsystemadmin FROM pg_roles WHERE rolname = current_user"
     name = OPENGAUSS
+    capabilities = DialectCapabilities(
+        supports_notify=False,
+        supports_batch_claim=False,
+        lock_timeout_parameter=None,
+    )
     # Select the polling outbox path and the graph queue's FOR UPDATE path.
     supports_batch_claim = False
     # Ordinary roles cannot set lockwait_timeout. statement_timeout also bounds
     # statements waiting for locks, without requiring an administrative role.
     lock_timeout_parameter = None
+
+    def _prepare_control_plane_ddl(self, ddl: str) -> str:
+        return re.sub(
+            r"(ALTER TABLE \w+ ADD COLUMN) IF NOT EXISTS ([^;]+);",
+            r"DO $$ BEGIN \1 \2; EXCEPTION WHEN duplicate_column THEN NULL; END $$;",
+            ddl,
+        )
 
     def ensure_extraction_work_account(self, cursor: Any, account_id: str) -> None:
         cursor.execute("INSERT INTO extraction_work_accounts (account_id) VALUES (%s) "
