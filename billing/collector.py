@@ -516,7 +516,11 @@ class MeteringCollector:
             if rem_trace or rem_credit or rem_cost or len(ready) != len(wal_buckets):
                 all_ok = False
                 continue
-            wal_file.unlink(missing_ok=True)
+            try:
+                wal_file.unlink(missing_ok=True)
+            except OSError as exc:
+                logger.warning("Could not remove replayed billing WAL %s: %s", wal_file.name, exc)
+                all_ok = False
         return replayed, all_ok, blocked_accounts
 
     def replay_wal(self) -> int:
@@ -541,7 +545,7 @@ class MeteringCollector:
                 return written, batch[idx:]
         return written, []
 
-    def _flush_locked(self) -> tuple[int, int, bool]:
+    def _flush_locked(self) -> tuple[int, int, bool, bool]:
         _, wal_ok, blocked_accounts = self._replay_wal_locked()
         with self._lock:
             buckets = list(self._trace_buckets.values())
@@ -558,9 +562,12 @@ class MeteringCollector:
         written_cost, failed_cost = self._flush_chunks(cost_batch, is_credit=False)
         spill_ok = self._spill_to_wal(failed_credit, failed_cost, deferred)
         self._durability_failed |= not spill_ok
-        return written_trace + written_credit, written_cost, wal_ok and not self._durability_failed
+        durable = wal_ok and not self._durability_failed
+        pending = not durable or bool(failed_credit or failed_cost or deferred)
+        pending |= self._wal_dir is not None and next(self._wal_dir.glob("wal-*.jsonl"), None) is not None
+        return written_trace + written_credit, written_cost, durable, pending
 
-    def _await_flush(self, finish: Callable[[tuple[int, int, bool]], _Result], timeout: float) -> _Result:
+    def _await_flush(self, finish: Callable[[tuple[int, int, bool, bool]], _Result], timeout: float) -> _Result:
         deadline = time.monotonic() + max(0.0, timeout)
         if not self._flush_request.acquire(timeout=max(0.0, deadline - time.monotonic())):
             raise TimeoutError("billing flush is still running")
@@ -584,6 +591,10 @@ class MeteringCollector:
 
     def flush(self, timeout: float = 5.0) -> dict[str, int]:
         return self._await_flush(lambda result: {"credit_events": result[0], "cost_events": result[1]}, timeout)
+
+    def flush_pending(self, timeout: float) -> bool:
+        """Flush buffered events and report outstanding ledger writes."""
+        return self._await_flush(lambda result: result[3], timeout)
 
     def _run_loop(self) -> None:
         while not self._stop.is_set():
