@@ -5,8 +5,10 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import math
 import threading
-from contextlib import nullcontext
+import time
+from contextlib import ExitStack, contextmanager, nullcontext
 from copy import deepcopy
 from dataclasses import asdict, replace
 
@@ -63,6 +65,7 @@ class ExtractionBatchJournal:
         journal._stage_owner = threading.get_ident()
         journal._verified_stage_results = set()
         journal.publication_scope = nullcontext
+        journal._publication_local = threading.local()
         return journal
 
     def __init__(self, manager, buffer, ctx, snapshot, *, archive_id,
@@ -73,6 +76,7 @@ class ExtractionBatchJournal:
         self._stage_owner = threading.get_ident()
         self._verified_stage_results = set()
         self.publication_scope = nullcontext
+        self._publication_local = threading.local()
         extension = buffer.runtime_extensions.get(EXTENSION_KEY, {})
         batch = extension.get("batch")
         if batch is not None:
@@ -156,8 +160,95 @@ class ExtractionBatchJournal:
                         self.buffer.runtime_extensions[EXTENSION_KEY] = prior
                 raise RecoveryPersistenceError("extraction checkpoint could not be saved")
 
+    def _active_lease_remaining(self, *, lease_token=None):
+        with self.buffer.session_state_save_lock:
+            try:
+                task = self.batch.get("retry_task")
+            except RecoveryNeedsConfirmationError:
+                return 0.0
+            if not isinstance(task, dict) or task.get("status") != "running":
+                return 0.0
+            current_token = task.get("lease_token")
+            if not isinstance(current_token, str) or not current_token:
+                return 0.0
+            if lease_token is not None and current_token != lease_token:
+                return 0.0
+            lease_until = task.get("lease_until")
+            if type(lease_until) not in (int, float) or not math.isfinite(lease_until):
+                return 0.0
+            return max(0.0, lease_until - time.time())
+
+    @contextmanager
+    def acquire_publication_scope(self, scope=None, *, lease_token=None, stop_event=None):
+        """Enter the publication lock, retrying settled AGFS conflicts while the lease holds."""
+        target = self.publication_scope if scope is None else scope
+        if scope is None and getattr(target, "_retries_settled_agfs_lock", False):
+            with target():
+                yield
+            return
+        from core.operation_deadline import current_deadline
+        from fs.sql_adapter.session_mutation import SessionMutationBusyError
+
+        if getattr(self._publication_local, "active", False):
+            with target():
+                yield
+            return
+
+        def stopped():
+            return stop_event is not None and stop_event.is_set()
+
+        def retry_budget():
+            if stopped():
+                return 0.0
+            remaining = self._active_lease_remaining(lease_token=lease_token)
+            if remaining <= 0:
+                return 0.0
+            deadline = current_deadline()
+            return remaining if deadline is None else min(remaining, max(0.0, deadline - time.monotonic()))
+
+        attempts = 0
+        while True:
+            if stopped():
+                raise SessionMutationBusyError("publication lock aborted because worker is stopping")
+            started = time.monotonic()
+            with ExitStack() as stack:
+                try:
+                    stack.enter_context(target())
+                except SessionMutationBusyError as exc:
+                    if getattr(exc, "agfs_rejection_settled", False) is not True:
+                        raise
+                    budget = retry_budget()
+                    if budget <= 0:
+                        raise
+                    attempts += 1
+                    logger.debug(
+                        "Retrying publication lock after settled AGFS conflict "
+                        "session=%s archive=%s attempt=%d budget_s=%.2f",
+                        self.ctx.session_id, self._archive_id, attempts, budget,
+                    )
+                    pause = min(max(0.0, 0.05 - (time.monotonic() - started)), budget)
+                    if pause > 0:
+                        if stop_event is not None:
+                            if stop_event.wait(pause):
+                                raise
+                        else:
+                            time.sleep(pause)
+                    if retry_budget() <= 0:
+                        raise
+                    continue
+                if stopped():
+                    raise SessionMutationBusyError("publication lock aborted because worker is stopping")
+                if attempts and retry_budget() <= 0:
+                    raise SessionMutationBusyError("publication lock retry expired before publication")
+                self._publication_local.active = True
+                try:
+                    yield
+                finally:
+                    self._publication_local.active = False
+                return
+
     def mutate(self, update, *, capture_events=True):
-        with self.publication_scope():
+        with self.acquire_publication_scope():
             with self.buffer.session_state_save_lock:
                 batch = deepcopy(self.batch)
                 update(batch)
@@ -190,7 +281,7 @@ class ExtractionBatchJournal:
         if input_digest not in self.batch.get("stage_results", {}).get(name, {}):
             return None
         from core.errors import NodeNotFoundError
-        with self.publication_scope():
+        with self.acquire_publication_scope():
             record = self.batch.get("stage_results", {}).get(name, {}).get(input_digest)
             if record is None:
                 return None
@@ -242,7 +333,7 @@ class ExtractionBatchJournal:
             uris = batch.setdefault("stage_result_uris", [])
             if uri not in uris:
                 uris.append(uri)
-        with self.publication_scope():
+        with self.acquire_publication_scope():
             self._stage_fs().write_node(node, self.ctx)
             self.mutate(update)
         self._verified_stage_results.add(identity)

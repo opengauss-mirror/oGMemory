@@ -146,7 +146,6 @@ http://127.0.0.1:8090/memory-viewer/
 | `mcp` | 启动 MCP 服务（`stdio` / `sse` / `streamable-http`） | `ogmem mcp --transport streamable-http --port 8091` |
 | `skill` | 查看已发布/候选 Agent Skills 并同步到本地技能目录 | `ogmem skill list`<br/>`ogmem skill sync --target-dir ~/.agents/skills` |
 | `bot` | 操作 memoryBot（会话、对话、任务、文件、模板、计划、记忆维护、回执、`backup`、`worker`） | `ogmem bot worker -c config/ogmem.yaml`<br/>`ogmem bot session list` |
-| `migration` | 启动维护窗口专用的离线迁移 GUI / API | `ogmem migration --config config/ogmem.yaml --workspace ./mig-work --maintenance-confirmed` |
 | `eval` | 执行 LoCoMo 评测流水线（`ingest` / `qa` / `judge` / `stat`） | `ogmem eval qa input.json -o results.csv` |
 
 ---

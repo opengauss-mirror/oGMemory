@@ -1,4 +1,4 @@
-"""Retrieval Decision configuration must not select an extraction controller."""
+"""Decision configuration selects tools while retaining native extraction controllers."""
 
 from unittest.mock import Mock
 
@@ -14,29 +14,31 @@ from tests.unit.commit.test_memory_identity import MemoryFS
 
 
 @pytest.mark.parametrize("mode", ["lazy", "eager", "fast"])
-@pytest.mark.parametrize("configured", [False, True])
-def test_write_api_does_not_initialize_retrieval_decision_client(monkeypatch, mode, configured):
+@pytest.mark.parametrize("configured,enabled,rerank", [(False, False, False), (True, None, True), (True, False, False), (True, True, False), (True, True, True)])
+def test_write_api_passes_decision_client_to_native_extractor(monkeypatch, mode, configured, enabled, rerank):
     config = OgMemConfig(
         provider="mock",
         retrieval_mode="agfs",
         extraction_mode=mode,
         decision=DecisionConfig(base_url="https://decision.example", model="jev")
         if configured else None,
-        retrieval_decision_rerank_enabled=configured,
+        retrieval_decision_rerank_enabled=rerank,
+        **({"decision_tool_selection_enabled": enabled} if enabled is not None else {}),
     )
     service = MemoryService(config)
     llm = MockLLM()
-    decision_factory = Mock(side_effect=AssertionError("extraction initialized Decision"))
     monkeypatch.setattr(service, "_get_context_fs", lambda: MemoryFS())
     monkeypatch.setattr(service, "_get_outbox_store", lambda _: object())
     monkeypatch.setattr(service, "get_llm", lambda: llm)
-    monkeypatch.setattr(service, "get_decision_client", decision_factory)
     monkeypatch.setattr(service, "_start_outbox_worker", lambda: None)
 
     api = service.get_write_api()
     extractor = api._pipeline._extractors[0]
     assert extractor._mode == mode
-    decision_factory.assert_not_called()
+    if mode != "fast":
+        assert (extractor._decision_client is not None) == bool(enabled)
+        if enabled:
+            assert extractor._decision_client.config is config.decision
 
     if mode == "lazy":
         chat = Mock(return_value=([], "[]"))
@@ -52,4 +54,19 @@ def test_write_api_does_not_initialize_retrieval_decision_client(monkeypatch, mo
         assert candidates == []
         chat.assert_called_once()
         eager.assert_not_called()
-        decision_factory.assert_not_called()
+
+
+@pytest.mark.parametrize("value,decision", [(True, None), ("true", None), (True, {})])
+def test_extraction_selection_requires_valid_config(value, decision):
+    with pytest.raises(ValueError):
+        OgMemConfig(provider="mock", decision=decision, decision_tool_selection_enabled=value)
+
+
+@pytest.mark.parametrize("yaml_value,env,expected", [(None, "false", False), (None, "true", True), (False, "true", False), (True, "false", True)])
+def test_extraction_selection_setting_sources(monkeypatch, yaml_value, env, expected):
+    raw = {"decision": {"base_url": "https://decision.example", "model": "jev"}}
+    if yaml_value is not None:
+        raw["memory"] = {"extraction": {"decision_tool_selection_enabled": yaml_value}}
+    monkeypatch.setattr("providers.unified_config._load_yaml", lambda _: raw)
+    monkeypatch.setenv("OGMEM_EXTRACTION_DECISION_TOOL_SELECTION_ENABLED", env)
+    assert OgMemConfig.load("ignored.yaml").decision_tool_selection_enabled is expected

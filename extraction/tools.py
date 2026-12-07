@@ -569,6 +569,7 @@ class Extractor:
         node_processing_enabled: bool = False,
         defer_semantic: bool = False,
         activation_enabled: bool = False,
+        decision_client=None,
     ):
         """Initialize the Extractor.
 
@@ -631,6 +632,7 @@ class Extractor:
         self._defer_semantic = defer_semantic
         if node_processing_enabled:
             self._dual_pass_enabled = False
+        self._decision_client = decision_client
         self._activation_enabled = activation_enabled
         self._extraction_template = "extraction_graph" if activation_enabled else "extraction"
         from extraction.prompts.manager import validate_prompt_manager
@@ -797,7 +799,7 @@ class Extractor:
         from extraction.prompt_assembly import selection_request_for, supports_assembly
 
         selection = None
-        if (ctx is not None and self._mode == "eager" and self._node_processing_enabled
+        if (self._decision_client is None and ctx is not None and self._mode == "eager" and self._node_processing_enabled
                 and not self._activation_enabled and not session_summary and not tool_stats_text
                 and [message.get("role") for message in messages] in (["user"], ["user", "assistant"])
                 and all(isinstance(message.get("content"), str)
@@ -1722,10 +1724,26 @@ class Extractor:
         thread_bound = getattr(type(self._fs), "requires_thread_bound_access", None)
         return callable(thread_bound) and thread_bound(self._fs)
 
+    def _uses_decision_selection(self) -> bool:
+        return (
+            self._decision_client is not None
+            and not self._activation_enabled
+            and self._mode != "fast"
+        )
+
     @correlate_extraction_calls
     def _select_span(self, span, request, ctx):
         from extraction.prompt_assembly import run_selection_request
 
+        if self._uses_decision_selection():
+            from extraction.jev_tool_selector import JevToolSelector
+            return JevToolSelector().select(
+                self._schema_registry, self._extraction_tools,
+                request._runtime_data["source"], ctx.user_id,
+                manager=self._prompt_manager, decision_client=self._decision_client,
+                mode="lazy" if self._use_lazy_mode() else "eager", fs=self._fs,
+                tool_stats=request._runtime_data["tool_statistics"],
+            )
         return run_selection_request(self._llm, request)
 
     def _select_spans(self, spans, messages, session_time, tool_stats_text, ctx):
@@ -1733,12 +1751,14 @@ class Extractor:
 
         jobs = {}
         keys = []
+        use_decision = self._uses_decision_selection()
         for span in spans:
             check_deadline()
             focused, stats = self._focused_span_input(span, messages, tool_stats_text)
             source = self._format_conversation(focused, session_time)
-            request = selection_request_for(self, source, ctx, stats if stats and stats.strip() else "")
-            key = (request.prompt, json.dumps(request.schema, sort_keys=True))
+            request = selection_request_for(self, source, ctx, stats or "")
+            key = ((source, stats) if use_decision else
+                   (request.prompt, json.dumps(request.schema, sort_keys=True)))
             jobs.setdefault(key, (span, request))
             keys.append(key)
 
@@ -2060,18 +2080,22 @@ class Extractor:
         decision = None
         if assembly_state is not None:
             from extraction.assembly_contract import AssemblyContract
-            from extraction.prompt_assembly import selection_for_prepared, tools_for_categories
+            from extraction.prompt_assembly import selection_for_prepared
             source = self._format_conversation(focused, session_time)
             temporary = _PreparedSpan(span, "", "", source, assembly_state)
             categories = selection_for_prepared(self, temporary, ctx, preparing=True)
             selection = assembly_state.selection
             if selection.scope == "no_task":
-                assembly_state.contract = AssemblyContract(categories, (), "lazy" if self._use_lazy_mode() else "eager", "no_task")
+                assembly_state.contract = AssemblyContract(
+                    categories, (), "lazy" if self._use_lazy_mode() else "eager", "no_task",
+                    system_prompt_filtered=False, examples_filtered=False,
+                )
                 return ""
             if selection.scope == "scoped":
-                selected = tools_for_categories(self._extraction_tools, self._schema_registry, categories)
-                decision = AssemblyContract(categories, tuple(t["name"] for t in selected),
-                    "lazy" if self._use_lazy_mode() else "eager", "scoped")
+                decision = AssemblyContract(categories, (),
+                    "lazy" if self._use_lazy_mode() else "eager", "scoped",
+                    system_prompt_filtered=selection.selector_kind != "jev",
+                    selected_optional_tools=selection.selected_optional_tools)
         conversation = self._format_conversation(
             focused, session_time, session_summary="", tool_stats_text=attached_stats,
         )
@@ -2088,7 +2112,9 @@ class Extractor:
                 frozenset(item.memory_type for item in self._schema_registry.list_enabled()
                           if item.tool_name in {tool["name"] for tool in self._extraction_tools}),
                 tuple(tool["name"] for tool in self._extraction_tools), decision.mode,
-                "full", "unsupported_template")
+                "full", "unsupported_template",
+                system_prompt_filtered=False, examples_filtered=False,
+            )
             span.fallback_prompt_parts = self._build_prompt_parts(
                 language, conversation, session_summary, ctx=ctx, include_examples=False)
             span.prompt_parts = self._build_prompt_parts(language, conversation, session_summary, ctx=ctx)
@@ -2306,11 +2332,15 @@ class Extractor:
             tools_for_categories,
         )
 
-        tools = (
-            self._extraction_tools
-            if categories is None
-            else tools_for_categories(self._extraction_tools, self._schema_registry, categories)
-        )
+        if assembled_tools is not None and (
+            assembly_contract is None or assembly_contract.scope != "full"
+        ):
+            extraction_names = {tool["name"] for tool in self._extraction_tools}
+            tools = [tool for tool in assembled_tools if tool["name"] in extraction_names]
+        elif categories is None:
+            tools = self._extraction_tools
+        else:
+            tools = tools_for_categories(self._extraction_tools, self._schema_registry, categories)
         from extraction.extraction_react_loop import ExtractionReActLoop
 
         loop = ExtractionReActLoop(
@@ -2511,7 +2541,7 @@ class Extractor:
             system_prompt = self._prompt_manager.render(
                 self._extraction_template,
                 "system_prompt",
-                categories=decision.categories,
+                categories=decision.categories if decision.system_prompt_filtered else None,
                 session_summary=session_summary,
             )
             examples = (
@@ -2579,7 +2609,11 @@ class Extractor:
             data_prompt=prefix[len(identity_prefix):] + "Conversation:\n" + conversation,
             output_instruction=output_instruction,
         )
-        if not prompt_fits(parts.render(), {"tools": self._extraction_tools}):
+        # Scoped requests are budgeted at assembly, once their actual tool menu
+        # and any prefetch prefix or draft tail are available.
+        if (decision is None or decision.scope != "scoped") and not prompt_fits(
+            parts.render(), {"tools": self._extraction_tools}
+        ):
             # Demonstrations are optional. Preserve the complete source and all
             # mandatory instructions, even if source text matches the template.
             parts = replace(parts, include_examples=False)

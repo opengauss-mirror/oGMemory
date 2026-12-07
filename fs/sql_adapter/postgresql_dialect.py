@@ -2,15 +2,437 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
+import json
+import re
+from collections.abc import Callable, Iterator, Sequence
+from contextlib import contextmanager
 from typing import Any
+from uuid import uuid4
 
-from fs.sql_adapter.dialect import POSTGRESQL, SQLDialect
+from fs.sql_adapter.dialect import POSTGRESQL, DialectCapabilities, SQLDialect
+from fs.sql_adapter.outbox_receipt import PROJECTION_RECEIPT_SQL
+
+_CONTROL_PLANE_LOCK_KEY = 0x4F474D454D435041
+_PG_INTERVAL_UNITS = frozenset({
+    "microsecond", "microseconds", "millisecond", "milliseconds",
+    "second", "seconds", "minute", "minutes", "hour", "hours",
+    "day", "days", "week", "weeks", "month", "months", "year", "years",
+})
+
+
+_SAFE_PG_SQL_STR_RE = re.compile(r"^[A-Za-z0-9_.:-]+$")
+
+
+def _pg_sql_str(value: str) -> str:
+    text = str(value)
+    if _SAFE_PG_SQL_STR_RE.fullmatch(text):
+        return f"'{text}'"
+    # Hex-encoded UTF-8 avoids driver '%' interpolation and standard_conforming_strings sensitivity.
+    return f"convert_from(decode('{text.encode('utf-8').hex()}', 'hex'), 'UTF8')"
+
+
+def _pg_interval_literal(amount: int, unit: str) -> str:
+    if isinstance(amount, bool):
+        raise ValueError(f"Invalid SQL interval amount: {amount!r}")
+    norm_unit = str(unit).strip().casefold()
+    if norm_unit not in _PG_INTERVAL_UNITS:
+        raise ValueError(f"Unsupported SQL interval unit: {unit!r}")
+    return f"INTERVAL '{int(amount)} {norm_unit}'"
+
+
+def _escape_like_prefix(prefix: str) -> str:
+    return prefix.replace("!", "!!").replace("%", "!%").replace("_", "!_") + "%"
 
 
 class PostgreSQLDialect(SQLDialect):
     migration_admin_query = "SELECT rolsuper FROM pg_roles WHERE rolname = current_user"
     name = POSTGRESQL
+    driver_name = "psycopg2"
+    capabilities = DialectCapabilities()
+
+    # ------------------------------------------------------------------
+    # Connection, schema, tenant, timeout, and locking lifecycle
+    # ------------------------------------------------------------------
+
+    def _prepare_control_plane_ddl(self, ddl: str) -> str:
+        return ddl
+
+    def apply_control_plane_schema(self, conn: Any, schema_sql: str) -> None:
+        ddl = schema_sql.split("-- BEGIN CONTROL PLANE", 1)[1].split("-- END CONTROL PLANE", 1)[0]
+        ddl = self._prepare_control_plane_ddl(ddl)
+        with conn.cursor() as cur:
+            self.validate_connection(cur)
+            self.acquire_xact_lock(cur, _CONTROL_PLANE_LOCK_KEY)
+            cur.execute(ddl)
+        conn.commit()
+
+    def schema_target(
+        self, conn: Any, raw: Any, *, in_transaction: bool
+    ) -> tuple[Any, ...] | None:
+        savepoint = "schema_lookup_" + uuid4().hex if in_transaction else None
+        with conn.cursor() as cur:
+            if savepoint:
+                cur.execute(f"SAVEPOINT {savepoint}")
+            try:
+                cur.execute(
+                    "SELECT pg_catalog.inet_server_addr()::pg_catalog.text, pg_catalog.inet_server_port(), "
+                    "pg_catalog.current_database(), "
+                    "(SELECT oid FROM pg_catalog.pg_database WHERE datname=pg_catalog.current_database()), "
+                    "current_user, pg_catalog.current_schema(), pg_catalog.current_schemas(true)"
+                )
+                row = cur.fetchone()
+                namespaces = {}
+                if row and len(row) == 7 and isinstance(row[6], (list, tuple)):
+                    cur.execute(
+                        "SELECT nspname, oid FROM pg_catalog.pg_namespace "
+                        "WHERE nspname = ANY(pg_catalog.current_schemas(true))"
+                    )
+                    namespaces = dict(cur.fetchall())
+            except Exception:
+                if savepoint:
+                    cur.execute(f"ROLLBACK TO SAVEPOINT {savepoint}")
+                    cur.execute(f"RELEASE SAVEPOINT {savepoint}")
+                raise
+            else:
+                if savepoint:
+                    cur.execute(f"RELEASE SAVEPOINT {savepoint}")
+        if not row or len(row) != 7:
+            return None
+        address, port, database, database_oid, role, schema, search_path = row
+        if (
+            not database
+            or not database_oid
+            or not role
+            or not schema
+            or not isinstance(search_path, (list, tuple))
+        ):
+            return None
+        if schema not in namespaces or any(name not in namespaces for name in search_path):
+            return None
+        if address and port:
+            endpoint = ("tcp", address, port)
+        else:
+            info = getattr(raw, "info", None)
+            if info is None or not info.host or not info.host.startswith(("/", "@")) or not info.port:
+                return None
+            endpoint = ("unix", info.host, info.port)
+        resolved_path = tuple((name, namespaces[name]) for name in search_path)
+        return self.name, endpoint, database, database_oid, role, schema, resolved_path
+
+    def is_connection_alive(self, conn: Any) -> bool:
+        if self.driver.is_closed(conn):
+            return False
+        try:
+            with conn.cursor() as cur:
+                cur.execute("SET LOCAL statement_timeout = 3000")
+                cur.execute("SELECT 1")
+                cur.fetchone()
+            conn.rollback()
+            return True
+        except Exception:
+            try:
+                conn.close()
+            except Exception:
+                pass
+            return False
+
+    def bind_tenant(self, conn: Any, account_id: str) -> None:
+        with conn.cursor() as cur:
+            cur.execute("SET LOCAL app.account_id = %s", (account_id,))
+
+    def set_statement_timeout(self, cursor: Any, timeout_ms: int) -> None:
+        cursor.execute(
+            "SELECT set_config(%s, %s, true)",
+            ("statement_timeout", str(max(1, int(timeout_ms)))),
+        )
+
+    def acquire_xact_lock(self, cursor: Any, lock_key: int) -> None:
+        cursor.execute("SELECT pg_advisory_xact_lock(%s)", (lock_key,))
+
+    def try_xact_lock(self, cursor: Any, lock_key: int) -> bool:
+        cursor.execute("SELECT pg_try_advisory_xact_lock(%s)", (lock_key,))
+        row = cursor.fetchone()
+        return bool(row and row[0])
+
+    def try_session_lock(self, cursor: Any, lock_key: int) -> bool:
+        cursor.execute("SELECT pg_try_advisory_lock(%s)", (lock_key,))
+        row = cursor.fetchone()
+        return bool(row and row[0])
+
+    def release_session_lock(self, cursor: Any, lock_key: int) -> None:
+        cursor.execute("SELECT pg_advisory_unlock(%s)", (lock_key,))
+
+    def verify_session_lock(self, cursor: Any, lock_key: int) -> bool:
+        unsigned = lock_key & ((1 << 64) - 1)
+        cursor.execute(
+            "SELECT EXISTS (SELECT 1 FROM pg_locks WHERE locktype='advisory' "
+            "AND pid=pg_backend_pid() AND classid=%s AND objid=%s AND objsubid=1)",
+            (unsigned >> 32, unsigned & ((1 << 32) - 1)),
+        )
+        row = cursor.fetchone()
+        return bool(row and row[0])
+
+    # ------------------------------------------------------------------
+    # Portable SQL expression builders
+    # ------------------------------------------------------------------
+
+    def quote_ident(self, identifier: str) -> str:
+        return '"' + identifier.replace('"', '""') + '"'
+
+    def in_clause(self, column: str, values: Sequence[Any]) -> tuple[str, tuple[Any, ...]]:
+        items = list(values)
+        if not items:
+            return "1 = 0", ()
+        return f"{column} = ANY(%s)", (items,)
+
+    def not_in_clause(self, column: str, values: Sequence[Any]) -> tuple[str, tuple[Any, ...]]:
+        items = list(values)
+        if not items:
+            return "1 = 1", ()
+        return f"{column} <> ALL(%s)", (items,)
+
+    def tuple_in_clause(
+        self, columns: Sequence[str], rows: Sequence[tuple[Any, ...]]
+    ) -> tuple[str, tuple[Any, ...]]:
+        col_list = list(columns)
+        if not col_list:
+            raise ValueError("at least one column is required for tuple_in_clause")
+        normalized = tuple(tuple(row) for row in rows)
+        if not normalized:
+            return "1 = 0", ()
+        if any(len(row) != len(col_list) for row in normalized):
+            raise ValueError("all rows in tuple_in_clause must match the column count")
+        cols = ", ".join(col_list)
+        return f"({cols}) IN %s", (normalized,)
+
+    def json_extract_text(self, column: str, *keys: str) -> str:
+        if not keys:
+            raise ValueError("at least one JSON key is required")
+        expr = column
+        for key in keys[:-1]:
+            expr = f"{expr}->{_pg_sql_str(key)}"
+        return f"{expr}->>{_pg_sql_str(keys[-1])}"
+
+    def json_extract_key_param(self, column: str, key_placeholder: str = "%s") -> str:
+        return f"{column}->{key_placeholder}"
+
+    def json_set_path(
+        self, column: str, key: str, value_placeholder: str = "%s"
+    ) -> str:
+        return f"jsonb_set({column}, ARRAY[{_pg_sql_str(key)}], {value_placeholder}::jsonb, true)"
+
+    def json_merge_top_level(self, column: str, value_placeholder: str = "%s") -> str:
+        return f"COALESCE({column}, '{{}}'::jsonb) || {value_placeholder}::jsonb"
+
+    def json_remove_key(self, column: str, key: str) -> str:
+        return f"COALESCE({column}, '{{}}'::jsonb) - {_pg_sql_str(key)}"
+
+    def json_has_key(self, column: str, key: str) -> str:
+        return f"(COALESCE({column}, '{{}}'::jsonb) ? {_pg_sql_str(key)})"
+
+    def json_contains(self, column: str, value_placeholder: str = "%s") -> str:
+        return f"{column} @> {value_placeholder}::jsonb"
+
+    def json_text_cast(self, column: str) -> str:
+        return f"{column}::text"
+
+    def cast_int(self, expr: str) -> str:
+        return f"({expr})::integer"
+
+    def timestamp_null_check(self, placeholder: str = "%s") -> str:
+        return f"{placeholder}::timestamptz IS NULL"
+
+    def projection_receipt_sql(self) -> str:
+        return PROJECTION_RECEIPT_SQL
+
+    def interval_seconds_ago(self, placeholder: str = "%s") -> str:
+        return f"NOW() - {placeholder} * INTERVAL '1 second'"
+
+    def interval_seconds_ahead(self, placeholder: str = "%s") -> str:
+        return f"NOW() + ({placeholder} * INTERVAL '1 second')"
+
+    def fixed_interval_ago(self, amount: int, unit: str) -> str:
+        return f"NOW() - {_pg_interval_literal(amount, unit)}"
+
+    def fixed_interval_ahead(self, amount: int, unit: str) -> str:
+        return f"NOW() + {_pg_interval_literal(amount, unit)}"
+
+    def epoch_diff_from_now(self, timestamp_expr: str) -> str:
+        return f"EXTRACT(EPOCH FROM ({timestamp_expr} - NOW()))"
+
+    def from_unixtime(self, placeholder: str = "%s") -> str:
+        return f"to_timestamp({placeholder})"
+
+    def order_nulls_last(self, expr: str) -> str:
+        return f"{expr} ASC NULLS LAST"
+
+    def count_where(self, condition: str) -> str:
+        return f"COUNT(*) FILTER (WHERE {condition})"
+
+    def concat_lines(self, *cols: str) -> str:
+        return f"concat_ws(E'\\n', {', '.join(cols)})"
+
+    def utf8_byte_slice(self, column: str) -> tuple[str, str]:
+        return (
+            f"substring(convert_to({column}, 'UTF8') from %s for %s)",
+            f"octet_length(convert_to({column}, 'UTF8'))",
+        )
+
+    def format_limit_lock(
+        self, limit_placeholder: str = "%s", *, lock_clause: str = "FOR UPDATE"
+    ) -> str:
+        return f"LIMIT {limit_placeholder} {lock_clause}" if lock_clause else f"LIMIT {limit_placeholder}"
+
+    def bool_or_sql(self, expr: str) -> str:
+        return f"BOOL_OR({expr})"
+
+    def json_array_length_sql(self, expr: str) -> str:
+        return f"jsonb_array_length({expr})"
+
+    def json_is_array_sql(self, expr: str) -> str:
+        return f"jsonb_typeof({expr}) = 'array'"
+
+    def finite_weight_condition(self, column: str = "weight") -> str:
+        return (
+            f"({column} > '-Infinity'::double precision "
+            f"AND {column} < 'Infinity'::double precision "
+            f"AND {column} <> 'NaN'::double precision)"
+        )
+
+    # ------------------------------------------------------------------
+    # Dialect-specific DML hooks
+    # ------------------------------------------------------------------
+
+    def insert_cp_agent(self, cursor: Any, values: tuple[Any, ...]) -> tuple[Any, ...] | None:
+        cursor.execute(
+            "INSERT INTO cp_agents "
+            "(account_id, agent_id, owner_user_id, status, purpose, "
+            " provisioning_operation_id, display_name, description) "
+            "VALUES (%s, %s, %s, 'active', %s, %s, %s, %s) "
+            "RETURNING agent_id, owner_user_id, created_at, status, purpose, "
+            "provisioning_operation_id, display_name, description",
+            values,
+        )
+        return cursor.fetchone()
+
+    def replace_trace_session_events(
+        self, cursor: Any, account_id: str, evidence_uri: str, events: list[Any]
+    ) -> None:
+        cursor.execute(
+            "DELETE FROM trace_session_events WHERE account_id = %s AND evidence_uri = %s",
+            (account_id, evidence_uri),
+        )
+        if not events:
+            return
+        cursor.execute(
+            """
+            INSERT INTO trace_session_events (account_id, evidence_uri, ordinal, event)
+            SELECT %s, %s, item.ordinality, item.event
+            FROM jsonb_array_elements(%s::jsonb) WITH ORDINALITY AS item(event, ordinality)
+            """,
+            (account_id, evidence_uri, self.driver.adapt_json(events)),
+        )
+
+    def move_context_nodes_returning(
+        self,
+        cursor: Any,
+        *,
+        account_id: str,
+        from_uri: str,
+        to_uri: str,
+        from_prefix: str,
+        to_prefix: str,
+    ) -> dict[str, int] | None:
+        cursor.execute(
+            "UPDATE context_nodes SET uri = %s, updated_at = NOW() "
+            "WHERE account_id = %s AND uri = %s RETURNING uri, version",
+            (to_uri, account_id, from_uri),
+        )
+        if cursor.rowcount == 0:
+            return None
+        versions = dict(cursor.fetchall())
+        cursor.execute(
+            "UPDATE context_nodes "
+            "SET uri = concat(%s, substring(uri from %s)), updated_at = NOW() "
+            "WHERE account_id = %s AND uri LIKE %s ESCAPE '!' RETURNING uri, version",
+            (to_prefix, len(from_prefix) + 1, account_id, _escape_like_prefix(from_prefix)),
+        )
+        versions.update(cursor.fetchall())
+        return versions
+
+    def update_dreaming_metadata_cas(
+        self,
+        cursor: Any,
+        *,
+        account_id: str,
+        uri: str,
+        version: int,
+        created_at: Any,
+        field: str,
+        new_value: Any,
+        expected_value: Any,
+    ) -> int:
+        cursor.execute(
+            "UPDATE context_nodes SET metadata=jsonb_set(metadata, %s::text[], %s::jsonb, true) "
+            "WHERE account_id=%s AND uri=%s "
+            "AND status='ACTIVE' AND version=%s AND created_at=%s "
+            "AND COALESCE(metadata->%s, 'null'::jsonb) = %s::jsonb",
+            (
+                [field],
+                self.driver.adapt_json(new_value),
+                account_id,
+                uri,
+                version,
+                created_at,
+                field,
+                self.driver.adapt_json(expected_value),
+            ),
+        )
+        return int(cursor.rowcount)
+
+    @contextmanager
+    def capture_node_trigger_events(
+        self, cursor: Any, node_uri: str, create_only: bool
+    ) -> Iterator[list[tuple[str, str]]]:
+        from commit.outbox_scope import is_capturing_outbox_events
+
+        references: list[tuple[str, str]] = []
+        capture = not create_only and is_capturing_outbox_events()
+        if capture:
+            cursor.execute("SELECT set_config('ogmemory.node_write_events', '', true)")
+        yield references
+        if capture:
+            cursor.execute("SELECT current_setting('ogmemory.node_write_events')")
+            row = cursor.fetchone()
+            result = json.loads((row[0] if row else "") or "{}")
+            if result.get("uri") == node_uri:
+                references.extend((node_uri, event_id) for event_id in result["event_ids"])
+
+    def edge_projection_claimable_sql(self) -> str:
+        return """((status='PENDING' AND (next_retry_at IS NULL OR next_retry_at<=NOW()
+            OR (mutation_batch_key IS NOT NULL AND NOT EXISTS (
+                SELECT 1 FROM pg_locks batch_lock
+                WHERE batch_lock.locktype='advisory' AND batch_lock.granted AND batch_lock.objsubid=1
+                  AND batch_lock.database=(SELECT oid FROM pg_database WHERE datname=current_database())
+                  AND batch_lock.classid::bigint=(edge_projection_jobs.mutation_batch_key >> 32)
+                  AND batch_lock.objid::bigint=(edge_projection_jobs.mutation_batch_key & 4294967295)
+            ))))
+            OR (status='FAILED' AND (next_retry_at IS NULL OR next_retry_at<=NOW()))
+            OR (status='PROCESSING' AND updated_at<=NOW()-INTERVAL '5 minutes'))"""
+
+    def active_graph_projection_batch_key_sql(self) -> str:
+        return "ogmem_graph_projection_batch_key()"
+
+    def delete_stale_edge_projection_jobs(self, cursor: Any, account_id: str) -> int:
+        cursor.execute(
+            """DELETE FROM edge_projection_jobs j
+            WHERE j.account_id=%s
+              AND NOT EXISTS (SELECT 1 FROM relation_edges r
+                WHERE r.account_id=j.account_id AND r.projection_edge_id=j.edge_id
+                  AND r.from_uri=j.source_uri AND r.to_uri=j.target_uri AND r.relation_type=j.relation_type)""",
+            (account_id,),
+        )
+        return int(cursor.rowcount)
 
     def ensure_extraction_work_account(self, cursor: Any, account_id: str) -> None:
         cursor.execute("INSERT INTO extraction_work_accounts (account_id) VALUES (%s) "

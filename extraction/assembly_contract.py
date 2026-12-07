@@ -14,3 +14,6 @@ class AssemblyContract:
     scope: str
     reason: str | None = None
     source_only: bool = False
+    system_prompt_filtered: bool = True
+    examples_filtered: bool = True
+    selected_optional_tools: frozenset[str] | None = None

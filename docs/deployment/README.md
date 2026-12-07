@@ -145,7 +145,6 @@ For complete RC2/RC3 YAML snippets and the official empty-database pytest verifi
 | **`8090`** | HTTP | `server.app:app` — REST API (`/api/v1/*`), Memory Viewer (`/memory-viewer/`), memoryBot UI (`/bot`, `/memory-viewer/#bot`) & Bot API (`/api/v1/bot/*`) | Loopback or TLS reverse proxy | Compose default host port is `18090`. |
 | **`8091`** | HTTP | **Streamable HTTP MCP** (`ogmem mcp --transport streamable-http`, path `/mcp`) | Loopback or authenticated proxy | **Shares default `:8091` — see collision table below.** Compose default host port is `18091`. |
 | **`8091`** | HTTP | **Shared-Space Management Gateway** (`python -m server.management_app`, mounts `/management` + public app) | Private admin network / SSH tunnel | **Shares default `:8091` — see collision table below.** |
-| **`8091`** | HTTP | **Offline Migration Service** (`ogmem migration`, `/memory-viewer/migration`, `/api/migration/*`) | `127.0.0.1` only (SSH tunnel) | **Shares default `:8091` — see collision table below.** |
 | **`1833`** | HTTP | Bundled or standalone `agfs-server` | **Private / loopback only** | Never expose to untrusted networks. |
 | **`5432`** | TCP | openGauss (`GS_PORT`) / PostgreSQL | **Private network only** | Use distinct host ports (`VECTOR_DB_HOST_PORT` vs `STORAGE_DB_HOST_PORT`, e.g., `15432` and `5432`) if co-located. |
 | **`19530`** | gRPC/HTTP | External Milvus 2.6 | Private network | Set `MILVUS_URI` and `MILVUS_TOKEN`. |
@@ -154,13 +153,12 @@ For complete RC2/RC3 YAML snippets and the official empty-database pytest verifi
 
 ### Avoiding `:8091` Collisions
 
-Three components default to port `8091`. Never bind two of them to `8091` in the same host or network namespace:
+Two components default to port `8091`. Never bind both to `8091` in the same host or network namespace:
 
 | Co-Deployed Components | Recommended Port Assignment |
 | --- | --- |
 | HTTP API + MCP | HTTP on `8090`, MCP on `8091` (or host-published `18090` / `18091`). |
 | HTTP API + MCP + Shared-Space Management (`server.management_app`) | Run MCP on `OGMEM_MCP_PORT=18091` (or `8092`), and run `server.management_app` behind Gunicorn on `127.0.0.1:8091` (or `8093`). |
-| Offline Migration (`ogmem migration`) | **Always stop all business HTTP, MCP, and management processes first** during the maintenance window; if running on a shared host, pass `--port 8099`. |
 
 ---
 
@@ -263,6 +261,5 @@ Receiving HTTP `200` confirms end-to-end authentication and tenant/user/agent sc
 - **Image Building & Containers**: [Docker Build & Deployment Guide](docker_deployment_guide_en.md)
 - **Day-2 Operations, Security, Backups & Upgrades**: [Production Operations Guide](deployment_operations_guide_en.md)
 - **Bare-Metal OpenClaw (No Docker)**: [OpenClaw Context Engine Quickstart](openclaw_context_engine_quickstart.md)
-- **Offline Cross-Machine / Cross-Backend Migration**: [Memory Import & Export Guide](memory-migration_en.md)
 - **Turnkey Compose & ARM64 Bundles**: [Production Compose Guide (ZH)](../../deploy/compose/README_zh.md) · [ARM64 User Quickstart (ZH)](../../deploy/user-quickstart/README_zh.md) · [Standalone Upgrade Notes (ZH)](../../deploy/README.standalone-upgrade.md)
 - **Configuration & Integrations**: [Configuration Reference](../OGMEMORY_ENV_en.md) · [Milvus Integration](../integrations/backends/milvus_en.md) · [Client Integrations](../integrations/README.md)

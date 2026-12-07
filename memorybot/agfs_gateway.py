@@ -1,5 +1,6 @@
 """MemoryBot operations on AGFS canonical nodes and their vector projections."""
 
+from collections import Counter
 from dataclasses import replace
 from itertools import islice
 
@@ -7,7 +8,7 @@ from psycopg2.extras import Json
 from pyagfs.exceptions import AGFSClientError
 
 from core.dreaming_evidence import matches_node_version, node_created_at
-from core.errors import ConcurrentModificationError, NodeNotFoundError
+from core.errors import ConcurrentModificationError, NodeBrokenError, NodeNotFoundError
 from core.models import OutboxEvent, RequestContext
 from fs.agfs_adapter.agfs_context_fs import parse_uri
 from fs.agfs_adapter.archive_receipts import read_receipt, retain_receipt
@@ -154,22 +155,72 @@ class AGFSMemoryGateway(MemoryGateway):
                 return False
         return True
 
-    def _listed_memories(self, ctx, scope):
-        roots = []
-        for owner in memory_owners(ctx, scope):
+    @staticmethod
+    def _memory_roots(ctx, scope):
+        # Include the separator so owners with a common prefix follow full URI order.
+        for owner in sorted(memory_owners(ctx, scope), key=lambda value: value + "/"):
             kind, owner_id = owner.split(":", 1)
-            roots.append(
-                (
-                    f"ctx://{ctx.account_id}/{kind}s/{owner_id}/memories",
-                    replace(ctx, agent_id=owner_id) if kind == "agent" else ctx,
-                )
-            )
-        for root, owner_ctx in roots:
+            root = f"ctx://{ctx.account_id}/{kind}s/{owner_id}/memories"
+            yield root, replace(ctx, agent_id=owner_id) if kind == "agent" else ctx
+
+    def _listed_memories(self, ctx, scope):
+        for root, owner_ctx in self._memory_roots(ctx, scope):
             for directory in self.fs.list_children_including_inactive(root, owner_ctx):
                 if directory.endswith("/profile"):
                     yield directory
                 else:
                     yield from self.fs.list_children(directory, owner_ctx)
+
+    def _uri_order_key(self, uri):
+        uri = _node_uri(uri)
+        if not uri or "/" not in uri:
+            return uri
+        return self.fs.list_node_order_key(uri)
+
+    def _inventory_nodes(self, ctx, scope, hidden, *, after="", include_summary=False):
+        after_key = self._uri_order_key(after)
+        hidden_keys = {self._uri_order_key(uri) for uri in hidden}
+        for root, owner_ctx in self._memory_roots(ctx, scope):
+            for directory in sorted(self.fs.list_children_including_inactive(root, owner_ctx)):
+                uris = (
+                    [directory]
+                    if directory.endswith("/profile")
+                    else self.fs.list_children_including_inactive(directory, owner_ctx)
+                )
+                for uri_key, uri in sorted((self._uri_order_key(u), u) for u in uris):
+                    if uri_key in hidden_keys or uri_key <= after_key:
+                        continue
+                    try:
+                        node = self.fs.read_node_fields(uri, owner_ctx, "abstract")
+                        if include_summary and node.context_type == "MEMORY" and not node.abstract:
+                            node = self.fs.read_node_fields(uri, owner_ctx, "content")
+                    except (NodeNotFoundError, NodeBrokenError):
+                        continue
+                    node_key = self._uri_order_key(node.uri)
+                    if node_key in hidden_keys or node_key <= after_key:
+                        continue
+                    if node.context_type == "MEMORY" and self.in_scope(
+                        {"owner_space": node.owner_space}, ctx, scope
+                    ):
+                        yield node
+
+    def inventory_counts(self, ctx, scope, hidden):
+        return Counter(
+            node.owner_space for node in self._inventory_nodes(ctx, scope, hidden)
+        ).items()
+
+    def inventory_page(self, ctx, scope, hidden, after, limit):
+        nodes = self._inventory_nodes(ctx, scope, hidden, after=after, include_summary=True)
+        return [
+            (
+                node.uri,
+                node.owner_space,
+                node.category,
+                node.abstract or node.content,
+                int(node.metadata.get("version", 1)),
+            )
+            for node in islice(nodes, limit)
+        ]
 
     def list_memories(self, ctx, q="", scope=None):
         scope = scope or {}
@@ -193,12 +244,20 @@ class AGFSMemoryGateway(MemoryGateway):
     def list_memory_page(self, ctx, q, scope, hidden, *, limit, offset):
         if q:
             return super().list_memory_page(ctx, q, scope, hidden, limit=limit, offset=offset)
-        uris = sorted(set(self._listed_memories(ctx, scope)).difference(hidden))
+        hidden_keys = {self._uri_order_key(uri) for uri in hidden}
+        uris = [
+            uri
+            for key, uri in sorted(
+                (self._uri_order_key(u), u) for u in set(self._listed_memories(ctx, scope))
+            )
+            if key not in hidden_keys
+        ]
         values = (
             value
             for uri in uris
             for value in self._read_memory_values(ctx, scope, [uri])
             if value["context_type"] == "MEMORY"
+            and self._uri_order_key(value["uri"]) not in hidden_keys
         )
         page = list(islice(values, offset, offset + limit + 1))
         return page[:limit], len(page) > limit

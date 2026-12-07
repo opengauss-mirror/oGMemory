@@ -734,9 +734,11 @@ ContextFS / SQL 存储 + 向量索引
 
 | 文档 | 说明 |
 | ---- | ---- |
-| [docs/README.md](docs/README.md) | 文档总览与主题导航 |
-| [docs/OGMEMORY_ENV.md](docs/OGMEMORY_ENV.md) | 环境配置 |
-| [快速开始](docs/QUICKSTART.md) | 端到端使用指南 |
+| [docs/README\_zh.md](docs/README_zh.md) | 文档中心与角色导航 |
+| [特性使用指南](docs/guides/README_zh.md) | 覆盖记忆生命周期、检索治理、技能沉淀、图谱与场景、代码与知识库、多模态、团队空间及工作台的专题操作手册 |
+| [特性能力总览](docs/features.md) | 全特性能力速览与配置参考 |
+| [docs/OGMEMORY\_ENV.md](docs/OGMEMORY_ENV.md) | YAML 与环境变量完整配置参考 |
+| [快速开始](docs/QUICKSTART_zh.md) | 本地安装、启动与跨会话验证 |
 | [客户端 Agent 对接指南](docs/integrations/README.md) | REST、Python、MCP 与 Agent 插件接入汇总 |
 | [Codex 对接](docs/integrations/agents/codex.md) | Codex 插件安装与全生命周期 Hooks 配置 |
 | [DeepSeek Harness 对接](docs/integrations/agents/deepseek-harness.md) | DSH 插件安装、配置与跨会话体验 |

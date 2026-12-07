@@ -149,4 +149,81 @@ def test_postgresql_declares_notify_capability():
     dialect.notify_outbox(cursor, "ogmem_outbox", "{}")
 
     assert dialect.supports_batch_claim is True
+    assert dialect.capabilities.supports_notify is True
+    assert dialect.capabilities.supports_rls is True
     assert "pg_notify" in cursor.statements[0][0]
+
+
+def test_dialect_capabilities_and_expression_builders():
+    from fs.sql_adapter.dialect import (
+        dialect_from_server_version,
+        infer_sql_dialect_from_dsn,
+        supported_sql_dialects,
+    )
+
+    pg = PostgreSQLDialect()
+    og = OpenGaussDialect()
+    assert "postgresql" in supported_sql_dialects()
+    assert "opengauss" in supported_sql_dialects()
+    assert og.capabilities.supports_notify is False
+    assert og.capabilities.supports_batch_claim is False
+    assert og.capabilities.lock_timeout_parameter is None
+    assert infer_sql_dialect_from_dsn("postgresql://u:p@localhost/db") == "postgresql"
+    assert dialect_from_server_version("PostgreSQL 16.2").name == "postgresql"
+    assert dialect_from_server_version("openGauss 7.0.0-RC3").name == "opengauss"
+
+    assert pg.quote_ident("key") == '"key"'
+    assert pg.in_clause("uri", ["a", "b"]) == ("uri = ANY(%s)", (["a", "b"],))
+    assert pg.in_clause("uri", []) == ("1 = 0", ())
+    assert pg.not_in_clause("event_type", ["X"]) == ("event_type <> ALL(%s)", (["X"],))
+    assert pg.not_in_clause("event_type", []) == ("1 = 1", ())
+    assert pg.tuple_in_clause(["a", "b"], []) == ("1 = 0", ())
+    assert pg.tuple_in_clause(["a", "b"], [(1, 2)]) == ("(a, b) IN %s", (((1, 2),),))
+    with pytest.raises(ValueError):
+        pg.tuple_in_clause(["a", "b"], [(1,)])
+    assert pg.json_extract_text("metadata", "archive_id") == "metadata->>'archive_id'"
+    assert pg.json_extract_text("payload", "rev", "version") == "payload->'rev'->>'version'"
+    # Keys with %, \, or ' use hex UTF-8 decoding (immune to psycopg2 % parsing and standard_conforming_strings).
+    for special_key in ("progress%", "a%s", r"a\b", "o'b"):
+        expr = pg.json_extract_text("metadata", special_key)
+        assert "%" not in expr and "\\" not in expr
+        assert special_key.encode("utf-8").hex() in expr
+    set_expr = pg.json_set_path("metadata", "progress%s\\a'b")
+    assert set_expr.count("%s") == 1 and "\\" not in set_expr
+    assert b"progress%s\\a'b".hex() in set_expr
+    assert pg.json_merge_top_level("assessment") == "COALESCE(assessment, '{}'::jsonb) || %s::jsonb"
+    assert pg.fixed_interval_ago(5, "minutes") == "NOW() - INTERVAL '5 minutes'"
+    with pytest.raises(ValueError, match="Unsupported SQL interval unit"):
+        pg.fixed_interval_ago(5, "minutes'; DROP TABLE x; --")
+    assert pg.format_limit_lock("%s", lock_clause="FOR UPDATE SKIP LOCKED") == "LIMIT %s FOR UPDATE SKIP LOCKED"
+    assert pg.order_nulls_last("seq") == "seq ASC NULLS LAST"
+    assert pg.count_where("status = 'PENDING'") == "COUNT(*) FILTER (WHERE status = 'PENDING')"
+    finite_sql = pg.finite_weight_condition("w")
+    assert "'-Infinity'::double precision" in finite_sql and "'Infinity'::double precision" in finite_sql
+    assert "'NaN'::double precision" in finite_sql
+
+    cur = _Cursor()
+    pg.replace_trace_session_events(cur, "acct", "viking://trace/1", [{"type": "msg"}])
+    assert "item.ordinality, item.event" in cur.statements[-1][0]
+    assert "item.ordinality - 1" not in cur.statements[-1][0]
+
+    from fs.sql_adapter import dialect as dialect_mod
+    from fs.sql_adapter.dialect import infer_sql_driver_for_dialect_or_dsn, register_sql_dialect
+
+    assert infer_sql_driver_for_dialect_or_dsn(None, "mysql://u:p@127.0.0.1/db").name == "pymysql"
+    assert infer_sql_driver_for_dialect_or_dsn("postgresql", "mysql://u:p@127.0.0.1/db").name == "psycopg2"
+    with pytest.raises(ValueError, match="invalid dialect DSN scheme"):
+        register_sql_dialect("custom", PostgreSQLDialect, dsn_schemes=("",))
+
+    # Registered custom dialect DSN scheme drives driver resolution when dialect is None or "auto".
+    class _CustomMySQLDialect(PostgreSQLDialect):
+        name = "custom_tidb"
+        driver_name = "pymysql"
+
+    register_sql_dialect("custom_tidb", _CustomMySQLDialect, dsn_schemes=("tidb://",))
+    try:
+        assert infer_sql_driver_for_dialect_or_dsn(None, "tidb://u:p@db/app").name == "pymysql"
+        assert infer_sql_driver_for_dialect_or_dsn("auto", "tidb://u:p@db/app").name == "pymysql"
+    finally:
+        dialect_mod._DIALECT_FACTORIES.pop("custom_tidb", None)
+        dialect_mod._DSN_SCHEME_DIALECTS.pop("tidb://", None)
