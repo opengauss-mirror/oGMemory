@@ -227,3 +227,178 @@ def test_dialect_capabilities_and_expression_builders():
     finally:
         dialect_mod._DIALECT_FACTORIES.pop("custom_tidb", None)
         dialect_mod._DSN_SCHEME_DIALECTS.pop("tidb://", None)
+
+
+def test_slice3_pool_schema_and_session_guard_compat(monkeypatch):
+    import socket
+    import threading
+    import time
+    from types import SimpleNamespace
+
+    from psycopg2.errors import DuplicateObject
+
+    from fs.sql_adapter import session_mutation as sm
+    from fs.sql_adapter.driver import Psycopg2Driver
+    from fs.sql_adapter.session_mutation import (
+        SessionMutationBusyError,
+        SQLSessionGuard,
+        session_mutation_scope,
+    )
+
+    assert Psycopg2Driver().is_duplicate_ddl_error(DuplicateObject("already exists")) is True
+
+    # SQLSessionGuard.check_database accepts aliases & SQLDialect objects without poisoning.
+    guard = SQLSessionGuard(SimpleNamespace(closed=0), "dbname=test", SimpleNamespace(account_id="a"), 1, "postgresql")
+    guard.check_database("dbname=test", "postgres")
+    guard.check_database("dbname=test", PostgreSQLDialect())
+
+    # is_connection_alive bounds PyMySQL _read_timeout/_write_timeout and socket timeout, then restores them.
+    seen_probe_timeouts = []
+    class _FakeMySQLConn:
+        def __init__(self):
+            self.open = True
+            self._read_timeout = None
+            self._write_timeout = None
+            self.stmts = []
+            self._sock = SimpleNamespace(gettimeout=lambda: 15.0, settimeout=lambda v: None)
+        def cursor(self):
+            conn = self
+            class _C(_Cursor):
+                def execute(self, sql, params=None):
+                    seen_probe_timeouts.append((conn._read_timeout, conn._write_timeout))
+                    super().execute(sql, params)
+            cur = _C()
+            self.stmts = cur.statements
+            return cur
+        def rollback(self):
+            pass
+    my_conn = _FakeMySQLConn()
+    assert pool_module.is_connection_alive(my_conn) is True
+    assert "MAX_EXECUTION_TIME(3000)" in my_conn.stmts[0][0]
+    assert seen_probe_timeouts == [(3.0, 3.0)]
+    assert my_conn._read_timeout is None and my_conn._write_timeout is None
+
+    # Unresponsive peer times out through PyMySQL's _read_timeout instead of hanging forever.
+    s_client, s_server = socket.socketpair()
+    try:
+        class _HungPyMySQLConn:
+            def __init__(self):
+                self.open = True
+                self._read_timeout = None
+                self._write_timeout = None
+                self._sock = s_client
+            def cursor(self):
+                conn = self
+                class _C:
+                    def __enter__(self): return self
+                    def __exit__(self, *_a): return False
+                    def execute(self, _sql):
+                        # Mirrors PyMySQL _read_bytes applying self._read_timeout before socket recv.
+                        conn._sock.settimeout(conn._read_timeout)
+                        conn._sock.recv(1)
+                    def fetchone(self): return (1,)
+                return _C()
+            def rollback(self): pass
+            def close(self):
+                self.open = False
+                self._sock.close()
+        monkeypatch.setattr(pool_module, "_MYSQL_PROBE_TIMEOUT_SECONDS", 0.05)
+        hung = _HungPyMySQLConn()
+        t0 = time.monotonic()
+        assert pool_module.is_connection_alive(hung) is False
+        assert time.monotonic() - t0 < 1.0 and hung.open is False
+    finally:
+        s_client.close()
+        s_server.close()
+
+    # session_mutation_scope recomputes remaining budget after DNS and skips connect if exhausted.
+    clock, connect_calls = [100.0], []
+    def _slow_dns(dsn, dl):
+        clock[0] += 1.2
+        return {"host": "127.0.0.1", "hostaddr": "127.0.0.1", "port": "5432"}
+    monkeypatch.setattr(pool_module, "_resolved_hosts", _slow_dns)
+    monkeypatch.setattr(sm.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(sm, "psycopg2", SimpleNamespace(
+        connect=lambda dsn, **kw: (connect_calls.append(kw["connect_timeout"]), (_ for _ in ()).throw(RuntimeError("stop")))[1],
+        Error=RuntimeError, InterfaceError=RuntimeError, OperationalError=RuntimeError,
+    ))
+    with pytest.raises(RuntimeError, match="stop"):
+        with session_mutation_scope("dbname=test", SimpleNamespace(account_id="a"), 1, threading.Semaphore(1), timeout_seconds=2.05):
+            pass
+    assert connect_calls == [1]  # 2.05 - 1.2 = 0.85s -> ceil(0.85) = 1s (NOT 3s!)
+
+    connect_calls.clear()
+    with pytest.raises(SessionMutationBusyError, match="deadline elapsed"):
+        with session_mutation_scope("dbname=test", SimpleNamespace(account_id="a"), 1, threading.Semaphore(1), timeout_seconds=1.0):
+            pass
+    assert connect_calls == []  # budget exhausted during DNS -> skipped psycopg2.connect entirely
+
+
+def test_session_mutation_preserves_custom_unregistered_dialect_instance(monkeypatch):
+    from types import SimpleNamespace
+
+    from core.models import RequestContext
+    from fs.sql_adapter import session_mutation as sm
+    from fs.sql_adapter.pool import PoolAdapterMixin
+    from fs.sql_adapter.sql_context_fs import SQLContextFS
+    from session.session_state import SessionState
+
+    calls = []
+
+    class _CustomLockDialect(PostgreSQLDialect):
+        name = "unregistered_custom_pg"
+
+        def try_session_lock(self, cursor, lock_key):
+            calls.append(("try_lock", lock_key))
+            return True
+
+        def verify_session_lock(self, cursor, lock_key):
+            calls.append(("verify_lock", lock_key))
+            return True
+
+        def release_session_lock(self, cursor, lock_key):
+            calls.append(("release_lock", lock_key))
+
+        def bind_tenant(self, conn, account_id):
+            calls.append(("bind_tenant", account_id))
+
+    class _FakeConn:
+        closed = 0
+        autocommit = False
+        def get_transaction_status(self): return 0
+        def cursor(self): return _Cursor()
+        def rollback(self): pass
+        def close(self): self.closed = 1
+
+    monkeypatch.setattr(pool_module, "_HAS_PSYCOPG2", True)
+    monkeypatch.setattr(pool_module, "_resolved_hosts", lambda dsn, dl: {})
+    monkeypatch.setattr(pool_module.psycopg2, "connect", lambda dsn, **kw: _FakeConn())
+    monkeypatch.setattr(sm, "psycopg2", SimpleNamespace(connect=lambda dsn, **kw: _FakeConn()))
+
+    custom = _CustomLockDialect()
+    pool = SharedConnectionPool("dbname=test", dialect=custom)
+    fs = SQLContextFS(connection_string="dbname=test", pool=pool)
+    ctx = RequestContext(account_id="acct-1", user_id="u1", agent_id="a1", session_id="s1", trace_id="t1")
+    state_uri = SessionState.state_uri(ctx.account_id, ctx.session_id)
+    with fs.session_mutation_lock(state_uri, ctx, timeout_seconds=2.0) as guard:
+        assert guard.sql_dialect is custom
+        borrowed = fs._get_connection()
+        try:
+            PoolAdapterMixin.bind_tenant(borrowed, "acct-1")
+        finally:
+            fs._return_connection(borrowed)
+        with guard.identity_lock(99, ctx, 1.0):
+            pass
+    assert [c[0] for c in calls] == ["try_lock", "bind_tenant", "try_lock", "release_lock", "verify_lock"]
+
+    # MagicMock store double with only _sql_dialect="postgresql" must fall back instead of passing a Mock sql_dialect.
+    from unittest.mock import MagicMock
+
+    from fs.sql_adapter.session_mutation import guard_pool_methods, session_mutation_scope
+
+    mock_store = MagicMock()
+    mock_store._sql_dialect = "postgresql"
+    guard_pool_methods(mock_store, "dbname=test")
+    with session_mutation_scope("dbname=test", ctx, 7, __import__("threading").Semaphore(1), timeout_seconds=2.0, dialect="postgresql"):
+        conn = mock_store._get_connection()
+        mock_store._return_connection(conn)

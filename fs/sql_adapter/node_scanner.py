@@ -7,6 +7,7 @@ from collections.abc import Callable, Iterable, Iterator, Sequence
 
 from core.enums import EventType
 from core.models import ContextNode
+from fs.sql_adapter.dialect import SQLDialect, resolve_sql_dialect
 from fs.sql_adapter.pool import PoolAdapterMixin
 
 
@@ -21,7 +22,10 @@ class SQLCanonicalNodeScanner:
     """Page through active SQL nodes using the shared storage pool."""
 
     def __init__(
-        self, pool, *, hydrate_nodes: Callable[[list[ContextNode]], Iterable[ContextNode]] | None = None,
+        self,
+        pool,
+        *,
+        hydrate_nodes: Callable[[list[ContextNode]], Iterable[ContextNode]] | None = None,
         statement_timeout_ms: int = 30_000,
     ) -> None:
         if statement_timeout_ms < 1:
@@ -30,17 +34,20 @@ class SQLCanonicalNodeScanner:
         self._hydrate_nodes = hydrate_nodes
         self._statement_timeout_ms = statement_timeout_ms
 
+    @property
+    def _dialect(self) -> SQLDialect:
+        dialect = getattr(self._pool, "sql_dialect", None)
+        return dialect if isinstance(dialect, SQLDialect) else resolve_sql_dialect("postgresql")
+
     def _set_statement_timeout(self, cur) -> None:
-        cur.execute(
-            "SELECT set_config(%s, %s, true)",
-            ("statement_timeout", str(self._statement_timeout_ms)),
-        )
+        self._dialect.set_statement_timeout(cur, self._statement_timeout_ms)
 
     def projection_is_quiescent(self, *, account_id: str) -> bool:
         """Return whether canonical lexical projection work has settled."""
+        dialect = self._dialect
         conn = self._pool.get_connection(validate=False)
         try:
-            PoolAdapterMixin.bind_tenant(conn, account_id)
+            PoolAdapterMixin.bind_tenant(conn, account_id, dialect=dialect)
             with conn.cursor() as cur:
                 self._set_statement_timeout(cur)
                 cur.execute(
@@ -69,24 +76,26 @@ class SQLCanonicalNodeScanner:
         owner_spaces: Sequence[str],
         page_size: int,
     ) -> Iterator[ContextNode]:
+        dialect = self._dialect
         last_uri = ""
         scopes = list(dict.fromkeys(str(scope) for scope in owner_spaces if scope))
         while scopes:
+            scope_sql, scope_params = dialect.in_clause("owner_space", scopes)
             conn = self._pool.get_connection(validate=False)
             try:
-                PoolAdapterMixin.bind_tenant(conn, account_id)
+                PoolAdapterMixin.bind_tenant(conn, account_id, dialect=dialect)
                 with conn.cursor() as cur:
                     self._set_statement_timeout(cur)
                     cur.execute(
-                        """
+                        f"""
                         SELECT uri, context_type, category, level, owner_space,
                                abstract, overview, content, metadata
                         FROM context_nodes
                         WHERE account_id=%s AND status='ACTIVE'
-                          AND owner_space=ANY(%s) AND uri>%s
+                          AND {scope_sql} AND uri>%s
                         ORDER BY uri LIMIT %s
                         """,
-                        (account_id, scopes, last_uri, page_size),
+                        (account_id, *scope_params, last_uri, page_size),
                     )
                     rows = cur.fetchall()
                 conn.rollback()

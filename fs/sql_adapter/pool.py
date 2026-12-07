@@ -20,9 +20,22 @@ import socket
 import threading
 import time
 from concurrent.futures import Future
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 
-from fs.sql_adapter.dialect import SQLDialect, normalize_sql_dialect, resolve_sql_dialect
+from fs.sql_adapter.dialect import (
+    SQLDialect,
+    infer_sql_driver_for_dialect_or_dsn,
+    normalize_sql_dialect,
+    resolve_sql_dialect,
+)
+from fs.sql_adapter.dialect import (
+    dialect_from_server_version as _dialect_from_server_version,
+)
+from fs.sql_adapter.driver import (
+    Psycopg2Driver,
+    PyMySQLDriver,
+    SQLDriver,
+)
 
 try:
     import psycopg2
@@ -83,8 +96,10 @@ def sql_transaction_outcome(connection, *, write=True, commit_if=None):
 def sql_write_rejected(error):
     # A backend rejection settles a COMMIT or autocommit DDL. Transport and
     # unknown completion errors (including 40003) must retain the permit.
-    code = (error.pgcode or '') if psycopg2 is not None and isinstance(error, psycopg2.Error) else ''
-    return code[:2] in {'0A', '22', '23', '42'} or code in {'40000', '40001', '40002', '40P01'}
+    return (
+        Psycopg2Driver().is_write_rejected(error)
+        or PyMySQLDriver().is_write_rejected(error)
+    )
 
 
 def sql_write_settled(error):
@@ -123,21 +138,74 @@ def pooled_sql_transaction(borrow, release, discard, *, write=True):
             yield connection
 
 
-def sql_connection_identity(dsn):
+def sql_connection_identity(dsn, dialect=None):
     """Conservative identity for sharing an authenticated SQL session.
 
     Ignore only transport/diagnostic settings. Credentials, options (including
     search_path), endpoints and all unknown settings must still match.
     """
-    values = psycopg2.extensions.parse_dsn(dsn)
-    for key in ("connect_timeout", "application_name", "fallback_application_name"):
-        values.pop(key, None)
-    return tuple(sorted(values.items()))
+    driver = infer_sql_driver_for_dialect_or_dsn(dialect or "auto", dsn)
+    return driver.connection_identity(dsn)
 
 
-def is_connection_alive(conn):
+def _is_mysql_style_connection(conn) -> bool:
+    """Detect real PyMySQL or plain fake MySQL connections without matching MagicMock."""
+    cls_open = getattr(type(conn), "open", None)
+    if isinstance(cls_open, (bool, property)):
+        return True
+    inst_dict = getattr(conn, "__dict__", None)
+    return isinstance(inst_dict, dict) and isinstance(inst_dict.get("open"), bool)
+
+
+_MYSQL_PROBE_TIMEOUT_SECONDS = 3.0
+
+
+def _effective_probe_timeout(current, cap=_MYSQL_PROBE_TIMEOUT_SECONDS):
+    if isinstance(current, (int, float)) and not isinstance(current, bool) and current > 0:
+        return min(float(current), float(cap))
+    return float(cap)
+
+
+def is_connection_alive(conn, dialect=None):
     """Validate an idle session without leaving a transaction open."""
-    if conn.closed != 0:
+    if dialect is not None:
+        return resolve_sql_dialect(dialect).is_connection_alive(conn)
+    if _is_mysql_style_connection(conn):
+        if not conn.open:
+            return False
+        had_read, prev_read = hasattr(conn, "_read_timeout"), getattr(conn, "_read_timeout", None)
+        had_write, prev_write = hasattr(conn, "_write_timeout"), getattr(conn, "_write_timeout", None)
+        sock = getattr(conn, "_sock", None)
+        has_timeout = sock is not None and callable(getattr(sock, "gettimeout", None)) and callable(getattr(sock, "settimeout", None))
+        prev_timeout = None
+        try:
+            probe_sec = float(_MYSQL_PROBE_TIMEOUT_SECONDS)
+            if had_read:
+                conn._read_timeout = _effective_probe_timeout(prev_read, probe_sec)
+            if had_write:
+                conn._write_timeout = _effective_probe_timeout(prev_write, probe_sec)
+            if has_timeout:
+                prev_timeout = sock.gettimeout()
+                sock.settimeout(_effective_probe_timeout(prev_timeout, probe_sec))
+            with conn.cursor() as cur:
+                cur.execute(f"SELECT /*+ MAX_EXECUTION_TIME({max(1, int(probe_sec * 1000))}) */ 1")
+                cur.fetchone()
+            conn.rollback()
+            return True
+        except Exception:
+            with suppress(Exception):
+                conn.close()
+            return False
+        finally:
+            if getattr(conn, "open", False):
+                if had_read:
+                    conn._read_timeout = prev_read
+                if had_write:
+                    conn._write_timeout = prev_write
+                if has_timeout:
+                    with suppress(Exception):
+                        sock.settimeout(prev_timeout)
+    if getattr(conn, "closed", 0) != 0:
         return False
     try:
         with conn.cursor() as cur:
@@ -248,13 +316,8 @@ def _deadline_connection(connection_string, deadline):
         conn.close()
 
 
-def dialect_from_server_version(version):
-    normalized = str(version).casefold()
-    if "opengauss" in normalized:
-        return resolve_sql_dialect("opengauss")
-    if "postgresql" in normalized:
-        return resolve_sql_dialect("postgresql")
-    raise ValueError("Unrecognized SQL server; configure its dialect explicitly")
+def dialect_from_server_version(version, *, driver_name=None):
+    return _dialect_from_server_version(version, driver_name=driver_name)
 
 
 def resolve_connection_dialect(value, connection_string, connect_timeout_seconds=10, *, deadline=None):
@@ -263,11 +326,18 @@ def resolve_connection_dialect(value, connection_string, connect_timeout_seconds
         return resolve_sql_dialect(value)
     local_deadline = time.monotonic() + connect_timeout_seconds
     deadline = local_deadline if deadline is None else min(deadline, local_deadline)
+    driver = infer_sql_driver_for_dialect_or_dsn("auto", connection_string)
+    if driver.name != "psycopg2":
+        with driver.deadline_connection(connection_string, deadline) as conn:
+            with conn.cursor() as cursor:
+                cursor.execute("SELECT VERSION()")
+                row = cursor.fetchone()
+                return dialect_from_server_version(row[0] if row else "", driver_name=driver.name)
     with _deadline_connection(connection_string, deadline) as conn:
         with conn.cursor() as cursor:
             cursor.execute("SELECT version()")
             wait_for_postgres(conn, deadline)
-            return dialect_from_server_version(cursor.fetchone()[0])
+            return dialect_from_server_version(cursor.fetchone()[0], driver_name="psycopg2")
 
 
 class SharedConnectionPool:
@@ -302,15 +372,22 @@ class SharedConnectionPool:
         dialect: str | SQLDialect = "postgresql",
         *, deadline=None,
     ):
-        if not _HAS_PSYCOPG2:
-            raise ImportError(
-                "psycopg2 is required for SharedConnectionPool. "
-                "Install with: pip install psycopg2-binary"
-            )
         if connect_timeout_seconds < 1:
             raise ValueError("connect_timeout_seconds must be positive")
+        driver = infer_sql_driver_for_dialect_or_dsn(dialect, connection_string)
+        if driver.name == "psycopg2":
+            if not _HAS_PSYCOPG2:
+                raise ImportError(
+                    "psycopg2 is required for SharedConnectionPool. "
+                    "Install with: pip install psycopg2-binary"
+                )
+        else:
+            driver.require_available("SharedConnectionPool")
         self._connection_string = connection_string
-        self._dialect = resolve_connection_dialect(dialect, connection_string, connect_timeout_seconds, deadline=deadline)
+        self._dialect = resolve_connection_dialect(
+            dialect, connection_string, connect_timeout_seconds, deadline=deadline
+        )
+        self._driver = self._dialect.driver
         self._connect_timeout_seconds = connect_timeout_seconds
         self._pool_size = pool_size
         self._pool: list = []
@@ -334,9 +411,24 @@ class SharedConnectionPool:
     def sql_dialect(self) -> SQLDialect:
         return self._dialect
 
+    @property
+    def sql_driver(self) -> SQLDriver:
+        return self._driver
+
     def _is_connection_alive(self, conn) -> bool:
         """Check that an idle connection is still usable."""
-        return is_connection_alive(conn)
+        return self._dialect.is_connection_alive(conn)
+
+    def _open_new_connection(self):
+        if self._driver.name == "psycopg2":
+            return psycopg2.connect(
+                self._connection_string,
+                connect_timeout=self._connect_timeout_seconds,
+            )
+        return self._driver.connect(
+            self._connection_string,
+            connect_timeout=self._connect_timeout_seconds,
+        )
 
     def get_connection(
         self,
@@ -351,7 +443,7 @@ class SharedConnectionPool:
                      Raises ``RuntimeError`` on timeout.
 
         Returns:
-            A live psycopg2 connection.
+            A live database connection.
         """
         acquired = self._semaphore.acquire(timeout=timeout)
         if not acquired:
@@ -365,16 +457,13 @@ class SharedConnectionPool:
                 if not self._pool:
                     break
                 conn = self._pool.pop()
-            if conn.closed == 0 and (not validate or self._is_connection_alive(conn)):
+            if not self._driver.is_closed(conn) and (not validate or self._is_connection_alive(conn)):
                 return conn
             # The acquired slot remains reserved while unusable idle
             # connections are discarded and replaced.
 
         try:
-            return psycopg2.connect(
-                self._connection_string,
-                connect_timeout=self._connect_timeout_seconds,
-            )
+            return self._open_new_connection()
         except Exception:
             # Connection creation failed — release the slot
             self._semaphore.release()
@@ -382,13 +471,14 @@ class SharedConnectionPool:
 
     def return_connection(self, conn):
         """Return a connection to the pool for reuse."""
+        closed = self._driver.is_closed(conn)
         with self._lock:
-            if len(self._pool) < self._pool_size and conn.closed == 0:
+            if len(self._pool) < self._pool_size and not closed:
                 self._pool.append(conn)
                 self._semaphore.release()
                 return
         # Pool full or connection closed — discard
-        if conn.closed == 0:
+        if not closed:
             conn.close()
         self._semaphore.release()
 
@@ -403,15 +493,20 @@ class SharedConnectionPool:
     def deadline_connection(self, deadline):
         """Use a bounded, nonblocking session within the shared connection limit."""
         if not self._semaphore.acquire(timeout=remaining_seconds(deadline)):
-            raise TimeoutError('PostgreSQL connection slot deadline elapsed')
+            raise TimeoutError(f"{self._dialect.name} connection slot deadline elapsed")
         try:
             # Replace one idle session so the physical connection cap also holds.
             with self._lock:
                 idle = self._pool.pop() if self._pool else None
-            if idle is not None:
-                idle.close()
-            with _deadline_connection(self._connection_string, deadline) as conn:
-                yield conn
+            if idle is not None and not self._driver.is_closed(idle):
+                with suppress(Exception):
+                    idle.close()
+            if self._driver.name == "psycopg2":
+                with _deadline_connection(self._connection_string, deadline) as conn:
+                    yield conn
+            else:
+                with self._driver.deadline_connection(self._connection_string, deadline) as conn:
+                    yield conn
         finally:
             self._semaphore.release()
 
@@ -420,7 +515,7 @@ class SharedConnectionPool:
         with self._lock:
             while self._pool:
                 conn = self._pool.pop()
-                if conn.closed == 0:
+                if not self._driver.is_closed(conn):
                     conn.close()
 
 
@@ -515,21 +610,25 @@ class PoolAdapterMixin:
         """Open a new database connection.
 
         Subclasses whose unit tests patch ``psycopg2`` at their own module
-        level must override this to use their module reference.
+        level must override this to use their module reference when running on
+        PostgreSQL/openGauss.
         """
-        import psycopg2
+        driver = self.sql_dialect.driver
+        if driver.name == "psycopg2":
+            import psycopg2
 
-        return psycopg2.connect(self._connection_string)
+            return psycopg2.connect(self._connection_string)
+        return driver.connect(self._connection_string)
 
     def _pooled_connection_alive(self, conn) -> bool:
         """Liveness check for a pooled connection on borrow.
 
-        Default is the cheap ``closed`` flag; subclasses that must survive
+        Default is the cheap closed flag; subclasses that must survive
         database restarts / network drops override this with a round-trip
         validation (e.g. ``is_connection_alive``). Fresh connections from
         ``_create_connection`` are never validated.
         """
-        return conn.closed == 0
+        return not self.sql_dialect.driver.is_closed(conn)
 
     def _standalone_get_connection(self, timeout=None):
         """Borrow a standalone connection (blocks if the cap is reached).
@@ -580,24 +679,25 @@ class PoolAdapterMixin:
 
     def _standalone_return_connection(self, conn):
         """Return a standalone connection; always release its slot."""
+        closed = self.sql_dialect.driver.is_closed(conn)
         semaphore = getattr(self, "_semaphore", None)
         if semaphore is None:
             pool = getattr(self, "_pool", None)
             if (
                 pool is not None
                 and len(pool) < getattr(self, "_pool_size", 0)
-                and conn.closed == 0
+                and not closed
             ):
                 pool.append(conn)
-            elif conn.closed == 0:
+            elif not closed:
                 conn.close()
             return
         try:
             with self._lock:
-                if len(self._pool) < self._pool_size and conn.closed == 0:
+                if len(self._pool) < self._pool_size and not closed:
                     self._pool.append(conn)
                     return
-            if conn.closed == 0:
+            if not closed:
                 conn.close()
         finally:
             semaphore.release()
@@ -616,6 +716,10 @@ class PoolAdapterMixin:
             self._dialect = dialect
         return dialect
 
+    @property
+    def sql_driver(self) -> SQLDriver:
+        return self.sql_dialect.driver
+
     @staticmethod
     def bind_context(ctx, *, session_id=None):
         from fs.sql_adapter.session_mutation import active_session_guard
@@ -627,13 +731,14 @@ class PoolAdapterMixin:
                 guard.check_active()
 
     @staticmethod
-    def bind_tenant(conn, account_id: str) -> None:
-        """Bind tenant identity to the current transaction for RLS.
+    def bind_tenant(conn, account_id: str, *, dialect: str | SQLDialect | None = None) -> None:
+        """Bind tenant identity to the current transaction for RLS-capable dialects.
 
         Must be called at the start of every transaction that touches
-        RLS-protected tables.  Uses ``SET LOCAL`` so the binding
-        auto-resets when the transaction ends and the connection returns
-        to the pool — no risk of leaking identity to the next request.
+        tenant-scoped tables. On PostgreSQL/openGauss this sets ``SET LOCAL
+        app.account_id``; on dialects without native RLS (such as MySQL) the
+        session guard still validates tenant ownership while queries enforce
+        explicit ``account_id`` predicates.
         """
         from fs.sql_adapter.session_mutation import active_session_guard
         guard = active_session_guard()
@@ -641,5 +746,16 @@ class PoolAdapterMixin:
             if account_id != guard.ctx.account_id:
                 guard.poison("mutation tenant does not match its owning session")
             guard.check_active()
+        if dialect is not None:
+            resolve_sql_dialect(dialect).bind_tenant(conn, account_id)
+            return
+        if guard is not None:
+            guard_dialect = getattr(guard, "sql_dialect", None)
+            (guard_dialect if isinstance(guard_dialect, SQLDialect) else resolve_sql_dialect(guard.dialect)).bind_tenant(
+                conn, account_id
+            )
+            return
+        if _is_mysql_style_connection(conn):
+            return
         with conn.cursor() as cur:
             cur.execute("SET LOCAL app.account_id = %s", (account_id,))
