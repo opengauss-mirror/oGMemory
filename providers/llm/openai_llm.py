@@ -167,7 +167,7 @@ class OpenAILLM(LLM):
         if request_timeout_seconds <= 0:
             raise ValueError("request_timeout_seconds must be positive")
         self._client = OpenAI(timeout=request_timeout_seconds, **client_kwargs)
-        self.token_tracker = TokenTracker(model=self._model)
+        self.token_tracker = TokenTracker(model=self._model, provider="openai")
 
     def _create_completion(self, *, on_text_delta=None, **kwargs):
         remaining = remaining_seconds()

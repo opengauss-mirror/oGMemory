@@ -444,3 +444,28 @@ bot:
 # AGFS server/native_config 也需配置 pathlock.backend: cache。
 pathlock:
   backend: filesystem
+
+# ---- Billing & Credits Metering [all, opt-in] ----
+# Priority: YAML > env var (OGMEM_BILLING_*) > default.
+# External billing uses unified Memory Credits (1 Credit = 1000 milli-credits).
+# Internal provider token cost dark-ledger is strictly ROOT-only.
+billing:
+  enabled: false                      # OGMEM_BILLING_ENABLED
+  storage_backend: "auto"             # "auto" (follows storage.backend: sql/agfs) | "sql" | "agfs"
+  # rate_card_path: "billing/default_rate_cards.yaml"  # OGMEM_BILLING_RATE_CARD_PATH
+
+  # Asynchronous batch flushing and local WAL durability fallback
+  flush_interval_ms: 1000             # OGMEM_BILLING_FLUSH_INTERVAL_MS
+  flush_batch_size: 200               # OGMEM_BILLING_FLUSH_BATCH_SIZE
+  queue_max_size: 50000               # OGMEM_BILLING_QUEUE_MAX_SIZE
+  wal_fallback_dir: "./billing_wal"   # OGMEM_BILLING_WAL_FALLBACK_DIR
+
+  # Hourly storage snapshot metering (memory nodes, vectors, archives, traces, skills)
+  storage_snapshot_enabled: true      # OGMEM_BILLING_STORAGE_SNAPSHOT_ENABLED
+  storage_snapshot_interval_sec: 3600 # OGMEM_BILLING_STORAGE_SNAPSHOT_INTERVAL_SEC
+
+  # Quota guard and outbound webhooks (Phase 1 defaults to shadow observation mode)
+  quota_enforcement_mode: "shadow"    # "shadow" | "enforce" (OGMEM_BILLING_QUOTA_ENFORCEMENT_MODE)
+  quota_cache_ttl_sec: 15             # OGMEM_BILLING_QUOTA_CACHE_TTL_SEC
+  webhook_url: ""                     # OGMEM_BILLING_WEBHOOK_URL
+  webhook_secret: ""                  # OGMEM_BILLING_WEBHOOK_SECRET
