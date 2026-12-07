@@ -28,6 +28,7 @@ from billing.models import (
     milli_credits_to_credits,
     utc_now,
 )
+from billing.sql_admin_store import _advisory_lock_key, _SQLBillingAdminMixin
 from billing.store import (
     VALID_SUMMARY_GROUP_BY,
     VALID_USAGE_GRANULARITIES,
@@ -152,7 +153,7 @@ def _build_time_filter(
     return clauses, params
 
 
-class SQLBillingStore:
+class SQLBillingStore(_SQLBillingAdminMixin):
     """openGauss / PostgreSQL implementation of :class:`billing.store.BillingStore`."""
 
     def __init__(self, *, pool: Any, ensure_tables: bool = True) -> None:
@@ -237,6 +238,7 @@ class SQLBillingStore:
             with conn.cursor() as cur:
                 for account_id, group in sorted(by_account.items()):
                     self._bind_tenant(cur, account_id)
+                    dialect.acquire_shared_xact_lock(cur, _advisory_lock_key("billing_rollup_account", account_id))
                     deltas: dict[_RollupKey, list[int]] = {}
                     acct_inserted = 0
                     for ev in sorted(group, key=lambda item: item.idempotency_key):
@@ -278,6 +280,7 @@ class SQLBillingStore:
             with conn.cursor() as cur:
                 for account_id, group in sorted(by_account.items()):
                     self._bind_tenant(cur, account_id)
+                    dialect.acquire_shared_xact_lock(cur, _advisory_lock_key("billing_rollup_account", account_id))
                     deltas: dict[_RollupKey, list[int]] = {}
                     acct_inserted = 0
                     for ev in sorted(group, key=lambda item: item.idempotency_key):
@@ -320,6 +323,7 @@ class SQLBillingStore:
             with conn.cursor() as cur:
                 for account_id, group in sorted(by_account.items()):
                     self._bind_tenant(cur, account_id)
+                    dialect.acquire_shared_xact_lock(cur, _advisory_lock_key("billing_rollup_account", account_id))
                     deltas: dict[_RollupKey, list[int]] = {}
                     ordered = sorted(group, key=lambda s: (floor_hour(s.snapshot_hour), s.owner_space or "*", s.resource_type))
                     for snap in ordered:

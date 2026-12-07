@@ -83,6 +83,9 @@ class SQLDialect(ABC):
     @abstractmethod
     def acquire_xact_lock(self, cursor: Any, lock_key: int) -> None: ...
 
+    def acquire_shared_xact_lock(self, cursor: Any, lock_key: int) -> None:
+        self.acquire_xact_lock(cursor, lock_key)
+
     @abstractmethod
     def try_xact_lock(self, cursor: Any, lock_key: int) -> bool: ...
 

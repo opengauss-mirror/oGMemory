@@ -8,7 +8,17 @@ from typing import Any
 
 import pytest
 
-from billing.models import CreditUsageEvent, InternalCostEvent, MeterKey, StorageSnapshot, TokenKind
+from billing.models import (
+    AccountSubscription,
+    BillingPlan,
+    CreditLedgerEntry,
+    CreditUsageEvent,
+    InternalCostEvent,
+    MeterKey,
+    RateCardRule,
+    StorageSnapshot,
+    TokenKind,
+)
 from billing.sql_store import SQLBillingStore
 from billing.store import floor_hour
 from fs.sql_adapter.mysql_dialect import MySQLDialect
@@ -72,6 +82,7 @@ def test_sql_billing_store_rls_idempotency_sanitization_and_account_directory(di
     dialect = dialect_cls()
     responses = [
         {"rowcount": 1},  # set_config
+        {"rowcount": 1},  # acquire_shared_xact_lock
         {"rowcount": 1, "rows": [("ev-1",)]},  # insert ev1
         {"rowcount": 0, "rows": []},  # insert ev2 (dup)
         {"rowcount": 1},  # day rollup
@@ -107,7 +118,7 @@ def test_sql_billing_store_storage_locking_exact_bounds_and_account_listing():
     hour = floor_hour(datetime(2026, 6, 15, 12, 0, 0, tzinfo=UTC))
     t_lo, t_hi = datetime(2026, 6, 15, 10, 30, 0, tzinfo=UTC), datetime(2026, 6, 15, 10, 50, 0, tzinfo=UTC)
     responses = [
-        {"rowcount": 1}, {"rowcount": 1}, {"rows": [(100, 1, 1024)]}, {"rowcount": 1}, {"rowcount": 1}, {"rowcount": 1}, {"rowcount": 1},
+        {"rowcount": 1}, {"rowcount": 1}, {"rowcount": 1}, {"rows": [(100, 1, 1024)]}, {"rowcount": 1}, {"rowcount": 1}, {"rowcount": 1}, {"rowcount": 1},
         {"rowcount": 1}, {"rows": [("op.memory.write", 1, 1024, 6000)]},  # single UNION ALL summary
         {"rowcount": 1}, {"rows": [(datetime(2026, 6, 15, 10, 0, 0, tzinfo=UTC), "op.memory.write", 1, 1024, 6000)]},  # partial hour usage
         {"rowcount": 1}, {"rows": [
@@ -192,14 +203,14 @@ def test_sql_billing_store_canonical_rollup_order_and_keyset_pagination():
     ev_s = CreditUsageEvent(event_id="ev-s", account_id="acct-1", user_id="u1", stage="s", meter_key=MeterKey.OP_MEMORY_SEARCH, input_units=5, milli_credits=100, idempotency_key="k1", occurred_at=t1)
     orders = []
     for batch in ([ev_w, ev_s], [ev_s, ev_w]):
-        pool = _RecordingPool(dialect, responses=[{"rowcount": 1}, {"rowcount": 1, "rows": [("e1",)]}, {"rowcount": 1, "rows": [("e2",)]}])
+        pool = _RecordingPool(dialect, responses=[{"rowcount": 1}, {"rowcount": 1}, {"rowcount": 1, "rows": [("e1",)]}, {"rowcount": 1, "rows": [("e2",)]}])
         assert SQLBillingStore(pool=pool, ensure_tables=False).write_credit_events(batch) == 2
         orders.append([params[:7] for sql, params in pool.log if "billing_usage_rollups" in sql])
     assert orders[0] == orders[1] and orders[0] == sorted(orders[0])
 
     ic_out = InternalCostEvent(event_id="ic-2", account_id="acct-1", stage="s", provider="p", model="m", token_kind=TokenKind.LLM_OUTPUT, tokens=10, internal_cost_micros=50, idempotency_key="ic2", occurred_at=t1)
     ic_in = InternalCostEvent(event_id="ic-1", account_id="acct-1", stage="s", provider="p", model="m", token_kind=TokenKind.LLM_INPUT, tokens=10, internal_cost_micros=20, idempotency_key="ic1", occurred_at=t1)
-    ic_pool = _RecordingPool(dialect, responses=[{"rowcount": 1}, {"rowcount": 1, "rows": [("ic-1",)]}, {"rowcount": 1, "rows": [("ic-2",)]}])
+    ic_pool = _RecordingPool(dialect, responses=[{"rowcount": 1}, {"rowcount": 1}, {"rowcount": 1, "rows": [("ic-1",)]}, {"rowcount": 1, "rows": [("ic-2",)]}])
     assert SQLBillingStore(pool=ic_pool, ensure_tables=False).write_internal_cost_events([ic_out, ic_in]) == 2
     ic_keys = [params[:7] for sql, params in ic_pool.log if "billing_usage_rollups" in sql]
     assert ic_keys == sorted(ic_keys)
@@ -220,3 +231,142 @@ def test_sql_billing_store_canonical_rollup_order_and_keyset_pagination():
     raw_sqls = [(sql, params) for sql, params in page_pool.log if "FROM billing_credit_events" in sql]
     assert len(raw_sqls) == 2 and all("OFFSET" not in sql for sql, _ in raw_sqls)
     assert "(occurred_at < %s OR (occurred_at = %s AND event_id < %s))" in raw_sqls[1][0] and "ev-b" in raw_sqls[1][1]
+
+
+def test_sql_billing_store_admin_plans_wallet_locks_and_keyset_ledger():
+    dialect = PostgreSQLDialect()
+    now = datetime(2026, 6, 15, 12, 0, 0, tzinfo=UTC)
+    t1, t2 = now - timedelta(minutes=2), now - timedelta(minutes=1)
+    responses = [
+        {"rowcount": 1}, {"rowcount": 1},  # upsert_plan: lock + upsert
+        {"rowcount": 1}, {"rows": []}, {"rowcount": 1}, {"rows": [(1,)]}, {"rowcount": 1}, {"rowcount": 1},
+        {"rows": [("acct-sql", "pro", "managed", "active", 100_000, 0, {}, "", now)]},  # upsert_subscription (new, threshold=0)
+        {"rowcount": 1}, {"rows": [(2_000,)]}, {"rowcount": 1}, {"rows": [(1,)]}, {"rowcount": 1}, {"rowcount": 1},
+        {"rows": [("acct-sql", "pro", "managed", "active", 2_000, 0, {}, "https://hook.test", now)]},  # update preserves DB balance
+        {"rowcount": 1}, {"rowcount": 1},  # append_ledger_entry: set_config + wallet lock
+        {"rows": [("acct-sql", "pro", "managed", "active", 100_000, 0, {}, "", now)]},  # SELECT FOR UPDATE (threshold=0)
+        {"rowcount": 0, "rows": []},  # duplicate idempotency_key
+        {"rows": [("led-1", "acct-sql", "idem-1", "grant", 50_000, 150_000, "", "", "bonus", now)]},
+        {"rowcount": 1}, {"rows": [
+            ("led-2", "acct-sql", "k2", "grant", 10, 110, "", "", "", t2),
+            ("led-1", "acct-sql", "k1", "grant", 100, 100, "", "", "", t1),
+        ]},  # list_ledger page 1 (limit=1 -> truncated)
+        {"rowcount": 1}, {"rows": [("led-1", "acct-sql", "k1", "grant", 100, 100, "", "", "", t1)]},  # page 2
+    ]
+    pool = _RecordingPool(dialect, responses=responses)
+    store = SQLBillingStore(pool=pool, ensure_tables=False)
+    store.upsert_plan(BillingPlan(plan_id="pro", name="Pro", monthly_milli_credits=500_000))
+    saved_sub = store.upsert_subscription(
+        AccountSubscription(account_id="acct-sql", plan_id="pro", milli_credit_balance=100_000, alert_threshold_pct=0)
+    )
+    assert saved_sub.milli_credit_balance == 100_000 and saved_sub.alert_threshold_pct == 0
+    assert any("billing_known_accounts" in sql for sql, _ in pool.log)
+
+    before_upd = len(pool.log)
+    upd_sub = store.upsert_subscription(
+        AccountSubscription(account_id="acct-sql", plan_id="pro", milli_credit_balance=0, alert_threshold_pct=0, webhook_url="https://hook.test")
+    )
+    assert upd_sub.milli_credit_balance == 2_000 and upd_sub.webhook_url == "https://hook.test"
+    sub_upsert_params = next(p for sql, p in pool.log[before_upd:] if "INSERT INTO billing_account_subscriptions" in sql)
+    assert sub_upsert_params[4] == 2_000
+
+    recorded, sub = store.append_ledger_entry(
+        CreditLedgerEntry(account_id="acct-sql", idempotency_key="idem-1", entry_type="grant", delta_milli_credits=50_000, note="bonus")
+    )
+    assert recorded.ledger_id == "led-1" and recorded.balance_after == 150_000
+    assert sub.milli_credit_balance == 100_000 and sub.alert_threshold_pct == 0
+    assert sum("pg_advisory_xact_lock" in sql for sql, _ in pool.log) >= 4
+
+    p1 = store.list_ledger_entries("acct-sql", limit=1)
+    assert [e["ledger_id"] for e in p1["entries"]] == ["led-2"] and p1["truncated"] is True and p1["next_cursor"]
+    p2 = store.list_ledger_entries("acct-sql", limit=1, cursor=p1["next_cursor"])
+    assert [e["ledger_id"] for e in p2["entries"]] == ["led-1"] and p2["truncated"] is False and p2["next_cursor"] is None
+    led_qs = [(sql, params) for sql, params in pool.log if "FROM billing_credit_ledger" in sql and "ORDER BY" in sql]
+    assert len(led_qs) == 2 and all("OFFSET" not in sql for sql, _ in led_qs)
+    assert "(created_at < %s OR (created_at = %s AND ledger_id < %s))" in led_qs[1][0] and "led-2" in led_qs[1][1]
+    with pytest.raises(ValueError, match="invalid cursor"):
+        store.list_ledger_entries("acct-sql", cursor="-1")
+
+
+def test_sql_billing_store_rate_cards_cost_margin_and_bounded_reconcile():
+    dialect = PostgreSQLDialect()
+    t_start = datetime(2026, 6, 15, 10, 30, 0, tzinfo=UTC)
+    t_end = datetime(2026, 6, 15, 11, 30, 0, tzinfo=UTC)
+    t_past = datetime(2026, 6, 1, 0, 0, 0, tzinfo=UTC)
+    responses = [
+        {"rowcount": 1}, {"rows": [(1,)]}, {"rowcount": 1}, {"rowcount": 1},  # publish_rate_cards: lock, max, close, upsert
+        {"rowcount": 1}, {"rows": [(2,)]},  # duplicate batch rejects before any UPDATE/INSERT
+        {"rows": [
+            ("default", 2, "credit_rule", MeterKey.OP_MEMORY_READ, "*", "*", 200, 1, 0, 0, "USD", t_past, None),
+            ("default", 1, "credit_rule", MeterKey.OP_MEMORY_READ, "*", "*", 100, 1, 0, 0, "USD", t_past, None),
+            ("default", 1, "credit_rule", MeterKey.OP_MEMORY_WRITE, "*", "*", 500, 1, 0, 0, "USD", t_past, None),
+        ]},  # list_rate_cards(active_only=True)
+        {"rowcount": 1},  # query_cost_margin: REPEATABLE READ
+        {"rows": [("acct-1", "after_turn", "gpt-4o", TokenKind.LLM_INPUT, "USD", 1000, 2500, 1, 0, 0)]},
+        {"rowcount": 1}, {"rows": [("after_turn", 1, 5000)]}, {"rows": [(0, 0)]},
+        {"rowcount": 1},  # query_cost_margin mixed currency: REPEATABLE READ
+        {"rows": [
+            ("acct-1", "after_turn", "gpt-4o", TokenKind.LLM_INPUT, "USD", 100, 1_000_000, 1, 0, 0),
+            ("acct-1", "after_turn", "mistral", TokenKind.LLM_INPUT, "EUR", 100, 2_000_000, 1, 0, 0),
+        ]},
+        {"rowcount": 1}, {"rowcount": 1}, {"rowcount": 1}, {"rowcount": 1},  # reconcile bounded: bind, lock, del hour, del day
+        {"rows": [
+            ("credit", datetime(2026, 6, 15, 9, 15, tzinfo=UTC), "u1", "", "s", MeterKey.OP_MEMORY_READ, 1, 100, 0),
+            ("credit", datetime(2026, 6, 15, 10, 40, tzinfo=UTC), "u1", "", "s", MeterKey.OP_MEMORY_READ, 1, 200, 0),
+        ]},
+        {"rowcount": 1}, {"rowcount": 1}, {"rowcount": 1, "rows": [("e1",)]},  # write_credit_events lock-key parity
+    ]
+    pool = _RecordingPool(dialect, responses=responses)
+    store = SQLBillingStore(pool=pool, ensure_tables=False)
+
+    ver = store.publish_rate_cards([
+        RateCardRule(
+            rate_card_id="default",
+            version=1,
+            card_kind="credit_rule",
+            meter_key=MeterKey.OP_MEMORY_READ,
+            base_milli_credits=200,
+        )
+    ])
+    assert ver == 2
+    close_sql = next(sql for sql, _ in pool.log if sql.startswith("UPDATE billing_rate_cards"))
+    assert "AND meter_key = %s" in close_sql and "AND match_provider = %s" in close_sql
+
+    before_dup = len(pool.log)
+    with pytest.raises(ValueError, match="duplicate rate card rule"):
+        store.publish_rate_cards([
+            RateCardRule(rate_card_id="default", version=1, card_kind="credit_rule", meter_key=MeterKey.OP_MEMORY_READ, base_milli_credits=200, effective_from=t_start),
+            RateCardRule(rate_card_id="default", version=1, card_kind="credit_rule", meter_key=MeterKey.OP_MEMORY_READ, base_milli_credits=300, effective_from=t_end),
+        ])
+    assert not any(sql.startswith(("UPDATE billing_rate_cards", "INSERT INTO billing_rate_cards")) for sql, _ in pool.log[before_dup:])
+
+    active = store.list_rate_cards(active_only=True)
+    assert {(r.meter_key, r.version) for r in active} == {(MeterKey.OP_MEMORY_READ, 2), (MeterKey.OP_MEMORY_WRITE, 1)}
+
+    before_cm = len(pool.log)
+    margin = store.query_cost_margin(account_id="acct-1", start=t_start, end=t_end, group_by="account")
+    assert margin["totals"]["billed_milli_credits"] == 5000 and margin["totals"]["internal_cost_micros"] == 2500
+    assert pool.log[before_cm][0] == "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ"
+    cm_snap = next((sql, params) for sql, params in pool.log[before_cm:] if "FROM billing_storage_snapshots" in sql)
+    assert t_start in cm_snap[1] and floor_hour(t_start) not in cm_snap[1]
+    with pytest.raises(ValueError, match="EUR"):
+        store.query_cost_margin(account_id="acct-1", start=t_start, end=t_end, group_by="account")
+
+    before_rec = len(pool.log)
+    res = store.reconcile_rollups(account_id="acct-1", start=t_start, end=t_end)
+    assert res == {"ok": True, "accounts_reconciled": 1, "events_replayed": 2}
+    rec_lock = next(params[0] for sql, params in pool.log[before_rec:] if sql == "SELECT pg_advisory_xact_lock(%s)")
+    del_sqls = [sql for sql, _ in pool.log[before_rec:] if sql.startswith("DELETE FROM billing_usage_rollups")]
+    assert len(del_sqls) == 2 and all("granularity = %s" in sql and "bucket_start >=" in sql for sql in del_sqls)
+    rollup_writes = [params for sql, params in pool.log[before_rec:] if "billing_usage_rollups" in sql and "INSERT INTO" in sql]
+    # 09:15 contributes ONLY to day bucket (total 300), NOT to deleted hour range 10:00..11:00 (only 10:40 = 200).
+    by_gran = {p[1]: p[9] for p in rollup_writes}
+    assert by_gran == {"day": 300, "hour": 200}
+
+    # Normal billing writes coordinate with reconcile_rollups using a shared advisory lock on the SAME account lock key.
+    before_wr = len(pool.log)
+    store.write_credit_events([
+        CreditUsageEvent(event_id="e1", account_id="acct-1", stage="s", meter_key=MeterKey.OP_MEMORY_READ, milli_credits=10, idempotency_key="k1", occurred_at=t_start)
+    ])
+    shared_lock = next(params[0] for sql, params in pool.log[before_wr:] if sql == "SELECT pg_advisory_xact_lock_shared(%s)")
+    assert shared_lock == rec_lock
