@@ -17,7 +17,7 @@ class OperationKind(Enum):
     CONTENT_WRITE = auto()
 
 
-_PENDING_ACK = "(participants.stage IS NOT tasks.phase OR participants.error IS NOT NULL)"
+PENDING_PARTICIPANT_ACK = "(participants.stage IS NOT tasks.phase OR participants.error IS NOT NULL)"
 
 
 def sqlite_lock_contended(error):
@@ -180,7 +180,7 @@ class MaintenanceStore:
                 return None
             participants = db.execute(
                 "SELECT participants.id, participants.pid FROM participants JOIN tasks ON tasks.id=participants.task "
-                f"WHERE tasks.id=? AND {_PENDING_ACK} ORDER BY participants.id",
+                f"WHERE tasks.id=? AND {PENDING_PARTICIPANT_ACK} ORDER BY participants.id",
                 (task_id,),
             )
             pending = [dict(row) for row in participants]
@@ -278,7 +278,7 @@ class MaintenanceStore:
         with self._transaction() as db:
             row = db.execute(
                 "SELECT tasks.id,tasks.phase,participants.stage, "
-                f"{_PENDING_ACK} AS needs_ack, "
+                f"{PENDING_PARTICIPANT_ACK} AS needs_ack, "
                 "EXISTS(SELECT 1 FROM operations WHERE participant=participants.id) AS busy "
                 "FROM gate JOIN tasks ON tasks.id=gate.task "
                 "JOIN participants ON participants.task=tasks.id "
@@ -299,7 +299,7 @@ class MaintenanceStore:
         """Remove stopped participants' read permits before checking stage readiness."""
         pending = db.execute(
             "SELECT participants.id FROM participants JOIN tasks ON participants.task=tasks.id "
-            f"WHERE tasks.id=? AND {_PENDING_ACK}",
+            f"WHERE tasks.id=? AND {PENDING_PARTICIPANT_ACK}",
             (task_id,),
         ).fetchall()
         ready = True

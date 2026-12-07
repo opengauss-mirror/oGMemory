@@ -11,7 +11,9 @@ import uuid
 from service.migration.diagnostics import add_export_error_hint
 from service.migration.durability import discard_export_artifacts
 from service.migration.file_lock import exclusive_file
-from service.migration.maintenance import MaintenanceError, MaintenanceStore, ResourceClosePending, sqlite_lock_contended
+from service.migration.maintenance import (
+    PENDING_PARTICIPANT_ACK, MaintenanceError, MaintenanceStore, ResourceClosePending, sqlite_lock_contended,
+)
 from service.migration.participants import Participant
 from service.migration.service_admission import ServiceAdmission
 
@@ -101,10 +103,11 @@ class ExecutorStore(MaintenanceStore):
         # Earlier receipts lost the stage on interruption. Adopt those only
         # when the gate is still blocked and no target data has been changed.
         # Consume the old timestamp so a later restart cannot resurrect it.
-        db.execute("""
+        db.execute(f"""
             UPDATE tasks SET drain_started_at=started_at, started_at=NULL
             WHERE id=(SELECT task FROM gate WHERE id=1) AND mode='import' AND phase='drain'
               AND started_at IS NOT NULL AND drain_started_at IS NULL
+              AND NOT EXISTS (SELECT 1 FROM backup_digests WHERE backup_digests.task=tasks.id)
               AND COALESCE((SELECT phase FROM imports WHERE imports.id=tasks.id), 'planning')
                   IN ('planning', 'unchanged')
               AND EXISTS (
@@ -113,7 +116,7 @@ class ExecutorStore(MaintenanceStore):
                          OR (json_extract(body, '$.phase')='interrupted' AND (
                              EXISTS (SELECT 1 FROM operations)
                              OR EXISTS (SELECT 1 FROM participants WHERE participants.task=tasks.id
-                                 AND (participants.stage IS NOT tasks.phase OR participants.error IS NOT NULL))
+                                 AND {PENDING_PARTICIPANT_ACK})
                          )))
               )
         """)

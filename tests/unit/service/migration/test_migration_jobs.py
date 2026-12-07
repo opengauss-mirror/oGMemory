@@ -154,14 +154,15 @@ def test_failure_summary_is_sanitized_and_keeps_details_in_report():
     assert secret not in report
 
 
-@pytest.mark.parametrize(('job_phase', 'data_phase', 'blocked', 'show_drain'), [
-    ('draining', 'planning', False, True),
-    ('interrupted', 'planning', True, True),
-    ('interrupted', 'planning', False, False),
-    ('interrupted', 'modifying', True, False),
-    ('backing_up', 'planning', True, False),
+@pytest.mark.parametrize(('job_phase', 'data_phase', 'blocked', 'backed_up', 'show_drain'), [
+    ('draining', 'planning', False, False, True),
+    ('interrupted', 'planning', True, False, True),
+    ('interrupted', 'planning', False, False, False),
+    ('interrupted', 'modifying', True, False, False),
+    ('interrupted', 'planning', True, True, False),
+    ('backing_up', 'planning', True, False, False),
 ])
-def test_upgrade_preserves_only_active_legacy_drain(queue, job_phase, data_phase, blocked, show_drain):
+def test_upgrade_preserves_only_active_legacy_drain(queue, job_phase, data_phase, blocked, backed_up, show_drain):
     from service.migration.executor import ExecutorStore
     from service.migration.maintenance import OperationKind
 
@@ -173,6 +174,8 @@ def test_upgrade_preserves_only_active_legacy_drain(queue, job_phase, data_phase
     gate.enter(task, mode='import')
     gate.start_import(task, 'legacy-binding')
     gate.set_outcome(task, data_phase)
+    if backed_up:
+        gate.record_backup_digest(task, 'legacy-backup-digest')
     gate.save_job(dict(id=task, kind='import', phase=job_phase, status='running',
                        created_at=time.time()))
     with gate._transaction() as db:
