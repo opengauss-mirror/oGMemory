@@ -342,6 +342,9 @@ class SQLDialect(ABC):
     def insert_billing_ledger_entry(self, cursor: Any, values: tuple[Any, ...]) -> bool:
         return self._unsupported_billing_hook("insert_billing_ledger_entry")
 
+    def touch_billing_account(self, cursor: Any, account_id: str) -> None:
+        self._unsupported_billing_hook("touch_billing_account")
+
 
 # ---------------------------------------------------------------------------
 # Abstract Factory & Registry for SQL dialects

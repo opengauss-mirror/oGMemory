@@ -848,6 +848,12 @@ CREATE TABLE IF NOT EXISTS billing_credit_ledger (
 );
 CREATE INDEX IF NOT EXISTS idx_bcl_acct_time ON billing_credit_ledger (account_id, created_at DESC);
 
+-- 9. Non-RLS billing account directory (tenant identifiers only; populated on billing writes)
+CREATE TABLE IF NOT EXISTS billing_known_accounts (
+    account_id VARCHAR(128) PRIMARY KEY,
+    updated_at TIMESTAMPTZ  NOT NULL DEFAULT NOW()
+);
+
 -- Tenant RLS isolation on the 4 customer-facing billing tables
 ALTER TABLE billing_credit_events ENABLE ROW LEVEL SECURITY;
 ALTER TABLE billing_credit_events FORCE ROW LEVEL SECURITY;

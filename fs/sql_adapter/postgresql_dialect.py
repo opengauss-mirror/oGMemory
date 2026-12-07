@@ -871,3 +871,13 @@ class PostgreSQLDialect(SQLDialect):
             values,
         )
         return cursor.fetchone() is not None
+
+    def touch_billing_account(self, cursor: Any, account_id: str) -> None:
+        cursor.execute(
+            """
+            INSERT INTO billing_known_accounts (account_id, updated_at)
+            VALUES (%s, NOW())
+            ON CONFLICT (account_id) DO NOTHING
+            """,
+            (account_id,),
+        )
