@@ -22,7 +22,7 @@ let drainAnnouncementKey = null;
 function showDrain(maintenance, focusTarget = el('progress-heading')) {
   const details = el('drain-details'), detail = el('drain-diagnostics'), drain = maintenance?.drain;
   if (!drain) {
-    if (details.contains(document.activeElement)) focusTarget.focus();
+    if (document.activeElement && details.contains(document.activeElement)) focusTarget.focus();
     details.hidden = true;
     details.open = false;
     detail.textContent = '';
@@ -43,9 +43,9 @@ function clearDrainAnnouncement() {
   if (drainAnnouncementKey !== null) el('drain-status').textContent = '';
   drainAnnouncementKey = null;
 }
-el('drain-details').addEventListener('toggle', event => {
+el('drain-details').ontoggle = event => {
   if (!event.currentTarget.open) clearDrainAnnouncement();
-});
+};
 function controls() {
   const locked = requestBusy || activeJob !== null || uncertain || pendingSubmission !== null;
   el('recover').disabled = locked || el('recover').hidden;
