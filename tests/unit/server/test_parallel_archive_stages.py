@@ -254,3 +254,352 @@ def test_written_archive_reuses_its_prepared_predecessor_on_resume():
         assert restored["inputs"]["prev_overview"] == "Previous overview"
         assert restored["inputs"]["prev_abstract"] == "Previous abstract"
     assert len(model.calls) == 1
+
+
+def _fast_agfs_agent_service(monkeypatch, *, timeout_seconds=0.05, poll_seconds=0.01):
+    import fs.agfs_adapter.agfs_context_fs as agfs_module
+    from commit.outbox_store import OutboxStore
+    from fs.agfs_adapter.agfs_context_fs import AGFSContextFS
+    from providers.embedder.mock_embedder import MockEmbedder
+    from providers.unified_config import OgMemConfig
+    from providers.vector_index.in_memory_index import InMemoryVectorIndex
+    from session.archive_store import SessionArchiveStore
+    from session.session_state import SessionState
+    from tests.unit.fs.test_agfs_context_fs import _AtomicMemoryAGFSClient
+
+    monkeypatch.setattr(agfs_module, "_RESOURCE_MUTATION_LOCK_POLL_SECONDS", poll_seconds)
+    original_lock = AGFSContextFS.session_recovery_lock
+
+    def fast_session_recovery_lock(self, uri, ctx, *, timeout_seconds=timeout_seconds):
+        return original_lock(self, uri, ctx, timeout_seconds=timeout_seconds)
+
+    monkeypatch.setattr(AGFSContextFS, "session_recovery_lock", fast_session_recovery_lock)
+    client = _AtomicMemoryAGFSClient()
+    client.api_base = "http://memory-agfs"
+    fs = AGFSContextFS(client)
+    contender_fs = AGFSContextFS(client)
+    store = SessionArchiveStore(fs)
+    outbox = OutboxStore(client, fs)
+    index = InMemoryVectorIndex(dimension=16)
+    embedder = MockEmbedder(16)
+    service = MemoryService(config=OgMemConfig(
+        storage_backend="agfs",
+        extraction_mode="fast",
+        after_turn_threshold=1,
+        session_state_bridge_enabled=False,
+        directory_summary_enabled=False,
+        rolling_compress_enabled=False,
+        index_workers=0,
+        embedding_provider="mock",
+    ))
+    service._get_context_fs = lambda: fs
+    service._get_archive_store = lambda: store
+    service._get_outbox_store = lambda _fs: outbox
+    service._vector_index = service._projection_index = index
+    service._embedder = embedder
+    service._extraction_retry.wake = lambda *_args, **_kwargs: None
+    manager = service.get_session_manager()
+    manager._get_context_fs = lambda: fs
+    manager._get_archive_store = lambda: store
+    manager._archive_store_required = True
+    ctx = RequestContext("fast-lock-test", "caroline", "agent", "sample0-session-1", "trace-lock")
+    state_uri = SessionState.state_uri(ctx.account_id, ctx.session_id)
+    return service, fs, contender_fs, store, manager, ctx, state_uri
+
+
+@pytest.mark.parametrize("scenario", ["brief_conflict", "five_conflicts_until_model_returns", "post_model_accept_conflict"])
+def test_fast_agent_turn_reuses_single_llm_call_across_agfs_archive_lock_conflicts(monkeypatch, scenario):
+    from concurrent.futures import ThreadPoolExecutor
+    from fs.sql_adapter.session_mutation import SessionMutationBusyError
+    from service.extraction_recovery_discovery import AGENT_TURN_TASK
+    from service.extraction_checkpoint import EXTENSION_KEY
+
+    service, fs, contender_fs, archive_store, manager, ctx, state_uri = _fast_agfs_agent_service(
+        monkeypatch, timeout_seconds=0.05, poll_seconds=0.01,
+    )
+    source_messages = [
+        {"id": "m1", "role": "user", "content": "Caroline went to the LGBTQ support group on May 7, 2023."},
+        {"id": "m2", "role": "assistant", "content": "Thanks for sharing that update about Caroline."},
+    ]
+    model_entered = threading.Event()
+    release_model = threading.Event()
+    lock_held = threading.Event()
+    release_lock = threading.Event()
+    lock_rejections = []
+    llm_calls = []
+
+    class FastLLM:
+        model = "fast-test-model"
+
+        def complete_with_tools(self, **kwargs):
+            llm_calls.append(kwargs)
+            model_entered.set()
+            if scenario in {"brief_conflict", "five_conflicts_until_model_returns"}:
+                assert release_model.wait(5)
+            return [
+                {
+                    "tool": "extract_entity",
+                    "input": {
+                        "object_name": "Caroline",
+                        "scope_ref": "",
+                        "routing_key": "caroline",
+                        "abstract": "Caroline attended an LGBTQ support group on May 7, 2023.",
+                        "overview": "- Attended an LGBTQ support group on May 7, 2023.",
+                        "content": "# Caroline\n\n## Activities\n- Attended an LGBTQ support group on May 7, 2023.",
+                        "confidence": 0.96,
+                    },
+                },
+            ]
+
+    service.get_llm = lambda: FastLLM()
+    from fs.agfs_adapter.agfs_context_fs import AGFSContextFS
+
+    original_recovery_lock = AGFSContextFS.session_recovery_lock
+
+    def counting_lock(self, uri, request_ctx, **kwargs):
+        from contextlib import contextmanager
+
+        @contextmanager
+        def tracked():
+            try:
+                with original_recovery_lock(self, uri, request_ctx, **kwargs) as lease:
+                    yield lease
+            except SessionMutationBusyError as exc:
+                if self is fs:
+                    lock_rejections.append(getattr(exc, "agfs_rejection_settled", False))
+                    if scenario == "brief_conflict" and len(lock_rejections) == 1:
+                        release_lock.set()
+                        release_model.set()
+                    elif scenario == "five_conflicts_until_model_returns":
+                        if len(lock_rejections) == 2:
+                            release_model.set()
+                        if len(lock_rejections) == 5:
+                            release_lock.set()
+                    elif scenario == "post_model_accept_conflict" and len(lock_rejections) == 2:
+                        release_lock.set()
+                raise
+
+        return tracked()
+
+    monkeypatch.setattr(AGFSContextFS, "session_recovery_lock", counting_lock)
+
+    def hold_lock():
+        assert model_entered.wait(5)
+        if scenario == "post_model_accept_conflict":
+            # Let the fast archive stage save cleanly before grabbing the lock for accept().
+            deadline = monotonic() + 5
+            while monotonic() < deadline:
+                batch = manager.get_or_create(ctx.session_id, ctx).runtime_extensions.get(EXTENSION_KEY, {}).get("batch", {})
+                if batch.get("stage_results", {}).get("history_archive"):
+                    break
+                sleep(0.005)
+        with contender_fs.session_recovery_lock(state_uri, ctx, timeout_seconds=5):
+            lock_held.set()
+            assert release_lock.wait(10)
+
+    if scenario == "post_model_accept_conflict":
+        original_accept = service.get_write_api()._pipeline._validate_candidates
+
+        def pause_before_accept(*args, **kwargs):
+            result = original_accept(*args, **kwargs)
+            assert lock_held.wait(5)
+            return result
+
+        service.get_write_api()._pipeline._validate_candidates = pause_before_accept
+
+    accepted = service.after_turn({
+        "_ctx": ctx,
+        "sessionId": ctx.session_id,
+        "clientRequestId": f"req-{scenario}",
+        "wait": False,
+        "forceExtract": True,
+        "messages": source_messages,
+    })
+    assert accepted["accepted"] is True
+
+    try:
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            holder = pool.submit(hold_lock)
+            if scenario in {"brief_conflict", "five_conflicts_until_model_returns"}:
+                # Ensure contender acquires the lock before save_stage runs on the owner thread.
+                original_save_stage = ExtractionBatchJournal.save_stage
+
+                def wait_for_holder(self, name, inputs, result):
+                    if name == "history_archive":
+                        assert lock_held.wait(5)
+                    return original_save_stage(self, name, inputs, result)
+
+                monkeypatch.setattr(ExtractionBatchJournal, "save_stage", wait_for_holder)
+
+            delay = service._extraction_retry.run_once(ctx, AGENT_TURN_TASK)
+            holder.result(timeout=10)
+    finally:
+        release_model.set()
+        release_lock.set()
+        service.shutdown(join_timeout=5)
+
+    assert delay == 0
+    assert len(llm_calls) == 1
+    expected_conflicts = {"brief_conflict": 1, "five_conflicts_until_model_returns": 5, "post_model_accept_conflict": 2}[scenario]
+    assert len(lock_rejections) == expected_conflicts
+    assert all(settled is True for settled in lock_rejections)
+
+    archives = archive_store.list_archives(ctx.session_id, ctx)
+    assert len(archives) == 1
+    archive = archive_store.read_archive(ctx.session_id, archives[0].archive_id, ctx)
+    assert [(m["role"], m["content"]) for m in archive.messages] == [(m["role"], m["content"]) for m in source_messages]
+
+    entity_uri = f"ctx://{ctx.account_id}/users/{ctx.user_id}/memories/entities/caroline"
+    entity_node = fs.read_node(entity_uri, ctx)
+    assert "LGBTQ support group" in entity_node.content
+    assert manager.get_or_create(ctx.session_id, ctx).messages == []
+
+    status = service.get_write_request_status({
+        "_ctx": ctx, "sessionId": ctx.session_id, "clientRequestId": f"req-{scenario}",
+    })
+    assert status["source_status"] == "ARCHIVED"
+    assert status["semantic_status"] == "DEGRADED"
+    assert status["writes_completed"] == 1
+
+
+@pytest.mark.parametrize(
+    "mode",
+    ["lease_expired", "lease_stolen", "worker_shutdown", "worker_shutdown_during_retry_acquire"],
+)
+def test_fast_agent_turn_lock_retry_stops_on_lease_loss_expiry_or_shutdown(monkeypatch, mode):
+    import json
+    from concurrent.futures import ThreadPoolExecutor
+    from contextlib import contextmanager
+    import service.extraction_retry as retry_module
+    from fs.agfs_adapter.agfs_context_fs import AGFSContextFS
+    from fs.sql_adapter.session_mutation import SessionMutationBusyError
+    from service.extraction_checkpoint import EXTENSION_KEY
+    from service.extraction_recovery_discovery import AGENT_TURN_TASK
+
+    service, fs, contender_fs, archive_store, manager, ctx, state_uri = _fast_agfs_agent_service(
+        monkeypatch, timeout_seconds=0.05, poll_seconds=0.01,
+    )
+    if mode == "lease_expired":
+        monkeypatch.setattr(retry_module, "AGENT_LEASE_SECONDS", 0.25)
+    lock_held = threading.Event()
+    release_lock = threading.Event()
+    model_entered = threading.Event()
+    in_save_stage = threading.Event()
+    conflict_count = 0
+    save_stage_attempts = 0
+    retry_acquired = False
+
+    class FastLLM:
+        model = "fast-stop-model"
+
+        def complete_with_tools(self, **kwargs):
+            model_entered.set()
+            assert lock_held.wait(5)
+            return [{
+                "tool": "summarize_session",
+                "input": {
+                    "events_with_dates": "", "facts_and_details": "Caroline attended a support group.",
+                    "preferences": "", "plans_and_intentions": "",
+                },
+            }]
+
+    service.get_llm = lambda: FastLLM()
+    original_save_stage = ExtractionBatchJournal.save_stage
+
+    def wait_for_holder(self, name, inputs, result):
+        if name == "history_archive":
+            assert lock_held.wait(5)
+            in_save_stage.set()
+        try:
+            return original_save_stage(self, name, inputs, result)
+        finally:
+            if name == "history_archive":
+                in_save_stage.clear()
+
+    monkeypatch.setattr(ExtractionBatchJournal, "save_stage", wait_for_holder)
+    original_lock = AGFSContextFS.session_recovery_lock
+
+    def track_lock(self, uri, request_ctx, **kwargs):
+        @contextmanager
+        def wrapped():
+            nonlocal conflict_count, save_stage_attempts, retry_acquired
+            call_kwargs = dict(kwargs)
+            attempt_no = 0
+            if self is fs and in_save_stage.is_set():
+                save_stage_attempts += 1
+                attempt_no = save_stage_attempts
+                if mode == "worker_shutdown_during_retry_acquire" and attempt_no == 2:
+                    call_kwargs["timeout_seconds"] = 1.0
+
+                    def stop_then_release():
+                        sleep(0.01)
+                        service._extraction_retry._stop.set()
+                        sleep(0.01)
+                        release_lock.set()
+
+                    threading.Thread(target=stop_then_release, daemon=True).start()
+            try:
+                with original_lock(self, uri, request_ctx, **call_kwargs) as lease:
+                    if attempt_no == 2:
+                        retry_acquired = True
+                    yield lease
+            except SessionMutationBusyError as exc:
+                if self is fs and getattr(exc, "agfs_rejection_settled", False) is True:
+                    conflict_count += 1
+                    if mode == "worker_shutdown" and conflict_count == 1:
+                        service._extraction_retry._stop.set()
+                raise
+
+        return wrapped()
+
+    monkeypatch.setattr(AGFSContextFS, "session_recovery_lock", track_lock)
+
+    accepted = service.after_turn({
+        "_ctx": ctx,
+        "sessionId": ctx.session_id,
+        "clientRequestId": f"req-{mode}",
+        "wait": False,
+        "forceExtract": True,
+        "messages": [{"id": "m1", "role": "user", "content": "Caroline attended a support group."}],
+    })
+    assert accepted["accepted"] is True
+
+    def hold_lock():
+        assert model_entered.wait(5)
+        with contender_fs.session_recovery_lock(state_uri, ctx, timeout_seconds=5):
+            lock_held.set()
+            if mode == "lease_stolen":
+                sleep(0.08)
+                node = contender_fs.read_node(state_uri, ctx)
+                payload = json.loads(node.content)
+                payload["runtime_extensions"][EXTENSION_KEY]["batch"]["retry_task"]["lease_token"] = "other-worker"
+                node.content = json.dumps(payload)
+                contender_fs.write_node(node, ctx)
+                return
+            assert release_lock.wait(10)
+
+    try:
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            holder = pool.submit(hold_lock)
+            started = monotonic()
+            delay = service._extraction_retry.run_once(ctx, AGENT_TURN_TASK)
+            elapsed = monotonic() - started
+            release_lock.set()
+            holder.result(timeout=5)
+    finally:
+        release_lock.set()
+        service.shutdown(join_timeout=5)
+
+    assert delay == 1
+    assert elapsed < 3.0
+    assert conflict_count >= 1
+    assert archive_store.list_archives(ctx.session_id, ctx) == []
+    assert manager.get_or_create(ctx.session_id, ctx).messages != []
+    if mode == "worker_shutdown_during_retry_acquire":
+        assert retry_acquired is True
+        saved = json.loads(fs.read_node(state_uri, ctx).content)
+        batch = saved["runtime_extensions"][EXTENSION_KEY]["batch"]
+        assert batch.get("stage_results", {}) == {}
+        assert batch["retry_task"]["status"] == "queued"
+        assert batch["retry_task"]["attempts"] == 0
+        assert "lease_token" not in batch["retry_task"]
