@@ -309,7 +309,7 @@ class OpenAIEmbedder(Embedder):
         self._client = OpenAI(
             http_client=http_client, max_retries=0, **client_kwargs
         )
-        self.token_tracker = TokenTracker(model=self._model)
+        self.token_tracker = TokenTracker(model=self._model, provider="openai")
 
     @staticmethod
     def _bounded_timeout_seconds(timeout_seconds: float) -> float:
@@ -380,7 +380,12 @@ class OpenAIEmbedder(Embedder):
                 embeddings = []
                 for start in range(0, len(truncated), self._batch_size):
                     batch = truncated[start:start + self._batch_size]
-                    with embedding_input_scope(range(start, start + len(batch))):
+                    batch_truncated = any(
+                        len(orig) > self._max_input_chars
+                        for orig in texts[start:start + len(batch)]
+                    )
+                    batch_weights = [max(1, len(t)) for t in batch] if batch_truncated else None
+                    with embedding_input_scope(range(start, start + len(batch)), weights=batch_weights):
                         try:
                             # Slot acquisition and every attempt are bounded
                             # by the caller's absolute deadline; the request
@@ -401,8 +406,17 @@ class OpenAIEmbedder(Embedder):
                             raise
                         usage = getattr(response, "usage", None)
                         total_tokens = embedding_usage_tokens(usage)
-                        self.token_tracker.record_embed(total_tokens or 0,
-                            usage_known=total_tokens is not None, deadline=deadline)
+                        estimated_tokens = (
+                            max(1, sum(len(t) for t in batch) // 4)
+                            if total_tokens is None
+                            else None
+                        )
+                        self.token_tracker.record_embed(
+                            total_tokens or 0,
+                            usage_known=total_tokens is not None,
+                            deadline=deadline,
+                            estimated_tokens=estimated_tokens,
+                        )
                         vectors = [item.embedding for item in response.data]
                         if len(vectors) != len(batch):
                             raise ValueError(
@@ -493,9 +507,14 @@ class OpenAIEmbedder(Embedder):
                     raise
                 data = resp.json()
                 total_tokens = embedding_usage_tokens(data.get('usage'))
+                estimated_tokens = max(1, len(text) // 4) if total_tokens is None else None
                 with embedding_input_scope([index]):
-                    self.token_tracker.record_embed(total_tokens or 0,
-                        usage_known=total_tokens is not None, deadline=call_deadline)
+                    self.token_tracker.record_embed(
+                        total_tokens or 0,
+                        usage_known=total_tokens is not None,
+                        deadline=call_deadline,
+                        estimated_tokens=estimated_tokens,
+                    )
                 embedding = data.get("data", {}).get("embedding", [])
                 if not embedding:
                     raise ValueError(f"No embedding from multimodal endpoint: {data}")

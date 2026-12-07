@@ -7,11 +7,13 @@ from providers.token_tracker import TokenTracker, UsageTracker
 
 
 class DecisionTokenTracker(TokenTracker):
-    def __init__(self, model):
-        super().__init__(model=model)
+    def __init__(self, model, provider="jev"):
+        super().__init__(model=model, provider=provider)
         self._status = UsageTracker()
 
     def record_response(self, raw, *, failed=False):
+        from providers.token_tracker import current_buckets
+
         usage = raw.get("usage") if isinstance(raw, dict) else None
         usage = usage if isinstance(usage, dict) else {}
         values = [usage.get(key) for key in ("input_tokens", "output_tokens")]
@@ -38,6 +40,21 @@ class DecisionTokenTracker(TokenTracker):
             },
             event_id=event_id,
         )
+        self._emit_billing(
+            "decision",
+            {"input_tokens": inp, "output_tokens": out},
+            event_id=event_id,
+            estimated=bool(missing),
+        )
+        for bucket in current_buckets():
+            bucket.add_decision(
+                inp,
+                out,
+                self._model,
+                call_id=event_id,
+                provider=self._provider or "jev",
+                estimated=bool(missing),
+            )
         # Reuse scoped counters, without adding Decision tokens to LLM perf buckets.
         UsageTracker.record_llm(self, inp, out)
         self._status.record_llm(int(failed), missing)

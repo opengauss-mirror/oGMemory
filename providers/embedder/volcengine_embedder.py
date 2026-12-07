@@ -45,7 +45,7 @@ class VolcengineEmbedder(Embedder):
             api_key=api_key,
             base_url=base_url,
         )
-        self.token_tracker = TokenTracker(model=self._model_name)
+        self.token_tracker = TokenTracker(model=self._model_name, provider="volcengine")
         logger.info(
             "VolcengineEmbedder loaded: model=%s, dim=%d", model, dimension,
         )
@@ -73,8 +73,13 @@ class VolcengineEmbedder(Embedder):
                 raise
             usage = getattr(response, 'usage', None)
             total = embedding_usage_tokens(usage)
+            estimated_tokens = max(1, len(text) // 4) if total is None else None
             with embedding_input_scope([index]):
-                self.token_tracker.record_embed(total or 0, usage_known=total is not None)
+                self.token_tracker.record_embed(
+                    total or 0,
+                    usage_known=total is not None,
+                    estimated_tokens=estimated_tokens,
+                )
             data = response.data
             if hasattr(data, "embedding"):
                 results.append(data.embedding)

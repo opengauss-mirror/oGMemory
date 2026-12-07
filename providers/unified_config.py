@@ -901,6 +901,26 @@ class OgMemConfig:
     knowledge_base: KnowledgeBaseConfig = field(default_factory=KnowledgeBaseConfig)
     decision_tool_selection_enabled: bool = False
 
+    # -- Billing / Credits metering (opt-in, appended for positional compat) ---
+    billing_enabled: bool = False
+    billing_storage_backend: str = "auto"  # "auto" | "sql" | "agfs"
+    billing_rate_card_path: str | None = None
+    billing_flush_interval_ms: int = 1000
+    billing_flush_batch_size: int = 200
+    billing_queue_max_size: int = 50000
+    billing_wal_fallback_dir: str = "./billing_wal"
+    billing_storage_snapshot_enabled: bool = True
+    billing_storage_snapshot_interval_sec: int = 3600
+    billing_quota_enforcement_mode: str = "shadow"  # "shadow" | "enforce"
+    billing_quota_cache_ttl_sec: int = 15
+    billing_webhook_url: str = ""
+    billing_webhook_signing_key: str = ""
+
+    @property
+    def billing_webhook_secret(self) -> str:
+        """Backward-compatible alias for ``billing_webhook_signing_key``."""
+        return self.billing_webhook_signing_key
+
     @property
     def evidence_enabled(self) -> bool:
         return self.extraction_engine == "deterministic"
@@ -1377,6 +1397,24 @@ class OgMemConfig:
                 raise ValueError(
                     "tool_result_cache_hit_price_ratio must be in (0, 1]"
                 )
+        billing_backend = str(self.billing_storage_backend or "auto").strip().lower()
+        if billing_backend not in {"auto", "sql", "agfs"}:
+            raise ValueError("billing.storage_backend must be auto, sql, or agfs")
+        self.billing_storage_backend = billing_backend
+        quota_mode = str(self.billing_quota_enforcement_mode or "shadow").strip().lower()
+        if quota_mode not in {"shadow", "enforce"}:
+            raise ValueError("billing.quota_enforcement_mode must be shadow or enforce")
+        self.billing_quota_enforcement_mode = quota_mode
+        if self.billing_flush_interval_ms < 10:
+            raise ValueError("billing.flush_interval_ms must be at least 10")
+        if self.billing_flush_batch_size < 1:
+            raise ValueError("billing.flush_batch_size must be positive")
+        if self.billing_queue_max_size < 1:
+            raise ValueError("billing.queue_max_size must be positive")
+        if self.billing_storage_snapshot_interval_sec < 10:
+            raise ValueError("billing.storage_snapshot_interval_sec must be at least 10")
+        if self.billing_quota_cache_ttl_sec < 0:
+            raise ValueError("billing.quota_cache_ttl_sec must be non-negative")
 
     # -------------------------------------------------------------------------
     # Factory
@@ -1445,6 +1483,9 @@ class OgMemConfig:
             )
         cache = raw.get("cache") or {}
         perf = raw.get("perf") or {}
+        billing = raw.get("billing") or {}
+        if not isinstance(billing, dict):
+            raise ValueError("billing must be a mapping")
         sedimentation = (raw.get("skills") or {}).get("sedimentation") or {}
         tool_results = raw.get("tool_result_externalization") or {}
         tool_result_optimization = raw.get("tool_result_optimization") or {}
@@ -2705,6 +2746,75 @@ class OgMemConfig:
             perf_http_url=_resolve(perf.get("http_url"), "OGMEM_PERF_HTTP_URL", None),
             perf_run_id=_resolve(perf.get("run_id"), "OGMEM_PERF_RUN_ID", None),
             perf_rate_card=_resolve(perf.get("rate_card"), "OGMEM_PERF_RATE_CARD", None),
+            # Billing / Credits metering
+            billing_enabled=_resolve_bool(billing.get("enabled"), "OGMEM_BILLING_ENABLED", False),
+            billing_storage_backend=_resolve(
+                billing.get("storage_backend"),
+                "OGMEM_BILLING_STORAGE_BACKEND",
+                "auto",
+            ),
+            billing_rate_card_path=_resolve(
+                billing.get("rate_card_path"),
+                "OGMEM_BILLING_RATE_CARD_PATH",
+                None,
+            ),
+            billing_flush_interval_ms=_resolve(
+                billing.get("flush_interval_ms"),
+                "OGMEM_BILLING_FLUSH_INTERVAL_MS",
+                1000,
+                int,
+            ),
+            billing_flush_batch_size=_resolve(
+                billing.get("flush_batch_size"),
+                "OGMEM_BILLING_FLUSH_BATCH_SIZE",
+                200,
+                int,
+            ),
+            billing_queue_max_size=_resolve(
+                billing.get("queue_max_size"),
+                "OGMEM_BILLING_QUEUE_MAX_SIZE",
+                50000,
+                int,
+            ),
+            billing_wal_fallback_dir=_resolve(
+                billing.get("wal_fallback_dir"),
+                "OGMEM_BILLING_WAL_FALLBACK_DIR",
+                "./billing_wal",
+            ),
+            billing_storage_snapshot_enabled=_resolve_bool(
+                billing.get("storage_snapshot_enabled"),
+                "OGMEM_BILLING_STORAGE_SNAPSHOT_ENABLED",
+                True,
+            ),
+            billing_storage_snapshot_interval_sec=_resolve(
+                billing.get("storage_snapshot_interval_sec"),
+                "OGMEM_BILLING_STORAGE_SNAPSHOT_INTERVAL_SEC",
+                3600,
+                int,
+            ),
+            billing_quota_enforcement_mode=_resolve(
+                billing.get("quota_enforcement_mode"),
+                "OGMEM_BILLING_QUOTA_ENFORCEMENT_MODE",
+                "shadow",
+            ),
+            billing_quota_cache_ttl_sec=_resolve(
+                billing.get("quota_cache_ttl_sec"),
+                "OGMEM_BILLING_QUOTA_CACHE_TTL_SEC",
+                15,
+                int,
+            ),
+            billing_webhook_url=_resolve(
+                billing.get("webhook_url"),
+                "OGMEM_BILLING_WEBHOOK_URL",
+                "",
+            ),
+            billing_webhook_signing_key=_resolve(
+                billing.get("webhook_secret")
+                if billing.get("webhook_secret") is not None
+                else billing.get("webhook_signing_key"),
+                "OGMEM_BILLING_WEBHOOK_SECRET",
+                "",
+            ),
         )
         # SQL is the only storage backend and shares the same PostgreSQL/openGauss
         # instance as the vector index. An existing deployment that configured the

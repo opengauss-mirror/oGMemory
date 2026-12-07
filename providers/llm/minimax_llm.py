@@ -142,6 +142,7 @@ class MiniMaxLLM(OpenAILLM):
             json_mode=json_mode,
             request_timeout_seconds=request_timeout_seconds,
         )
+        self.token_tracker.set_provider("minimax")
 
     def _normalize_tool_response(self, response, tools) -> None:
         """Canonicalize wire arguments after the caller has recorded usage."""
