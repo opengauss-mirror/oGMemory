@@ -1,4 +1,4 @@
-"""One thread-bound PostgreSQL session owns and executes a memory mutation."""
+"""One thread-bound SQL session owns and executes a memory mutation."""
 
 from __future__ import annotations
 
@@ -6,9 +6,10 @@ import math
 import threading
 import time
 from concurrent.futures import Future
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from contextvars import ContextVar
 
+from fs.sql_adapter.dialect import SQLDialect, resolve_sql_dialect
 from fs.sql_adapter.pool import psycopg2, sql_connection_identity
 
 _ACTIVE = ContextVar("sql_session_mutation", default=None)
@@ -26,8 +27,8 @@ def active_session_guard():
     return _ACTIVE.get()
 
 
-def _dsn_identity(dsn):
-    return sql_connection_identity(dsn)
+def _dsn_identity(dsn, dialect=None):
+    return sql_connection_identity(dsn, dialect=dialect)
 
 
 class _Cursor:
@@ -74,9 +75,13 @@ class _Connection:
 
 class SQLSessionGuard:
     def __init__(self, raw, dsn, ctx, key, dialect="postgresql"):
-        self.raw, self.dsn, self.ctx, self.key = raw, _dsn_identity(dsn), ctx, key
+        self.sql_dialect = resolve_sql_dialect(dialect)
+        self.driver = self.sql_dialect.driver
+        self.dialect = self.sql_dialect.name
+        self.raw = raw
+        self.dsn = _dsn_identity(dsn, self.sql_dialect)
+        self.ctx, self.key = ctx, key
         self.thread_id = threading.get_ident()
-        self.dialect = dialect
         self.poison_reason = None
         self.borrowed = 0
         self.depths = {key: 1}
@@ -89,7 +94,7 @@ class SQLSessionGuard:
     def check_active(self):
         if threading.get_ident() != self.thread_id:
             self.poison("owning connection cannot cross threads")
-        if self.raw.closed:
+        if self.driver.is_closed(self.raw):
             self.poison("owning connection was lost")
         if self.poison_reason:
             raise SessionMutationLostError(self.poison_reason)
@@ -104,9 +109,11 @@ class SQLSessionGuard:
         self.check_active()
         try:
             return function(*args, **kwargs)
-        except (psycopg2.InterfaceError, psycopg2.OperationalError) as exc:
-            self.poison("owning SQL connection failed")
-            raise SessionMutationLostError(self.poison_reason) from exc
+        except Exception as exc:
+            if self.driver.is_connection_error(exc):
+                self.poison("owning SQL connection failed")
+                raise SessionMutationLostError(self.poison_reason) from exc
+            raise
 
     def ensure_owned(self):
         """Check before non-SQL side effects; SQL writes themselves use this session."""
@@ -114,12 +121,9 @@ class SQLSessionGuard:
         if self.borrowed:
             self.poison("ownership check cannot interrupt a borrowed transaction")
             self.check_active()
-        unsigned = self.key & ((1 << 64) - 1)
         with self.raw.cursor() as cursor:
-            self.call(cursor.execute, "SELECT EXISTS (SELECT 1 FROM pg_locks WHERE locktype='advisory' "
-                      "AND pid=pg_backend_pid() AND classid=%s AND objid=%s AND objsubid=1)",
-                      (unsigned >> 32, unsigned & ((1 << 32) - 1)))
-            if not cursor.fetchone()[0]:
+            owned = self.call(self.sql_dialect.verify_session_lock, cursor, self.key)
+            if not owned:
                 self.poison("owning advisory lock was lost")
         self.call(self.raw.rollback)
         self.check_active()
@@ -134,7 +138,8 @@ class SQLSessionGuard:
 
     def check_database(self, dsn, dialect="postgresql"):
         self.check_active()
-        if _dsn_identity(dsn) != self.dsn or dialect != self.dialect:
+        target_dialect = resolve_sql_dialect(dialect)
+        if _dsn_identity(dsn, target_dialect) != self.dsn or target_dialect.name != self.dialect:
             self.poison("guarded mutation cannot use another SQL database")
             self.check_active()
 
@@ -164,9 +169,9 @@ class SQLSessionGuard:
             self.depths[key] -= 1
             if self.depths[key] == 0:
                 self.depths.pop(key)
-                if not self.poison_reason and not self.raw.closed:
+                if not self.poison_reason and not self.driver.is_closed(self.raw):
                     with self.raw.cursor() as cursor:
-                        self.call(cursor.execute, "SELECT pg_advisory_unlock(%s)", (key,))
+                        self.call(self.sql_dialect.release_session_lock, cursor, key)
                     self.call(self.raw.rollback)
 
 
@@ -177,9 +182,8 @@ def _try_lock(guard, key, timeout_seconds):
         if remaining <= 0:
             raise SessionMutationBusyError("session mutation ownership is busy")
         with guard.raw.cursor() as cursor:
-            guard.call(cursor.execute, "SET LOCAL statement_timeout = %s", (max(1, int(remaining * 1000)),))
-            guard.call(cursor.execute, "SELECT pg_try_advisory_lock(%s)", (key,))
-            acquired = cursor.fetchone()[0]
+            guard.call(guard.sql_dialect.set_statement_timeout, cursor, max(1, int(remaining * 1000)))
+            acquired = guard.call(guard.sql_dialect.try_session_lock, cursor, key)
         guard.call(guard.raw.rollback)
         if acquired:
             if time.monotonic() > deadline:
@@ -194,10 +198,16 @@ def _try_lock(guard, key, timeout_seconds):
 
 @contextmanager
 def session_mutation_scope(dsn, ctx, key, slots, timeout_seconds=1.0, *, dialect="postgresql"):
+    dialect_obj = resolve_sql_dialect(dialect)
+    driver = dialect_obj.driver
     current = active_session_guard()
     if current is not None:
         current.check_context(ctx)
-        if _dsn_identity(dsn) != current.dsn or key != current.key or dialect != current.dialect:
+        if (
+            _dsn_identity(dsn, dialect_obj) != current.dsn
+            or key != current.key
+            or dialect_obj.name != current.dialect
+        ):
             current.poison("nested mutation must retain its database and session")
             current.check_active()
         yield current
@@ -212,20 +222,36 @@ def session_mutation_scope(dsn, ctx, key, slots, timeout_seconds=1.0, *, dialect
     def connect():
         connection = None
         try:
-            from fs.sql_adapter.pool import _resolved_hosts
-            addresses = _resolved_hosts(dsn, deadline)
-            connection = psycopg2.connect(dsn, connect_timeout=max(1, math.ceil(deadline - time.monotonic())),
-                                          **addresses)
-            _try_lock(SQLSessionGuard(connection, dsn, ctx, key, dialect), key, max(0, deadline - time.monotonic()))
+            if driver.name == "psycopg2":
+                from fs.sql_adapter.pool import _resolved_hosts
+
+                addresses = _resolved_hosts(dsn, deadline)
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise SessionMutationBusyError("session mutation connection deadline elapsed")
+                connection = psycopg2.connect(dsn, connect_timeout=max(1, math.ceil(remaining)), **addresses)
+            else:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise SessionMutationBusyError("session mutation connection deadline elapsed")
+                connection = driver.connect(dsn, connect_timeout=remaining)
+            _try_lock(
+                SQLSessionGuard(connection, dsn, ctx, key, dialect_obj),
+                key,
+                max(0, deadline - time.monotonic()),
+            )
             connect_future.set_result(connection)
         except BaseException as exc:
-            if connection is not None:
-                connection.close()
+            if connection is not None and not driver.is_closed(connection):
+                with suppress(Exception):
+                    connection.close()
             connect_future.set_exception(exc)
 
     def close_abandoned(future):
         try:
-            future.result().close()
+            abandoned = future.result()
+            if abandoned is not None and not driver.is_closed(abandoned):
+                abandoned.close()
         except BaseException:
             pass
         finally:
@@ -239,9 +265,11 @@ def session_mutation_scope(dsn, ctx, key, slots, timeout_seconds=1.0, *, dialect
             connect_abandoned = True
             connect_future.add_done_callback(close_abandoned)
             raise SessionMutationBusyError("session mutation connection deadline elapsed") from exc
-        except psycopg2.Error as exc:
-            raise SessionMutationBusyError("session mutation SQL connection was not established") from exc
-        guard = SQLSessionGuard(raw, dsn, ctx, key, dialect)
+        except Exception as exc:
+            if driver.is_driver_error(exc) or driver.is_connection_error(exc):
+                raise SessionMutationBusyError("session mutation SQL connection was not established") from exc
+            raise
+        guard = SQLSessionGuard(raw, dsn, ctx, key, dialect_obj)
         token = _ACTIVE.set(guard)
         try:
             yield guard
@@ -249,8 +277,9 @@ def session_mutation_scope(dsn, ctx, key, slots, timeout_seconds=1.0, *, dialect
         finally:
             _ACTIVE.reset(token)
     finally:
-        if raw is not None:
-            raw.close()  # Closing releases every session advisory lock, even on failure.
+        if raw is not None and not driver.is_closed(raw):
+            with suppress(Exception):
+                raw.close()  # Closing releases every session advisory lock, even on failure.
         if not connect_abandoned:
             slots.release()
 
@@ -262,7 +291,12 @@ def guard_pool_methods(instance, dsn):
 
     def get(*args, **kwargs):
         guard = active_session_guard()
-        return guard.borrow(dsn, instance._sql_dialect) if guard is not None else original_get(*args, **kwargs)
+        if guard is None:
+            return original_get(*args, **kwargs)
+        dialect = getattr(instance, "sql_dialect", None)
+        if not isinstance(dialect, SQLDialect):
+            dialect = getattr(instance, "_sql_dialect", "postgresql")
+        return guard.borrow(dsn, dialect)
 
     def give_back(conn):
         if isinstance(conn, _Connection):

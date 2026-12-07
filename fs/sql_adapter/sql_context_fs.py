@@ -624,7 +624,7 @@ class SQLContextFS(PoolAdapterMixin):
         slots = (self._shared_pool.session_mutation_slots if self._shared_pool is not None
                  else _TOOL_OUTPUT_LOCK_CONNECTION_SLOTS)
         with self.configured_session_mutation_lock(
-            self._connection_string, ctx, timeout_seconds=timeout_seconds, dialect=self._sql_dialect,
+            self._connection_string, ctx, timeout_seconds=timeout_seconds, dialect=self.sql_dialect,
             slots=slots,
         ) as guard:
             yield guard

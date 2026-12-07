@@ -21,11 +21,34 @@ from urllib.parse import parse_qsl, unquote, urlsplit
 
 try:
     import psycopg2
+    from psycopg2.errors import (
+        DuplicateColumn as _Psycopg2DuplicateColumn,
+    )
+    from psycopg2.errors import (
+        DuplicateObject as _Psycopg2DuplicateObject,
+    )
+    from psycopg2.errors import (
+        DuplicateTable as _Psycopg2DuplicateTable,
+    )
+    from psycopg2.errors import (
+        ForeignKeyViolation as _Psycopg2ForeignKeyViolation,
+    )
+    from psycopg2.errors import (
+        LockNotAvailable as _Psycopg2LockNotAvailable,
+    )
+    from psycopg2.errors import (
+        UniqueViolation as _Psycopg2UniqueViolation,
+    )
     from psycopg2.extras import Json as _Psycopg2Json
     from psycopg2.extras import RealDictCursor as _Psycopg2RealDictCursor
+    _PSYCOPG2_DUPLICATE_DDL_ERRORS: tuple[type[BaseException], ...] = (
+        _Psycopg2DuplicateObject, _Psycopg2DuplicateTable, _Psycopg2UniqueViolation, _Psycopg2DuplicateColumn,
+    )
     _HAS_PSYCOPG2 = True
 except ImportError:
     psycopg2 = _Psycopg2Json = _Psycopg2RealDictCursor = None
+    _Psycopg2UniqueViolation = _Psycopg2ForeignKeyViolation = _Psycopg2LockNotAvailable = None
+    _PSYCOPG2_DUPLICATE_DDL_ERRORS = ()
     _HAS_PSYCOPG2 = False
 
 try:
@@ -558,10 +581,14 @@ class Psycopg2Driver(SQLDriver):
     def adapt_json(self, value: Any) -> Any: return _Psycopg2Json(value) if _Psycopg2Json is not None else json.dumps(value, ensure_ascii=False)
     def is_driver_error(self, exc: BaseException) -> bool: return psycopg2 is not None and isinstance(exc, psycopg2.Error)
     def is_connection_error(self, exc: BaseException) -> bool: return psycopg2 is not None and isinstance(exc, (psycopg2.InterfaceError, psycopg2.OperationalError))
-    def is_unique_violation(self, exc: BaseException) -> bool: return getattr(exc, "pgcode", None) == "23505"
-    def is_foreign_key_violation(self, exc: BaseException) -> bool: return getattr(exc, "pgcode", None) == "23503"
-    def is_duplicate_ddl_error(self, exc: BaseException) -> bool: return getattr(exc, "pgcode", None) in {"42710", "42P07", "23505", "42701"}
-    def is_lock_nowait_error(self, exc: BaseException) -> bool: return getattr(exc, "pgcode", None) == "55P03"
+    def is_unique_violation(self, exc: BaseException) -> bool:
+        return getattr(exc, "pgcode", None) == "23505" or (_Psycopg2UniqueViolation is not None and isinstance(exc, _Psycopg2UniqueViolation))
+    def is_foreign_key_violation(self, exc: BaseException) -> bool:
+        return getattr(exc, "pgcode", None) == "23503" or (_Psycopg2ForeignKeyViolation is not None and isinstance(exc, _Psycopg2ForeignKeyViolation))
+    def is_duplicate_ddl_error(self, exc: BaseException) -> bool:
+        return getattr(exc, "pgcode", None) in {"42710", "42P07", "23505", "42701"} or isinstance(exc, _PSYCOPG2_DUPLICATE_DDL_ERRORS)
+    def is_lock_nowait_error(self, exc: BaseException) -> bool:
+        return getattr(exc, "pgcode", None) == "55P03" or (_Psycopg2LockNotAvailable is not None and isinstance(exc, _Psycopg2LockNotAvailable))
     def is_write_rejected(self, exc: BaseException) -> bool:
         code = (getattr(exc, "pgcode", None) or "") if self.is_driver_error(exc) else ""
         return code[:2] in {"0A", "22", "23", "42"} or code in {"40000", "40001", "40002", "40P01"}
