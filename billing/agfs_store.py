@@ -10,6 +10,7 @@ from collections import defaultdict
 from datetime import datetime, timedelta
 from typing import Any
 
+from billing.agfs_query_store import _AGFSBillingQueryMixin
 from billing.models import (
     CreditUsageEvent,
     InternalCostEvent,
@@ -18,7 +19,7 @@ from billing.models import (
     ensure_utc,
     iso_utc,
 )
-from billing.store import floor_day, floor_hour
+from billing.store import floor_day, floor_hour, sanitize_customer_payload
 
 try:
     from pyagfs.exceptions import AGFSClientError
@@ -54,7 +55,7 @@ def _iter_months(start: datetime, end: datetime) -> list[str]:
     return months
 
 
-class AGFSBillingStore:
+class AGFSBillingStore(_AGFSBillingQueryMixin):
     """Native AGFS implementation of :class:`billing.store.BillingStore`."""
 
     def __init__(self, *, client: Any, mount_prefix: str = "/local") -> None:
@@ -315,13 +316,22 @@ class AGFSBillingStore:
         self, account_id: str, namespace: str, *, prefix: str = ""
     ) -> dict[str, dict[str, Any]]:
         src_dir = self._stream_source_dir(account_id, namespace)
-        id_field = "ledger_id" if namespace == "ledger" else "event_id"
+        key_field = "ledger_id" if namespace == "ledger_id" else "idempotency_key"
+        id_field = "idempotency_key" if namespace == "ledger_id" else ("ledger_id" if namespace == "ledger" else "event_id")
         entries: dict[str, str] = {}
+        strict = namespace in ("ledger", "ledger_id")
         for fname in self._list_dir_names(src_dir):
             if not fname.endswith(".jsonl"):
                 continue
-            for row in self._read_jsonl(f"{src_dir}/{fname}"):
-                ikey = str(row.get("idempotency_key") or "")
+            fpath = f"{src_dir}/{fname}"
+            if strict:
+                rows, clean = self._read_clean_jsonl_file_unlocked(fpath)
+                if not clean:
+                    raise ValueError(f"corrupted ledger shard: {fpath}")
+            else:
+                rows = self._read_jsonl(fpath)
+            for row in rows:
+                ikey = str(row.get(key_field) or "")
                 if ikey and (not prefix or _idem_hash(ikey).startswith(prefix)):
                     entries[ikey] = str(row.get(id_field) or "")
         if not entries and not prefix:
@@ -535,7 +545,7 @@ class AGFSBillingStore:
                         continue
                     self._trie_insert_cached(trie_cache, dirty_nodes, ev.idempotency_key, ev.event_id)
                     dt = ensure_utc(ev.occurred_at)
-                    by_day[_date_key(dt)].append(ev.to_dict())
+                    by_day[_date_key(dt)].append(sanitize_customer_payload(ev.to_dict()) if namespace == "credit" else ev.to_dict())
                     dirty_months.add(_month_key(dt))
                     rollup_deltas.append(rollup_delta_fn(ev))
                     inserted += 1
