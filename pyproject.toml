@@ -24,6 +24,7 @@ classifiers = [
 
 dependencies = [
     "psycopg2-binary>=2.9.0",
+    "pymysql>=1.1.0",
     "pyagfs>=1.4.0",
     "openai>=1.66.0",
     "apscheduler>=3.10.0",
@@ -69,6 +70,7 @@ dev = [
 ]
 deterministic = ["spacy>=3.7,<4"]
 opengauss = []  # psycopg2-binary now in core dependencies
+mysql = []  # pymysql now in core dependencies
 m3-budget = ["tokenizers>=0.20,<1"]
 chroma = ["chromadb>=0.4.0"]
 chroma-migration = ["chromadb>=1.5.2"]
@@ -112,7 +114,7 @@ e2e = [
 
 # All extras
 all = [
-    "context-engine[opengauss,chroma,milvus,sentence-transformers,cv,asr]",
+    "context-engine[opengauss,mysql,chroma,milvus,sentence-transformers,cv,asr]",
 ]
 
 [tool.uv]
