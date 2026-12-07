@@ -1279,6 +1279,11 @@ class MemoryService:
                     pool=self._get_shared_sql_pool(),
                     max_turn_events=self._cfg.trace_max_turn_events,
                 )
+                self._trace_store_unsupported_error = None
+            except ValueError as exc:
+                self._trace_store_unsupported_error = str(exc)
+                logger.warning("SQLTraceEventStore unsupported dialect: %s", exc)
+                return None
             except Exception as exc:
                 logger.warning("SQLTraceEventStore initialization failed: %s", exc)
                 return None
@@ -5843,6 +5848,8 @@ class MemoryService:
 
         store = self._get_trace_event_store()
         if store is None:
+            if unsupported := getattr(self, "_trace_store_unsupported_error", None):
+                return {"ok": False, "error": unsupported, "error_code": "trace_unsupported_dialect", "retryable": False}
             return {
                 "ok": False,
                 "error": "trace store unavailable",
@@ -5911,6 +5918,8 @@ class MemoryService:
 
         store = self._get_trace_event_store()
         if store is None:
+            if unsupported := getattr(self, "_trace_store_unsupported_error", None):
+                return {"ok": False, "error": unsupported, "error_code": "trace_unsupported_dialect", "retryable": False}
             return {
                 "ok": False,
                 "error": "trace store unavailable",

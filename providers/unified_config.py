@@ -992,6 +992,9 @@ class OgMemConfig:
                       or self.sql_connection_string == self.opengauss_connection_string)
             self.vector_db_dialect = self.sql_dialect if shared else "opengauss"
         self.vector_db_dialect = normalize_sql_dialect(self.vector_db_dialect)
+        from fs.sql_adapter.dialect import infer_sql_dialect_from_dsn
+        if "mysql" in (self.sql_dialect, self.vector_db_dialect, infer_sql_dialect_from_dsn(self.sql_connection_string), infer_sql_dialect_from_dsn(self.opengauss_connection_string)):
+            raise ValueError("sql_dialect must be postgresql or opengauss")
         if not 2 <= self.trace_max_turn_events <= 1024:
             raise ValueError("trace_max_turn_events must be between 2 and 1024")
         filter_integer_settings = (

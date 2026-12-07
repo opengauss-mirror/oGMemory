@@ -109,9 +109,15 @@ def test_dialect_factory_returns_opengauss_implementation():
     assert isinstance(resolve_sql_dialect("opengauss"), OpenGaussDialect)
 
 
+def test_dialect_factory_returns_mysql_implementation():
+    from fs.sql_adapter.mysql_dialect import MySQLDialect
+
+    assert isinstance(resolve_sql_dialect("mysql"), MySQLDialect)
+
+
 def test_dialect_factory_rejects_unknown_implementation():
-    with pytest.raises(ValueError, match="postgresql or opengauss"):
-        resolve_sql_dialect("mysql")
+    with pytest.raises(ValueError, match="sql dialect must be"):
+        resolve_sql_dialect("oracle")
 
 
 def test_workspace_root_sql_is_owned_by_postgresql_dialect():

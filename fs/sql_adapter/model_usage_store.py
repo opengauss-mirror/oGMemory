@@ -17,6 +17,8 @@ COUNTERS = tuple(_empty_daily_counters()) + (
 
 class SQLModelUsageStore:
     def __init__(self, pool):
+        from fs.sql_adapter.dialect import require_psycopg2_dialect
+        require_psycopg2_dialect("SQLModelUsageStore", None, None, pool)
         self.pool = pool
         conn = pool.get_connection()
         try:

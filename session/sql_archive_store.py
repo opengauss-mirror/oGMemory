@@ -61,6 +61,8 @@ class SQLSessionArchiveStore(PoolAdapterMixin):
         pool=None,
         dialect: str = "postgresql",
     ):
+        from fs.sql_adapter.dialect import require_psycopg2_dialect
+        require_psycopg2_dialect("SQLSessionArchiveStore", dialect, connection_string, pool)
         if not _HAS_PSYCOPG2:
             raise ImportError(
                 "psycopg2 is required for SQLSessionArchiveStore. "

@@ -90,6 +90,8 @@ class SQLOutboxStore(PoolAdapterMixin):
         pool=None,
         dialect: str = "postgresql",
     ):
+        from fs.sql_adapter.dialect import require_psycopg2_dialect
+        require_psycopg2_dialect("SQLOutboxStore", dialect, connection_string, pool)
         if not _HAS_PSYCOPG2:
             raise ImportError(
                 "psycopg2 is required for SQLOutboxStore. Install with: pip install psycopg2-binary"

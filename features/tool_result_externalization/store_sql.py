@@ -39,6 +39,8 @@ class SQLToolResultArtifactStore(PoolAdapterMixin, ToolResultArtifactStore):
         pool=None,
         dialect: str = "postgresql",
     ):
+        from fs.sql_adapter.dialect import require_psycopg2_dialect
+        require_psycopg2_dialect("SQLToolResultArtifactStore", dialect, connection_string, pool)
         if psycopg2 is None:
             raise ImportError("psycopg2 is required for SQLToolResultArtifactStore")
         self._init_pool(pool, connection_string, pool_size, dialect)

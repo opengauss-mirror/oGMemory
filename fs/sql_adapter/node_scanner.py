@@ -48,8 +48,7 @@ class SQLCanonicalNodeScanner:
         conn = self._pool.get_connection(validate=False)
         try:
             PoolAdapterMixin.bind_tenant(conn, account_id, dialect=dialect)
-            with conn.cursor() as cur:
-                self._set_statement_timeout(cur)
+            with conn.cursor() as cur, self._dialect.statement_timeout(cur, self._statement_timeout_ms):
                 cur.execute(
                     """
                     SELECT 1 FROM outbox_events
@@ -84,8 +83,7 @@ class SQLCanonicalNodeScanner:
             conn = self._pool.get_connection(validate=False)
             try:
                 PoolAdapterMixin.bind_tenant(conn, account_id, dialect=dialect)
-                with conn.cursor() as cur:
-                    self._set_statement_timeout(cur)
+                with conn.cursor() as cur, self._dialect.statement_timeout(cur, self._statement_timeout_ms):
                     cur.execute(
                         f"""
                         SELECT uri, context_type, category, level, owner_space,

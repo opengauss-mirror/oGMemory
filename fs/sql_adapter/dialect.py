@@ -27,6 +27,7 @@ class DialectCapabilities:
     supports_grouping_sets: bool = True
     supports_transactional_ddl: bool = True
     supports_xact_advisory_locks: bool = True
+    xact_lock_stripe_count: int | None = None
     lock_timeout_parameter: str | None = "lock_timeout"
 
 
@@ -73,6 +74,11 @@ class SQLDialect(ABC):
 
     @abstractmethod
     def set_statement_timeout(self, cursor: Any, timeout_ms: int) -> None: ...
+
+    @contextmanager
+    def statement_timeout(self, cursor: Any, timeout_ms: int) -> Iterator[None]:
+        self.set_statement_timeout(cursor, timeout_ms)
+        yield
 
     @abstractmethod
     def acquire_xact_lock(self, cursor: Any, lock_key: int) -> None: ...
@@ -218,6 +224,8 @@ class SQLDialect(ABC):
         from_prefix: str,
         to_prefix: str,
         json_wrapper: Callable[[Any], Any],
+        account_id: str | None = None,
+        moved_uris: Sequence[str] | None = None,
     ) -> None: ...
 
     @abstractmethod
@@ -368,6 +376,11 @@ def _ensure_builtin_dialects_registered() -> None:
             return OpenGaussDialect()
 
         register_sql_dialect(OPENGAUSS, _build_og)
+    if MYSQL not in _DIALECT_FACTORIES:
+        def _build_mysql() -> SQLDialect:
+            from fs.sql_adapter.mysql_dialect import MySQLDialect
+            return MySQLDialect()
+        register_sql_dialect(MYSQL, _build_mysql, dsn_schemes=("mysql://", "mysql+pymysql://", "mysql+mysqldb://"))
 
 
 def supported_sql_dialects() -> tuple[str, ...]:
@@ -403,6 +416,14 @@ def infer_sql_driver_for_dialect_or_dsn(
     return get_sql_driver(inferred or "psycopg2")
 
 
+def require_psycopg2_dialect(store_name: str, dialect: Any, dsn: str | None = None, pool: Any = None) -> None:
+    """Fail fast when an unadapted store receives a non-psycopg2 dialect or DSN."""
+    eff_dialect = getattr(pool, "sql_dialect", None)
+    eff_dsn = getattr(pool, "connection_string", getattr(pool, "_connection_string", dsn))
+    if any(infer_sql_driver_for_dialect_or_dsn(d, eff_dsn).name != "psycopg2" for d in (eff_dialect if eff_dialect is not None else dialect, dialect, None)):
+        raise ValueError(f"{store_name} only supports PostgreSQL/openGauss dialects")
+
+
 def normalize_sql_dialect(value: str | SQLDialect | None) -> str:
     _ensure_builtin_dialects_registered()
     if isinstance(value, SQLDialect):
@@ -410,10 +431,8 @@ def normalize_sql_dialect(value: str | SQLDialect | None) -> str:
     dialect = str(value or POSTGRESQL).strip().casefold()
     dialect = _DIALECT_ALIASES.get(dialect, dialect)
     if dialect != "auto" and dialect not in _DIALECT_FACTORIES:
-        allowed = " or ".join(sorted(_DIALECT_FACTORIES))
-        if set(_DIALECT_FACTORIES) == {POSTGRESQL, OPENGAUSS}:
-            allowed = "postgresql or opengauss"
-        raise ValueError(f"sql dialect must be {allowed}, or auto")
+        allowed = ", ".join(sorted(_DIALECT_FACTORIES))
+        raise ValueError(f"sql dialect must be one of {allowed}, or auto")
     return dialect
 
 

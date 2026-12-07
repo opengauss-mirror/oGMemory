@@ -48,10 +48,9 @@ class SQLRelationStore(PoolAdapterMixin):
         edge_projection_representation: str = "relation-target-v2",
     ):
         if not _HAS_PSYCOPG2:
-            raise ImportError(
-                "psycopg2 is required for SQLRelationStore. "
-                "Install with: pip install psycopg2-binary"
-            )
+            from fs.sql_adapter.dialect import infer_sql_driver_for_dialect_or_dsn
+            if infer_sql_driver_for_dialect_or_dsn(getattr(pool, "sql_dialect", dialect), getattr(pool, "_connection_string", connection_string)).name == "psycopg2":
+                raise ImportError("psycopg2 is required for SQLRelationStore. Install with: pip install psycopg2-binary")
         self._init_pool(pool, connection_string, pool_size, dialect)
         self._ensure_table()
         self._edge_projection_profile_id = edge_projection_profile_id
@@ -67,7 +66,13 @@ class SQLRelationStore(PoolAdapterMixin):
     # ------------------------------------------------------------------
 
     def _create_connection(self):
-        return psycopg2.connect(self._connection_string)
+        return psycopg2.connect(self._connection_string) if self.sql_dialect.driver_name == "psycopg2" else self.sql_dialect.driver.connect(self._connection_string)
+
+    def _adapt_json(self, value):
+        if self.sql_dialect.driver_name == "psycopg2":
+            from psycopg2.extras import Json
+            return Json(value)
+        return self.sql_dialect.driver.adapt_json(value)
 
     # ------------------------------------------------------------------
     # Schema
@@ -288,6 +293,14 @@ class SQLRelationStore(PoolAdapterMixin):
                                CASE WHEN jsonb_typeof(re.edge_projection->'vector') = 'array'
                                     THEN jsonb_array_length(re.edge_projection->'vector') ELSE -1 END)::text::jsonb
             """
+            if self.sql_dialect.driver_name != "psycopg2":
+                vec = "JSON_EXTRACT(re.edge_projection, '$.vector')"
+                projection_gate = (
+                    f" AND re.weight >= 0 AND {self.sql_dialect.finite_weight_condition('re.weight')} AND {self.sql_dialect.json_contains('re.edge_projection', '%s')}"
+                    " AND JSON_EXTRACT(re.edge_projection, '$.source_revision') = CAST(s.version AS JSON)"
+                    " AND JSON_EXTRACT(re.edge_projection, '$.target_revision') = CAST(t.version AS JSON)"
+                    f" AND {self.sql_dialect.json_is_array_sql(vec)} AND JSON_EXTRACT(re.edge_projection, '$.dimension') = CAST(CASE WHEN {self.sql_dialect.json_is_array_sql(vec)} THEN {self.sql_dialect.json_array_length_sql(vec)} ELSE -1 END AS JSON)"
+                )
             params += (json.dumps(identity, sort_keys=True),)
         params += (limit,)
         conn = self._get_connection()
@@ -407,7 +420,10 @@ class SQLRelationStore(PoolAdapterMixin):
         """
         from providers.relation_store.projection_identity import canonical_edge_id
         edge_id = canonical_edge_id(ctx.account_id, edge.from_uri, edge.to_uri, edge.relation_type)
-        cur.execute("""SELECT s.version, t.version, concat_ws(E'\\n', t.abstract, t.overview, t.content)
+        concat_sql = self.sql_dialect.concat_lines("t.abstract", "t.overview", "t.content")
+        batch_key_sql = self.sql_dialect.active_graph_projection_batch_key_sql()
+        retry_at_sql = self.sql_dialect.fixed_interval_ahead(30, "seconds")
+        cur.execute(f"""SELECT s.version, t.version, {concat_sql}
                        FROM context_nodes s JOIN context_nodes t ON t.account_id=s.account_id
                        WHERE s.account_id=%s AND s.uri=%s AND t.uri=%s""",
                     (ctx.account_id, edge.from_uri, edge.to_uri))
@@ -424,25 +440,25 @@ class SQLRelationStore(PoolAdapterMixin):
         old = cur.fetchone()
         changed = old is None or tuple(old) != signature
         if old is None:
-            cur.execute("""INSERT INTO edge_projection_jobs
+            cur.execute(f"""INSERT INTO edge_projection_jobs
                 (account_id,edge_id,source_uri,target_uri,relation_type,reason,target_text,
                  source_revision,target_revision,representation_version,embedding_profile,
                  mutation_batch_key,next_retry_at)
                 VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,
-                    ogmem_graph_projection_batch_key(),
-                    CASE WHEN ogmem_graph_projection_batch_key() IS NOT NULL
-                         THEN NOW()+INTERVAL '30 seconds' ELSE NULL END)""",
+                    {batch_key_sql},
+                    CASE WHEN {batch_key_sql} IS NOT NULL
+                         THEN {retry_at_sql} ELSE NULL END)""",
                 (ctx.account_id,edge_id,edge.from_uri,edge.to_uri,edge.relation_type,*signature))
         elif changed:
-            cur.execute("""UPDATE edge_projection_jobs SET reason=%s,target_text=%s,
+            cur.execute(f"""UPDATE edge_projection_jobs SET reason=%s,target_text=%s,
                 source_revision=%s,target_revision=%s,representation_version=%s,embedding_profile=%s,
-                status='PENDING',last_error=NULL,
-                mutation_batch_key=ogmem_graph_projection_batch_key(),
                 next_retry_at=CASE
                     WHEN status='PENDING' AND next_retry_at IS NOT NULL THEN next_retry_at
-                    WHEN ogmem_graph_projection_batch_key() IS NULL THEN NULL
-                    ELSE NOW()+INTERVAL '30 seconds'
+                    WHEN {batch_key_sql} IS NULL THEN NULL
+                    ELSE {retry_at_sql}
                 END,
+                status='PENDING',last_error=NULL,
+                mutation_batch_key={batch_key_sql},
                 claim_token=NULL,updated_at=NOW()
                 WHERE account_id=%s AND edge_id=%s""", (*signature,ctx.account_id,edge_id))
         self.sql_dialect.upsert_relation_edge(cur, (
@@ -453,14 +469,13 @@ class SQLRelationStore(PoolAdapterMixin):
             (edge_id,changed,ctx.account_id,edge.from_uri,edge.to_uri,edge.relation_type))
         if changed:
             from uuid import uuid4
-            from psycopg2.extras import Json
             # Reuse the existing durable outbox/notification lifecycle. Insert
             # in this transaction: a committed edge can never lose its wakeup.
             event_id = str(uuid4())
             cur.execute("""INSERT INTO outbox_events
                 (event_id,event_type,uri,account_id,payload,status,retry_count)
                 VALUES (%s,'PROJECT_GRAPH',%s,%s,%s,'PENDING',0)""",
-                (event_id,edge.from_uri,ctx.account_id,Json({"edge_id":edge_id})))
+                (event_id,edge.from_uri,ctx.account_id,self._adapt_json({"edge_id":edge_id})))
             self.sql_dialect.notify_outbox(cur,"ogmem_outbox",json.dumps(
                 dict(event_id=event_id,account_id=ctx.account_id,event_type="PROJECT_GRAPH")))
             return edge.from_uri, event_id
@@ -481,7 +496,7 @@ class SQLRelationStore(PoolAdapterMixin):
             self.bind_tenant(conn, ctx.account_id)
             with conn.cursor() as cur:
                 uris = {uri for edge in edges for uri in (edge.from_uri, edge.to_uri)}
-                locked_count = lock_relation_endpoints(cur, ctx.account_id, uris)
+                locked_count = lock_relation_endpoints(cur, ctx.account_id, uris, dialect=self.sql_dialect)
                 if self._edge_projection_profile_id and locked_count != len(uris):
                     raise ValueError("Cannot project an edge with missing endpoints")
                 for edge in sorted(edges, key=lambda e:(e.from_uri,e.to_uri,e.relation_type)):

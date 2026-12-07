@@ -83,6 +83,8 @@ class SQLControlPlaneStore(PoolAdapterMixin):
         initialize_schema: bool = True,
         control_plane_only: bool = False,
     ):
+        from fs.sql_adapter.dialect import require_psycopg2_dialect
+        require_psycopg2_dialect("SQLControlPlaneStore", dialect, connection_string, pool)
         if not _HAS_PSYCOPG2:
             raise ImportError(
                 "psycopg2 is required for SQLControlPlaneStore. "

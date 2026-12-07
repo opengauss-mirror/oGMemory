@@ -199,6 +199,11 @@ def ensure_schema(conn, dialect: str | SQLDialect = "postgresql") -> None:
     if not driver.is_usable_transaction(raw):
         raise RuntimeError("Schema initialization requires an idle connection or usable transaction")
     idle = driver.is_idle_transaction(raw)
+    if not idle and not adapter.capabilities.supports_transactional_ddl:
+        raise RuntimeError(
+            f"Schema initialization for {adapter.name} requires an idle connection "
+            "(DDL causes an implicit commit)"
+        )
     was_autocommit = driver.get_autocommit(raw)
     try:
         if idle and not was_autocommit:
