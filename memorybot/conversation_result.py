@@ -96,6 +96,7 @@ class ConversationResult:
                         "parsed_ranges": [],
                         "memory_sources": [
                             {
+                                "citation_id": source["citation_id"],
                                 "uri": source["uri"],
                                 "node_version": source.get("node_version"),
                                 "indexed_version": source.get("node_version"),

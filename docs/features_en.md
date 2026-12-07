@@ -1061,6 +1061,8 @@ With `auth.role_control_enabled: true`, deployment and tenant admins manage iden
 
 **memoryBot** is oGMemory's built-in long-term memory assistant for cross-session recall, multi-document and public-webpage Q&A, templated drafting & revision, exact CSV grouping/reconciliation, one-shot and recurring schedules, explicit memory maintenance, and fault-tolerant multi-instance task handoff. The browser UI, HTTP API (`/api/v1/bot`), and CLI (`ogmem bot`) share the same identity and session history.
 
+Ask “How many memories are selected? Break them down by user and agent” for exact counts within the current scope. Ask “Summarize all selected memories” to read their summaries page by page. For a topic-specific task, try “Draft a project handover using the release memories. Distinguish confirmed facts from recommendations.” The assistant can search for relevant records and read their original text. Knowledge-base documents are searched separately from the memory inventory.
+
 #### Architecture & Storage Compatibility
 
 memoryBot supports **both `storage.backend: sql` AND `storage.backend: agfs` + vector DBs**, while storing uploaded sources (up to **50 MiB** per file), parsed text, and generated artifacts on the AGFS HTTP mount specified by `bot.files`:
