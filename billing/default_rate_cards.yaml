@@ -1,0 +1,274 @@
+# Default versioned Credit Rate Card & Internal Provider Cost Card for oGMemory
+#
+# Fixed-point conventions:
+#   - 1 Credit = 1000 milli_credits
+#   - 1 USD    = 1_000_000 micros (internal provider cost dark-ledger, ROOT only)
+#
+# Credit formulas:
+#   - Operation: base_milli_credits + ceil(input_units / unit_step) * step_milli_credits
+#   - Storage:   (quantity_units * step_milli_credits) / (unit_step * 24) per hourly snapshot
+#   - Internal:  (tokens * internal_cost_micros) / unit_step (unit_step = 1_000_000 tokens)
+
+rate_card_id: "default"
+version: 1
+currency: "USD"
+
+# Internal benchmark value of 1 Credit in currency micros (ROOT margin reporting only;
+# 1000 micros = $0.001 / Credit -> 1,000 Credits = $1.00).
+credit_price_micros: 1000
+
+# Optional multiplier for future BYOK billing_mode (1000 = 100%, 400 = 40% of managed rate)
+billing_mode_multipliers:
+  managed: 1000
+  byok: 400
+
+credit_rules:
+  # Memory write: 2.0 + ceil(chars / 1000) * 3.0 Credits
+  - meter_key: "op.memory.write"
+    match_provider: "*"
+    match_model: "*"
+    base_milli_credits: 2000
+    unit_step: 1000
+    step_milli_credits: 3000
+
+  # Session compaction: 2.0 + ceil(chars / 2000) * 2.0 Credits
+  - meter_key: "op.memory.compact"
+    match_provider: "*"
+    match_model: "*"
+    base_milli_credits: 2000
+    unit_step: 2000
+    step_milli_credits: 2000
+
+  # Memory search: 1.0 Credit / call; prefetch sub-op: 0.5 Credit / call
+  - meter_key: "op.memory.search"
+    match_provider: "*"
+    match_model: "*"
+    base_milli_credits: 1000
+    unit_step: 1
+    step_milli_credits: 0
+
+  - meter_key: "op.memory.search"
+    match_provider: "*"
+    match_model: "prefetch"
+    base_milli_credits: 500
+    unit_step: 1
+    step_milli_credits: 0
+
+  # Lightweight direct read: 0.1 Credit / call
+  - meter_key: "op.memory.read"
+    match_provider: "*"
+    match_model: "*"
+    base_milli_credits: 100
+    unit_step: 1
+    step_milli_credits: 0
+
+  # Deletion is permanently free (0 Credits)
+  - meter_key: "op.memory.delete"
+    match_provider: "*"
+    match_model: "*"
+    base_milli_credits: 0
+    unit_step: 1
+    step_milli_credits: 0
+
+  # Trace ingestion: ceil(events / 100) * 1.0 Credit
+  - meter_key: "op.trace.ingest"
+    match_provider: "*"
+    match_model: "*"
+    base_milli_credits: 0
+    unit_step: 100
+    step_milli_credits: 1000
+
+  # Skill sedimentation: candidate assessment 3.0 Credits; compile/revise publish 20.0 Credits
+  - meter_key: "op.skill.sediment"
+    match_provider: "*"
+    match_model: "assess"
+    base_milli_credits: 3000
+    unit_step: 1
+    step_milli_credits: 0
+
+  - meter_key: "op.skill.sediment"
+    match_provider: "*"
+    match_model: "publish"
+    base_milli_credits: 20000
+    unit_step: 1
+    step_milli_credits: 0
+
+  - meter_key: "op.skill.sediment"
+    match_provider: "*"
+    match_model: "*"
+    base_milli_credits: 20000
+    unit_step: 1
+    step_milli_credits: 0
+
+  # Long-term storage (daily rate per unit_step, sampled hourly / 24):
+  # Memory nodes + relations + archives + skills: 5.0 Credits / 100 MiB / day
+  - meter_key: "storage.memory"
+    match_provider: "*"
+    match_model: "*"
+    base_milli_credits: 0
+    unit_step: 104857600
+    step_milli_credits: 5000
+
+  # Vector index (L0/L1/L2 vectors): 1.0 Credit / 1000 vectors / day
+  - meter_key: "storage.vector"
+    match_provider: "*"
+    match_model: "*"
+    base_milli_credits: 0
+    unit_step: 1000
+    step_milli_credits: 1000
+
+  # Trace storage: 2.0 Credits / 100 MiB / day
+  - meter_key: "storage.trace"
+    match_provider: "*"
+    match_model: "*"
+    base_milli_credits: 0
+    unit_step: 104857600
+    step_milli_credits: 2000
+
+# Internal provider token procurement rates (ROOT dark-ledger only).
+# unit_step = 1_000_000 tokens; internal_cost_micros = USD micros per 1M tokens.
+# Example: $0.15 / 1M tokens = 150_000 micros / 1M tokens.
+internal_costs:
+  # OpenAI gpt-4o-mini ($0.15 in / $0.60 out / $0.075 cache_read)
+  - meter_key: "internal.llm.input_tokens"
+    match_provider: "*"
+    match_model: "gpt-4o-mini"
+    unit_step: 1000000
+    internal_cost_micros: 150000
+  - meter_key: "internal.llm.output_tokens"
+    match_provider: "*"
+    match_model: "gpt-4o-mini"
+    unit_step: 1000000
+    internal_cost_micros: 600000
+  - meter_key: "internal.llm.cache_read_tokens"
+    match_provider: "*"
+    match_model: "gpt-4o-mini"
+    unit_step: 1000000
+    internal_cost_micros: 75000
+  - meter_key: "internal.llm.cache_write_tokens"
+    match_provider: "*"
+    match_model: "gpt-4o-mini"
+    unit_step: 1000000
+    internal_cost_micros: 150000
+
+  # OpenAI gpt-4o ($2.50 in / $10.00 out / $1.25 cache_read)
+  - meter_key: "internal.llm.input_tokens"
+    match_provider: "*"
+    match_model: "gpt-4o"
+    unit_step: 1000000
+    internal_cost_micros: 2500000
+  - meter_key: "internal.llm.output_tokens"
+    match_provider: "*"
+    match_model: "gpt-4o"
+    unit_step: 1000000
+    internal_cost_micros: 10000000
+  - meter_key: "internal.llm.cache_read_tokens"
+    match_provider: "*"
+    match_model: "gpt-4o"
+    unit_step: 1000000
+    internal_cost_micros: 1250000
+
+  # OpenAI gpt-4.1 ($2.00 in / $8.00 out / $0.50 cache_read)
+  - meter_key: "internal.llm.input_tokens"
+    match_provider: "*"
+    match_model: "gpt-4.1"
+    unit_step: 1000000
+    internal_cost_micros: 2000000
+  - meter_key: "internal.llm.output_tokens"
+    match_provider: "*"
+    match_model: "gpt-4.1"
+    unit_step: 1000000
+    internal_cost_micros: 8000000
+  - meter_key: "internal.llm.cache_read_tokens"
+    match_provider: "*"
+    match_model: "gpt-4.1"
+    unit_step: 1000000
+    internal_cost_micros: 500000
+
+  # OpenAI gpt-4.1-mini ($0.40 in / $1.60 out / $0.10 cache_read)
+  - meter_key: "internal.llm.input_tokens"
+    match_provider: "*"
+    match_model: "gpt-4.1-mini"
+    unit_step: 1000000
+    internal_cost_micros: 400000
+  - meter_key: "internal.llm.output_tokens"
+    match_provider: "*"
+    match_model: "gpt-4.1-mini"
+    unit_step: 1000000
+    internal_cost_micros: 1600000
+  - meter_key: "internal.llm.cache_read_tokens"
+    match_provider: "*"
+    match_model: "gpt-4.1-mini"
+    unit_step: 1000000
+    internal_cost_micros: 100000
+
+  # OpenAI o4-mini ($1.10 in / $4.40 out / $0.275 cache_read)
+  - meter_key: "internal.llm.input_tokens"
+    match_provider: "*"
+    match_model: "o4-mini"
+    unit_step: 1000000
+    internal_cost_micros: 1100000
+  - meter_key: "internal.llm.output_tokens"
+    match_provider: "*"
+    match_model: "o4-mini"
+    unit_step: 1000000
+    internal_cost_micros: 4400000
+  - meter_key: "internal.llm.cache_read_tokens"
+    match_provider: "*"
+    match_model: "o4-mini"
+    unit_step: 1000000
+    internal_cost_micros: 275000
+
+  # Embeddings
+  - meter_key: "internal.embed.tokens"
+    match_provider: "*"
+    match_model: "text-embedding-3-small"
+    unit_step: 1000000
+    internal_cost_micros: 20000
+  - meter_key: "internal.embed.tokens"
+    match_provider: "*"
+    match_model: "text-embedding-3-large"
+    unit_step: 1000000
+    internal_cost_micros: 130000
+  - meter_key: "internal.embed.tokens"
+    match_provider: "*"
+    match_model: "text-embedding-ada-002"
+    unit_step: 1000000
+    internal_cost_micros: 100000
+  - meter_key: "internal.embed.tokens"
+    match_provider: "*"
+    match_model: "text-embedding-v4"
+    unit_step: 1000000
+    internal_cost_micros: 70000
+  - meter_key: "internal.embed.tokens"
+    match_provider: "volcengine"
+    match_model: "doubao-embedding-vision-250615"
+    unit_step: 1000000
+    internal_cost_micros: 100000
+
+  # Fallback internal defaults for unknown models
+  - meter_key: "internal.llm.input_tokens"
+    match_provider: "*"
+    match_model: "*"
+    unit_step: 1000000
+    internal_cost_micros: 1000000
+  - meter_key: "internal.llm.output_tokens"
+    match_provider: "*"
+    match_model: "*"
+    unit_step: 1000000
+    internal_cost_micros: 3000000
+  - meter_key: "internal.llm.cache_read_tokens"
+    match_provider: "*"
+    match_model: "*"
+    unit_step: 1000000
+    internal_cost_micros: 500000
+  - meter_key: "internal.llm.cache_write_tokens"
+    match_provider: "*"
+    match_model: "*"
+    unit_step: 1000000
+    internal_cost_micros: 1000000
+  - meter_key: "internal.embed.tokens"
+    match_provider: "*"
+    match_model: "*"
+    unit_step: 1000000
+    internal_cost_micros: 50000
