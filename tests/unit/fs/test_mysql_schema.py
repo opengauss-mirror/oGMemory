@@ -157,7 +157,7 @@ def test_split_mysql_schema_statements_handles_triggers_and_literals():
     from fs.sql_adapter.schema import split_mysql_schema_statements
 
     stmts = split_mysql_schema_statements()
-    assert len(stmts) == 23
+    assert len(stmts) == 31
     triggers = [s for s in stmts if s.upper().startswith("CREATE TRIGGER")]
     assert len(triggers) == 2
     assert "trg_invalidate_edge_projections" in triggers[0] and triggers[0].rstrip().endswith("END")
@@ -227,14 +227,15 @@ def test_apply_mysql_schema_recovers_from_partial_initialization():
 
     # Run 2 retries from partial state: skips errno 1359 on the first trigger and creates all remaining objects.
     cur.fail_on_stmt_idx = None
-    assert apply_mysql_schema(cur) == 23
+    assert apply_mysql_schema(cur) == 31
     assert cur.triggers == {"trg_invalidate_edge_projections", "trg_remove_edge_projections"}
     assert "session_archives" in cur.tables
     assert "skill_work_accounts" in cur.tables
-    assert len(cur.tables) == 21
+    assert "billing_credit_events" in cur.tables
+    assert len(cur.tables) == 29
 
     # Run 3 re-runs on a fully initialized database cleanly.
-    assert apply_mysql_schema(cur) == 23
+    assert apply_mysql_schema(cur) == 31
 
 
 def test_apply_mysql_schema_only_ignores_1359_on_create_trigger():

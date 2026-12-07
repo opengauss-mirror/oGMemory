@@ -6,6 +6,7 @@ import json
 import re
 from collections.abc import Callable
 from typing import Any
+from uuid import uuid4
 
 from fs.sql_adapter.dialect import OPENGAUSS, DialectCapabilities
 from fs.sql_adapter.postgresql_dialect import PostgreSQLDialect
@@ -501,3 +502,258 @@ class OpenGaussDialect(PostgreSQLDialect):
             """,
             values,
         )
+
+    def _execute_billing_merge(
+        self,
+        cursor: Any,
+        sql: str,
+        values: tuple[Any, ...],
+        *,
+        max_attempts: int = 3,
+    ) -> int:
+        conn = getattr(cursor, "connection", None)
+        use_savepoint = (
+            conn is None
+            or not self.driver.get_autocommit(conn)
+            or not self.driver.is_idle_transaction(conn)
+            or bool(getattr(conn, "_in_tx", False))
+        )
+        for attempt in range(max_attempts):
+            savepoint = f"og_billing_merge_{uuid4().hex}" if use_savepoint else None
+            if savepoint is not None:
+                cursor.execute(f"SAVEPOINT {savepoint}")
+            try:
+                cursor.execute(sql, values)
+                rowcount = int(getattr(cursor, "rowcount", 0) or 0)
+            except Exception as exc:
+                retry = self.driver.is_unique_violation(exc) and attempt + 1 < max_attempts
+                if savepoint is not None:
+                    if retry:
+                        cursor.execute(f"ROLLBACK TO SAVEPOINT {savepoint}")
+                        cursor.execute(f"RELEASE SAVEPOINT {savepoint}")
+                        continue
+                    try:
+                        cursor.execute(f"ROLLBACK TO SAVEPOINT {savepoint}")
+                        cursor.execute(f"RELEASE SAVEPOINT {savepoint}")
+                    except Exception:
+                        pass
+                elif retry:
+                    continue
+                raise
+            if savepoint is not None:
+                cursor.execute(f"RELEASE SAVEPOINT {savepoint}")
+            return rowcount
+        return 0
+
+    def insert_billing_credit_event(self, cursor: Any, values: tuple[Any, ...]) -> bool:
+        return self._execute_billing_merge(
+            cursor,
+            """
+            MERGE INTO billing_credit_events target
+            USING (
+                SELECT %s::varchar AS event_id, %s::varchar AS idempotency_key, %s::timestamptz AS occurred_at,
+                       %s::varchar AS account_id, %s::varchar AS user_id, %s::varchar AS agent_id,
+                       %s::varchar AS session_id, %s::varchar AS trace_id, %s::varchar AS transport,
+                       %s::varchar AS stage, %s::varchar AS meter_key, %s::varchar AS billing_mode,
+                       %s::bigint AS input_units, %s::varchar AS unit_name, %s::bigint AS milli_credits,
+                       %s::integer AS rate_card_version, %s::jsonb AS metadata
+            ) source ON (target.account_id = source.account_id AND target.idempotency_key = source.idempotency_key)
+            WHEN NOT MATCHED THEN INSERT
+                (event_id, idempotency_key, occurred_at, account_id, user_id, agent_id, session_id,
+                 trace_id, transport, stage, meter_key, billing_mode, input_units, unit_name,
+                 milli_credits, rate_card_version, metadata)
+            VALUES
+                (source.event_id, source.idempotency_key, source.occurred_at, source.account_id, source.user_id,
+                 source.agent_id, source.session_id, source.trace_id, source.transport, source.stage,
+                 source.meter_key, source.billing_mode, source.input_units, source.unit_name,
+                 source.milli_credits, source.rate_card_version, source.metadata)
+            """,
+            values,
+        ) > 0
+
+    def insert_billing_internal_cost_event(self, cursor: Any, values: tuple[Any, ...]) -> bool:
+        return self._execute_billing_merge(
+            cursor,
+            """
+            MERGE INTO billing_internal_cost_events target
+            USING (
+                SELECT %s::varchar AS event_id, %s::varchar AS idempotency_key, %s::timestamptz AS occurred_at,
+                       %s::varchar AS account_id, %s::varchar AS user_id, %s::varchar AS agent_id,
+                       %s::varchar AS session_id, %s::varchar AS trace_id, %s::varchar AS stage,
+                       %s::varchar AS provider, %s::varchar AS model, %s::varchar AS token_kind,
+                       %s::bigint AS tokens, %s::boolean AS local_cache_hit, %s::boolean AS estimated,
+                       %s::bigint AS internal_cost_micros, %s::varchar AS currency,
+                       %s::integer AS rate_card_version, %s::jsonb AS metadata
+            ) source ON (target.account_id = source.account_id AND target.idempotency_key = source.idempotency_key)
+            WHEN NOT MATCHED THEN INSERT
+                (event_id, idempotency_key, occurred_at, account_id, user_id, agent_id, session_id, trace_id,
+                 stage, provider, model, token_kind, tokens, local_cache_hit, estimated,
+                 internal_cost_micros, currency, rate_card_version, metadata)
+            VALUES
+                (source.event_id, source.idempotency_key, source.occurred_at, source.account_id, source.user_id,
+                 source.agent_id, source.session_id, source.trace_id, source.stage, source.provider,
+                 source.model, source.token_kind, source.tokens, source.local_cache_hit, source.estimated,
+                 source.internal_cost_micros, source.currency, source.rate_card_version, source.metadata)
+            """,
+            values,
+        ) > 0
+
+    def upsert_billing_usage_rollup(self, cursor: Any, values: tuple[Any, ...]) -> None:
+        self._execute_billing_merge(
+            cursor,
+            """
+            MERGE INTO billing_usage_rollups target
+            USING (
+                SELECT %s::timestamptz AS bucket_start, %s::varchar AS granularity, %s::varchar AS account_id,
+                       %s::varchar AS user_id, %s::varchar AS agent_id, %s::varchar AS stage,
+                       %s::varchar AS meter_key, %s::bigint AS event_count, %s::bigint AS total_input_units,
+                       %s::bigint AS total_milli_credits, %s::bigint AS internal_cost_micros
+            ) source ON (
+                target.bucket_start = source.bucket_start AND target.granularity = source.granularity
+                AND target.account_id = source.account_id AND target.user_id = source.user_id
+                AND target.agent_id = source.agent_id AND target.stage = source.stage
+                AND target.meter_key = source.meter_key
+            )
+            WHEN MATCHED THEN UPDATE SET
+                event_count = target.event_count + source.event_count,
+                total_input_units = target.total_input_units + source.total_input_units,
+                total_milli_credits = target.total_milli_credits + source.total_milli_credits,
+                internal_cost_micros = target.internal_cost_micros + source.internal_cost_micros,
+                updated_at = NOW()
+            WHEN NOT MATCHED THEN INSERT
+                (bucket_start, granularity, account_id, user_id, agent_id, stage, meter_key,
+                 event_count, total_input_units, total_milli_credits, internal_cost_micros, updated_at)
+            VALUES
+                (source.bucket_start, source.granularity, source.account_id, source.user_id, source.agent_id,
+                 source.stage, source.meter_key, source.event_count, source.total_input_units,
+                 source.total_milli_credits, source.internal_cost_micros, NOW())
+            """,
+            values,
+        )
+
+    def upsert_billing_storage_snapshot(self, cursor: Any, values: tuple[Any, ...]) -> None:
+        self._execute_billing_merge(
+            cursor,
+            """
+            MERGE INTO billing_storage_snapshots target
+            USING (
+                SELECT %s::timestamptz AS snapshot_hour, %s::varchar AS account_id, %s::varchar AS owner_space,
+                       %s::varchar AS resource_type, %s::bigint AS object_count, %s::bigint AS logical_bytes,
+                       %s::bigint AS estimated_index_bytes, %s::bigint AS milli_credits, %s::timestamptz AS created_at
+            ) source ON (
+                target.snapshot_hour = source.snapshot_hour AND target.account_id = source.account_id
+                AND target.owner_space = source.owner_space AND target.resource_type = source.resource_type
+            )
+            WHEN MATCHED THEN UPDATE SET
+                object_count = source.object_count, logical_bytes = source.logical_bytes,
+                estimated_index_bytes = source.estimated_index_bytes, milli_credits = source.milli_credits
+            WHEN NOT MATCHED THEN INSERT
+                (snapshot_hour, account_id, owner_space, resource_type, object_count,
+                 logical_bytes, estimated_index_bytes, milli_credits, created_at)
+            VALUES
+                (source.snapshot_hour, source.account_id, source.owner_space, source.resource_type,
+                 source.object_count, source.logical_bytes, source.estimated_index_bytes,
+                 source.milli_credits, source.created_at)
+            """,
+            values,
+        )
+
+    def upsert_billing_rate_card(self, cursor: Any, values: tuple[Any, ...]) -> None:
+        self._execute_billing_merge(
+            cursor,
+            """
+            MERGE INTO billing_rate_cards target
+            USING (
+                SELECT %s::varchar AS rate_card_id, %s::integer AS version, %s::varchar AS card_kind,
+                       %s::varchar AS meter_key, %s::varchar AS match_provider, %s::varchar AS match_model,
+                       %s::bigint AS base_milli_credits, %s::bigint AS unit_step, %s::bigint AS step_milli_credits,
+                       %s::bigint AS internal_cost_micros, %s::varchar AS currency,
+                       %s::timestamptz AS effective_from, %s::timestamptz AS effective_to
+            ) source ON (
+                target.rate_card_id = source.rate_card_id AND target.version = source.version
+                AND target.card_kind = source.card_kind AND target.meter_key = source.meter_key
+                AND target.match_provider = source.match_provider AND target.match_model = source.match_model
+            )
+            WHEN MATCHED THEN UPDATE SET
+                base_milli_credits = source.base_milli_credits, unit_step = source.unit_step,
+                step_milli_credits = source.step_milli_credits, internal_cost_micros = source.internal_cost_micros,
+                currency = source.currency, effective_from = source.effective_from, effective_to = source.effective_to
+            WHEN NOT MATCHED THEN INSERT
+                (rate_card_id, version, card_kind, meter_key, match_provider, match_model, base_milli_credits,
+                 unit_step, step_milli_credits, internal_cost_micros, currency, effective_from, effective_to)
+            VALUES
+                (source.rate_card_id, source.version, source.card_kind, source.meter_key, source.match_provider,
+                 source.match_model, source.base_milli_credits, source.unit_step, source.step_milli_credits,
+                 source.internal_cost_micros, source.currency, source.effective_from, source.effective_to)
+            """,
+            values,
+        )
+
+    def upsert_billing_plan(self, cursor: Any, values: tuple[Any, ...]) -> None:
+        self._execute_billing_merge(
+            cursor,
+            """
+            MERGE INTO billing_plans target
+            USING (
+                SELECT %s::varchar AS plan_id, %s::varchar AS name, %s::varchar AS billing_mode,
+                       %s::bigint AS monthly_milli_credits, %s::varchar AS rate_card_id,
+                       %s::jsonb AS quota_policy, %s::boolean AS is_active, %s::timestamptz AS created_at
+            ) source ON (target.plan_id = source.plan_id)
+            WHEN MATCHED THEN UPDATE SET
+                name = source.name, billing_mode = source.billing_mode,
+                monthly_milli_credits = source.monthly_milli_credits, rate_card_id = source.rate_card_id,
+                quota_policy = source.quota_policy, is_active = source.is_active
+            WHEN NOT MATCHED THEN INSERT
+                (plan_id, name, billing_mode, monthly_milli_credits,
+                 rate_card_id, quota_policy, is_active, created_at)
+            VALUES
+                (source.plan_id, source.name, source.billing_mode, source.monthly_milli_credits,
+                 source.rate_card_id, source.quota_policy, source.is_active, source.created_at)
+            """,
+            values,
+        )
+
+    def upsert_billing_subscription(self, cursor: Any, values: tuple[Any, ...]) -> None:
+        self._execute_billing_merge(
+            cursor,
+            """
+            MERGE INTO billing_account_subscriptions target
+            USING (
+                SELECT %s::varchar AS account_id, %s::varchar AS plan_id, %s::varchar AS billing_mode,
+                       %s::varchar AS status, %s::bigint AS milli_credit_balance,
+                       %s::integer AS alert_threshold_pct, %s::jsonb AS quota_overrides, %s::varchar AS webhook_url
+            ) source ON (target.account_id = source.account_id)
+            WHEN MATCHED THEN UPDATE SET
+                plan_id = source.plan_id, billing_mode = source.billing_mode, status = source.status,
+                milli_credit_balance = source.milli_credit_balance, alert_threshold_pct = source.alert_threshold_pct,
+                quota_overrides = source.quota_overrides, webhook_url = source.webhook_url, updated_at = NOW()
+            WHEN NOT MATCHED THEN INSERT
+                (account_id, plan_id, billing_mode, status, milli_credit_balance,
+                 alert_threshold_pct, quota_overrides, webhook_url, updated_at)
+            VALUES
+                (source.account_id, source.plan_id, source.billing_mode, source.status, source.milli_credit_balance,
+                 source.alert_threshold_pct, source.quota_overrides, source.webhook_url, NOW())
+            """,
+            values,
+        )
+
+    def insert_billing_ledger_entry(self, cursor: Any, values: tuple[Any, ...]) -> bool:
+        return self._execute_billing_merge(
+            cursor,
+            """
+            MERGE INTO billing_credit_ledger target
+            USING (
+                SELECT %s::varchar AS ledger_id, %s::varchar AS account_id, %s::varchar AS idempotency_key,
+                       %s::varchar AS entry_type, %s::bigint AS delta_milli_credits, %s::bigint AS balance_after,
+                       %s::varchar AS ref_type, %s::varchar AS ref_id, %s::text AS note, %s::timestamptz AS created_at
+            ) source ON (target.account_id = source.account_id AND target.idempotency_key = source.idempotency_key)
+            WHEN NOT MATCHED THEN INSERT
+                (ledger_id, account_id, idempotency_key, entry_type, delta_milli_credits,
+                 balance_after, ref_type, ref_id, note, created_at)
+            VALUES
+                (source.ledger_id, source.account_id, source.idempotency_key, source.entry_type,
+                 source.delta_milli_credits, source.balance_after, source.ref_type, source.ref_id,
+                 source.note, source.created_at)
+            """,
+            values,
+        ) > 0

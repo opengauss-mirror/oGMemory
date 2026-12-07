@@ -517,3 +517,152 @@ CREATE TABLE IF NOT EXISTS skill_work_accounts (
     account_id VARCHAR(128) NOT NULL PRIMARY KEY,
     updated_at DATETIME(6)  NOT NULL DEFAULT CURRENT_TIMESTAMP(6)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_bin;
+
+-- Memory Credits Billing & Dual-Ledger Metering
+CREATE TABLE IF NOT EXISTS billing_rate_cards (
+    rate_card_id         VARCHAR(64)  NOT NULL,
+    version              INT          NOT NULL,
+    card_kind            VARCHAR(16)  NOT NULL,
+    meter_key            VARCHAR(64)  NOT NULL,
+    match_provider       VARCHAR(64)  NOT NULL DEFAULT '*',
+    match_model          VARCHAR(128) NOT NULL DEFAULT '*',
+    base_milli_credits   BIGINT       NOT NULL DEFAULT 0,
+    unit_step            BIGINT       NOT NULL DEFAULT 1,
+    step_milli_credits   BIGINT       NOT NULL DEFAULT 0,
+    internal_cost_micros BIGINT       NOT NULL DEFAULT 0,
+    currency             VARCHAR(8)   NOT NULL DEFAULT 'USD',
+    effective_from       DATETIME(6)  NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
+    effective_to         DATETIME(6)  NULL,
+    CHECK (card_kind IN ('credit_rule', 'internal_cost')),
+    CHECK (base_milli_credits >= 0),
+    CHECK (unit_step >= 1),
+    CHECK (step_milli_credits >= 0),
+    CHECK (internal_cost_micros >= 0),
+    PRIMARY KEY (rate_card_id, version, card_kind, meter_key, match_provider, match_model)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_bin;
+
+CREATE TABLE IF NOT EXISTS billing_credit_events (
+    event_id          VARCHAR(36)  NOT NULL PRIMARY KEY,
+    idempotency_key   VARCHAR(256) NOT NULL,
+    occurred_at       DATETIME(6)  NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
+    account_id        VARCHAR(128) NOT NULL,
+    user_id           VARCHAR(128) NOT NULL DEFAULT '',
+    agent_id          VARCHAR(128) NOT NULL DEFAULT '',
+    session_id        VARCHAR(128) NOT NULL DEFAULT '',
+    trace_id          VARCHAR(64)  NOT NULL DEFAULT '',
+    transport         VARCHAR(24)  NOT NULL DEFAULT 'http',
+    stage             VARCHAR(48)  NOT NULL,
+    meter_key         VARCHAR(64)  NOT NULL,
+    billing_mode      VARCHAR(24)  NOT NULL DEFAULT 'managed',
+    input_units       BIGINT       NOT NULL DEFAULT 0,
+    unit_name         VARCHAR(24)  NOT NULL DEFAULT 'call',
+    milli_credits     BIGINT       NOT NULL DEFAULT 0,
+    rate_card_version INT          NOT NULL DEFAULT 1,
+    metadata          JSON         NOT NULL DEFAULT (JSON_OBJECT()),
+    CHECK (input_units >= 0),
+    CHECK (milli_credits >= 0),
+    UNIQUE KEY uq_bce_acct_idem (account_id, idempotency_key),
+    INDEX idx_bce_acct_time (account_id, occurred_at DESC),
+    INDEX idx_bce_acct_user (account_id, user_id, occurred_at DESC),
+    INDEX idx_bce_trace (account_id, trace_id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_bin;
+
+CREATE TABLE IF NOT EXISTS billing_internal_cost_events (
+    event_id             VARCHAR(36)  NOT NULL PRIMARY KEY,
+    idempotency_key      VARCHAR(256) NOT NULL,
+    occurred_at          DATETIME(6)  NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
+    account_id           VARCHAR(128) NOT NULL,
+    user_id              VARCHAR(128) NOT NULL DEFAULT '',
+    agent_id             VARCHAR(128) NOT NULL DEFAULT '',
+    session_id           VARCHAR(128) NOT NULL DEFAULT '',
+    trace_id             VARCHAR(64)  NOT NULL DEFAULT '',
+    stage                VARCHAR(48)  NOT NULL,
+    provider             VARCHAR(64)  NOT NULL DEFAULT '',
+    model                VARCHAR(128) NOT NULL DEFAULT '',
+    token_kind           VARCHAR(32)  NOT NULL,
+    tokens               BIGINT       NOT NULL DEFAULT 0,
+    local_cache_hit      BOOLEAN      NOT NULL DEFAULT FALSE,
+    estimated            BOOLEAN      NOT NULL DEFAULT FALSE,
+    internal_cost_micros BIGINT       NOT NULL DEFAULT 0,
+    currency             VARCHAR(8)   NOT NULL DEFAULT 'USD',
+    rate_card_version    INT          NOT NULL DEFAULT 1,
+    metadata             JSON         NOT NULL DEFAULT (JSON_OBJECT()),
+    CHECK (tokens >= 0),
+    CHECK (internal_cost_micros >= 0),
+    UNIQUE KEY uq_bice_acct_idem (account_id, idempotency_key),
+    INDEX idx_bice_acct_time (account_id, occurred_at DESC),
+    INDEX idx_bice_model_time (model, occurred_at DESC),
+    INDEX idx_bice_trace (account_id, trace_id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_bin;
+
+CREATE TABLE IF NOT EXISTS billing_usage_rollups (
+    bucket_start         DATETIME(6)  NOT NULL,
+    granularity          VARCHAR(8)   NOT NULL,
+    account_id           VARCHAR(128) NOT NULL,
+    user_id              VARCHAR(128) NOT NULL DEFAULT '',
+    agent_id             VARCHAR(128) NOT NULL DEFAULT '',
+    stage                VARCHAR(48)  NOT NULL,
+    meter_key            VARCHAR(64)  NOT NULL,
+    event_count          BIGINT       NOT NULL DEFAULT 0,
+    total_input_units    BIGINT       NOT NULL DEFAULT 0,
+    total_milli_credits  BIGINT       NOT NULL DEFAULT 0,
+    internal_cost_micros BIGINT       NOT NULL DEFAULT 0,
+    updated_at           DATETIME(6)  NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
+    PRIMARY KEY (bucket_start, granularity, account_id, user_id, agent_id, stage, meter_key),
+    INDEX idx_bur_acct_gran_bucket (account_id, granularity, bucket_start DESC)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_bin;
+
+CREATE TABLE IF NOT EXISTS billing_storage_snapshots (
+    snapshot_hour         DATETIME(6)  NOT NULL,
+    account_id            VARCHAR(128) NOT NULL,
+    owner_space           VARCHAR(128) NOT NULL DEFAULT '*',
+    resource_type         VARCHAR(32)  NOT NULL,
+    object_count          BIGINT       NOT NULL DEFAULT 0,
+    logical_bytes         BIGINT       NOT NULL DEFAULT 0,
+    estimated_index_bytes BIGINT       NOT NULL DEFAULT 0,
+    milli_credits         BIGINT       NOT NULL DEFAULT 0,
+    created_at            DATETIME(6)  NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
+    PRIMARY KEY (snapshot_hour, account_id, owner_space, resource_type),
+    INDEX idx_bss_acct_hour (account_id, snapshot_hour DESC)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_bin;
+
+CREATE TABLE IF NOT EXISTS billing_plans (
+    plan_id               VARCHAR(64)  NOT NULL PRIMARY KEY,
+    name                  VARCHAR(128) NOT NULL,
+    billing_mode          VARCHAR(24)  NOT NULL DEFAULT 'managed',
+    monthly_milli_credits BIGINT       NOT NULL DEFAULT 0,
+    rate_card_id          VARCHAR(64)  NOT NULL DEFAULT 'default',
+    quota_policy          JSON         NOT NULL DEFAULT (JSON_OBJECT()),
+    is_active             BOOLEAN      NOT NULL DEFAULT TRUE,
+    created_at            DATETIME(6)  NOT NULL DEFAULT CURRENT_TIMESTAMP(6)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_bin;
+
+CREATE TABLE IF NOT EXISTS billing_account_subscriptions (
+    account_id            VARCHAR(128) NOT NULL PRIMARY KEY,
+    plan_id               VARCHAR(64)  NOT NULL,
+    billing_mode          VARCHAR(24)  NOT NULL DEFAULT 'managed',
+    status                VARCHAR(24)  NOT NULL DEFAULT 'active',
+    milli_credit_balance  BIGINT       NOT NULL DEFAULT 0,
+    alert_threshold_pct   INT          NOT NULL DEFAULT 80,
+    quota_overrides       JSON         NOT NULL DEFAULT (JSON_OBJECT()),
+    webhook_url           VARCHAR(512) NOT NULL DEFAULT '',
+    updated_at            DATETIME(6)  NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
+    INDEX idx_bas_plan_id (plan_id),
+    CONSTRAINT fk_bas_plan_id
+        FOREIGN KEY (plan_id) REFERENCES billing_plans(plan_id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_bin;
+
+CREATE TABLE IF NOT EXISTS billing_credit_ledger (
+    ledger_id           VARCHAR(36)  NOT NULL PRIMARY KEY,
+    account_id          VARCHAR(128) NOT NULL,
+    idempotency_key     VARCHAR(256) NOT NULL,
+    entry_type          VARCHAR(24)  NOT NULL,
+    delta_milli_credits BIGINT       NOT NULL,
+    balance_after       BIGINT       NOT NULL,
+    ref_type            VARCHAR(32)  NOT NULL DEFAULT '',
+    ref_id              VARCHAR(128) NOT NULL DEFAULT '',
+    note                LONGTEXT     NOT NULL DEFAULT (''),
+    created_at          DATETIME(6)  NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
+    UNIQUE KEY uq_bcl_acct_idem (account_id, idempotency_key),
+    INDEX idx_bcl_acct_time (account_id, created_at DESC)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_bin;

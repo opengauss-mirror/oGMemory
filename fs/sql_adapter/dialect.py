@@ -315,6 +315,33 @@ class SQLDialect(ABC):
     @abstractmethod
     def delete_stale_edge_projection_jobs(self, cursor: Any, account_id: str) -> int: ...
 
+    def _unsupported_billing_hook(self, method_name: str) -> Any:
+        raise NotImplementedError(f"{self.name} dialect does not support {method_name}")
+
+    def insert_billing_credit_event(self, cursor: Any, values: tuple[Any, ...]) -> bool:
+        return self._unsupported_billing_hook("insert_billing_credit_event")
+
+    def insert_billing_internal_cost_event(self, cursor: Any, values: tuple[Any, ...]) -> bool:
+        return self._unsupported_billing_hook("insert_billing_internal_cost_event")
+
+    def upsert_billing_usage_rollup(self, cursor: Any, values: tuple[Any, ...]) -> None:
+        self._unsupported_billing_hook("upsert_billing_usage_rollup")
+
+    def upsert_billing_storage_snapshot(self, cursor: Any, values: tuple[Any, ...]) -> None:
+        self._unsupported_billing_hook("upsert_billing_storage_snapshot")
+
+    def upsert_billing_rate_card(self, cursor: Any, values: tuple[Any, ...]) -> None:
+        self._unsupported_billing_hook("upsert_billing_rate_card")
+
+    def upsert_billing_plan(self, cursor: Any, values: tuple[Any, ...]) -> None:
+        self._unsupported_billing_hook("upsert_billing_plan")
+
+    def upsert_billing_subscription(self, cursor: Any, values: tuple[Any, ...]) -> None:
+        self._unsupported_billing_hook("upsert_billing_subscription")
+
+    def insert_billing_ledger_entry(self, cursor: Any, values: tuple[Any, ...]) -> bool:
+        return self._unsupported_billing_hook("insert_billing_ledger_entry")
+
 
 # ---------------------------------------------------------------------------
 # Abstract Factory & Registry for SQL dialects
