@@ -16,7 +16,8 @@ from commit.outbox_scope import current_outbox_events, restore_outbox_events
 from commit.write_receipts import operation_digest
 from core.models import CandidateMemory, ContextNode
 from core.model_stage import stage_digest
-from core.write_contract import OUTCOMES_KEY, store_outcome, merge_source_outcome
+from core.write_contract import OUTCOMES_KEY, merge_source_outcome, store_outcome
+from extraction.incremental_edit import INCREMENTAL_REPLAY_KEY
 from service.extraction_receipts import compact_plans
 
 EXTENSION_KEY = "memory_extraction_recovery"
@@ -48,6 +49,11 @@ def frozen_extraction_config(batch):
 
 def checkpoint_extraction_config(checkpoint):
     return frozen_extraction_config(checkpoint.journal.batch)
+
+
+def _replay_digest(candidate):
+    steps = (candidate.metadata or {}).get(INCREMENTAL_REPLAY_KEY)
+    return stage_digest(steps) if steps is not None else None
 
 
 class ExtractionBatchJournal:
@@ -511,6 +517,11 @@ class CandidateCheckpoint:
             return None
         try:
             candidates = [CandidateMemory(**value) for value in record["candidates"]]
+            replay_digests = record.get("replay_digests")
+            if "replay_digests" in record and (
+                not isinstance(replay_digests, list) or len(replay_digests) != len(candidates)
+            ):
+                raise ValueError("accepted replay checksums are invalid")
             for index, candidate in enumerate(candidates):
                 revision = record.get("revisions", {}).get(str(index), 0)
                 suffix = f":revision:{revision}" if revision else ""
@@ -526,12 +537,19 @@ class CandidateCheckpoint:
                     raise ValueError("operation identity changed")
                 if operation_digest(candidate, self.journal.ctx) != record["candidate_digests"][index]:
                     raise ValueError("accepted operation payload changed")
+                if replay_digests is None:
+                    if INCREMENTAL_REPLAY_KEY in (candidate.metadata or {}):
+                        metadata = dict(candidate.metadata)
+                        metadata.pop(INCREMENTAL_REPLAY_KEY)
+                        candidates[index] = replace(candidate, metadata=metadata)
+                elif _replay_digest(candidate) != replay_digests[index]:
+                    raise ValueError("accepted replay payload changed")
             return candidates, record["extracted"], record["filtered"]
-        except (KeyError, TypeError, ValueError) as exc:
+        except (IndexError, KeyError, TypeError, ValueError) as exc:
             raise RecoveryNeedsConfirmationError("accepted extraction checkpoint is invalid") from exc
 
     def accept(self, candidates, extracted, filtered, *, partial_parent=None,
-               node_failures=(), others_complete=False):
+               node_failures=(), deferred_items=(), others_complete=False):
         if self.record is not None:
             raise RecoveryNeedsConfirmationError("accepted extraction candidates cannot be replaced")
         batch = self.journal.batch
@@ -540,10 +558,13 @@ class CandidateCheckpoint:
                     for index, candidate in enumerate(candidates)]
         record = {"candidates": [asdict(candidate) for candidate in accepted],
                   "candidate_digests": [operation_digest(candidate, self.journal.ctx) for candidate in accepted],
+                  "replay_digests": [_replay_digest(candidate) for candidate in accepted],
                   "extracted": extracted, "filtered": filtered, "operations": {},
                   "operation_id_version": 2, "relation_tracking": True}
         if node_failures or partial_parent is not None:
             record["node_failures"] = deepcopy(node_failures)
+        if deferred_items:
+            record["deferred_items"] = deepcopy(deferred_items)
         if partial_parent is not None:
             record.update(partial_parent=partial_parent, others_complete=others_complete)
         self.journal.mutate(lambda value: value["slots"].update({self.slot: record}))
@@ -618,6 +639,8 @@ class CandidateCheckpoint:
             record.setdefault("operation_id_versions", {})[str(index)] = 2
             record["candidates"][index] = asdict(candidate)
             record["candidate_digests"][index] = operation_digest(candidate, self.journal.ctx)
+            if "replay_digests" in record:
+                record["replay_digests"][index] = _replay_digest(candidate)
             record["operations"].pop(str(index))
         self.journal.mutate(revise)
         return candidate
@@ -647,7 +670,7 @@ class CandidateCheckpoint:
         # full memory bodies and accumulated identity metadata in session state.
         saved = {"action": plan.action, "target_uri": plan.target_uri,
                  "merged_fields": {key: deepcopy(plan.merged_fields[key])
-                                   for key in ("status", "outbox_events", "projection_evidence_known")
+                                   for key in ("status", "outbox_events", "projection_evidence_known", "fast_failure")
                                    if key in plan.merged_fields}, "relation_edges": []}
         if plan.merged_fields.get("projection_evidence_known") is False:
             self.journal.mutate(lambda batch: batch.update(outbox_tracking_version=0))
