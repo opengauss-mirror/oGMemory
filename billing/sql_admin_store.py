@@ -29,6 +29,7 @@ from billing.models import (
 )
 from billing.rate_edit import RateCardEdit, RateCardEditConflictError
 from billing.store import VALID_COST_MARGIN_GROUP_BY, floor_day, floor_hour
+from fs.sql_adapter.tenant_fence import InactiveAccountError
 
 logger = logging.getLogger("ogmem.billing.sql_store")
 
@@ -600,13 +601,14 @@ class _SQLBillingAdminMixin:
         scan_hi_excl = (day_hi + timedelta(days=1)) if day_hi is not None else None
         bounded = start_dt is not None or end_dt is not None
 
-        replayed = 0
+        replayed = reconciled = 0
         dialect = self._pool.sql_dialect
         with self._connection(write=True) as conn:
             with conn.cursor() as cur:
                 accounts = [account_id] if account_id else self._known_accounts_on_cursor(cur)
                 for acct in sorted(set(accounts)):
-                    self._bind_tenant(cur, acct)
+                    if not self._bind_writable_account(cur, acct):
+                        continue
                     dialect.acquire_xact_lock(cur, _advisory_lock_key("billing_rollup_account", acct))
                     if not bounded:
                         cur.execute("DELETE FROM billing_usage_rollups WHERE account_id = %s", (acct,))
@@ -678,8 +680,9 @@ class _SQLBillingAdminMixin:
                                     acc[idx] += vals[idx]
                         replayed += 1
                     self._flush_rollup_deltas(cur, deltas)
+                    reconciled += 1
 
-        return {"ok": True, "accounts_reconciled": len(accounts), "events_replayed": replayed}
+        return {"ok": True, "accounts_reconciled": reconciled, "events_replayed": replayed}
 
     # ------------------------------------------------------------------
     # Phase 2 ready: plans, subscriptions, append-only credit ledger
@@ -741,6 +744,8 @@ class _SQLBillingAdminMixin:
         dialect = self._pool.sql_dialect
         with self._connection(write=True) as conn:
             with conn.cursor() as cur:
+                if not self._bind_writable_account(cur, subscription.account_id):
+                    raise InactiveAccountError("Tenant account is being deleted or deleted")
                 dialect.acquire_xact_lock(cur, _advisory_lock_key("billing_wallet", subscription.account_id))
                 subscription.validate_quota()
                 cur.execute(
@@ -870,7 +875,8 @@ class _SQLBillingAdminMixin:
         dialect = self._pool.sql_dialect
         with self._connection(write=True) as conn:
             with conn.cursor() as cur:
-                self._bind_tenant(cur, entry.account_id)
+                if not self._bind_writable_account(cur, entry.account_id):
+                    raise InactiveAccountError("Tenant account is being deleted or deleted")
                 dialect.acquire_xact_lock(cur, _advisory_lock_key("billing_wallet", entry.account_id))
                 delta = validate_milli_credits(entry.delta_milli_credits, field="delta_milli_credits")
                 cur.execute(

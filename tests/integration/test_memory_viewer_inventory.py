@@ -13,7 +13,7 @@ def test_sql_memory_inventory_counts_active_direct_children():
     dsn = os.environ.get("OGMEM_TEST_SQL_DSN")
     if not dsn:
         pytest.skip("OGMEM_TEST_SQL_DSN is required")
-    fs = SQLContextFS(connection_string=dsn)
+    fs = SQLContextFS(connection_string=dsn, dialect="auto")
     account = "inventory-" + uuid4().hex
     other = "inventory-" + uuid4().hex
     ctx = RequestContext(account, "alice", "", "test", "test", role=Role.ADMIN)

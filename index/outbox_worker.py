@@ -32,6 +32,7 @@ from core.errors import NodeNotFoundError, WriteRejectedBeforePersistenceError
 from core.interfaces import LLM, ContextFS, Embedder, VectorIndex
 from core.models import IndexRecord, OutboxEvent, RequestContext
 from core.projection_ownership import projection_owner
+from fs.sql_adapter.tenant_fence import AccountFenceBusyError, InactiveAccountError
 from index.index_record_builder import _extract_account_id
 from index.vector_projection import VectorProjection
 from providers.token_tracker import (
@@ -1247,6 +1248,9 @@ class OutboxWorker:
                 lock_stack.enter_context(
                     self._processing_lock(outbox_store, node_uri)
                 )
+            except (AccountFenceBusyError, InactiveAccountError):
+                stats["skipped"] += 1
+                continue
             except Exception as exc:
                 logger.error(
                     "Failed to acquire processing lock for event %s: %s",
@@ -1668,7 +1672,7 @@ class OutboxWorker:
                     acquired = event_stack.enter_context(
                         outbox_store.claim_processing_event(event, node_uri, worker_id)
                     )
-                except TimeoutError:
+                except (TimeoutError, AccountFenceBusyError, InactiveAccountError):
                     event_stack.close()
                     stats["skipped"] += 1
                     continue

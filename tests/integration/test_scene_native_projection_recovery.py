@@ -128,3 +128,137 @@ def test_scene_projection_reuses_outer_account_fence_under_concurrent_freeze(sce
         assert freeze_errors == []
     finally:
         native.close()
+
+
+@pytest.mark.parametrize("restarted", [False, True], ids=["initialized", "restarted"])
+def test_tenant_purge_cleans_separate_schema_scene_lexical_index(scene_sql, restarted):
+    from uuid import uuid4
+    from psycopg2 import sql as psql
+    from psycopg2.extensions import make_dsn
+    from core.lexical import LexicalRecord
+    from core.models import RequestContext, Role
+    from core.tenant_scope import DBTenantScope, tenant_scope
+    from providers.embedder.mock_embedder import MockEmbedder
+    from providers.llm.mock_llm import MockLLM
+    from providers.unified_config import OgMemConfig
+    from server.memory_service import MemoryService
+
+    pool, _, _, _, _, _ = scene_sql
+    if pool.dialect != "opengauss":
+        pytest.skip("native BM25 acceptance runs on openGauss")
+
+    lex_schema = "scene_lex_sep_" + uuid4().hex[:12]
+    control = psycopg2.connect(pool.connection_string)
+    control.autocommit = True
+    try:
+        with control.cursor() as cur:
+            cur.execute(psql.SQL("CREATE SCHEMA {}").format(psql.Identifier(lex_schema)))
+        lex_dsn = make_dsn(pool.connection_string, options=f"-c search_path={lex_schema},public")
+
+        def make_cfg():
+            return OgMemConfig(
+                provider="mock",
+                storage_backend="sql",
+                sql_dialect="opengauss",
+                sql_connection_string=pool.connection_string,
+                role_control_enabled=True,
+                root_api_key="root-secret",
+                tenancy_enforce_db_isolation=False,
+                vector_db_type="memory",
+                opengauss_dimension=3,
+                retrieval_hybrid_enabled=True,
+                retrieval_lexical_provider="opengauss_native",
+                retrieval_lexical_options={"connection_string": lex_dsn},
+                scene_enabled=True,
+                scene_generation_enabled=False,
+                scene_retrieval_enabled=True,
+            )
+
+        purge_acct = "scene-purge-" + uuid4().hex[:8]
+        keep_acct = "scene-keep-" + uuid4().hex[:8]
+
+        services = []
+
+        def new_service():
+            svc = MemoryService(make_cfg())
+            svc._embedder = MockEmbedder(dimension=3)
+            svc._llm = MockLLM()
+            services.append(svc)
+            return svc
+
+        try:
+            svc = new_service()
+            for acct in (keep_acct, purge_acct):
+                svc.get_key_manager().create_account(acct, "alice")
+                acct_ctx = RequestContext(acct, "alice", "", "sess", "trace")
+                with tenant_scope(DBTenantScope.from_context(acct_ctx)):
+                    memory = _write(svc._get_context_fs(), acct_ctx, "purge")
+                    svc._get_shared_projection_index()
+                    svc._lexical_index.upsert_many([
+                        LexicalRecord(f"{acct}-m1", memory.uri, 2, "Main memory", acct, "user:alice", {"context_type": "MEMORY"})
+                    ])
+                    svc._ensure_scene_runtime()
+                    repo = svc._scene_source.repository
+                    initial = repo.load_snapshot(acct, "user:alice")
+                    updated = replace(initial, revision=1, scenes=(_scene("release", memory),))
+                    assert repo.compare_and_swap(initial, updated)
+                    svc._scene_source.candidate_index.publish(updated)
+                    native = svc._scene_source.candidate_index._index.index
+                    rebuild_id = native.begin_rebuild()
+                    staged = LexicalRecord(
+                        f"{acct}/user:alice/release", f"{acct}/user:alice/release", 0,
+                        "Staged scene summary", acct, "user:alice",
+                        {"scene_id": "release", "scene_version": 1, "context_type": "SCENE"},
+                    )
+                    native._stage_rebuild_batch(rebuild_id, [native._prepare_record(staged)])
+
+            target_svc = svc
+            if restarted:
+                svc.shutdown(join_timeout=5)
+                services.remove(svc)
+                target_svc = new_service()
+                assert target_svc._scene_source is None
+                assert target_svc._scene_manager is None
+
+            purge = target_svc.get_tenant_purge_service()
+            purge.close()
+            root_ctx = RequestContext(purge_acct, "root", "", "http", str(uuid4()), role=Role.ROOT)
+            purge.request(root_ctx, purge_acct)
+            assert purge.run_once(purge_acct) is True
+            status = purge.status(root_ctx, purge_acct)
+            assert status["status"] == "completed", status
+            assert status["receipt"]["indexes"]["result"]["lexical"] == 1
+            assert status["receipt"]["indexes"]["result"]["scene_lexical"] == 1
+            if restarted:
+                assert target_svc._scene_manager is None
+        finally:
+            for item in services:
+                item.shutdown(join_timeout=5)
+
+        with psycopg2.connect(lex_dsn) as check_conn, check_conn.cursor() as cur:
+            for table in (
+                "lexical_index_opengauss_native_docs",
+                "scene_lexical_v1_docs",
+                "scene_lexical_v1_rebuild_docs",
+                "scene_lexical_v1_scope_epochs",
+                "scene_lexical_v1_scope_tombstones",
+                "scene_lexical_v1_tombstones",
+            ):
+                cur.execute(f"SELECT COUNT(*) FROM {table} WHERE account_id=%s", (purge_acct,))
+                assert cur.fetchone()[0] == 0, f"leaked rows in {table}"
+            for table in (
+                "lexical_index_opengauss_native_docs",
+                "scene_lexical_v1_docs",
+                "scene_lexical_v1_rebuild_docs",
+                "scene_lexical_v1_scope_epochs",
+            ):
+                cur.execute(f"SELECT COUNT(*) FROM {table} WHERE account_id=%s", (keep_acct,))
+                assert cur.fetchone()[0] == 1, f"keep account affected in {table}"
+            cur.execute("SELECT COUNT(*) FROM scene_lexical_v1_rebuilds")
+            assert cur.fetchone()[0] == 1
+            cur.execute("SELECT record_count FROM scene_lexical_v1_metadata WHERE singleton=1")
+            assert cur.fetchone()[0] == 1
+    finally:
+        with control.cursor() as cur:
+            cur.execute(psql.SQL("DROP SCHEMA IF EXISTS {} CASCADE").format(psql.Identifier(lex_schema)))
+        control.close()

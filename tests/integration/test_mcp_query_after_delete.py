@@ -29,7 +29,7 @@ from tests.unit.retrieval.test_agent_units import SameEmbedding
 @pytest.mark.parametrize("deleted_rank", [0, 4])
 def test_first_query_after_delete_excludes_stale_index_hit(category, deleted_rank):
     dsn = _required_sql_dsn()
-    pool = SharedConnectionPool(connection_string=dsn, pool_size=2)
+    pool = SharedConnectionPool(connection_string=dsn, pool_size=2, dialect="auto")
     fs = SQLContextFS(pool=pool)
     outbox = SQLOutboxStore(pool=pool, fs=fs)
     account = "query-after-delete-" + uuid4().hex[:12]
@@ -40,7 +40,7 @@ def test_first_query_after_delete_excludes_stale_index_hit(category, deleted_ran
     reader = ContextReader(fs, storage_backend="sql")
     pipeline = RetrievalPipeline(QueryPlanner(cfg), SeedRetriever(index, SameEmbedding(), cfg),
                                  None, ResultRanker(cfg), cfg, context_reader=reader)
-    service = MemoryService(config=OgMemConfig(storage_backend="sql", sql_connection_string=dsn,
+    service = MemoryService(config=OgMemConfig(storage_backend="sql", sql_connection_string=dsn, sql_dialect="auto",
                                               index_workers=0, provider="mock"))
     service._get_context_fs = lambda: fs
     service._get_outbox_store = lambda _fs: outbox

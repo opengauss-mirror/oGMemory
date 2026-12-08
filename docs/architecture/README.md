@@ -16,6 +16,7 @@ This directory houses oGMemory's unified architecture overview and subsystem det
 | [Memory Write Pipeline & Async Indexing](memory-pipeline.md) | Entity/preference card validation, two-stage topic processing, write receipts, Outbox indexing, and `DirectorySummarizer` (ZH) |
 | [Dreaming Consolidation & Recall Snapshot Reuse](dreaming.md) | Evidence confidence/value scoring, semantic merge, temporal supersession, lifecycle aging, and `ContextReader` snapshot reuse (ZH) |
 | [Storage, CacheRuntime & Offline Migration](storage-and-cache.md) | `ContextFS`, AGFS Directory Spec v1 (4-step atomic write order & `RepairJob`), `cache_runtime`/CacheFS, and migration coordination/recovery (ZH) |
+| [Database Tenant Isolation](tenant-isolation.md) | Database roles, row-level security, tenant-scoped indexes, background jobs, and account lifecycle (ZH) |
 | [Retrieval, Context Assembly & Skill Sedimentation](context-and-skills.md) | L0/L1/L2 + BM25 hybrid retrieval, 8-slot budgeting, two-phase compaction, Tool-Result Externalization v2, and Skill/Agent Memory (ZH) |
 | [Relation Graphs & Scene Runtime](graph-and-scene.md) | SQL `SemanticContextGraph`, heterogeneous `MemoryGraph` + incremental PageRank, and `Scene Runtime` lease clustering & CAS (ZH) |
 | [Code Understanding & Knowledge Base Resources](knowledge-and-code.md) | Allowlisted workspace sync, 4-way fused code retrieval (`full`/`candidate_local`), exact editing, and `DocumentBackend`/RAGFlow CAS replacement (ZH) |
