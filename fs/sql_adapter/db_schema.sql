@@ -828,6 +828,31 @@ CREATE TABLE IF NOT EXISTS billing_rate_cards (
     PRIMARY KEY (rate_card_id, version, card_kind, meter_key, match_provider, match_model)
 );
 
+CREATE TABLE IF NOT EXISTS billing_rate_catalog (
+    catalog_id SMALLINT PRIMARY KEY CHECK (catalog_id = 1),
+    revision BIGINT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS billing_pending_rate_cards (
+    batch_id BIGSERIAL,
+    preserve_version BOOLEAN NOT NULL,
+    LIKE billing_rate_cards INCLUDING CONSTRAINTS,
+    PRIMARY KEY (batch_id, rate_card_id, version, card_kind, meter_key, match_provider, match_model)
+);
+
+CREATE TABLE IF NOT EXISTS billing_expired_rate_card_batches (
+    batch_id BIGINT PRIMARY KEY,
+    version INTEGER NOT NULL,
+    expired_rule_count INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS billing_rate_card_versions (
+    rate_card_id VARCHAR(64) NOT NULL,
+    card_kind VARCHAR(16) NOT NULL,
+    version INTEGER NOT NULL,
+    PRIMARY KEY (rate_card_id, card_kind)
+);
+
 -- 2. Customer credit usage events (public ledger — zero model/token/cost leakage)
 CREATE TABLE IF NOT EXISTS billing_credit_events (
     event_id          VARCHAR(36)  PRIMARY KEY,
@@ -955,6 +980,66 @@ CREATE TABLE IF NOT EXISTS billing_account_subscriptions (
     webhook_url           VARCHAR(512) NOT NULL DEFAULT '',
     updated_at            TIMESTAMPTZ  NOT NULL DEFAULT NOW()
 );
+
+CREATE TABLE IF NOT EXISTS billing_plan_pricing_history (
+    plan_id        VARCHAR(64) NOT NULL,
+    effective_from TIMESTAMPTZ,
+    revision_id    BIGSERIAL PRIMARY KEY,
+    rate_card_id   VARCHAR(64) NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_bpph_plan_time
+    ON billing_plan_pricing_history (plan_id, effective_from, revision_id);
+CREATE INDEX IF NOT EXISTS idx_bpph_pending
+    ON billing_plan_pricing_history (revision_id) WHERE effective_from IS NULL;
+CREATE TABLE IF NOT EXISTS billing_subscription_pricing_history (
+    account_id     VARCHAR(128) NOT NULL,
+    effective_from TIMESTAMPTZ,
+    revision_id    BIGSERIAL PRIMARY KEY,
+    plan_id        VARCHAR(64) NOT NULL,
+    billing_mode   VARCHAR(24) NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_bsph_account_time
+    ON billing_subscription_pricing_history (account_id, effective_from, revision_id);
+CREATE INDEX IF NOT EXISTS idx_bsph_pending
+    ON billing_subscription_pricing_history (revision_id) WHERE effective_from IS NULL;
+
+CREATE OR REPLACE FUNCTION ogmem_record_plan_pricing()
+RETURNS TRIGGER LANGUAGE plpgsql AS $$
+BEGIN
+    IF TG_OP = 'UPDATE' THEN
+        IF OLD.rate_card_id = NEW.rate_card_id THEN
+            RETURN NEW;
+        END IF;
+        INSERT INTO billing_plan_pricing_history (plan_id, effective_from, rate_card_id)
+        SELECT OLD.plan_id, '-infinity'::timestamptz, OLD.rate_card_id
+        WHERE NOT EXISTS (SELECT 1 FROM billing_plan_pricing_history WHERE plan_id = OLD.plan_id);
+    END IF;
+    INSERT INTO billing_plan_pricing_history (plan_id, rate_card_id)
+    VALUES (NEW.plan_id, NEW.rate_card_id);
+    RETURN NEW;
+END $$;
+DROP TRIGGER IF EXISTS trg_record_plan_pricing ON billing_plans;
+CREATE TRIGGER trg_record_plan_pricing AFTER INSERT OR UPDATE OF rate_card_id ON billing_plans
+    FOR EACH ROW EXECUTE PROCEDURE ogmem_record_plan_pricing();
+
+CREATE OR REPLACE FUNCTION ogmem_record_subscription_pricing()
+RETURNS TRIGGER LANGUAGE plpgsql AS $$
+BEGIN
+    IF TG_OP = 'UPDATE' THEN
+        IF OLD.plan_id = NEW.plan_id AND OLD.billing_mode = NEW.billing_mode THEN
+            RETURN NEW;
+        END IF;
+        INSERT INTO billing_subscription_pricing_history (account_id, effective_from, plan_id, billing_mode)
+        SELECT OLD.account_id, '-infinity'::timestamptz, OLD.plan_id, OLD.billing_mode
+        WHERE NOT EXISTS (SELECT 1 FROM billing_subscription_pricing_history WHERE account_id = OLD.account_id);
+    END IF;
+    INSERT INTO billing_subscription_pricing_history (account_id, plan_id, billing_mode)
+    VALUES (NEW.account_id, NEW.plan_id, NEW.billing_mode);
+    RETURN NEW;
+END $$;
+DROP TRIGGER IF EXISTS trg_record_subscription_pricing ON billing_account_subscriptions;
+CREATE TRIGGER trg_record_subscription_pricing AFTER INSERT OR UPDATE OF plan_id, billing_mode
+    ON billing_account_subscriptions FOR EACH ROW EXECUTE PROCEDURE ogmem_record_subscription_pricing();
 
 -- 8. Immutable append-only credit balance ledger (Phase 2 ready)
 CREATE TABLE IF NOT EXISTS billing_credit_ledger (

@@ -8,6 +8,7 @@ import json
 import logging
 from collections import defaultdict
 from datetime import datetime, timedelta
+from itertools import groupby
 from typing import Any
 
 from billing.models import (
@@ -15,6 +16,7 @@ from billing.models import (
     AccountSubscription,
     BillingPlan,
     CreditLedgerEntry,
+    RateCardPublicationExpiredError,
     RateCardRule,
     StorageSnapshot,
     TokenKind,
@@ -33,6 +35,15 @@ logger = logging.getLogger("ogmem.billing.sql_store")
 def _advisory_lock_key(namespace: str, *parts: str) -> int:
     payload = ":".join((namespace, *parts))
     return int.from_bytes(hashlib.blake2b(payload.encode("utf-8"), digest_size=8).digest(), "big", signed=True)
+
+
+_PRICING_PUBLICATION_LOCK = _advisory_lock_key("billing_pricing_publication")
+_RATE_CATALOG_PUBLICATION_LOCK = _advisory_lock_key("billing_rate_catalog", "revision")
+_RATE_CARD_STAGING_LOCK = _advisory_lock_key("billing_rate_catalog", "stage")
+_RATE_CARD_COLUMNS = (
+    "rate_card_id, version, card_kind, meter_key, match_provider, match_model, "
+    "base_milli_credits, unit_step, step_milli_credits, internal_cost_micros, currency, effective_from, effective_to"
+)
 
 
 def _encode_ledger_cursor(created_at: datetime, ledger_id: str) -> str:
@@ -315,6 +326,7 @@ class _SQLBillingAdminMixin:
         card_kind: str | None = None,
         active_only: bool = False,
     ) -> list[RateCardRule]:
+        self.get_rate_catalog_revision()
         clauses, params = ["1=1"], []
         if rate_card_id:
             clauses.append("rate_card_id = %s")
@@ -323,12 +335,12 @@ class _SQLBillingAdminMixin:
             clauses.append("card_kind = %s")
             params.append(card_kind)
         if active_only:
-            now = utc_now()
-            clauses.append("effective_from <= %s AND (effective_to IS NULL OR effective_to > %s)")
-            params.extend([now, now])
+            clauses.append("effective_from <= statement_timestamp() AND (effective_to IS NULL OR effective_to > statement_timestamp())")
 
         with self._connection(write=False) as conn:
             with conn.cursor() as cur:
+                if active_only:
+                    self._pool.sql_dialect.acquire_shared_xact_lock(cur, _RATE_CATALOG_PUBLICATION_LOCK)
                 cur.execute(
                     "SELECT rate_card_id, version, card_kind, meter_key, match_provider, match_model, "
                     "base_milli_credits, unit_step, step_milli_credits, internal_cost_micros, "
@@ -363,6 +375,8 @@ class _SQLBillingAdminMixin:
         return rules
 
     def publish_rate_cards(self, rules: list[RateCardRule], *, preserve_version: bool = False) -> int:
+        from psycopg2 import DataError, IntegrityError
+
         if not rules:
             raise ValueError("at least one rate card rule is required")
         now = utc_now()
@@ -377,8 +391,7 @@ class _SQLBillingAdminMixin:
         )
         with self._connection(write=True) as conn:
             with conn.cursor() as cur:
-                for rc_id, ckind in target_pairs:
-                    dialect.acquire_xact_lock(cur, _advisory_lock_key("billing_rate_card", rc_id, ckind))
+                dialect.acquire_xact_lock(cur, _RATE_CARD_STAGING_LOCK)
 
                 if preserve_version:
                     target_version = max(r.version for r in ordered_rules)
@@ -386,16 +399,23 @@ class _SQLBillingAdminMixin:
                     current_max = 0
                     for rc_id, ckind in target_pairs:
                         cur.execute(
-                            "SELECT COALESCE(MAX(version), 0) FROM billing_rate_cards "
-                            "WHERE rate_card_id = %s AND card_kind = %s",
-                            (rc_id, ckind),
+                            """
+                            SELECT GREATEST(
+                                COALESCE((SELECT MAX(version) FROM billing_rate_cards
+                                          WHERE rate_card_id = %s AND card_kind = %s), 0),
+                                COALESCE((SELECT version FROM billing_rate_card_versions
+                                          WHERE rate_card_id = %s AND card_kind = %s), 0)
+                            )
+                            """,
+                            (rc_id, ckind, rc_id, ckind),
                         )
                         row = cur.fetchone()
                         current_max = max(current_max, int(row[0] or 0) if row else 0)
                     target_version = current_max + 1
 
-                prepared: list[tuple[RateCardRule, int, datetime, datetime | None]] = []
+                prepared: list[tuple] = []
                 seen_pks: set[tuple[str, int, str, str, str, str]] = set()
+                versions: dict[tuple[str, str], int] = {}
                 for rule in ordered_rules:
                     ver = int(rule.version) if preserve_version else target_version
                     eff_from = ensure_utc(rule.effective_from) if preserve_version else max(now, ensure_utc(rule.effective_from))
@@ -406,30 +426,99 @@ class _SQLBillingAdminMixin:
                     if pk in seen_pks:
                         raise ValueError(f"duplicate rate card rule in publish batch: {pk}")
                     seen_pks.add(pk)
-                    prepared.append((rule, ver, eff_from, eff_to))
-
-                for rule, ver, eff_from, eff_to in prepared:
-                    if not preserve_version and eff_to is None:
+                    pair = (rule.rate_card_id, rule.card_kind)
+                    versions[pair] = max(versions.get(pair, 0), ver)
+                    prepared.append((
+                        *pk, rule.base_milli_credits, rule.unit_step, rule.step_milli_credits,
+                        rule.internal_cost_micros, rule.currency, eff_from, eff_to,
+                    ))
+                cur.execute("SELECT nextval(pg_get_serial_sequence('billing_pending_rate_cards', 'batch_id'))")
+                batch_id = cur.fetchone()[0]
+                for rule in prepared:
+                    try:
                         cur.execute(
-                            "UPDATE billing_rate_cards SET effective_to = %s "
-                            "WHERE rate_card_id = %s AND card_kind = %s AND meter_key = %s "
-                            "AND match_provider = %s AND match_model = %s "
-                            "AND effective_from <= %s AND (effective_to IS NULL OR effective_to > %s)",
-                            (
-                                eff_from, rule.rate_card_id, rule.card_kind, rule.meter_key,
-                                rule.match_provider, rule.match_model, eff_from, eff_from,
-                            ),
+                            f"INSERT INTO billing_pending_rate_cards (batch_id, preserve_version, {_RATE_CARD_COLUMNS}) "
+                            "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s) "
+                            "RETURNING rate_card_id, card_kind, meter_key, match_provider, match_model, currency",
+                            (batch_id, preserve_version, *rule),
                         )
-                    dialect.upsert_billing_rate_card(
-                        cur,
-                        (
-                            rule.rate_card_id, ver, rule.card_kind, rule.meter_key,
-                            rule.match_provider, rule.match_model, int(rule.base_milli_credits),
-                            max(1, int(rule.unit_step)), int(rule.step_milli_credits),
-                            int(rule.internal_cost_micros), rule.currency, eff_from, eff_to,
-                        ),
+                    except (DataError, IntegrityError) as exc:
+                        raise ValueError("rate card rule exceeds the billing database field constraints") from exc
+                    if cur.fetchone() != (rule[0], *rule[2:6], rule[10]):
+                        raise ValueError("rate card identifiers must fit the billing database field widths")
+                for (card_id, kind), version in versions.items():
+                    cur.execute(
+                        "UPDATE billing_rate_card_versions SET version = GREATEST(version, %s) "
+                        "WHERE rate_card_id = %s AND card_kind = %s",
+                        (version, card_id, kind),
                     )
+                    if cur.rowcount == 0:
+                        cur.execute(
+                            "INSERT INTO billing_rate_card_versions (rate_card_id, card_kind, version) VALUES (%s, %s, %s)",
+                            (card_id, kind, version),
+                        )
+        self._activate_pending_rate_cards(batch_id)
         return target_version
+
+    def _activate_pending_rate_cards(self, requested_batch: int | None = None) -> int:
+        dialect = self._pool.sql_dialect
+        expired = None
+        with self._connection(write=True) as conn, conn.cursor() as cur:
+            dialect.acquire_xact_lock(cur, _RATE_CATALOG_PUBLICATION_LOCK)
+            cur.execute(f"DELETE FROM billing_pending_rate_cards RETURNING batch_id, preserve_version, {_RATE_CARD_COLUMNS}")
+            pending = sorted(cur.fetchall(), key=lambda row: row[0])
+            if pending:
+                for batch_id, group in groupby(pending, key=lambda row: row[0]):
+                    rules = list(group)
+                    preserve_version = rules[0][1]
+                    cur.execute("SELECT clock_timestamp()")
+                    now = ensure_utc(cur.fetchone()[0])
+                    expired_rules = sum(row[-1] is not None and row[-1] <= now for row in rules)
+                    if expired_rules and not preserve_version:
+                        cur.execute(
+                            "INSERT INTO billing_expired_rate_card_batches VALUES (%s, %s, %s)",
+                            (batch_id, rules[0][3], expired_rules),
+                        )
+                        continue
+                    for _, _, *rule in rules:
+                        start, end = rule[-2:]
+                        start = start if preserve_version else max(start, now)
+                        card_id, _, kind, meter, provider, model = rule[:6]
+                        if not preserve_version and end is None:
+                            cur.execute(
+                                "UPDATE billing_rate_cards SET effective_to = %s "
+                                "WHERE rate_card_id = %s AND card_kind = %s AND meter_key = %s "
+                                "AND match_provider = %s AND match_model = %s "
+                                "AND effective_from < %s AND (effective_to IS NULL OR effective_to > %s)",
+                                (start, card_id, kind, meter, provider, model, start, start),
+                            )
+                        dialect.upsert_billing_rate_card(cur, (*rule[:-2], start, end))
+                cur.execute("UPDATE billing_rate_catalog SET revision = revision + 1 WHERE catalog_id = 1 RETURNING revision")
+                if (row := cur.fetchone()) is None:
+                    cur.execute("INSERT INTO billing_rate_catalog (catalog_id, revision) VALUES (1, 1)")
+                    row = (1,)
+            else:
+                cur.execute("SELECT revision FROM billing_rate_catalog WHERE catalog_id = 1")
+                row = cur.fetchone()
+            if requested_batch is not None:
+                cur.execute(
+                    "SELECT version, expired_rule_count FROM billing_expired_rate_card_batches WHERE batch_id = %s",
+                    (requested_batch,),
+                )
+                expired = cur.fetchone()
+        if expired:
+            raise RateCardPublicationExpiredError(*expired)
+        return int(row[0]) if row else 0
+
+    def get_rate_catalog_revision(self) -> int:
+        with self._connection(write=False) as conn, conn.cursor() as cur:
+            self._pool.sql_dialect.acquire_shared_xact_lock(cur, _RATE_CATALOG_PUBLICATION_LOCK)
+            cur.execute(
+                "SELECT COALESCE((SELECT revision FROM billing_rate_catalog WHERE catalog_id = 1), 0), "
+                "EXISTS (SELECT 1 FROM billing_pending_rate_cards)"
+            )
+            row = cur.fetchone()
+        return self._activate_pending_rate_cards() if row[1] else int(row[0])
 
     # ------------------------------------------------------------------
     # Reconciliation
@@ -562,6 +651,7 @@ class _SQLBillingAdminMixin:
                         ensure_utc(plan.created_at),
                     ),
                 )
+        self._activate_committed_pricing()
         return plan
 
     def get_plan(self, plan_id: str) -> BillingPlan | None:
@@ -620,6 +710,7 @@ class _SQLBillingAdminMixin:
                     (subscription.account_id,),
                 )
                 row = cur.fetchone()
+        self._activate_committed_pricing()
         return _sub_from_row(row) if row else subscription
 
     def get_subscription(self, account_id: str) -> AccountSubscription | None:
@@ -633,6 +724,85 @@ class _SQLBillingAdminMixin:
                 )
                 row = cur.fetchone()
         return _sub_from_row(row) if row else None
+
+    def _activate_committed_pricing(self) -> None:
+        from psycopg2.errors import UndefinedTable
+
+        try:
+            with self._connection(write=True) as conn, conn.cursor() as cur:
+                self._publish_pricing_on_cursor(cur)
+        except UndefinedTable:
+            return
+
+    def _publish_pricing_on_cursor(self, cur: Any) -> None:
+        self._pool.sql_dialect.acquire_xact_lock(cur, _PRICING_PUBLICATION_LOCK)
+        cur.execute(
+            """
+            WITH activation AS (SELECT clock_timestamp() AS published_at),
+            activated_plans AS (
+                UPDATE billing_plan_pricing_history p SET effective_from = activation.published_at
+                FROM activation WHERE p.effective_from IS NULL RETURNING p.revision_id
+            )
+            UPDATE billing_subscription_pricing_history s SET effective_from = activation.published_at
+            FROM activation WHERE s.effective_from IS NULL
+            """
+        )
+
+    @staticmethod
+    def _select_account_pricing_at(cur: Any, account_id: str, when: datetime) -> Any:
+        cur.execute(
+            """
+            WITH active_subscription AS (
+                SELECT plan_id, billing_mode FROM (
+                    SELECT plan_id, billing_mode FROM billing_subscription_pricing_history
+                    WHERE account_id = %s AND effective_from <= %s
+                    ORDER BY effective_from DESC, revision_id DESC LIMIT 1
+                ) historical
+                UNION ALL
+                SELECT live.plan_id, live.billing_mode FROM billing_account_subscriptions live
+                WHERE live.account_id = %s AND NOT EXISTS (
+                    SELECT 1 FROM billing_subscription_pricing_history WHERE account_id = live.account_id
+                )
+            )
+            SELECT active.billing_mode, COALESCE(
+                (SELECT rate_card_id FROM billing_plan_pricing_history
+                 WHERE plan_id = active.plan_id AND effective_from <= %s
+                 ORDER BY effective_from DESC, revision_id DESC LIMIT 1),
+                (SELECT live.rate_card_id FROM billing_plans live
+                 WHERE live.plan_id = active.plan_id AND NOT EXISTS (
+                     SELECT 1 FROM billing_plan_pricing_history WHERE plan_id = live.plan_id
+                 )),
+                'default'
+            ),
+            EXISTS (SELECT 1 FROM billing_plan_pricing_history WHERE effective_from IS NULL)
+                OR EXISTS (SELECT 1 FROM billing_subscription_pricing_history WHERE effective_from IS NULL)
+            FROM (SELECT 1) base LEFT JOIN active_subscription active ON TRUE
+            """,
+            (account_id, when, account_id, when),
+        )
+        return cur.fetchone()
+
+    def get_account_pricing_at(self, account_id: str, occurred_at: datetime) -> tuple[str, str] | None:
+        from psycopg2.errors import UndefinedTable
+
+        when = ensure_utc(occurred_at)
+        try:
+            with self._connection() as conn, conn.cursor() as cur:
+                self._pool.sql_dialect.acquire_shared_xact_lock(cur, _PRICING_PUBLICATION_LOCK)
+                row = self._select_account_pricing_at(cur, account_id, when)
+            if row[2]:
+                with self._connection(write=True) as conn, conn.cursor() as cur:
+                    self._publish_pricing_on_cursor(cur)
+                    row = self._select_account_pricing_at(cur, account_id, when)
+        except UndefinedTable:
+            with self._connection(write=False) as conn, conn.cursor() as cur:
+                cur.execute(
+                    "SELECT s.billing_mode, p.rate_card_id FROM billing_account_subscriptions s "
+                    "LEFT JOIN billing_plans p ON p.plan_id = s.plan_id WHERE s.account_id = %s",
+                    (account_id,),
+                )
+                row = cur.fetchone()
+        return (str(row[0] or "managed"), str(row[1] or "default")) if row and row[0] is not None else None
 
     def append_ledger_entry(self, entry: CreditLedgerEntry) -> tuple[CreditLedgerEntry, AccountSubscription]:
         dialect = self._pool.sql_dialect
@@ -648,7 +818,8 @@ class _SQLBillingAdminMixin:
                     (entry.account_id,),
                 )
                 row = cur.fetchone()
-                if row is None:
+                created_subscription = row is None
+                if created_subscription:
                     self._ensure_plan_exists_locked(cur, "free", "managed")
                     sub = AccountSubscription(account_id=entry.account_id, plan_id="free")
                     dialect.upsert_billing_subscription(
@@ -697,7 +868,9 @@ class _SQLBillingAdminMixin:
                     alert_threshold_pct=sub.alert_threshold_pct, quota_overrides=dict(sub.quota_overrides),
                     webhook_url=sub.webhook_url, updated_at=utc_now(),
                 )
-                return recorded, updated_sub
+        if created_subscription:
+            self._activate_committed_pricing()
+        return recorded, updated_sub
 
     def list_ledger_entries(
         self,

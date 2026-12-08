@@ -63,12 +63,19 @@ def test_storage_hourly_credits_internal_costs_and_hot_reload():
     class _StubStore:
         def __init__(self):
             self.rules: list[RateCardRule] = []
+            self.revision = 0
+            self.catalog_reads = 0
+
+        def get_rate_catalog_revision(self):
+            return self.revision
 
         def list_rate_cards(self, rate_card_id=None, *, card_kind=None, active_only=False):
+            self.catalog_reads += 1
             return list(self.rules)
 
         def publish_rate_cards(self, rules, *, preserve_version=False):
             self.rules = list(rules)
+            self.revision += 1
             return max((r.version for r in rules), default=1)
 
     store = _StubStore()
@@ -83,8 +90,11 @@ def test_storage_hourly_credits_internal_costs_and_hot_reload():
             effective_from=datetime(2026, 1, 1, tzinfo=UTC),
         )
     ])
-    c2.sync_from_store()
+    c2.sync_from_store(strict=True, if_changed=True)
     assert c2.calculate_operation_credits(MeterKey.OP_MEMORY_READ) == (250, 2)
+    reads = store.catalog_reads
+    c2.sync_from_store(strict=True, if_changed=True)
+    assert store.catalog_reads == reads
     # Incremental v2 publish preserves unchanged v1 rules (never zeroes OP_MEMORY_WRITE)
     assert c2.calculate_operation_credits(MeterKey.OP_MEMORY_WRITE, input_units=1000) == (5000, 1)
 
@@ -127,6 +137,9 @@ def test_effective_window_yaml_and_concurrent_sync_protection(tmp_path, monkeypa
     assert calc.calculate_operation_credits(MeterKey.OP_MEMORY_READ) == (300, 2)
     cur_time[0] = t2 + timedelta(minutes=1)
     assert calc.calculate_operation_credits(MeterKey.OP_MEMORY_READ) == (0, 1)
+    assert calc.calculate_operation_credits(MeterKey.OP_MEMORY_READ, occurred_at=t0) == (100, 1)
+    version, price = calc.operation_credit_pricer(MeterKey.OP_MEMORY_READ, occurred_at=t1)
+    assert (version, price(1)) == (2, 300)
 
     # Concurrent stale sync must never regress newer set_rules(v2)
     entered, release = threading.Event(), threading.Event()

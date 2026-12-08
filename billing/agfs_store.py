@@ -112,12 +112,40 @@ class AGFSBillingStore(_AGFSBillingQueryMixin):
                 finally:
                     del active[root]
 
+    @contextmanager
+    def _pricing_config_lock(self):
+        with self._config_lock:
+            if self._lease_fs is None or getattr(self._active_lease, "pricing_config", None) is not None:
+                yield
+                return
+            with self._lease_fs.pricing_config_lease() as lease:
+                self._active_lease.pricing_config = lease
+                try:
+                    yield
+                finally:
+                    del self._active_lease.pricing_config
+
+    @contextmanager
+    def _pricing_config_read_lock(self):
+        with self._config_lock:
+            if self._lease_fs is None or not self._lease_fs.pricing_config_locked():
+                yield
+                return
+            with self._pricing_config_lock():
+                yield
+
     def _stream_lease(self, path: str):
+        if path in (self._plans_path(), self._rate_cards_path()):
+            return getattr(self._active_lease, "pricing_config", None)
         for root, lease in getattr(self._active_lease, "accounts", {}).items():
             if path.startswith(root + "/"):
                 parts = path[len(root) + 1:].split("/")
-                if parts[0] in {"credit_events", "internal_cost_events", "storage_snapshots", "rollups", "trace_scopes", "_pending.json", "registered.json"} or (
-                    parts[0] == "idempotency" and parts[1] in {"credit", "cost", "trace"}
+                if parts[0] in {
+                    "credit_events", "internal_cost_events", "storage_snapshots", "rollups",
+                    "trace_scopes", "_pending.json", "registered.json", "subscription.json",
+                    "ledger", "_pending_ledger.json",
+                } or (
+                    parts[0] == "idempotency" and parts[1] in {"credit", "cost", "trace", "ledger", "ledger_id"}
                 ):
                     return lease
         return None
@@ -145,9 +173,15 @@ class AGFSBillingStore(_AGFSBillingQueryMixin):
                 if not isinstance(exc, FileExistsError) and "exist" not in str(exc).lower():
                     raise
 
-    def _read_exact_bytes(self, path: str) -> bytes | None:
+    def _read_exact_bytes(self, path: str, *, size: int | None = None) -> bytes | None:
         try:
-            data = self._client.read(path)
+            if size is None:
+                data = self._client.read(path)
+            else:
+                try:
+                    data = self._client.read(path, size=size)
+                except TypeError:
+                    data = self._client.read(path)[:size]
             return bytes(data) if isinstance(data, (bytes, bytearray)) else str(data).encode("utf-8")
         except Exception as exc:
             if self._is_missing(exc):

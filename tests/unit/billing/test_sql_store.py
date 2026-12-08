@@ -239,10 +239,13 @@ def test_sql_billing_store_admin_plans_wallet_locks_and_keyset_ledger():
     t1, t2 = now - timedelta(minutes=2), now - timedelta(minutes=1)
     responses = [
         {"rowcount": 1}, {"rowcount": 1},  # upsert_plan: lock + upsert
+        {"rowcount": 1}, {"rowcount": 0},
         {"rowcount": 1}, {"rows": []}, {"rowcount": 1}, {"rows": [(1,)]}, {"rowcount": 1}, {"rowcount": 1},
         {"rows": [("acct-sql", "pro", "managed", "active", 100_000, 0, {}, "", now)]},  # upsert_subscription (new, threshold=0)
+        {"rowcount": 1}, {"rowcount": 0},
         {"rowcount": 1}, {"rows": [(2_000,)]}, {"rowcount": 1}, {"rows": [(1,)]}, {"rowcount": 1}, {"rowcount": 1},
         {"rows": [("acct-sql", "pro", "managed", "active", 2_000, 0, {}, "https://hook.test", now)]},  # update preserves DB balance
+        {"rowcount": 1}, {"rowcount": 0},
         {"rowcount": 1}, {"rowcount": 1},  # append_ledger_entry: set_config + wallet lock
         {"rows": [("acct-sql", "pro", "managed", "active", 100_000, 0, {}, "", now)]},  # SELECT FOR UPDATE (threshold=0)
         {"rowcount": 0, "rows": []},  # duplicate idempotency_key
@@ -293,9 +296,15 @@ def test_sql_billing_store_rate_cards_cost_margin_and_bounded_reconcile():
     t_start = datetime(2026, 6, 15, 10, 30, 0, tzinfo=UTC)
     t_end = datetime(2026, 6, 15, 11, 30, 0, tzinfo=UTC)
     t_past = datetime(2026, 6, 1, 0, 0, 0, tzinfo=UTC)
+    pending_rule = (1, False, "default", 2, "credit_rule", MeterKey.OP_MEMORY_READ, "*", "*", 200, 1, 0, 0, "USD", t_past, None)
     responses = [
-        {"rowcount": 1}, {"rows": [(1,)]}, {"rowcount": 1}, {"rowcount": 1},  # publish_rate_cards: lock, max, close, upsert
+        {"rowcount": 1}, {"rows": [(1,)]}, {"rows": [(1,)]},
+        {"rows": [("default", "credit_rule", MeterKey.OP_MEMORY_READ, "*", "*", "USD")]}, {"rowcount": 1},
+        {"rowcount": 1}, {"rows": [pending_rule]}, {"rows": [(t_start,)]},
+        {"rowcount": 1}, {"rowcount": 1}, {"rows": [(2,)]},
+        {"rows": []}, {"rowcount": 1}, {"rows": [(2, False)]},
         {"rowcount": 1}, {"rows": [(2,)]},  # duplicate batch rejects before any UPDATE/INSERT
+        {"rowcount": 1}, {"rows": [(2, False)]}, {"rowcount": 1},
         {"rows": [
             ("default", 2, "credit_rule", MeterKey.OP_MEMORY_READ, "*", "*", 200, 1, 0, 0, "USD", t_past, None),
             ("default", 1, "credit_rule", MeterKey.OP_MEMORY_READ, "*", "*", 100, 1, 0, 0, "USD", t_past, None),
@@ -329,6 +338,7 @@ def test_sql_billing_store_rate_cards_cost_margin_and_bounded_reconcile():
         )
     ])
     assert ver == 2
+    assert store.get_rate_catalog_revision() == 2
     close_sql = next(sql for sql, _ in pool.log if sql.startswith("UPDATE billing_rate_cards"))
     assert "AND meter_key = %s" in close_sql and "AND match_provider = %s" in close_sql
 

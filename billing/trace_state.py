@@ -18,15 +18,27 @@ def trace_id_hash(event_id: str) -> str:
 
 def trace_scope_key(
     occurred_at: datetime, user_id: str, agent_id: str, session_id: str, billing_mode: str, stage: str,
+    *, rate_card_id: str = "default", rate_card_match: tuple[str, str] = ("*", "*"),
 ) -> str:
     fields = (iso_utc(floor_hour(occurred_at)), user_id, agent_id, session_id, billing_mode, stage)
+    if rate_card_id != "default":
+        fields += (rate_card_id,)
+    if rate_card_match != ("*", "*"):
+        fields += (rate_card_match,)
     encoded = json.dumps(fields, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
     return sha256(encoded).hexdigest()
 
 
 def trace_event_scope(event: CreditUsageEvent) -> str:
+    rate_card_id = event.metadata.get("rate_card_id")
+    match = event.metadata.get("rate_card_match")
+    rate_card_match = (match[0], match[1]) if (
+        isinstance(match, (tuple, list)) and len(match) == 2 and all(isinstance(value, str) for value in match)
+    ) else ("*", "*")
     return trace_scope_key(
         event.occurred_at, event.user_id, event.agent_id, event.session_id, event.billing_mode, event.stage,
+        rate_card_id=rate_card_id if isinstance(rate_card_id, str) and rate_card_id else "default",
+        rate_card_match=rate_card_match,
     )
 
 
