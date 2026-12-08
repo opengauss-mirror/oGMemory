@@ -122,20 +122,14 @@ class SQLGraphStore(PoolAdapterMixin, GraphStore):
         """Ensure graph tables exist."""
         from pathlib import Path
 
-        conn = self._get_connection()
-        try:
+        with self._schema_connection() as conn:
             schema_path = Path(__file__).parent.parent.parent / "fs" / "sql_adapter" / "graph_schema.sql"
             if schema_path.exists():
                 with open(schema_path, "r") as f:
-                    sql = f.read()
+                    schema = f.read()
                 with conn.cursor() as cur:
-                    cur.execute(sql)
+                    cur.execute(self.sql_dialect.prepare_schema(schema))
                 conn.commit()
-        except Exception as exc:
-            conn.rollback()
-            logger.warning(f"Schema initialization warning: {exc}")
-        finally:
-            self._return_connection(conn)
 
     # ------------------------------------------------------------------
     # Access control
@@ -169,9 +163,9 @@ class SQLGraphStore(PoolAdapterMixin, GraphStore):
         payload = node.serialize()
         conn = self._get_connection()
         try:
-            self.bind_tenant(conn, ctx.account_id)
+            self.bind_context(conn, ctx)
             with conn.cursor() as cur:
-                self._insert_node(cur, payload)
+                self._insert_node(cur, payload, owner_space=ctx.user_space_name())
             conn.commit()
             return node
         except Exception:
@@ -186,9 +180,9 @@ class SQLGraphStore(PoolAdapterMixin, GraphStore):
         self._check_access(node.account_id, ctx)
         conn = self._get_connection()
         try:
-            self.bind_tenant(conn, ctx.account_id)
+            self.bind_context(conn, ctx)
             with conn.cursor() as cur:
-                self._insert_node(cur, node.serialize())
+                self._insert_node(cur, node.serialize(), owner_space=ctx.user_space_name())
                 for edge in edges:
                     if UUID(node.node_id) not in (UUID(edge.source_id), UUID(edge.target_id)):
                         raise ValueError("Provenance edge must connect the new node")
@@ -201,21 +195,39 @@ class SQLGraphStore(PoolAdapterMixin, GraphStore):
         finally:
             self._return_connection(conn)
 
-    def _insert_node(self, cur, payload: dict[str, Any]) -> None:
+    def _insert_node(self, cur, payload: dict[str, Any], *, owner_space: str) -> None:
         """Insert a node into the database."""
 
-        cur.execute(
-            """
+        statement = """
             INSERT INTO graph_nodes
                 (node_id, node_type, status, raw_type, content, summary,
                  properties, metadata, extracted_content,
                  source_raw_id, extractor_type, extraction_schema,
                  extraction_status, confidence,
                  supporting_node_ids, topic, tags, parent_memory_id,
-                 pagerank, account_id, created_at, updated_at)
-            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s::uuid[], %s, %s::text[], %s, %s, %s, %s, %s)
+                 pagerank, account_id, created_at, updated_at, owner_space)
+            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s::uuid[], %s, %s::text[], %s, %s, %s, %s, %s, %s)
             ON CONFLICT (node_id) DO NOTHING
-            """,
+            """
+        if self.sql_dialect.name == "opengauss":
+            columns = (
+                ("node_id", "uuid"), ("node_type", "varchar"), ("status", "varchar"),
+                ("raw_type", "varchar"), ("content", "text"), ("summary", "text"),
+                ("properties", "jsonb"), ("metadata", "jsonb"), ("extracted_content", "jsonb"),
+                ("source_raw_id", "uuid"), ("extractor_type", "varchar"), ("extraction_schema", "varchar"),
+                ("extraction_status", "varchar"), ("confidence", "float8"),
+                ("supporting_node_ids", "uuid[]"), ("topic", "varchar"), ("tags", "text[]"),
+                ("parent_memory_id", "uuid"), ("pagerank", "float8"), ("account_id", "varchar"),
+                ("created_at", "timestamptz"), ("updated_at", "timestamptz"), ("owner_space", "varchar"),
+            )
+            source = ", ".join(f"%s::{kind} AS {name}" for name, kind in columns)
+            names = ", ".join(name for name, _kind in columns)
+            values = ", ".join("source." + name for name, _kind in columns)
+            statement = (f"MERGE INTO graph_nodes target USING (SELECT {source}) source "
+                         "ON (target.node_id=source.node_id) "
+                         f"WHEN NOT MATCHED THEN INSERT ({names}) VALUES ({values})")
+        cur.execute(
+            statement,
             (
                 payload["node_id"],
                 payload["node_type"],
@@ -229,8 +241,8 @@ class SQLGraphStore(PoolAdapterMixin, GraphStore):
                 payload.get("source_raw_id"),
                 payload.get("extractor_type"),
                 payload.get("extraction_schema"),
-                payload.get("extraction_status"),
-                payload.get("confidence") if payload.get("node_type") == GraphNodeType.EXTRACTED.value else None,
+                payload.get("extraction_status") or "pending",
+                payload.get("confidence") or 0.0,
                 payload.get("supporting_node_ids", []),
                 payload.get("topic"),
                 payload.get("tags", []),
@@ -239,6 +251,7 @@ class SQLGraphStore(PoolAdapterMixin, GraphStore):
                 payload["account_id"],
                 payload["created_at"],
                 payload["updated_at"],
+                owner_space,
             ),
         )
 
@@ -254,7 +267,7 @@ class SQLGraphStore(PoolAdapterMixin, GraphStore):
         """
         conn = self._get_connection()
         try:
-            self.bind_tenant(conn, ctx.account_id)
+            self.bind_context(conn, ctx)
             with conn.cursor() as cur:
                 cur.execute(
                     """
@@ -294,7 +307,7 @@ class SQLGraphStore(PoolAdapterMixin, GraphStore):
         payload = node.serialize()
         conn = self._get_connection()
         try:
-            self.bind_tenant(conn, ctx.account_id)
+            self.bind_context(conn, ctx)
             with conn.cursor() as cur:
                 cur.execute(
                     """
@@ -321,8 +334,8 @@ class SQLGraphStore(PoolAdapterMixin, GraphStore):
                         Json(payload.get("properties", {})),
                         Json(payload.get("metadata", {})),
                         Json(payload.get("extracted_content", {})),
-                        payload.get("extraction_status"),
-                        payload.get("confidence") if payload.get("node_type") == GraphNodeType.EXTRACTED.value else None,
+                        payload.get("extraction_status") or "pending",
+                        payload.get("confidence") or 0.0,
                         payload.get("supporting_node_ids", []),
                         payload.get("topic"),
                         payload.get("tags", []),
@@ -354,7 +367,7 @@ class SQLGraphStore(PoolAdapterMixin, GraphStore):
         """
         conn = self._get_connection()
         try:
-            self.bind_tenant(conn, ctx.account_id)
+            self.bind_context(conn, ctx)
             with conn.cursor() as cur:
                 cur.execute(
                     "DELETE FROM graph_nodes WHERE node_id = %s AND account_id = %s",
@@ -399,7 +412,7 @@ class SQLGraphStore(PoolAdapterMixin, GraphStore):
         """
         conn = self._get_connection()
         try:
-            self.bind_tenant(conn, ctx.account_id)
+            self.bind_context(conn, ctx)
             with conn.cursor() as cur:
                 # Build a parameterized WHERE clause from the active
                 # filters. We always carry the tenant scope; the
@@ -472,7 +485,7 @@ class SQLGraphStore(PoolAdapterMixin, GraphStore):
         self._check_access(edge.account_id, ctx)
         conn = self._get_connection()
         try:
-            self.bind_tenant(conn, ctx.account_id)
+            self.bind_context(conn, ctx)
             with conn.cursor() as cur:
                 self._insert_edge(cur, edge, ctx)
 
@@ -506,8 +519,26 @@ class SQLGraphStore(PoolAdapterMixin, GraphStore):
         previous = cur.fetchone()
         old_weight = previous[0] if previous else 0.0
         # Insert edge
-        cur.execute(
-            """
+        if self.sql_dialect.name == "opengauss":
+            cur.execute(
+                """MERGE INTO graph_edges target
+                USING (SELECT %s::uuid AS edge_id, %s::uuid AS source_id,
+                              %s::uuid AS target_id, %s::varchar AS edge_type,
+                              %s::float8 AS weight, %s::jsonb AS properties,
+                              %s::varchar AS account_id) source
+                ON (target.source_id=source.source_id AND target.target_id=source.target_id
+                    AND target.edge_type=source.edge_type AND target.account_id=source.account_id)
+                WHEN MATCHED THEN UPDATE SET weight=source.weight, properties=source.properties
+                WHEN NOT MATCHED THEN INSERT
+                    (edge_id, source_id, target_id, edge_type, weight, properties, account_id)
+                    VALUES (source.edge_id, source.source_id, source.target_id, source.edge_type,
+                            source.weight, source.properties, source.account_id)""",
+                (edge.edge_id, edge.source_id, edge.target_id, edge.edge_type.value,
+                 edge.weight, Json(edge.properties), ctx.account_id),
+            )
+        else:
+            cur.execute(
+                """
             INSERT INTO graph_edges
                 (edge_id, source_id, target_id, edge_type, weight, properties, account_id)
             VALUES (%s, %s, %s, %s, %s, %s, %s)
@@ -515,8 +546,8 @@ class SQLGraphStore(PoolAdapterMixin, GraphStore):
                 weight = EXCLUDED.weight,
                 properties = EXCLUDED.properties
             WHERE graph_edges.account_id = %s
-            """,
-            (
+                """,
+                (
                 edge.edge_id,
                 edge.source_id,
                 edge.target_id,
@@ -525,8 +556,8 @@ class SQLGraphStore(PoolAdapterMixin, GraphStore):
                 Json(edge.properties),
                 ctx.account_id,
                 ctx.account_id,
-            ),
-        )
+                ),
+            )
 
         # Incremental PageRank update
         self._update_pagerank_incremental(cur, edge.target_id, edge.weight - old_weight, ctx)
@@ -538,7 +569,7 @@ class SQLGraphStore(PoolAdapterMixin, GraphStore):
             return []
         conn = self._get_connection()
         try:
-            self.bind_tenant(conn, ctx.account_id)
+            self.bind_context(conn, ctx)
             with conn.cursor() as cur:
                 cur.execute(
                     """SELECT source_id, target_id FROM graph_edges
@@ -567,7 +598,7 @@ class SQLGraphStore(PoolAdapterMixin, GraphStore):
         endpoints = {str(UUID(n)) for e in edges for n in (e.source_id, e.target_id)}
         conn = self._get_connection()
         try:
-            self.bind_tenant(conn, ctx.account_id)
+            self.bind_context(conn, ctx)
             with conn.cursor() as cur:
                 cur.execute(
                     """SELECT node_id FROM graph_nodes
@@ -645,7 +676,7 @@ class SQLGraphStore(PoolAdapterMixin, GraphStore):
         """Delete an edge by ID."""
         conn = self._get_connection()
         try:
-            self.bind_tenant(conn, ctx.account_id)
+            self.bind_context(conn, ctx)
             with conn.cursor() as cur:
                 cur.execute(
                     "DELETE FROM graph_edges WHERE edge_id = %s AND account_id = %s",
@@ -662,7 +693,7 @@ class SQLGraphStore(PoolAdapterMixin, GraphStore):
         """Get an edge by ID."""
         conn = self._get_connection()
         try:
-            self.bind_tenant(conn, ctx.account_id)
+            self.bind_context(conn, ctx)
             with conn.cursor() as cur:
                 cur.execute(
                     """
@@ -705,7 +736,7 @@ class SQLGraphStore(PoolAdapterMixin, GraphStore):
         """Get neighboring nodes and edges."""
         conn = self._get_connection()
         try:
-            self.bind_tenant(conn, ctx.account_id)
+            self.bind_context(conn, ctx)
             with conn.cursor() as cur:
                 results = []
 
@@ -795,7 +826,7 @@ class SQLGraphStore(PoolAdapterMixin, GraphStore):
         """Compute PageRank scores for nodes."""
         conn = self._get_connection()
         try:
-            self.bind_tenant(conn, ctx.account_id)
+            self.bind_context(conn, ctx)
             with conn.cursor() as cur:
                 node_filter = "AND n.node_id = ANY(%s::uuid[])" if node_ids else ""
                 params = [ctx.account_id, ctx.account_id, ctx.account_id]
@@ -839,7 +870,7 @@ class SQLGraphStore(PoolAdapterMixin, GraphStore):
         """Get the PageRank score for a specific node."""
         conn = self._get_connection()
         try:
-            self.bind_tenant(conn, ctx.account_id)
+            self.bind_context(conn, ctx)
             with conn.cursor() as cur:
                 cur.execute(
                     "SELECT pagerank FROM graph_nodes WHERE node_id = %s AND account_id = %s",
@@ -868,7 +899,7 @@ class SQLGraphStore(PoolAdapterMixin, GraphStore):
         """Search memories; tags requires all specified tags (empty means no filter)."""
         conn = self._get_connection()
         try:
-            self.bind_tenant(conn, ctx.account_id)
+            self.bind_context(conn, ctx)
             with conn.cursor() as cur:
                 # Build query dynamically
                 conditions = ["node_type = 'memory'", "account_id = %s"]
@@ -924,7 +955,7 @@ class SQLGraphStore(PoolAdapterMixin, GraphStore):
         """Search raw nodes by type and optional text query."""
         conn = self._get_connection()
         try:
-            self.bind_tenant(conn, ctx.account_id)
+            self.bind_context(conn, ctx)
             with conn.cursor() as cur:
                 conditions = ["node_type = 'raw'", "account_id = %s"]
                 params = [ctx.account_id]
@@ -1034,7 +1065,7 @@ class SQLGraphStore(PoolAdapterMixin, GraphStore):
 
         conn = self._get_connection()
         try:
-            self.bind_tenant(conn, ctx.account_id)
+            self.bind_context(conn, ctx)
             with conn.cursor() as cur:
                 cur.execute(
                     f"""
@@ -1085,7 +1116,7 @@ class SQLGraphStore(PoolAdapterMixin, GraphStore):
         """Get statistics about the graph."""
         conn = self._get_connection()
         try:
-            self.bind_tenant(conn, ctx.account_id)
+            self.bind_context(conn, ctx)
             with conn.cursor() as cur:
                 # Count nodes by type
                 cur.execute(

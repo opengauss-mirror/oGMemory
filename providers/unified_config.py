@@ -730,6 +730,7 @@ class OgMemConfig:
     migration_asset_root: str | None = None
     sql_dialect: str | None = None  # Shared vector databases are identified at startup when omitted.
     sql_connection_string: str | None = None
+    sql_schema_connection_string: str | None = field(default=None, repr=False)
     sql_pool_size: int = 5
     trace_max_turn_events: int = 128
     agent_memory_enabled: bool = False
@@ -997,20 +998,21 @@ class OgMemConfig:
         }:
             raise ValueError("graph.projection_representation must select a supported graph encoding")
         from fs.sql_adapter.dialect import normalize_sql_dialect
+        from fs.sql_adapter.pool import sql_connections_match
 
+        vector_shares_storage = not self.sql_connection_string or sql_connections_match(
+            self.sql_connection_string, self.opengauss_connection_string,
+        )
         if self.sql_dialect is None:
             shared_opengauss = (
                 str(self.vector_db_type).strip().casefold() == "opengauss"
                 and self.opengauss_connection_string
-                and (not self.sql_connection_string
-                     or self.sql_connection_string == self.opengauss_connection_string)
+                and vector_shares_storage
             )
             self.sql_dialect = "auto" if shared_opengauss else "postgresql"
         self.sql_dialect = normalize_sql_dialect(self.sql_dialect)
         if self.vector_db_dialect is None:
-            shared = (not self.sql_connection_string
-                      or self.sql_connection_string == self.opengauss_connection_string)
-            self.vector_db_dialect = self.sql_dialect if shared else "opengauss"
+            self.vector_db_dialect = self.sql_dialect if vector_shares_storage else "opengauss"
         self.vector_db_dialect = normalize_sql_dialect(self.vector_db_dialect)
         from fs.sql_adapter.dialect import infer_sql_dialect_from_dsn
         if "mysql" in (self.sql_dialect, self.vector_db_dialect, infer_sql_dialect_from_dsn(self.sql_connection_string), infer_sql_dialect_from_dsn(self.opengauss_connection_string)):
@@ -2275,6 +2277,9 @@ class OgMemConfig:
             sql_connection_string=_resolve_with_alias(
                 storage.get("connection_string"),
                 "STORAGE_DB_CONNECTION_STRING", "SQL_CONNECTION_STRING",
+            ),
+            sql_schema_connection_string=_resolve(
+                storage.get("schema_connection_string"), "STORAGE_SCHEMA_CONNECTION_STRING", None,
             ),
             sql_pool_size=_resolve_with_alias(
                 storage.get("pool_size"), "STORAGE_DB_POOL_SIZE", "SQL_POOL_SIZE",

@@ -47,7 +47,7 @@ def test_neighbors_include_edge_endpoints(direction):
     ]
     store._get_connection = lambda: conn
     store._return_connection = lambda c: None
-    store.bind_tenant = lambda *a: None
+    store.bind_context = lambda *args, **kwargs: None
     ctx = RequestContext(
         account_id="account", user_id="u", agent_id="a", session_id="s", trace_id="t",
     )
