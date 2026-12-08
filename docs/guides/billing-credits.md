@@ -63,9 +63,17 @@ billing:
 
 ---
 
-## 3. 默认费率卡与计费公式
+## 3. 声明式 YAML 策略与计费公式
 
-内置默认费率卡位于 `billing/default_rate_cards.yaml`，支持定点公式计算。默认通配费率对 `managed` 采用 100%，对 `byok` 采用 40%。已发布的模式专用规则采用其显式费率。
+默认策略随 Python 包发布，位于 `billing/billing.policy.yaml`。可在启动配置中用 `billing.rate_card_path` 或 `OGMEM_BILLING_RATE_CARD_PATH` 指向自定义文件，旧格式的 `billing/default_rate_cards.yaml` 仍可使用。
+
+- 策略支持 `calls`、`chars`、`bytes`、`files`、`items`、`events` 和 `duration_ms`。已有入口继续提交原有单位。写入和压缩按字符计量，轨迹按事件计量，存储保留自身单位。
+- 配置专用时长费率时，同一规则填写 `sub_operation: "metric:duration_ms"` 和 `metric: duration_ms`。接入方需提供实际有效耗时，并显式选择该子操作，或通过生效的阶段、传输方式及计费模式规则匹配。自动匹配使用事件发生时的模式和费率窗口。有效耗时可以排除失败尝试与退避等待。
+- 同一子操作可按阶段和入口配置不同费率。Viewer 显示对应的阶段和入口。通过 ROOT 接口发布精确覆盖时，沿用费率目录返回的完整子操作选择器。
+- YAML 为首次初始化提供默认费率，并添加尚未存在的默认套餐。已发布的费率按生效区间和租户订阅优先选用。要切换线上计价，请经 ROOT 接口发布版本。
+- 计费视图使用 YAML 的能力名称和单位，并以当前租户费率目录的生效规则绘制价格。明细可展示接入方记录的有效耗时和排除的重试耗时。
+
+默认通配费率对 `managed` 采用 100%，对 `byok` 采用 40%。模式专用规则采用显式费率。
 
 - **操作类计费**：`base_milli_credits + ceil(input_units / unit_step) * step_milli_credits`
 - **存储类计费（按小时采样）**：`(quantity_units * step_milli_credits) / (unit_step * 24)`

@@ -491,7 +491,7 @@ memoryBot 同时支持 **`storage.backend: sql`** 和 **`storage.backend: agfs` 
 | --- | --- | --- | --- |
 | `billing.enabled` | `OGMEM_BILLING_ENABLED` | `false` | 启用 Memory Credits 双账本计费、配额、HTTP `/api/v1/billing/*` 与按角色授权的账单导出。环境变量仅在 YAML 省略该字段时生效。 |
 | `billing.storage_backend` | `OGMEM_BILLING_STORAGE_BACKEND` | `auto` | 计费账本后端。`auto` 对纯 openGauss/PostgreSQL 存储使用 SQL，其他模式使用 AGFS LocalFS。 |
-| `billing.rate_card_path` | `OGMEM_BILLING_RATE_CARD_PATH` | 内置默认费率卡 | 可选自定义费率卡 YAML 路径（默认加载 `billing/default_rate_cards.yaml`） |
+| `billing.rate_card_path` | `OGMEM_BILLING_RATE_CARD_PATH` | `billing/billing.policy.yaml` | 声明式计费策略，提供计量单位、能力标签和默认套餐。兼容旧版费率卡。 |
 | `billing.flush_interval_ms` / `flush_batch_size` / `queue_max_size` | `OGMEM_BILLING_FLUSH_INTERVAL_MS` / `OGMEM_BILLING_FLUSH_BATCH_SIZE` / `OGMEM_BILLING_QUEUE_MAX_SIZE` | `1000` / `200` / `50000` | 异步批量刷盘周期（ms）、单批条数与内存缓冲队列上限 |
 | `billing.wal_fallback_dir` | `OGMEM_BILLING_WAL_FALLBACK_DIR` | `./billing_wal` | 计费后端故障时的本地 JSONL WAL 兜底目录（恢复后自动幂等重放） |
 | `billing.storage_snapshot_enabled` / `storage_snapshot_interval_sec` | `OGMEM_BILLING_STORAGE_SNAPSHOT_ENABLED` / `OGMEM_BILLING_STORAGE_SNAPSHOT_INTERVAL_SEC` | `true` / `3600` | 小时级长期存储快照计量开关与采样周期（秒） |

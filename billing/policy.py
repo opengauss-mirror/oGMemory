@@ -7,7 +7,9 @@ commercial pricing rules configured entirely in ``billing/billing.policy.yaml``.
 from __future__ import annotations
 
 import hashlib
+import time
 from collections.abc import Callable
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
@@ -20,6 +22,7 @@ from billing.models import (
     _require_int,
     credits_to_milli_credits,
     ensure_utc,
+    milli_credits_to_credits,
     utc_now,
 )
 
@@ -42,6 +45,13 @@ _DEFAULT_METRIC_UNITS: dict[str, dict[str, Any]] = {
     "events": {"label": "条轨迹", "exclude_retries": False},
     "duration_ms": {"label": "秒（不含重试）", "display_divisor": 1000, "exclude_retries": True},
 }
+
+_DEFAULT_DIMENSIONS: tuple[dict[str, str], ...] = (
+    {"key": "meter", "label": "按记忆能力"},
+    {"key": "user", "label": "按用户"},
+    {"key": "agent", "label": "按 Agent"},
+    {"key": "session", "label": "按会话"},
+)
 
 _REPO_POLICY_FILE = Path(__file__).with_name("billing.policy.yaml")
 _LEGACY_RATE_CARD_FILE = Path(__file__).with_name("default_rate_cards.yaml")
@@ -96,10 +106,29 @@ class EffectiveDurationTracker:
     def record_retry_wait(self, wait_ms: int) -> None:
         self._retry_excluded_ms += max(0, int(wait_ms))
 
+    @contextmanager
+    def attempt(self):
+        """Time one execution attempt; only a non-raising attempt counts as effective."""
+        started = time.monotonic()
+        succeeded = False
+        try:
+            yield
+            succeeded = True
+        finally:
+            elapsed = max(0, int(round((time.monotonic() - started) * 1000)))
+            self.record_attempt(elapsed, succeeded=succeeded)
+
     def to_metrics(self, extra: dict[str, int] | None = None) -> dict[str, int]:
         metrics = dict(extra or {})
         metrics["duration_ms"] = self._effective_ms
         return metrics
+
+    def to_metadata(self) -> dict[str, Any]:
+        meta: dict[str, Any] = {"effective_duration_ms": self._effective_ms}
+        if self._retry_count > 0:
+            meta["retry_count"] = self._retry_count
+            meta["retry_excluded_ms"] = self._retry_excluded_ms
+        return meta
 
 
 @dataclass(frozen=True)
@@ -130,6 +159,29 @@ class CapabilityRulePolicy:
         return f"{self.sub_operation}~route:{digest}"
 
 
+    def format_formula(
+        self, metric_units: dict[str, dict[str, Any]] | None = None, prices: tuple[float, float] | None = None,
+    ) -> str:
+        base, step = prices if prices is not None else (
+            milli_credits_to_credits(self.base_milli_credits), milli_credits_to_credits(self.step_milli_credits),
+        )
+        base_text, step_text = (f"{value:.6f}".rstrip("0").rstrip(".") for value in (base, step))
+        if base == 0 and step == 0:
+            return "免费（0 Credits）"
+        if step == 0:
+            return f"{base_text} Credits / 次"
+        u_cfg = (metric_units or _DEFAULT_METRIC_UNITS).get(self.metric, {})
+        divisor = int(u_cfg.get("display_divisor", 1) or 1)
+        unit_label = self.unit_label or str(u_cfg.get("label") or self.metric)
+        if divisor > 1:
+            step_val = self.unit_step / divisor
+            step_str = f"{step_val:g} {unit_label}"
+        else:
+            step_str = f"{self.unit_step:,} {unit_label}"
+        initial = f"基础 {base_text} Credits + " if base > 0 else ""
+        rounding = "（合计四舍五入至 0.001 Credits）" if prices is not None else ""
+        return f"{initial}每 {step_str} {step_text} Credits{rounding}"
+
 
 @dataclass(frozen=True)
 class CapabilityPolicy:
@@ -155,6 +207,7 @@ class BillingPolicy:
     billing_mode_multipliers: dict[str, int] = field(
         default_factory=lambda: {"managed": 1000, "byok": 400}
     )
+    analytics_dimensions: tuple[dict[str, str], ...] = _DEFAULT_DIMENSIONS
     metric_units: dict[str, dict[str, Any]] = field(
         default_factory=lambda: {k: dict(v) for k, v in _DEFAULT_METRIC_UNITS.items()}
     )
@@ -162,12 +215,27 @@ class BillingPolicy:
     plans: tuple[BillingPlan, ...] = ()
     source: dict[str, Any] = field(default_factory=dict, repr=False, compare=False)
 
-    def rate_presentation(self, rate: RateCardRule) -> CapabilityRulePolicy | None:
+    def rate_presentation(
+        self, rate: RateCardRule, *, pricing_at: datetime | None = None,
+    ) -> CapabilityRulePolicy | None:
         candidates = (
             rule for cap in self.capabilities if cap.enabled and cap.capability_id == rate.meter_key
             for rule in cap.rules if rule.price_selector == rate.match_model and rule.billing_mode in ("*", rate.match_provider)
         )
-        return max(candidates, key=lambda rule: rule.billing_mode == rate.match_provider, default=None)
+        rate_end = rate.effective_to or datetime.max.replace(tzinfo=UTC)
+        active_routes = []
+        for rule in candidates:
+            start, end = self.rule_window(rule)
+            version = rule.version or self.version
+            exact_mode = rule.billing_mode == rate.match_provider
+            if rate.rate_card_id == self.policy_id and exact_mode and (
+                version, start, end
+            ) == (rate.version, rate.effective_from, rate_end):
+                return rule
+            if pricing_at is not None and "~route:" in rate.match_model and start <= pricing_at < end:
+                active_routes.append(((exact_mode, version, start), rule))
+        selected = max(active_routes, key=lambda entry: entry[0], default=None)
+        return selected[1] if selected else None
 
     @property
     def quota_exempt_meters(self) -> frozenset[str]:
@@ -327,6 +395,70 @@ class BillingPolicy:
             return max(0, int(fallback_units or 0)), metric
         return None
 
+    def public_rule(
+        self, rule: RateCardRule, prices: tuple[float, float] | None = None, *, pricing_at: datetime | None = None,
+    ) -> dict[str, Any]:
+        base, step = prices if prices is not None else (
+            milli_credits_to_credits(rule.base_milli_credits), milli_credits_to_credits(rule.step_milli_credits),
+        )
+        metric = scoped_operation_metric(rule.match_model) or native_operation_metric(rule.meter_key)
+        payload = {
+            "rate_card_id": rule.rate_card_id, "version": int(rule.version), "meter_key": rule.meter_key,
+            "billing_mode": rule.match_provider, "sub_operation": rule.match_model,
+            "display_sub_operation": logical_operation(rule.match_model), "metric": metric,
+            "base_credits": base, "unit_step": int(rule.unit_step), "step_credits": step,
+        }
+        if rule.meter_key in MeterKey.STORAGE_METERS:
+            return payload
+        presentation = self.rate_presentation(rule, pricing_at=pricing_at)
+        unit_label = presentation.unit_label if presentation else str(self.metric_units.get(metric, {}).get("label") or metric)
+        priced = CapabilityRulePolicy(
+            meter_key=rule.meter_key, metric=metric, unit_label=unit_label, unit_step=rule.unit_step,
+            base_milli_credits=rule.base_milli_credits, step_milli_credits=rule.step_milli_credits,
+        )
+        payload.update(
+            unit_label=unit_label, tag=presentation.tag if presentation else "",
+            formula=priced.format_formula(self.metric_units, prices),
+            stages=list(presentation.stages) if presentation else [],
+            transports=list(presentation.transports) if presentation else [],
+        )
+        return payload
+
+    def to_public_catalog(
+        self,
+        *,
+        active_rules: list[dict[str, Any]] | None = None,
+        plans: list[dict[str, Any]] | None = None,
+    ) -> dict[str, Any]:
+        """Build strictly sanitized customer-facing catalog for Memory Viewer & APIs."""
+        rules = active_rules if active_rules is not None else [
+            self.public_rule(rule) for rule in self.to_rate_card_rules() if rule.card_kind == "credit_rule"
+        ]
+        by_meter: dict[str, list[dict[str, Any]]] = {}
+        for rule in rules:
+            by_meter.setdefault(rule["meter_key"], []).append(rule)
+        caps_payload = []
+        for cap in self.capabilities:
+            if not cap.enabled:
+                continue
+            card_rules = by_meter.get(cap.capability_id, [])
+            unit_labels = list(dict.fromkeys(r["unit_label"] for r in card_rules if r.get("unit_label")))
+            formulas = [f'{r.get("tag") or r["display_sub_operation"]} {r["formula"]}' for r in card_rules if r.get("formula")]
+            caps_payload.append({
+                "id": cap.capability_id, "label": cap.label, "quota_exempt": cap.quota_exempt,
+                "unit": " / ".join(unit_labels), "formula": "；".join(formulas), "rules": card_rules,
+            })
+        return {
+            "policy_id": self.policy_id,
+            "rate_card_version": self.version,
+            "unit_name": self.unit_name,
+            "analytics_dimensions": list(self.analytics_dimensions),
+            "metric_units": {k: dict(v) for k, v in self.metric_units.items()},
+            "capabilities": caps_payload,
+            "rules": rules,
+            "plans": plans if plans is not None else [p.to_dict() for p in self.plans],
+        }
+
 
 def _parse_credits_to_milli(item: dict[str, Any], credits_key: str, milli_key: str) -> int:
     if milli_key in item and item[milli_key] is not None:
@@ -361,6 +493,13 @@ def parse_billing_policy(raw: dict[str, Any]) -> BillingPolicy:
     for k, v in (raw.get("metric_units") or {}).items():
         if isinstance(v, dict):
             metric_units[str(k)] = dict(v)
+
+    raw_dims = raw.get("analytics_dimensions")
+    dims = (
+        tuple({"key": str(d["key"]), "label": str(d["label"])} for d in raw_dims if isinstance(d, dict))
+        if isinstance(raw_dims, list) and raw_dims
+        else _DEFAULT_DIMENSIONS
+    )
 
     capabilities: list[CapabilityPolicy] = []
     for cap_raw in raw.get("capabilities") or []:
@@ -438,6 +577,7 @@ def parse_billing_policy(raw: dict[str, Any]) -> BillingPolicy:
             str(k): _require_int(v, f"billing_mode_multipliers[{k}]", min_value=0)
             for k, v in (raw.get("billing_mode_multipliers") or {"managed": 1000, "byok": 400}).items()
         },
+        analytics_dimensions=dims,
         metric_units=metric_units,
         capabilities=tuple(capabilities),
         plans=tuple(plans),

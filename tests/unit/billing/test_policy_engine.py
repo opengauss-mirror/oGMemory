@@ -118,7 +118,7 @@ def test_policy_routes_duration_and_keeps_published_rules_active(tmp_path):
     prices = service.get_pricing(ctx)["rules"]
     assert any(r["metric"] == "duration_ms" and r["unit_step"] == 10_000 for r in prices)
     assert any(
-        r["meter_key"] == MeterKey.OP_MEMORY_READ and r["transports"] == ("http",) and r["stages"] == ("read",)
+        r["meter_key"] == MeterKey.OP_MEMORY_READ and r["transports"] == ["http"] and r["stages"] == ["read"]
         for r in prices
     )
     store.publish_rate_cards([

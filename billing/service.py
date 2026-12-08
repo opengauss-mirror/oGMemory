@@ -30,7 +30,6 @@ from billing.models import (
     utc_now,
     validate_quota_policy,
 )
-from billing.policy import native_operation_metric, scoped_operation_metric
 from billing.quota import QuotaGuard
 from billing.storage_meter import StorageMeteringJob
 from billing.store import BillingStore, sanitize_customer_payload
@@ -445,26 +444,19 @@ class BillingService:
 
     def get_pricing(self, ctx: Any, *, account_id: str | None = None) -> dict[str, Any]:
         account, _ = self._resolve_tenant_scope(ctx, requested_account_id=account_id)
-        mode, card_id = self._store.get_account_pricing_at(account, utc_now()) or ("managed", "default")
         self._calculator.sync_from_store(strict=True, if_changed=True)
-        selected = self._calculator.effective_credit_rules(card_id, mode)
-        rules = []
-        for rule in selected:
-            base, step = self._calculator.operation_display_credits(rule, mode)
-            route = self._calculator.policy.rate_presentation(rule)
-            rules.append({
-                "meter_key": rule.meter_key, "billing_mode": rule.match_provider,
-                "sub_operation": rule.match_model, "base_credits": base,
-                "metric": scoped_operation_metric(rule.match_model) or native_operation_metric(rule.meter_key),
-                "stages": route.stages if route is not None else (),
-                "transports": route.transports if route is not None else (),
-                "unit_step": rule.unit_step, "step_credits": step,
-            })
-        return {
-            "billing_mode": mode,
-            "rate_card_version": max((rule.version for rule in selected), default=1),
-            "rules": rules,
-        }
+        pricing_at = utc_now()
+        mode, card_id = self._store.get_account_pricing_at(account, pricing_at) or ("managed", "default")
+        rules = [
+            self._calculator.policy.public_rule(
+                rule, self._calculator.operation_display_credits(rule, mode), pricing_at=pricing_at,
+            )
+            for rule in self._calculator.effective_credit_rules(card_id, mode, pricing_at=pricing_at)
+        ]
+        catalog = self._calculator.policy.to_public_catalog(active_rules=rules, plans=[])
+        catalog["billing_mode"] = mode
+        catalog["rate_card_version"] = max((rule["version"] for rule in rules), default=catalog["rate_card_version"])
+        return sanitize_customer_payload(catalog)
 
     def get_tenant_ledger(
         self, ctx: Any, *, account_id: str | None = None, limit: int = 50, cursor: str | None = None

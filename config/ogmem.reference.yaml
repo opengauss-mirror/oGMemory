@@ -452,7 +452,7 @@ pathlock:
 billing:
   enabled: false                      # OGMEM_BILLING_ENABLED
   storage_backend: "auto"             # "auto" (follows storage.backend: sql/agfs) | "sql" | "agfs"
-  # rate_card_path: "billing/default_rate_cards.yaml"  # OGMEM_BILLING_RATE_CARD_PATH
+  # rate_card_path: "billing/billing.policy.yaml"     # OGMEM_BILLING_RATE_CARD_PATH
 
   # Asynchronous batch flushing and local WAL durability fallback
   flush_interval_ms: 1000             # OGMEM_BILLING_FLUSH_INTERVAL_MS
