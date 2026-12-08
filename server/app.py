@@ -23,9 +23,11 @@ from functools import partial
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from flask import Flask, jsonify, request
+from flask import Flask, g, jsonify, request
 from werkzeug.exceptions import RequestEntityTooLarge
 
+from billing.context import billing_scope, clear_quota_warning, get_quota_warning
+from billing.models import MeterKey, QuotaExceededError
 from core.errors import AccessDeniedError, NodeNotFoundError, ValidationError
 from core.logging_config import configure_third_party_loggers
 from core.write_contract import (
@@ -50,6 +52,8 @@ from server.mcp_security import with_untrusted_data_notice
 from server.mcp_tools import (
     bound_tool_result_collection_response,
     bound_tool_result_read_response,
+    check_retrieval_quota,
+    record_retrieval_usage,
 )
 from server.memory_service import MemoryService
 from server.memory_viewer import create_memory_viewer_blueprint
@@ -290,6 +294,13 @@ def _error_response(exc: Exception):
     if isinstance(exc, OperatorServiceBusyError):
         return jsonify({"error": str(exc), "retryable": True}), 429
 
+    if isinstance(exc, QuotaExceededError):
+        return jsonify({
+            "error": str(exc),
+            "code": exc.error_code,
+            "quota": exc.decision.to_status_dict(),
+        }), exc.http_status
+
     if isinstance(exc, RequestEntityTooLarge):
         return jsonify({"error": exc.description}), 413
     if isinstance(exc, AuthenticationError):
@@ -364,6 +375,8 @@ def _lifecycle_result_response(result: dict):
 
 
 def _lifecycle_error_response(exc: Exception, params: dict):
+    if isinstance(exc, QuotaExceededError):
+        return _error_response(exc)
     response, status = _error_response(exc)
     fields = error_fields(exc, str(params.get("clientRequestId") or params.get("client_request_id") or ""))
     if fields["error_detail"]["code"] != "WRITE_INTERNAL_ERROR":
@@ -413,6 +426,29 @@ def _skill_request_data():
     if not data:
         raise ValueError("skill archive is empty")
     return data
+
+
+@app.before_request
+def _enter_http_billing_scope():
+    clear_quota_warning()
+    cm = billing_scope(transport="http")
+    cm.__enter__()
+    g._billing_scope_cm = cm
+
+
+@app.after_request
+def _attach_billing_quota_headers(response):
+    if get_quota_warning():
+        response.headers["X-OGMem-Quota-Warning"] = "credit_quota_warning"
+    return response
+
+
+@app.teardown_request
+def _exit_http_billing_scope(_exc):
+    clear_quota_warning()
+    cm = g.pop("_billing_scope_cm", None)
+    if cm is not None:
+        cm.__exit__(None, None, None)
 
 
 @app.before_request
@@ -1291,7 +1327,10 @@ def handle_skill_file(name: str, file_path: str):
         ctx = _build_authenticated_context({
             "agentId": request.args.get("agent_id") or request.headers.get("X-Agent-ID")
         })
-        return jsonify(_get_service().read_managed_skill_file(ctx, name, file_path))
+        service = _get_service()
+        check_retrieval_quota(service, ctx)
+        payload = service.read_managed_skill_file(ctx, name, file_path)
+        return jsonify(record_retrieval_usage(service, ctx, payload, stage="http.read_skill_file"))
     except Exception as exc:
         return _error_response(exc)
 
@@ -1393,16 +1432,19 @@ def handle_trace_event():
     except (AuthenticationError, AuthorizationError, PermissionError, ValueError) as exc:
         return _error_response(exc)
 
-    trace_result = svc.add_session_trace(
-        {
-            "_ctx": ctx,
-            "eventId": event_id,
-            "sessionId": session_id,
-            "hookType": canonical_type,
-            "eventTime": event_data.get("timestamp"),
-            "event": event,
-        }
-    )
+    try:
+        trace_result = svc.add_session_trace(
+            {
+                "_ctx": ctx,
+                "eventId": event_id,
+                "sessionId": session_id,
+                "hookType": canonical_type,
+                "eventTime": event_data.get("timestamp"),
+                "event": event,
+            }
+        )
+    except QuotaExceededError as exc:
+        return _error_response(exc)
     if not trace_result.get("ok"):
         status = 503 if trace_result.get("retryable", True) else 400
         return jsonify(trace_result), status
@@ -1549,11 +1591,11 @@ def handle_commit_session(session_id):
     """Commit session: archive + extract memories."""
     params = request.get_json(force=True, silent=True) or {}
     params["sessionId"] = session_id
-    svc = _get_service()
-    ctx = _build_authenticated_context(params)
-    params["_ctx"] = ctx
-    result = svc.commit_session_buffer(params)
-    return _lifecycle_result_response(result)
+    try:
+        params["_ctx"] = _build_authenticated_context(params)
+        return _lifecycle_result_response(_get_service().commit_session_buffer(params))
+    except Exception as exc:
+        return _lifecycle_error_response(exc, params)
 
 
 @app.route("/api/v1/sessions/<session_id>/tool-results", methods=["GET"])
@@ -1658,16 +1700,32 @@ def handle_get_session_context(session_id):
     params = {k: v for k, v in request.args.items()}
     params["sessionId"] = session_id
     svc = _get_service()
-    ctx = _build_authenticated_context(params)
-    mgr = svc.get_session_manager()
-    result = mgr.get_context(session_id, token_budget, ctx)
-    return jsonify(result)
+    try:
+        ctx = _build_authenticated_context(params)
+        svc._billing_check_quota(ctx, MeterKey.OP_MEMORY_READ)
+        mgr = svc.get_session_manager()
+        result = mgr.get_context(session_id, token_budget, ctx)
+        svc._billing_record(
+            meter_key=MeterKey.OP_MEMORY_READ,
+            stage="session_context",
+            ctx=ctx,
+            input_units=1,
+            unit_name="call",
+            metadata={"session_id": session_id, "token_budget": token_budget},
+        )
+        return jsonify(result)
+    except Exception as exc:
+        return _error_response(exc)
 
 
 # Generic dispatch endpoint (for forward-compat with new methods)
 @app.route("/api/v1/call/<method>", methods=["POST"])
 def handle_call(method: str):
-    if method == "delete_session" or method in _CODE_MEMORY_CANONICAL_FACADES:
+    if (
+        method in {"delete_session", "get_billing_service"}
+        or method.startswith("_")
+        or method in _CODE_MEMORY_CANONICAL_FACADES
+    ):
         return jsonify({"error": f"unknown method: {method}"}), 404
     svc = _get_service()
     handler = getattr(svc, method, None)

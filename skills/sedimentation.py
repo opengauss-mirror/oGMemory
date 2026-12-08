@@ -18,6 +18,8 @@ from datetime import UTC, datetime
 from functools import wraps
 from typing import Literal, Protocol
 
+from billing.context import BillingContext, billing_scope
+from billing.models import MeterKey
 from core.enums import ContextType
 from core.errors import NodeNotFoundError
 from core.models import ContextNode, RequestContext
@@ -57,7 +59,9 @@ logger = logging.getLogger(__name__)
 def _attribute_skill_usage(method):
     @wraps(method)
     def wrapped(self, turn, *args, **kwargs):
-        with usage_scope(turn['account_id'], f"agent:{turn['agent_id']}"):
+        account_id, agent_id = str(turn["account_id"] or ""), str(turn["agent_id"] or "")
+        ctx = BillingContext(account_id, agent_id=agent_id, transport="worker", stage="skill_sedimentation")
+        with usage_scope(account_id, f"agent:{agent_id}" if agent_id else ""), billing_scope(ctx):
             return method(self, turn, *args, **kwargs)
     return wrapped
 
@@ -901,7 +905,8 @@ class SkillSedimentationService:
     """Processes leased trace turns and publishes only reviewed skills."""
 
     def __init__(self, *, trace_store: SkillTraceRepository, context_fs, assessor_llm, reviewer_llm,
-                 settings: SedimentationSettings, embedder=None, scanner: SkillScanner | None = None) -> None:
+                 settings: SedimentationSettings, embedder=None, scanner: SkillScanner | None = None,
+                 get_billing_service=None) -> None:
         missing_store_methods = [
             name for name in _TRACE_REPOSITORY_METHODS
             if not callable(getattr(trace_store, name, None))
@@ -929,6 +934,61 @@ class SkillSedimentationService:
         self._publisher = SkillPublisher(
             trace_store=trace_store, catalog=self._fs, settings=settings,
         )
+        self._get_billing_service = get_billing_service or (lambda: None)
+
+    def _record_skill_billing(
+        self,
+        *,
+        account_id: str,
+        agent_id: str,
+        sub_operation: str,
+        idempotency_key: str,
+        metadata: dict | None = None,
+    ) -> None:
+        try:
+            billing = self._get_billing_service()
+            if billing is None:
+                return
+            ctx = RequestContext(
+                account_id=account_id,
+                user_id="skill-worker",
+                agent_id=agent_id,
+                session_id="skill-sedimentation",
+                trace_id="skill-sedimentation",
+            )
+            billing.record_operation(
+                meter_key=MeterKey.OP_SKILL_SEDIMENT,
+                stage=f"skill_{sub_operation}",
+                ctx=ctx,
+                input_units=1,
+                unit_name="operation",
+                sub_operation=sub_operation,
+                idempotency_key=idempotency_key,
+                metadata=metadata,
+            )
+        except Exception:
+            logger.debug("Skill billing record failed", exc_info=True)
+
+    def _record_skill_publication(self, ctx: RequestContext, publication: dict, **details) -> None:
+        uri = publication["uri"]
+        self._record_skill_billing(
+            account_id=ctx.account_id, agent_id=ctx.agent_id, sub_operation="publish",
+            idempotency_key=f"skill-publish:{uri}:{publication['metadata']['content_hash']}",
+            metadata={"skill_uri": uri, **details},
+        )
+
+    def _quota_allows_skill_work(self, account_id: str) -> bool:
+        try:
+            billing = self._get_billing_service()
+            if billing is None:
+                return True
+            decision = billing.evaluate_quota_for_account(account_id, MeterKey.OP_SKILL_SEDIMENT)
+        except Exception:
+            logger.warning("Skill sedimentation quota check failed", exc_info=True)
+            return False
+        return decision.mode != "enforce" or (
+            decision.action != "reject" and decision.degraded_flags.get("skill_sedimentation") is not False
+        )
 
     def process_batch(
         self, *, account_id: str, worker_id: str, limit: int = 20,
@@ -943,8 +1003,8 @@ class SkillSedimentationService:
         }
         # Lease just in time, but drain up to the configured batch size.
         for _ in range(limit):
-            if should_stop():
-                break
+            if should_stop() or not self._quota_allows_skill_work(account_id):
+                return result
             turns = self._store.claim_skill_candidates(
                 account_id=account_id, worker_id=worker_id, limit=1,
                 lease_seconds=self._settings.lease_seconds,
@@ -993,7 +1053,7 @@ class SkillSedimentationService:
             limit=limit,
         )
         for cohort in ready:
-            if should_stop():
+            if should_stop() or not self._quota_allows_skill_work(account_id):
                 break
             evidence = self._store.claim_skill_evidence(
                 account_id=account_id,
@@ -1039,6 +1099,13 @@ class SkillSedimentationService:
                 max_prompt_chars=self._settings.max_prompt_chars,
             ),
             should_stop,
+        )
+        self._record_skill_billing(
+            account_id=turn["account_id"],
+            agent_id=turn["agent_id"],
+            sub_operation="assess",
+            idempotency_key=f"skill-assess:{turn['uri']}",
+            metadata={"turn_uri": turn["uri"]},
         )
         capability = _slug(assessment.get("capability_key", ""))
         scores = [_score(assessment.get(key)) for key in ("success", "reusability", "specificity")]
@@ -1113,6 +1180,8 @@ class SkillSedimentationService:
             account_id=turn["account_id"], uri=turn["uri"], worker_id=worker_id,
             capability_key=capability, assessment=safe_assessment,
         ):
+            return "assessed"
+        if should_stop() or not self._quota_allows_skill_work(turn["account_id"]):
             return "assessed"
         minimum_evidence = max(
             self._settings.min_evidence_turns,
@@ -1491,6 +1560,7 @@ class SkillSedimentationService:
         self._raise_if_stopping(should_stop)
         self._publisher.write_node(ctx, node)
         self._publisher.consume(turn["account_id"], evidence, uri, worker_id)
+        self._record_skill_publication(ctx, publication, source="failed-trace-refinement")
         return "published"
 
     def _compile_and_publish(
@@ -1512,9 +1582,9 @@ class SkillSedimentationService:
             staged_evidence = [item for item in evidence if item["uri"] in staged_uris]
             if not staged_evidence:
                 raise UnsafeTraceError("staged publication has no owned evidence")
-            return self._publisher.resume_staged(
-                ctx, staged_evidence, publication, worker_id
-            )
+            outcome = self._publisher.resume_staged(ctx, staged_evidence, publication, worker_id)
+            self._record_skill_publication(ctx, publication)
+            return outcome
         evidence_records = []
         source_evidence_records = []
         all_tools: set[str] = set()
@@ -1940,6 +2010,7 @@ class SkillSedimentationService:
         self._raise_if_stopping(should_stop)
         self._publisher.write_node(ctx, node)
         self._publisher.consume(turn["account_id"], evidence, uri, worker_id)
+        self._record_skill_publication(ctx, publication, capability_key=capability)
         return "published"
 
     def _publish_support_update(
@@ -2013,6 +2084,7 @@ class SkillSedimentationService:
         self._raise_if_stopping(should_stop)
         self._publisher.write_node(ctx, node)
         self._publisher.consume(ctx.account_id, evidence, target.uri, worker_id)
+        self._record_skill_publication(ctx, publication, support_update=True)
         return "published"
 
     def _run_external(

@@ -301,8 +301,9 @@ class AgentMemoryPolicy(MergePolicy):
 
 
 class AgentMemoryArchiveBuilder:
-    def __init__(self, llm):
+    def __init__(self, llm, *, before_summary=None):
         self.llm = llm
+        self._before_summary = before_summary
 
     def build(self, candidate, plan, ctx):
         from datetime import UTC, datetime
@@ -315,9 +316,11 @@ class AgentMemoryArchiveBuilder:
         )
         fields = deepcopy(plan.merged_fields["agent_memory_fields"])
         state = deepcopy(plan.merged_fields["agent_memory_context"])
-        grounding = [g for unit in memory_units(candidate.category, fields) for g in unit["grounding"]]
-        abstract, overview = (summarize_agent_memory(candidate.category, fields, self.llm)
-                              if memory_units(candidate.category, fields) else ('', ''))
+        units = memory_units(candidate.category, fields)
+        grounding = [g for unit in units for g in unit["grounding"]]
+        if units and self._before_summary is not None:
+            self._before_summary()
+        abstract, overview = summarize_agent_memory(candidate.category, fields, self.llm) if units else ("", "")
         metadata = {
             "routing_key": candidate.routing_key, "agent_id": ctx.agent_id,
             "agent_memory_version": 1, "agent_memory_content_version": 3,

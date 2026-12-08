@@ -26,6 +26,8 @@ from time import monotonic, time_ns
 from typing import Any
 from uuid import uuid4
 
+from billing.context import billing_scope, copy_billing_context
+from billing.models import MeterKey, QuotaDecision, QuotaExceededError
 from commit.outbox_scope import capture_outbox_events, current_outbox_events
 from commit.write_receipts import WriteOutcomeUnknownError
 from core.errors import (
@@ -126,6 +128,7 @@ from service.extraction_retry import (
     ExtractionRetryWorker,
     is_frozen_source_retry,
     retry_failed_source,
+    source_only_reason,
     source_only_recovery,
 )
 from service.extraction_recovery_discovery import AGENT_TURN_PENDING, AGENT_TURN_READY_AT, AGENT_TURN_TASK
@@ -376,17 +379,94 @@ def _attribute_request_usage(method):
     @wraps(method)
     def _wrapped(self, params=None, *args, **kwargs):
         ctx = params.get("_ctx") if isinstance(params, dict) else None
+        if (ctx is None and isinstance(params, dict) and getattr(getattr(self, "_cfg", None), "billing_enabled", False)
+                and not (method.__name__ == "compose" and _code_memory_only_requested(params))):
+            ctx = self.build_context(params)
+            params = {**params, "_ctx": ctx}
         if not isinstance(ctx, RequestContext):
             return method(self, params, *args, **kwargs)
-        with request_usage_scope(ctx):
+        with request_usage_scope(ctx), billing_scope(ctx, stage=method.__name__):
             return method(self, params, *args, **kwargs)
 
     return _wrapped
 
 
-def _run_with_usage_scope(ctx: RequestContext, target, *args):
-    with request_usage_scope(ctx):
+def _run_with_usage_scope(ctx: RequestContext, target, *args, billing_ctx=None, stage=None, transport=None):
+    bctx = billing_ctx if billing_ctx is not None else ctx
+    with request_usage_scope(ctx), billing_scope(bctx, stage=stage, transport=transport):
         return target(*args)
+
+
+def _billing_messages_chars(messages) -> int:
+    total = 0
+    for msg in messages or ():
+        content = msg.get("content", "") if isinstance(msg, dict) else getattr(msg, "content", "")
+        if isinstance(content, str):
+            total += len(content)
+        elif isinstance(content, list):
+            for part in content:
+                if isinstance(part, dict) and isinstance(part.get("text"), str):
+                    total += len(part["text"])
+    return total
+
+
+def _runtime_billing(service, ctx):
+    cfg = getattr(service, "_cfg", None)
+    if not getattr(cfg, "billing_enabled", False) or ctx is None:
+        return None
+    return service.get_billing_service()
+
+
+def _service_billing_check_quota(service, ctx: RequestContext | None, meter_key: str):
+    billing = _runtime_billing(service, ctx)
+    if billing is not None:
+        return billing.check_quota(ctx, meter_key)
+    return None
+
+
+def _service_billing_record(
+    service,
+    *,
+    meter_key: str,
+    stage: str,
+    ctx: RequestContext | None,
+    input_units: int = 0,
+    unit_name: str = "call",
+    sub_operation: str = "*",
+    idempotency_key: str | None = None,
+    metadata: dict | None = None,
+) -> None:
+    billing = _runtime_billing(service, ctx)
+    if billing is None:
+        return
+    billing.record_operation(
+        meter_key=meter_key,
+        stage=stage,
+        ctx=ctx,
+        input_units=input_units,
+        unit_name=unit_name,
+        sub_operation=sub_operation,
+        idempotency_key=idempotency_key,
+        metadata=metadata,
+    )
+
+
+def _archive_billing_options(service, ctx: RequestContext, stage: str) -> dict:
+    if not getattr(getattr(service, "_cfg", None), "billing_enabled", False):
+        return {}
+    billing_ctx = copy_billing_context(ctx)
+
+    def bill_archive(archive_id, snapshot):
+        _service_billing_record(
+            service, meter_key=MeterKey.OP_MEMORY_WRITE, stage=stage, ctx=billing_ctx,
+            input_units=_billing_messages_chars(snapshot), unit_name="chars",
+            idempotency_key=f"{stage}:{archive_id}",
+        )
+
+    return {
+        "on_archived": bill_archive,
+        "before_background": lambda: _service_billing_check_quota(service, ctx, MeterKey.OP_MEMORY_WRITE),
+    }
 
 
 class _DisposeOperationLease:
@@ -986,7 +1066,10 @@ class MemoryService:
         from service.space_lifecycle import SpaceMemoryWorker
 
         if self._space_worker is None:
-            self._space_worker = SpaceMemoryWorker(self.get_space_repository(), self.get_llm())
+            self._space_worker = SpaceMemoryWorker(
+                self.get_space_repository(), self.get_llm(),
+                evaluate_billing_quota=self._evaluate_billing_quota if self._cfg.billing_enabled else None,
+            )
             self._space_worker.start()
             self._start_outbox_worker()
 
@@ -1203,7 +1286,14 @@ class MemoryService:
         tracker = getattr(provider, 'token_tracker', None)
         if tracker is not None:
             tracker.set_usage_store(self._get_model_usage_store())
+            if getattr(self._cfg, "billing_enabled", False) and hasattr(tracker, "set_billing_sink"):
+                tracker.set_billing_sink(self._record_provider_cost)
         return provider
+
+    def _record_provider_cost(self, payload):
+        billing = self._billing_service
+        if billing is not None:
+            billing.collector.record_provider_call(payload)
 
     @_serialize_lazy_initialization("_billing_service")
     def get_billing_service(self):
@@ -1271,6 +1361,39 @@ class MemoryService:
             with self._init_lock:
                 self._billing_service = None
         return True
+
+    def _billing_check_quota(self, ctx: RequestContext | None, meter_key: str):
+        return _service_billing_check_quota(self, ctx, meter_key)
+
+    def _evaluate_billing_quota(self, account_id: str, meter_key: str):
+        billing = self.get_billing_service()
+        if billing is not None:
+            return billing.evaluate_quota_for_account(account_id, meter_key)
+        return None
+
+    def _billing_record(
+        self,
+        *,
+        meter_key: str,
+        stage: str,
+        ctx: RequestContext | None,
+        input_units: int = 0,
+        unit_name: str = "call",
+        sub_operation: str = "*",
+        idempotency_key: str | None = None,
+        metadata: dict | None = None,
+    ) -> None:
+        _service_billing_record(
+            self,
+            meter_key=meter_key,
+            stage=stage,
+            ctx=ctx,
+            input_units=input_units,
+            unit_name=unit_name,
+            sub_operation=sub_operation,
+            idempotency_key=idempotency_key,
+            metadata=metadata,
+        )
 
     def _get_outbox_store(self, fs):
         """Create the appropriate OutboxStore implementation based on config."""
@@ -1412,6 +1535,7 @@ class MemoryService:
                 reviewer_llm=self._bind_model_usage(reviewer_cfg.create_llm()),
                 settings=SedimentationSettings.from_config(self._cfg),
                 embedder=embedder,
+                get_billing_service=self.get_billing_service,
             )
         return self._skill_sedimentation_service
 
@@ -1832,6 +1956,7 @@ class MemoryService:
         if source not in {"generated", "imported"}:
             raise ValueError("source is required and must be generated or imported")
         self._require_skill_management_role(ctx)
+        _service_billing_check_quota(self, ctx, MeterKey.OP_MEMORY_DELETE)
         node = self.read_published_skill(ctx, name, source=source)
         fs = self._require_skill_fs()
         nodes = [node]
@@ -1858,6 +1983,15 @@ class MemoryService:
                 continue
         if not deleted:
             raise FileNotFoundError("published skill not found")
+        _service_billing_record(
+            self,
+            meter_key=MeterKey.OP_MEMORY_DELETE,
+            stage="skill_delete",
+            ctx=ctx,
+            input_units=1,
+            unit_name="call",
+            metadata={"skill_name": name, "source": source},
+        )
         return {
             "name": name,
             "uri": canonical_skill_uri(name, source),
@@ -2359,14 +2493,16 @@ class MemoryService:
         batch = journal.batch
         messages = batch["messages"]
         session_time = _parse_session_time(batch.get("session_time"))
+        reason = source_only_reason()
 
         def make_chunks():
             if journal.extraction_engine == "deterministic":
                 return [messages]
-            if journal.fast_extraction == self._fast_extraction_enabled():
+            fast = bool(reason) or journal.fast_extraction
+            if fast == self._fast_extraction_enabled():
                 chunker = self._get_chunker()
             else:
-                chunker = self._get_chunker(fast=journal.fast_extraction)
+                chunker = self._get_chunker(fast=fast)
             return chunker.chunk_messages(messages, flush=True).chunks if chunker else [messages]
 
         chunks = journal.chunks(make_chunks)
@@ -2377,8 +2513,6 @@ class MemoryService:
                                          candidate_checkpoint=journal.checkpoint(f"raw:{index}"))
         aggregated = {"candidates_extracted": 0, "candidates_filtered": 0,
                       "writes_completed": 0, "writes_skipped": 0, "writes_failed": 0, "plans": []}
-        from service.extraction_retry import source_only_reason
-        reason = source_only_reason()
         if reason:
             stored_candidates, stored_plans = [], []
             for slot in list(journal.batch["slots"]):
@@ -3068,6 +3202,8 @@ class MemoryService:
         self,
         session_id: str,
         ctx: RequestContext,
+        *,
+        quota: QuotaDecision | None = None,
     ) -> SessionWindowState:
         """Get or compress session window state (Layer 2)."""
         mgr = self.get_session_manager()
@@ -3085,15 +3221,17 @@ class MemoryService:
         if not buf.should_compress():
             return window_state
 
-        # Need to compress — use RollingCompressor
+        llm_disabled = quota is not None and quota.mode == "enforce" and (
+            quota.degraded_flags.get("rolling_compress_llm") is False
+        )
+        fallback_enabled = getattr(self._cfg, "rolling_compress_fallback_enabled", False)
+        if llm_disabled and not fallback_enabled:
+            return window_state
+
         try:
             compressor = RollingCompressor(
-                llm=self.get_llm(),
-                fallback_enabled=getattr(
-                    self._cfg,
-                    "rolling_compress_fallback_enabled",
-                    False,
-                ),
+                llm=None if llm_disabled else self.get_llm(),
+                fallback_enabled=fallback_enabled,
             )
             window_state = compressor.compress(
                 buf.messages,
@@ -3418,6 +3556,9 @@ class MemoryService:
                 if getattr(fs, "dreaming_enabled", False) is True else None,
             llm=self.get_llm() if directory_summary_enabled else None,
             directory_summary_enabled=directory_summary_enabled,
+            evaluate_billing_quota=(
+                self._evaluate_billing_quota if getattr(self._cfg, "billing_enabled", False) else None
+            ),
             agent_memory_handler=self._process_agent_memory,
             edge_projection_components=self._graph_projection_components(),
             memory_projection_handler=self._scene_projection_changed
@@ -4287,8 +4428,15 @@ class MemoryService:
     ) -> ActiveCodeSearchOutcome:
         """Delegate the typed active code contract to the canonical service."""
 
-        with request_usage_scope(ctx):
-            return self._get_code_retrieval_service().search_active(request, ctx)
+        with request_usage_scope(ctx), billing_scope(ctx, stage="code_search"):
+            if getattr(self._cfg, "code_retrieval_enabled", False):
+                _service_billing_check_quota(self, ctx, MeterKey.OP_MEMORY_SEARCH)
+            outcome = self._get_code_retrieval_service().search_active(request, ctx)
+            if outcome.status in {"ok", "zero_result"} or (outcome.status == "partial_failure" and outcome.evidence):
+                _service_billing_record(
+                    self, meter_key=MeterKey.OP_MEMORY_SEARCH, stage="code_search", ctx=ctx, input_units=1,
+                )
+            return outcome
 
     # Alias for downstream adapters that use the service-level verb.
     def search_active(
@@ -4361,11 +4509,14 @@ class MemoryService:
             isinstance(max_chars, bool) or not isinstance(max_chars, int)
         ):
             raise ValueError("max_chars must be a positive integer")
-        evidence = self._get_code_retrieval_service().read_focused_snippet(
-            uri=uri,
-            ctx=ctx,
-            max_chars=max_chars,
-        )
+        with request_usage_scope(ctx), billing_scope(ctx, stage="code_snippet"):
+            if (getattr(self._cfg, "code_retrieval_enabled", False)
+                    and getattr(self._cfg, "code_retrieval_mode", "full") != "candidate_local"):
+                _service_billing_check_quota(self, ctx, MeterKey.OP_MEMORY_READ)
+            evidence = self._get_code_retrieval_service().read_focused_snippet(uri=uri, ctx=ctx, max_chars=max_chars)
+            _service_billing_record(
+                self, meter_key=MeterKey.OP_MEMORY_READ, stage="code_snippet", ctx=ctx, input_units=1,
+            )
         return _public_result_mapping(
             evidence.to_dict(),
             operation="focused code snippet",
@@ -4639,7 +4790,15 @@ class MemoryService:
 
     def read_tool_output_original(self, params: dict) -> dict:
         ctx = self._tool_output_context(params)
-        return self._get_tool_output_filter_service().recover_original(params, ctx)
+        with request_usage_scope(ctx), billing_scope(ctx, stage="tool_output_original"):
+            _service_billing_check_quota(self, ctx, MeterKey.OP_MEMORY_READ)
+            result = self._get_tool_output_filter_service().recover_original(params, ctx)
+            if result.get("ok"):
+                _service_billing_record(
+                    self, meter_key=MeterKey.OP_MEMORY_READ, stage="tool_output_original",
+                    ctx=ctx, input_units=1,
+                )
+            return result
 
     # -- Lifecycle handlers ---------------------------------------------------
 
@@ -4759,6 +4918,7 @@ class MemoryService:
             query = sanitize_query(raw)
             if not query:
                 return {"ok": True, "prefetched": 0, "reason": "empty_query"}
+            _service_billing_check_quota(self, ctx, MeterKey.OP_MEMORY_SEARCH)
 
             top_k = _positive_int(
                 params.get("prefetchTopK", getattr(self._cfg, "prefetch_top_k", 5)),
@@ -4788,10 +4948,22 @@ class MemoryService:
             ]
             topic_buffer = self.get_session_manager().get_topic_buffer(session_id)
             topic_buffer.set_pending_injection(hits)
+            _service_billing_record(
+                self,
+                meter_key=MeterKey.OP_MEMORY_SEARCH,
+                stage="prefetch",
+                ctx=ctx,
+                input_units=1,
+                unit_name="call",
+                sub_operation="prefetch",
+                metadata={"prefetched": len(hits)},
+            )
             response = {"ok": True, "prefetched": len(hits)}
             if self._agfs_retrieval_enabled and result is not None:
                 response["retrieval"] = {"mode": "vector_free", "status": "partial" if result.partial else "complete"}
             return response
+        except QuotaExceededError:
+            raise
         except Exception as exc:
             logger.warning("prefetch failed: %s", exc, exc_info=True)
             return {"ok": False, "prefetched": 0, "error": str(exc)}
@@ -5009,10 +5181,12 @@ class MemoryService:
             created_at=params.get("created_at"),
         )
 
+    @_attribute_request_usage
     @_guard_session_mutation
     def commit_session_buffer(self, params: dict) -> dict:
         session_id = params.get("sessionId", "unknown")
         ctx = params.get("_ctx") or self.build_context(params)
+        _service_billing_check_quota(self, ctx, MeterKey.OP_MEMORY_WRITE)
         buf = self.get_session_manager().get_or_create(session_id, ctx)
         pending_batch = buf.runtime_extensions.get(EXTENSION_KEY, {}).get("batch", {})
         if (buf.runtime_extensions.get(AGENT_TURN_PENDING) or pending_batch.get("agent_async")
@@ -5020,12 +5194,11 @@ class MemoryService:
             self._extraction_retry.wake(ctx, {"id": AGENT_TURN_TASK, "status": "queued"})
             return {"ok": False, "status": "processing", "retryable": True,
                     "reason": "agent_extraction_pending"}
+        options = _archive_billing_options(self, ctx, "session_commit")
         if self._tool_result_governance is not None:
-            return self._tool_result_governance.commit_session_buffer(params)
+            return self._tool_result_governance.commit_session_buffer(params, **options)
         return self.get_session_manager().commit(
-            session_id,
-            ctx,
-            wait=params.get("wait", False),
+            session_id, ctx, wait=params.get("wait", False), **options,
         )
 
     @staticmethod
@@ -5195,24 +5368,24 @@ class MemoryService:
     @_guard_session_mutation
     def compose(self, params: dict) -> dict:
         """Guard compose-only Artifact writes against concurrent session cleanup."""
-        # The explicit code-only path is isolated from generic Compose and its
-        # tool-result governance.  The upstream path remains unchanged whenever
-        # the opt-in is absent or false.
         if _code_memory_only_requested(params):
             return self._compose_impl(params)
-        if self._tool_result_externalizer is None:
-            return self._compose_impl(params)
         ctx = params.get("_ctx") or self.build_context(params)
-        session_id = params.get("sessionId") or ctx.session_id
-        buf = self.get_session_manager().begin_managed_operation(session_id, ctx)
-        try:
-            if params.get("_ctx") is None:
-                params = {**params, "_ctx": ctx}
-            return self._compose_impl(params)
-        finally:
-            buf.end_operation()
+        quota = _service_billing_check_quota(self, ctx, MeterKey.OP_MEMORY_SEARCH)
+        compose_impl = self._compose_impl if quota is None else partial(self._compose_impl, quota=quota)
+        if params.get("_ctx") is None:
+            params = {**params, "_ctx": ctx}
+        with ExitStack() as stack:
+            if self._tool_result_externalizer is not None:
+                session_id = params.get("sessionId") or ctx.session_id
+                buf = self.get_session_manager().begin_managed_operation(session_id, ctx)
+                stack.callback(buf.end_operation)
+            result = _run_with_usage_scope(ctx, compose_impl, params, stage="compose")
+        if result.get("ok") is not False:
+            _service_billing_record(self, meter_key=MeterKey.OP_MEMORY_SEARCH, stage="compose", ctx=ctx, input_units=1)
+        return result
 
-    def _compose_impl(self, params: dict) -> dict:
+    def _compose_impl(self, params: dict, *, quota: QuotaDecision | None = None) -> dict:
         """Assemble memory context for the current turn.
 
         Pipeline with 3-layer architecture:
@@ -5281,12 +5454,19 @@ class MemoryService:
             except Exception:
                 logger.warning("code-only compose context unavailable")
                 ctx = None
-            return self._compose_code_memory_only(
+            compose_code = partial(self._compose_code_memory_only,
                 messages=messages,
                 query=query,
                 ctx=ctx,
                 budget=budget_allocation,
             )
+            if ctx is None:
+                return compose_code()
+            _service_billing_check_quota(self, ctx, MeterKey.OP_MEMORY_SEARCH)
+            result = _run_with_usage_scope(ctx, compose_code, stage="compose")
+            if result.get("ok") is not False:
+                _service_billing_record(self, meter_key=MeterKey.OP_MEMORY_SEARCH, stage="compose", ctx=ctx, input_units=1)
+            return result
 
         messages = (
             deepcopy(params.get("messages", []))
@@ -5557,7 +5737,7 @@ class MemoryService:
         session_state_suffix = ""
         window_state = SessionWindowState()  # Default empty state
         try:
-            window_state = self._get_session_state(session_id, ctx)
+            window_state = self._get_session_state(session_id, ctx, quota=quota)
             skills_slot = topic_buffer.get_cached_slot("skills_summary") if topic_buffer else None
             if skills_slot is not None and skills_slot.content and not window_state.skills_text:
                 window_state.skills_text = skills_slot.content
@@ -5949,7 +6129,8 @@ class MemoryService:
             }
 
         try:
-            return store.insert(
+            _service_billing_check_quota(self, ctx, MeterKey.OP_TRACE_INGEST)
+            res = store.insert(
                 event_id=event_id,
                 account_id=ctx.account_id,
                 owner_space=ctx.user_space_name(),
@@ -5959,6 +6140,19 @@ class MemoryService:
                 content=event,
                 event_time=event_time,
             )
+            if isinstance(res, dict) and res.get("ok") and res.get("inserted", True):
+                _service_billing_record(
+                    self,
+                    meter_key=MeterKey.OP_TRACE_INGEST,
+                    stage="trace_ingest",
+                    ctx=ctx,
+                    input_units=1,
+                    unit_name="events",
+                    idempotency_key=event_id,
+                )
+            return res
+        except QuotaExceededError:
+            raise
         except Exception as exc:
             logger.warning(
                 "add_session_trace failed session=%s: %s",
@@ -5972,7 +6166,7 @@ class MemoryService:
                 "retryable": True,
             }
 
-    def _process_agent_memory(self, event):
+    def _process_agent_memory(self, event, *, require_model_quota=None):
         from server.agent_memory import process_trace_memory
 
         fs = self._get_context_fs()
@@ -5980,6 +6174,7 @@ class MemoryService:
             process_trace_memory(
                 event, trace_store=self._get_trace_event_store(),
                 outbox=self._get_outbox_store(fs), fs=fs, llm=self.get_llm(),
+                require_model_quota=require_model_quota,
                 directory_summary_enabled=self._cfg.directory_summary_enabled,
                 vector_index=None if self._agfs_retrieval_enabled else self._get_shared_vector_index(),
                 embedder=None if self._agfs_retrieval_enabled else self._get_shared_embedder(),
@@ -6287,7 +6482,6 @@ class MemoryService:
         if journal.fast_extraction:
             return None
         from extraction.summary_generator import SUMMARY_PROMPT, SUMMARY_SCHEMA
-        from service.extraction_retry import source_only_reason
         from session.compressor import SessionCompressor
 
         batch = journal.batch
@@ -6406,12 +6600,17 @@ class MemoryService:
                         collect()
 
     def _process_agent_turn(self, ctx, journal, publication_scope):
+        if not source_only_reason():
+            _service_billing_check_quota(self, ctx, MeterKey.OP_MEMORY_WRITE)
         mgr = journal.manager
         batch = journal.batch
         request_id, archive_id = batch["client_request_id"], batch["archive_id"]
         snapshot = [SessionMessage(**message) for message in batch["snapshot"]]
         write_api = self.get_write_api()
-        with self._parallel_agent_turn_summaries(ctx, journal, snapshot) as (compression, summary_future):
+        with (
+            billing_scope(ctx, transport="worker", stage="after_turn"),
+            self._parallel_agent_turn_summaries(ctx, journal, snapshot) as (compression, summary_future),
+        ):
             write_result = (self._chunk_and_extract_recoverable(
                 write_api, ctx, ctx.session_id, journal, publication_scope=publication_scope,
                 summary_future=summary_future,
@@ -6433,6 +6632,12 @@ class MemoryService:
                 journal.buffer.extraction_summary = _update_extraction_summary(
                     journal.buffer.extraction_summary, write_result)
             self._invalidate_identity_cache_if_profile_written(ctx.session_id, write_result)
+            with billing_scope(ctx, transport="worker", stage="after_turn"):
+                _service_billing_record(
+                    self, meter_key=MeterKey.OP_MEMORY_WRITE, stage="after_turn", ctx=ctx,
+                    input_units=_billing_messages_chars(batch["messages"] or snapshot), unit_name="chars",
+                    idempotency_key=f"after_turn:{archive_id}",
+                )
             journal.finish(outcome=self._archived_extraction_outcome(write_result, request_id),
                            resolve_outcome=self._resolve_write_outcome)
             return journal.buffer.runtime_extensions.get(AGENT_TURN_READY_AT)
@@ -6923,6 +7128,7 @@ class MemoryService:
                 return {"ok": False, "status": "failed", "retryable": True,
                         "error": "write API unavailable for asynchronous extraction"}
             if ready:
+                _service_billing_check_quota(self, ctx, MeterKey.OP_MEMORY_WRITE)
                 buf.runtime_extensions[AGENT_TURN_PENDING] = client_request_id
                 if ready_at_ms is None:
                     ready_at_ms = time_ns() // 1_000_000
@@ -6953,10 +7159,15 @@ class MemoryService:
 
         # Step 2: Threshold reached → extract memories + write + index + archive
         check_deadline()
+        if not source_only_reason():
+            _service_billing_check_quota(self, ctx, MeterKey.OP_MEMORY_WRITE)
         write_api = self.get_write_api()
         if write_api is None:
             logger.warning("after_turn: write API unavailable, session commit only")
-            result = mgr.commit(session_id, ctx, wait=bool(client_request_id))
+            result = mgr.commit(
+                session_id, ctx, wait=bool(client_request_id),
+                **_archive_billing_options(self, ctx, "after_turn"),
+            )
             return _complete_request({"ok": True, **result})
 
         checkpoint_enabled = isinstance(write_api, _CheckpointWriteAPI)
@@ -7040,7 +7251,14 @@ class MemoryService:
             # when the legacy LLM input has no extractable messages.
             extraction_messages = extraction_journal.batch["messages"]
 
+        write_billing_ctx = copy_billing_context(ctx, stage="after_turn")
+
         def _finish_archived_batch(write_result=None):
+            _service_billing_record(
+                self, meter_key=MeterKey.OP_MEMORY_WRITE, stage="after_turn", ctx=write_billing_ctx or ctx,
+                input_units=_billing_messages_chars(extraction_messages or archive_snapshot), unit_name="chars",
+                idempotency_key=f"after_turn:{archive_id}",
+            )
             write_result = write_result or {}
             if extraction_journal is not None:
                 completed_outcome.update(extraction_journal.finish(
@@ -7160,6 +7378,7 @@ class MemoryService:
         def _background_extract_write():
             start_time = _time.monotonic()
             try:
+                _service_billing_check_quota(self, ctx, MeterKey.OP_MEMORY_WRITE)
                 with mgr.parallel_archive_compression(
                     archive_snapshot, session_id, ctx, extraction_journal, archive_id=archive_id,
                 ) as compression_work:
@@ -7258,6 +7477,9 @@ class MemoryService:
                         commit_result.get("archived"),
                         int((_time.monotonic() - start_time) * 1000),
                     )
+            except QuotaExceededError:
+                _rewind_failed_archive_watermark()
+                raise
             except Exception as exc:
                 rewound = buf.rewind_watermark_to_ids(archive_snapshot_ids)
                 logger.error(
@@ -7293,7 +7515,8 @@ class MemoryService:
                 if guard is not None and guard.post_commit_drain:
                     self._async_drain(account_id=ctx.account_id)
             except Exception as exc:
-                logger.error("fenced background extraction stopped session=%s: %s", session_id[:8], exc)
+                if not isinstance(exc, QuotaExceededError):
+                    logger.error("fenced background extraction stopped session=%s: %s", session_id[:8], exc)
                 self._extraction_retry.wake(ctx, pending_task or {})
             finally:
                 if not ran:
@@ -7448,7 +7671,9 @@ class MemoryService:
                     "extraction_archive_id": archive_id, "client_request_id": extraction_journal_request_id}
         try:
             self._launch_migration_background(
-                target=lambda: _run_with_usage_scope(ctx, _background_owned),
+                target=lambda: _run_with_usage_scope(
+                    ctx, _background_owned, billing_ctx=write_billing_ctx, stage="after_turn", transport="worker",
+                ),
                 name=f"extract-{session_id[:8]}",
             )
         except Exception as exc:
@@ -7579,9 +7804,10 @@ class MemoryService:
         except Exception as exc:
             return {"ok": False, "compacted": False, "status": "needs_confirmation",
                     "retryable": False, "error": "durable extraction state unavailable: " + str(exc)}
+        _service_billing_check_quota(self, ctx, MeterKey.OP_MEMORY_COMPACT)
         buf = self.get_session_manager().begin_managed_operation(session_id, ctx)
         try:
-            with request_usage_scope(ctx), buf.lifecycle_lock:
+            with request_usage_scope(ctx), billing_scope(ctx, stage="compact"), buf.lifecycle_lock:
                 return self._compact_impl(params)
         except UsagePersistenceError as exc:
             return {"compacted": False, **self._lifecycle_usage_failure(exc, params, buf, ctx)}
@@ -7696,6 +7922,19 @@ class MemoryService:
         )
         tokens_after = context.get("estimatedTokens", 0)
         self._apply_compact_short_term_index_mode(params)
+        archive_id = commit_result.get("archive_id") or prepared.get("archive_id") or f"{session_id}:{ctx.trace_id}"
+        compact_chars = _billing_messages_chars(prepared.get("messages") or [])
+        if compact_chars == 0 and tokens_before:
+            compact_chars = int(tokens_before) * 4
+        _service_billing_record(
+            self,
+            meter_key=MeterKey.OP_MEMORY_COMPACT,
+            stage="compact",
+            ctx=ctx,
+            input_units=compact_chars,
+            unit_name="chars",
+            idempotency_key=f"compact:{archive_id}",
+        )
 
         result = {
             "ok": True,
@@ -7921,9 +8160,10 @@ class MemoryService:
         except Exception as exc:
             return {"ok": False, "status": "needs_confirmation", "retryable": False,
                     "error": "durable extraction state unavailable: " + str(exc)}
+        _service_billing_check_quota(self, ctx, MeterKey.OP_MEMORY_COMPACT)
         buf = self.get_session_manager().begin_managed_operation(session_id, ctx)
         try:
-            with request_usage_scope(ctx), buf.lifecycle_lock:
+            with request_usage_scope(ctx), billing_scope(ctx, stage="prepare_compaction"), buf.lifecycle_lock:
                 with buf.lifecycle_source_scope() as conflict:
                     if conflict is not None:
                         return {"ok": False, "status": "processing", "retryable": True,
@@ -8062,6 +8302,18 @@ class MemoryService:
             extraction_config=self._new_extraction_config(buf))
 
     def bootstrap(self, params: dict) -> dict:
+        ctx = params.get("_ctx") if isinstance(params, dict) else None
+        if ctx is None and getattr(self._cfg, "billing_enabled", False):
+            ctx = self.build_context(params)
+        _service_billing_check_quota(self, ctx, MeterKey.OP_MEMORY_READ)
+        _service_billing_record(
+            self,
+            meter_key=MeterKey.OP_MEMORY_READ,
+            stage="bootstrap",
+            ctx=ctx,
+            input_units=1,
+            unit_name="call",
+        )
         return {"bootstrapped": True}
 
     def prepare_subagent_spawn(self, params: dict) -> dict:
@@ -8087,10 +8339,13 @@ class MemoryService:
             return
         try:
             needs_confirmation = isinstance(exc, (RecoveryNeedsConfirmationError, WriteOutcomeUnknownError))
+            detail = error_fields(exc, journal.batch.get("client_request_id", ""))
+            if isinstance(exc, QuotaExceededError):
+                detail["http_status"] = exc.http_status
+                detail["error_detail"].update(code=exc.error_code, component="billing", retry_action="retry_same_request")
             failure = {"status": "needs_confirmation" if needs_confirmation else "failed",
                        "retryable": retryable and not needs_confirmation,
-                       "error": str(exc),
-                       **error_fields(exc, journal.batch.get("client_request_id", ""))}
+                       "error": str(exc), **detail}
             journal.mutate(lambda batch: batch["lifecycle"].update(last_error=failure))
         except Exception:
             logger.exception("lifecycle failure checkpoint unavailable: session=%s", journal.buffer.session_id[:8])
@@ -8101,16 +8356,23 @@ class MemoryService:
         if not snapshot:
             return
         ctx = params.get("_ctx") or self.build_context(params)
+        _service_billing_check_quota(self, ctx, MeterKey.OP_MEMORY_WRITE)
         journal = self._dispose_journal(mgr, buf, ctx, snapshot)
+        archive_id = journal.batch["archive_id"]
         try:
             self._update_lifecycle_error(journal)
             archived = self.get_write_api().write_raw_chunk(
                 messages=[{"role": message.role, "content": message.content, "id": message.id} for message in snapshot],
-                ctx=ctx, session_id=journal.batch["archive_id"], chunk_index=0,
+                ctx=ctx, session_id=archive_id, chunk_index=0,
                 session_time=_parse_session_time(journal.batch.get("session_time")),
                 candidate_checkpoint=journal.checkpoint("raw:source"))
             if not archived.get("target_uri"):
                 raise RecoveryPersistenceError("dispose source archive requires confirmation")
+            _service_billing_record(
+                self, meter_key=MeterKey.OP_MEMORY_WRITE, stage="dispose", ctx=ctx,
+                input_units=_billing_messages_chars(snapshot), unit_name="chars",
+                idempotency_key=f"dispose:{archive_id}",
+            )
             journal.finish(outcome={"semantic_status": "DEGRADED", "request_status": "DEGRADED",
                 "source_status": "RAW_ARCHIVED", "raw_source_uris": [archived["target_uri"]],
                 "error_detail": {"code": "SEMANTIC_EXTRACTION_SKIPPED", "component": "extraction",
@@ -8135,7 +8397,8 @@ class MemoryService:
                     and not callable(getattr(type(fs), "session_recovery_lock", None))):
                 with buf.lifecycle_lock:
                     _run_with_usage_scope(ctx, self._run_dispose_background_impl,
-                                          mgr, session_id, params, ctx, buf, source_snapshot)
+                                          mgr, session_id, params, ctx, buf, source_snapshot,
+                                          stage="dispose", transport="worker")
                 return
             try:
                 effective_ctx = ctx or self.build_context(params)
@@ -8155,7 +8418,8 @@ class MemoryService:
                             continue
                         with buf.lifecycle_lock:
                             _run_with_usage_scope(effective_ctx, self._run_dispose_background_impl,
-                                                  mgr, session_id, params, effective_ctx, buf, source_snapshot)
+                                                  mgr, session_id, params, effective_ctx, buf, source_snapshot,
+                                                  stage="dispose", transport="worker")
                         if guard is not None:
                             guard.ensure_owned()
                     if guard is not None and guard.post_commit_drain:
@@ -8196,6 +8460,11 @@ class MemoryService:
                     if pending_ids else buf.messages[buf.extraction_watermark:])
                 durable_flush = (snapshot and sum(len(message.content) // 4 for message in snapshot) >= 200
                                  and any(message.role != "assistant" for message in snapshot))
+            pending = buf.runtime_extensions.get(EXTENSION_KEY, {}).get("batch", {})
+            source_only = pending.get("lifecycle", {}).get("source_only_reason")
+            if durable_flush and not source_only and getattr(self._cfg, "billing_enabled", False):
+                ctx = ctx or self.build_context(params)
+                _service_billing_check_quota(self, ctx, MeterKey.OP_MEMORY_WRITE)
             if durable_flush and (isinstance(self._write_api, _CheckpointWriteAPI)
                     or getattr(self.get_write_api, "__func__", None) is MemoryService.get_write_api):
                 write_api = self.get_write_api()
@@ -8270,6 +8539,9 @@ class MemoryService:
                 if isinstance(write_api, _CheckpointWriteAPI):
                     journal = self._dispose_journal(mgr, buf, effective_ctx, snapshot)
                     extraction_messages = journal.batch["messages"]
+                if journal is None or not journal.batch["lifecycle"].get("source_only_reason"):
+                    _service_billing_check_quota(self, effective_ctx, MeterKey.OP_MEMORY_WRITE)
+                if journal is not None:
                     self._update_lifecycle_error(journal)
                 tool_stats_text = ""
                 try:
@@ -8304,6 +8576,7 @@ class MemoryService:
                 self._invalidate_identity_cache_if_profile_written(session_id, write_result)
                 self.drain_outbox_sync(account_id=effective_ctx.account_id)
                 if journal is not None:
+                    billing_source = journal.batch["archive_id"]
                     raw_uris = [operation["plan"]["target_uri"]
                         for slot, record in journal.batch["slots"].items() if slot.startswith("raw:")
                         for operation in record["operations"].values() if operation.get("status") == "complete"]
@@ -8311,6 +8584,11 @@ class MemoryService:
                     outcome.update({key: deepcopy(write_result[key]) for key in
                         ("writes_completed", "candidates_extracted", "recovery_mode", "failed_nodes")
                         if key in write_result})
+                    _service_billing_record(
+                        self, meter_key=MeterKey.OP_MEMORY_WRITE, stage="dispose", ctx=effective_ctx,
+                        input_units=_billing_messages_chars(extraction_messages), unit_name="chars",
+                        idempotency_key=f"dispose:{billing_source}",
+                    )
                     journal.finish(outcome={**outcome, "source_status": "RAW_ARCHIVED", "raw_source_uris": raw_uris},
                                    resolve_outcome=self._resolve_write_outcome)
                 else:

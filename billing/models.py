@@ -606,17 +606,22 @@ class QuotaDecision:
     reason: str = ""
     http_status: int = 200
 
+    def to_status_dict(self) -> dict[str, Any]:
+        return {
+            "action": self.action, "mode": self.mode, "warning": bool(self.warning),
+            "degraded_flags": dict(self.degraded_flags), "reason": self.reason,
+        }
+
     def to_dict(self) -> dict[str, Any]:
         return {
-            "action": self.action, "mode": self.mode, "account_id": self.account_id,
+            **self.to_status_dict(), "account_id": self.account_id,
             "meter_key": self.meter_key, "used_milli_credits": int(self.used_milli_credits),
             "used_credits": milli_credits_to_credits(self.used_milli_credits),
             "limit_milli_credits": int(self.limit_milli_credits),
             "limit_credits": milli_credits_to_credits(self.limit_milli_credits),
             "balance_milli_credits": int(self.balance_milli_credits),
             "balance_credits": milli_credits_to_credits(self.balance_milli_credits),
-            "usage_pct": round(float(self.usage_pct), 2), "warning": bool(self.warning),
-            "degraded_flags": dict(self.degraded_flags), "reason": self.reason,
+            "usage_pct": round(float(self.usage_pct), 2),
         }
 
 
