@@ -158,11 +158,17 @@ def test_split_mysql_schema_statements_handles_triggers_and_literals():
 
     stmts = split_mysql_schema_statements()
     triggers = [s for s in stmts if s.upper().startswith("CREATE TRIGGER")]
-    assert len(triggers) == 4
     assert "trg_invalidate_edge_projections" in triggers[0] and triggers[0].rstrip().endswith("END")
     assert "trg_remove_edge_projections" in triggers[1] and triggers[1].rstrip().endswith("END")
     assert "trg_remember_workspace_sync_account" in triggers[2]
     assert "trg_remember_outbox_account" in triggers[3]
+    storage_tables = {"context_nodes", "relation_edges", "session_archives", "trace_events", "trace_sessions", "trace_session_events"}
+    storage_triggers = [s.split()[3:7] for s in triggers if s.startswith("CREATE TRIGGER trg_billing_storage_account_")]
+    assert sorted(storage_triggers) == sorted(
+        ["AFTER", event, "ON", table] for table in storage_tables for event in ("INSERT", "UPDATE")
+    )
+    backfill, = [s for s in stmts if s.startswith("INSERT IGNORE INTO billing_storage_accounts")]
+    assert all(f"SELECT account_id FROM {table}" in backfill for table in storage_tables)
     assert any("CREATE TABLE IF NOT EXISTS session_archives" in s for s in stmts)
     assert any("CREATE TABLE IF NOT EXISTS skill_work_accounts" in s for s in stmts)
 
@@ -229,10 +235,7 @@ def test_apply_mysql_schema_recovers_from_partial_initialization():
     # Run 2 retries from partial state: skips errno 1359 on the first trigger and creates all remaining objects.
     cur.fail_on_stmt_idx = None
     assert apply_mysql_schema(cur) == len(stmts)
-    assert cur.triggers == {
-        "trg_invalidate_edge_projections", "trg_remove_edge_projections", "trg_remember_workspace_sync_account",
-        "trg_remember_outbox_account",
-    }
+    assert cur.triggers == {s.split()[2] for s in stmts if s.startswith("CREATE TRIGGER ")}
     assert "session_archives" in cur.tables
     assert "skill_work_accounts" in cur.tables
     assert "billing_credit_events" in cur.tables

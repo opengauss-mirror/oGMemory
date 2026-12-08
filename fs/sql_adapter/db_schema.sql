@@ -978,6 +978,45 @@ CREATE TABLE IF NOT EXISTS billing_known_accounts (
     updated_at TIMESTAMPTZ  NOT NULL DEFAULT NOW()
 );
 
+CREATE OR REPLACE FUNCTION ogmem_register_billing_storage_account()
+RETURNS TRIGGER LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog AS $$
+BEGIN
+    IF NEW.account_id IS NOT NULL AND NEW.account_id <> '' THEN
+        EXECUTE format(
+            'INSERT INTO %I.billing_storage_accounts (account_id) SELECT $1 '
+            'WHERE NOT EXISTS (SELECT 1 FROM %I.billing_storage_accounts WHERE account_id = $1)',
+            TG_TABLE_SCHEMA, TG_TABLE_SCHEMA
+        ) USING NEW.account_id;
+    END IF;
+    RETURN NEW;
+EXCEPTION WHEN unique_violation THEN
+    RETURN NEW;
+END $$;
+REVOKE ALL ON FUNCTION ogmem_register_billing_storage_account() FROM PUBLIC;
+
+DO $$ DECLARE source_table text;
+BEGIN
+    CREATE TABLE billing_storage_accounts (account_id VARCHAR(128) PRIMARY KEY);
+    FOREACH source_table IN ARRAY ARRAY[
+        'context_nodes', 'relation_edges', 'session_archives', 'trace_events', 'trace_sessions', 'trace_session_events'
+    ] LOOP
+        EXECUTE format('ALTER TABLE %I NO FORCE ROW LEVEL SECURITY', source_table);
+        EXECUTE format(
+            'INSERT INTO billing_storage_accounts (account_id) '
+            'SELECT DISTINCT src.account_id FROM %I src WHERE src.account_id <> '''' '
+            'AND NOT EXISTS (SELECT 1 FROM billing_storage_accounts known WHERE known.account_id = src.account_id)',
+            source_table
+        );
+        EXECUTE format('ALTER TABLE %I FORCE ROW LEVEL SECURITY', source_table);
+        EXECUTE format(
+            'CREATE TRIGGER trg_billing_storage_account AFTER INSERT OR UPDATE OF account_id ON %I '
+            'FOR EACH ROW EXECUTE PROCEDURE ogmem_register_billing_storage_account()',
+            source_table
+        );
+    END LOOP;
+EXCEPTION WHEN duplicate_table THEN NULL;
+END $$;
+
 -- Tenant RLS isolation on customer-facing billing tables
 ALTER TABLE billing_credit_events ENABLE ROW LEVEL SECURITY;
 ALTER TABLE billing_credit_events FORCE ROW LEVEL SECURITY;
