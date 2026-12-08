@@ -490,7 +490,7 @@ Billing is disabled by default. Set `auth.role_control_enabled: true` when enabl
 | --- | --- | --- | --- |
 | `billing.enabled` | `OGMEM_BILLING_ENABLED` | `false` | Enables dual-ledger Memory Credits metering, `QuotaGuard`, `/api/v1/billing/*` and scoped billing exports. The environment variable applies when the YAML field is omitted. |
 | `billing.storage_backend` | `OGMEM_BILLING_STORAGE_BACKEND` | `auto` | Billing ledger backend. `auto` selects SQL for pure openGauss/PostgreSQL storage and AGFS LocalFS otherwise. |
-| `billing.rate_card_path` | `OGMEM_BILLING_RATE_CARD_PATH` | Built-in defaults | Optional custom YAML rate card path (defaults to `billing/default_rate_cards.yaml`) |
+| `billing.rate_card_path` | `OGMEM_BILLING_RATE_CARD_PATH` | `billing/billing.policy.yaml` | Declarative billing policy for metering units, capability labels, and initial plans. Legacy rate cards are supported. |
 | `billing.flush_interval_ms` / `flush_batch_size` / `queue_max_size` | `OGMEM_BILLING_FLUSH_INTERVAL_MS` / `OGMEM_BILLING_FLUSH_BATCH_SIZE` / `OGMEM_BILLING_QUEUE_MAX_SIZE` | `1000` / `200` / `50000` | Async batch flush cadence (ms), max batch size, and in-memory buffer limit |
 | `billing.wal_fallback_dir` | `OGMEM_BILLING_WAL_FALLBACK_DIR` | `./billing_wal` | Local JSONL WAL directory used during store outages (auto-replayed idempotently on recovery) |
 | `billing.storage_snapshot_enabled` / `storage_snapshot_interval_sec` | `OGMEM_BILLING_STORAGE_SNAPSHOT_ENABLED` / `OGMEM_BILLING_STORAGE_SNAPSHOT_INTERVAL_SEC` | `true` / `3600` | Hourly long-term storage snapshot metering toggle and interval (seconds) |

@@ -46,13 +46,20 @@ window.billingPanel = (() => {
   let usageCursors = [''];
   let usageEvents = [];
   let reqId = 0;
+  let policyCatalog = null;
+  const defaultMeterOptions = meterFilterEl?.innerHTML;
+  const defaultGroupOptions = groupEl?.innerHTML;
 
   const roleName = () => (state.tenantScope?.role_control_active ? String(state.tenantScope.role || '').toUpperCase() : '');
   const isAdminOrRoot = () => { const r = roleName(); return r === 'ADMIN' || r === 'ROOT'; };
   const isRoot = () => roleName() === 'ROOT';
   const currentAccount = () => state.accountId || state.tenantScope?.account_id;
   const accountParams = () => isRoot() && currentAccount() ? { account_id: currentAccount() } : {};
-  const capabilityName = (k) => CAPABILITIES[k] || k || '其他操作';
+  const catalogMatches = (entry) => entry && entry.account === currentAccount()
+    && entry.credential === state.apiKey && entry.role === roleName();
+  const currentCatalog = () => catalogMatches(policyCatalog) ? policyCatalog.data : null;
+  const capabilityName = (k) => currentCatalog()?.capabilities?.find((cap) => cap.id === k)?.label
+    || CAPABILITIES[k] || k || '其他操作';
   const resetUsagePaging = () => { usagePage = 0; usageCursors = ['']; };
   const topupStorageKey = (scope, account) => 'ogmemory-viewer-topup:' + JSON.stringify([scope.account_id, scope.user_id, account]);
 
@@ -155,6 +162,54 @@ window.billingPanel = (() => {
 
   const apiGet = (path, params) => fetchJson(apiUrl(path, params), { signal: AbortSignal.timeout(VIEWER_REQUEST_TIMEOUT_MS) });
 
+  const GROUP_FIELDS = { meter: 'meter_key', stage: 'stage', user: 'user_id', agent: 'agent_id', session: 'session_id' };
+  const unitMeta = (unit) => currentCatalog()?.metric_units?.[unit];
+
+  function resetCatalog() {
+    policyCatalog = null;
+    if (meterFilterEl) meterFilterEl.innerHTML = defaultMeterOptions;
+    if (groupEl) groupEl.innerHTML = defaultGroupOptions;
+  }
+
+  function replaceOptions(select, choices, preferred) {
+    if (!select || !choices.length) return;
+    const previous = select.value;
+    select.replaceChildren(...choices.map(([key, label]) => new Option(label, key)));
+    select.value = choices.some(([key]) => key === previous) ? previous : preferred;
+    if (!select.selectedOptions.length) select.selectedIndex = 0;
+  }
+
+  async function loadCatalog(currentId, refresh = false) {
+    const cached = currentCatalog();
+    if (cached && !refresh) return cached;
+    const scope = { account: currentAccount(), credential: state.apiKey, role: roleName() };
+    const data = await apiGet('/api/v1/billing/pricing', accountParams());
+    if (currentId !== reqId || !catalogMatches(scope)) return null;
+    policyCatalog = { ...scope, data };
+    const meterLabels = new Map(Object.entries(CAPABILITIES));
+    for (const cap of data.capabilities || []) {
+      if (cap.id && cap.label) meterLabels.set(cap.id, cap.label);
+    }
+    replaceOptions(meterFilterEl, [['', '全部能力'], ...meterLabels], '');
+    const dimensions = (data.analytics_dimensions || [])
+      .filter((item) => Object.hasOwn(GROUP_FIELDS, item.key))
+      .map((item) => [item.key, item.key === 'session' && !item.label.endsWith('（仅操作费用）')
+        ? item.label + '（仅操作费用）' : item.label]);
+    replaceOptions(groupEl, dimensions, 'meter');
+    return data;
+  }
+
+  function fmtMetricScale(units, name) {
+    const n = Number(units || 0);
+    if (!Number.isFinite(n)) return '—';
+    const meta = unitMeta(name);
+    const divisor = Number(meta?.display_divisor || (name === 'duration_ms' ? 1000 : 1));
+    const label = meta?.label || (name === 'duration_ms' ? '秒（不含重试）' : UNITS[name] || name || '次');
+    return (n / (Number.isFinite(divisor) && divisor > 0 ? divisor : 1)).toLocaleString('en-US', {
+      maximumFractionDigits: name === 'duration_ms' ? 2 : 3,
+    }) + ' ' + label;
+  }
+
   async function loadOverview(currentId) {
     const baseParams = periodParams();
     const groupBy = groupEl?.value || 'meter';
@@ -197,8 +252,8 @@ window.billingPanel = (() => {
 
     renderTrend(trend.series || []);
 
-    const keyField = { meter: 'meter_key', user: 'user_id', agent: 'agent_id', session: 'session_id' }[groupBy] || 'meter_key';
-    const dimTitle = { meter: '记忆能力', user: '用户', agent: 'Agent', session: '会话' }[groupBy] || '记忆能力';
+    const keyField = GROUP_FIELDS[groupBy] || 'meter_key';
+    const dimTitle = groupEl?.selectedOptions[0]?.textContent || '记忆能力';
     const rows = (summary.breakdown || []).map((r) => {
       const credits = Number(r.credits || 0);
       const rawKey = r[keyField] || '';
@@ -216,7 +271,8 @@ window.billingPanel = (() => {
   function openEventDetail(idx) {
     const ev = usageEvents[idx];
     if (!ev || !detailDialog || !detailFields) return;
-    const unitStr = `${Number(ev.input_units || 0).toLocaleString('en-US')} ${UNITS[ev.unit_name] || ev.unit_name || '次'}`;
+    const unitStr = fmtMetricScale(ev.input_units, ev.unit_name);
+    const metadata = ev.metadata || {};
     const rows = [
       ['记忆能力', capabilityName(ev.meter_key)],
       ['执行阶段', STAGES[ev.stage] || ev.stage || '—'],
@@ -229,6 +285,13 @@ window.billingPanel = (() => {
       ['费率版本', `v${ev.rate_card_version ?? 1}`],
       ['流水编号', ev.event_id ? `<code>${escapeHtml(ev.event_id)}</code>` : '—', true],
     ];
+    if (metadata.effective_duration_ms != null) {
+      const duration = fmtMetricScale(metadata.effective_duration_ms, 'duration_ms');
+      const retry = Number(metadata.retry_count || 0);
+      const excluded = retry > 0 ? ' · 排除 ' + retry + ' 次重试（'
+        + (Number(metadata.retry_excluded_ms || 0) / 1000).toFixed(2) + ' 秒）' : '';
+      rows.push(['有效耗时', duration + excluded]);
+    }
     detailFields.innerHTML = rows.map(([k, v, raw]) => `<dt>${escapeHtml(k)}</dt><dd>${raw ? v : escapeHtml(v)}</dd>`).join('');
     detailDialog.showModal();
   }
@@ -337,32 +400,33 @@ window.billingPanel = (() => {
   }
 
   async function loadPricing(currentId) {
-    const data = await apiGet('/api/v1/billing/pricing', accountParams());
-    if (currentId !== reqId) return;
-    if ($('#billing-pricing-version')) $('#billing-pricing-version').textContent = `v${data.rate_card_version ?? 1}`;
-    const subTags = {
-      'op.memory.search': { '*': '标准', prefetch: '预取' },
-      'op.skill.sediment': { '*': '通用', assess: '评估', publish: '发布' },
-    };
+    const data = await loadCatalog(currentId, true);
+    if (!data) return;
+    const policy = data.policy_id && data.policy_id !== 'default' ? data.policy_id + ' · ' : '';
+    if ($('#billing-pricing-version')) $('#billing-pricing-version').textContent = policy + 'v' + (data.rate_card_version ?? 1);
+
     const grouped = new Map();
-    for (const r of (data.rules || [])) {
-      if (String(r.meter_key).startsWith('storage.')) continue;
-      if (!grouped.has(r.meter_key)) grouped.set(r.meter_key, []);
-      grouped.get(r.meter_key).push(r);
+    for (const rule of data.rules || []) {
+      if (String(rule.meter_key).startsWith('storage.')) continue;
+      const rows = grouped.get(rule.meter_key) || [];
+      grouped.set(rule.meter_key, [...rows, rule]);
     }
-    const rows = Array.from(grouped.entries()).map(([mkey, items]) => {
-      const text = items.map((r) => {
-        const operation = r.sub_operation.split('~route:', 1)[0];
-        const transports = (r.transports || []).map((name) => TRANSPORTS[name] || name);
-        const stages = (r.stages || []).map((name) => STAGES[name] || name);
-        const scope = [...transports, ...stages].join(' / ');
-        const name = subTags[mkey]?.[operation] || (operation === '*' ? '' : operation);
-        const label = [scope, name].filter(Boolean).join(' · ') || '默认';
-        return items.length === 1 && !scope && !name ? formatRuleFormula(r) : `${label} ${formatRuleFormula(r)}`;
+    const rows = Array.from(grouped.entries()).map(([meter, rules]) => {
+      const units = [...new Set(rules.map((rule) => rule.unit_label).filter(Boolean))];
+      const formula = rules.map((rule) => {
+        const operation = rule.display_sub_operation ?? rule.sub_operation;
+        const stageLabels = (rule.stages || []).map(stage => STAGES[stage] || stage);
+        const entryLabels = (rule.transports || []).map(entry => TRANSPORTS[entry] || entry);
+        const routeLabel = [...entryLabels, ...stageLabels].join(' / ');
+        const name = operation?.startsWith('metric:') ? (rule.tag ? '' : rule.unit_label) : operation === '*'
+          ? (rules.length > 1 && !routeLabel ? '默认' : '') : operation;
+        const labels = [routeLabel, rule.tag, name, rule.billing_mode === '*' ? '' : rule.billing_mode];
+        const qualifier = [...new Set(labels.filter(Boolean))].join(' · ');
+        return [qualifier, rule.formula || formatRuleFormula(rule)].filter(Boolean).join(' ');
       }).join('；');
-      return [capabilityName(mkey), text];
+      return [capabilityName(meter), units.join(' / ') || '—', formula];
     });
-    renderTable($('#billing-pricing-wrap'), [{ label: '记忆能力' }, { label: '计费规则' }], rows, '暂无计费标准');
+    renderTable($('#billing-pricing-wrap'), [{ label: '记忆能力' }, { label: '计量单位' }, { label: '计费规则' }], rows, '暂无计费标准');
   }
 
   function showDisabled() {
@@ -383,6 +447,11 @@ window.billingPanel = (() => {
     }
     try {
       disabledEl.hidden = true;
+      if (policyCatalog && !catalogMatches(policyCatalog)) resetCatalog();
+      if (activeTab === 'overview' || activeTab === 'usage') {
+        await loadCatalog(currentId).catch(() => null);
+        if (currentId !== reqId) return;
+      }
       if (activeTab === 'overview') await loadOverview(currentId);
       else if (activeTab === 'usage') await loadUsage(currentId, pageTarget);
       else if (activeTab === 'wallet') await loadWallet(currentId, pageTarget);
@@ -485,6 +554,7 @@ window.billingPanel = (() => {
     for (const id of details) $('#billing-' + id).replaceChildren();
     resetUsagePaging();
     usageEvents = [];
+    resetCatalog();
     setStatus('');
   }
 
@@ -519,7 +589,7 @@ window.billingPanel = (() => {
   groupEl?.addEventListener('change', () => load());
   granEl?.addEventListener('change', () => load());
   meterFilterEl?.addEventListener('change', () => { resetUsagePaging(); load(0); });
-  $('#billing-refresh')?.addEventListener('click', () => { setStatus(''); load(0); });
+  $('#billing-refresh')?.addEventListener('click', () => { policyCatalog = null; setStatus(''); load(0); });
   exportCsvBtn?.addEventListener('click', () => triggerExport('csv'));
   exportJsonBtn?.addEventListener('click', () => triggerExport('json'));
   $('#billing-topup-form')?.addEventListener('submit', submitTopup);

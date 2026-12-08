@@ -252,9 +252,11 @@ class CreditCalculator:
             self._rule_entries = [(r, 1) for r in rules]
             self._index_rules_unlocked()
 
-    def effective_credit_rules(self, rate_card_id: str, billing_mode: str) -> list[RateCardRule]:
+    def effective_credit_rules(
+        self, rate_card_id: str, billing_mode: str, *, pricing_at: datetime | None = None,
+    ) -> list[RateCardRule]:
         with self._lock:
-            now = utc_now()
+            now = pricing_at if pricing_at is not None else utc_now()
             if self._next_transition_at is not None and now >= self._next_transition_at:
                 self._index_rules_unlocked(now)
             selected: list[RateCardRule] = []
