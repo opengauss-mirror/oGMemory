@@ -50,6 +50,58 @@ flowchart LR
 - **置信度派生**：`confidence = min(1.0, len(supporting_node_ids) * 0.1 + pagerank * 0.5)`。
 - **受限溯源查询**：`get_supporting_chain()` 使用深度上限为 5 的递归 CTE 输出完整 `Memory → Extracted → Raw` 证据链，防止环路查询放大。
 
+### 2.3 图租户隔离与存量归属迁移
+
+图节点按账号和所有者授权，读写图关系需要同时具备两个端点的可见权限。
+SQL 算子与主服务共用连接池。配置 `storage.schema_connection_string` 后，图表及共库向量索引由 schema 所有者初始化，
+算子请求使用 `storage.connection_string` 中的应用角色。
+对历史节点，管理员可以依据可信的业务记录恢复归属。等待确认归属的节点由该账号的管理员处理。
+
+#### 切换数据库对象所有者
+
+旧版由应用角色建表时，在启用独立 schema 连接前停写，备份数据库，并由数据库管理员核对应用 schema 中各业务对象的现有所有者。
+将主服务负责初始化的存量对象交接给新 schema 所有者。以下是图对象的交接，示例中的 schema 和角色须替换为实际名称。
+
+```sql
+BEGIN;
+ALTER TABLE ogmemory.graph_nodes OWNER TO ogmemory_schema_owner;
+ALTER TABLE ogmemory.graph_edges OWNER TO ogmemory_schema_owner;
+ALTER FUNCTION ogmemory.update_graph_node_timestamp()
+    OWNER TO ogmemory_schema_owner;
+ALTER FUNCTION ogmemory.calculate_pagerank_incremental(uuid, double precision, integer)
+    OWNER TO ogmemory_schema_owner;
+ALTER FUNCTION ogmemory.get_node_neighbors(uuid, text[])
+    OWNER TO ogmemory_schema_owner;
+ALTER FUNCTION ogmemory.get_supporting_chain(uuid)
+    OWNER TO ogmemory_schema_owner;
+COMMIT;
+```
+
+若旧应用角色已创建过 `graph_edge_endpoints_visible(text, uuid, uuid)`，同样用
+`ALTER FUNCTION ogmemory.graph_edge_endpoints_visible(text, uuid, uuid) OWNER TO ogmemory_schema_owner`
+完成交接。配置独立 schema 连接后启动服务，确认初始化完成，再用应用角色执行图读写。
+
+#### 恢复历史节点归属
+
+升级后，用 schema 所有者连接应用所在的数据库和 schema。将示例中的账号、节点 UUID 和归属替换为已核实的值。每个事务仅处理一个账号。
+
+```sql
+BEGIN;
+SELECT set_config('app.account_id', 'account-a', true);
+SELECT set_config('app.scope_mode', 'tenant_admin', true);
+
+SELECT node_id FROM graph_nodes
+WHERE account_id = 'account-a' AND owner_space = '';
+
+UPDATE graph_nodes SET owner_space = 'user:alice'
+WHERE account_id = 'account-a' AND owner_space = ''
+  AND node_id = '11111111-1111-4111-8111-111111111111'
+RETURNING node_id, owner_space;
+COMMIT;
+```
+
+提交后以该所有者的应用身份读取已迁移节点及两个端点都已归属的关系，确认结果与登记的业务记录一致。
+
 ---
 
 ## 3. 场景记忆运行时（`Scene Runtime`）

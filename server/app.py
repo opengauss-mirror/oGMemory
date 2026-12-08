@@ -219,10 +219,7 @@ def _get_operator_service():
         cfg = get_config()
         if cfg.storage_backend == "sql":
             from providers.graph_store import SQLGraphStore
-            store = SQLGraphStore(
-                connection_string=cfg.sql_connection_string,
-                pool_size=cfg.sql_pool_size,
-            )
+            store = SQLGraphStore(pool=_get_service()._get_shared_sql_pool())
         else:
             from providers.graph_store import MemoryGraphStore
             store = MemoryGraphStore()

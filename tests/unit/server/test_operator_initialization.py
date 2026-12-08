@@ -3,11 +3,12 @@
 import time
 from concurrent.futures import ThreadPoolExecutor
 from threading import Barrier
-from types import SimpleNamespace
 
 import server.app as app_module
 from core.graph_enums import RawDataType
 from core.models import RequestContext
+from providers.unified_config import OgMemConfig
+from server.memory_service import MemoryService
 
 
 def test_concurrent_initialization_keeps_submitted_tasks_queryable(monkeypatch):
@@ -16,11 +17,13 @@ def test_concurrent_initialization_keeps_submitted_tasks_queryable(monkeypatch):
         session_id="s", trace_id="t",
     )
     ready = Barrier(4)
+    cfg = OgMemConfig(provider="mock", vector_db_type="memory")
 
     def config():
         time.sleep(0.1)
-        return SimpleNamespace(storage_backend="agfs")
+        return cfg
 
+    monkeypatch.setattr(app_module, "_service", MemoryService(config=cfg, defer_start=True))
     monkeypatch.setattr(app_module, "_operator_service", None)
     monkeypatch.setattr(app_module, "get_config", config)
     monkeypatch.setattr(app_module, "_build_authenticated_context", lambda params: ctx)

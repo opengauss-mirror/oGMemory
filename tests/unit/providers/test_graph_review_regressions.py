@@ -84,7 +84,7 @@ def test_sql_edge_query_count_and_idempotent_rank_delta(ctx):
     cur = conn.cursor.return_value.__enter__.return_value
     store._get_connection = lambda: conn
     store._return_connection = lambda c: None
-    store.bind_tenant = lambda *args: None
+    store.bind_context = lambda *args, **kwargs: None
     target = str(uuid4())
     for i in range(100):
         source = str(uuid4())

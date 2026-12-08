@@ -51,7 +51,7 @@ def test_m3_backend_selects_sql_dialect(monkeypatch, backend, dialect):
     assert build_m3_vector_index(runtime).sql_dialect.name == dialect
 
 
-@pytest.mark.parametrize("source", ["constructor", "yaml", "env", "vector_dsn_fallback"])
+@pytest.mark.parametrize("source", ["constructor", "yaml", "env", "vector_dsn_fallback", "equivalent_dsn"])
 @pytest.mark.parametrize("engine", ["opengauss", "postgresql"])
 def test_omitted_storage_dialect_reaches_shared_engine(monkeypatch, source, engine):
     from threading import RLock
@@ -76,6 +76,8 @@ def test_omitted_storage_dialect_reaches_shared_engine(monkeypatch, source, engi
             monkeypatch.setenv("STORAGE_DB_CONNECTION_STRING", dsn)
         elif source == "vector_dsn_fallback":
             data["storage"].pop("connection_string")
+        elif source == "equivalent_dsn":
+            data["vector_db"]["connection_string"] += " application_name=retrieval"
         monkeypatch.setattr(uc, "_load_yaml", lambda path: data)
         config = uc.OgMemConfig.load("unused.yaml")
     service = MemoryService.__new__(MemoryService)
@@ -88,6 +90,7 @@ def test_omitted_storage_dialect_reaches_shared_engine(monkeypatch, source, engi
     monkeypatch.setattr(OpenGaussVectorIndex, "_ensure_table", lambda self: None)
     index = ProviderConfig.from_ogmem_config(config).create_vector_index(pool=pool)
     assert config.sql_dialect == "auto"
+    assert config.vector_db_dialect == "auto"
     assert pool.sql_dialect.name == index.sql_dialect.name == engine
     connection.close.assert_called_once()
     assert index._shared_pool is pool

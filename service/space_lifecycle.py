@@ -9,6 +9,8 @@ import threading
 import time
 from copy import deepcopy
 
+from core.tenant_scope import DBTenantScope, tenant_scope
+from core.tenant_selection import TenantSelection
 from server.space_privacy import redact_item, redact_text
 from server.space_rules import memory_definition
 
@@ -225,23 +227,29 @@ class SpaceMemoryWorker:
                 self._stop.wait(self.poll_seconds)
 
     def run_once(self):
-        accounts = self.repository.worker_accounts()
+        selection = TenantSelection.from_environment()
+        accounts = [account for account in self.repository.worker_accounts() if selection.includes(account)]
         with self._account_lock:
             offset = self._account_offset % max(1, len(accounts))
             self._account_offset += 1
         for account_id in accounts[offset:] + accounts[:offset]:
             if self._stop.is_set():
                 return False
-            self.repository.dispatch_source_events(account_id)
-            self.repository.maintain_due_items(account_id)
-            self.repository.reconcile_due_rules(account_id)
-            job = self.repository.claim_job(account_id)
-            if job:
-                self._execute(job)
-                return True
+            with tenant_scope(DBTenantScope(account_id, 'system_worker')):
+                self.repository.dispatch_source_events(account_id)
+                self.repository.maintain_due_items(account_id)
+                self.repository.reconcile_due_rules(account_id)
+                job = self.repository.claim_job(account_id)
+                if job:
+                    self._execute(job)
+                    return True
         return False
 
     def _execute(self, job):
+        with tenant_scope(DBTenantScope(job['account_id'], 'system_worker')):
+            return self._execute_scoped(job)
+
+    def _execute_scoped(self, job):
         finished, lease_lost = threading.Event(), threading.Event()
 
         def renew():

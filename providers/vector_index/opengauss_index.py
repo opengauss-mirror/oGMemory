@@ -215,11 +215,20 @@ class OpenGaussVectorIndex(PoolAdapterMixin, VectorIndex):
         ``psycopg2`` talks the same wire protocol to both servers, so
         nothing else in this class needs to special-case the backend.
         """
+        with self._schema_connection() as conn:
+            try:
+                self._bootstrap_table(conn)
+            except Exception as exc:
+                raise RuntimeError(
+                    f"OpenGaussVectorIndex initialization failed for table "
+                    f"'{self._table_name}' (dim={self._dimension}): {exc}"
+                ) from exc
+        logger.info("Table '%s' ensured (dim=%d)", self._table_name, self._dimension)
+
+    def _bootstrap_table(self, conn) -> None:
         tbl = self._table_name
         dim = self._dimension
-        with before_persistent_write():
-            conn = self._get_connection()
-        try:
+        with sql_transaction_outcome(conn):
             if self.sql_dialect.name == "postgresql":
                 try:
                     with conn.cursor() as cur:
@@ -318,16 +327,6 @@ class OpenGaussVectorIndex(PoolAdapterMixin, VectorIndex):
                         ON {tbl} (account_id, video_id, before_clip)
                         WHERE before_clip IS NOT NULL
                 """)
-                conn.commit()
-            logger.info("Table '%s' ensured (dim=%d)", tbl, dim)
-        except Exception as e:
-            conn.rollback()
-            raise RuntimeError(
-                f"OpenGaussVectorIndex initialization failed for table "
-                f"'{tbl}' (dim={dim}): {e}"
-            ) from e
-        finally:
-            self._return_connection(conn)
 
     def migrate_legacy_rows(self) -> bool:
         """Run the legacy backfill once, atomically with its completion marker.

@@ -1144,11 +1144,14 @@ class MemoryService:
             raise TimeoutError("SQL pool initialization deadline elapsed")
         try:
             if self._sql_pool is None and _HAS_SQL and self._cfg.sql_connection_string:
+                schema_dsn = self._cfg.sql_schema_connection_string
+                schema_options = {"schema_connection_string": schema_dsn} if schema_dsn else {}
                 self._sql_pool = SharedConnectionPool(
                     connection_string=self._cfg.sql_connection_string,
                     pool_size=self._cfg.sql_pool_size,
                     dialect=self._cfg.sql_dialect,
                     deadline=deadline,
+                    **schema_options,
                 )
             return self._sql_pool
         finally:
@@ -3229,14 +3232,13 @@ class MemoryService:
         """Return the outbox sink for the configured retrieval projections."""
         if self._projection_index is None:
             # Use the same conservative identity as the session mutation guard.
-            from fs.sql_adapter.pool import sql_connection_identity
+            from fs.sql_adapter.pool import sql_connections_match
             pool = None
             vector_dsn = getattr(self._provider_cfg, "opengauss_connection_string", None)
             if (self._use_sql
                     and str(self._provider_cfg.vector_db_type).strip().casefold() == "opengauss"
-                    and self._cfg.sql_dialect in {"postgresql", "opengauss"}
-                    and vector_dsn
-                    and sql_connection_identity(vector_dsn) == sql_connection_identity(self._cfg.sql_connection_string)):
+                    and self._cfg.sql_dialect in {"auto", "postgresql", "opengauss"}
+                    and sql_connections_match(vector_dsn, self._cfg.sql_connection_string)):
                 pool = self._get_shared_sql_pool()
             vector_index = None
             if not self._agfs_retrieval_enabled:

@@ -26,7 +26,7 @@ def test_every_query_binds_tenant_and_has_balanced_parameters(operation):
     cur.rowcount = 1
     store._get_connection = lambda: conn
     store._return_connection = lambda c: None
-    store.bind_tenant = lambda *args: None  # A session setting alone is not enough.
+    store.bind_context = lambda *args, **kwargs: None
     ctx = RequestContext(account_id="tenant-a", user_id="u", agent_id="a", session_id="s", trace_id="t")
     node_id = str(uuid4())
     if operation == "update_node":

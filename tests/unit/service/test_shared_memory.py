@@ -8,6 +8,7 @@ from unittest.mock import Mock
 from flask import Flask
 
 from core.models import RequestContext
+from core.tenant_scope import DBTenantScope, current_tenant_scope, tenant_scope
 from server.space_management import create_shared_search_blueprint
 from server.space_repository import SpaceRepository
 from service.shared_memory import SharedMemoryRetrievalService
@@ -33,6 +34,9 @@ class Catalog(SpaceRepository):
 
     def _identity(self, cur, ctx):
         return {'role': 'user', 'status': 'active'}
+
+    def authorized_space_ids(self, ctx, space_ids):
+        return [space for space in space_ids if any(row['space_id'] == space for row in self.rows.values())]
 
     def visible_items(self, ctx, spaces, *, uris=None, query=None, kind=None, limit=100, hydrate=True):
         selected = self.keywords if query else (list(self.rows) if uris is None else uris)
@@ -79,6 +83,23 @@ def test_semantic_search_keeps_vector_order_and_best_level_score():
     result = search.search(context(), '连接池', ['ops'], mode='semantic')
     assert [(row['item_id'], row['score']) for row in result['items']] == [('b', 0.9), ('a', 0.5)]
     assert result['next_cursor'] is None
+
+
+def test_semantic_candidates_use_authorized_space_scope_and_restore_request():
+    row = item('shared')
+    catalog = Catalog([row], [row['uri']])
+    ctx = context()
+    scope = DBTenantScope.from_context(ctx)
+
+    def candidates(*args, **kwargs):
+        assert current_tenant_scope().owner_spaces == scope.owner_spaces + ('space:ops',)
+        return [SimpleNamespace(uri=row['uri'], score=0.9)]
+
+    index = Mock(search_by_vector=Mock(side_effect=candidates))
+    search = SharedMemoryRetrievalService(catalog, index, Mock(embed_texts=Mock(return_value=[[1.0]])))
+    with tenant_scope(scope):
+        assert search.search(ctx, '连接池', ['ops'], mode='semantic')['items'][0]['item_id'] == 'shared'
+        assert current_tenant_scope() == scope
 
 
 def test_keyword_pages_hydrate_the_selected_page_and_traverse_budget():

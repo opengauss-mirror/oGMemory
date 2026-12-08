@@ -27,7 +27,7 @@ class Jobs(SpaceJobRepository):
         conn = self.pool.get_connection()
         try:
             with conn, conn.cursor(cursor_factory=RealDictCursor) as cur:
-                cur.execute("SELECT set_config('app.account_id', %s, true)", (account_id,))
+                SQLContextFS.bind_tenant(conn, account_id)
                 yield cur
         finally:
             self.pool.return_connection(conn)

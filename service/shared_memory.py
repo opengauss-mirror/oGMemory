@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
+
+from core.tenant_scope import DBTenantScope, current_tenant_scope, tenant_scope
 from server.space_rules import SpaceError
 from service.migration.maintenance import MaintenanceError
 
@@ -21,12 +24,17 @@ class SharedMemoryRetrievalService:
                 ctx, space_ids, query=query, kind=kind, limit=top_k, hydrate=False)
         if mode in ('semantic', 'hybrid'):
             if self.vector_index is not None and self.embedder is not None:
-                vector = self.embedder.embed_texts([query])[0]
-                filters = {'account_id': ctx.account_id,
-                           'owner_space': [f'space:{space}' for space in space_ids]}
-                if kind:
-                    filters['category'] = kind
-                hits = self.vector_index.search_by_vector(vector, filters=filters, top_k=top_k * 12)
+                authorized_spaces = self.repository.authorized_space_ids(ctx, space_ids)
+                hits = []
+                if authorized_spaces:
+                    vector = self.embedder.embed_texts([query])[0]
+                    owners = tuple(f'space:{space}' for space in authorized_spaces)
+                    filters = {'account_id': ctx.account_id, 'owner_space': list(owners)}
+                    if kind:
+                        filters['category'] = kind
+                    scope = current_tenant_scope() or DBTenantScope.from_context(ctx)
+                    with tenant_scope(replace(scope, owner_spaces=scope.owner_spaces + owners)):
+                        hits = self.vector_index.search_by_vector(vector, filters=filters, top_k=top_k * 12)
                 for hit in hits:
                     uri = hit.uri.removesuffix('/content.md')
                     semantic_scores[uri] = max(semantic_scores.get(uri, float('-inf')), float(hit.score))

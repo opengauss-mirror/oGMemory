@@ -42,6 +42,7 @@ CREATE TABLE IF NOT EXISTS graph_nodes (
 
     -- Multi-tenant isolation
     account_id VARCHAR(128) NOT NULL,
+    owner_space VARCHAR(256) NOT NULL,
 
     -- Constraints
     CONSTRAINT valid_node_type CHECK (node_type IN ('raw', 'extracted', 'memory')),
@@ -50,6 +51,16 @@ CREATE TABLE IF NOT EXISTS graph_nodes (
         extraction_status IN ('pending', 'in_progress', 'completed', 'failed')
     )
 );
+
+DO $$ BEGIN
+    ALTER TABLE graph_nodes ADD COLUMN owner_space VARCHAR(256) NOT NULL DEFAULT '';
+    UPDATE graph_nodes
+       SET owner_space = COALESCE(NULLIF(metadata->>'owner_space', ''), properties->>'owner_space', '')
+     WHERE COALESCE(NULLIF(metadata->>'owner_space', ''), properties->>'owner_space', '')
+           ~ '^(user|agent|space):.+';
+    ALTER TABLE graph_nodes ALTER COLUMN owner_space DROP DEFAULT;
+EXCEPTION WHEN duplicate_column THEN NULL;
+END $$;
 
 -- Indexes for graph_nodes
 CREATE INDEX IF NOT EXISTS idx_graph_nodes_type ON graph_nodes(node_type);
@@ -110,7 +121,7 @@ DROP TRIGGER IF EXISTS trigger_graph_node_updated_at ON graph_nodes;
 CREATE TRIGGER trigger_graph_node_updated_at
     BEFORE UPDATE ON graph_nodes
     FOR EACH ROW
-    EXECUTE FUNCTION update_graph_node_timestamp();
+    EXECUTE PROCEDURE update_graph_node_timestamp();
 
 -- Function to calculate initial PageRank
 -- This is a simplified PageRank using iterative method
@@ -264,3 +275,46 @@ WITH RECURSIVE chain AS (
 SELECT DISTINCT chain.node_id, chain.node_type, chain.raw_type, chain.content, chain.summary, chain.depth
 FROM chain;
 $$ LANGUAGE sql STABLE;
+
+
+ALTER TABLE graph_nodes ENABLE ROW LEVEL SECURITY;
+ALTER TABLE graph_nodes FORCE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS tenant_isolation ON graph_nodes;
+CREATE POLICY tenant_isolation ON graph_nodes
+    USING (account_id = current_setting('app.account_id', true)
+        AND (
+            current_setting('app.scope_mode', true) IN ('tenant_admin', 'system_worker')
+            OR (owner_space <> '' AND owner_space = ANY(
+                COALESCE(NULLIF(current_setting('app.owner_spaces', true), ''), '{}')::text[]))
+        ))
+    WITH CHECK (account_id = current_setting('app.account_id', true)
+        AND (
+            current_setting('app.scope_mode', true) IN ('tenant_admin', 'system_worker')
+            OR (owner_space <> '' AND owner_space = ANY(
+                COALESCE(NULLIF(current_setting('app.owner_spaces', true), ''), '{}')::text[]))
+        ));
+
+ALTER TABLE graph_edges ENABLE ROW LEVEL SECURITY;
+ALTER TABLE graph_edges FORCE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS tenant_isolation ON graph_edges;
+
+CREATE OR REPLACE FUNCTION graph_edge_endpoints_visible(
+    edge_account TEXT, source_node UUID, target_node UUID
+) RETURNS BOOLEAN AS $$
+    SELECT EXISTS (
+        SELECT 1 FROM graph_nodes AS source
+        JOIN graph_nodes AS target ON target.account_id = source.account_id
+        WHERE source.node_id = source_node AND target.node_id = target_node
+          AND source.account_id = edge_account
+    );
+$$ LANGUAGE sql STABLE SECURITY INVOKER;
+
+CREATE POLICY tenant_isolation ON graph_edges
+    USING (
+        account_id = current_setting('app.account_id', true)
+        AND graph_edge_endpoints_visible(account_id, source_id, target_id)
+    )
+    WITH CHECK (
+        account_id = current_setting('app.account_id', true)
+        AND graph_edge_endpoints_visible(account_id, source_id, target_id)
+    );

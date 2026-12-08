@@ -219,6 +219,13 @@ def sql_connection_identity(dsn, dialect=None):
     return driver.connection_identity(dsn)
 
 
+def sql_connections_match(left: str | None, right: str | None) -> bool:
+    """Check whether both DSNs can use the same authenticated connection."""
+    if not left or not right:
+        return False
+    return left == right or sql_connection_identity(left) == sql_connection_identity(right)
+
+
 def _is_mysql_style_connection(conn) -> bool:
     """Detect real PyMySQL or plain fake MySQL connections without matching MagicMock."""
     cls_open = getattr(type(conn), "open", None)
@@ -576,12 +583,20 @@ class SharedConnectionPool:
         """Borrow the deployment owner's connection for schema initialization."""
         from core.errors import before_persistent_write
         if self._schema_connection_string:
+            roles = self._schema_grant_roles
+            if not roles:
+                with pooled_sql_transaction(self.get_connection, self.return_connection,
+                                            self.discard_connection, write=False) as runtime:
+                    with runtime.cursor() as cur:
+                        cur.execute("SELECT current_user")
+                        role, = cur.fetchone()
+                        roles = (role,)
             with before_persistent_write():
                 conn = psycopg2.connect(self._schema_connection_string,
                                         connect_timeout=self._connect_timeout_seconds)
             try:
                 yield conn
-                grant_schema_access(conn, self._schema_grant_roles)
+                grant_schema_access(conn, roles)
             finally:
                 conn.close()
         else:

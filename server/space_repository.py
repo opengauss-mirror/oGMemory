@@ -16,6 +16,7 @@ from uuid import uuid4
 from psycopg2.errors import UniqueViolation
 from psycopg2.extras import Json, RealDictCursor, execute_values
 
+from core.tenant_scope import current_tenant_scope, tenant_scope
 from fs.sql_adapter.pool import PoolAdapterMixin, pooled_sql_transaction, sql_write_settled
 from server.space_job_repository import SpaceJobRepository
 from server.space_privacy import redact_item
@@ -56,26 +57,18 @@ class SpaceRepository(SpaceJobRepository):
             events = Path(__file__).parent.parent / 'fs/sql_adapter/space_events.sql'
             event_schema = events.read_text(encoding='utf8') if events.exists() else ''
             fingerprint = hashlib.sha256((schema + '\n' + event_schema).encode()).hexdigest()
-            conn = pool.get_connection()
-            try:
-                with conn.cursor() as cur:
-                    cur.execute('SELECT pg_advisory_xact_lock(%s)', (lock_key('__schema__'),))
-                    if not self.dialect.table_exists(cur, 'shared_space_schema_state'):
-                        cur.execute('CREATE TABLE shared_space_schema_state (id INTEGER PRIMARY KEY CHECK(id=1), fingerprint CHAR(64) NOT NULL)')
-                    cur.execute('SELECT fingerprint FROM shared_space_schema_state WHERE id=1')
-                    installed = cur.fetchone()
-                    if not installed or installed[0] != fingerprint:
-                        cur.execute(self.dialect.prepare_schema(schema))
-                        if event_schema:
-                            cur.execute(event_schema)
-                        cur.execute('DELETE FROM shared_space_schema_state WHERE id=1')
-                        cur.execute('INSERT INTO shared_space_schema_state(id,fingerprint) VALUES(1,%s)', (fingerprint,))
-                conn.commit()
-            except Exception:
-                conn.rollback()
-                raise
-            finally:
-                pool.return_connection(conn)
+            with pool.schema_connection() as conn, conn, conn.cursor() as cur:
+                cur.execute('SELECT pg_advisory_xact_lock(%s)', (lock_key('__schema__'),))
+                if not self.dialect.table_exists(cur, 'shared_space_schema_state'):
+                    cur.execute('CREATE TABLE shared_space_schema_state (id INTEGER PRIMARY KEY CHECK(id=1), fingerprint CHAR(64) NOT NULL)')
+                cur.execute('SELECT fingerprint FROM shared_space_schema_state WHERE id=1')
+                installed = cur.fetchone()
+                if not installed or installed[0] != fingerprint:
+                    cur.execute(self.dialect.prepare_schema(schema))
+                    if event_schema:
+                        cur.execute(event_schema)
+                    cur.execute('DELETE FROM shared_space_schema_state WHERE id=1')
+                    cur.execute('INSERT INTO shared_space_schema_state(id,fingerprint) VALUES(1,%s)', (fingerprint,))
 
     @contextmanager
     def transaction(self, account_id, space_id=None, *, write=True):
@@ -621,6 +614,43 @@ class SpaceRepository(SpaceJobRepository):
                 return visible
             after = rows[-1]['item_id']
 
+    def authorized_space_ids(self, ctx, space_ids):
+        with self.transaction(ctx.account_id, write=False) as cur:
+            user = self._identity(cur, ctx)
+            cur.execute("""SELECT s.space_id FROM spaces s
+                LEFT JOIN space_members member ON member.account_id=s.account_id
+                  AND member.space_id=s.space_id AND member.principal=%(principal)s
+                WHERE s.account_id=%(account)s AND s.space_id=ANY(%(spaces)s)
+                  AND s.state='ACTIVE' AND s.deleted_at IS NULL
+                  AND (%(admin)s OR s.owner_user_id=%(user)s OR member.principal IS NOT NULL)
+                  AND (%(agent)s='' OR EXISTS (
+                      SELECT 1 FROM cp_agents ag JOIN cp_users owner
+                        ON owner.account_id=ag.account_id AND owner.user_id=ag.owner_user_id AND owner.status='active'
+                      JOIN space_members am ON am.account_id=ag.account_id AND am.agent_id=ag.agent_id
+                        AND am.space_id=s.space_id
+                      WHERE ag.account_id=s.account_id AND ag.agent_id=%(agent)s AND ag.status='active'
+                        AND (ag.owner_user_id=%(user)s OR %(admin)s OR %(agent_visible)s)))
+                ORDER BY s.space_id""", {
+                    'account': ctx.account_id, 'spaces': space_ids, 'user': ctx.user_id,
+                    'principal': 'user:' + ctx.user_id, 'agent': ctx.agent_id or '',
+                    'admin': self._admin(ctx) and user['role'] == 'admin',
+                    'agent_visible': ('agent:' + (ctx.agent_id or '')) in ctx.visible_owner_spaces,
+                })
+            return [row['space_id'] for row in cur.fetchall()]
+
+    @staticmethod
+    @contextmanager
+    def _authorized_query_scope(cur):
+        scope = current_tenant_scope()
+        if scope is None or scope.scope_mode != 'strict':
+            yield
+            return
+        authorized = replace(scope, scope_mode='tenant_admin')
+        with tenant_scope(authorized):
+            PoolAdapterMixin.bind_scope(cur.connection, authorized)
+            yield
+        PoolAdapterMixin.bind_scope(cur.connection, scope)
+
     def _visible_rows(self, cur, ctx, space_ids=None, uris=None, limit=100, *, item_ids=None, query=None, kind=None, after='', inspect=False, hydrate=True):
         if uris == [] or space_ids == [] or item_ids == []:
             return []
@@ -696,10 +726,12 @@ WHERE i.account_id=%(account)s AND i.item_id>%(after)s AND n.owner_space LIKE 's
            OR COALESCE(source.metadata->>'shared_source_epoch','')<>x.source_epoch))
 ORDER BY i.item_id LIMIT %(limit)s
 """
-        if self.dialect.name == 'opengauss':
-            cur.execute('SET LOCAL join_collapse_limit=1; SET LOCAL from_collapse_limit=1')
-        cur.execute(sql, params)
-        return json_value(cur.fetchall())
+        with self._authorized_query_scope(cur):
+            if self.dialect.name == 'opengauss':
+                cur.execute('SET LOCAL join_collapse_limit=1; SET LOCAL from_collapse_limit=1')
+            cur.execute(sql, params)
+            rows = cur.fetchall()
+        return json_value(rows)
 
     def _hydrate_items(self, ctx, rows, *, cur=None, inspect=False):
         if not rows:

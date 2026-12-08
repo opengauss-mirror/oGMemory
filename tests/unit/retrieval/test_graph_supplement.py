@@ -12,6 +12,7 @@ from core.models import SeedResult, TypedQuery
 from retrieval.graph_supplement import GraphSupplement
 from retrieval.pipeline import RetrievalPipeline
 from providers.unified_config import OgMemConfig
+from providers.vector_index.in_memory_index import InMemoryVectorIndex
 from server.memory_service import MemoryService
 from service.api import ReadAPI
 from service.graph_service import GraphService
@@ -120,6 +121,22 @@ def test_incoming_node_vector_only_adds_eligibility_not_score():
     assert select(lane)["selected"] == []
     lane.index.get_record.return_value.metadata.update(canonical_revision=1, model="wrong")
     assert select(lane)["selected"] == []
+
+
+def test_incoming_edge_uses_stored_vector_from_the_memory_index():
+    lane, _, edge = fixture()
+    edge("b", "a", vector=(0., 1.))
+    uri = ROOT + "b"
+    lane.index = InMemoryVectorIndex(dimension=2)
+    lane.index.upsert([IndexRecord(
+        id=IndexRecord.generate_id(uri, 0), uri=uri, level=0, text="b",
+        filters={"account_id": CTX.account_id, "owner_space": CTX.user_space_name()},
+        metadata={"record_kind": "node_abstract", "canonical_revision": 1,
+                  "_embedding": [1., 0.], "embedding_model": PROFILE["model"],
+                  "embedding_dimension": PROFILE["dimension"]},
+    )])
+    result = select(lane)
+    assert [(item["uri"], item["incoming"]) for item in result["selected"]] == [(uri, True)]
 
 
 def test_delivery_reuses_native_formatter_without_reordering_or_clipping():
