@@ -39,9 +39,13 @@ def _make_mysql_fs(cursor):
     return fs
 
 def _make_mysql_outbox(cursor):
+    from core.tenant_selection import TenantSelection
+
     store, conn = SQLOutboxStore.__new__(SQLOutboxStore), _FakeMySQLConn(cursor)
     store._dialect, store._sql_dialect, store._connection_string, store._shared_pool, store.supports_batch_claim = MySQLDialect(), "mysql", "mysql://root:pw@127.0.0.1:3306/ogmem", None, False
     store._get_connection, store._return_connection, store._discard_connection = (lambda *_a, **_kw: conn), (lambda _c: None), (lambda _c: None)
+    store._tenant_selection = TenantSelection()
+    store._per_tenant_cap = 4
     return store, conn
 
 
@@ -96,12 +100,14 @@ def test_mysql_outbox_queries_try_acquire_mark_done_and_unchanged_claim():
 def test_mysql_outbox_claim_batch_uses_db_scoped_session_lock_and_releases_after_commit():
     naive_ts = datetime(2026, 12, 8, 1, 0, 0)
     claimed_row = ("e2", "UPSERT_CONTEXT", "ctx://acct1/users/u1/memories/facts/f2", json.dumps({"records": []}), "PROCESSING", 0, naive_ts, None, 2, "w1", naive_ts)
-    cur = _RecordingCursor(rows=[("db_a",), (("e1", "ctx://acct1/users/u1/memories/facts/f1"), ("e2", "ctx://acct1/users/u1/memories/facts/f2")), (0,), (1,), claimed_row, (1,)], rowcount=1)
+    ready_rows = (("e1", "ctx://acct1/users/u1/memories/facts/f1", "acct1"),
+                  ("e2", "ctx://acct1/users/u1/memories/facts/f2", "acct1"))
+    cur = _RecordingCursor(rows=[("db_a",), ready_rows, (0,), (1,), (1,), claimed_row, (), (1,)], rowcount=1)
     store, conn = _make_mysql_outbox(cur)
     claimed = store.claim_batch("w1", limit=10, timeout_seconds=60)
     assert len(claimed) == 1 and claimed[0][1].event_id == "e2" and claimed[0][1].created_at.endswith("+00:00")
     sqls = [s for s, _ in cur.executed]
-    assert sqls[0] == "SELECT DATABASE()" and "LIMIT %s FOR UPDATE OF candidate SKIP LOCKED" in sqls[1]
+    assert sqls[0] == "SELECT DATABASE()" and "LIMIT 1 FOR UPDATE OF candidate SKIP LOCKED" in sqls[4]
     assert any("SELECT GET_LOCK(%s, 0)" in s for s in sqls) and any("SELECT RELEASE_LOCK(%s)" in s for s in sqls)
     assert all("pg_try_advisory" not in s and "ogmem_xact_locks" not in s for s in sqls) and conn.commits == 1 and conn.rollbacks == 1
     k1 = f"ogmem:{sql_outbox_store._uri_processing_lock_key('ctx://acct1/users/u1/memories/facts/f1', db_name='db_a')}"
@@ -175,9 +181,23 @@ def test_mysql_polling_ordered_drain_and_disabled_dreaming_regressions(monkeypat
                 reqs = [r for r in rows if (r["uri"], r["event_id"]) in pairs]
                 self._all = tuple(self._to_tuple(c) for c in sorted(rows, key=lambda x: x["seq"]) if c["status"] in ("PENDING", "PROCESSING") and any(req["account_id"] == c["account_id"] and req["uri"] == c["uri"] and (c["event_id"] == req["event_id"] or c["seq"] < req["seq"]) for req in reqs))
             elif s.startswith("SELECT candidate.event_id, candidate.event_type"):
+                import re
+
                 assert "NOT EXISTS" in s and "earlier.seq < candidate.seq" in s and "'DREAM_MEMORY'" in s
-                max_seq = params[1] if len(params) > 1 else None
-                self._all = tuple(self._to_tuple(r) for r in sorted(rows, key=lambda x: x["seq"]) if r["account_id"] == params[0] and (max_seq is None or r["seq"] <= max_seq) and r["status"] == "PENDING" and (r["next_retry_at"] is None or r["next_retry_at"] <= now) and not self._has_predecessor(r))
+                max_seq = params[1] if "candidate.seq <= %s" in s else None
+                param_index = 2 if max_seq is not None else 1
+                exclusions = {}
+                for column in ("event_type", "event_id"):
+                    clause = re.search(rf"candidate\.{column} NOT IN \(([^)]+)\)", s)
+                    count = clause[1].count("%s") if clause else 0
+                    exclusions[column] = set(params[param_index:param_index + count])
+                    param_index += count
+                ready = (self._to_tuple(r) for r in sorted(rows, key=lambda x: x["seq"])
+                         if r["account_id"] == params[0] and (max_seq is None or r["seq"] <= max_seq)
+                         and r["status"] == "PENDING" and (r["next_retry_at"] is None or r["next_retry_at"] <= now)
+                         and all(r[column] not in values for column, values in exclusions.items())
+                         and not self._has_predecessor(r))
+                self._all = tuple(ready)[:params[-1]] if s.endswith("LIMIT %s") else tuple(ready)
             elif s.startswith("SELECT candidate.event_id FROM outbox_events AS candidate"):
                 assert "NOT EXISTS" in s and "FOR UPDATE OF candidate" in s and "'DREAM_MEMORY'" in s
                 cand = _find(params[0], params[1])
@@ -228,7 +248,7 @@ def test_mysql_polling_ordered_drain_and_disabled_dreaming_regressions(monkeypat
     dream_row, del_row = _row(5, "evt-dream-leftover", "DREAM_MEMORY", {"version": 1}), _row(6, del_after_dream.event_id, del_after_dream.event_type, del_after_dream.payload)
     rows.extend([dream_row, del_row])
     stats_after_disable = worker.run_once(store, ["acct1"], "w-poll")
-    assert stats_after_disable["succeeded"] == 1 and stats_after_disable["skipped"] == 1 and dream_row["status"] == "PENDING" and del_row["status"] == "DONE" and not any(r.id in index._records for r in recreated_records)
+    assert stats_after_disable["succeeded"] == 1 and dream_row["status"] == "PENDING" and del_row["status"] == "DONE" and not any(r.id in index._records for r in recreated_records)
 
     dlq_row, ups_dlq_row = _row(7, "evt-dlq-pre", "DELETE_CONTEXT", del_ev.payload, retry_count=worker._config.max_retry), _row(8, "evt-ups-after-dlq", "UPSERT_CONTEXT", ups_payload)
     rows.extend([dlq_row, ups_dlq_row])

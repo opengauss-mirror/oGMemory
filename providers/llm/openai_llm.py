@@ -1164,7 +1164,7 @@ class CachedOpenAILLM(OpenAILLM):
             cache_max_size: Maximum number of cached responses.
         """
         super().__init__(*args, **kwargs)
-        self._cache: dict[str, dict] = {}
+        self._cache: dict[tuple[str, str], dict] = {}
         self._cache_max_size = cache_max_size
         self._cache_hits = 0
         self._cache_misses = 0
@@ -1181,8 +1181,9 @@ class CachedOpenAILLM(OpenAILLM):
         """
         # Create cache key from prompt and schema
         import hashlib
-        cache_key = hashlib.sha256(
-            f"{prompt}:{json.dumps(schema, sort_keys=True)}".encode()
+        from providers.token_tracker import current_usage_account
+        cache_key = current_usage_account(), hashlib.sha256(
+            json.dumps([prompt, schema], sort_keys=True, ensure_ascii=False).encode()
         ).hexdigest()
 
         # Check cache
@@ -1221,11 +1222,16 @@ class CachedOpenAILLM(OpenAILLM):
             messages, tools, tool_choice, on_text_delta=on_text_delta
         )
 
-    def clear_cache(self) -> None:
+    def clear_cache(self, account_id: str | None = None) -> None:
         """Clear the response cache."""
-        self._cache.clear()
-        self._cache_hits = 0
-        self._cache_misses = 0
+        if account_id is None:
+            self._cache.clear()
+            self._cache_hits = 0
+            self._cache_misses = 0
+        else:
+            for key in tuple(self._cache):
+                if key[0] == account_id:
+                    self._cache.pop(key, None)
 
     @property
     def cache_stats(self) -> dict[str, int]:

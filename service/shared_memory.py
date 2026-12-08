@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import replace
 
 from core.tenant_scope import DBTenantScope, current_tenant_scope, tenant_scope
+from providers.token_tracker import request_usage_scope
 from server.space_rules import SpaceError
 from service.migration.maintenance import MaintenanceError
 
@@ -27,7 +28,8 @@ class SharedMemoryRetrievalService:
                 authorized_spaces = self.repository.authorized_space_ids(ctx, space_ids)
                 hits = []
                 if authorized_spaces:
-                    vector = self.embedder.embed_texts([query])[0]
+                    with request_usage_scope(ctx):
+                        vector = self.embedder.embed_texts([query])[0]
                     owners = tuple(f'space:{space}' for space in authorized_spaces)
                     filters = {'account_id': ctx.account_id, 'owner_space': list(owners)}
                     if kind:

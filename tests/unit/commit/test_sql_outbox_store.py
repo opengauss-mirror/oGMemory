@@ -7,6 +7,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 from core.models import OutboxEvent
+from core.tenant_selection import TenantSelection
 
 
 @pytest.fixture
@@ -34,6 +35,8 @@ def mock_sql_outbox_store():
         store._get_connection = lambda: mock_conn
         store._return_connection = lambda c: None
         store._bind_queue = MagicMock()
+        store._tenant_selection = TenantSelection()
+        store._per_tenant_cap = 4
 
         yield store, mock_pg, mock_conn, mock_cursor
 
@@ -109,7 +112,7 @@ def test_shared_projection_completion_publishes_matching_revision(mock_sql_outbo
 def test_claim_batch_returns_claimed_events(mock_sql_outbox_store):
     store, _, conn, cursor = mock_sql_outbox_store
     created_at = datetime(2026, 4, 17, 10, 0, tzinfo=UTC)
-    cursor.fetchone.side_effect = [(True,),
+    cursor.fetchone.side_effect = [(True,), (1,),
         (
             "evt-2",
             "UPSERT_CONTEXT",
@@ -123,7 +126,7 @@ def test_claim_batch_returns_claimed_events(mock_sql_outbox_store):
         )
     ]
 
-    cursor.fetchall.return_value = [("evt-2", "ctx://acme/users/alice/memories/profile")]
+    cursor.fetchall.return_value = [("evt-2", "ctx://acme/users/alice/memories/profile", "acme")]
 
     claimed = store.claim_batch(worker_id="worker-1", limit=50, timeout_seconds=42)
 
@@ -137,9 +140,11 @@ def test_claim_batch_returns_claimed_events(mock_sql_outbox_store):
     assert "earlier.uri = candidate.uri" in sql
     assert "earlier.seq < candidate.seq" in sql
     assert "earlier.status IN ('PENDING', 'PROCESSING')" in sql
-    assert "FOR UPDATE OF candidate SKIP LOCKED" in sql
     assert "LIMIT %s" in sql
-    assert params == (42, [], [], [], 50)
+    assert params == (42, [], [], [], [], 50)
+    lock_sql, lock_params = cursor.execute.call_args_list[2].args
+    assert "FOR UPDATE OF candidate SKIP LOCKED" in lock_sql
+    assert lock_params == ("evt-2", 42, [])
     conn.commit.assert_called_once()
 
 

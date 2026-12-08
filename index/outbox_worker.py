@@ -1511,11 +1511,16 @@ class OutboxWorker:
         """
         stats = {"processed": 0, "succeeded": 0, "failed": 0, "moved_to_dlq": 0, "skipped": 0}
         excluded_types = self.excluded_event_types()
+        if self._has_real_method(outbox_store, "worker_accepts_account"):
+            account_ids = [account for account in account_ids if outbox_store.worker_accepts_account(account)]
+        eligible_events = pending_events
+        if pending_events is not None and self._has_real_method(outbox_store, "filter_pending_for_worker"):
+            eligible_events = outbox_store.filter_pending_for_worker(pending_events)
 
         # Fast path: SQL outbox with batch-claim support
         if self._supports_batch_claim(outbox_store):
-            remaining = ({event.event_id for _, event in pending_events}
-                         if pending_events is not None else None)
+            remaining = ({event.event_id for _, event in eligible_events}
+                         if eligible_events is not None else None)
             accounts = set(account_ids)
             while remaining is None or remaining:
                 try:
@@ -1554,18 +1559,28 @@ class OutboxWorker:
         self._drain_graph(account_ids, stats)
         ordered_polling = self._enforces_predecessor_order(outbox_store)
         batch_size = max(1, self._config.processing_batch_size)
-        remaining_pending = list(pending_events) if pending_events is not None else None
+        remaining_pending = eligible_events
         unique_accounts = list(dict.fromkeys(account_ids))
+        capped_polling = remaining_pending is None and self._has_real_method(outbox_store, "list_pending_for_worker")
         cutoff_seq = outbox_store.current_max_seq(unique_accounts) if ordered_polling and remaining_pending is None and callable(getattr(type(outbox_store), "current_max_seq", None)) else None
         completed_ids, pass_index = set(), 0
+        unsettled_by_account = {}
         while True:
+            scanned = {}
             if remaining_pending is not None:
                 all_pending = list(remaining_pending)
             else:
                 all_pending, queues = [], []
                 for account_id in (unique_accounts if ordered_polling else account_ids):
                     try:
-                        pending = outbox_store.list_pending(account_id, max_seq=cutoff_seq) if cutoff_seq is not None else outbox_store.list_pending(account_id)
+                        if capped_polling:
+                            pending = outbox_store.list_pending_for_worker(
+                                account_id, max_seq=cutoff_seq, exclude_event_types=excluded_types,
+                                exclude_event_ids=unsettled_by_account.get(account_id),
+                            )
+                            scanned[account_id] = pending
+                        else:
+                            pending = outbox_store.list_pending(account_id, max_seq=cutoff_seq) if cutoff_seq is not None else outbox_store.list_pending(account_id)
                     except Exception as e:
                         logger.error("Failed to list pending events for %s: %s", account_id, e)
                         continue
@@ -1589,9 +1604,19 @@ class OutboxWorker:
             if not all_pending:
                 break
             prev_settled, prev_skipped = stats["succeeded"] + stats["moved_to_dlq"], stats["skipped"]
-            for start in range(0, len(all_pending), batch_size):
+            if remaining_pending is not None and self._has_real_method(outbox_store, "worker_batches"):
+                batches = outbox_store.worker_batches(all_pending, batch_size)
+            else:
+                batches = (all_pending[start:start + batch_size] for start in range(0, len(all_pending), batch_size))
+            for batch in batches:
                 with ExitStack() as processing_stack:
-                    self._process_pending_events(all_pending[start:start + batch_size], outbox_store, stats, worker_id, excluded_types, processing_stack)
+                    self._process_pending_events(batch, outbox_store, stats, worker_id, excluded_types, processing_stack)
+            if capped_polling:
+                for account_id, pending in scanned.items():
+                    unsettled_by_account.setdefault(account_id, []).extend(
+                        event.event_id for _, event in pending if event.status not in ("DONE", "FAILED")
+                    )
+                continue
             if not ordered_polling or (stats["succeeded"] + stats["moved_to_dlq"]) <= prev_settled:
                 break
             completed_ids.update(ev.event_id for _, ev in all_pending if ev.status in ("DONE", "FAILED"))

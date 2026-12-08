@@ -17,6 +17,7 @@ from core.enums import EventType
 from core.interfaces import ContextFS
 from core.logging_config import get_logger
 from core.models import ContextNode, OutboxEvent, RequestContext
+from core.tenant_selection import TenantSelection
 from fs.sql_adapter.dialect import infer_sql_driver_for_dialect_or_dsn
 from fs.sql_adapter.driver import decode_json_value, decode_utc_timestamp
 from fs.sql_adapter.pool import PoolAdapterMixin, sql_transaction_outcome, sql_write_settled
@@ -82,7 +83,8 @@ class SQLOutboxStore(PoolAdapterMixin):
     migration_read_methods = frozenset({
         'build_write_event', 'count_unfinished', 'current_max_seq', 'ensure_processing_owned', 'future_pending_delay',
         'get_event', 'get_event_status', 'is_event_current', 'list_pending', 'list_pending_events',
-        'list_recent', 'open_listener_connection',
+        'filter_pending_for_worker', 'list_pending_for_worker', 'list_recent', 'open_listener_connection',
+        'worker_accepts_account', 'worker_batches',
     })
 
     supports_batch_claim = True
@@ -96,6 +98,7 @@ class SQLOutboxStore(PoolAdapterMixin):
         pool_size: int = 5,
         pool=None,
         dialect: str = "postgresql",
+        per_tenant_cap: int = 4,
     ):
         driver = (
             getattr(pool, "sql_driver", None)
@@ -112,6 +115,8 @@ class SQLOutboxStore(PoolAdapterMixin):
         else:
             driver.require_available("SQLOutboxStore")
         self._fs = fs
+        self._per_tenant_cap = max(1, per_tenant_cap)
+        self._tenant_selection = TenantSelection.from_environment()
         self._init_pool(pool, connection_string, pool_size, dialect)
         self.supports_batch_claim = self.sql_dialect.supports_batch_claim
         self._ensure_table()
@@ -159,6 +164,14 @@ class SQLOutboxStore(PoolAdapterMixin):
         if self.sql_dialect.driver_name == "psycopg2":
             return f"{column} <> ALL(%s)", (values,)
         return self.sql_dialect.not_in_clause(column, values)
+
+    def _worker_account_filter(self) -> tuple[str, tuple]:
+        selection = self._tenant_selection
+        if selection.mode == "all":
+            return "", ()
+        predicate = self._in if selection.mode == "allow" else self._not_in
+        sql, params = predicate("candidate.account_id", list(selection.accounts))
+        return f"AND {sql}", params
 
     def _no_unfinished_predecessor(self, paused_projections: list[str] | None = None) -> tuple[str, tuple]:
         if paused_projections is None:
@@ -492,13 +505,57 @@ class SQLOutboxStore(PoolAdapterMixin):
             self._return_connection(conn)
         return int(row[0] or 0) if row else 0
 
-    def list_pending(self, account_id: str, *, max_seq: int | None = None) -> list[tuple[str, OutboxEvent]]:
+    def list_pending_for_worker(
+        self, account_id: str, *, max_seq: int | None, exclude_event_types: list[str],
+        exclude_event_ids: list[str] | None = None,
+    ) -> list[tuple[str, OutboxEvent]]:
+        if not self.worker_accepts_account(account_id):
+            return []
+        return self.list_pending(account_id, max_seq=max_seq, exclude_event_types=exclude_event_types,
+                                 exclude_event_ids=exclude_event_ids, limit=self._per_tenant_cap)
+
+    def worker_accepts_account(self, account_id: str) -> bool:
+        return self._tenant_selection.includes(account_id)
+
+    def filter_pending_for_worker(
+        self, events: list[tuple[str, OutboxEvent]],
+    ) -> list[tuple[str, OutboxEvent]]:
+        if self._tenant_selection.mode == "all":
+            return events
+        return [(uri, event) for uri, event in events if self.worker_accepts_account(self._extract_account_id(uri))]
+
+    def worker_batches(self, events: list[tuple[str, OutboxEvent]], limit: int):
+        """Preserve request order while bounding each tenant's batch share."""
+        batch = []
+        counts: dict[str, int] = {}
+        for uri, event in events:
+            account = self._extract_account_id(uri)
+            if len(batch) == limit or counts.get(account, 0) == self._per_tenant_cap:
+                yield batch
+                batch, counts = [], {}
+            batch.append((uri, event))
+            counts[account] = counts.get(account, 0) + 1
+        if batch:
+            yield batch
+
+    def list_pending(
+        self, account_id: str, *, max_seq: int | None = None,
+        exclude_event_types: list[str] | None = None, exclude_event_ids: list[str] | None = None,
+        limit: int | None = None,
+    ) -> list[tuple[str, OutboxEvent]]:
         """Discover due events and claims whose five-minute lease elapsed."""
         d = self.sql_dialect
         now_sql = d.now_sql()
-        pred_sql, _ = self._no_unfinished_predecessor()
+        excluded = exclude_event_types or []
+        paused = [t for t in _INDEPENDENT_MAINTENANCE_LANES if t in excluded] if excluded else None
+        pred_sql, pred_params = self._no_unfinished_predecessor(paused)
         seq_sql = " AND candidate.seq <= %s" if max_seq is not None else ""
         params: tuple = (account_id, max_seq) if max_seq is not None else (account_id,)
+        excl_sql, excl_params = self._not_in("candidate.event_type", excluded) if excluded else ("1=1", ())
+        tried_sql, tried_params = (self._not_in("candidate.event_id", exclude_event_ids)
+                                   if exclude_event_ids else ("1=1", ()))
+        limit_sql = "LIMIT %s" if limit is not None else ""
+        params += excl_params + tried_params + pred_params + ((limit,) if limit is not None else ())
         conn = self._get_connection()
         try:
             self._bind_queue(conn, account_id)
@@ -514,8 +571,9 @@ class SQLOutboxStore(PoolAdapterMixin):
                           (candidate.status = 'PENDING' AND (candidate.next_retry_at IS NULL OR candidate.next_retry_at <= {now_sql}))
                           OR (candidate.status = 'PROCESSING' AND candidate.locked_at < {d.fixed_interval_ago(5, 'minutes')})
                       )
-                      AND {pred_sql}
+                      AND {excl_sql} AND {tried_sql} AND {pred_sql}
                     ORDER BY {d.order_nulls_last('candidate.seq')}, candidate.created_at ASC
+                    {limit_sql}
                     """,
                     params,
                 )
@@ -552,6 +610,8 @@ class SQLOutboxStore(PoolAdapterMixin):
             acct_sql, acct_params = self._in("candidate.account_id", account_ids)
             scope = f"AND {acct_sql} AND candidate.next_retry_at > {d.now_sql()}"
             params += acct_params
+        tenant_filter, tenant_params = self._worker_account_filter()
+        params += tenant_params
         conn = self._get_connection()
         try:
             self._bind_queue(conn, account_ids[0] if account_ids and len(account_ids) == 1 else None)
@@ -563,6 +623,9 @@ class SQLOutboxStore(PoolAdapterMixin):
                     WHERE candidate.status = 'PENDING' AND candidate.next_retry_at IS NOT NULL
                       AND {excl_sql}
                       {scope}
+                      {tenant_filter}
+                      AND NOT EXISTS (SELECT 1 FROM cp_accounts tenant
+                          WHERE tenant.account_id = candidate.account_id AND tenant.status <> 'active')
                     """,
                     params,
                 )
@@ -751,15 +814,27 @@ class SQLOutboxStore(PoolAdapterMixin):
         excluded = exclude_event_types or []
         paused_projections = [t for t in _INDEPENDENT_MAINTENANCE_LANES if t in excluded]
         excl_sql, excl_params = self._not_in("candidate.event_type", excluded)
+        tenant_filter, tenant_params = self._worker_account_filter()
         pred_sql, pred_params = self._no_unfinished_predecessor(paused_projections)
         if event_ids is not None:
             id_sql, id_params = self._in("candidate.event_id", event_ids)
             scope = f" AND {id_sql}"
         else:
             scope, id_params = "", ()
-        limit_lock = d.format_limit_lock("%s", lock_clause="FOR UPDATE OF candidate SKIP LOCKED")
+        eligible = f"""(
+            (candidate.status = 'PENDING' AND
+                (candidate.next_retry_at IS NULL OR candidate.next_retry_at <= {now_sql}))
+            OR (candidate.status = 'PROCESSING' AND candidate.locked_at < {d.interval_seconds_ago()})
+        )"""
+        active_account = """NOT EXISTS (
+            SELECT 1 FROM cp_accounts tenant
+            WHERE tenant.account_id = candidate.account_id AND tenant.status <> 'active'
+        )"""
+        ordering = f"{d.order_nulls_last('candidate.seq')}, candidate.created_at ASC, candidate.event_id"
+        lock_one = d.format_limit_lock("1", lock_clause="FOR UPDATE OF candidate SKIP LOCKED")
         held_session_locks: set[int] = set()
         rows = []
+        claimed_by_account: dict[str, int] = {}
         with self._borrowed_connection() as conn:
             try:
                 with sql_transaction_outcome(conn, write=True):
@@ -768,38 +843,38 @@ class SQLOutboxStore(PoolAdapterMixin):
                         lock_db = self._lock_database_name(cur)
                         busy: list[str] = []
                         while (remaining := limit - len(rows)) > 0:
-                            busy_sql, busy_params = self._not_in("candidate.event_id", busy)
-                            params = (timeout_seconds, *busy_params, *excl_params, *id_params, *pred_params, remaining)
+                            already_claimed = [row[0] for row in rows]
+                            busy_sql, busy_params = self._not_in("candidate.event_id", busy + already_claimed)
+                            full_accounts = [account for account, count in claimed_by_account.items()
+                                             if count == self._per_tenant_cap]
+                            quota_sql, quota_params = self._not_in("candidate.account_id", full_accounts)
+                            params = (timeout_seconds, *busy_params, *excl_params, *id_params, *tenant_params,
+                                      *quota_params, *pred_params, remaining)
                             cur.execute(
                                 f"""
-                                    SELECT candidate.event_id, candidate.uri
+                                    SELECT candidate.event_id, candidate.uri, candidate.account_id
                                     FROM outbox_events AS candidate
-                                    WHERE (
-                                            (
-                                                candidate.status = 'PENDING'
-                                                AND (
-                                                    candidate.next_retry_at IS NULL
-                                                    OR candidate.next_retry_at <= {now_sql}
-                                                )
-                                            )
-                                            OR (
-                                                candidate.status = 'PROCESSING'
-                                                AND candidate.locked_at
-                                                    < {d.interval_seconds_ago()}
-                                            )
-                                          )
+                                    WHERE {eligible}
                                       AND {busy_sql}
                                       AND {excl_sql}
                                       {scope}
+                                      {tenant_filter}
+                                      AND {quota_sql}
                                       AND {pred_sql}
-                                    ORDER BY {d.order_nulls_last('candidate.seq')},
-                                             candidate.created_at ASC
-                                    {limit_lock}
+                                      AND {active_account}
+                                    ORDER BY ROW_NUMBER() OVER (
+                                        PARTITION BY candidate.account_id ORDER BY {ordering}
+                                    ), {ordering}
+                                    LIMIT %s
                                 """,
                                 params,
                             )
                             ready = cur.fetchall()
-                            for event_id, uri in ready:
+                            previous_busy = len(busy)
+                            for event_id, uri, account_id in ready:
+                                claimed = claimed_by_account.get(account_id, 0)
+                                if claimed == self._per_tenant_cap:
+                                    continue
                                 lock_key = _uri_processing_lock_key(uri, db_name=lock_db)
                                 if d.capabilities.supports_xact_advisory_locks:
                                     if not d.try_xact_lock(cur, lock_key):
@@ -810,6 +885,15 @@ class SQLOutboxStore(PoolAdapterMixin):
                                         busy.append(event_id)
                                         continue
                                     held_session_locks.add(lock_key)
+                                cur.execute(
+                                    f"SELECT 1 FROM outbox_events AS candidate "
+                                    f"WHERE candidate.event_id = %s AND {eligible} "
+                                    f"AND {pred_sql} AND {active_account} {lock_one}",
+                                    (event_id, timeout_seconds, *pred_params),
+                                )
+                                if cur.fetchone() is None:
+                                    busy.append(event_id)
+                                    continue
                                 if d.capabilities.supports_returning:
                                     cur.execute(
                                         f"""
@@ -836,7 +920,8 @@ class SQLOutboxStore(PoolAdapterMixin):
                                         (event_id,),
                                     )
                                     rows.append(cur.fetchone())
-                            if len(ready) < remaining:
+                                claimed_by_account[account_id] = claimed + 1
+                            if len(ready) < remaining and len(busy) == previous_busy:
                                 break
             finally:
                 if held_session_locks and not self.sql_driver.is_closed(conn):

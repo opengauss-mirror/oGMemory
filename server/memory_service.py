@@ -1408,6 +1408,7 @@ class MemoryService:
             return SQLOutboxStore(
                 pool=self._get_shared_sql_pool(),
                 fs=fs,
+                per_tenant_cap=self._cfg.outbox_per_tenant_cap,
             )
         if _HAS_AGFS:
             client = self._get_agfs_client()

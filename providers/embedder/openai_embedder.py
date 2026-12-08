@@ -16,12 +16,13 @@ set for hours. Two defenses are built in:
   the total attempt count.
 """
 
+import hashlib
 import logging
 import math
+import os
 import random
 import threading
 import time
-import os
 from contextlib import contextmanager
 from typing import Final
 
@@ -31,6 +32,8 @@ from core.errors import EmbeddingError
 from core.interfaces import Embedder
 from providers.token_tracker import (
     TokenTracker,
+    current_usage_account,
+    embedding_input_accounts,
     UsagePersistenceError,
     embedding_input_scope,
     embedding_usage_tokens,
@@ -204,9 +207,6 @@ except ImportError:
         "OpenAI package is required for OpenAIEmbedder. "
         "Install it with: pip install openai"
     )
-
-from core.interfaces import Embedder
-from providers.token_tracker import TokenTracker
 
 # Default embedding dimensions
 ADA_002_DIM: Final[int] = 1536
@@ -565,7 +565,7 @@ class CachedOpenAIEmbedder(OpenAIEmbedder):
         # Extract cache_max_size from kwargs before passing to parent
         self._cache_max_size = cache_max_size
         super().__init__(*args, **kwargs)
-        self._cache: dict[str, list[float]] = {}
+        self._cache: dict[tuple[str, str], list[float]] = {}
 
     def embed_texts(
         self,
@@ -587,9 +587,15 @@ class CachedOpenAIEmbedder(OpenAIEmbedder):
         deadline = (None if timeout_seconds is None else
                     time.monotonic() + self._bounded_timeout_seconds(timeout_seconds))
 
+        accounts = embedding_input_accounts()
+        if accounts is None:
+            accounts = [current_usage_account()] * len(texts)
+        keys = [(account, hashlib.sha256(text.encode()).hexdigest()) if account else None
+                for account, text in zip(accounts, texts, strict=True)]
+
         # Check cache for each text
-        for i, text in enumerate(texts):
-            cached = self._cache.get(text)
+        for i, (text, key) in enumerate(zip(texts, keys, strict=True)):
+            cached = self._cache.get(key) if key is not None else None
             if cached is not None:
                 results.append((i, cached))
             else:
@@ -605,25 +611,29 @@ class CachedOpenAIEmbedder(OpenAIEmbedder):
                     uncached_texts,
                     timeout_seconds=None if deadline is None else deadline - time.monotonic(),
                 )
-            for text, embedding in zip(uncached_texts, new_embeddings):
-                self._cache[text] = embedding
+            for index, embedding in zip(uncached_indices, new_embeddings):
+                key = keys[index]
+                if key is not None:
+                    self._cache[key] = embedding
+                results.append((index, embedding))
 
             # Evict oldest entries if cache exceeds max size
             while len(self._cache) > self._cache_max_size:
                 oldest_key = next(iter(self._cache))
                 del self._cache[oldest_key]
 
-            # Add to results in correct order
-            for idx, embedding in zip(uncached_indices, new_embeddings):
-                results.append((idx, embedding))
-
         # Sort by original index and return
         results.sort(key=lambda x: x[0])
         return [emb for _, emb in results]
 
-    def clear_cache(self) -> None:
+    def clear_cache(self, account_id: str | None = None) -> None:
         """Clear the embedding cache."""
-        self._cache.clear()
+        if account_id is None:
+            self._cache.clear()
+        else:
+            for key in tuple(self._cache):
+                if key[0] == account_id:
+                    self._cache.pop(key, None)
 
     @property
     def cache_size(self) -> int:

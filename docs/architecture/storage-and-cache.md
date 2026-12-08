@@ -30,6 +30,10 @@ ctx://{account}/agents/{agent}/skills/{skill_name}
 
 - 顶层路径强制按 `/accounts/{account}/` 物理隔离；所有读写、列举操作均校验 `RequestContext.account_id == account`，跨租户访问直接拒绝。
 
+SQL Outbox 工作者每批按租户轮转取任务，并保留同一资源内的事件顺序。`index.per_tenant_cap` 或 `OGMEM_OUTBOX_PER_TENANT_CAP` 设置每租户每批的上限，默认 4。`OGMEM_TENANT_SCOPE` 支持 `all`、`allow:租户列表` 和 `deny:租户列表`，列表以逗号分隔。
+
+OpenAI 文本嵌入和 JSON 响应的本地缓存按租户分区。混合租户的嵌入批次使用每条输入的租户标识。
+
 ---
 
 ## 2. AGFS 目录规范 v1 与原子写序契约
