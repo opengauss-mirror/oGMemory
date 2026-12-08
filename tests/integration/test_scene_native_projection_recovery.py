@@ -1,14 +1,20 @@
 """Two service processes publishing to the same native openGauss scene index."""
 
+from contextlib import closing
 from dataclasses import replace
 from multiprocessing import get_context
+import threading
+import time
 
+import psycopg2
 import pytest
 
+from core.tenant_scope import account_fence_key
 from fs.sql_adapter import SharedConnectionPool
 from providers.lexical_index.native_sql_index import OpenGaussLexicalIndex
-from scene.candidate_index import LazySceneIndex, SceneIndexRefresh
+from scene.candidate_index import LazySceneIndex, LexicalSceneIndex, SceneIndexRefresh
 from scene.sql_store import SQLSceneRepository
+from server.sql_control_plane_store import SQLControlPlaneStore
 from tests.integration.test_scene_sql_persistence import _scene, _write
 from tests.integration.test_scene_sql_persistence import scene_sql as scene_sql
 
@@ -66,3 +72,59 @@ def test_native_projection_keeps_latest_revision_across_processes(scene_sql):
             delayed.join(10)
         current.close()
         results.close()
+
+
+@pytest.mark.parametrize("with_records", [True, False], ids=["stage_and_publish", "publish_empty"])
+def test_scene_projection_reuses_outer_account_fence_under_concurrent_freeze(scene_sql, with_records):
+    pool, fs, repository, _, _, ctx = scene_sql
+    if pool.dialect != "opengauss":
+        pytest.skip("native BM25 acceptance runs on openGauss")
+    cp = SQLControlPlaneStore(pool=pool, control_plane_only=True)
+    cp.create_account_with_admin(ctx.account_id, ctx.user_id, "key-" + ctx.account_id)
+    memory = _write(fs, ctx, "fence")
+    initial = repository.load_snapshot(ctx.account_id, "user:alice")
+    scenes = (_scene("release", memory),) if with_records else ()
+    target = replace(initial, revision=1, scenes=scenes)
+    assert repository.compare_and_swap(initial, target)
+
+    native = OpenGaussLexicalIndex(
+        connection_string=pool.connection_string,
+        table_name="scene_fence_probe",
+        operation_timeout_ms=3000,
+    )
+    scene_index = LexicalSceneIndex(native)
+    entered = threading.Event()
+    freeze_errors = []
+
+    def freeze_account():
+        entered.wait(10)
+        try:
+            with closing(psycopg2.connect(pool.connection_string)) as conn, conn, conn.cursor() as cur:
+                cur.execute("SELECT pg_advisory_xact_lock(%s)", (account_fence_key(ctx.account_id),))
+                cur.execute("UPDATE cp_accounts SET status='suspended' WHERE account_id=%s", (ctx.account_id,))
+        except Exception as exc:
+            freeze_errors.append(exc)
+
+    def publish_after_freeze_queues(snapshot):
+        entered.set()
+        queued = False
+        with psycopg2.connect(pool.connection_string) as observer, observer.cursor() as cur:
+            deadline = time.monotonic() + 5
+            while time.monotonic() < deadline:
+                cur.execute("SELECT 1 FROM pg_locks WHERE locktype='advisory' AND granted=false")
+                if cur.fetchone():
+                    queued = True
+                    break
+                time.sleep(0.05)
+        assert queued, "expected concurrent freeze to queue behind the outer account fence"
+        scene_index.publish(snapshot)
+
+    freezer = threading.Thread(target=freeze_account, daemon=True)
+    freezer.start()
+    try:
+        assert repository.publish_projection(target, publish_after_freeze_queues) is True
+        freezer.join(10)
+        assert not freezer.is_alive()
+        assert freeze_errors == []
+    finally:
+        native.close()

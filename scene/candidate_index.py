@@ -1,11 +1,13 @@
 """Scene-card projection through the shared lexical-index contract."""
 
 from collections.abc import Iterable, Sequence
-from threading import RLock
+from contextlib import contextmanager, nullcontext
+from threading import Condition, Lock, RLock
 from time import monotonic
 from typing import Protocol
 
-from core.lexical import LexicalIndex, LexicalRecord
+from core.lexical import LexicalIndex, LexicalRecord, purge_lexical_account
+from fs.sql_adapter.tenant_fence import AccountFenceBusyError, InactiveAccountError
 from providers.tenant_index import lexical_rebuild_scope
 from scene.models import SceneSnapshot
 
@@ -32,7 +34,10 @@ class SceneIndexRefresh:
 
     def __call__(self):
         for snapshot in self.queue.pending_projections():
-            self.index.publish(snapshot)
+            try:
+                self.index.publish(snapshot)
+            except (AccountFenceBusyError, InactiveAccountError):
+                continue
 
 
 class LexicalSceneIndex:
@@ -43,6 +48,9 @@ class LexicalSceneIndex:
 
     def close(self, timeout: float = 5.0) -> bool:
         return self.index.close(timeout=timeout)
+
+    def delete_account_data(self, account_id: str) -> int:
+        return purge_lexical_account(self.index, account_id)
 
     def publish(self, snapshot: SceneSnapshot) -> None:
         records = []
@@ -87,47 +95,108 @@ class LazySceneIndex:
         self.projection_queue = projection_queue
         self._index = None
         self._revisions = {}
+        self._account_epochs = {}
+        self._scope_locks = {}
+        self._init_lock = Lock()
         self._lock = RLock()
+        self._idle = Condition(self._lock)
+        self._active_ops = 0
+        self._closing = False
         self._closed = False
 
     @property
     def initialized(self):
         with self._lock:
-            return self._index is not None and not self._closed
+            return self._index is not None and not self._closed and not self._closing
 
-    def _ensure_index(self):
-        if self._closed:
+    def _initialize_index(self):
+        with self._init_lock:
+            with self._lock:
+                if self._closed or self._closing:
+                    raise RuntimeError("scene lexical index is closed")
+                if self._index is not None:
+                    return self._index
+            created = LexicalSceneIndex(self._factory())
+            with self._lock:
+                if not (self._closed or self._closing):
+                    self._index = created
+                    return self._index
+            created.close()
             raise RuntimeError("scene lexical index is closed")
-        if self._index is None:
-            self._index = LexicalSceneIndex(self._factory())
-        return self._index
+
+    @contextmanager
+    def _operation(self):
+        with self._lock:
+            if self._closed or self._closing:
+                raise RuntimeError("scene lexical index is closed")
+            self._active_ops += 1
+            index = self._index
+        try:
+            if index is None:
+                index = self._initialize_index()
+            yield index
+        finally:
+            with self._lock:
+                self._active_ops -= 1
+                if self._active_ops == 0:
+                    self._idle.notify_all()
+
+    def _record_revision(self, scope: tuple[str, str], revision: int, epoch: int) -> None:
+        with self._lock:
+            if self._account_epochs.get(scope[0], 0) == epoch:
+                self._revisions[scope] = max(self._revisions.get(scope, -1), revision)
 
     def publish(self, snapshot):
-        with self._lock:
-            index = self._ensure_index()
-            scope = snapshot.account_id, snapshot.owner_space
-            if snapshot.revision > self._revisions.get(scope, -1):
+        scope = snapshot.account_id, snapshot.owner_space
+        with self._operation() as index:
+            if self.projection_queue is None:
+                with self._lock:
+                    guard = self._scope_locks.setdefault(scope, Lock())
+            else:
+                guard = nullcontext()
+            with guard:
+                with self._lock:
+                    if snapshot.revision <= self._revisions.get(scope, -1):
+                        return
+                    epoch = self._account_epochs.get(snapshot.account_id, 0)
                 if self.projection_queue is None:
                     index.publish(snapshot)
                 elif not self.projection_queue.publish_projection(snapshot, index.publish):
                     return
-                self._revisions[scope] = snapshot.revision
+                self._record_revision(scope, snapshot.revision, epoch)
 
     def search(self, query, snapshot, limit):
+        self.publish(snapshot)
+        with self._operation() as index:
+            return index.search(query, snapshot, limit)
+
+    def invalidate_account(self, account_id: str) -> None:
         with self._lock:
-            self.publish(snapshot)
-            return self._index.search(query, snapshot, limit)
+            self._account_epochs[account_id] = self._account_epochs.get(account_id, 0) + 1
+            for scope in [key for key in self._revisions if key[0] == account_id]:
+                self._revisions.pop(scope, None)
+            for scope in [key for key in self._scope_locks if key[0] == account_id]:
+                self._scope_locks.pop(scope, None)
+
+    def delete_account_data(self, account_id: str) -> int:
+        self.invalidate_account(account_id)
+        with self._operation() as index:
+            deleted = index.delete_account_data(account_id)
+        self.invalidate_account(account_id)
+        return deleted
 
     def close(self, timeout=5.0):
         deadline = monotonic() + max(0, timeout)
-        if not self._lock.acquire(timeout=max(0, timeout)):
-            return False
-        try:
+        with self._lock:
             if self._closed:
                 return True
+            self._closing = True
+            while self._active_ops > 0:
+                remaining = deadline - monotonic()
+                if remaining <= 0:
+                    return False
+                self._idle.wait(remaining)
             if self._index is not None and not self._index.close(timeout=max(0, deadline - monotonic())):
                 return False
             self._closed = True
             return True
-        finally:
-            self._lock.release()
