@@ -70,7 +70,7 @@ def _iter_months(start: datetime, end: datetime) -> list[str]:
 class AGFSBillingStore(_AGFSBillingQueryMixin):
     """Native AGFS implementation of :class:`billing.store.BillingStore`."""
 
-    def __init__(self, *, client: Any, mount_prefix: str = "/local") -> None:
+    def __init__(self, *, client: Any, mount_prefix: str = "/local", ensure_dirs: bool = True) -> None:
         self._client = client
         self._mount_prefix = mount_prefix.rstrip("/")
         self._lock = threading.RLock()
@@ -80,9 +80,10 @@ class AGFSBillingStore(_AGFSBillingQueryMixin):
         self._root = f"{self._mount_prefix}/.ogmemory/billing-store"
         self._config_dir = f"{self._root}/config"
         self._accounts_dir = f"{self._root}/accounts"
-        self._mkdir_p(self._config_dir)
-        self._mkdir_p(self._accounts_dir)
-        stat = getattr(client, "stat", None)
+        if ensure_dirs:
+            self._mkdir_p(self._config_dir)
+            self._mkdir_p(self._accounts_dir)
+        stat = getattr(client, "stat", None) if ensure_dirs else None
         mount_type = (stat(self._accounts_dir).get("meta") or {}).get("Name") if callable(stat) else None
         self._lease_fs = BillingLeaseFS(client, mount_prefix) if mount_type == "localfs" else None
         self._active_lease = threading.local()

@@ -296,7 +296,7 @@ def test_sql_billing_store_rate_cards_cost_margin_and_bounded_reconcile():
     t_start = datetime(2026, 6, 15, 10, 30, 0, tzinfo=UTC)
     t_end = datetime(2026, 6, 15, 11, 30, 0, tzinfo=UTC)
     t_past = datetime(2026, 6, 1, 0, 0, 0, tzinfo=UTC)
-    pending_rule = (1, False, "default", 2, "credit_rule", MeterKey.OP_MEMORY_READ, "*", "*", 200, 1, 0, 0, "USD", t_past, None)
+    pending_rule = (1, False, "default", 2, "credit_rule", MeterKey.OP_MEMORY_READ, "*", "*", 200, 1, 0, 0, "USD", None, None, None, None, t_past, None, None)
     responses = [
         {"rowcount": 1}, {"rows": [(1,)]}, {"rows": [(1,)]},
         {"rows": [("default", "credit_rule", MeterKey.OP_MEMORY_READ, "*", "*", "USD")]}, {"rowcount": 1},
@@ -306,9 +306,9 @@ def test_sql_billing_store_rate_cards_cost_margin_and_bounded_reconcile():
         {"rowcount": 1}, {"rows": [(2,)]},  # duplicate batch rejects before any UPDATE/INSERT
         {"rowcount": 1}, {"rows": [(2, False)]}, {"rowcount": 1},
         {"rows": [
-            ("default", 2, "credit_rule", MeterKey.OP_MEMORY_READ, "*", "*", 200, 1, 0, 0, "USD", t_past, None),
-            ("default", 1, "credit_rule", MeterKey.OP_MEMORY_READ, "*", "*", 100, 1, 0, 0, "USD", t_past, None),
-            ("default", 1, "credit_rule", MeterKey.OP_MEMORY_WRITE, "*", "*", 500, 1, 0, 0, "USD", t_past, None),
+            ("default", 2, "credit_rule", MeterKey.OP_MEMORY_READ, "*", "*", 200, 1, 0, 0, "USD", None, None, None, None, t_past, None),
+            ("default", 1, "credit_rule", MeterKey.OP_MEMORY_READ, "*", "*", 100, 1, 0, 0, "USD", None, None, None, None, t_past, None),
+            ("default", 1, "credit_rule", MeterKey.OP_MEMORY_WRITE, "*", "*", 500, 1, 0, 0, "USD", None, None, None, None, t_past, None),
         ]},  # list_rate_cards(active_only=True)
         {"rowcount": 1},  # query_cost_margin: REPEATABLE READ
         {"rows": [("acct-1", "after_turn", "gpt-4o", TokenKind.LLM_INPUT, "USD", 1000, 2500, 1, 0, 0)]},

@@ -3,7 +3,8 @@ window.billingPanel = (() => {
   const statusEl = $('#billing-status');
   const disabledEl = $('#billing-disabled');
   const bodyEl = $('#billing-body');
-  const rangeEl = $('#billing-range');
+  const rangeButtons = [...document.querySelectorAll('[data-billing-range]')];
+  const chartButtons = [...document.querySelectorAll('[data-billing-chart]')];
   const groupEl = $('#billing-group-by');
   const granEl = $('#billing-trend-granularity');
   const meterFilterEl = $('#billing-usage-meter');
@@ -42,6 +43,10 @@ window.billingPanel = (() => {
   const UNITS = { chars: '字符', events: '条轨迹', call: '次调用', calls: '次', skill: '个技能', bytes: '字节', files: '份文档', items: '条记忆' };
 
   let activeTab = 'overview';
+  let selectedRange = '30d';
+  let periodEnd = null;
+  let chartType = 'bar';
+  let currentTrend = null;
   let usagePage = 0;
   let usageCursors = [''];
   let usageEvents = [];
@@ -71,8 +76,8 @@ window.billingPanel = (() => {
   }
 
   function periodParams() {
-    const now = new Date();
-    const val = rangeEl?.value || '30d';
+    const now = new Date(periodEnd ??= Date.now());
+    const val = selectedRange;
     const start = val === 'month'
       ? new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 1, 0, 0, 0))
       : new Date(now.getTime() - (val === '7d' ? 7 : 30) * 86400 * 1000);
@@ -140,11 +145,65 @@ window.billingPanel = (() => {
     container.innerHTML = `<table class="billing-table"><thead><tr>${thead}</tr></thead><tbody>${tbody}</tbody></table>`;
   }
 
-  function renderTrend(series) {
+  function renderLineChart(chart, series, period, granularity) {
+    const hour = granularity === 'hour';
+    const step = hour ? 3600000 : 86400000;
+    const bucket = (iso) => Math.floor(Date.parse(iso) / step) * step;
+    const first = bucket(period.from);
+    const last = bucket(period.to);
+    const points = new Map(series.map((row) => [Date.parse(row.bucket_start), Number(row.credits)]));
+    const width = 760, height = 208, left = 62, right = 718, top = 12, bottom = 174;
+    const max = Math.max(0.001, ...points.values());
+    const x = (at) => first === last ? (left + right) / 2 : left + (at - first) * (right - left) / (last - first);
+    const y = (credit) => bottom - credit / max * (bottom - top);
+    const stamp = (at) => new Date(at).toISOString();
+    const scale = [0, 0.25, 0.5, 0.75, 1].map((ratio) => {
+      const credit = ratio * max;
+      const row = y(credit).toFixed(2);
+      const label = credit.toLocaleString('en-US', { maximumFractionDigits: 5 });
+      return '<line class="billing-line-grid" x1="' + left + '" x2="' + right + '" y1="' + row + '" y2="' + row + '"/>'
+        + '<text class="billing-line-axis" x="' + (left - 7) + '" y="' + (Number(row) + 3)
+        + '" text-anchor="end">' + label + '</text>';
+    }).join('');
+    const marks = [];
+    const coordinates = [];
+    const count = (last - first) / step;
+    const stride = Math.ceil(count / 5) || 1;
+    for (let i = 0; i <= count; i += 1) {
+      const at = first + i * step;
+      const credit = points.get(at) ?? 0;
+      coordinates.push(x(at).toFixed(2) + ',' + y(credit).toFixed(2));
+      if (i === count || (i % stride === 0 && count - i >= Math.ceil(stride / 2))) {
+        const iso = stamp(at);
+        const label = hour ? iso.slice(5, 16).replace('T', ' ') : iso.slice(5, 10);
+        const anchor = count === 0 ? 'middle' : i === 0 ? 'start' : i === count ? 'end' : 'middle';
+        marks.push('<text class="billing-line-axis" x="' + x(at).toFixed(2) + '" y="195" text-anchor="'
+          + anchor + '">' + label + '</text>');
+      }
+      if (points.has(at)) {
+        marks.push('<circle class="billing-line-dot" cx="' + x(at).toFixed(2) + '" cy="' + y(credit).toFixed(2)
+          + '" r="4" data-bucket="' + stamp(at) + '"><title>' + stamp(at).slice(0, 16).replace('T', ' ')
+          + ' UTC · ' + fmtCredits(credit, 3) + '</title></circle>');
+      }
+    }
+    chart.innerHTML = '<svg class="billing-line-svg" viewBox="0 0 ' + width + ' ' + height
+      + '" role="img" aria-label="Credits 消耗折线图（UTC）">' + scale
+      + '<polyline class="billing-line-path" points="' + coordinates.join(' ') + '"/>'
+      + marks.join('') + '<text class="billing-line-axis" x="727" y="195">UTC</text></svg>';
+  }
+
+  function renderTrend(result) {
+    const series = result?.series;
+    currentTrend = result;
     const chart = $('#billing-trend-chart');
     if (!chart) return;
+    chart.classList.toggle('is-line', chartType === 'line');
     if (!series?.length) {
       chart.innerHTML = '<div class="billing-empty">暂无消耗记录</div>';
+      return;
+    }
+    if (chartType === 'line') {
+      renderLineChart(chart, series, result.period, result.granularity);
       return;
     }
     const maxVal = Math.max(0.001, ...series.map((s) => Number(s.credits || 0)));
@@ -152,7 +211,7 @@ window.billingPanel = (() => {
       const val = Number(item.credits || 0);
       const pct = Math.max(3, Math.round((val / maxVal) * 100));
       const rawLabel = String(item.bucket_start || '');
-      const lbl = granEl?.value === 'hour' ? rawLabel.slice(11, 16) : rawLabel.slice(5, 10);
+      const lbl = result.granularity === 'hour' ? rawLabel.slice(5, 16).replace('T', ' ') : rawLabel.slice(5, 10);
       return `<div class="billing-bar-col" title="${escapeHtml(rawLabel)}: ${val.toFixed(1)} Credits">`
         + `<span class="billing-bar-val">${val.toFixed(1)}</span>`
         + `<div class="billing-bar-track"><div class="billing-bar-fill" style="height:${pct}%"></div></div>`
@@ -250,7 +309,7 @@ window.billingPanel = (() => {
       $('#billing-kpi-balance').textContent = '余额 ' + fmtCredits(quota.balance_credits, 3);
     }
 
-    renderTrend(trend.series || []);
+    renderTrend(trend);
 
     const keyField = GROUP_FIELDS[groupBy] || 'meter_key';
     const dimTitle = groupEl?.selectedOptions[0]?.textContent || '记忆能力';
@@ -399,10 +458,135 @@ window.billingPanel = (() => {
     return `${formula}（合计四舍五入至 0.001 Credits）`;
   }
 
+  const rateForm = $('#billing-rate-form');
+  const rateSelect = $('#billing-rate-rule');
+  const rateMetric = $('#billing-rate-metric');
+  const rateGovernance = $('#billing-rate-governance');
+  const rateLabel = $('#billing-rate-label');
+  const rateExempt = $('#billing-rate-exempt');
+  const rateBase = $('#billing-rate-base');
+  const rateUnits = $('#billing-rate-step-units');
+  const rateStep = $('#billing-rate-step-price');
+  const rateSave = $('#billing-rate-save');
+  let editRules = new Map();
+  let pendingEdit = null;
+
+  function governanceFor(rule) {
+    return rule.editable_governance === true
+      ? currentCatalog()?.capabilities?.find((cap) => cap.id === rule.meter_key)
+      : null;
+  }
+
+  function showRateRule() {
+    const rule = editRules.get(rateSelect.value);
+    if (!rule) return;
+    const metric = rule.metric || rule.unit_name || '';
+    const choices = rule.editable_metrics || [];
+    const labels = (name) => (name === metric && rule.unit_label) || unitMeta(name)?.label || name || '按规则配置';
+    rateMetric.replaceChildren(...choices.map((name) => new Option(labels(name), name)));
+    if (!choices.includes(metric)) {
+      const current = new Option(labels(metric), metric);
+      current.disabled = true;
+      rateMetric.prepend(current);
+    }
+    rateMetric.value = metric;
+    rateMetric.disabled = !choices.some((name) => name !== metric);
+    $('#billing-rate-metric-help').textContent = rateMetric.disabled
+      ? '此规则使用固定计量指标。可调整价格和计量步长。'
+      : '选择该能力已支持的计量指标，计量步长按所选指标生效。';
+    $('#billing-rate-scope').textContent = '费率卡 ' + rule.rate_card_id + ' · v' + rule.version + ' · 影响使用该费率卡的租户';
+    const governed = governanceFor(rule);
+    rateGovernance.hidden = rateGovernance.disabled = !governed;
+    rateLabel.value = governed?.label || '';
+    rateExempt.value = String(Boolean(governed?.quota_exempt));
+    rateBase.value = rule.base_credits_decimal;
+    rateUnits.value = rule.unit_step_decimal;
+    rateStep.value = rule.step_credits_decimal;
+  }
+
+  function renderPolicyEditor(data) {
+    editRules = new Map();
+    rateForm.hidden = true;
+    if (!isRoot()) return;
+    for (const rule of data?.rules || []) {
+      if (rule.editable !== true) continue;
+      const id = JSON.stringify([rule.rate_card_id, rule.meter_key, rule.billing_mode, rule.sub_operation]);
+      editRules.set(id, rule);
+    }
+    replaceOptions(rateSelect, [...editRules].map(([id, rule]) => {
+      const operation = rule.display_sub_operation ?? rule.sub_operation;
+      const label = rule.tag || (operation === '*' ? '默认' : STAGES[operation] || operation);
+      return [id, [capabilityName(rule.meter_key), rule.rate_card_id, rule.billing_mode, label,
+        ...(rule.transports || []).map(entry => TRANSPORTS[entry] || entry),
+        ...(rule.stages || []).map(stage => STAGES[stage] || stage),
+      ].join(' · ')];
+    }), '');
+    if (!editRules.size) return;
+    rateForm.hidden = false;
+    showRateRule();
+  }
+
+  async function submitRate(ev) {
+    ev.preventDefault();
+    const rule = editRules.get(rateSelect.value);
+    if (!isRoot() || !rule || pendingEdit || !rateForm.reportValidity()) return;
+    const scope = { account: currentAccount(), credential: state.apiKey, role: roleName() };
+    pendingEdit = scope;
+    const isCurrent = () => pendingEdit === scope && catalogMatches(scope);
+    const params = accountParams();
+    const body = {
+      rate_card_id: rule.rate_card_id,
+      meter_key: rule.meter_key,
+      billing_mode: rule.billing_mode,
+      sub_operation: rule.sub_operation,
+      expected_version: rule.version,
+      base_credits: rateBase.value,
+      unit_step: rateUnits.value,
+      step_credits: rateStep.value,
+    };
+    if (!rateMetric.disabled && rateMetric.value !== rule.metric && rule.editable_metrics?.includes(rateMetric.value)) {
+      body.metric = rateMetric.value;
+    }
+    const governed = governanceFor(rule);
+    if (governed) {
+      if (rateLabel.value !== governed.label) body.label = rateLabel.value.trim();
+      const exempt = rateExempt.value === 'true';
+      if (exempt !== governed.quota_exempt) body.quota_exempt = exempt;
+    }
+    rateSave.disabled = true;
+    try {
+      await fetchJson(apiUrl('/api/v1/admin/billing/policy', params), {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body),
+        signal: AbortSignal.timeout(VIEWER_REQUEST_TIMEOUT_MS),
+      });
+      if (!isCurrent()) return;
+      policyCatalog = null;
+      setStatus('已发布费率。');
+      if (activeTab === 'pricing') await load();
+    } catch (err) {
+      if (!isCurrent()) return;
+      if (err.status === 409) {
+        policyCatalog = null;
+        setStatus('费率已更新。已重新加载最新版本，请核对后再提交。', 'error');
+        if (activeTab === 'pricing') await load();
+      } else {
+        setStatus(err.message || '发布失败。', 'error');
+      }
+    } finally {
+      if (pendingEdit === scope) {
+        pendingEdit = null;
+        rateSave.disabled = false;
+      }
+    }
+  }
+
   async function loadPricing(currentId) {
     const data = await loadCatalog(currentId, true);
     if (!data) return;
     const policy = data.policy_id && data.policy_id !== 'default' ? data.policy_id + ' · ' : '';
+    renderPolicyEditor(data);
     if ($('#billing-pricing-version')) $('#billing-pricing-version').textContent = policy + 'v' + (data.rate_card_version ?? 1);
 
     const grouped = new Map();
@@ -543,6 +727,14 @@ window.billingPanel = (() => {
     ledgerPage = 0;
     ledgerCursors = [''];
     ledgerPager.hidden = true;
+    currentTrend = null;
+    pendingEdit = null;
+    rateSave.disabled = false;
+    renderPolicyEditor(null);
+    rateForm.reset();
+    rateSelect.replaceChildren();
+    rateMetric.replaceChildren();
+    $('#billing-rate-scope').replaceChildren();
     bodyEl.hidden = true;
     if (detailDialog?.open) detailDialog.close();
     $('#billing-topup-form').reset();
@@ -585,11 +777,35 @@ window.billingPanel = (() => {
     detailDialog.addEventListener('pointerdown', (e) => { pressedOut = isOutside(e); });
     detailDialog.addEventListener('pointerup', (e) => { if (pressedOut && isOutside(e)) detailDialog.close(); });
   }
-  rangeEl?.addEventListener('change', () => { resetUsagePaging(); load(0); });
+  for (const button of rangeButtons) {
+    button.addEventListener('click', () => {
+      if (selectedRange === button.dataset.billingRange) return;
+      selectedRange = button.dataset.billingRange;
+      periodEnd = Date.now();
+      for (const item of rangeButtons) item.setAttribute('aria-pressed', String(item === button));
+      resetUsagePaging();
+      load(0);
+    });
+  }
+  for (const button of chartButtons) {
+    button.addEventListener('click', () => {
+      chartType = button.dataset.billingChart;
+      for (const item of chartButtons) item.setAttribute('aria-pressed', String(item === button));
+      renderTrend(currentTrend);
+    });
+  }
+  rateSelect.addEventListener('change', showRateRule);
+  rateForm.addEventListener('submit', submitRate);
   groupEl?.addEventListener('change', () => load());
   granEl?.addEventListener('change', () => load());
   meterFilterEl?.addEventListener('change', () => { resetUsagePaging(); load(0); });
-  $('#billing-refresh')?.addEventListener('click', () => { policyCatalog = null; setStatus(''); load(0); });
+  $('#billing-refresh')?.addEventListener('click', () => {
+    periodEnd = Date.now();
+    resetUsagePaging();
+    policyCatalog = null;
+    setStatus('');
+    load(0);
+  });
   exportCsvBtn?.addEventListener('click', () => triggerExport('csv'));
   exportJsonBtn?.addEventListener('click', () => triggerExport('json'));
   $('#billing-topup-form')?.addEventListener('submit', submitTopup);

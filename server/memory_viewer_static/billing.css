@@ -101,3 +101,18 @@
 }
 @media (prefers-reduced-motion: reduce) { .billing-quota-bar > div { transition: none; } }
 @media (forced-colors: active) { .billing-tabs [role="tab"][aria-selected="true"]::after { border-block-end-color: Highlight; } }
+
+.billing-segmented { display: inline-flex; flex-wrap: wrap; gap: 3px; }
+.billing-segmented button { border: 1px solid transparent; padding: 5px 9px; border-radius: 7px; font: inherit; color: var(--muted); background: transparent; cursor: pointer; }
+.billing-segmented button[aria-pressed="true"] { color: var(--ink); border-color: var(--line); background: var(--surface-soft); font-weight: 700; }
+.billing-chart-controls { display: flex; flex-wrap: wrap; justify-content: end; align-items: center; gap: 10px; }
+.billing-trend-chart.is-line { display: block; height: auto; min-height: 140px; padding: 0; }
+.billing-line-svg { display: block; width: 100%; height: auto; color: var(--muted); }
+.billing-line-grid { stroke: var(--line); }
+.billing-line-axis { fill: currentColor; font-size: 10px; }
+.billing-line-path { fill: none; stroke: var(--violet); stroke-width: 2; vector-effect: non-scaling-stroke; }
+.billing-line-dot { stroke: var(--surface); fill: var(--violet); stroke-width: 1.5; }
+.billing-rate-fields { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+.billing-form-hint { color: var(--muted); margin: 0; }
+@media (max-width: 620px) { .billing-rate-fields { grid-template-columns: 1fr; } }
+.billing-rate-governance { border: 0; padding: 0; margin: 0; min-width: 0; }

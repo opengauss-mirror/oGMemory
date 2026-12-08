@@ -185,7 +185,7 @@ class MeteringCollector:
             if event.meter_key == MeterKey.OP_TRACE_INGEST:
                 self._enqueue_trace_ingest(self._trace_bucket(event, resolved_mode, rate_card_id, sub_operation))
                 return None
-            event = self._price_credit_event(event, sub_operation, resolved_mode, rate_card_id)
+            event = self._price_credit_event(event, sub_operation, resolved_mode, rate_card_id, facts)
             return event if self.enqueue_credit_event(event) else None
         except Exception:
             logger.debug("record_credit_operation failed", exc_info=True)
@@ -243,11 +243,22 @@ class MeteringCollector:
         mode, card = pricing
         return event.billing_mode if explicit_mode else mode, card
 
-    def _price_credit_event(self, event: CreditUsageEvent, sub_operation: str, mode: str, rate_card_id: str) -> CreditUsageEvent:
-        card, version, _, price = self._calculator.operation_credit_quote(
+    def _price_credit_event(
+        self, event: CreditUsageEvent, sub_operation: str, mode: str, rate_card_id: str,
+        facts: dict[str, int | float] | None,
+    ) -> CreditUsageEvent:
+        card, version, _, price, metric = self._calculator.operation_quote_with_metric(
             event.meter_key, sub_operation=sub_operation,
             billing_mode=mode, rate_card_id=rate_card_id, occurred_at=event.occurred_at,
         )
+        if metric is not None and facts is not None:
+            measured = self._calculator.policy.extract_metric_units(
+                metric, metrics=facts, fallback_units=event.input_units, fallback_unit_name=event.unit_name,
+            )
+            if measured is None:
+                raise ValueError("recorded facts do not supply the selected billing metric")
+            units, unit_name = measured
+            event = replace(event, input_units=units, unit_name=unit_name)
         metadata = event.metadata if card == "default" else {**event.metadata, "rate_card_id": card}
         return replace(event, billing_mode=mode, milli_credits=price(event.input_units), rate_card_version=version, metadata=metadata)
 
@@ -687,19 +698,20 @@ class MeteringCollector:
                             if event.meter_key in ("", MeterKey.OP_TRACE_INGEST):
                                 blocked_accounts.add(_wal_account(event.account_id))
                             continue
+                        facts = ev_dict.get("routing_facts")
                         if "routing_facts" in ev_dict:
-                            facts = ev_dict["routing_facts"]
-                            explicit_key = ev_dict["explicit_key"]
-                            if not isinstance(facts, dict) or type(explicit_key) is not bool:
+                            explicit = ev_dict.get("explicit_key")
+                            if not isinstance(facts, dict) or ("explicit_key" in ev_dict and type(explicit) is not bool):
                                 raise ValueError("invalid billing routing facts or idempotency seed")
                             event, sub_operation = self._route_credit_event(event, sub_operation, mode, facts)
                             if event is None:
                                 continue
-                            event = self._operation_key(event, ev_dict["sub_operation"], explicit_key)
+                            if explicit is not None:
+                                event = self._operation_key(event, ev_dict["sub_operation"], explicit)
                         if event.meter_key == MeterKey.OP_TRACE_INGEST:
                             wal_buckets.append(self._trace_bucket(event, mode, rate_card_id, sub_operation))
                             continue
-                        event = self._price_credit_event(event, sub_operation, mode, rate_card_id)
+                        event = self._price_credit_event(event, sub_operation, mode, rate_card_id, facts)
                     if not self._is_valid_ledger_event(event):
                         raise ValueError("WAL record contains an invalid event")
                     (credit_batch if is_credit else cost_batch).append(event)

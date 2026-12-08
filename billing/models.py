@@ -210,6 +210,15 @@ class BillingConfig:
         )
 
 
+def validate_rate_governance(label: Any, quota_exempt: Any) -> None:
+    if label is not None and (
+        not isinstance(label, str) or not label.strip() or len(label) > 128 or not label.isprintable()
+    ):
+        raise ValueError("label must contain 1 to 128 printable characters")
+    if quota_exempt is not None and type(quota_exempt) is not bool:
+        raise ValueError("quota_exempt must be a boolean")
+
+
 @dataclass(frozen=True)
 class RateCardRule:
     """Versioned pricing rule for customer credits or internal provider cost."""
@@ -227,14 +236,27 @@ class RateCardRule:
     currency: str = "USD"
     effective_from: datetime = field(default_factory=utc_now)
     effective_to: datetime | None = None
+    metric: str | None = None
+    label: str | None = None
+    quota_exempt: bool | None = None
+    pricing_version: int | None = None
 
     def __post_init__(self) -> None:
         _require_int(self.unit_step, "unit_step", min_value=1)
         _require_int(self.base_milli_credits, "base_milli_credits", min_value=0)
         _require_int(self.step_milli_credits, "step_milli_credits", min_value=0)
         _require_int(self.internal_cost_micros, "internal_cost_micros", min_value=0)
+        if self.metric is not None and self.metric not in {"calls", "chars", "duration_ms", "events"}:
+            raise ValueError("unsupported versioned billing metric")
+        if self.metric is not None and self.meter_key == MeterKey.OP_TRACE_INGEST and self.metric != "events":
+            raise ValueError("trace ingestion is measured in events")
+        validate_rate_governance(self.label, self.quota_exempt)
+        if self.pricing_version is not None:
+            _require_int(self.pricing_version, "pricing_version", min_value=1)
+        if self.card_kind != "credit_rule" and (self.label is not None or self.quota_exempt is not None):
+            raise ValueError("capability policy requires a credit rule")
 
-    def to_dict(self) -> dict[str, Any]:
+    def to_dict(self, *, stored: bool = False) -> dict[str, Any]:
         return {
             "rate_card_id": self.rate_card_id, "version": int(self.version),
             "card_kind": self.card_kind, "meter_key": self.meter_key,
@@ -247,10 +269,12 @@ class RateCardRule:
             "internal_cost_micros": int(self.internal_cost_micros), "currency": self.currency,
             "effective_from": iso_utc(self.effective_from),
             "effective_to": iso_utc(self.effective_to) if self.effective_to else None,
+            "metric": self.metric, "label": self.label, "quota_exempt": self.quota_exempt,
+            **({"pricing_version": self.pricing_version} if stored and self.pricing_version is not None else {}),
         }
 
     @classmethod
-    def from_dict(cls, data: dict[str, Any]) -> RateCardRule:
+    def from_dict(cls, data: dict[str, Any], *, stored: bool = False) -> RateCardRule:
         return cls(
             rate_card_id=str(data.get("rate_card_id") or "default"),
             version=_require_int(data.get("version", 1), "version", min_value=1),
@@ -264,6 +288,8 @@ class RateCardRule:
             currency=str(data.get("currency") or "USD"),
             effective_from=ensure_utc(data.get("effective_from")),
             effective_to=ensure_utc(data["effective_to"]) if data.get("effective_to") else None,
+            metric=data.get("metric"), label=data.get("label"), quota_exempt=data.get("quota_exempt"),
+            pricing_version=data.get("pricing_version") if stored else None,
         )
 
 

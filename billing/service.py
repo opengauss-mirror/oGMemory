@@ -31,6 +31,13 @@ from billing.models import (
     validate_quota_policy,
 )
 from billing.quota import QuotaGuard
+from billing.rate_edit import (
+    RateCardEdit,
+    RateCardEditConflictError,
+    editable_meter,
+    exact_credits,
+    selector,
+)
 from billing.storage_meter import StorageMeteringJob
 from billing.store import BillingStore, sanitize_customer_payload
 from billing.webhook import BillingWebhookDispatcher
@@ -118,6 +125,7 @@ class BillingService:
             cache_ttl_sec=config.quota_cache_ttl_sec,
             webhook=self._webhook,
             quota_exempt_meters=self._calculator.policy.quota_exempt_meters,
+            quota_override=self._capability_quota_override,
         )
         self._collector = collector or MeteringCollector(
             store=store,
@@ -173,6 +181,15 @@ class BillingService:
     # ------------------------------------------------------------------
     # Hot-path recording & quota checks
     # ------------------------------------------------------------------
+
+    def _capability_quota_override(self, account_id: str, meter_key: str) -> bool | None:
+        calc = self._calculator
+        calc.sync_from_store(strict=True, if_changed=True)
+        if not calc.has_quota_override(meter_key):
+            return None
+        mode, card = self._store.get_account_pricing_at(account_id, utc_now()) or ("managed", "default")
+        rule = calc.active_capability_rule(card, mode, meter_key)
+        return rule.quota_exempt if rule else None
 
     def check_quota(self, ctx: Any, meter_key: str) -> QuotaDecision:
         account_id = str(getattr(ctx, "account_id", "") or "").strip()
@@ -453,7 +470,26 @@ class BillingService:
             )
             for rule in self._calculator.effective_credit_rules(card_id, mode, pricing_at=pricing_at)
         ]
-        catalog = self._calculator.policy.to_public_catalog(active_rules=rules, plans=[])
+        capability_rules = {
+            meter: self._calculator.active_capability_rule(card_id, mode, meter)
+            for meter in {row["meter_key"] for row in rules}
+        }
+        if _normalize_role(ctx) == "ROOT":
+            stored = {(selector(rule), rule.version): rule for rule in self._store.list_rate_cards(
+                card_kind="credit_rule", active_only=True,
+            )}
+            for row in rules:
+                key = (row["rate_card_id"], row["meter_key"], row["billing_mode"], row["sub_operation"])
+                if (rule := stored.get((key, row["version"]))) is not None and editable_meter(rule.meter_key):
+                    row.update(
+                        editable=True, editable_governance=rule == capability_rules[rule.meter_key],
+                        base_credits_decimal=exact_credits(rule.base_milli_credits),
+                        step_credits_decimal=exact_credits(rule.step_milli_credits), unit_step_decimal=str(rule.unit_step),
+                        editable_metrics=self._calculator.policy.versioned_metrics(rule.meter_key, rule.match_model),
+                    )
+        catalog = self._calculator.policy.to_public_catalog(
+            active_rules=rules, capability_rules=capability_rules, plans=[],
+        )
         catalog["billing_mode"] = mode
         catalog["rate_card_version"] = max((rule["version"] for rule in rules), default=catalog["rate_card_version"])
         return sanitize_customer_payload(catalog)
@@ -620,6 +656,11 @@ class BillingService:
         if not isinstance(raw_rules, list) or not raw_rules:
             raise ValueError("rules must be a non-empty list")
         parsed = [RateCardRule.from_dict(item) for item in raw_rules]
+        for rule in parsed:
+            if rule.metric is not None and rule.metric not in self._calculator.policy.versioned_metrics(
+                rule.meter_key, rule.match_model,
+            ):
+                raise ValueError("this operation does not supply the selected billing metric")
         target = f"rate_card:{parsed[0].rate_card_id}"
         account_id = str(getattr(ctx, "account_id", "") or "system")
         try:
@@ -644,6 +685,38 @@ class BillingService:
             "version": new_version,
             "rule_count": len(parsed),
         }
+
+    def update_policy_rate(self, ctx: Any, payload: dict[str, Any], *, account_id: str | None = None) -> dict[str, Any]:
+        self._require_root(ctx)
+        account, _ = self._resolve_tenant_scope(ctx, requested_account_id=account_id)
+        edit = RateCardEdit.from_payload(payload)
+        catalog = self.get_pricing(ctx, account_id=account)
+        selected = next((
+            row for row in catalog["rules"]
+            if row.get("editable") and row["version"] == edit.expected_version and (
+                row["rate_card_id"], row["meter_key"], row["billing_mode"], row["sub_operation"],
+            ) == edit.key
+        ), None)
+        if selected is None:
+            raise RateCardEditConflictError("refresh pricing and select an active account rate")
+        if (edit.label is not None or edit.quota_exempt is not None) and not selected["editable_governance"]:
+            raise ValueError("select the governing capability rate for this account")
+        if edit.metric is not None and edit.metric not in selected["editable_metrics"]:
+            raise ValueError("this operation does not supply the selected billing metric")
+        card, meter, mode, operation = edit.key
+        details = {
+            "rate_card_id": card, "meter_key": meter, "billing_mode": mode, "sub_operation": operation,
+            "previous_version": edit.expected_version, "base_milli_credits": edit.base_milli_credits,
+            "unit_step": edit.unit_step, "step_milli_credits": edit.step_milli_credits, "metric": edit.metric,
+            "label": edit.label, "quota_exempt": edit.quota_exempt,
+        }
+        audit = {
+            "log_id": str(uuid4()), "actor": str(getattr(ctx, "user_id", "") or _normalize_role(ctx)),
+            "target": f"rate_card:{card}", "action": "billing.policy.updated", "timestamp": iso_utc(),
+            "result": "success", "trace_id": str(getattr(ctx, "trace_id", "") or uuid4()), "details": details,
+        }
+        version = self._store.publish_rate_cards([], edit=edit, audit=(account, audit))
+        return {**self.get_pricing(ctx, account_id=account), "updated_rule_version": version}
 
     def reconcile(
         self,

@@ -807,15 +807,16 @@ class PostgreSQLDialect(SQLDialect):
             INSERT INTO billing_rate_cards
                 (rate_card_id, version, card_kind, meter_key, match_provider,
                  match_model, base_milli_credits, unit_step, step_milli_credits,
-                 internal_cost_micros, currency, effective_from, effective_to)
-            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                 internal_cost_micros, currency, metric, label, quota_exempt, pricing_version, effective_from, effective_to)
+            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
             ON CONFLICT (rate_card_id, version, card_kind, meter_key, match_provider, match_model)
             DO UPDATE SET
                 base_milli_credits = EXCLUDED.base_milli_credits,
                 unit_step = EXCLUDED.unit_step,
                 step_milli_credits = EXCLUDED.step_milli_credits,
                 internal_cost_micros = EXCLUDED.internal_cost_micros,
-                currency = EXCLUDED.currency,
+                currency = EXCLUDED.currency, metric = EXCLUDED.metric,
+                label = EXCLUDED.label, quota_exempt = EXCLUDED.quota_exempt, pricing_version = EXCLUDED.pricing_version,
                 effective_from = EXCLUDED.effective_from,
                 effective_to = EXCLUDED.effective_to
             """,

@@ -15,6 +15,7 @@ from billing.models import (
     StorageSnapshot,
     ensure_utc,
 )
+from billing.rate_edit import RateCardEdit
 
 if TYPE_CHECKING:
     from billing.trace_state import TracePricer
@@ -110,7 +111,12 @@ class BillingStore(Protocol):
 
     def get_rate_catalog_revision(self) -> str | int | None: ...
 
-    def publish_rate_cards(self, rules: list[RateCardRule], *, preserve_version: bool = False) -> int: ...
+    def publish_rate_cards(
+        self, rules: list[RateCardRule], *, preserve_version: bool = False, edit: RateCardEdit | None = None,
+        audit: tuple[str, dict[str, Any]] | None = None,
+    ) -> int: ...
+
+    def list_rate_edit_audit(self, account_id: str) -> list[dict]: ...
 
     def reconcile_rollups(
         self, *, account_id: str | None = None, start: datetime | None = None, end: datetime | None = None,

@@ -26,6 +26,7 @@ from billing.models import (
     utc_now,
     validate_milli_credits,
 )
+from billing.rate_edit import RateCardEdit
 from billing.store import (
     VALID_COST_MARGIN_GROUP_BY,
     VALID_SUMMARY_GROUP_BY,
@@ -543,9 +544,11 @@ class _AGFSBillingQueryMixin:
         prefix = self._read_exact_bytes(path, size=_RATE_CATALOG_PREFIX_SIZE)
         return prefix if prefix is not None else self._read_exact_bytes(path + ".bak", size=_RATE_CATALOG_PREFIX_SIZE)
 
-    def _write_rate_catalog(self, rules: list[dict[str, Any]]) -> str:
+    def _write_rate_catalog(self, payload: dict[str, Any]) -> str:
         revision = uuid4().hex
-        self._write_json(self._rate_cards_path(), {"revision": revision, "rules": rules})
+        catalog = {"revision": revision}
+        catalog.update({key: value for key, value in payload.items() if key != "revision"})
+        self._write_json(self._rate_cards_path(), catalog)
         return revision
 
     def get_rate_catalog_revision(self) -> str | None:
@@ -564,14 +567,19 @@ class _AGFSBillingQueryMixin:
             rules = payload.get("rules", [])
             if not isinstance(rules, list) or any(not isinstance(rule, dict) for rule in rules):
                 raise ValueError("corrupted AGFS rate catalog")
-            return self._write_rate_catalog(rules)
+            return self._write_rate_catalog({**payload, "rules": rules})
+
+    def list_rate_edit_audit(self, account_id: str) -> list[dict[str, Any]]:
+        with self._pricing_config_read_lock():
+            payload = self._read_dict_or_raise_corrupt(self._rate_cards_path(), "rate_cards") or {}
+        return payload.get("edit_audit", {}).get(account_id, [])
 
     def list_rate_cards(
         self, rate_card_id: str | None = None, *, card_kind: str | None = None, active_only: bool = False,
     ) -> list[RateCardRule]:
         with self._pricing_config_read_lock():
             payload = self._read_json(self._rate_cards_path(), {"rules": []})
-        rules = [RateCardRule.from_dict(r) for r in (payload.get("rules") or [])]
+        rules = [RateCardRule.from_dict(r, stored=True) for r in (payload.get("rules") or [])]
         if rate_card_id:
             rules = [r for r in rules if r.rate_card_id == rate_card_id]
         if card_kind:
@@ -591,13 +599,18 @@ class _AGFSBillingQueryMixin:
         rules.sort(key=lambda r: (r.rate_card_id, r.card_kind, -r.version, r.meter_key, r.match_provider, r.match_model))
         return rules
 
-    def publish_rate_cards(self, rules: list[RateCardRule], *, preserve_version: bool = False) -> int:
-        if not rules:
+    def publish_rate_cards(
+        self, rules: list[RateCardRule], *, preserve_version: bool = False, edit: RateCardEdit | None = None,
+        audit: tuple[str, dict[str, Any]] | None = None,
+    ) -> int:
+        if not rules and edit is None:
             raise ValueError("at least one rate card rule is required")
         with self._pricing_config_lock():
             now = utc_now()
             payload = self._read_dict_or_raise_corrupt(self._rate_cards_path(), "rate_cards") or {"rules": []}
-            existing = [RateCardRule.from_dict(r) for r in (payload.get("rules") or [])]
+            existing = [RateCardRule.from_dict(r, stored=True) for r in (payload.get("rules") or [])]
+            if edit is not None:
+                rules = [edit.replacement(existing, now)]
             target_pairs = {(r.rate_card_id, r.card_kind) for r in rules}
             target_version = (
                 max(int(r.version) for r in rules) if preserve_version
@@ -635,7 +648,12 @@ class _AGFSBillingQueryMixin:
                 new_rule = replace(item, version=ver, unit_step=max(1, int(item.unit_step)), effective_from=eff_from, effective_to=eff_to)
                 by_pk[(new_rule.rate_card_id, new_rule.version, new_rule.card_kind, new_rule.meter_key, new_rule.match_provider, new_rule.match_model)] = new_rule
 
-            self._write_rate_catalog([r.to_dict() for r in by_pk.values()])
+            payload["rules"] = [r.to_dict(stored=True) for r in by_pk.values()]
+            if audit is not None:
+                account_id, record = audit
+                events = payload.setdefault("edit_audit", {}).setdefault(account_id, [])
+                events.append({**record, "details": {**record["details"], "version": target_version}})
+            self._write_rate_catalog(payload)
             return target_version
 
     # Bounded reconciliation & period totals
