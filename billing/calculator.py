@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import threading
+from collections.abc import Callable
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -24,6 +25,10 @@ logger = logging.getLogger("ogmem.billing.calculator")
 _DEFAULT_RATE_CARD_FILE = Path(__file__).parent / "default_rate_cards.yaml"
 _DEFAULT_CREDIT_PRICE_MICROS = 1000  # $0.001 per Credit benchmark for ROOT margin reporting
 _DEFAULT_MODE_MULTIPLIERS = {"managed": 1000, "byok": 400}
+
+
+def _free_credits(_: int) -> int:
+    return 0
 
 
 def load_rate_card_yaml(
@@ -277,31 +282,38 @@ class CreditCalculator:
         sub_operation: str = "*",
         billing_mode: str = "managed",
         rate_card_id: str = "default",
+        prior_units_by_version: dict[int, int] | None = None,
     ) -> tuple[int, int]:
         """Return ``(milli_credits, rate_card_version)`` for a customer operation."""
-        if meter_key == MeterKey.OP_MEMORY_DELETE:
-            return 0, self.active_version(rate_card_id, "credit_rule")
-
-        rule = self._find_credit_rule(
-            meter_key,
-            billing_mode=billing_mode,
-            sub_operation=sub_operation or "*",
-            rate_card_id=rate_card_id,
+        version, price = self.operation_credit_pricer(
+            meter_key, sub_operation=sub_operation, billing_mode=billing_mode, rate_card_id=rate_card_id,
         )
-        if rule is None:
-            return 0, self.active_version(rate_card_id, "credit_rule")
+        if price is _free_credits:
+            return 0, version
+        units = int(input_units or 0) + (prior_units_by_version or {}).get(version, 0)
+        return price(units), version
 
-        units = max(0, int(input_units or 0))
-        steps = ceil_div(units, rule.unit_step) if rule.step_milli_credits > 0 else 0
-        raw_milli = int(rule.base_milli_credits) + steps * int(rule.step_milli_credits)
+    def operation_credit_pricer(
+        self, meter_key: str, *, sub_operation: str = "*", billing_mode: str = "managed",
+        rate_card_id: str = "default",
+    ) -> tuple[int, Callable[[int], int]]:
+        """Snapshot the selected version and its price for total operation units."""
+        if meter_key == MeterKey.OP_MEMORY_DELETE:
+            return self.active_version(rate_card_id), _free_credits
+        with self._lock:
+            rule = self._find_credit_rule(
+                meter_key, billing_mode=billing_mode, sub_operation=sub_operation or "*", rate_card_id=rate_card_id,
+            )
+            if rule is None:
+                return int(self._latest_versions.get((rate_card_id, "credit_rule"), 1)), _free_credits
+            multiplier = self._mode_multipliers.get(billing_mode, 1000) if rule.match_provider == "*" else 1000
 
-        # Apply billing_mode discount only when rule did not match an explicit mode override.
-        if rule.match_provider == "*" and billing_mode in self._mode_multipliers:
-            multiplier = self._mode_multipliers[billing_mode]
-            if multiplier != 1000:
-                raw_milli = (raw_milli * multiplier + 500) // 1000
+        def price(total_units: int) -> int:
+            steps = ceil_div(max(0, total_units), rule.unit_step) if rule.step_milli_credits > 0 else 0
+            raw_milli = int(rule.base_milli_credits) + steps * int(rule.step_milli_credits)
+            return max(0, (raw_milli * multiplier + 500) // 1000)
 
-        return max(0, raw_milli), int(rule.version)
+        return int(rule.version), price
 
     def calculate_storage_hourly_credits(
         self,
