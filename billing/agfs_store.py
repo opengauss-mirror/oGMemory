@@ -4,22 +4,34 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import threading
 import uuid
 from collections import defaultdict
+from contextlib import contextmanager
 from datetime import datetime, timedelta
 from typing import Any
 
 from billing.agfs_query_store import _AGFSBillingQueryMixin
+from billing.agfs_trace_state import BillingLeaseFS
 from billing.models import (
     CreditUsageEvent,
     InternalCostEvent,
+    MeterKey,
     StorageSnapshot,
     TokenKind,
     ensure_utc,
     iso_utc,
 )
 from billing.store import floor_day, floor_hour, sanitize_customer_payload
+from billing.trace_state import (
+    TracePricer,
+    TraceTotals,
+    select_new_trace_events,
+    trace_event_hashes,
+    trace_event_scope,
+    update_trace_totals,
+)
 
 try:
     from pyagfs.exceptions import AGFSClientError
@@ -70,14 +82,45 @@ class AGFSBillingStore(_AGFSBillingQueryMixin):
         self._accounts_dir = f"{self._root}/accounts"
         self._mkdir_p(self._config_dir)
         self._mkdir_p(self._accounts_dir)
+        stat = getattr(client, "stat", None)
+        mount_type = (stat(self._accounts_dir).get("meta") or {}).get("Name") if callable(stat) else None
+        self._lease_fs = BillingLeaseFS(client, mount_prefix) if mount_type == "localfs" else None
+        self._active_lease = threading.local()
 
-    def _account_lock(self, account_id: str) -> threading.RLock:
+    @property
+    def supports_trace_accounting(self) -> bool:
+        return self._lease_fs is not None
+
+    @contextmanager
+    def _account_lock(self, account_id: str):
         with self._account_locks_guard:
             lock = self._account_locks.get(account_id)
             if lock is None:
                 lock = threading.RLock()
                 self._account_locks[account_id] = lock
-            return lock
+        with lock:
+            active = getattr(self._active_lease, "accounts", {})
+            root = self._account_dir(account_id)
+            if self._lease_fs is None or root in active:
+                yield
+                return
+            with self._lease_fs.account_lease(account_id) as lease:
+                active[root] = lease
+                self._active_lease.accounts = active
+                try:
+                    yield
+                finally:
+                    del active[root]
+
+    def _stream_lease(self, path: str):
+        for root, lease in getattr(self._active_lease, "accounts", {}).items():
+            if path.startswith(root + "/"):
+                parts = path[len(root) + 1:].split("/")
+                if parts[0] in {"credit_events", "internal_cost_events", "storage_snapshots", "rollups", "trace_scopes", "_pending.json", "registered.json"} or (
+                    parts[0] == "idempotency" and parts[1] in {"credit", "cost", "trace"}
+                ):
+                    return lease
+        return None
 
     # Low-level AGFS I/O helpers (mirrors AGFSTraceEventStore conventions)
 
@@ -116,6 +159,9 @@ class AGFSBillingStore(_AGFSBillingQueryMixin):
         return primary if primary is not None else self._read_exact_bytes(path + ".bak")
 
     def _remove_if_present(self, path: str) -> None:
+        if self._stream_lease(path) is not None:
+            self._write_json(path, {"t": "L", "k": {}} if "/idempotency/" in path else {})
+            return
         try:
             self._client.rm(path)
         except Exception as exc:
@@ -139,6 +185,13 @@ class AGFSBillingStore(_AGFSBillingQueryMixin):
     def _replace_bytes(self, path: str, payload: bytes) -> None:
         """Atomically swap ``path`` via ``temp`` + ``client.mv`` retaining valid ``.bak``."""
         self._mkdir_p(path.rsplit("/", 1)[0])
+        if (lease := self._stream_lease(path)) is not None:
+            staged = f"{lease.lock_path}/.tmp-{lease.owner_token}-{uuid.uuid4().hex}"
+            lease.ensure_owned()
+            self._client.write(staged, payload)
+            lease.ensure_owned()
+            self._client.mv(staged, path)
+            return
         temp_path, backup_path = f"{path}.tmp-{uuid.uuid4().hex}", f"{path}.bak"
         moved_to_backup = False
         try:
@@ -162,7 +215,7 @@ class AGFSBillingStore(_AGFSBillingQueryMixin):
             raise
         self._remove_if_present(backup_path)
 
-    def _read_json_strict(self, path: str) -> Any:
+    def _read_json_strict(self, path: str, *, allow_corrupt_primary: bool = True) -> Any:
         saw_any = False
         for candidate in (path, path + ".bak"):
             raw = self._read_exact_bytes(candidate)
@@ -170,10 +223,14 @@ class AGFSBillingStore(_AGFSBillingQueryMixin):
                 continue
             saw_any = True
             if not raw:
+                if candidate == path and not allow_corrupt_primary:
+                    return _CORRUPT
                 continue
             try:
                 return json.loads(raw.decode("utf-8"))
             except (UnicodeDecodeError, json.JSONDecodeError):
+                if candidate == path and not allow_corrupt_primary:
+                    return _CORRUPT
                 continue
         return _CORRUPT if saw_any else _MISSING
 
@@ -215,12 +272,13 @@ class AGFSBillingStore(_AGFSBillingQueryMixin):
             return primary[0]
         return bak[0] if bak is not None else []
 
-    def _append_jsonl(self, path: str, records: list[dict[str, Any]]) -> None:
-        if not records:
-            return
-        rows = (*self._read_jsonl(path), *records)
+    def _write_jsonl(self, path: str, rows: list[dict[str, Any]]) -> None:
         payload = "".join(json.dumps(r, ensure_ascii=False, separators=(",", ":")) + "\n" for r in rows).encode("utf-8")
         self._replace_bytes(path, payload)
+
+    def _append_jsonl(self, path: str, records: list[dict[str, Any]]) -> None:
+        if records:
+            self._write_jsonl(path, self._read_jsonl(path) + records)
 
     def _list_dir_names(self, path: str) -> list[str]:
         try:
@@ -264,6 +322,13 @@ class AGFSBillingStore(_AGFSBillingQueryMixin):
         cleaned = {a for a in account_ids if a}
         if not cleaned:
             return
+        if self._lease_fs is not None:
+            for account_id in sorted(cleaned):
+                with self._account_lock(account_id):
+                    path = f"{self._account_dir(account_id)}/registered.json"
+                    if self._read_json_strict(path) != account_id:
+                        self._write_json(path, account_id)
+            return
         with self._config_lock:
             existing = set((self._read_json(self._accounts_index_path(), {"accounts": []})).get("accounts") or [])
             if not cleaned.issubset(existing):
@@ -275,7 +340,13 @@ class AGFSBillingStore(_AGFSBillingQueryMixin):
     def list_known_accounts(self) -> list[str]:
         with self._config_lock:
             index = self._read_json(self._accounts_index_path(), {"accounts": []})
-            return sorted({str(a) for a in (index.get("accounts") or []) if a})
+            accounts = {str(a) for a in (index.get("accounts") or []) if a}
+        for folder in self._list_dir_names(self._accounts_dir):
+            if re.fullmatch(r"[0-9a-f]{64}", folder):
+                account = self._read_json_strict(f"{self._accounts_dir}/{folder}/registered.json")
+                if isinstance(account, str) and _account_hash(account) == folder:
+                    accounts.add(account)
+        return sorted(accounts)
 
     # Key-addressable idempotency index & self-healing recovery
 
@@ -347,6 +418,11 @@ class AGFSBillingStore(_AGFSBillingQueryMixin):
         if prefix in cache:
             return cache[prefix]
         raw = self._read_json_strict(self._idempotency_node_path(account_id, prefix, namespace))
+        if namespace == "trace":
+            if not self._is_valid_trie_node(raw):
+                raise ValueError("invalid AGFS trace hash index")
+            cache[prefix] = raw
+            return raw
         if self._is_valid_trie_node(raw):
             if prefix == "" and raw["t"] == "L" and not raw["k"]:
                 if any(f.endswith(".jsonl") for f in self._list_dir_names(self._stream_source_dir(account_id, namespace))):
@@ -495,23 +571,71 @@ class AGFSBillingStore(_AGFSBillingQueryMixin):
         path = self._day_rollup_path(account_id, month_key)
         self._write_json(path, self._accumulate_into_table({}, account_id, "day", deltas)) if deltas else self._remove_if_present(path)
 
-    def _record_pending_unlocked(self, account_id: str, *, days: set[str], months: set[str], namespaces: set[str]) -> None:
+    def _record_pending_unlocked(
+        self, account_id: str, *, days: set[str], months: set[str], namespaces: set[str],
+        credit_appends: dict[str, list[dict[str, Any]]] | None = None,
+    ) -> None:
         p = self._pending_path(account_id)
         raw = self._read_json(p, {})
         cur = raw if isinstance(raw, dict) else {}
-        self._write_json(p, {"dirty_days": sorted(set(cur.get("dirty_days") or []) | days), "dirty_months": sorted(set(cur.get("dirty_months") or []) | months), "dirty_idem_namespaces": sorted(set(cur.get("dirty_idem_namespaces") or []) | namespaces)})
+        if "credit_appends" in cur:
+            raise RuntimeError("priced AGFS credit appends are pending recovery")
+        pending = {"dirty_days": sorted(set(cur.get("dirty_days") or []) | days), "dirty_months": sorted(set(cur.get("dirty_months") or []) | months), "dirty_idem_namespaces": sorted(set(cur.get("dirty_idem_namespaces") or []) | namespaces)}
+        if credit_appends:
+            pending["credit_appends"] = credit_appends
+        self._write_json(p, pending)
+
+    def _resume_credit_appends_unlocked(self, account_id: str, appends: dict[str, list[dict[str, Any]]]) -> None:
+        if self._stream_lease(self._pending_path(account_id)) is None:
+            raise RuntimeError("priced AGFS credit appends require a fenced lease")
+        if not isinstance(appends, dict) or not appends:
+            raise ValueError("invalid AGFS credit append journal")
+        for day, planned in sorted(appends.items()):
+            if not isinstance(planned, list) or not planned:
+                raise ValueError("invalid AGFS credit append shard")
+            pending = {}
+            for row in planned:
+                if row["account_id"] != account_id or _date_key(ensure_utc(row["occurred_at"])) != day:
+                    raise ValueError("invalid AGFS credit append journal scope")
+                key = row["idempotency_key"]
+                if not isinstance(key, str) or not key or key in pending:
+                    raise ValueError("invalid AGFS credit append identity")
+                pending[key] = row
+            path = self._credit_events_path(account_id, day)
+            rows, clean = self._read_clean_jsonl_file_unlocked(path)
+            if not clean:
+                raise ValueError(f"invalid AGFS credit source: {path}")
+            seen = set()
+            for row in rows:
+                key = row.get("idempotency_key")
+                if key not in pending:
+                    continue
+                if pending[key] != row or key in seen:
+                    raise ValueError(f"AGFS credit append conflicts with committed event: {path}")
+                seen.add(key)
+            missing = [row for key, row in pending.items() if key not in seen]
+            if missing:
+                self._write_jsonl(path, rows + missing)
 
     def _recover_pending_unlocked(self, account_id: str) -> None:
         p = self._pending_path(account_id)
-        raw = self._read_json_strict(p)
-        if raw is _MISSING:
+        fenced = self._stream_lease(p) is not None
+        raw = self._read_json_strict(p, allow_corrupt_primary=not fenced)
+        if raw is _MISSING or raw == {}:
             return
         if not isinstance(raw, dict):
+            if fenced:
+                raise ValueError("invalid fenced AGFS credit journal")
             acct_dir = self._account_dir(account_id)
             days = {f.removesuffix(".jsonl") for sub in ("credit_events", "internal_cost_events", "storage_snapshots") for f in self._list_dir_names(f"{acct_dir}/{sub}") if f.endswith(".jsonl")}
             raw = {"dirty_days": sorted(days), "dirty_months": sorted({d[:7] for d in days if len(d) >= 7}), "dirty_idem_namespaces": ["credit", "cost"]}
+        if "credit_appends" in raw:
+            self._resume_credit_appends_unlocked(account_id, raw["credit_appends"])
         for ns in sorted(set(raw.get("dirty_idem_namespaces") or [])):
-            self._rebuild_idempotency_namespace_unlocked(account_id, str(ns))
+            if ns == "trace":
+                self._rebuild_trace_state(account_id)
+            else:
+                self._rebuild_idempotency_namespace_unlocked(account_id, str(ns))
         for day_key in sorted(set(raw.get("dirty_days") or [])):
             self._rebuild_hour_rollup_day_unlocked(account_id, str(day_key))
         for month_key in sorted(set(raw.get("dirty_months") or [])):
@@ -519,6 +643,103 @@ class AGFSBillingStore(_AGFSBillingQueryMixin):
         self._remove_if_present(p)
 
     # Write operations
+
+    def _trace_scope_path(self, account_id: str, scope: str) -> str:
+        return f"{self._account_dir(account_id)}/trace_scopes/{scope[:2]}/{scope}.json"
+
+    def _read_trace_totals(self, account_id: str, scopes: set[str]) -> TraceTotals:
+        totals: TraceTotals = {}
+        for scope in scopes:
+            path = self._trace_scope_path(account_id, scope)
+            versions = self._read_json_strict(path)
+            if versions is _MISSING:
+                continue
+            if not isinstance(versions, dict):
+                raise ValueError(f"invalid AGFS trace totals: {path}")
+            totals[scope] = {int(version): (int(values[0]), int(values[1])) for version, values in versions.items()}
+        return totals
+
+    def _rebuild_trace_state(self, account_id: str) -> None:
+        if self._stream_lease(self._pending_path(account_id)) is None:
+            raise RuntimeError("AGFS trace billing requires fenced localfs publication")
+        source = self._stream_source_dir(account_id, "credit")
+        entries: dict[str, str] = {}
+        totals: TraceTotals = {}
+        shards = {name.removesuffix(".bak") for name in self._list_dir_names(source) if name.endswith((".jsonl", ".jsonl.bak"))}
+        for shard in sorted(shards):
+            path = f"{source}/{shard}"
+            rows, clean = self._read_clean_jsonl_file_unlocked(path)
+            if not clean:
+                raise ValueError(f"invalid AGFS trace source: {path}")
+            for row in rows:
+                if row.get("meter_key") == MeterKey.OP_TRACE_INGEST:
+                    event = CreditUsageEvent.from_dict(row)
+                    update_trace_totals(totals, event)
+                    entries.update(dict.fromkeys(trace_event_hashes(event), event.event_id))
+        for scope, versions in totals.items():
+            self._write_json(self._trace_scope_path(account_id, scope), versions)
+        self._write_trie_nodes_unlocked(account_id, "trace", self._build_trie_nodes("", entries))
+
+    def _ensure_trace_state(self, account_id: str) -> None:
+        if not self._is_valid_trie_node(self._read_json_strict(self._idempotency_node_path(account_id, "", "trace"))):
+            self._rebuild_trace_state(account_id)
+
+    def _apply_trace_events(self, account_id: str, events: list[CreditUsageEvent]) -> None:
+        totals = self._read_trace_totals(account_id, {trace_event_scope(event) for event in events})
+        cache: dict[str, dict[str, Any]] = {}
+        dirty: set[str] = set()
+        for event in events:
+            for trace_hash in sorted(trace_event_hashes(event)):
+                found, _ = self._trie_lookup_unlocked(account_id, "trace", trace_hash, cache)
+                if not found:
+                    self._trie_insert_cached(cache, dirty, trace_hash, event.event_id)
+            update_trace_totals(totals, event)
+        self._write_trie_nodes_unlocked(account_id, "trace", {prefix: cache[prefix] for prefix in dirty})
+        for scope, versions in totals.items():
+            self._write_json(self._trace_scope_path(account_id, scope), versions)
+
+    def _existing_trace_credit_events(
+        self, account_id: str, events: list[CreditUsageEvent],
+    ) -> dict[str, CreditUsageEvent]:
+        cache: dict[str, dict[str, Any]] = {}
+        by_day: dict[str, dict[str, str]] = defaultdict(dict)
+        for event in events:
+            key = event.idempotency_key
+            found, prefix = self._trie_lookup_unlocked(account_id, "credit", key, cache)
+            if found:
+                by_day[_date_key(event.occurred_at)][key] = cache[prefix]["k"][key]
+
+        existing: dict[str, CreditUsageEvent] = {}
+        for day, requested in by_day.items():
+            path = self._credit_events_path(account_id, day)
+            rows, clean = self._read_clean_jsonl_file_unlocked(path)
+            if not clean:
+                raise ValueError(f"invalid AGFS credit source: {path}")
+            for row in rows:
+                key = row.get("idempotency_key")
+                if key in requested:
+                    if key in existing or row.get("event_id") != requested[key]:
+                        raise ValueError(f"AGFS credit index conflicts with its source: {path}")
+                    existing[key] = CreditUsageEvent.from_dict(row)
+            if requested.keys() - existing.keys():
+                raise ValueError(f"AGFS indexed credit event is absent from its expected shard: {path}")
+        return existing
+
+    def write_trace_events(
+        self, account_id: str, trace_hashes: set[str], scope_keys: set[str], price: TracePricer,
+    ) -> int:
+        if any(not re.fullmatch(r"[0-9a-f]{64}", key) for key in scope_keys):
+            raise ValueError("invalid trace scope key")
+        if self._lease_fs is None:
+            raise RuntimeError("AGFS trace billing requires fenced localfs publication")
+        with self._account_lock(account_id):
+            self._recover_pending_unlocked(account_id)
+            self._ensure_trace_state(account_id)
+            cache: dict[str, dict[str, Any]] = {}
+            seen = {key for key in trace_hashes if self._trie_lookup_unlocked(account_id, "trace", key, cache)[0]}
+            events = price(seen.copy(), self._read_trace_totals(account_id, scope_keys))
+            existing = self._existing_trace_credit_events(account_id, events)
+            return self.write_credit_events(select_new_trace_events(account_id, trace_hashes, scope_keys, seen, events, existing))
 
     def _write_event_stream(
         self, events: list[Any], *, namespace: str, events_path_fn: Any, rollup_delta_fn: Any
@@ -537,6 +758,7 @@ class AGFSBillingStore(_AGFSBillingQueryMixin):
                 trie_cache: dict[str, dict[str, Any]] = {}
                 dirty_nodes: set[str] = set()
                 by_day: dict[str, list[dict[str, Any]]] = defaultdict(list)
+                trace_events: list[CreditUsageEvent] = []
                 rollup_deltas: list[dict[str, Any]] = []
                 dirty_months: set[str] = set()
                 for ev in acct_events:
@@ -546,16 +768,27 @@ class AGFSBillingStore(_AGFSBillingQueryMixin):
                     self._trie_insert_cached(trie_cache, dirty_nodes, ev.idempotency_key, ev.event_id)
                     dt = ensure_utc(ev.occurred_at)
                     by_day[_date_key(dt)].append(sanitize_customer_payload(ev.to_dict()) if namespace == "credit" else ev.to_dict())
+                    if namespace == "credit" and ev.meter_key == MeterKey.OP_TRACE_INGEST and self._lease_fs is not None:
+                        trace_events.append(ev)
                     dirty_months.add(_month_key(dt))
                     rollup_deltas.append(rollup_delta_fn(ev))
                     inserted += 1
                 if not by_day:
                     continue
 
-                self._record_pending_unlocked(account_id, days=set(by_day), months=dirty_months, namespaces={namespace})
+                namespaces = {namespace}
+                if trace_events:
+                    self._ensure_trace_state(account_id)
+                    namespaces.add("trace")
+                self._record_pending_unlocked(
+                    account_id, days=set(by_day), months=dirty_months, namespaces=namespaces,
+                    credit_appends=by_day if trace_events else None,
+                )
                 for day_key in sorted(by_day):
                     self._append_jsonl(events_path_fn(account_id, day_key), by_day[day_key])
                 self._write_trie_nodes_unlocked(account_id, namespace, {p: trie_cache[p] for p in dirty_nodes})
+                if trace_events:
+                    self._apply_trace_events(account_id, trace_events)
                 self._apply_rollup_deltas_unlocked(account_id, rollup_deltas)
                 self._remove_if_present(self._pending_path(account_id))
         return inserted

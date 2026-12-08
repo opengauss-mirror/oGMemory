@@ -744,6 +744,22 @@ CREATE TABLE IF NOT EXISTS billing_credit_events (
 CREATE INDEX IF NOT EXISTS idx_bce_acct_time ON billing_credit_events (account_id, occurred_at DESC);
 CREATE INDEX IF NOT EXISTS idx_bce_acct_user ON billing_credit_events (account_id, user_id, occurred_at DESC);
 CREATE INDEX IF NOT EXISTS idx_bce_trace     ON billing_credit_events (account_id, trace_id);
+CREATE INDEX IF NOT EXISTS idx_bce_acct_meter_event ON billing_credit_events (account_id, meter_key, event_id);
+
+CREATE TABLE IF NOT EXISTS billing_trace_ids (
+    account_id VARCHAR(128) NOT NULL,
+    trace_hash VARCHAR(32) NOT NULL,
+    PRIMARY KEY (account_id, trace_hash)
+);
+
+CREATE TABLE IF NOT EXISTS billing_trace_totals (
+    account_id VARCHAR(128) NOT NULL,
+    scope_key VARCHAR(64) NOT NULL,
+    rate_card_version INTEGER NOT NULL,
+    input_units BIGINT NOT NULL,
+    milli_credits BIGINT NOT NULL,
+    PRIMARY KEY (account_id, scope_key, rate_card_version)
+);
 
 -- 3. Platform internal provider cost dark-ledger (ROOT-only, never exposed to ADMIN/MEMBER)
 CREATE TABLE IF NOT EXISTS billing_internal_cost_events (
@@ -854,11 +870,29 @@ CREATE TABLE IF NOT EXISTS billing_known_accounts (
     updated_at TIMESTAMPTZ  NOT NULL DEFAULT NOW()
 );
 
--- Tenant RLS isolation on the 4 customer-facing billing tables
+-- Tenant RLS isolation on customer-facing billing tables
 ALTER TABLE billing_credit_events ENABLE ROW LEVEL SECURITY;
 ALTER TABLE billing_credit_events FORCE ROW LEVEL SECURITY;
 DO $$ BEGIN
     CREATE POLICY tenant_isolation ON billing_credit_events
+        USING (account_id = current_setting('app.account_id', true))
+        WITH CHECK (account_id = current_setting('app.account_id', true));
+EXCEPTION WHEN duplicate_object THEN NULL;
+END $$;
+
+ALTER TABLE billing_trace_ids ENABLE ROW LEVEL SECURITY;
+ALTER TABLE billing_trace_ids FORCE ROW LEVEL SECURITY;
+DO $$ BEGIN
+    CREATE POLICY tenant_isolation ON billing_trace_ids
+        USING (account_id = current_setting('app.account_id', true))
+        WITH CHECK (account_id = current_setting('app.account_id', true));
+EXCEPTION WHEN duplicate_object THEN NULL;
+END $$;
+
+ALTER TABLE billing_trace_totals ENABLE ROW LEVEL SECURITY;
+ALTER TABLE billing_trace_totals FORCE ROW LEVEL SECURITY;
+DO $$ BEGIN
+    CREATE POLICY tenant_isolation ON billing_trace_totals
         USING (account_id = current_setting('app.account_id', true))
         WITH CHECK (account_id = current_setting('app.account_id', true));
 EXCEPTION WHEN duplicate_object THEN NULL;

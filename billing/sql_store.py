@@ -13,6 +13,7 @@ import hashlib
 import json
 import logging
 from collections import defaultdict
+from collections.abc import Iterable
 from contextlib import contextmanager
 from datetime import datetime, timedelta
 from typing import Any
@@ -36,10 +37,23 @@ from billing.store import (
     floor_hour,
     sanitize_customer_payload,
 )
+from billing.trace_state import (
+    TracePricer,
+    TraceTotals,
+    select_new_trace_events,
+    trace_event_hashes,
+    update_trace_totals,
+)
 from fs.sql_adapter.dialect import require_psycopg2_dialect
 
 logger = logging.getLogger("ogmem.billing.sql_store")
 _RollupKey = tuple[datetime, str, str, str, str, str, str]
+_TRACE_PROJECTION_MARKER = "initialized"
+_CREDIT_EVENT_COLUMNS = (
+    "event_id, idempotency_key, occurred_at, account_id, user_id, agent_id, "
+    "session_id, trace_id, transport, stage, meter_key, billing_mode, input_units, "
+    "unit_name, milli_credits, rate_card_version, metadata"
+)
 _GROUP_COLUMNS = {"meter": ("meter_key", "meter_key"), "stage": ("stage", "stage"), "user": ("user_id", "user_id"), "agent": ("agent_id", "agent_id"), "session": ("session_id", "session_id")}
 _STORAGE_METER_SQL = (
     "CASE resource_type "
@@ -117,6 +131,19 @@ def _decode_json(value: Any, default: Any) -> Any:
         except json.JSONDecodeError:
             return default
     return default
+
+
+def _credit_event_from_row(row: tuple[Any, ...]) -> CreditUsageEvent:
+    metadata = _decode_json(row[16], {})
+    return CreditUsageEvent(
+        event_id=str(row[0]), idempotency_key=str(row[1]), occurred_at=ensure_utc(row[2]),
+        account_id=str(row[3]), user_id=str(row[4] or ""), agent_id=str(row[5] or ""),
+        session_id=str(row[6] or ""), trace_id=str(row[7] or ""), transport=str(row[8] or "http"),
+        stage=str(row[9]), meter_key=str(row[10]), billing_mode=str(row[11] or "managed"),
+        input_units=int(row[12] or 0), unit_name=str(row[13] or "call"),
+        milli_credits=int(row[14] or 0), rate_card_version=1 if row[15] is None else int(row[15]),
+        metadata=sanitize_customer_payload(metadata) if isinstance(metadata, dict) else {},
+    )
 
 
 def _group_column(group_by: str) -> tuple[str, str]:
@@ -238,34 +265,140 @@ class SQLBillingStore(_SQLBillingAdminMixin):
             with conn.cursor() as cur:
                 for account_id, group in sorted(by_account.items()):
                     self._bind_tenant(cur, account_id)
-                    dialect.acquire_shared_xact_lock(cur, _advisory_lock_key("billing_rollup_account", account_id))
-                    deltas: dict[_RollupKey, list[int]] = {}
-                    acct_inserted = 0
-                    for ev in sorted(group, key=lambda item: item.idempotency_key):
-                        ok = dialect.insert_billing_credit_event(
-                            cur,
-                            (
-                                ev.event_id, ev.idempotency_key, ensure_utc(ev.occurred_at),
-                                ev.account_id, ev.user_id, ev.agent_id, ev.session_id,
-                                ev.trace_id, ev.transport, ev.stage, ev.meter_key,
-                                ev.billing_mode, int(ev.input_units), ev.unit_name,
-                                int(ev.milli_credits), int(ev.rate_card_version),
-                                _json_param(sanitize_customer_payload(ev.metadata)),
-                            ),
-                        )
-                        if ok:
-                            acct_inserted += 1
-                            self._accumulate_rollup_deltas(
-                                deltas, occurred_at=ev.occurred_at, account_id=ev.account_id,
-                                user_id=ev.user_id, agent_id=ev.agent_id, stage=ev.stage,
-                                meter_key=ev.meter_key, event_count=1, input_units=ev.input_units,
-                                milli_credits=ev.milli_credits, internal_cost_micros=0,
-                            )
-                    if acct_inserted:
-                        inserted += acct_inserted
-                        self._flush_rollup_deltas(cur, deltas)
-                        dialect.touch_billing_account(cur, account_id)
+                    lock_key = _advisory_lock_key("billing_rollup_account", account_id)
+                    if any(ev.meter_key == MeterKey.OP_TRACE_INGEST for ev in group):
+                        dialect.acquire_xact_lock(cur, lock_key)
+                        self._ensure_trace_projection(cur, account_id)
+                    else:
+                        dialect.acquire_shared_xact_lock(cur, lock_key)
+                    inserted += self._write_credit_group(cur, account_id, group)
         return inserted
+
+    def write_trace_events(
+        self, account_id: str, trace_hashes: set[str], scope_keys: set[str], price: TracePricer,
+    ) -> int:
+        if not trace_hashes:
+            return 0
+        with self._connection(write=True) as conn, conn.cursor() as cur:
+            self._bind_tenant(cur, account_id)
+            dialect = self._pool.sql_dialect
+            dialect.acquire_xact_lock(cur, _advisory_lock_key("billing_rollup_account", account_id))
+            self._ensure_trace_projection(cur, account_id)
+            cur.execute(
+                "SELECT trace_hash FROM billing_trace_ids WHERE account_id = %s AND trace_hash = ANY(%s)",
+                (account_id, sorted(trace_hashes)),
+            )
+            seen = {row[0] for row in cur.fetchall()}
+            cur.execute(
+                "SELECT scope_key, rate_card_version, input_units, milli_credits FROM billing_trace_totals "
+                "WHERE account_id = %s AND scope_key = ANY(%s)",
+                (account_id, sorted(scope_keys)),
+            )
+            totals: TraceTotals = {}
+            for scope_key, version, units, milli in cur.fetchall():
+                totals.setdefault(scope_key, {})[version] = (units, milli)
+            events = price(set(seen), totals)
+            if not events:
+                return 0
+            cur.execute(
+                f"SELECT {_CREDIT_EVENT_COLUMNS} FROM billing_credit_events "
+                "WHERE account_id = %s AND idempotency_key = ANY(%s)",
+                (account_id, sorted({event.idempotency_key for event in events})),
+            )
+            existing = {event.idempotency_key: event for event in map(_credit_event_from_row, cur.fetchall())}
+            new_events = select_new_trace_events(account_id, trace_hashes, scope_keys, seen, events, existing)
+            inserted = self._write_credit_group(cur, account_id, new_events)
+            if inserted != len(new_events):
+                raise RuntimeError("validated trace events were not all inserted")
+            return inserted
+
+    def _write_credit_group(self, cur: Any, account_id: str, events: list[CreditUsageEvent]) -> int:
+        dialect = self._pool.sql_dialect
+        deltas: dict[_RollupKey, list[int]] = {}
+        traces: list[CreditUsageEvent] = []
+        inserted = 0
+        for ev in sorted(events, key=lambda item: item.idempotency_key):
+            ok = dialect.insert_billing_credit_event(
+                cur,
+                (
+                    ev.event_id, ev.idempotency_key, ensure_utc(ev.occurred_at),
+                    ev.account_id, ev.user_id, ev.agent_id, ev.session_id,
+                    ev.trace_id, ev.transport, ev.stage, ev.meter_key,
+                    ev.billing_mode, int(ev.input_units), ev.unit_name,
+                    int(ev.milli_credits), int(ev.rate_card_version),
+                    _json_param(sanitize_customer_payload(ev.metadata)),
+                ),
+            )
+            if ok:
+                inserted += 1
+                self._accumulate_rollup_deltas(
+                    deltas, occurred_at=ev.occurred_at, account_id=ev.account_id,
+                    user_id=ev.user_id, agent_id=ev.agent_id, stage=ev.stage,
+                    meter_key=ev.meter_key, event_count=1, input_units=ev.input_units,
+                    milli_credits=ev.milli_credits, internal_cost_micros=0,
+                )
+                if ev.meter_key == MeterKey.OP_TRACE_INGEST:
+                    traces.append(ev)
+        if inserted:
+            self._flush_rollup_deltas(cur, deltas)
+            dialect.touch_billing_account(cur, account_id)
+            self._apply_trace_projection(cur, account_id, traces)
+        return inserted
+
+    def _ensure_trace_projection(self, cur: Any, account_id: str) -> None:
+        cur.execute(
+            "SELECT 1 FROM billing_trace_ids WHERE account_id = %s AND trace_hash = %s",
+            (account_id, _TRACE_PROJECTION_MARKER),
+        )
+        if cur.fetchone() is not None:
+            return
+        after: str | None = None
+        while True:
+            cur.execute(
+                f"SELECT {_CREDIT_EVENT_COLUMNS} FROM billing_credit_events "
+                "WHERE account_id = %s AND meter_key = %s "
+                "AND (%s::varchar IS NULL OR event_id > %s) ORDER BY event_id LIMIT 512",
+                (account_id, MeterKey.OP_TRACE_INGEST, after, after),
+            )
+            rows = cur.fetchall()
+            if not rows:
+                break
+            self._apply_trace_projection(cur, account_id, map(_credit_event_from_row, rows))
+            after = rows[-1][0]
+        cur.execute(
+            "INSERT INTO billing_trace_ids (account_id, trace_hash) VALUES (%s, %s)",
+            (account_id, _TRACE_PROJECTION_MARKER),
+        )
+
+    @staticmethod
+    def _apply_trace_projection(cur: Any, account_id: str, events: Iterable[CreditUsageEvent]) -> None:
+        hashes: set[str] = set()
+        totals: TraceTotals = {}
+        for event in events:
+            hashes.update(trace_event_hashes(event))
+            update_trace_totals(totals, event)
+        if hashes:
+            cur.execute(
+                "INSERT INTO billing_trace_ids (account_id, trace_hash) "
+                "SELECT %s, incoming.trace_hash FROM UNNEST(%s::varchar[]) AS incoming(trace_hash) "
+                "WHERE NOT EXISTS (SELECT 1 FROM billing_trace_ids known "
+                "WHERE known.account_id = %s AND known.trace_hash = incoming.trace_hash)",
+                (account_id, sorted(hashes), account_id),
+            )
+        for scope_key, versions in totals.items():
+            for version, (units, milli) in versions.items():
+                key = (account_id, scope_key, version)
+                cur.execute(
+                    "UPDATE billing_trace_totals SET input_units = input_units + %s, milli_credits = milli_credits + %s "
+                    "WHERE account_id = %s AND scope_key = %s AND rate_card_version = %s",
+                    (units, milli, *key),
+                )
+                if cur.rowcount == 0:
+                    cur.execute(
+                        "INSERT INTO billing_trace_totals (account_id, scope_key, rate_card_version, input_units, milli_credits) "
+                        "VALUES (%s, %s, %s, %s, %s)",
+                        (*key, units, milli),
+                    )
 
     def write_internal_cost_events(self, events: list[InternalCostEvent]) -> int:
         if not events:
@@ -582,30 +715,13 @@ class SQLBillingStore(_SQLBillingAdminMixin):
                             params.extend([cursor_key[0], cursor_key[0], cursor_key[1]])
                         params.append(limit + 1)
                         cur.execute(
-                            "SELECT event_id, idempotency_key, occurred_at, account_id, user_id, agent_id, "
-                            "session_id, trace_id, transport, stage, meter_key, billing_mode, input_units, "
-                            "unit_name, milli_credits, rate_card_version, metadata FROM billing_credit_events "
+                            f"SELECT {_CREDIT_EVENT_COLUMNS} FROM billing_credit_events "
                             f"WHERE {' AND '.join(clauses)} ORDER BY occurred_at DESC, event_id DESC LIMIT %s",
                             params,
                         )
                         rows = cur.fetchall() or []
                         truncated, page_rows = len(rows) > limit, rows[:limit]
-                        events = [
-                            CreditUsageEvent(
-                                event_id=str(r[0]), idempotency_key=str(r[1]), occurred_at=ensure_utc(r[2]),
-                                account_id=str(r[3]), user_id=str(r[4] or ""), agent_id=str(r[5] or ""),
-                                session_id=str(r[6] or ""), trace_id=str(r[7] or ""), transport=str(r[8] or "http"),
-                                stage=str(r[9]), meter_key=str(r[10]), billing_mode=str(r[11] or "managed"),
-                                input_units=int(r[12] or 0), unit_name=str(r[13] or "call"),
-                                milli_credits=int(r[14] or 0), rate_card_version=int(r[15] or 1),
-                                metadata=(
-                                    sanitize_customer_payload(raw_meta)
-                                    if isinstance((raw_meta := _decode_json(r[16], {})), dict)
-                                    else {}
-                                ),
-                            ).to_dict()
-                            for r in page_rows
-                        ]
+                        events = [event.to_dict() for event in map(_credit_event_from_row, page_rows)]
                         if truncated and page_rows:
                             next_cursor = _encode_raw_cursor(ensure_utc(page_rows[-1][2]), str(page_rows[-1][0]), end_dt)
             return {

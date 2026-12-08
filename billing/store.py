@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from datetime import UTC, datetime
-from typing import Any, Protocol, runtime_checkable
+from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 
 from billing.models import (
     AccountSubscription,
@@ -15,6 +15,9 @@ from billing.models import (
     StorageSnapshot,
     ensure_utc,
 )
+
+if TYPE_CHECKING:
+    from billing.trace_state import TracePricer
 
 # Fields strictly forbidden from any non-ROOT billing API response or export.
 FORBIDDEN_CUSTOMER_KEYS: frozenset[str] = frozenset(
@@ -71,6 +74,10 @@ class BillingStore(Protocol):
     """Unified persistence contract implemented by SQLBillingStore and AGFSBillingStore."""
 
     def write_credit_events(self, events: list[CreditUsageEvent]) -> int: ...
+
+    def write_trace_events(
+        self, account_id: str, trace_hashes: set[str], scope_keys: set[str], price: TracePricer,
+    ) -> int: ...
 
     def write_internal_cost_events(self, events: list[InternalCostEvent]) -> int: ...
 
