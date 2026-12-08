@@ -88,7 +88,8 @@ def create_memory_viewer_blueprint(
     _VIEWER_ASSETS = frozenset({
         "index.html", "migration-setup.html", "app.js", "knowledge.js", "content.js",
         "online-migration.js", "online-migration.css",
-        "spaces.js", "tenants.js", "styles.css", "knowledge.css", "theme.css", "migration.css",
+        "spaces.js", "tenants.js", "billing.js", "billing.css",
+        "styles.css", "knowledge.css", "theme.css", "migration.css",
         "theme.js",
     })
 
@@ -159,6 +160,7 @@ def create_memory_viewer_blueprint(
                     "role": role.value if role is not None else None,
                     "role_control_active": role_control_active,
                     "admin_mode": admin_mode,
+                    "billing_enabled": bool(getattr(getattr(service, "_cfg", None), "billing_enabled", False)),
                 }
             )
         except Exception as exc:

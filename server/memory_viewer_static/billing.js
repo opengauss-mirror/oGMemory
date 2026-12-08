@@ -1,0 +1,522 @@
+/* Memory Viewer: Billing & Quota panel controller */
+window.billingPanel = (() => {
+  const statusEl = $('#billing-status');
+  const disabledEl = $('#billing-disabled');
+  const bodyEl = $('#billing-body');
+  const rangeEl = $('#billing-range');
+  const groupEl = $('#billing-group-by');
+  const granEl = $('#billing-trend-granularity');
+  const meterFilterEl = $('#billing-usage-meter');
+  const exportCsvBtn = $('#billing-export-csv');
+  const exportJsonBtn = $('#billing-export-json');
+  const detailDialog = $('#billing-detail-dialog');
+  const detailFields = $('#billing-detail-fields');
+  const tabButtons = Array.from(document.querySelectorAll('[data-billing-tab]'));
+  const panels = {
+    overview: $('#billing-panel-overview'),
+    usage: $('#billing-panel-usage'),
+    wallet: $('#billing-panel-wallet'),
+    pricing: $('#billing-panel-pricing'),
+  };
+
+  const CAPABILITIES = {
+    'op.memory.write': '记忆写入与抽取', 'op.memory.search': '记忆检索与召回',
+    'op.memory.compact': '会话上下文压缩', 'op.memory.read': '记忆直接读取',
+    'op.memory.delete': '记忆遗忘与删除', 'op.skill.sediment': '技能自动沉淀',
+    'op.trace.ingest': '执行轨迹采集', 'storage.memory': '长期记忆存储',
+    'storage.vector': '向量索引存储', 'storage.trace': '轨迹归档存储',
+  };
+  const STAGES = {
+    after_turn: '轮次提交 (after_turn)', write: '显式写入 (write)',
+    ingest_batch: '批量摄入 (ingest_batch)', compact: '会话压缩 (compact)',
+    prepare_compaction: '压缩预抽取 (prepare_compaction)', compose: '上下文组装 (compose)',
+    prefetch: '预取召回 (prefetch)', mcp_query: 'MCP 检索 (mcp_query)',
+    mcp_read: 'MCP 读取 (mcp_read)', mcp_write: 'MCP 写入 (mcp_write)',
+    trace_ingest: '轨迹上报 (trace_ingest)', skill_sediment: '技能沉淀 (skill_sediment)',
+    delete: '记忆遗忘 (delete)',
+  };
+  const TRANSPORTS = { http: 'HTTP API', mcp: 'MCP 工具', worker: '后台任务', sdk: 'Python SDK' };
+  const OVERAGES = { degrade: '超额降级', reject: '超额拦截', warn: '仅告警' };
+  const LEDGERS = { topup: '充值', grant: '赠送', deduct: '扣减', refund: '退款', expire: '过期', adjust: '调账' };
+  const STATUSES = { active: '正常', degraded: '超额降级', suspended: '已暂停' };
+  const UNITS = { chars: '字符', events: '条轨迹', call: '次调用', skill: '个技能', bytes: '字节' };
+
+  let activeTab = 'overview';
+  let usagePage = 0;
+  let usageCursors = [''];
+  let usageEvents = [];
+  let reqId = 0;
+
+  const roleName = () => (state.tenantScope?.role_control_active ? String(state.tenantScope.role || '').toUpperCase() : '');
+  const isAdminOrRoot = () => { const r = roleName(); return r === 'ADMIN' || r === 'ROOT'; };
+  const isRoot = () => roleName() === 'ROOT';
+  const currentAccount = () => state.accountId || state.tenantScope?.account_id;
+  const accountParams = () => isRoot() && currentAccount() ? { account_id: currentAccount() } : {};
+  const capabilityName = (k) => CAPABILITIES[k] || k || '其他操作';
+  const resetUsagePaging = () => { usagePage = 0; usageCursors = ['']; };
+  const topupStorageKey = (scope, account) => 'ogmemory-viewer-topup:' + JSON.stringify([scope.account_id, scope.user_id, account]);
+
+  function restoreTopup(draft) {
+    $('#billing-topup-type').value = draft.entry_type;
+    $('#billing-topup-amount').value = draft.delta_credits;
+    $('#billing-topup-note').value = draft.note;
+    setStatus('有一笔待确认的入账，请重试原请求。');
+  }
+
+  function periodParams() {
+    const now = new Date();
+    const val = rangeEl?.value || '30d';
+    const start = val === 'month'
+      ? new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 1, 0, 0, 0))
+      : new Date(now.getTime() - (val === '7d' ? 7 : 30) * 86400 * 1000);
+    return { from: start.toISOString(), to: now.toISOString(), ...accountParams() };
+  }
+
+  function fmtCredits(val, digits = 1) {
+    const n = Number(val || 0);
+    if (!Number.isFinite(n)) return '—';
+    return `${n.toLocaleString('en-US', { minimumFractionDigits: digits, maximumFractionDigits: digits })} Credits`;
+  }
+
+  function setStatus(text, kind = '') {
+    if (!statusEl) return;
+    statusEl.hidden = !text;
+    statusEl.textContent = text;
+    statusEl.className = 'billing-status' + (kind ? ` ${kind}` : '');
+  }
+
+  function reflectRoleVisibility() {
+    const admin = isAdminOrRoot();
+    $('#billing-kpi-plan-card').hidden = !admin;
+    if (exportCsvBtn) exportCsvBtn.hidden = !admin;
+    if (exportJsonBtn) exportJsonBtn.hidden = !admin;
+    if ($('#billing-tab-wallet')) $('#billing-tab-wallet').hidden = !admin;
+    if ($('#billing-wallet-admin')) $('#billing-wallet-admin').hidden = !isRoot();
+    if (activeTab === 'wallet' && !admin) selectTab('overview', false);
+    if (activeTab === 'wallet' && isRoot() && currentAccount() && !$('#billing-topup-amount').value) {
+      const stored = sessionStorage.getItem(topupStorageKey(state.tenantScope, currentAccount()));
+      if (stored) restoreTopup(JSON.parse(stored));
+    }
+  }
+
+  function selectTab(name, fetchNow = true) {
+    activeTab = name;
+    tabButtons.forEach((btn) => {
+      const selected = btn.dataset.billingTab === name;
+      btn.setAttribute('aria-selected', String(selected));
+      btn.tabIndex = selected ? 0 : -1;
+      if (selected) btn.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+    });
+    Object.entries(panels).forEach(([key, panel]) => {
+      if (!panel) return;
+      if (key === name) panel.removeAttribute('hidden');
+      else panel.setAttribute('hidden', 'until-found');
+    });
+    if (fetchNow) load();
+  }
+
+  function renderTable(container, headers, rows, emptyText) {
+    if (!container) return;
+    if (!rows.length) {
+      container.innerHTML = `<div class="billing-empty">${escapeHtml(emptyText)}</div>`;
+      return;
+    }
+    const thead = headers.map((h) => `<th scope="col" class="${h.num ? 'num' : ''}">${escapeHtml(h.label)}</th>`).join('');
+    const tbody = rows.map((row) => `<tr>${row.map((cell, idx) => {
+      const h = headers[idx];
+      if (cell && typeof cell === 'object' && cell.html) {
+        return `<td class="${h.num ? 'num' : ''}" data-label="${escapeHtml(h.label)}">${cell.html}</td>`;
+      }
+      if (idx === 0) return `<th scope="row">${escapeHtml(cell)}</th>`;
+      return `<td class="${h.num ? 'num' : ''}" data-label="${escapeHtml(h.label)}">${escapeHtml(cell)}</td>`;
+    }).join('')}</tr>`).join('');
+    container.innerHTML = `<table class="billing-table"><thead><tr>${thead}</tr></thead><tbody>${tbody}</tbody></table>`;
+  }
+
+  function renderTrend(series) {
+    const chart = $('#billing-trend-chart');
+    if (!chart) return;
+    if (!series?.length) {
+      chart.innerHTML = '<div class="billing-empty">暂无消耗记录</div>';
+      return;
+    }
+    const maxVal = Math.max(0.001, ...series.map((s) => Number(s.credits || 0)));
+    chart.innerHTML = series.map((item) => {
+      const val = Number(item.credits || 0);
+      const pct = Math.max(3, Math.round((val / maxVal) * 100));
+      const rawLabel = String(item.bucket_start || '');
+      const lbl = granEl?.value === 'hour' ? rawLabel.slice(11, 16) : rawLabel.slice(5, 10);
+      return `<div class="billing-bar-col" title="${escapeHtml(rawLabel)}: ${val.toFixed(1)} Credits">`
+        + `<span class="billing-bar-val">${val.toFixed(1)}</span>`
+        + `<div class="billing-bar-track"><div class="billing-bar-fill" style="height:${pct}%"></div></div>`
+        + `<span class="billing-bar-lbl">${escapeHtml(lbl)}</span></div>`;
+    }).join('');
+  }
+
+  const apiGet = (path, params) => fetchJson(apiUrl(path, params), { signal: AbortSignal.timeout(VIEWER_REQUEST_TIMEOUT_MS) });
+
+  async function loadOverview(currentId) {
+    const baseParams = periodParams();
+    const groupBy = groupEl?.value || 'meter';
+    const [summary, trend, quota] = await Promise.all([
+      apiGet('/api/v1/billing/summary', { ...baseParams, group_by: groupBy }),
+      apiGet('/api/v1/billing/usage', { ...baseParams, granularity: granEl?.value || 'day' }),
+      apiGet('/api/v1/billing/quota', baseParams.account_id ? { account_id: baseParams.account_id } : {}),
+    ]);
+    if (currentId !== reqId) return;
+
+    const totalCredits = Number(trend.total_credits || 0);
+    const eventCount = (trend.series || []).reduce((total, bucket) => total + Number(bucket.events || 0), 0);
+    $('#billing-kpi-credits').textContent = fmtCredits(totalCredits);
+    $('#billing-kpi-events').textContent = `${eventCount.toLocaleString('en-US')} 条`;
+
+    const admin = isAdminOrRoot();
+    const limited = admin && quota.limit_credits > 0;
+    const pct = Number(quota.usage_pct || 0);
+    const actions = { degrade: '已降级', reject: '额度受限' };
+    const status = quota.reason === 'quota_unavailable'
+      ? '状态暂不可用'
+      : actions[quota.action] || (quota.warning ? '已触发额度预警' : '正常');
+    $('#billing-kpi-quota-label').textContent = admin ? '本月额度' : '配额状态';
+    $('#billing-kpi-quota').textContent = limited ? pct.toFixed(1) + '%' : status;
+    $('#billing-kpi-quota-meta').textContent = limited
+      ? fmtCredits(quota.used_credits, 3) + ' / ' + fmtCredits(quota.limit_credits, 3)
+      : admin && quota.reason !== 'quota_unavailable' ? '未设上限' : '';
+    const fill = $('#billing-quota-fill');
+    const bar = fill.parentElement;
+    bar.hidden = !limited;
+    bar.classList.toggle('warn', Boolean(quota.warning) && pct < 100);
+    bar.classList.toggle('exceeded', pct >= 100);
+    fill.style.width = Math.min(100, Math.max(0, pct)) + '%';
+
+    if (admin) {
+      $('#billing-kpi-plan').textContent = quota.plan_name || quota.plan_id || '按量计费';
+      $('#billing-kpi-policy').textContent = OVERAGES[quota.overage_action] || STATUSES[quota.status] || '';
+      $('#billing-kpi-balance').textContent = '余额 ' + fmtCredits(quota.balance_credits, 3);
+    }
+
+    renderTrend(trend.series || []);
+
+    const keyField = { meter: 'meter_key', user: 'user_id', agent: 'agent_id', session: 'session_id' }[groupBy] || 'meter_key';
+    const dimTitle = { meter: '记忆能力', user: '用户', agent: 'Agent', session: '会话' }[groupBy] || '记忆能力';
+    const rows = (summary.breakdown || []).map((r) => {
+      const credits = Number(r.credits || 0);
+      const rawKey = r[keyField] || '';
+      const label = groupBy === 'meter' ? capabilityName(rawKey) : (rawKey || '租户级');
+      return [label, Number(r.events ?? 0).toLocaleString('en-US'), fmtCredits(credits, 2), totalCredits > 0 ? `${((credits / totalCredits) * 100).toFixed(1)}%` : '0.0%'];
+    });
+    renderTable(
+      $('#billing-breakdown-wrap'),
+      [{ label: dimTitle }, { label: '计费记录', num: true }, { label: '消耗 Credits', num: true }, { label: '占全账期', num: true }],
+      rows,
+      groupBy === 'session' ? '该账期暂无会话操作费用' : '暂无账单构成记录',
+    );
+  }
+
+  function openEventDetail(idx) {
+    const ev = usageEvents[idx];
+    if (!ev || !detailDialog || !detailFields) return;
+    const unitStr = `${Number(ev.input_units || 0).toLocaleString('en-US')} ${UNITS[ev.unit_name] || ev.unit_name || '次'}`;
+    const rows = [
+      ['记忆能力', capabilityName(ev.meter_key)],
+      ['执行阶段', STAGES[ev.stage] || ev.stage || '—'],
+      ['消耗 Credits', fmtCredits(ev.credits, 3)],
+      ['调用入口', TRANSPORTS[ev.transport] || ev.transport || '—'],
+      ['计量规模', unitStr],
+      ['用户 / Agent', `${ev.user_id || '—'} / ${ev.agent_id || '—'}`],
+      ['会话 ID', ev.session_id ? `<code>${escapeHtml(ev.session_id)}</code>` : '—', true],
+      ['时间 (UTC)', String(ev.occurred_at || '').replace('T', ' ').slice(0, 19)],
+      ['费率版本', `v${ev.rate_card_version ?? 1}`],
+      ['流水编号', ev.event_id ? `<code>${escapeHtml(ev.event_id)}</code>` : '—', true],
+    ];
+    detailFields.innerHTML = rows.map(([k, v, raw]) => `<dt>${escapeHtml(k)}</dt><dd>${raw ? v : escapeHtml(v)}</dd>`).join('');
+    detailDialog.showModal();
+  }
+
+  async function loadUsage(currentId, page = usagePage) {
+    const params = { ...periodParams(), granularity: 'raw', limit: 50 };
+    if (meterFilterEl?.value) params.meter_key = meterFilterEl.value;
+    if (usageCursors[page]) params.cursor = usageCursors[page];
+    const prev = $('#billing-usage-prev'), next = $('#billing-usage-next');
+    prev.disabled = next.disabled = true;
+    let data;
+    try {
+      data = await apiGet('/api/v1/billing/usage', params);
+      if (currentId !== reqId) return;
+      usagePage = page;
+      usageCursors.length = page + 1;
+      if (data.next_cursor) usageCursors.push(data.next_cursor);
+    } finally {
+      if (currentId === reqId) {
+        prev.disabled = usagePage === 0;
+        next.disabled = !usageCursors[usagePage + 1];
+      }
+    }
+    setStatus('');
+    usageEvents = data.events || [];
+    const rows = usageEvents.map((ev, idx) => {
+      const time = String(ev.occurred_at || '').replace('T', ' ').slice(0, 19);
+      const cap = capabilityName(ev.meter_key);
+      return [
+        time,
+        cap,
+        ev.user_id || '—',
+        fmtCredits(ev.credits, 2),
+        { html: `<button type="button" class="billing-detail-btn" data-event-idx="${idx}" aria-label="查看 ${escapeHtml(cap)} ${escapeHtml(time)} 详情">详情</button>` },
+      ];
+    });
+    renderTable(
+      $('#billing-usage-wrap'),
+      [{ label: '时间 (UTC)' }, { label: '操作' }, { label: '用户' }, { label: '消耗 Credits', num: true }, { label: '详情', num: true }],
+      rows,
+      '暂无操作明细',
+    );
+    $('#billing-usage-page').textContent = `第 ${usagePage + 1} 页`;
+  }
+
+  const ledgerWrap = $('#billing-ledger-wrap');
+  ledgerWrap.insertAdjacentHTML('afterend', '<div class="billing-pager" hidden><span aria-live="polite"></span><div>'
+    + '<button class="secondary-button" type="button">上一页</button>'
+    + '<button class="secondary-button" type="button">下一页</button></div></div>');
+  const ledgerPager = ledgerWrap.nextElementSibling;
+  const [ledgerPrev, ledgerNext] = ledgerPager.querySelectorAll('button');
+  let ledgerPage = 0;
+  let ledgerCursors = [''];
+  ledgerPrev.addEventListener('click', () => load(ledgerPage - 1));
+  ledgerNext.addEventListener('click', () => load(ledgerPage + 1));
+
+  async function loadWallet(currentId, page = ledgerPage) {
+    const data = await apiGet('/api/v1/billing/ledger', { ...accountParams(), cursor: ledgerCursors[page] });
+    if (currentId !== reqId) return;
+    ledgerPage = page;
+    ledgerCursors.length = page + 1;
+    if (data.ledger?.truncated && data.ledger.next_cursor) ledgerCursors.push(data.ledger.next_cursor);
+    ledgerPrev.disabled = page === 0;
+    ledgerNext.disabled = !ledgerCursors[page + 1];
+    ledgerPager.hidden = ledgerPrev.disabled && ledgerNext.disabled;
+    ledgerPager.firstElementChild.textContent = '第 ' + (page + 1) + ' 页';
+    const quota = data.quota || {};
+
+    $('#billing-wallet-plan').textContent = quota.plan_name || quota.plan_id || '按量计费';
+    $('#billing-wallet-limit').textContent = quota.limit_credits > 0 ? fmtCredits(quota.limit_credits, 3) + ' / 月' : '';
+    $('#billing-wallet-balance').textContent = fmtCredits(quota.balance_credits, 3);
+    $('#billing-wallet-status').textContent = STATUSES[quota.status] || '正常';
+    const overage = OVERAGES[quota.overage_action] || '';
+    $('#billing-wallet-policy').textContent = quota.alert_threshold_pct == null
+      ? overage : quota.alert_threshold_pct + '% 预警 · ' + overage;
+
+    const rows = (data.ledger?.entries || []).map((e) => {
+      const delta = Number(e.delta_credits || 0);
+      return [
+        String(e.created_at || '').replace('T', ' ').slice(0, 19),
+        LEDGERS[e.entry_type] || e.entry_type || '—',
+        `${delta > 0 ? '+' : ''}${fmtCredits(delta, 3)}`,
+        fmtCredits(e.balance_after_credits, 3),
+        e.note || '—',
+      ];
+    });
+    renderTable(
+      ledgerWrap,
+      [{ label: '时间 (UTC)' }, { label: '类型' }, { label: '变动 Credits', num: true }, { label: '变动后余额', num: true }, { label: '备注' }],
+      rows,
+      '暂无额度变动记录',
+    );
+  }
+
+  function formatRuleFormula(r) {
+    const base = Number(r.base_credits || 0);
+    const step = Number(r.step_credits || 0);
+    const unitStep = Number(r.unit_step || 1);
+    if (base === 0 && step === 0) return '免费（0 Credits）';
+    if (step === 0) return `${base} Credits / 次`;
+    const unitTxt = r.meter_key === 'op.trace.ingest' ? `${unitStep} 条轨迹` : `${unitStep.toLocaleString('en-US')} 字符`;
+    const formula = base > 0 ? `基础 ${base} Credits + 每 ${unitTxt} ${step} Credits` : `每 ${unitTxt} ${step} Credits`;
+    return `${formula}（合计四舍五入至 0.001 Credits）`;
+  }
+
+  async function loadPricing(currentId) {
+    const data = await apiGet('/api/v1/billing/pricing', accountParams());
+    if (currentId !== reqId) return;
+    if ($('#billing-pricing-version')) $('#billing-pricing-version').textContent = `v${data.rate_card_version ?? 1}`;
+    const subTags = {
+      'op.memory.search': { '*': '标准', prefetch: '预取' },
+      'op.skill.sediment': { '*': '通用', assess: '评估', publish: '发布' },
+    };
+    const grouped = new Map();
+    for (const r of (data.rules || [])) {
+      if (String(r.meter_key).startsWith('storage.')) continue;
+      if (!grouped.has(r.meter_key)) grouped.set(r.meter_key, []);
+      grouped.get(r.meter_key).push(r);
+    }
+    const rows = Array.from(grouped.entries()).map(([mkey, items]) => {
+      const text = items.length === 1
+        ? formatRuleFormula(items[0])
+        : items.map((r) => `${subTags[mkey]?.[r.sub_operation] || r.sub_operation} ${formatRuleFormula(r)}`).join('；');
+      return [capabilityName(mkey), text];
+    });
+    renderTable($('#billing-pricing-wrap'), [{ label: '记忆能力' }, { label: '计费规则' }], rows, '暂无计费标准');
+  }
+
+  function showDisabled() {
+    bodyEl.hidden = true;
+    disabledEl.hidden = false;
+    setStatus('');
+  }
+
+  async function load(pageTarget) {
+    reflectRoleVisibility();
+    const currentId = ++reqId;
+    const credential = state.apiKey;
+    if (state.tenantScope?.billing_enabled === false) return showDisabled();
+    if (!roleName()) {
+      if (state.apiKey && !state.tenantScope) return loadTree();
+      bodyEl.hidden = disabledEl.hidden = true;
+      return setStatus('需要授权的 API Key 才能查看计费。');
+    }
+    try {
+      disabledEl.hidden = true;
+      if (activeTab === 'overview') await loadOverview(currentId);
+      else if (activeTab === 'usage') await loadUsage(currentId, pageTarget);
+      else if (activeTab === 'wallet') await loadWallet(currentId, pageTarget);
+      else if (activeTab === 'pricing') await loadPricing(currentId);
+      if (currentId === reqId) bodyEl.hidden = false;
+    } catch (err) {
+      if (currentId !== reqId) return;
+      if (err.status === 401 && credential === state.apiKey) {
+        setConnection(false);
+        openSettings('API Key 无效，请重新填写。');
+      }
+      if (err.code === 'BILLING_DISABLED' || (err.status === 503 && String(err.message || '').toLowerCase().includes('disabled'))) {
+        return showDisabled();
+      }
+      setStatus(err.status === 403 ? '当前角色无权访问该计费视图。' : (err.message || '加载失败。'), 'error');
+    }
+  }
+
+  async function triggerExport(fmt) {
+    if (!isAdminOrRoot() || (isRoot() && $('#account-select').value !== currentAccount())) return;
+    const scope = state.tenantScope;
+    const account = currentAccount();
+    try {
+      const url = apiUrl('/api/v1/billing/export', { ...periodParams(), format: fmt });
+      const res = await fetch(url, { headers: requestHeaders(), signal: AbortSignal.timeout(VIEWER_REQUEST_TIMEOUT_MS) });
+      if (!res.ok) throw new Error(`导出失败 (HTTP ${res.status})`);
+      const blob = await res.blob();
+      if (scope !== state.tenantScope || account !== currentAccount()) return;
+      const dlUrl = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = dlUrl;
+      a.download = `ogmemory-billing-${state.accountId || 'account'}.${fmt}`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(dlUrl);
+      setStatus(`已导出 ${fmt.toUpperCase()} 账单。`);
+    } catch (err) {
+      setStatus(err.message || '导出失败。', 'error');
+    }
+  }
+
+  async function submitTopup(ev) {
+    ev.preventDefault();
+    if (!isRoot() || $('#account-select').value !== currentAccount()) return;
+    const acct = currentAccount();
+    const input = $('#billing-topup-amount');
+    const amount = input.value;
+    if (!acct || !input.checkValidity()) return setStatus('请输入大于 0 的 Credits 数量，精确到小数点后三位。', 'error');
+    const entryType = $('#billing-topup-type').value;
+    const note = $('#billing-topup-note').value.trim();
+    const storageKey = topupStorageKey(state.tenantScope, acct);
+    const sameTopup = () => isRoot() && storageKey === topupStorageKey(state.tenantScope, currentAccount());
+    const stored = sessionStorage.getItem(storageKey);
+    const draft = stored ? JSON.parse(stored) : {
+      entry_type: entryType, delta_credits: amount, note,
+      idempotency_key: 'viewer:' + crypto.getRandomValues(new Uint32Array(4)).join('-'),
+    };
+    if (draft.entry_type !== entryType || draft.delta_credits !== amount || draft.note !== note) return restoreTopup(draft);
+    const btn = $('#billing-topup-submit');
+    if (btn?.disabled) return;
+    if (btn) btn.disabled = true;
+    try {
+      if (!stored) sessionStorage.setItem(storageKey, JSON.stringify(draft));
+      const result = await fetchJson(apiUrl(`/api/v1/admin/billing/accounts/${encodeURIComponent(acct)}/credits`), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(draft),
+        signal: AbortSignal.timeout(VIEWER_REQUEST_TIMEOUT_MS),
+      });
+      if (result.entry?.idempotency_key !== draft.idempotency_key) throw new Error('入账结果待确认，请重试原请求。');
+      sessionStorage.removeItem(storageKey);
+      if (!sameTopup()) return;
+      input.value = $('#billing-topup-note').value = '';
+      setStatus(`已为 ${acct} 入账 ${fmtCredits(amount, 3)}。`);
+      if (state.view === 'billing' && activeTab === 'wallet' && acct === $('#account-select').value) await load(0);
+    } catch (err) {
+      if (err.status === 400) sessionStorage.removeItem(storageKey);
+      if (sameTopup()) {
+        setStatus(err.message || '入账失败。', 'error');
+      }
+    } finally {
+      if (btn) btn.disabled = false;
+    }
+  }
+
+  function reset() {
+    reqId += 1;
+    ledgerPage = 0;
+    ledgerCursors = [''];
+    ledgerPager.hidden = true;
+    bodyEl.hidden = true;
+    if (detailDialog?.open) detailDialog.close();
+    $('#billing-topup-form').reset();
+    const details = [
+      'kpi-credits', 'kpi-events', 'kpi-quota', 'kpi-quota-meta', 'kpi-plan', 'kpi-policy', 'kpi-balance',
+      'trend-chart', 'breakdown-wrap', 'usage-wrap', 'detail-fields', 'pricing-wrap', 'pricing-version',
+      'wallet-plan', 'wallet-limit', 'wallet-balance', 'wallet-status', 'wallet-policy', 'ledger-wrap',
+    ];
+    for (const id of details) $('#billing-' + id).replaceChildren();
+    resetUsagePaging();
+    usageEvents = [];
+    setStatus('');
+  }
+
+  tabButtons.forEach((btn) => {
+    btn.addEventListener('click', () => selectTab(btn.dataset.billingTab));
+    btn.addEventListener('keydown', (ev) => {
+      const visible = tabButtons.filter((b) => !b.hidden);
+      const idx = visible.indexOf(btn);
+      if (idx < 0) return;
+      const next = ev.key === 'ArrowRight' ? (idx + 1) % visible.length
+        : ev.key === 'ArrowLeft' ? (idx - 1 + visible.length) % visible.length
+        : ev.key === 'Home' ? 0 : ev.key === 'End' ? visible.length - 1 : -1;
+      if (next >= 0) { ev.preventDefault(); visible[next].focus(); selectTab(visible[next].dataset.billingTab); }
+    });
+  });
+  Object.entries(panels).forEach(([key, panel]) => panel?.addEventListener('beforematch', () => selectTab(key)));
+
+  $('#billing-usage-wrap')?.addEventListener('click', (ev) => {
+    const btn = ev.target.closest('[data-event-idx]');
+    if (btn) openEventDetail(Number(btn.dataset.eventIdx));
+  });
+  if (detailDialog && !('closedBy' in HTMLDialogElement.prototype)) {
+    const isOutside = (e) => {
+      const r = detailDialog.getBoundingClientRect();
+      return e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom;
+    };
+    let pressedOut = false;
+    detailDialog.addEventListener('pointerdown', (e) => { pressedOut = isOutside(e); });
+    detailDialog.addEventListener('pointerup', (e) => { if (pressedOut && isOutside(e)) detailDialog.close(); });
+  }
+  rangeEl?.addEventListener('change', () => { resetUsagePaging(); load(0); });
+  groupEl?.addEventListener('change', () => load());
+  granEl?.addEventListener('change', () => load());
+  meterFilterEl?.addEventListener('change', () => { resetUsagePaging(); load(0); });
+  $('#billing-refresh')?.addEventListener('click', () => { setStatus(''); load(0); });
+  exportCsvBtn?.addEventListener('click', () => triggerExport('csv'));
+  exportJsonBtn?.addEventListener('click', () => triggerExport('json'));
+  $('#billing-topup-form')?.addEventListener('submit', submitTopup);
+  $('#billing-usage-prev')?.addEventListener('click', () => load(usagePage - 1));
+  $('#billing-usage-next')?.addEventListener('click', () => load(usagePage + 1));
+
+  return { load, reset, selectTab };
+})();

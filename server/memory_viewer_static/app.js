@@ -117,6 +117,7 @@ const elements = {
   retrievalResults: $('#retrieval-results'), retrievalDetail: $('#retrieval-detail'),
   revealCurrent: $('#reveal-current-button'),
   tasksView: $('#tasks-view'), tasksPanel: $('#tasks-panel'),
+  billingView: $('#billing-view'),
   scenesView: $('#scenes-view'), scenesScope: $('#scenes-scope'), scenesList: $('#scenes-list'),
 };
 
@@ -125,8 +126,10 @@ function setApiKey(value) {
   apiKeySyncRequestId = null;
   const changed = value.trim() !== state.apiKey;
   if (changed) {
+    state.accountRequestId += 1;
     window.sharedSpaces?.reset();
     window.tenantAdmin?.reset();
+    window.billingPanel?.reset();
     state.tenantScope = null;
     $('[data-view="tenants"]').hidden = true;
     window.knowledgeLibrary?.reset();
@@ -306,6 +309,9 @@ async function loadTree(verifiedScope = null) {
     if (requestId !== state.treeRequestId || accountRequestId !== state.accountRequestId) return;
     state.adminMode = adminMode;
     if (tenantOnly) state.tenantDirectoryChanged = true;
+    if (state.tenantScope?.role !== scope.role || state.tree?.account_id !== body.account_id) {
+      window.billingPanel?.reset();
+    }
     state.tenantScope = scope;
     const tenantNav = $('[data-view="tenants"]');
     tenantNav.hidden = !adminMode;
@@ -334,6 +340,7 @@ async function loadTree(verifiedScope = null) {
     if (state.view === 'dashboard') loadDashboardMetrics();
     if (state.view === 'monitoring') loadMonitoring();
     if (state.view === 'tasks') loadTasks();
+    if (state.view === 'billing') window.billingPanel?.load();
   } catch (error) {
     if (requestId !== state.treeRequestId || accountRequestId !== state.accountRequestId) return;
     const message = error.name === 'TimeoutError' ? '连接超时，请检查服务状态后刷新。' : error.message;
@@ -390,6 +397,7 @@ async function selectAccount(accountId, toggle = false) {
     return;
   }
   const requestId = ++state.accountRequestId;
+  window.billingPanel?.reset();
   const treeRequestId = state.treeRequestId;
   resetScenes();
   let tree = state.accountTrees.get(accountId);
@@ -398,6 +406,8 @@ async function selectAccount(accountId, toggle = false) {
       tree = await fetchJson(apiUrl('/api/v1/memory-viewer/admin/tree', { accountId }));
     } catch (error) {
       if (requestId !== state.accountRequestId || treeRequestId !== state.treeRequestId) return;
+      renderAccounts(state.tree?.accounts || []);
+      if (state.view === 'billing') window.billingPanel?.load();
       throw error;
     }
   }
@@ -420,6 +430,7 @@ async function selectAccount(accountId, toggle = false) {
   if (state.view === 'monitoring') loadMonitoring();
   if (state.view === 'tasks') loadTasks();
   if (state.view === 'tenants') window.tenantAdmin?.load();
+  if (state.view === 'billing') window.billingPanel?.load();
 }
 
 function publicTree(scope) {
@@ -1511,6 +1522,7 @@ function switchView(view, loadContent = true) {
   const retrieval = view === 'retrieval';
   const monitoring = view === 'monitoring';
   const tasks = view === 'tasks';
+  const billing = view === 'billing';
   const scenes = view === 'scenes';
   const spaces = view === 'spaces';
   const tenants = view === 'tenants';
@@ -1519,7 +1531,7 @@ function switchView(view, loadContent = true) {
   elements.botView.hidden = !bot;
   elements.shell.classList.toggle('bot-active', bot);
   elements.dashboardView.hidden = !dashboard;
-  elements.memoryView.hidden = dashboard || retrieval || monitoring || tasks || scenes || spaces || tenants || bot || knowledge;
+  elements.memoryView.hidden = dashboard || retrieval || monitoring || tasks || billing || scenes || spaces || tenants || bot || knowledge;
   $('#spaces-view').hidden = !spaces;
   $('#tenant-view').hidden = !tenants;
   $('#knowledge-view').hidden = !knowledge;
@@ -1527,8 +1539,9 @@ function switchView(view, loadContent = true) {
   elements.retrievalView.hidden = !retrieval;
   elements.monitoringView.hidden = !monitoring;
   elements.tasksView.hidden = !tasks;
+  elements.billingView.hidden = !billing;
   elements.scenesView.hidden = !scenes;
-  elements.pageTitle.textContent = bot ? 'memoryBot' : spaces ? '团队空间' : tenants ? '租户管理' : dashboard ? '控制台' : retrieval ? '检索' : monitoring ? '监控' : tasks ? '任务中心' : scenes ? '场景记忆' : knowledge ? '资源管理' : view === 'skill' ? 'Agent Skill' : '记忆';
+  elements.pageTitle.textContent = bot ? 'memoryBot' : spaces ? '团队空间' : tenants ? '租户管理' : dashboard ? '控制台' : retrieval ? '检索' : monitoring ? '监控' : tasks ? '任务中心' : billing ? '计费与配额' : scenes ? '场景记忆' : knowledge ? '资源管理' : view === 'skill' ? 'Agent Skill' : '记忆';
   document.title = `${elements.pageTitle.textContent} · oGMemory`;
   if (spaces) { if (loadContent) window.sharedSpaces?.load(); return; }
   if (tenants) { if (loadContent) window.tenantAdmin?.load(); return; }
@@ -1551,6 +1564,7 @@ function switchView(view, loadContent = true) {
   if (retrieval) return;
   if (monitoring) { loadMonitoring(); return; }
   if (tasks) { loadTasks(); return; }
+  if (billing) { if (loadContent) window.billingPanel?.load(); return; }
   if (scenes) { loadScenes(state.sceneOffset); return; }
   if (view === 'skill') {
     const root = contextRoot();
@@ -1771,6 +1785,7 @@ elements.refresh.addEventListener('click', () => {
   else if (state.view === 'dashboard') loadTree();
   else if (state.view === 'monitoring') loadMonitoring();
   else if (state.view === 'tasks') loadTasks();
+  else if (state.view === 'billing') window.billingPanel?.load();
   else if (state.view === 'scenes') loadScenes(state.sceneOffset);
   else if (state.view === 'knowledge') loadKnowledgeScope();
   else loadTree();
@@ -1864,7 +1879,7 @@ window.addEventListener('message', (event) => {
 });
 function showHashView({ initial = false } = {}) {
   const view = location.hash.slice(1);
-  if (!['bot', 'memory', 'dashboard', 'scenes', 'retrieval', 'skill', 'monitoring', 'tasks', 'spaces', 'tenants', 'knowledge'].includes(view)) return;
+  if (!['bot', 'memory', 'dashboard', 'scenes', 'retrieval', 'skill', 'monitoring', 'tasks', 'billing', 'spaces', 'tenants', 'knowledge'].includes(view)) return;
   if (initial) { switchView(view, view !== 'spaces' && view !== 'knowledge'); return; }
   if (view === state.view) return;
   if (state.view === 'spaces') history.replaceState(null, '', '#spaces');

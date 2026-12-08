@@ -7,11 +7,13 @@
     <title>oGMemory · 记忆查看器</title>
     <link rel="stylesheet" href="/memory-viewer/styles.css">
     <link rel="stylesheet" href="/memory-viewer/knowledge.css">
+    <link rel="stylesheet" href="/memory-viewer/billing.css">
     <script src="/memory-viewer/app.js" defer></script>
     <script src="/memory-viewer/knowledge.js" defer></script>
     <script src="/memory-viewer/content.js" defer></script>
     <script src="/memory-viewer/spaces.js" defer></script>
     <script src="/memory-viewer/tenants.js" defer></script>
+    <script src="/memory-viewer/billing.js" defer></script>
   </head>
   <body>
     <a class="skip-link" href="#main-content">跳至主要内容</a>
@@ -39,6 +41,7 @@
             <p>活动</p>
             <button class="sidebar-link" type="button" data-view="monitoring"><span class="nav-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 12h4l3-6 4 12 3-6h4M2 3h20v18H2z"/></svg></span><span class="nav-label">监控</span></button>
             <button class="sidebar-link" type="button" data-view="tasks"><span class="nav-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 5h14v16H5zM9 5V3h6v2m-6 5h6m-6 4h6m-6 4h4"/></svg></span><span class="nav-label">任务中心</span></button>
+            <button class="sidebar-link" type="button" data-view="billing"><span class="nav-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="5" width="18" height="14" rx="2"/><path d="M3 10h18M7 15h4m5 0h1"/></svg></span><span class="nav-label">计费与配额</span></button>
           </section>
           <section class="nav-group">
             <p>设置</p>
@@ -199,6 +202,121 @@
           <span id="tasks-page-summary"></span>
           <div><button id="tasks-previous" type="button">上一页</button><button id="tasks-next" type="button">下一页</button></div>
         </footer>
+      </section>
+      <section id="billing-view" class="billing-view" aria-label="计费与配额" hidden>
+        <header class="view-heading billing-heading">
+          <h1>计费与配额</h1>
+          <div class="billing-toolbar">
+            <div class="billing-select-label">
+              <label for="billing-range">周期</label>
+              <select id="billing-range">
+                <option value="month">本月</option>
+                <option value="7d">近 7 天</option>
+                <option value="30d" selected>近 30 天</option>
+              </select>
+            </div>
+            <button id="billing-export-csv" class="secondary-button" type="button" hidden>导出 CSV</button>
+            <button id="billing-export-json" class="secondary-button" type="button" hidden>导出 JSON</button>
+            <button id="billing-refresh" class="secondary-button" type="button">刷新</button>
+          </div>
+        </header>
+        <p id="billing-status" class="billing-status" role="status" aria-live="polite" hidden></p>
+        <div id="billing-disabled" class="billing-disabled-card" hidden>
+          <h2>计费未开启</h2>
+          <p>在 <code>ogmem.yaml</code> 中设置 <code>billing.enabled: true</code> 并重启服务。</p>
+        </div>
+        <div id="billing-body" hidden>
+          <div class="billing-tabs" role="tablist" aria-label="计费视图">
+            <button id="billing-tab-overview" type="button" role="tab" data-billing-tab="overview" aria-selected="true">概览与趋势</button>
+            <button id="billing-tab-usage" type="button" role="tab" data-billing-tab="usage" aria-selected="false">明细流水</button>
+            <button id="billing-tab-wallet" type="button" role="tab" data-billing-tab="wallet" aria-selected="false" hidden>额度与充值</button>
+            <button id="billing-tab-pricing" type="button" role="tab" data-billing-tab="pricing" aria-selected="false">计费标准</button>
+          </div>
+          <div id="billing-panel-overview" role="tabpanel" aria-labelledby="billing-tab-overview">
+            <div class="billing-panel-inner">
+              <div class="billing-kpi-grid">
+                <article class="billing-kpi"><div class="billing-kpi-head"><span>周期消耗</span><span id="billing-kpi-events" class="billing-pill"></span></div><strong id="billing-kpi-credits">—</strong></article>
+                <article class="billing-kpi"><div class="billing-kpi-head"><span id="billing-kpi-quota-label">配额状态</span><span id="billing-kpi-quota-meta" class="billing-kpi-num"></span></div><strong id="billing-kpi-quota">—</strong><div class="billing-quota-bar" aria-hidden="true"><div id="billing-quota-fill"></div></div></article>
+                <article id="billing-kpi-plan-card" class="billing-kpi" hidden><div class="billing-kpi-head"><span>当前套餐</span><span id="billing-kpi-policy" class="billing-pill"></span></div><strong id="billing-kpi-plan">—</strong><span id="billing-kpi-balance" class="billing-kpi-num"></span></article>
+              </div>
+              <section class="billing-card">
+                <div class="billing-card-head">
+                  <h2>Credits 消耗趋势</h2>
+                  <select id="billing-trend-granularity" aria-label="趋势粒度"><option value="day" selected>按天</option><option value="hour">按小时</option></select>
+                </div>
+                <div id="billing-trend-chart" class="billing-trend-chart" role="img" aria-label="Credits 消耗趋势图"></div>
+              </section>
+              <section class="billing-card">
+                <div class="billing-card-head">
+                  <h2>账单构成</h2>
+                  <select id="billing-group-by" aria-label="汇总维度">
+                    <option value="meter" selected>按记忆能力</option>
+                    <option value="user">按用户</option>
+                    <option value="agent">按 Agent</option>
+                    <option value="session">按会话（仅操作费用）</option>
+                  </select>
+                </div>
+                <div id="billing-breakdown-wrap" class="billing-table-wrap" tabindex="0" role="region" aria-label="账单构成"></div>
+              </section>
+            </div>
+          </div>
+          <div id="billing-panel-usage" role="tabpanel" aria-labelledby="billing-tab-usage" hidden>
+            <div class="billing-panel-inner">
+              <section class="billing-card">
+                <div class="billing-card-head">
+                  <h2>操作明细</h2>
+                  <select id="billing-usage-meter" aria-label="筛选记忆能力">
+                    <option value="">全部能力</option>
+                    <option value="op.memory.write">记忆写入与抽取</option>
+                    <option value="op.memory.search">记忆检索与召回</option>
+                    <option value="op.memory.compact">会话上下文压缩</option>
+                    <option value="op.memory.read">记忆直接读取</option>
+                    <option value="op.memory.delete">记忆遗忘与删除</option>
+                    <option value="op.skill.sediment">技能自动沉淀</option>
+                    <option value="op.trace.ingest">执行轨迹采集</option>
+                  </select>
+                </div>
+                <div id="billing-usage-wrap" class="billing-table-wrap" tabindex="0" role="region" aria-label="操作明细"></div>
+                <div class="billing-pager"><span id="billing-usage-page"></span><div><button id="billing-usage-prev" class="secondary-button" type="button">上一页</button><button id="billing-usage-next" class="secondary-button" type="button">下一页</button></div></div>
+              </section>
+            </div>
+          </div>
+          <div id="billing-panel-wallet" role="tabpanel" aria-labelledby="billing-tab-wallet" hidden>
+            <div class="billing-panel-inner">
+              <div class="billing-kpi-grid">
+                <article class="billing-kpi"><div class="billing-kpi-head"><span>当前套餐</span><span id="billing-wallet-limit" class="billing-kpi-num"></span></div><strong id="billing-wallet-plan">—</strong></article>
+                <article class="billing-kpi"><div class="billing-kpi-head"><span>可用余额</span><span id="billing-wallet-status" class="billing-pill"></span></div><strong id="billing-wallet-balance">—</strong></article>
+                <article class="billing-kpi"><div class="billing-kpi-head"><span>预警与超额保护</span></div><strong id="billing-wallet-policy">—</strong></article>
+              </div>
+              <div id="billing-wallet-admin" class="billing-admin-grid" hidden>
+                <form id="billing-topup-form" class="billing-card billing-form" novalidate>
+                  <h2>额度充值 / 赠送</h2>
+                  <div class="billing-form-row">
+                    <div class="billing-field"><label for="billing-topup-type">类型</label><select id="billing-topup-type"><option value="topup">充值</option><option value="grant">赠送</option><option value="adjust">调账</option></select></div>
+                    <div class="billing-field"><label for="billing-topup-amount">Credits</label><input id="billing-topup-amount" type="number" step="0.001" min="0.001" placeholder="5000" required></div>
+                  </div>
+                  <div class="billing-field"><label for="billing-topup-note">备注</label><input id="billing-topup-note" type="text" maxlength="120" placeholder="订单号或说明"></div>
+                  <div class="billing-form-actions"><button id="billing-topup-submit" class="primary-button" type="submit">确认入账</button></div>
+                </form>
+              </div>
+              <section class="billing-card">
+                <div class="billing-card-head"><h2>额度变动账本</h2></div>
+                <div id="billing-ledger-wrap" class="billing-table-wrap" tabindex="0" role="region" aria-label="额度变动账本"></div>
+              </section>
+            </div>
+          </div>
+          <div id="billing-panel-pricing" role="tabpanel" aria-labelledby="billing-tab-pricing" hidden>
+            <div class="billing-panel-inner">
+              <section class="billing-card">
+                <div class="billing-card-head">
+                  <h2>记忆能力计费标准</h2>
+                  <span id="billing-pricing-version" class="billing-pill"></span>
+                </div>
+                <div id="billing-pricing-wrap" class="billing-table-wrap" tabindex="0" role="region" aria-label="记忆能力计费标准"></div>
+              </section>
+            </div>
+          </div>
+        </div>
       </section>
       <section id="memory-view">
       <header class="view-heading browser-heading">
@@ -542,6 +660,16 @@
           <span id="task-action-status" role="status"></span>
           <button id="task-retry" class="primary-button" type="button" hidden>重新触发</button>
         </div>
+      </article>
+    </dialog>
+
+    <dialog id="billing-detail-dialog" class="detail-dialog billing-detail-dialog" closedby="any" aria-labelledby="billing-detail-title">
+      <article>
+        <form method="dialog" class="dialog-head">
+          <h1 id="billing-detail-title">操作详情</h1>
+          <button id="billing-detail-close" class="close-button" type="submit" aria-label="关闭" autofocus>×</button>
+        </form>
+        <dl id="billing-detail-fields" class="billing-detail-list"></dl>
       </article>
     </dialog>
 

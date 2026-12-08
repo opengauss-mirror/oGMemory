@@ -152,6 +152,30 @@ def create_billing_blueprint(
         except Exception as exc:
             return _handle_error(exc)
 
+    @blueprint.route("/api/v1/billing/pricing", methods=["GET"])
+    def billing_pricing():
+        try:
+            billing, ctx = _billing_request()
+            return jsonify(billing.get_pricing(ctx, account_id=request.args.get("account_id")))
+        except Exception as exc:
+            return _handle_error(exc)
+
+    @blueprint.route("/api/v1/billing/ledger", methods=["GET"])
+    def billing_ledger():
+        try:
+            billing, ctx = _billing_request()
+            limit = int(request.args.get("limit", 50))
+            return jsonify(
+                billing.get_tenant_ledger(
+                    ctx,
+                    account_id=request.args.get("account_id"),
+                    limit=limit,
+                    cursor=request.args.get("cursor"),
+                )
+            )
+        except Exception as exc:
+            return _handle_error(exc)
+
     # ------------------------------------------------------------------
     # Platform operations & cost-margin analysis (STRICTLY ROOT ONLY)
     # ------------------------------------------------------------------

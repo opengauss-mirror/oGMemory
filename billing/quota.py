@@ -153,6 +153,8 @@ class QuotaGuard:
                         degraded_flags=dict(base.degraded_flags),
                         reason=base.reason,
                         http_status=base.http_status,
+                        alert_threshold_pct=base.alert_threshold_pct,
+                        overage_action=base.overage_action,
                     )
 
         start_dt, end_dt = current_month_window()
@@ -232,6 +234,8 @@ class QuotaGuard:
             degraded_flags=degraded_flags,
             reason=reason,
             http_status=http_status,
+            alert_threshold_pct=alert_pct,
+            overage_action=overage_action,
         )
 
         if self._cache_ttl_sec > 0:

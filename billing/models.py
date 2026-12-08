@@ -605,6 +605,8 @@ class QuotaDecision:
     degraded_flags: dict[str, bool] = field(default_factory=dict)
     reason: str = ""
     http_status: int = 200
+    alert_threshold_pct: int | None = None
+    overage_action: str | None = None
 
     def to_status_dict(self) -> dict[str, Any]:
         return {
