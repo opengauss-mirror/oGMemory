@@ -176,7 +176,9 @@ def test_storage_metering_job_agfs_and_sql():
             if any(token in sql for token in ("information_schema.tables", "to_regclass", "pg_tables", "pg_try_advisory_xact_lock_shared")):
                 self._rows = [(True,)]
             elif "FROM context_nodes" in sql:
-                self._rows = [("memory_nodes", 100, hundred_mib)]
+                self._rows = [("memory_nodes", 100, hundred_mib)] if params == ("acct-sql",) else []
+            elif "FROM session_archives" in sql:
+                self._rows = [(1, 2048)] if params == ("acct-sql",) else [(0, 0)]
             elif "FROM trace_events" in sql:
                 self._rows = [(50, hundred_mib)]
             elif "FROM trace_session_events" in sql:
@@ -229,3 +231,25 @@ def test_storage_metering_job_agfs_and_sql():
     assert by_sql["traces"].object_count == 58
     assert by_sql["traces"].logical_bytes == 2 * hundred_mib
     assert by_sql["traces"].milli_credits == 167
+
+    mixed_hash = hashlib.sha256(b"acct-sql").hexdigest()
+    mixed_root = f"/local/.ogmemory/trace-store/accounts/{mixed_hash}"
+    mixed_state = json.dumps({"account_id": "acct-sql"}).encode()
+    client.write(f"{mixed_root}/state.json", mixed_state)
+    client.write(f"{mixed_root}/trace.jsonl", b"m" * 256)
+    store_hybrid = AGFSBillingStore(client=FakeAGFSClient(), mount_prefix="/local")
+    job_hybrid = StorageMeteringJob(
+        store=store_hybrid, calculator=CreditCalculator(store=store_hybrid),
+        backend="hybrid", sql_pool=pool, agfs_client=client,
+    )
+    scans = job_hybrid.run_once(snapshot_time=sample_time)
+    assert {(item.account_id, item.resource_type): (item.object_count, item.logical_bytes) for item in scans} == {
+        ("acct-sql", "memory_nodes"): (100, hundred_mib),
+        ("acct-sql", "skills"): (0, 0),
+        ("acct-sql", "archives"): (1, 2048),
+        ("acct-sql", "traces"): (2, len(mixed_state) + 256),
+        (trace_only, "memory_nodes"): (0, 0),
+        (trace_only, "skills"): (0, 0),
+        (trace_only, "archives"): (0, 0),
+        (trace_only, "traces"): (2, len(trace_state) + 512),
+    }

@@ -106,32 +106,46 @@ def milli_credits_to_credits(milli_credits: int) -> float:
     return round(int(milli_credits) / MILLI_CREDITS_PER_CREDIT, 3)
 
 
-def credits_to_milli_credits(credits: int | float | Decimal) -> int:
+def validate_milli_credits(value: Any, *, field: str = "milli_credits") -> int:
+    if type(value) is not int:
+        raise ValueError(f"{field} must be an integer")
+    if not -(2**63) <= value < 2**63:
+        raise ValueError(f"{field} must fit in the signed BIGINT milli-credit range")
+    return value
+
+
+def credits_to_milli_credits(credits: int | float | Decimal | str) -> int:
     """Convert display Credits to fixed-point milli-credits (exact half-away-from-zero)."""
-    if isinstance(credits, bool):
-        raise ValueError(f"invalid credits value: {credits!r}")
+    if isinstance(credits, bool) or not isinstance(credits, (int, float, Decimal, str)):
+        raise ValueError("credits must be a decimal amount")
+    max_digits = 128
+    if isinstance(credits, str) and len(credits) > max_digits:
+        raise ValueError("credits amount is too long")
+    if isinstance(credits, int) and credits.bit_length() > 63:
+        raise ValueError("credits are outside the signed BIGINT milli-credit range")
     try:
         dec = credits if isinstance(credits, Decimal) else Decimal(str(credits))
     except InvalidOperation as exc:
-        raise ValueError(f"invalid credits value: {credits!r}") from exc
+        raise ValueError("credits must be a decimal amount") from exc
     if not dec.is_finite():
-        raise ValueError(f"credits must be finite: {credits!r}")
+        raise ValueError("credits must be finite")
     sign, digits, exp = dec.as_tuple()
-    unscaled = 0
-    for d in digits:
-        unscaled = unscaled * 10 + d
-    shift = exp + 3
-    if unscaled == 0:
+    if len(digits) > max_digits:
+        raise ValueError("credits amount is too long")
+    point = len(digits) + exp + 3
+    if dec.is_zero() or point < 0:
         return 0
-    if shift >= 0:
-        mag = unscaled * (10**shift)
-    elif -shift > len(digits) + 1:
-        mag = 0
-    else:
-        divisor = 10 ** (-shift)
-        q, r = divmod(unscaled, divisor)
-        mag = q + (1 if r * 2 >= divisor else 0)
-    return -mag if sign else mag
+    if point > 19:
+        raise ValueError("credits are outside the signed BIGINT milli-credit range")
+    magnitude = 0
+    for digit in digits[:point]:
+        magnitude = magnitude * 10 + digit
+    if point >= len(digits):
+        magnitude *= 10 ** (point - len(digits))
+    elif digits[point] >= 5:
+        magnitude += 1
+    milli_credits = -magnitude if sign else magnitude
+    return validate_milli_credits(milli_credits, field="credits")
 
 
 def micros_to_amount(micros: int) -> float:
@@ -501,6 +515,7 @@ class AccountSubscription:
     updated_at: datetime = field(default_factory=utc_now)
 
     def validate_quota(self) -> None:
+        validate_milli_credits(self.milli_credit_balance, field="milli_credit_balance")
         _validate_quota_integer("alert_threshold_pct", self.alert_threshold_pct)
         validate_quota_policy(self.quota_overrides)
 

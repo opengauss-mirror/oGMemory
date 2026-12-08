@@ -23,6 +23,7 @@ from billing.models import (
     micros_to_amount,
     milli_credits_to_credits,
     utc_now,
+    validate_milli_credits,
 )
 from billing.store import VALID_COST_MARGIN_GROUP_BY, floor_day, floor_hour
 
@@ -102,6 +103,17 @@ def _ledger_from_row(row: Any) -> CreditLedgerEntry:
         ref_type=str(row[6] or ""), ref_id=str(row[7] or ""), note=str(row[8] or ""),
         created_at=ensure_utc(row[9]),
     )
+
+
+def _ledger_entry_for_key(cur: Any, entry: CreditLedgerEntry) -> CreditLedgerEntry | None:
+    cur.execute(
+        "SELECT ledger_id, account_id, idempotency_key, entry_type, delta_milli_credits, "
+        "balance_after, ref_type, ref_id, note, created_at "
+        "FROM billing_credit_ledger WHERE account_id = %s AND idempotency_key = %s",
+        (entry.account_id, entry.idempotency_key),
+    )
+    row = cur.fetchone()
+    return _ledger_from_row(row) if row else None
 
 
 class _SQLBillingAdminMixin:
@@ -574,11 +586,11 @@ class _SQLBillingAdminMixin:
         return [_plan_from_row(r) for r in rows]
 
     def upsert_subscription(self, subscription: AccountSubscription) -> AccountSubscription:
-        subscription.validate_quota()
         dialect = self._pool.sql_dialect
         with self._connection(write=True) as conn:
             with conn.cursor() as cur:
                 dialect.acquire_xact_lock(cur, _advisory_lock_key("billing_wallet", subscription.account_id))
+                subscription.validate_quota()
                 cur.execute(
                     "SELECT milli_credit_balance FROM billing_account_subscriptions "
                     "WHERE account_id = %s FOR UPDATE",
@@ -588,7 +600,7 @@ class _SQLBillingAdminMixin:
                 balance_to_write = (
                     int(existing_bal[0])
                     if existing_bal is not None
-                    else int(subscription.milli_credit_balance)
+                    else subscription.milli_credit_balance
                 )
                 self._ensure_plan_exists_locked(cur, subscription.plan_id, subscription.billing_mode)
                 dialect.upsert_billing_subscription(
@@ -623,13 +635,12 @@ class _SQLBillingAdminMixin:
         return _sub_from_row(row) if row else None
 
     def append_ledger_entry(self, entry: CreditLedgerEntry) -> tuple[CreditLedgerEntry, AccountSubscription]:
-        if isinstance(entry.delta_milli_credits, bool) or not isinstance(entry.delta_milli_credits, int):
-            raise ValueError("delta_milli_credits must be an integer")
         dialect = self._pool.sql_dialect
         with self._connection(write=True) as conn:
             with conn.cursor() as cur:
                 self._bind_tenant(cur, entry.account_id)
                 dialect.acquire_xact_lock(cur, _advisory_lock_key("billing_wallet", entry.account_id))
+                delta = validate_milli_credits(entry.delta_milli_credits, field="delta_milli_credits")
                 cur.execute(
                     "SELECT account_id, plan_id, billing_mode, status, milli_credit_balance, "
                     "alert_threshold_pct, quota_overrides, webhook_url, updated_at "
@@ -650,24 +661,23 @@ class _SQLBillingAdminMixin:
                 else:
                     sub = _sub_from_row(row)
 
-                new_balance = int(sub.milli_credit_balance) + int(entry.delta_milli_credits)
+                try:
+                    new_balance = validate_milli_credits(sub.milli_credit_balance + delta, field="milli_credit_balance")
+                except ValueError:
+                    existing = _ledger_entry_for_key(cur, entry)
+                    if existing is not None:
+                        return existing, sub
+                    raise
                 inserted = dialect.insert_billing_ledger_entry(
                     cur,
                     (
                         entry.ledger_id, entry.account_id, entry.idempotency_key, entry.entry_type,
-                        int(entry.delta_milli_credits), new_balance, entry.ref_type, entry.ref_id,
+                        delta, new_balance, entry.ref_type, entry.ref_id,
                         entry.note, ensure_utc(entry.created_at),
                     ),
                 )
                 if not inserted:
-                    cur.execute(
-                        "SELECT ledger_id, account_id, idempotency_key, entry_type, delta_milli_credits, "
-                        "balance_after, ref_type, ref_id, note, created_at "
-                        "FROM billing_credit_ledger WHERE account_id = %s AND idempotency_key = %s",
-                        (entry.account_id, entry.idempotency_key),
-                    )
-                    existing_row = cur.fetchone()
-                    return (_ledger_from_row(existing_row) if existing_row else entry), sub
+                    return _ledger_entry_for_key(cur, entry) or entry, sub
 
                 cur.execute(
                     "UPDATE billing_account_subscriptions SET milli_credit_balance = %s, updated_at = NOW() "
@@ -677,7 +687,7 @@ class _SQLBillingAdminMixin:
                 dialect.touch_billing_account(cur, entry.account_id)
                 recorded = CreditLedgerEntry(
                     ledger_id=entry.ledger_id, account_id=entry.account_id, idempotency_key=entry.idempotency_key,
-                    entry_type=entry.entry_type, delta_milli_credits=entry.delta_milli_credits,
+                    entry_type=entry.entry_type, delta_milli_credits=delta,
                     balance_after=new_balance, ref_type=entry.ref_type, ref_id=entry.ref_id,
                     note=entry.note, created_at=entry.created_at,
                 )

@@ -46,6 +46,8 @@ def test_fixed_point_helpers_and_iso_utc():
     assert credits_to_milli_credits(2.5) == 2500
     assert credits_to_milli_credits(0.1455) == 146
     assert credits_to_milli_credits(-0.1455) == -146
+    assert credits_to_milli_credits("9223372036854775.8074") == 2**63 - 1
+    assert credits_to_milli_credits("-9223372036854775.8075") == -(2**63)
     assert micros_to_amount(1_250_000) == 1.25
     assert iso_utc().endswith("Z")
     for bad_args in ((0, 0), (5, 1.5), (5.5, 2), (True, 2), (5, True)):

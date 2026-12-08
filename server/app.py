@@ -19,6 +19,7 @@ import os
 import sys
 import threading
 import time
+from functools import partial
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -27,7 +28,12 @@ from werkzeug.exceptions import RequestEntityTooLarge
 
 from core.errors import AccessDeniedError, NodeNotFoundError, ValidationError
 from core.logging_config import configure_third_party_loggers
-from core.write_contract import error_fields, normalize_write_result, public_write_result, write_http_status
+from core.write_contract import (
+    error_fields,
+    normalize_write_result,
+    public_write_result,
+    write_http_status,
+)
 from features.tool_result_externalization.store_base import (
     ArtifactNotVisibleError,
     ArtifactStoreUnavailableError,
@@ -37,6 +43,7 @@ from memorybot.http import create_blueprint as create_memorybot_blueprint
 from perf.recorder import SpanEvent, clocks, get_recorder
 from providers.unified_config import get_config
 from server.auth import AuthenticationError, AuthorizationError, ControlPlaneDisabledError
+from server.billing_api import create_billing_blueprint
 from server.document_resource_api import create_document_resource_blueprint
 from server.document_resource_runtime import create_document_resource_runtime
 from server.mcp_security import with_untrusted_data_notice
@@ -47,9 +54,9 @@ from server.mcp_tools import (
 from server.memory_service import MemoryService
 from server.memory_viewer import create_memory_viewer_blueprint
 from server.migration_api import create_migration_blueprint
+from server.migration_http import business_wsgi
 from server.scene_api import create_scene_blueprint
 from server.space_management import create_shared_search_blueprint
-from server.migration_http import business_wsgi
 from session.session_manager import SessionOperationInProgress
 
 logging.basicConfig(
@@ -246,10 +253,15 @@ def _get_operator_service():
         return _operator_service
 
 
-def _build_authenticated_context(params: dict, *, include_agent_visibility: bool = True):
+def _build_authenticated_context(
+    params: dict, *, include_agent_visibility: bool = True, require_role_control: bool = False,
+):
     svc = _get_service()
     auth = svc.get_auth_service()
-    identity = auth.resolve_identity(dict(request.headers)) if auth.role_control_active() else None
+    role_control_active = auth.role_control_active()
+    if require_role_control and not role_control_active:
+        raise ControlPlaneDisabledError("Billing requires account role control")
+    identity = auth.resolve_identity(dict(request.headers)) if role_control_active else None
     if not include_agent_visibility:
         return svc.build_context(params, identity=identity, include_agent_visibility=False)
     return svc.build_context(params, identity=identity)
@@ -324,6 +336,9 @@ def _error_response(exc: Exception):
 app.register_blueprint(
     create_memory_viewer_blueprint(_get_service, _build_authenticated_context, _error_response)
 )
+app.register_blueprint(create_billing_blueprint(
+    _get_service, partial(_build_authenticated_context, require_role_control=True), _error_response,
+))
 app.register_blueprint(create_migration_blueprint(_get_service))
 app.register_blueprint(
     create_scene_blueprint(_get_service, _build_authenticated_context, _error_response)
