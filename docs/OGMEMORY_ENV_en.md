@@ -482,6 +482,21 @@ Configures the M3 episodic-memory and QA pipeline. Unset model keys inherit from
 | `m3.episodic_llm` / `m3.qa_llm` / `m3.judge_llm` | Inherited from `llm` | Per-stage overrides for multimodal extraction, ReAct QA, judge, and `request_timeout_seconds` |
 | `m3.qa_context.enabled` | `false` | Enables 3-layer bounded QA context control (`context_window`, `max_input_tokens`, `max_top_k`, `max_neighbor_clips`, optional `.[m3-budget]` local tokenizer) |
 
+### Billing & Credits Metering (`billing`)
+
+Billing is disabled by default. Set `auth.role_control_enabled: true` when enabling billing. Configuration precedence is **YAML > environment variable (`OGMEM_BILLING_*`) > default**. See [Billing & Quotas](features_en.md#billing--quotas-memory-credits):
+
+| YAML Path | Environment Variable | Default | Description |
+| --- | --- | --- | --- |
+| `billing.enabled` | `OGMEM_BILLING_ENABLED` | `false` | Enables dual-ledger Memory Credits metering, `QuotaGuard`, `/api/v1/billing/*` and scoped billing exports. The environment variable applies when the YAML field is omitted. |
+| `billing.storage_backend` | `OGMEM_BILLING_STORAGE_BACKEND` | `auto` | Billing ledger backend. `auto` selects SQL for pure openGauss/PostgreSQL storage and AGFS LocalFS otherwise. |
+| `billing.rate_card_path` | `OGMEM_BILLING_RATE_CARD_PATH` | Built-in defaults | Optional custom YAML rate card path (defaults to `billing/default_rate_cards.yaml`) |
+| `billing.flush_interval_ms` / `flush_batch_size` / `queue_max_size` | `OGMEM_BILLING_FLUSH_INTERVAL_MS` / `OGMEM_BILLING_FLUSH_BATCH_SIZE` / `OGMEM_BILLING_QUEUE_MAX_SIZE` | `1000` / `200` / `50000` | Async batch flush cadence (ms), max batch size, and in-memory buffer limit |
+| `billing.wal_fallback_dir` | `OGMEM_BILLING_WAL_FALLBACK_DIR` | `./billing_wal` | Local JSONL WAL directory used during store outages (auto-replayed idempotently on recovery) |
+| `billing.storage_snapshot_enabled` / `storage_snapshot_interval_sec` | `OGMEM_BILLING_STORAGE_SNAPSHOT_ENABLED` / `OGMEM_BILLING_STORAGE_SNAPSHOT_INTERVAL_SEC` | `true` / `3600` | Hourly long-term storage snapshot metering toggle and interval (seconds) |
+| `billing.quota_enforcement_mode` / `quota_cache_ttl_sec` | `OGMEM_BILLING_QUOTA_ENFORCEMENT_MODE` / `OGMEM_BILLING_QUOTA_CACHE_TTL_SEC` | `shadow` / `15` | Quota mode (`shadow` observe-only vs `enforce` degrade/reject) and decision cache TTL |
+| `billing.webhook_url` / `webhook_secret` | `OGMEM_BILLING_WEBHOOK_URL` / `OGMEM_BILLING_WEBHOOK_SECRET` | Empty | Optional quota callback URL. Delivery requires the HMAC-SHA256 signing key. |
+
 ---
 
 ## Parallelism & Reliability Environment Variables
@@ -570,6 +585,8 @@ Notes:
 | `/api/v1/knowledge-bases` / `/api/v1/resources/documents` | GET/POST/PUT/PATCH/DELETE | Knowledge-base catalog, member ACLs, and document resource lifecycle |
 | `/api/v1/scenes` | GET/POST/PUT/DELETE | Scenario memory query, manual CRUD, hot-reload config, and flush |
 | `/api/v1/bot/*` | GET/POST/PATCH | memoryBot sessions, tasks, SSE event stream, files, and schedules |
+| `/api/v1/billing/*` | GET | Tenant/member Memory Credits summaries, usage trends, storage snapshots, quota status, and CSV/JSON exports |
+| `/api/v1/admin/billing/*` | GET/POST/PUT | ROOT-only dark-ledger cost-margin, rate-card publishing, plans/subscriptions, credit wallet, and rollup reconciliation |
 | `/api/v1/admin/*` | GET/POST/PATCH/DELETE | Multi-tenant control plane (accounts, users, roles, and agents) |
 | `/memory-viewer/` | GET | Built-in static SPA Memory Viewer (same origin & port as HTTP API) |
 

@@ -6,7 +6,7 @@ English | [中文](README_zh.md)
 
 ```mermaid
 flowchart LR
-    START["1. Getting Started & Config<br/>Quickstart · YAML & Env"] --> GUIDE["2. Feature Usage Guides<br/>8 Domain Playbooks · Feature Overview"]
+    START["1. Getting Started & Config<br/>Quickstart · YAML & Env"] --> GUIDE["2. Feature Usage Guides<br/>9 Domain Playbooks · Feature Overview"]
     START --> ARCH["3. Software Architecture<br/>13-Domain Overview · 9 Design Specs"]
     START --> DEPLOY["4. Deployment & Operations<br/>Local · Compose · ARM64 · Ops"]
     DEPLOY --> INTEG["5. External Integrations<br/>Agents · Databases & Backends · APIs"]
@@ -45,7 +45,7 @@ Domain-focused operational guides organized by prerequisites, configuration, end
 
 | Document | Description |
 | --- | --- |
-| [Feature Usage Guides Hub](guides/README.md) · [中文](guides/README_zh.md) | Index across all 8 capability domains: memory lifecycle, retrieval & context governance, skills & agent memory, graphs & scenes, code & knowledge bases, multimodal & M3, multi-tenant RBAC & Team Shared Spaces, and Memory Viewer / memoryBot. |
+| [Feature Usage Guides Hub](guides/README.md) · [中文](guides/README_zh.md) | Index across all 9 capability domains: memory lifecycle, retrieval & context governance, skills & agent memory, graphs & scenes, code & knowledge bases, multimodal & M3, multi-tenant RBAC & Team Shared Spaces, Memory Credits billing & quotas, and Memory Viewer / memoryBot. |
 | [Feature Overview & Reference](features_en.md) · [中文](features.md) | Consolidated single-page feature reference across all capabilities and interactive workbenches. |
 
 ---

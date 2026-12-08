@@ -25,7 +25,8 @@ oGMemory is a multi-tenant long-term memory and context management engine for AI
 | [Knowledge Base & Document Resources](#knowledge-base--document-resources) | External Knowledge Base (`ragflow`) with personal and account-shared KBs, member read/write ACLs, and document upload, replace, download, and search. | [Configuration Reference](OGMEMORY_ENV_en.md) |
 | [Multimodal Memory](#multimodal-memory) | 13 built-in multimodal extraction operators, parallel & `when`-conditional DAG pipelines, and the M3 long-video episodic memory and QA pipeline. | [Architecture & Design](architecture/README.md) |
 | [Memory Sharing & Access Control](#memory-sharing--access-control) | Agent sharing allowlists and full Team Shared Spaces (member management, source contribution, free-text rules, per-item ACLs, and background privacy redaction). | [Architecture & Design](architecture/README.md) |
-| [Interactive Workspaces: Memory Viewer & memoryBot](#interactive-workspaces-memory-viewer--memorybot) | Browser console for tenant administration, knowledge bases, directory trees, monitoring, and tasks, plus the built-in memoryBot assistant (multi-source Q&A, templates, schedules, and multi-instance continuity). | [Deployment & Operations](deployment/deployment_operations_guide_en.md) |
+| [Interactive Workspaces: Memory Viewer & memoryBot](#interactive-workspaces-memory-viewer--memorybot) | Browser console for tenant administration, knowledge bases, directory trees, monitoring and task management, plus the built-in memoryBot assistant (multi-source Q&A, templates, schedules, and multi-instance continuity). | [Deployment & Operations](deployment/deployment_operations_guide_en.md) |
+| [Billing & Quotas (Memory Credits)](#billing--quotas-memory-credits) | Multi-tenant dual-ledger Memory Credits metering, versioned rate cards, hourly storage snapshots, progressive `QuotaGuard` & HMAC webhooks, and ROOT cost-margin analytics. | [Billing Guide (ZH)](guides/billing-credits.md) |
 | [Client Integrations & Ecosystem](#client-integrations--ecosystem) | HTTP REST, Python SDK, MCP, and one-command onboarding for OpenClaw, Claude Code, Codex, OpenCode, DeepSeek Harness, Hermes, QwenPaw, Deep Agents, and ZCode. | [Integrations Overview](integrations/README.md) |
 
 ---
@@ -1187,6 +1188,53 @@ Export `OGMEM_HTTP_BASE_URL` and `OGMEM_BOT_API_KEY` to drive all memoryBot capa
 | Schedules | `schedule create \| list \| show \| update \| pause \| resume \| cancel \| runs` | `POST/GET /schedules`, `GET/PATCH /schedules/{id}`, `GET /schedules/{id}/runs` |
 | Memories & Deliveries | `memory list \| remember \| correct \| forget`, `delivery list` | `GET /memories`, `POST /memory-actions`, `GET /deliveries` |
 | Worker & Backup | `worker -c ...`, `backup export \| verify \| release` | — (local operational commands) |
+
+---
+
+## Billing & Quotas (Memory Credits)
+
+oGMemory ships an opt-in, multi-tenant **Memory Credits** dual-ledger billing and quota engine (see [Billing & Quotas Guide (ZH)](guides/billing-credits.md) for full operational recipes):
+
+- **Dual Ledger & Strict Role Boundary**: Customer-facing usage is metered in fixed-point **Memory Credits (`1 Credit = 1,000 milli_credits`)** across business operations (write, compact, search, read, trace ingest, skill sedimentation) and hourly storage snapshots (memory nodes, vector index, trace storage). All customer endpoints and exports are sanitized so internal model names, token counts, and procurement costs are never exposed. Platform procurement costs are tracked in an internal dark ledger (**`1 USD = 1,000,000 micros`**) visible **strictly to `ROOT`**.
+- **SQL and AGFS Ledgers**: `billing.storage_backend: auto` selects SQL for pure openGauss/PostgreSQL storage and AGFS LocalFS otherwise. Events flush asynchronously, with a local WAL for recovery.
+- **Progressive `QuotaGuard` & HMAC Webhooks**: `shadow` observes quota use. `enforce` applies the configured degradation or rejection policy. The default warning threshold is 80%. Configured webhooks authenticate the raw body with HMAC-SHA256. Memory deletion remains free.
+
+### Quick Configuration
+
+```yaml
+auth:
+  role_control_enabled: true
+
+billing:
+  enabled: true                        # OGMEM_BILLING_ENABLED applies when this field is omitted
+  storage_backend: "auto"              # auto | sql | agfs
+  storage_snapshot_enabled: true       # Hourly memory/vector/trace storage metering
+  quota_enforcement_mode: "shadow"     # shadow (observe only) | enforce (degrade/reject)
+  webhook_url: ""                      # Optional outbound webhook URL for quota alerts
+  webhook_secret: ""                   # Required for webhook delivery
+```
+
+### Memory Viewer Billing
+
+Deployments with the billing view can open `/memory-viewer/#billing` with a registered identity. Members see personal usage and a limited quota status. Administrators see their tenant's billing. ROOT operations are available through the authenticated administration API.
+
+### HTTP API & `ogmem billing` CLI Quick Reference
+
+```bash
+export OGMEM_HTTP_BASE_URL="http://127.0.0.1:8090"
+export OGMEM_MCP_API_KEY="$ADMIN_KEY"
+
+ogmem billing summary --group-by meter            # GET /api/v1/billing/summary
+ogmem billing usage --granularity day             # GET /api/v1/billing/usage
+ogmem billing storage                             # GET /api/v1/billing/storage
+ogmem billing quota                               # GET /api/v1/billing/quota
+ogmem billing export --format csv -o bill.csv     # GET /api/v1/billing/export
+
+# ROOT-only platform commands
+ogmem billing --api-key "$ROOT_KEY" cost-margin --group-by model   # GET /api/v1/admin/billing/cost-margin
+ogmem billing --api-key "$ROOT_KEY" rate-cards --active-only       # GET /api/v1/admin/billing/rate-cards
+ogmem billing --api-key "$ROOT_KEY" reconcile --account acme       # POST /api/v1/admin/billing/reconcile
+```
 
 ---
 
