@@ -174,9 +174,24 @@ def usage_scope(account_id: str, owner_space: str = ""):
         _active_usage_scope.reset(token)
 
 
+@contextmanager
 def request_usage_scope(ctx):
+    from core.tenant_scope import DBTenantScope, tenant_scope
     owner_space = ctx.agent_space_name() if ctx.agent_id else ctx.user_space_name()
-    return usage_scope(ctx.account_id, owner_space)
+    with tenant_scope(DBTenantScope.from_context(ctx)), usage_scope(ctx.account_id, owner_space):
+        yield
+
+
+def current_usage_account():
+    from core.tenant_scope import current_tenant_scope
+    scope = current_tenant_scope()
+    return scope.account_id if scope is not None else (_active_usage_scope.get() or ("", ""))[0]
+
+
+def embedding_input_accounts():
+    """Return the tenant of each input in the active embedding batch."""
+    inputs = _embedding_inputs.get()
+    return None if inputs is None else [scope[0] for scope, _ in inputs]
 
 
 def _copy_tool_stats(stats: dict) -> dict:

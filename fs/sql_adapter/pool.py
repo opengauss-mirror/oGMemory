@@ -138,6 +138,77 @@ def pooled_sql_transaction(borrow, release, discard, *, write=True):
             yield connection
 
 
+def grant_schema_access(conn, roles):
+    """Grant initialized tables and sequences to the configured runtime roles."""
+    if not roles:
+        return
+    from psycopg2 import sql
+    with conn.cursor() as cur:
+        cur.execute("SELECT current_schema()")
+        schema, = cur.fetchone()
+        namespace = sql.Identifier(schema)
+        identities = sql.SQL(", ").join(sql.Identifier(role) for role in roles)
+        for statement in (
+            "GRANT USAGE ON SCHEMA {} TO {}",
+            "ALTER DEFAULT PRIVILEGES IN SCHEMA {} GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO {}",
+            "ALTER DEFAULT PRIVILEGES IN SCHEMA {} GRANT USAGE, SELECT ON SEQUENCES TO {}",
+        ):
+            cur.execute(sql.SQL(statement).format(namespace, identities))
+        for kinds, statement in (
+            (["r", "p", "v", "m", "f"], "GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE {} TO {}"),
+            (["S"], "GRANT USAGE, SELECT ON SEQUENCE {} TO {}"),
+        ):
+            cur.execute(
+                "SELECT c.relname FROM pg_catalog.pg_class c "
+                "JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace "
+                "WHERE n.nspname=%s AND c.relkind::text=ANY(%s) "
+                "AND c.relowner=(SELECT oid FROM pg_catalog.pg_roles WHERE rolname=current_user) "
+                "ORDER BY c.relname",
+                (schema, kinds),
+            )
+            relations = [sql.Identifier(schema, name) for (name,) in cur.fetchall()]
+            if relations:
+                cur.execute(sql.SQL(statement).format(sql.SQL(", ").join(relations), identities))
+    conn.commit()
+
+
+def validate_runtime_role(conn, dialect="postgresql", *, deadline=None):
+    """Return the ordinary runtime identity after checking its RLS privileges."""
+    with conn.cursor() as cur:
+        def query(statement):
+            if deadline is not None:
+                remaining_seconds(deadline)
+            cur.execute(statement)
+            if deadline is not None:
+                wait_for_postgres(conn, deadline)
+
+        query(
+            "SELECT attname FROM pg_catalog.pg_attribute "
+            "WHERE attrelid='pg_catalog.pg_roles'::regclass AND attnum>0 "
+            "AND NOT attisdropped AND attname IN ('rolsuper','rolbypassrls','rolsystemadmin')"
+        )
+        attributes = {row[0] for row in cur.fetchall()}
+        columns = [name for name in ("rolsuper", "rolbypassrls", "rolsystemadmin") if name in attributes]
+        query("SELECT rolname" + "".join(", " + name for name in columns)
+              + " FROM pg_catalog.pg_roles WHERE rolname=current_user")
+        row = cur.fetchone()
+        if not row or any(row[1:]):
+            raise RuntimeError("Database isolation requires an ordinary runtime role")
+        role = row[0]
+        query(
+            "SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_class c "
+            "JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace "
+            "WHERE c.relowner=(SELECT oid FROM pg_catalog.pg_roles WHERE rolname=current_user) "
+            "AND c.relkind IN ('r','p') AND n.nspname NOT IN ('pg_catalog','information_schema') "
+            "AND n.nspname NOT LIKE 'pg_toast%')"
+        )
+        if cur.fetchone()[0]:
+            raise RuntimeError("Database isolation requires runtime and schema owner roles to differ")
+    if deadline is None:
+        conn.rollback()
+    return role
+
+
 def sql_connection_identity(dsn, dialect=None):
     """Conservative identity for sharing an authenticated SQL session.
 
@@ -370,7 +441,8 @@ class SharedConnectionPool:
         pool_size: int = 10,
         connect_timeout_seconds: int = 10,
         dialect: str | SQLDialect = "postgresql",
-        *, deadline=None,
+        *, deadline=None, schema_connection_string=None, enforce_db_isolation=False,
+        schema_grant_roles=(),
     ):
         if connect_timeout_seconds < 1:
             raise ValueError("connect_timeout_seconds must be positive")
@@ -389,6 +461,9 @@ class SharedConnectionPool:
         )
         self._driver = self._dialect.driver
         self._connect_timeout_seconds = connect_timeout_seconds
+        self._schema_connection_string = schema_connection_string
+        self._schema_grant_roles = tuple(schema_grant_roles)
+        self.enforce_db_isolation = enforce_db_isolation
         self._pool_size = pool_size
         self._pool: list = []
         self._lock = threading.Lock()
@@ -463,7 +538,14 @@ class SharedConnectionPool:
             # connections are discarded and replaced.
 
         try:
-            return self._open_new_connection()
+            conn = self._open_new_connection()
+            try:
+                if self.enforce_db_isolation:
+                    validate_runtime_role(conn, self.dialect)
+                return conn
+            except Exception:
+                conn.close()
+                raise
         except Exception:
             # Connection creation failed — release the slot
             self._semaphore.release()
@@ -490,6 +572,30 @@ class SharedConnectionPool:
             self._semaphore.release()
 
     @contextmanager
+    def schema_connection(self):
+        """Borrow the deployment owner's connection for schema initialization."""
+        from core.errors import before_persistent_write
+        if self._schema_connection_string:
+            with before_persistent_write():
+                conn = psycopg2.connect(self._schema_connection_string,
+                                        connect_timeout=self._connect_timeout_seconds)
+            try:
+                yield conn
+                grant_schema_access(conn, self._schema_grant_roles)
+            finally:
+                conn.close()
+        else:
+            with before_persistent_write():
+                conn = self.get_connection()
+            try:
+                yield conn
+            except Exception:
+                conn.rollback()
+                raise
+            finally:
+                self.return_connection(conn)
+
+    @contextmanager
     def deadline_connection(self, deadline):
         """Use a bounded, nonblocking session within the shared connection limit."""
         if not self._semaphore.acquire(timeout=remaining_seconds(deadline)):
@@ -503,6 +609,8 @@ class SharedConnectionPool:
                     idle.close()
             if self._driver.name == "psycopg2":
                 with _deadline_connection(self._connection_string, deadline) as conn:
+                    if self.enforce_db_isolation:
+                        validate_runtime_role(conn, self.dialect, deadline=deadline)
                     yield conn
             else:
                 with self._driver.deadline_connection(self._connection_string, deadline) as conn:
@@ -517,6 +625,41 @@ class SharedConnectionPool:
                 conn = self._pool.pop()
                 if not self._driver.is_closed(conn):
                     conn.close()
+
+
+class _DialectAwareMethod:
+    """Support both static class calls and instance calls carrying ``self.sql_dialect``."""
+
+    def __init__(self, func):
+        self._func = func
+
+    def __get__(self, obj, objtype=None):
+        if obj is None:
+            return self._func
+
+        def _bound(*args, **kwargs):
+            if "dialect" not in kwargs:
+                dialect = getattr(obj, "_dialect", None)
+                if not isinstance(dialect, SQLDialect) and not (isinstance(dialect, str) and dialect != "auto"):
+                    dialect = getattr(obj, "_sql_dialect", None)
+                if isinstance(dialect, SQLDialect) or (isinstance(dialect, str) and dialect != "auto"):
+                    kwargs["dialect"] = dialect
+            return self._func(*args, **kwargs)
+
+        return _bound
+
+
+def _resolve_active_dialect(dialect, guard):
+    if dialect is not None:
+        return resolve_sql_dialect(dialect)
+    if guard is not None:
+        guard_dialect = getattr(guard, "sql_dialect", None)
+        return (
+            guard_dialect
+            if isinstance(guard_dialect, SQLDialect)
+            else resolve_sql_dialect(guard.dialect)
+        )
+    return None
 
 
 class PoolAdapterMixin:
@@ -601,6 +744,24 @@ class PoolAdapterMixin:
     def _connection_transaction(self, *, write=True):
         return pooled_sql_transaction(self._get_connection, self._return_connection,
                                       self._discard_connection, write=write)
+
+    @contextmanager
+    def _schema_connection(self):
+        from core.errors import before_persistent_write
+        pool = getattr(self, "_shared_pool", None)
+        if pool is not None and callable(getattr(type(pool), "schema_connection", None)):
+            with pool.schema_connection() as conn:
+                yield conn
+        else:
+            with before_persistent_write():
+                conn = self._get_connection()
+            try:
+                yield conn
+            except Exception:
+                conn.rollback()
+                raise
+            finally:
+                self._return_connection(conn)
 
     # ------------------------------------------------------------------
     # Standalone (no shared pool) connection management
@@ -720,8 +881,10 @@ class PoolAdapterMixin:
     def sql_driver(self) -> SQLDriver:
         return self.sql_dialect.driver
 
-    @staticmethod
-    def bind_context(ctx, *, session_id=None):
+    @_DialectAwareMethod
+    def bind_context(conn_or_ctx, ctx=None, *, session_id=None, dialect=None):
+        conn = conn_or_ctx if ctx is not None else None
+        ctx = ctx if ctx is not None else conn_or_ctx
         from fs.sql_adapter.session_mutation import active_session_guard
         guard = active_session_guard()
         if guard is not None:
@@ -729,9 +892,56 @@ class PoolAdapterMixin:
             if session_id is not None and session_id != guard.ctx.session_id:
                 guard.poison("SQL archive operation changed its mutation session")
                 guard.check_active()
+        if conn is not None:
+            from core.tenant_scope import DBTenantScope, current_tenant_scope
+            scope = current_tenant_scope()
+            if scope is None:
+                scope = DBTenantScope.from_context(ctx)
+            elif scope.account_id != ctx.account_id:
+                raise PermissionError("Database scope account differs from request context")
+            active_dialect = _resolve_active_dialect(dialect, guard)
+            if active_dialect is not None and not active_dialect.capabilities.supports_rls:
+                return
+            PoolAdapterMixin.bind_scope(conn, scope)
 
-    @staticmethod
-    def bind_tenant(conn, account_id: str, *, dialect: str | SQLDialect | None = None) -> None:
+    @_DialectAwareMethod
+    def bind_scope(conn, scope, *, wait_for_fence=True, dialect=None):
+        from core.operation_deadline import check_deadline
+        from core.tenant_scope import current_tenant_scope
+        current = current_tenant_scope()
+        if current is not None:
+            if current.account_id != scope.account_id:
+                raise PermissionError("Database transaction scope changed account")
+            if current.scope_mode == "strict":
+                scope = current
+        from fs.sql_adapter.session_mutation import active_session_guard
+        guard = active_session_guard()
+        if guard is not None:
+            if scope.account_id != guard.ctx.account_id:
+                guard.poison("mutation tenant does not match its owning session")
+            guard.check_active()
+        active_dialect = _resolve_active_dialect(dialect, guard)
+        if active_dialect is not None and not active_dialect.capabilities.supports_rls:
+            return
+        if _is_mysql_style_connection(conn):
+            return
+        with conn.cursor() as cur:
+            for name, value in scope.settings():
+                check_deadline()
+                cur.execute(f"SET LOCAL {name} = %s", (value,))
+            if scope.worker_mode != "tenant_purge":
+                from fs.sql_adapter.tenant_fence import lock_active_account
+
+                lock_active_account(conn, cur, scope.account_id, wait=wait_for_fence)
+
+    @_DialectAwareMethod
+    def bind_tenant(
+        conn,
+        account_id: str,
+        *,
+        dialect: str | SQLDialect | None = None,
+        wait_for_fence: bool = True,
+    ) -> None:
         """Bind tenant identity to the current transaction for RLS-capable dialects.
 
         Must be called at the start of every transaction that touches
@@ -740,22 +950,31 @@ class PoolAdapterMixin:
         session guard still validates tenant ownership while queries enforce
         explicit ``account_id`` predicates.
         """
+        from core.tenant_scope import DBTenantScope, current_tenant_scope
+        from fs.sql_adapter.postgresql_dialect import PostgreSQLDialect
         from fs.sql_adapter.session_mutation import active_session_guard
+
         guard = active_session_guard()
         if guard is not None:
             if account_id != guard.ctx.account_id:
                 guard.poison("mutation tenant does not match its owning session")
             guard.check_active()
-        if dialect is not None:
-            resolve_sql_dialect(dialect).bind_tenant(conn, account_id)
-            return
-        if guard is not None:
-            guard_dialect = getattr(guard, "sql_dialect", None)
-            (guard_dialect if isinstance(guard_dialect, SQLDialect) else resolve_sql_dialect(guard.dialect)).bind_tenant(
-                conn, account_id
+        scope = current_tenant_scope()
+        if scope is None:
+            scope = (
+                DBTenantScope.from_context(guard.ctx)
+                if guard is not None
+                else DBTenantScope(account_id, scope_mode="system_worker")
             )
-            return
+        if scope.account_id != account_id:
+            raise PermissionError("Database scope account differs from requested account")
+        active_dialect = _resolve_active_dialect(dialect, guard)
+        if active_dialect is not None:
+            if not active_dialect.capabilities.supports_rls:
+                return
+            if type(active_dialect).bind_tenant is not PostgreSQLDialect.bind_tenant:
+                active_dialect.bind_tenant(conn, account_id)
+                return
         if _is_mysql_style_connection(conn):
             return
-        with conn.cursor() as cur:
-            cur.execute("SET LOCAL app.account_id = %s", (account_id,))
+        PoolAdapterMixin.bind_scope(conn, scope, wait_for_fence=wait_for_fence)

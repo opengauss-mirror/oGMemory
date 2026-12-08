@@ -21,6 +21,7 @@ from core.errors import (
 from core.models import ContextNode, OutboxEvent, RelationEdge, RequestContext
 from core.operation_deadline import operation_deadline
 from core.resource_identity import RootBindingError, compute_workspace_root_id
+from core.tenant_scope import account_fence_key
 from fs.sql_adapter.sql_context_fs import _resource_mutation_lock_key, parse_uri
 
 # ---------------------------------------------------------------------------
@@ -185,7 +186,7 @@ def test_tool_output_mutation_lock_times_out_without_unlocking_unowned_lock(
 ):
     fs, conn, cursor = mock_sql_fs
     uri = "ctx://acme/agents/main/memories/tool_outputs"
-    cursor.fetchone.return_value = (False,)
+    cursor.fetchone.side_effect = [(True,), (False,)]
     slots = MagicMock()
     slots.acquire.return_value = True
 
@@ -205,9 +206,11 @@ def test_tool_output_mutation_lock_times_out_without_unlocking_unowned_lock(
             with fs.tool_output_mutation_lock(uri, _ctx()):
                 raise AssertionError("lock body must not run")
 
-    assert cursor.execute.call_count == 2  # tenant binding + try-lock
-    assert _sql_calls(cursor)[-1] == "SELECT pg_try_advisory_lock(%s)"
-    assert not any("pg_advisory_unlock" in statement for statement in _sql_calls(cursor))
+    statements = _sql_calls(cursor)
+    assert statements.index("SELECT pg_try_advisory_lock_shared(%s)") < statements.index(
+        "SELECT pg_try_advisory_lock(%s)"
+    )
+    assert not any("pg_advisory_unlock" in statement for statement in statements)
     conn.close.assert_called_once()
     slots.release.assert_called_once()
     sql_context_fs.psycopg2.connect.assert_called_once_with(
@@ -323,7 +326,8 @@ class TestSQLContextFSWriteNode:
         # Verify INSERT was executed (cursor.execute called)
         assert cursor.execute.called
         sql_calls = _sql_calls(cursor)
-        assert not any("pg_advisory_xact_lock" in sql for sql in sql_calls)
+        assert "SELECT pg_advisory_xact_lock_shared(%s)" in sql_calls
+        assert "SELECT pg_advisory_xact_lock(%s)" not in sql_calls
         assert not any(sql.startswith("SELECT 1 FROM outbox_events") for sql in sql_calls)
 
     def test_write_access_denied(self, mock_sql_fs):
@@ -850,7 +854,8 @@ class TestSQLContextFSDurableDelete:
 
         assert deleted == 2
         sql_calls = _sql_calls(cursor)
-        advisory_indexes = [i for i, sql in enumerate(sql_calls) if "pg_advisory_xact_lock" in sql]
+        fence_index = sql_calls.index("SELECT pg_advisory_xact_lock_shared(%s)")
+        advisory_indexes = [i for i, sql in enumerate(sql_calls) if sql == "SELECT pg_advisory_xact_lock(%s)"]
         row_lock_index = next(i for i, sql in enumerate(sql_calls) if "FOR UPDATE" in sql)
         delete_index = next(
             i for i, sql in enumerate(sql_calls) if sql.startswith("DELETE FROM context_nodes")
@@ -864,7 +869,8 @@ class TestSQLContextFSDurableDelete:
         assert [cursor.execute.call_args_list[index].args[1] for index in advisory_indexes] == [
             (_resource_mutation_lock_key("acme", uri),) for uri in sorted(uris)
         ]
-        assert max(advisory_indexes) < row_lock_index < delete_index < cancel_index
+        assert cursor.execute.call_args_list[fence_index].args[1] == (account_fence_key("acme"),)
+        assert fence_index < min(advisory_indexes) <= max(advisory_indexes) < row_lock_index < delete_index < cancel_index
         assert cancel_index < min(insert_indexes)
         assert len(insert_indexes) == 2
         assert sum("SELECT pg_notify" in sql for sql in sql_calls) == 2
