@@ -6,8 +6,6 @@ import json
 from datetime import UTC, datetime
 from types import SimpleNamespace
 
-import pytest
-
 from core.models import RequestContext
 from fs.sql_adapter import sql_trace_store as trace_module
 from fs.sql_adapter.mysql_dialect import MySQLDialect
@@ -177,23 +175,3 @@ def test_mysql_trace_claim_checkpoint_renew_assess_reject_terminal_and_slice9_gu
     alters = [s for s, _ in mig_cur.executed if s.startswith("ALTER TABLE ")]
     assert any("ALTER TABLE trace_events MODIFY COLUMN owner_space VARCHAR(191)" in s for s in alters)
     assert any("ALTER TABLE trace_sessions MODIFY COLUMN owner_space VARCHAR(191)" in s for s in alters)
-
-    # All 13 unadapted Slice 9 skill methods MUST fail fast on MySQL instead of running PG-only SQL!
-    guarded_calls = [
-        lambda: store.claim_skill_evidence(account_id="a", agent_id="ag", capability_key="k", worker_id="w", min_evidence_turns=1, min_distinct_sessions=1, max_evidence_turns=2, lease_seconds=60),
-        lambda: store.retry_skill_evidence(account_id="a", uris=[uri], worker_id="w", max_attempts=3, backoff_base_seconds=5, backoff_cap_seconds=60, error="e"),
-        lambda: store.release_cancelled_skill_evidence(account_id="a", uris=[uri], worker_id="w"),
-        lambda: store.retry_skill_candidate(account_id="a", uri=uri, worker_id="w", attempts=1, max_attempts=3, backoff_base_seconds=5, backoff_cap_seconds=60, error="e"),
-        lambda: store.reset_stale_skill_publication(account_id="a", uris=[uri], worker_id="w", requeue_candidate=False, error="e", max_attempts=3, backoff_base_seconds=5, backoff_cap_seconds=60),
-        lambda: store.release_cancelled_skill_candidate(account_id="a", uri=uri, worker_id="w"),
-        lambda: store.list_ready_skill_capabilities(account_id="a", min_evidence_turns=1, min_distinct_sessions=1, limit=10),
-        lambda: store.count_skill_distinct_sessions(account_id="a", skill_uri="ctx://a/s", evidence_uris=[uri], worker_id="w"),
-        lambda: store.count_skill_example_distinct_sessions(account_id="a", skill_uri="ctx://a/s", examples=[{"example_id": "e1"}], worker_id="w"),
-        lambda: store.stage_skill_publication(account_id="a", uris=[uri], worker_id="w", publication={}),
-        lambda: store.release_unstaged_skill_evidence(account_id="a", uris=[uri], worker_id="w"),
-        lambda: store.list_skill_candidates(account_id="a", agent_id="ag"),
-        lambda: store.list_pending_skill_accounts(account_ids=["a"]),
-    ]
-    for fn in guarded_calls:
-        with pytest.raises(ValueError, match="PostgreSQL/openGauss"):
-            fn()

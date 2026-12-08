@@ -170,13 +170,6 @@ class SQLTraceEventStore(PoolAdapterMixin):
             return self.sql_driver.adapt_json(value)
         return _json_value(value)
 
-    def _require_psycopg2_skill_method(self, method: str) -> None:
-        if self.sql_dialect.name == "mysql":
-            raise ValueError(
-                f"SQLTraceEventStore.{method} requires PostgreSQL/openGauss until skill "
-                "sedimentation MySQL adaptation lands"
-            )
-
     def _lock_mysql_candidates_by_evidence(
         self, cur, *, account_id: str, uris: list[str], worker_id: str
     ) -> list[str]:
@@ -972,7 +965,6 @@ class SQLTraceEventStore(PoolAdapterMixin):
         before taking additional turns, preserving evidence diversity under
         the configured bound. Expired compilation leases are reclaimable.
         """
-        self._require_psycopg2_skill_method("claim_skill_evidence")
         if not worker_id or len(worker_id) > 128:
             raise ValueError("valid worker_id is required")
         if not capability_key:
@@ -986,6 +978,127 @@ class SQLTraceEventStore(PoolAdapterMixin):
 
         lock_digest = hashlib.sha256("\0".join((account_id, agent_id)).encode()).digest()
         lock_key = int.from_bytes(lock_digest[:8], "big", signed=True)
+        d = self.sql_dialect
+        if d.name == "mysql":
+            has_staged_plain = d.json_has_key("assessment", "staged_publication")
+            has_staged_c = d.json_has_key("c.assessment", "staged_publication")
+            has_source_c = d.json_has_key("c.assessment", "source_events")
+            elig_expr = d.json_extract_text("c.assessment", "eligibility_state")
+            pending_support = d.bool_or_sql(f"COALESCE({elig_expr}, 'eligible') = 'pending_support'")
+            claiming = False
+            rows = []
+            with self._borrowed_connection() as conn, sql_transaction_outcome(conn, commit_if=lambda: claiming):
+                self._bind_tenant(conn, account_id)
+                with conn.cursor() as cur:
+                    if not d.try_xact_lock(cur, lock_key):
+                        return []
+                    cur.execute("SELECT NOW(6)")
+                    tx_now = (cur.fetchone() or (datetime.now(UTC).replace(tzinfo=None),))[0]
+                    cur.execute(
+                        f"SELECT capability_key FROM skill_candidates "
+                        f"WHERE account_id = %s AND agent_id = %s AND capability_key IS NOT NULL "
+                        f"  AND state IN ('assessed', 'processing') AND {has_staged_plain} "
+                        f"ORDER BY updated_at, capability_key LIMIT 1",
+                        (account_id, agent_id),
+                    )
+                    staged_row = cur.fetchone()
+                    if staged_row is not None and str(staged_row[0]) != capability_key:
+                        return []
+                    cur.execute(
+                        "SELECT EXISTS (SELECT 1 FROM skill_candidates "
+                        "WHERE account_id = %s AND agent_id = %s AND capability_key IS NOT NULL "
+                        "  AND state = 'processing' AND lease_until > %s)",
+                        (account_id, agent_id, tx_now),
+                    )
+                    if bool((cur.fetchone() or (False,))[0]):
+                        return []
+                    eligible = (
+                        "c.account_id = %s AND c.agent_id = %s AND c.capability_key = %s "
+                        "AND c.next_attempt_at <= %s "
+                        "AND (c.state = 'assessed' OR (c.state = 'processing' AND c.lease_until <= %s))"
+                    )
+                    cur.execute(
+                        f"SELECT COUNT(*), COUNT(DISTINCT e.session_id), {pending_support} "
+                        f"FROM skill_candidates c JOIN skill_candidate_evidence e "
+                        f"  ON e.account_id = c.account_id AND e.candidate_id = c.candidate_id "
+                        f"WHERE {eligible}",
+                        (account_id, agent_id, capability_key, tx_now, tx_now),
+                    )
+                    count, session_count, has_pending_support = cur.fetchone() or (0, 0, False)
+                    required_evidence = max(
+                        min_evidence_turns, 2 if has_pending_support else min_evidence_turns
+                    )
+                    if int(count) < required_evidence or int(session_count) < min_distinct_sessions:
+                        cur.execute(
+                            f"SELECT EXISTS (SELECT 1 FROM skill_candidates "
+                            f"WHERE account_id = %s AND agent_id = %s AND capability_key = %s "
+                            f"  AND state = 'processing' AND lease_until <= %s AND {has_staged_plain})",
+                            (account_id, agent_id, capability_key, tx_now),
+                        )
+                        if not bool((cur.fetchone() or (False,))[0]):
+                            return []
+                    cur.execute(
+                        f"WITH ranked AS ("
+                        f"  SELECT c.candidate_id, e.evidence_uri, e.session_id, t.ended_at, "
+                        f"         {has_staged_c} AS is_staged, "
+                        f"         ROW_NUMBER() OVER (PARTITION BY e.session_id ORDER BY t.ended_at, e.evidence_uri) AS session_rank "
+                        f"  FROM skill_candidates c "
+                        f"  JOIN skill_candidate_evidence e ON e.account_id = c.account_id AND e.candidate_id = c.candidate_id "
+                        f"  JOIN trace_sessions t ON t.account_id = e.account_id AND t.uri = e.evidence_uri "
+                        f"  WHERE {eligible}"
+                        f") SELECT candidate_id FROM ranked "
+                        f"ORDER BY is_staged DESC, CASE WHEN session_rank = 1 THEN 0 ELSE 1 END, ended_at, evidence_uri LIMIT %s",
+                        (account_id, agent_id, capability_key, tx_now, tx_now, max_evidence_turns),
+                    )
+                    candidate_ids = list(dict.fromkeys(row[0] for row in cur.fetchall()))
+                    if candidate_ids:
+                        in_sql, in_params = d.in_clause("candidate_id", candidate_ids)
+                        cur.execute(
+                            f"SELECT candidate_id FROM skill_candidates "
+                            f"WHERE account_id = %s AND {in_sql} AND agent_id = %s AND capability_key = %s "
+                            f"  AND next_attempt_at <= %s "
+                            f"  AND (state = 'assessed' OR (state = 'processing' AND lease_until <= %s)) "
+                            f"FOR UPDATE",
+                            (account_id, *in_params, agent_id, capability_key, tx_now, tx_now),
+                        )
+                        locked_ids = [r[0] for r in cur.fetchall()]
+                        if len(locked_ids) == len(candidate_ids):
+                            claiming = True
+                            l_sql, l_params = d.in_clause("candidate_id", locked_ids)
+                            cur.execute(
+                                f"UPDATE skill_candidates SET state = 'processing', "
+                                f"compile_attempts = compile_attempts + 1, lease_owner = %s, "
+                                f"lease_until = {d.interval_seconds_ahead()}, "
+                                f"error = NULL, updated_at = NOW(6) WHERE account_id = %s AND {l_sql}",
+                                (worker_id, lease_seconds, account_id, *l_params),
+                            )
+                            c_sql, c_params = d.in_clause("c.candidate_id", locked_ids)
+                            cur.execute(
+                                f"SELECT t.uri, e.session_id, "
+                                f"       CASE WHEN {has_source_c} THEN NULL ELSE t.content END AS legacy_content, "
+                                f"       c.assessment, c.compile_attempts "
+                                f"FROM skill_candidates c "
+                                f"JOIN skill_candidate_evidence e ON e.account_id = c.account_id AND e.candidate_id = c.candidate_id "
+                                f"JOIN trace_sessions t ON t.account_id = e.account_id AND t.uri = e.evidence_uri "
+                                f"WHERE c.account_id = %s AND {c_sql} ORDER BY t.ended_at, e.evidence_uri",
+                                (account_id, *c_params),
+                            )
+                            rows = cur.fetchall()
+            out = []
+            for row in rows:
+                assessment = a if isinstance(a := decode_json_value(row[3], {}), dict) else {}
+                legacy = lc if isinstance(lc := decode_json_value(row[2], []), list) else []
+                out.append(
+                    {
+                        "uri": row[0],
+                        "session_id": row[1],
+                        "content": assessment.get("source_events", []) if "source_events" in assessment else legacy,
+                        "assessment": assessment,
+                        "staged_publication": assessment.get("staged_publication"),
+                        "skill_compile_attempts": int(row[4]),
+                    }
+                )
+            return out
         claiming = False
         with self._borrowed_connection() as conn, sql_transaction_outcome(conn, commit_if=lambda: claiming):
             self.bind_tenant(conn, account_id)
@@ -1168,11 +1281,50 @@ class SQLTraceEventStore(PoolAdapterMixin):
         error: str,
     ) -> str:
         """Release an owned batch with separately bounded staged-write recovery."""
-        self._require_psycopg2_skill_method("retry_skill_evidence")
         if not uris:
             return "assessed"
         if min(max_attempts, backoff_base_seconds, backoff_cap_seconds) < 1:
             raise ValueError("retry limits must be positive")
+        d = self.sql_dialect
+        if d.name == "mysql":
+            with self._connection_transaction() as conn:
+                self._bind_tenant(conn, account_id)
+                with conn.cursor() as cur:
+                    in_sql, in_params = d.in_clause("e.evidence_uri", uris)
+                    cur.execute(
+                        f"SELECT c.candidate_id, c.compile_attempts, c.assessment "
+                        f"FROM skill_candidates AS c "
+                        f"JOIN skill_candidate_evidence e ON e.account_id = c.account_id AND e.candidate_id = c.candidate_id "
+                        f"WHERE c.account_id = %s AND {in_sql} AND c.state = 'processing' "
+                        f"  AND c.lease_owner = %s AND c.lease_until > NOW(6) FOR UPDATE OF c",
+                        (account_id, *in_params, worker_id),
+                    )
+                    by_id = {row[0]: (int(row[1]), decode_json_value(row[2], {})) for row in cur.fetchall()}
+                    compile_attempts = max((v[0] for v in by_id.values()), default=0)
+                    assessments = [v[1] if isinstance(v[1], dict) else {} for v in by_id.values()]
+                    prev_rec = max(
+                        (int(a["staged_recovery_attempts"]) for a in assessments if a.get("staged_recovery_attempts") is not None),
+                        default=0,
+                    )
+                    staged = any("staged_publication" in a for a in assessments)
+                    recovery_attempts = prev_rec + 1
+                    effective_attempts = recovery_attempts if staged else compile_attempts
+                    terminal = effective_attempts >= max_attempts
+                    state = "held" if terminal else ("processing" if staged else "assessed")
+                    delay = min(backoff_cap_seconds, backoff_base_seconds * (2 ** max(0, effective_attempts - 1)))
+                    if by_id:
+                        cid_sql, cid_params = d.in_clause("candidate_id", list(by_id))
+                        ahead = d.interval_seconds_ahead()
+                        set_rec = d.json_set_path("assessment", "staged_recovery_attempts")
+                        cur.execute(
+                            f"UPDATE skill_candidates SET state = %s, "
+                            f"assessment = CASE WHEN %s THEN {set_rec} ELSE assessment END, "
+                            f"next_attempt_at = {ahead}, lease_owner = NULL, "
+                            f"lease_until = CASE WHEN %s AND %s <> 'held' THEN {ahead} ELSE NULL END, "
+                            f"error = %s, updated_at = NOW(6) WHERE account_id = %s AND {cid_sql}",
+                            (state, staged, json.dumps(recovery_attempts), delay, staged, state, delay, error[:2000], account_id, *cid_params),
+                        )
+            return state
         with self._connection_transaction() as conn:
             self.bind_tenant(conn, account_id)
             with conn.cursor() as cur:
@@ -1258,9 +1410,26 @@ class SQLTraceEventStore(PoolAdapterMixin):
         worker_id: str,
     ) -> int:
         """Release a cancelled compile claim without consuming a retry attempt."""
-        self._require_psycopg2_skill_method("release_cancelled_skill_evidence")
         if not uris:
             return 0
+        d = self.sql_dialect
+        if d.name == "mysql":
+            with self._connection_transaction() as conn:
+                self._bind_tenant(conn, account_id)
+                with conn.cursor() as cur:
+                    matched_ids = self._lock_mysql_candidates_by_evidence(
+                        cur, account_id=account_id, uris=uris, worker_id=worker_id
+                    )
+                    if matched_ids:
+                        cid_sql, cid_params = d.in_clause("candidate_id", matched_ids)
+                        cur.execute(
+                            f"UPDATE skill_candidates SET state = 'assessed', "
+                            f"compile_attempts = GREATEST(compile_attempts - 1, 0), "
+                            f"next_attempt_at = NOW(6), lease_owner = NULL, lease_until = NULL, "
+                            f"error = NULL, updated_at = NOW(6) WHERE account_id = %s AND {cid_sql}",
+                            (account_id, *cid_params),
+                        )
+            return len(matched_ids)
         with self._connection_transaction() as conn:
             self.bind_tenant(conn, account_id)
             with conn.cursor() as cur:
@@ -1298,9 +1467,40 @@ class SQLTraceEventStore(PoolAdapterMixin):
         error: str,
     ) -> str:
         """Release a candidate with separately bounded staged-write recovery."""
-        self._require_psycopg2_skill_method("retry_skill_candidate")
         if min(max_attempts, backoff_base_seconds, backoff_cap_seconds) < 1:
             raise ValueError("retry limits must be positive")
+        d = self.sql_dialect
+        if d.name == "mysql":
+            with self._connection_transaction() as conn:
+                self._bind_tenant(conn, account_id)
+                with conn.cursor() as cur:
+                    cur.execute(
+                        "SELECT c.candidate_id, c.assessment FROM skill_candidates AS c "
+                        "JOIN skill_candidate_evidence e ON e.account_id = c.account_id AND e.candidate_id = c.candidate_id "
+                        "WHERE c.account_id = %s AND e.evidence_uri = %s AND c.state = 'processing' "
+                        "  AND c.lease_owner = %s AND c.lease_until > NOW(6) FOR UPDATE OF c",
+                        (account_id, uri, worker_id),
+                    )
+                    row = cur.fetchone()
+                    assess = a if row is not None and isinstance(a := decode_json_value(row[1], {}), dict) else {}
+                    recovery_attempts = int(assess.get("staged_recovery_attempts") or 0) + 1
+                    staged = "staged_publication" in assess
+                    effective_attempts = recovery_attempts if staged else attempts
+                    terminal = effective_attempts >= max_attempts
+                    state = "held" if terminal else ("processing" if staged else "pending")
+                    delay = min(backoff_cap_seconds, backoff_base_seconds * (2 ** max(0, effective_attempts - 1)))
+                    if row is not None:
+                        ahead = d.interval_seconds_ahead()
+                        set_rec = d.json_set_path("assessment", "staged_recovery_attempts")
+                        cur.execute(
+                            f"UPDATE skill_candidates SET state = %s, "
+                            f"assessment = CASE WHEN %s THEN {set_rec} ELSE assessment END, "
+                            f"next_attempt_at = {ahead}, lease_owner = NULL, "
+                            f"lease_until = CASE WHEN %s AND %s <> 'held' THEN {ahead} ELSE NULL END, "
+                            f"error = %s, updated_at = NOW(6) WHERE account_id = %s AND candidate_id = %s",
+                            (state, staged, json.dumps(recovery_attempts), delay, staged, state, delay, error[:2000], account_id, row[0]),
+                        )
+            return state
         with self._connection_transaction() as conn:
             self.bind_tenant(conn, account_id)
             with conn.cursor() as cur:
@@ -1384,11 +1584,41 @@ class SQLTraceEventStore(PoolAdapterMixin):
         backoff_cap_seconds: int,
     ) -> str:
         """Bound stale rebases and discard only the obsolete staged payload."""
-        self._require_psycopg2_skill_method("reset_stale_skill_publication")
         if not uris:
             return "lost"
         if min(max_attempts, backoff_base_seconds, backoff_cap_seconds) < 1:
             raise ValueError("retry limits must be positive")
+        d = self.sql_dialect
+        if d.name == "mysql":
+            with self._connection_transaction() as conn:
+                self._bind_tenant(conn, account_id)
+                with conn.cursor() as cur:
+                    in_sql, in_params = d.in_clause("e.evidence_uri", uris)
+                    cur.execute(
+                        f"SELECT c.candidate_id, c.attempts, c.compile_attempts "
+                        f"FROM skill_candidates AS c "
+                        f"JOIN skill_candidate_evidence e ON e.account_id = c.account_id AND e.candidate_id = c.candidate_id "
+                        f"WHERE c.account_id = %s AND {in_sql} AND c.state = 'processing' "
+                        f"  AND c.lease_owner = %s AND c.lease_until > NOW(6) FOR UPDATE OF c",
+                        (account_id, *in_params, worker_id),
+                    )
+                    by_id = {row[0]: (int(row[1]), int(row[2])) for row in cur.fetchall()}
+                    attempts = max((v[0] if requeue_candidate else v[1] for v in by_id.values()), default=0)
+                    terminal = attempts >= max_attempts
+                    state = "held" if terminal else ("pending" if requeue_candidate else "assessed")
+                    delay = min(backoff_cap_seconds, backoff_base_seconds * (2 ** max(0, attempts - 1)))
+                    if by_id:
+                        cid_sql, cid_params = d.in_clause("candidate_id", list(by_id))
+                        rm_staged = d.json_remove_key("assessment", "staged_publication")
+                        cur.execute(
+                            f"UPDATE skill_candidates SET state = %s, "
+                            f"capability_key = CASE WHEN %s THEN NULL ELSE capability_key END, "
+                            f"assessment = {rm_staged}, next_attempt_at = {d.interval_seconds_ahead()}, "
+                            f"lease_owner = NULL, lease_until = NULL, error = %s, updated_at = NOW(6) "
+                            f"WHERE account_id = %s AND {cid_sql}",
+                            (state, requeue_candidate, delay, error[:2000], account_id, *cid_params),
+                        )
+            return state if len(by_id) == len(uris) else "lost"
         with self._connection_transaction() as conn:
             self.bind_tenant(conn, account_id)
             with conn.cursor() as cur:
@@ -1451,7 +1681,30 @@ class SQLTraceEventStore(PoolAdapterMixin):
         worker_id: str,
     ) -> bool:
         """Release a cancelled assessment claim without consuming a retry attempt."""
-        self._require_psycopg2_skill_method("release_cancelled_skill_candidate")
+        if self.sql_dialect.name == "mysql":
+            with self._connection_transaction() as conn:
+                self._bind_tenant(conn, account_id)
+                with conn.cursor() as cur:
+                    cur.execute(
+                        "SELECT c.candidate_id, c.assessment FROM skill_candidates AS c "
+                        "JOIN skill_candidate_evidence e ON e.account_id = c.account_id AND e.candidate_id = c.candidate_id "
+                        "WHERE c.account_id = %s AND e.evidence_uri = %s AND c.state = 'processing' "
+                        "  AND c.lease_owner = %s AND c.lease_until > NOW(6) FOR UPDATE OF c",
+                        (account_id, uri, worker_id),
+                    )
+                    row = cur.fetchone()
+                    if row is None:
+                        return False
+                    assess = a if isinstance(a := decode_json_value(row[1], {}), dict) else {}
+                    has_staged = "staged_publication" in assess
+                    cur.execute(
+                        "UPDATE skill_candidates SET state = %s, attempts = GREATEST(attempts - 1, 0), "
+                        "next_attempt_at = NOW(6), lease_owner = NULL, "
+                        "lease_until = CASE WHEN %s THEN NOW(6) ELSE NULL END, "
+                        "error = NULL, updated_at = NOW(6) WHERE account_id = %s AND candidate_id = %s",
+                        ("processing" if has_staged else "pending", has_staged, account_id, row[0]),
+                    )
+            return True
         with self._connection_transaction() as conn:
             self.bind_tenant(conn, account_id)
             with conn.cursor() as cur:
@@ -1496,11 +1749,44 @@ class SQLTraceEventStore(PoolAdapterMixin):
         This read path is the durable recovery source when a process exits
         after assessment but before compilation is claimed.
         """
-        self._require_psycopg2_skill_method("list_ready_skill_capabilities")
         if min_evidence_turns < 1 or min_distinct_sessions < 1:
             raise ValueError("evidence thresholds must be positive")
         if limit < 1 or limit > 1000:
             raise ValueError("limit must be between 1 and 1000")
+        d = self.sql_dialect
+        if d.name == "mysql":
+            has_staged = d.json_has_key("c.assessment", "staged_publication")
+            any_staged = d.bool_or_sql(has_staged)
+            elig_expr = d.json_extract_text("c.assessment", "eligibility_state")
+            any_pending = d.bool_or_sql(f"COALESCE({elig_expr}, 'eligible') = 'pending_support'")
+            conn = self._get_connection()
+            try:
+                self._bind_tenant(conn, account_id)
+                with conn.cursor() as cur:
+                    cur.execute(
+                        f"SELECT c.agent_id, c.capability_key, COUNT(*) AS evidence_count, "
+                        f"       COUNT(DISTINCT e.session_id) AS distinct_session_count "
+                        f"FROM skill_candidates c JOIN skill_candidate_evidence e "
+                        f"  ON e.account_id = c.account_id AND e.candidate_id = c.candidate_id "
+                        f"WHERE c.account_id = %s AND c.capability_key IS NOT NULL AND c.next_attempt_at <= NOW(6) "
+                        f"  AND (c.state = 'assessed' OR (c.state = 'processing' AND c.lease_until <= NOW(6) AND {has_staged})) "
+                        f"GROUP BY c.agent_id, c.capability_key "
+                        f"HAVING {any_staged} OR (COUNT(*) >= %s AND COUNT(DISTINCT e.session_id) >= %s "
+                        f"       AND (COUNT(*) >= 2 OR NOT {any_pending})) "
+                        f"ORDER BY {any_staged} DESC, MIN(c.created_at), c.agent_id, c.capability_key LIMIT %s",
+                        (account_id, min_evidence_turns, min_distinct_sessions, limit),
+                    )
+                    rows = cur.fetchall()
+                conn.rollback()
+            except Exception:
+                conn.rollback()
+                raise
+            finally:
+                self._return_connection(conn)
+            return [
+                {"agent_id": r[0], "capability_key": r[1], "evidence_count": int(r[2]), "distinct_session_count": int(r[3])}
+                for r in rows
+            ]
         conn = self._get_connection()
         try:
             self.bind_tenant(conn, account_id)
@@ -1582,11 +1868,32 @@ class SQLTraceEventStore(PoolAdapterMixin):
         worker_id: str,
     ) -> int:
         """Count historical and currently leased evidence sessions exactly once."""
-        self._require_psycopg2_skill_method("count_skill_distinct_sessions")
         if not skill_uri or not evidence_uris:
             raise ValueError("skill_uri and evidence_uris are required")
         if not worker_id or len(worker_id) > 128:
             raise ValueError("valid worker_id is required")
+        d = self.sql_dialect
+        if d.name == "mysql":
+            in_sql, in_params = d.in_clause("e.evidence_uri", evidence_uris)
+            conn = self._get_connection()
+            try:
+                self._bind_tenant(conn, account_id)
+                with conn.cursor() as cur:
+                    cur.execute(
+                        f"SELECT COUNT(DISTINCT e.session_id) FROM skill_candidates c "
+                        f"JOIN skill_candidate_evidence e ON e.account_id = c.account_id AND e.candidate_id = c.candidate_id "
+                        f"WHERE c.account_id = %s AND ((c.state = 'consumed' AND c.skill_uri = %s) "
+                        f"  OR ({in_sql} AND c.state = 'processing' AND c.lease_owner = %s AND c.lease_until > NOW(6)))",
+                        (account_id, skill_uri, *in_params, worker_id),
+                    )
+                    count = int((cur.fetchone() or (0,))[0])
+                conn.rollback()
+            except Exception:
+                conn.rollback()
+                raise
+            finally:
+                self._return_connection(conn)
+            return count
         conn = self._get_connection()
         try:
             self.bind_tenant(conn, account_id)
@@ -1629,7 +1936,6 @@ class SQLTraceEventStore(PoolAdapterMixin):
         worker_id: str,
     ) -> dict[str, int]:
         """Count historical and currently leased sessions for each exact example."""
-        self._require_psycopg2_skill_method("count_skill_example_distinct_sessions")
         if not skill_uri or not examples:
             raise ValueError("skill_uri and examples are required")
         if not worker_id or len(worker_id) > 128:
@@ -1650,6 +1956,40 @@ class SQLTraceEventStore(PoolAdapterMixin):
             ):
                 raise ValueError("invalid worked example evidence key")
             normalized.append((example_id, example_hash, evidence_uris))
+        d = self.sql_dialect
+        if d.name == "mysql":
+            conn = self._get_connection()
+            try:
+                self._bind_tenant(conn, account_id)
+                counts = {}
+                with conn.cursor() as cur:
+                    cur.execute("SELECT NOW(6)")
+                    tx_now = (cur.fetchone() or (datetime.now(UTC).replace(tzinfo=None),))[0]
+                    for example_id, example_hash, evidence_uris in normalized:
+                        in_sql, in_params = d.in_clause("evidence.evidence_uri", evidence_uris)
+                        cur.execute(
+                            f"SELECT COUNT(DISTINCT sessions.session_id) FROM ("
+                            f"  SELECT mapped.session_id FROM skill_example_evidence AS mapped "
+                            f"  WHERE mapped.account_id = %s AND mapped.skill_uri = %s "
+                            f"    AND mapped.example_id = %s AND mapped.example_hash = %s "
+                            f"  UNION ALL "
+                            f"  SELECT evidence.session_id FROM skill_candidates AS candidate "
+                            f"  JOIN skill_candidate_evidence AS evidence "
+                            f"    ON evidence.account_id = candidate.account_id AND evidence.candidate_id = candidate.candidate_id "
+                            f"  WHERE candidate.account_id = %s AND {in_sql} "
+                            f"    AND candidate.state = 'processing' AND candidate.lease_owner = %s "
+                            f"    AND candidate.lease_until > %s"
+                            f") AS sessions",
+                            (account_id, skill_uri, example_id, example_hash, account_id, *in_params, worker_id, tx_now),
+                        )
+                        counts[f"{example_id}:{example_hash}"] = int((cur.fetchone() or (0,))[0])
+                conn.rollback()
+            except Exception:
+                conn.rollback()
+                raise
+            finally:
+                self._return_connection(conn)
+            return counts
         conn = self._get_connection()
         try:
             self.bind_tenant(conn, account_id)
@@ -1708,13 +2048,29 @@ class SQLTraceEventStore(PoolAdapterMixin):
         publication: dict,
     ) -> int:
         """Durably stage a publication on evidence owned by the compiler."""
-        self._require_psycopg2_skill_method("stage_skill_publication")
         if not uris:
             return 0
         if not worker_id or len(worker_id) > 128:
             raise ValueError("valid worker_id is required")
         publication = validate_skill_publication(publication)
         capability_key = publication.get("capability_key")
+        d = self.sql_dialect
+        if d.name == "mysql":
+            with self._connection_transaction() as conn:
+                self._bind_tenant(conn, account_id)
+                with conn.cursor() as cur:
+                    matched_ids = self._lock_mysql_candidates_by_evidence(
+                        cur, account_id=account_id, uris=uris, worker_id=worker_id
+                    )
+                    if matched_ids:
+                        cid_sql, cid_params = d.in_clause("candidate_id", matched_ids)
+                        cur.execute(
+                            f"UPDATE skill_candidates SET capability_key = COALESCE(capability_key, %s), "
+                            f"assessment = {d.json_set_path('assessment', 'staged_publication')}, "
+                            f"updated_at = NOW(6) WHERE account_id = %s AND {cid_sql}",
+                            (capability_key, self._json(publication), account_id, *cid_params),
+                        )
+            return len(matched_ids)
         with self._connection_transaction() as conn:
             self.bind_tenant(conn, account_id)
             with conn.cursor() as cur:
@@ -1745,9 +2101,32 @@ class SQLTraceEventStore(PoolAdapterMixin):
         self, *, account_id: str, uris: list[str], worker_id: str
     ) -> int:
         """Return evidence accidentally co-claimed with a staged recovery batch."""
-        self._require_psycopg2_skill_method("release_unstaged_skill_evidence")
         if not uris:
             return 0
+        d = self.sql_dialect
+        if d.name == "mysql":
+            with self._connection_transaction() as conn:
+                self._bind_tenant(conn, account_id)
+                with conn.cursor() as cur:
+                    in_sql, in_params = d.in_clause("e.evidence_uri", uris)
+                    cur.execute(
+                        f"SELECT DISTINCT c.candidate_id FROM skill_candidates AS c "
+                        f"JOIN skill_candidate_evidence e ON e.account_id = c.account_id AND e.candidate_id = c.candidate_id "
+                        f"WHERE c.account_id = %s AND {in_sql} AND c.state = 'processing' "
+                        f"  AND c.lease_owner = %s FOR UPDATE OF c",
+                        (account_id, *in_params, worker_id),
+                    )
+                    matched_ids = [row[0] for row in cur.fetchall()]
+                    if matched_ids:
+                        cid_sql, cid_params = d.in_clause("candidate_id", matched_ids)
+                        cur.execute(
+                            f"UPDATE skill_candidates SET state = 'assessed', "
+                            f"compile_attempts = GREATEST(compile_attempts - 1, 0), "
+                            f"lease_owner = NULL, lease_until = NULL, updated_at = NOW(6) "
+                            f"WHERE account_id = %s AND {cid_sql}",
+                            (account_id, *cid_params),
+                        )
+            return len(matched_ids)
         with self._connection_transaction() as conn:
             self.bind_tenant(conn, account_id)
             with conn.cursor() as cur:
@@ -1779,12 +2158,49 @@ class SQLTraceEventStore(PoolAdapterMixin):
         limit: int = 50,
     ) -> list[dict]:
         """Expose safe candidate summaries without trace content or identifiers."""
-        self._require_psycopg2_skill_method("list_skill_candidates")
         state_map = {None: ("assessed", "held"), "accumulating": ("assessed",), "held": ("held",)}
         if state not in state_map:
             raise ValueError("state must be accumulating or held")
         if limit < 1 or limit > 500:
             raise ValueError("limit must be between 1 and 500")
+        d = self.sql_dialect
+        if d.name == "mysql":
+            in_sql, in_params = d.in_clause("c.state", list(state_map[state]))
+            summary_expr = d.json_extract_text("c.assessment", "summary")
+            reason_expr = d.json_extract_text("c.assessment", "reason")
+            conn = self._get_connection()
+            try:
+                self._bind_tenant(conn, account_id)
+                with conn.cursor() as cur:
+                    cur.execute(
+                        f"SELECT c.capability_key, c.state, COUNT(*) AS evidence_count, "
+                        f"       COUNT(DISTINCT e.session_id) AS session_count, "
+                        f"       MAX({summary_expr}) AS summary, "
+                        f"       MAX(COALESCE(c.error, {reason_expr})) AS reason "
+                        f"FROM skill_candidates c JOIN skill_candidate_evidence e "
+                        f"  ON e.account_id = c.account_id AND e.candidate_id = c.candidate_id "
+                        f"WHERE c.account_id = %s AND c.agent_id = %s AND {in_sql} "
+                        f"GROUP BY c.capability_key, c.state ORDER BY MAX(c.updated_at) DESC LIMIT %s",
+                        (account_id, agent_id, *in_params, limit),
+                    )
+                    rows = cur.fetchall()
+                conn.rollback()
+            except Exception:
+                conn.rollback()
+                raise
+            finally:
+                self._return_connection(conn)
+            return [
+                {
+                    "capability_key": r[0] or "unclassified",
+                    "state": "accumulating" if r[1] == "assessed" else r[1],
+                    "evidence_count": int(r[2]),
+                    "distinct_session_count": int(r[3]),
+                    "summary": r[4] or "",
+                    "reason": r[5] or "",
+                }
+                for r in rows
+            ]
         conn = self._get_connection()
         try:
             self.bind_tenant(conn, account_id)
@@ -1840,13 +2256,13 @@ class SQLTraceEventStore(PoolAdapterMixin):
         back before the connection is reused, avoiding any tenant-wide bypass.
         """
         with before_persistent_write():
-            self._require_psycopg2_skill_method("list_pending_skill_accounts")
             if limit < 1 or limit > 10000:
                 raise ValueError("limit must be between 1 and 10000")
             unique_accounts = (
                 None if account_ids is None
                 else list(dict.fromkeys(str(item) for item in account_ids if item))[:limit]
             )
+        now_sql = "NOW(6)" if self.sql_dialect.name == "mysql" else "NOW()"
         pending: list[str] = []
         with self._borrowed_connection() as conn:
             if unique_accounts is None:
@@ -1860,7 +2276,7 @@ class SQLTraceEventStore(PoolAdapterMixin):
             for account_id in unique_accounts:
                 owned = False
                 with sql_transaction_outcome(conn, commit_if=lambda: owned):
-                    self.bind_tenant(conn, account_id)
+                    self._bind_tenant(conn, account_id)
                     with conn.cursor() as cur:
                         cur.execute(
                             "SELECT account_id FROM skill_work_accounts "
@@ -1871,17 +2287,17 @@ class SQLTraceEventStore(PoolAdapterMixin):
                             continue
                         owned = True
                         cur.execute(
-                            """
+                            f"""
                             SELECT
                                 EXISTS (
                                     SELECT 1 FROM skill_candidates
                                     WHERE account_id = %s
-                                      AND next_attempt_at <= NOW()
+                                      AND next_attempt_at <= {now_sql}
                                       AND (
                                           state IN ('pending', 'assessed')
                                           OR (
                                               state = 'processing'
-                                              AND lease_until <= NOW()
+                                              AND lease_until <= {now_sql}
                                           )
                                       )
                                 ),
@@ -1898,7 +2314,7 @@ class SQLTraceEventStore(PoolAdapterMixin):
                             pending.append(account_id)
                         if bool(has_nonterminal):
                             cur.execute(
-                                "UPDATE skill_work_accounts SET updated_at = NOW() WHERE account_id = %s",
+                                f"UPDATE skill_work_accounts SET updated_at = {now_sql} WHERE account_id = %s",
                                 (account_id,),
                             )
                         else:
