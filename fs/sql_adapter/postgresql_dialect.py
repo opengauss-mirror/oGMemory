@@ -728,3 +728,146 @@ class PostgreSQLDialect(SQLDialect):
             """,
             values,
         )
+
+    def insert_billing_credit_event(self, cursor: Any, values: tuple[Any, ...]) -> bool:
+        cursor.execute(
+            """
+            INSERT INTO billing_credit_events
+                (event_id, idempotency_key, occurred_at, account_id, user_id,
+                 agent_id, session_id, trace_id, transport, stage, meter_key,
+                 billing_mode, input_units, unit_name, milli_credits,
+                 rate_card_version, metadata)
+            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+            ON CONFLICT (account_id, idempotency_key) DO NOTHING
+            RETURNING event_id
+            """,
+            values,
+        )
+        return cursor.fetchone() is not None
+
+    def insert_billing_internal_cost_event(self, cursor: Any, values: tuple[Any, ...]) -> bool:
+        cursor.execute(
+            """
+            INSERT INTO billing_internal_cost_events
+                (event_id, idempotency_key, occurred_at, account_id, user_id,
+                 agent_id, session_id, trace_id, stage, provider, model,
+                 token_kind, tokens, local_cache_hit, estimated,
+                 internal_cost_micros, currency, rate_card_version, metadata)
+            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+            ON CONFLICT (account_id, idempotency_key) DO NOTHING
+            RETURNING event_id
+            """,
+            values,
+        )
+        return cursor.fetchone() is not None
+
+    def upsert_billing_usage_rollup(self, cursor: Any, values: tuple[Any, ...]) -> None:
+        cursor.execute(
+            """
+            INSERT INTO billing_usage_rollups
+                (bucket_start, granularity, account_id, user_id, agent_id,
+                 stage, meter_key, event_count, total_input_units,
+                 total_milli_credits, internal_cost_micros, updated_at)
+            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, NOW())
+            ON CONFLICT (bucket_start, granularity, account_id, user_id, agent_id, stage, meter_key)
+            DO UPDATE SET
+                event_count = billing_usage_rollups.event_count + EXCLUDED.event_count,
+                total_input_units = billing_usage_rollups.total_input_units + EXCLUDED.total_input_units,
+                total_milli_credits = billing_usage_rollups.total_milli_credits + EXCLUDED.total_milli_credits,
+                internal_cost_micros = billing_usage_rollups.internal_cost_micros + EXCLUDED.internal_cost_micros,
+                updated_at = NOW()
+            """,
+            values,
+        )
+
+    def upsert_billing_storage_snapshot(self, cursor: Any, values: tuple[Any, ...]) -> None:
+        cursor.execute(
+            """
+            INSERT INTO billing_storage_snapshots
+                (snapshot_hour, account_id, owner_space, resource_type,
+                 object_count, logical_bytes, estimated_index_bytes,
+                 milli_credits, created_at)
+            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
+            ON CONFLICT (snapshot_hour, account_id, owner_space, resource_type)
+            DO UPDATE SET
+                object_count = EXCLUDED.object_count,
+                logical_bytes = EXCLUDED.logical_bytes,
+                estimated_index_bytes = EXCLUDED.estimated_index_bytes,
+                milli_credits = EXCLUDED.milli_credits
+            """,
+            values,
+        )
+
+    def upsert_billing_rate_card(self, cursor: Any, values: tuple[Any, ...]) -> None:
+        cursor.execute(
+            """
+            INSERT INTO billing_rate_cards
+                (rate_card_id, version, card_kind, meter_key, match_provider,
+                 match_model, base_milli_credits, unit_step, step_milli_credits,
+                 internal_cost_micros, currency, effective_from, effective_to)
+            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+            ON CONFLICT (rate_card_id, version, card_kind, meter_key, match_provider, match_model)
+            DO UPDATE SET
+                base_milli_credits = EXCLUDED.base_milli_credits,
+                unit_step = EXCLUDED.unit_step,
+                step_milli_credits = EXCLUDED.step_milli_credits,
+                internal_cost_micros = EXCLUDED.internal_cost_micros,
+                currency = EXCLUDED.currency,
+                effective_from = EXCLUDED.effective_from,
+                effective_to = EXCLUDED.effective_to
+            """,
+            values,
+        )
+
+    def upsert_billing_plan(self, cursor: Any, values: tuple[Any, ...]) -> None:
+        cursor.execute(
+            """
+            INSERT INTO billing_plans
+                (plan_id, name, billing_mode, monthly_milli_credits,
+                 rate_card_id, quota_policy, is_active, created_at)
+            VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
+            ON CONFLICT (plan_id) DO UPDATE SET
+                name = EXCLUDED.name,
+                billing_mode = EXCLUDED.billing_mode,
+                monthly_milli_credits = EXCLUDED.monthly_milli_credits,
+                rate_card_id = EXCLUDED.rate_card_id,
+                quota_policy = EXCLUDED.quota_policy,
+                is_active = EXCLUDED.is_active
+            """,
+            values,
+        )
+
+    def upsert_billing_subscription(self, cursor: Any, values: tuple[Any, ...]) -> None:
+        cursor.execute(
+            """
+            INSERT INTO billing_account_subscriptions
+                (account_id, plan_id, billing_mode, status,
+                 milli_credit_balance, alert_threshold_pct, quota_overrides,
+                 webhook_url, updated_at)
+            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, NOW())
+            ON CONFLICT (account_id) DO UPDATE SET
+                plan_id = EXCLUDED.plan_id,
+                billing_mode = EXCLUDED.billing_mode,
+                status = EXCLUDED.status,
+                milli_credit_balance = EXCLUDED.milli_credit_balance,
+                alert_threshold_pct = EXCLUDED.alert_threshold_pct,
+                quota_overrides = EXCLUDED.quota_overrides,
+                webhook_url = EXCLUDED.webhook_url,
+                updated_at = NOW()
+            """,
+            values,
+        )
+
+    def insert_billing_ledger_entry(self, cursor: Any, values: tuple[Any, ...]) -> bool:
+        cursor.execute(
+            """
+            INSERT INTO billing_credit_ledger
+                (ledger_id, account_id, idempotency_key, entry_type,
+                 delta_milli_credits, balance_after, ref_type, ref_id, note, created_at)
+            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+            ON CONFLICT (account_id, idempotency_key) DO NOTHING
+            RETURNING ledger_id
+            """,
+            values,
+        )
+        return cursor.fetchone() is not None

@@ -311,6 +311,8 @@ class _CursorProxyMixin:
 
 class _DeadlinePsycopg2Cursor(_CursorProxyMixin):
     def __init__(self, target: Any, owner: _DeadlinePsycopg2Connection): self._target, self._owner = target, owner
+    @property
+    def connection(self) -> Any: return self._owner
     def __getattr__(self, name: str) -> Any: return getattr(self._target, name)
     def execute(self, query: Any, vars: Any = None) -> Any:
         tokens = self._owner._prepare_query(query)

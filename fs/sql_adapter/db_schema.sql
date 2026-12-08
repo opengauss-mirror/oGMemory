@@ -693,3 +693,194 @@ DO $$ BEGIN
         WITH CHECK (account_id = current_setting('app.account_id', true));
 EXCEPTION WHEN duplicate_object THEN NULL;
 END $$;
+
+-- ============================================================
+-- Memory Credits Billing & Dual-Ledger Metering
+-- ============================================================
+-- Customer-facing credit tables use tenant RLS (app.account_id).
+-- Platform-internal model cost dark-ledger (billing_internal_cost_events),
+-- global rate cards / plans, and account subscription states
+-- (billing_account_subscriptions) are ROOT-managed without tenant RLS.
+
+-- 1. Versioned rate cards (customer credit rules + internal provider cost rates)
+CREATE TABLE IF NOT EXISTS billing_rate_cards (
+    rate_card_id         VARCHAR(64)  NOT NULL,
+    version              INTEGER      NOT NULL,
+    card_kind            VARCHAR(16)  NOT NULL CHECK (card_kind IN ('credit_rule', 'internal_cost')),
+    meter_key            VARCHAR(64)  NOT NULL,
+    match_provider       VARCHAR(64)  NOT NULL DEFAULT '*',
+    match_model          VARCHAR(128) NOT NULL DEFAULT '*',
+    base_milli_credits   BIGINT       NOT NULL DEFAULT 0 CHECK (base_milli_credits >= 0),
+    unit_step            BIGINT       NOT NULL DEFAULT 1 CHECK (unit_step >= 1),
+    step_milli_credits   BIGINT       NOT NULL DEFAULT 0 CHECK (step_milli_credits >= 0),
+    internal_cost_micros BIGINT       NOT NULL DEFAULT 0 CHECK (internal_cost_micros >= 0),
+    currency             VARCHAR(8)   NOT NULL DEFAULT 'USD',
+    effective_from       TIMESTAMPTZ  NOT NULL DEFAULT NOW(),
+    effective_to         TIMESTAMPTZ,
+    PRIMARY KEY (rate_card_id, version, card_kind, meter_key, match_provider, match_model)
+);
+
+-- 2. Customer credit usage events (public ledger — zero model/token/cost leakage)
+CREATE TABLE IF NOT EXISTS billing_credit_events (
+    event_id          VARCHAR(36)  PRIMARY KEY,
+    idempotency_key   VARCHAR(256) NOT NULL,
+    occurred_at       TIMESTAMPTZ  NOT NULL DEFAULT NOW(),
+    account_id        VARCHAR(128) NOT NULL,
+    user_id           VARCHAR(128) NOT NULL DEFAULT '',
+    agent_id          VARCHAR(128) NOT NULL DEFAULT '',
+    session_id        VARCHAR(128) NOT NULL DEFAULT '',
+    trace_id          VARCHAR(64)  NOT NULL DEFAULT '',
+    transport         VARCHAR(24)  NOT NULL DEFAULT 'http',
+    stage             VARCHAR(48)  NOT NULL,
+    meter_key         VARCHAR(64)  NOT NULL,
+    billing_mode      VARCHAR(24)  NOT NULL DEFAULT 'managed',
+    input_units       BIGINT       NOT NULL DEFAULT 0 CHECK (input_units >= 0),
+    unit_name         VARCHAR(24)  NOT NULL DEFAULT 'call',
+    milli_credits     BIGINT       NOT NULL DEFAULT 0 CHECK (milli_credits >= 0),
+    rate_card_version INTEGER      NOT NULL DEFAULT 1,
+    metadata          JSONB        NOT NULL DEFAULT '{}',
+    UNIQUE (account_id, idempotency_key)
+);
+CREATE INDEX IF NOT EXISTS idx_bce_acct_time ON billing_credit_events (account_id, occurred_at DESC);
+CREATE INDEX IF NOT EXISTS idx_bce_acct_user ON billing_credit_events (account_id, user_id, occurred_at DESC);
+CREATE INDEX IF NOT EXISTS idx_bce_trace     ON billing_credit_events (account_id, trace_id);
+
+-- 3. Platform internal provider cost dark-ledger (ROOT-only, never exposed to ADMIN/MEMBER)
+CREATE TABLE IF NOT EXISTS billing_internal_cost_events (
+    event_id             VARCHAR(36)  PRIMARY KEY,
+    idempotency_key      VARCHAR(256) NOT NULL,
+    occurred_at          TIMESTAMPTZ  NOT NULL DEFAULT NOW(),
+    account_id           VARCHAR(128) NOT NULL,
+    user_id              VARCHAR(128) NOT NULL DEFAULT '',
+    agent_id             VARCHAR(128) NOT NULL DEFAULT '',
+    session_id           VARCHAR(128) NOT NULL DEFAULT '',
+    trace_id             VARCHAR(64)  NOT NULL DEFAULT '',
+    stage                VARCHAR(48)  NOT NULL,
+    provider             VARCHAR(64)  NOT NULL DEFAULT '',
+    model                VARCHAR(128) NOT NULL DEFAULT '',
+    token_kind           VARCHAR(32)  NOT NULL,
+    tokens               BIGINT       NOT NULL DEFAULT 0 CHECK (tokens >= 0),
+    local_cache_hit      BOOLEAN      NOT NULL DEFAULT FALSE,
+    estimated            BOOLEAN      NOT NULL DEFAULT FALSE,
+    internal_cost_micros BIGINT       NOT NULL DEFAULT 0 CHECK (internal_cost_micros >= 0),
+    currency             VARCHAR(8)   NOT NULL DEFAULT 'USD',
+    rate_card_version    INTEGER      NOT NULL DEFAULT 1,
+    metadata             JSONB        NOT NULL DEFAULT '{}',
+    UNIQUE (account_id, idempotency_key)
+);
+CREATE INDEX IF NOT EXISTS idx_bice_acct_time  ON billing_internal_cost_events (account_id, occurred_at DESC);
+CREATE INDEX IF NOT EXISTS idx_bice_model_time ON billing_internal_cost_events (model, occurred_at DESC);
+CREATE INDEX IF NOT EXISTS idx_bice_trace      ON billing_internal_cost_events (account_id, trace_id);
+
+-- 4. Hourly & daily pre-aggregated usage rollups
+CREATE TABLE IF NOT EXISTS billing_usage_rollups (
+    bucket_start         TIMESTAMPTZ  NOT NULL,
+    granularity          VARCHAR(8)   NOT NULL,
+    account_id           VARCHAR(128) NOT NULL,
+    user_id              VARCHAR(128) NOT NULL DEFAULT '',
+    agent_id             VARCHAR(128) NOT NULL DEFAULT '',
+    stage                VARCHAR(48)  NOT NULL,
+    meter_key            VARCHAR(64)  NOT NULL,
+    event_count          BIGINT       NOT NULL DEFAULT 0,
+    total_input_units    BIGINT       NOT NULL DEFAULT 0,
+    total_milli_credits  BIGINT       NOT NULL DEFAULT 0,
+    internal_cost_micros BIGINT       NOT NULL DEFAULT 0,
+    updated_at           TIMESTAMPTZ  NOT NULL DEFAULT NOW(),
+    PRIMARY KEY (bucket_start, granularity, account_id, user_id, agent_id, stage, meter_key)
+);
+CREATE INDEX IF NOT EXISTS idx_bur_acct_gran_bucket
+    ON billing_usage_rollups (account_id, granularity, bucket_start DESC);
+
+-- 5. Hourly storage metering snapshots
+CREATE TABLE IF NOT EXISTS billing_storage_snapshots (
+    snapshot_hour         TIMESTAMPTZ  NOT NULL,
+    account_id            VARCHAR(128) NOT NULL,
+    owner_space           VARCHAR(128) NOT NULL DEFAULT '*',
+    resource_type         VARCHAR(32)  NOT NULL,
+    object_count          BIGINT       NOT NULL DEFAULT 0,
+    logical_bytes         BIGINT       NOT NULL DEFAULT 0,
+    estimated_index_bytes BIGINT       NOT NULL DEFAULT 0,
+    milli_credits         BIGINT       NOT NULL DEFAULT 0,
+    created_at            TIMESTAMPTZ  NOT NULL DEFAULT NOW(),
+    PRIMARY KEY (snapshot_hour, account_id, owner_space, resource_type)
+);
+CREATE INDEX IF NOT EXISTS idx_bss_acct_hour
+    ON billing_storage_snapshots (account_id, snapshot_hour DESC);
+
+-- 6. Subscription plans and progressive quota policies (Phase 2 ready)
+CREATE TABLE IF NOT EXISTS billing_plans (
+    plan_id               VARCHAR(64)  PRIMARY KEY,
+    name                  VARCHAR(128) NOT NULL,
+    billing_mode          VARCHAR(24)  NOT NULL DEFAULT 'managed',
+    monthly_milli_credits BIGINT       NOT NULL DEFAULT 0,
+    rate_card_id          VARCHAR(64)  NOT NULL DEFAULT 'default',
+    quota_policy          JSONB        NOT NULL DEFAULT '{}',
+    is_active             BOOLEAN      NOT NULL DEFAULT TRUE,
+    created_at            TIMESTAMPTZ  NOT NULL DEFAULT NOW()
+);
+
+-- 7. Per-tenant subscription and credit wallet state (Phase 2 ready)
+CREATE TABLE IF NOT EXISTS billing_account_subscriptions (
+    account_id            VARCHAR(128) PRIMARY KEY,
+    plan_id               VARCHAR(64)  NOT NULL REFERENCES billing_plans(plan_id),
+    billing_mode          VARCHAR(24)  NOT NULL DEFAULT 'managed',
+    status                VARCHAR(24)  NOT NULL DEFAULT 'active',
+    milli_credit_balance  BIGINT       NOT NULL DEFAULT 0,
+    alert_threshold_pct   INTEGER      NOT NULL DEFAULT 80,
+    quota_overrides       JSONB        NOT NULL DEFAULT '{}',
+    webhook_url           VARCHAR(512) NOT NULL DEFAULT '',
+    updated_at            TIMESTAMPTZ  NOT NULL DEFAULT NOW()
+);
+
+-- 8. Immutable append-only credit balance ledger (Phase 2 ready)
+CREATE TABLE IF NOT EXISTS billing_credit_ledger (
+    ledger_id           VARCHAR(36)  PRIMARY KEY,
+    account_id          VARCHAR(128) NOT NULL,
+    idempotency_key     VARCHAR(256) NOT NULL,
+    entry_type          VARCHAR(24)  NOT NULL,
+    delta_milli_credits BIGINT       NOT NULL,
+    balance_after       BIGINT       NOT NULL,
+    ref_type            VARCHAR(32)  NOT NULL DEFAULT '',
+    ref_id              VARCHAR(128) NOT NULL DEFAULT '',
+    note                TEXT         NOT NULL DEFAULT '',
+    created_at          TIMESTAMPTZ  NOT NULL DEFAULT NOW(),
+    UNIQUE (account_id, idempotency_key)
+);
+CREATE INDEX IF NOT EXISTS idx_bcl_acct_time ON billing_credit_ledger (account_id, created_at DESC);
+
+-- Tenant RLS isolation on the 4 customer-facing billing tables
+ALTER TABLE billing_credit_events ENABLE ROW LEVEL SECURITY;
+ALTER TABLE billing_credit_events FORCE ROW LEVEL SECURITY;
+DO $$ BEGIN
+    CREATE POLICY tenant_isolation ON billing_credit_events
+        USING (account_id = current_setting('app.account_id', true))
+        WITH CHECK (account_id = current_setting('app.account_id', true));
+EXCEPTION WHEN duplicate_object THEN NULL;
+END $$;
+
+ALTER TABLE billing_usage_rollups ENABLE ROW LEVEL SECURITY;
+ALTER TABLE billing_usage_rollups FORCE ROW LEVEL SECURITY;
+DO $$ BEGIN
+    CREATE POLICY tenant_isolation ON billing_usage_rollups
+        USING (account_id = current_setting('app.account_id', true))
+        WITH CHECK (account_id = current_setting('app.account_id', true));
+EXCEPTION WHEN duplicate_object THEN NULL;
+END $$;
+
+ALTER TABLE billing_storage_snapshots ENABLE ROW LEVEL SECURITY;
+ALTER TABLE billing_storage_snapshots FORCE ROW LEVEL SECURITY;
+DO $$ BEGIN
+    CREATE POLICY tenant_isolation ON billing_storage_snapshots
+        USING (account_id = current_setting('app.account_id', true))
+        WITH CHECK (account_id = current_setting('app.account_id', true));
+EXCEPTION WHEN duplicate_object THEN NULL;
+END $$;
+
+ALTER TABLE billing_credit_ledger ENABLE ROW LEVEL SECURITY;
+ALTER TABLE billing_credit_ledger FORCE ROW LEVEL SECURITY;
+DO $$ BEGIN
+    CREATE POLICY tenant_isolation ON billing_credit_ledger
+        USING (account_id = current_setting('app.account_id', true))
+        WITH CHECK (account_id = current_setting('app.account_id', true));
+EXCEPTION WHEN duplicate_object THEN NULL;
+END $$;
