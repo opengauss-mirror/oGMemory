@@ -30,7 +30,7 @@ def state(ctx, *, status="queued", legacy=False):
         metadata[DISCOVERY_KEY] = recovery_discovery_hint(payload)
     return ContextNode(uri=f"ctx://{ctx.account_id}/sessions/{ctx.session_id}/state.json",
                        context_type="RESOURCE", category="state", level=0,
-                       owner_space="session:" + ctx.session_id,
+                       owner_space="user:" + ctx.user_id,
                        abstract="state", overview="state", content=json.dumps(payload), metadata=metadata)
 
 

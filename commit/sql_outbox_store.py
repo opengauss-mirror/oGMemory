@@ -115,6 +115,12 @@ class SQLOutboxStore(PoolAdapterMixin):
         self._init_pool(pool, connection_string, pool_size, dialect)
         self.supports_batch_claim = self.sql_dialect.supports_batch_claim
         self._ensure_table()
+        if self.supports_batch_claim and self.sql_dialect.capabilities.supports_rls:
+            with self._connection_transaction(write=False) as conn, conn.cursor() as cur:
+                cur.execute("SELECT current_user = 'ogmem_worker' OR rolsuper OR rolbypassrls "
+                            "FROM pg_catalog.pg_roles WHERE rolname = current_user")
+                row = cur.fetchone()
+                self.supports_batch_claim = bool(row and row[0])
 
     # ------------------------------------------------------------------
     # Connection pool: PoolAdapterMixin provides the bounded standalone
@@ -181,14 +187,23 @@ class SQLOutboxStore(PoolAdapterMixin):
     def _ensure_table(self) -> None:
         from fs.sql_adapter.schema import ensure_schema
 
-        conn = self._get_connection()
-        try:
+        with self._schema_connection() as conn:
             ensure_schema(conn, self.sql_dialect)
-        except Exception:
-            conn.rollback()
-            raise
-        finally:
-            self._return_connection(conn)
+
+    def _bind_queue(self, conn, account_id=None, *, uri=None):
+        if not self.sql_dialect.capabilities.supports_rls:
+            return
+        from core.tenant_scope import current_tenant_scope
+
+        if uri is not None:
+            account_id = self._extract_account_id(uri)
+        scope = current_tenant_scope()
+        if account_id is not None or scope is not None:
+            self.bind_tenant(conn, account_id if account_id is not None else scope.account_id)
+        else:
+            with conn.cursor() as cur:
+                cur.execute("SET LOCAL app.account_id = ''")
+                cur.execute("SET LOCAL app.worker_mode = 'outbox_claim'")
 
     # ------------------------------------------------------------------
     # Helpers
@@ -228,6 +243,7 @@ class SQLOutboxStore(PoolAdapterMixin):
                 guard.poison("outbox account does not match its mutation session")
             guard.check_active()
         with self._connection_transaction() as conn:
+            self._bind_queue(conn, account_id)
             with conn.cursor() as cur:
                 cur.execute(
                     """
@@ -286,6 +302,8 @@ class SQLOutboxStore(PoolAdapterMixin):
             created_at=_format_event_timestamp(created_at),
             next_retry_at=_format_event_timestamp(next_retry_at),
         )
+        if len(row) > 8:
+            event._outbox_seq = row[8]
         if len(row) >= 11:
             event._outbox_claim = (row[9], row[10])
         return uri, event
@@ -348,6 +366,7 @@ class SQLOutboxStore(PoolAdapterMixin):
     def save_payload(self, event: OutboxEvent) -> None:
         ownership, claim = self._claim_filter(event)
         with self._connection_transaction() as conn:
+            self._bind_queue(conn, uri=event.uri)
             with conn.cursor() as cur:
                 cur.execute("UPDATE outbox_events SET payload = %s WHERE event_id = %s" + ownership,
                             (self._json(event.payload), event.event_id, *claim))
@@ -442,12 +461,22 @@ class SQLOutboxStore(PoolAdapterMixin):
         self._insert_event(event, account_id)
         return event
 
+    def pending_account_ids(self) -> list[str]:
+        with self._connection_transaction(write=False) as conn, conn.cursor() as cur:
+            cur.execute("SELECT q.account_id FROM outbox_known_accounts q "
+                        "LEFT JOIN cp_accounts a ON a.account_id = q.account_id "
+                        "WHERE a.status IS NULL OR a.status = 'active' ORDER BY q.account_id")
+            return [row[0] for row in cur.fetchall()]
+
     def current_max_seq(self, account_ids: list[str] | None = None) -> int:
         """Return the highest outbox sequence visible at the start of a polling drain."""
         if account_ids == []:
             return 0
+        if self.sql_dialect.capabilities.supports_rls and not self.supports_batch_claim and account_ids and len(account_ids) > 1:
+            return max(self.current_max_seq([account]) for account in dict.fromkeys(account_ids))
         conn = self._get_connection()
         try:
+            self._bind_queue(conn, account_ids[0] if account_ids and len(account_ids) == 1 else None)
             with conn.cursor() as cur:
                 if account_ids is None:
                     cur.execute("SELECT COALESCE(MAX(seq), 0) FROM outbox_events")
@@ -472,6 +501,7 @@ class SQLOutboxStore(PoolAdapterMixin):
         params: tuple = (account_id, max_seq) if max_seq is not None else (account_id,)
         conn = self._get_connection()
         try:
+            self._bind_queue(conn, account_id)
             with conn.cursor() as cur:
                 cur.execute(
                     f"""
@@ -505,6 +535,10 @@ class SQLOutboxStore(PoolAdapterMixin):
         """Find the next retry. None scans all accounts and includes overdue retries."""
         if account_ids == []:
             return None
+        if self.sql_dialect.capabilities.supports_rls and not self.supports_batch_claim and account_ids and len(account_ids) > 1:
+            delays = (self.future_pending_delay([account], exclude_event_types=exclude_event_types)
+                      for account in dict.fromkeys(account_ids))
+            return min((delay for delay in delays if delay is not None), default=None)
         d = self.sql_dialect
         excluded = exclude_event_types or []
         excl_sql, excl_params = self._not_in("candidate.event_type", excluded)
@@ -520,6 +554,7 @@ class SQLOutboxStore(PoolAdapterMixin):
             params += acct_params
         conn = self._get_connection()
         try:
+            self._bind_queue(conn, account_ids[0] if account_ids and len(account_ids) == 1 else None)
             with conn.cursor() as cur:
                 cur.execute(
                     f"""
@@ -546,14 +581,22 @@ class SQLOutboxStore(PoolAdapterMixin):
         if not references:
             return []
         d = self.sql_dialect
+        accounts = {self._extract_account_id(uri) for uri, _ in references} if d.capabilities.supports_rls else set()
+        if not self.supports_batch_claim and len(accounts) > 1:
+            grouped = {}
+            for uri, event_id in references:
+                grouped.setdefault(self._extract_account_id(uri), []).append((uri, event_id))
+            events = [event for group in grouped.values() for event in self.list_pending_events(group)]
+            return sorted(events, key=lambda item: getattr(item[1], "_outbox_seq", None) or 0)
         in_sql, in_params = d.tuple_in_clause(("requested.uri", "requested.event_id"), references)
         conn = self._get_connection()
         try:
+            self._bind_queue(conn, next(iter(accounts)) if len(accounts) == 1 else None)
             with conn.cursor() as cur:
                 cur.execute(
                     f"""SELECT candidate.event_id, candidate.event_type,
                                candidate.uri, candidate.payload, candidate.status,
-                               candidate.retry_count, candidate.created_at, candidate.next_retry_at
+                               candidate.retry_count, candidate.created_at, candidate.next_retry_at, candidate.seq
                             FROM outbox_events AS candidate
                             WHERE candidate.status IN ('PENDING', 'PROCESSING')
                               AND EXISTS (
@@ -579,6 +622,7 @@ class SQLOutboxStore(PoolAdapterMixin):
         """Return recent live and failed index tasks for the task center."""
         conn = self._get_connection()
         try:
+            self._bind_queue(conn, account_id)
             with conn.cursor() as cur:
                 cur.execute(
                     """
@@ -603,6 +647,7 @@ class SQLOutboxStore(PoolAdapterMixin):
         """Return one task scoped to an account."""
         conn = self._get_connection()
         try:
+            self._bind_queue(conn, account_id)
             with conn.cursor() as cur:
                 cur.execute(
                     """
@@ -623,6 +668,7 @@ class SQLOutboxStore(PoolAdapterMixin):
         account_id = self._extract_account_id(node_uri)
         conn = self._get_connection()
         try:
+            self._bind_queue(conn, account_id)
             with conn.cursor() as cur:
                 cur.execute(
                     "SELECT status FROM outbox_events WHERE account_id = %s AND uri = %s AND event_id = %s",
@@ -640,6 +686,7 @@ class SQLOutboxStore(PoolAdapterMixin):
         payload = dict(event.payload)
         payload.pop("failure_reason", None)
         with self._connection_transaction() as conn:
+            self._bind_queue(conn, account_id)
             with conn.cursor() as cur:
                 if d.capabilities.supports_returning:
                     cur.execute(
@@ -716,6 +763,7 @@ class SQLOutboxStore(PoolAdapterMixin):
         with self._borrowed_connection() as conn:
             try:
                 with sql_transaction_outcome(conn, write=True):
+                    self._bind_queue(conn)
                     with conn.cursor() as cur:
                         lock_db = self._lock_database_name(cur)
                         busy: list[str] = []
@@ -818,6 +866,7 @@ class SQLOutboxStore(PoolAdapterMixin):
             where += f" AND {not_in_sql}"
             params.extend(not_in_params)
         try:
+            self._bind_queue(conn, account_id)
             with conn.cursor() as cur:
                 cur.execute(
                     f"""
@@ -879,6 +928,9 @@ class SQLOutboxStore(PoolAdapterMixin):
         try:
             deadline = time.monotonic() + timeout_seconds
             with conn.cursor() as cur:
+                if d.capabilities.supports_rls:
+                    cur.execute("SELECT set_config('app.account_id', %s, false)",
+                                (self._extract_account_id(node_uri),))
                 lock_key = _uri_processing_lock_key(node_uri, db_name=self._lock_database_name(cur))
                 while True:
                     acquired = d.try_session_lock(cur, lock_key)
@@ -944,6 +996,7 @@ class SQLOutboxStore(PoolAdapterMixin):
     def mark_processing(self, event: OutboxEvent, node_uri: str) -> None:
         ownership, claim = self._claim_filter(event)
         with self._connection_transaction() as conn:
+            self._bind_queue(conn, uri=node_uri)
             with conn.cursor() as cur:
                 cur.execute(
                     "UPDATE outbox_events SET status = 'PROCESSING' WHERE event_id = %s" + ownership,
@@ -960,6 +1013,7 @@ class SQLOutboxStore(PoolAdapterMixin):
         """Return whether a persisted event remains current, including DONE and FAILED."""
         conn = self._get_connection()
         try:
+            self._bind_queue(conn, uri=node_uri)
             with conn.cursor() as cur:
                 if node_uri is None:
                     cur.execute(
@@ -985,6 +1039,7 @@ class SQLOutboxStore(PoolAdapterMixin):
         receipt_sql = d.projection_receipt_sql()
         ownership, claim = self._claim_filter(event)
         with self._connection_transaction() as conn:
+            self._bind_queue(conn, uri=node_uri)
             with conn.cursor() as cur:
                 returning_row = None
                 if event.event_type == EventType.EXTRACT_AGENT_MEMORY.value:
@@ -1020,8 +1075,6 @@ class SQLOutboxStore(PoolAdapterMixin):
                         )
                         acct_row = cur.fetchone()
                         account_id = acct_row[0] if acct_row else self._extract_account_id(node_uri)
-                    if d.capabilities.supports_rls:
-                        cur.execute("SELECT set_config('app.account_id', %s, true)", (account_id,))
                     if d.driver_name == "psycopg2":
                         meta_expr = (
                             "jsonb_set(jsonb_set(metadata, '{shared_projection_ready}', 'true'::jsonb, true), "
@@ -1030,13 +1083,11 @@ class SQLOutboxStore(PoolAdapterMixin):
                     else:
                         meta_ready = d.json_set_path("metadata", "shared_projection_ready", "'true'")
                         meta_expr = d.json_set_path(meta_ready, "indexed_content_rev")
-                    tenant_where = "" if d.capabilities.supports_rls else "account_id = %s AND "
-                    tenant_params = () if d.capabilities.supports_rls else (account_id,)
                     cur.execute(
                         f"""UPDATE context_nodes SET metadata = {meta_expr}
-                        WHERE {tenant_where}uri = %s AND owner_space LIKE 'space:%%' AND status = 'ACTIVE'
+                        WHERE account_id = %s AND uri = %s AND owner_space LIKE 'space:%%' AND status = 'ACTIVE'
                           AND {d.json_extract_text('metadata', 'shared_projection_event_id')} = %s AND version = %s""",
-                        (self._json(event.payload["content_rev"]), *tenant_params, node_uri,
+                        (self._json(event.payload["content_rev"]), account_id, node_uri,
                          event.event_id, event.payload["content_rev"]),
                     )
         if updated_rows:
@@ -1045,6 +1096,7 @@ class SQLOutboxStore(PoolAdapterMixin):
     def move_to_dlq(self, event: OutboxEvent, node_uri: str) -> None:
         ownership, claim = self._claim_filter(event)
         with self._connection_transaction() as conn:
+            self._bind_queue(conn, uri=node_uri)
             with conn.cursor() as cur:
                 cur.execute(
                     """
@@ -1065,6 +1117,7 @@ class SQLOutboxStore(PoolAdapterMixin):
     ) -> None:
         ownership, claim = self._claim_filter(event)
         with self._connection_transaction() as conn:
+            self._bind_queue(conn, uri=node_uri)
             with conn.cursor() as cur:
                 cur.execute(
                     """
@@ -1094,6 +1147,7 @@ class SQLOutboxStore(PoolAdapterMixin):
         """Reschedule an owned wakeup while its projection is progressing."""
         ownership, claim = self._claim_filter(event)
         with self._connection_transaction() as conn:
+            self._bind_queue(conn, uri=node_uri)
             with conn.cursor() as cur:
                 cur.execute(
                     "UPDATE outbox_events SET status = 'PENDING', next_retry_at = %s, "
@@ -1118,6 +1172,7 @@ class SQLOutboxStore(PoolAdapterMixin):
         pred_sql, _ = self._no_unfinished_predecessor()
         try:
             with self._connection_transaction() as conn:
+                self._bind_queue(conn, uri=node_uri)
                 with conn.cursor() as cur:
                     if d.capabilities.supports_returning:
                         cur.execute(
@@ -1188,6 +1243,7 @@ class SQLOutboxStore(PoolAdapterMixin):
             return
         ownership, claim = self._claim_filter(event)
         with self._connection_transaction() as conn:
+            self._bind_queue(conn, uri=node_uri)
             with conn.cursor() as cur:
                 cur.execute(
                     """

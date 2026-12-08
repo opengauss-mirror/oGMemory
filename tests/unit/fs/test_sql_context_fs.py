@@ -467,7 +467,7 @@ class TestSQLContextFSCodeResourceMutationGuard:
         fs.write_node_with_outbox(node, _ctx(), _write_event(node))
 
         sql_calls = _sql_calls(cursor)
-        lock_index = next(i for i, sql in enumerate(sql_calls) if "pg_advisory_xact_lock" in sql)
+        lock_index = next(i for i, sql in enumerate(sql_calls) if "pg_advisory_xact_lock(" in sql)
         marker_index = next(
             i for i, sql in enumerate(sql_calls) if sql.startswith("SELECT 1 FROM outbox_events")
         )
@@ -825,7 +825,7 @@ class TestSQLContextFSDeleteNode:
             fs.delete_node(uri, _ctx())
 
         sql_calls = _sql_calls(cursor)
-        assert any("pg_advisory_xact_lock" in sql for sql in sql_calls)
+        assert any("pg_advisory_xact_lock(" in sql for sql in sql_calls)
         assert any(sql.endswith("FOR UPDATE") for sql in sql_calls)
         assert not any(sql.startswith("DELETE FROM context_nodes") for sql in sql_calls)
         conn.rollback.assert_called_once()

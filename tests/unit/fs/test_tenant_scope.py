@@ -18,17 +18,19 @@ def test_authenticated_scope_keeps_visible_owners_and_resource_namespace():
 
 
 def test_request_scope_is_bound_as_transaction_local_settings():
-    scope = DBTenantScope("acme", owner_spaces=("user:alice", "agent:ops"), user_id="alice")
+    scope = DBTenantScope("acme", owner_spaces=("user:alice", "agent:ops"), user_id="alice", agent_id="ops")
     connection = MagicMock()
     cursor = connection.cursor.return_value.__enter__.return_value
     with tenant_scope(scope):
         assert current_tenant_scope() == scope
         PoolAdapterMixin.bind_tenant(connection, "acme")
     assert current_tenant_scope() is None
-    assert cursor.execute.call_args_list[:6] == [
+    setting_count = len(scope.settings())
+    assert ("app.agent_id", "ops") in scope.settings()
+    assert cursor.execute.call_args_list[:setting_count] == [
         ((f"SET LOCAL {name} = %s", (value,)),) for name, value in scope.settings()
     ]
-    assert cursor.execute.call_args_list[6].args[0] == "SELECT pg_advisory_xact_lock_shared(%s)"
+    assert cursor.execute.call_args_list[setting_count].args[0] == "SELECT pg_advisory_xact_lock_shared(%s)"
 
 
 def test_opengauss_owner_policy_uses_the_same_write_predicate():

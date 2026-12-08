@@ -84,9 +84,11 @@ def test_opengauss_schema_preserves_tenant_write_isolation():
     assert "current_setting('app.account_id', true)" not in schema_sql
     assert "WITH CHECK (account_id" not in schema_sql
     assert "CHECK (account_id = current_setting('app.account_id')) NOT VALID" in schema_sql
-    assert sum("ADD CONSTRAINT" in line and "_tenant_write_guard" in line
-               for line in schema_sql.splitlines()) == 16
     assert "edge_projection_jobs_tenant_write_guard" in schema_sql
+    assert "ADD CONSTRAINT context_nodes_tenant_write_guard" in schema_sql
+    assert "ADD CONSTRAINT code_workspace_sync_roots_tenant_write_guard" in schema_sql
+    assert "ADD CONSTRAINT billing_trace_ids_tenant_write_guard" in schema_sql
+    assert "ADD CONSTRAINT billing_trace_totals_tenant_write_guard" in schema_sql
     assert "billing_credit_events_tenant_write_guard" in schema_sql
     assert "billing_usage_rollups_tenant_write_guard" in schema_sql
     assert "billing_storage_snapshots_tenant_write_guard" in schema_sql

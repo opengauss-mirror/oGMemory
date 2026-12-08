@@ -14,7 +14,7 @@ from fs.sql_adapter.driver import _close_quietly, decode_json_value
 from fs.sql_adapter.schema import apply_mysql_schema
 
 _MYSQL_SCHEMA_SQL, _MYSQL_PROBE_TIMEOUT_SECONDS, _MYSQL_DUP_ENTRY_ERRNO, _XACT_LOCK_SLOT_COUNT = (Path(__file__).parent / "db_schema_mysql.sql").read_text(encoding="utf-8"), 3.0, 1062, 4096
-_TRACE_OWNER_SPACE_TABLES = frozenset({"trace_events", "trace_sessions"})
+_OWNER_SPACE_TABLES = frozenset({"context_nodes", "trace_events", "trace_sessions"})
 _HEX_DIGITS_SQL = " UNION ALL ".join(f"SELECT {i} AS n" for i in range(16))
 _SEED_XACT_LOCKS_SQL = f"INSERT IGNORE INTO ogmem_xact_locks (lock_key) SELECT a.n + b.n * 16 + c.n * 256 FROM ({_HEX_DIGITS_SQL}) a CROSS JOIN ({_HEX_DIGITS_SQL}) b CROSS JOIN ({_HEX_DIGITS_SQL}) c"
 _SAFE_MYSQL_JSON_KEY_RE, _MYSQL_VERSION_RE = re.compile(r"^[A-Za-z0-9_.:-]+$"), re.compile(r"^(\d+)\.(\d+)\.(\d+)")
@@ -51,10 +51,10 @@ class MySQLDialect(SQLDialect):
     def _require_idle_for_ddl(self, conn: Any) -> None:
         if conn is not None and not self.driver.is_idle_transaction(conn):
             raise RuntimeError("Schema initialization for mysql requires an idle connection (DDL causes an implicit commit)")
-    def _widen_trace_owner_space_columns(self, cursor: Any) -> None:
-        cursor.execute("SELECT table_name FROM information_schema.columns WHERE table_schema = DATABASE() AND table_name IN ('trace_events', 'trace_sessions') AND column_name = 'owner_space' AND CHARACTER_MAXIMUM_LENGTH < 191")
+    def _widen_owner_space_columns(self, cursor: Any) -> None:
+        cursor.execute("SELECT table_name FROM information_schema.columns WHERE table_schema = DATABASE() AND table_name IN ('context_nodes', 'trace_events', 'trace_sessions') AND column_name = 'owner_space' AND CHARACTER_MAXIMUM_LENGTH < 191")
         for row in list(cursor.fetchall() or ()):
-            if row and (tbl := str(row[0])) in _TRACE_OWNER_SPACE_TABLES:
+            if row and (tbl := str(row[0])) in _OWNER_SPACE_TABLES:
                 cursor.execute(f"ALTER TABLE {tbl} MODIFY COLUMN owner_space VARCHAR(191) CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_bin NOT NULL")
     def _run_locked_ddl(self, cursor: Any, lock_name: str, ddl: str, *, seed_xact_locks: bool = False) -> None:
         self._require_idle_for_ddl(conn := getattr(cursor, "connection", None))
@@ -63,7 +63,7 @@ class MySQLDialect(SQLDialect):
         try:
             apply_mysql_schema(cursor, ddl)
             if seed_xact_locks:
-                self._widen_trace_owner_space_columns(cursor)
+                self._widen_owner_space_columns(cursor)
                 cursor.execute(_SEED_XACT_LOCKS_SQL)
                 if conn is not None and not self.driver.get_autocommit(conn) and callable(getattr(conn, "commit", None)):
                     conn.commit()

@@ -16,7 +16,7 @@ from uuid import uuid4
 from psycopg2.errors import UniqueViolation
 from psycopg2.extras import Json, RealDictCursor, execute_values
 
-from fs.sql_adapter.pool import pooled_sql_transaction, sql_write_settled
+from fs.sql_adapter.pool import PoolAdapterMixin, pooled_sql_transaction, sql_write_settled
 from server.space_job_repository import SpaceJobRepository
 from server.space_privacy import redact_item
 from server.space_rules import (
@@ -84,7 +84,7 @@ class SpaceRepository(SpaceJobRepository):
             try:
                 with pooled_sql_transaction(self.pool.get_connection, self.pool.return_connection,
                                             self.pool.discard_connection) as conn, conn.cursor(cursor_factory=RealDictCursor) as cur:
-                    cur.execute("SELECT set_config('app.account_id', %s, true)", (account_id,))
+                    PoolAdapterMixin.bind_tenant(conn, account_id)
                     if write:
                         cur.execute('SELECT pg_advisory_xact_lock(%s)', (lock_key(account_id),))
                         if space_id:

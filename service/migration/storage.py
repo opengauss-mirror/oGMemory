@@ -241,6 +241,15 @@ class SQLStorage:
         """Yield a batch-commit callback, or None for one atomic write."""
         return sql_transaction_outcome(self.conn)
 
+    @staticmethod
+    def _bind_write_account(cur, account_id):
+        cur.execute(
+            "SELECT set_config('app.account_id', %s, true), "
+            "set_config('app.scope_mode', 'system_worker', true), "
+            "set_config('app.owner_spaces', '{}', true)",
+            (account_id,),
+        )
+
     def merge_nodes(self, records):
         """Apply planned changes under exclusive maintenance; preserve runtime metadata."""
         from psycopg2.extras import Json
@@ -249,7 +258,7 @@ class SQLStorage:
             columns = [key for key in NODE_FIELDS if key not in {'uri', 'account_id'}]
             for record in records:
                 with self.conn.cursor() as cur:
-                    cur.execute("SELECT set_config('app.account_id', %s, true)", (record['account_id'],))
+                    self._bind_write_account(cur, record['account_id'])
                     assignments = ','.join(
                         'metadata=metadata || %s::jsonb' if key == 'metadata' else f'{key}=%s'
                         for key in columns)
@@ -297,7 +306,7 @@ class SQLStorage:
                     if kind == "relations":
                         r["account_id"] = identity(r["from_uri"])[0]
                         edges.append(record)
-                    cur.execute("SELECT set_config('app.account_id', %s, true)", (r["account_id"],))
+                    self._bind_write_account(cur, r["account_id"])
                     values = [Json(r[k]) if k in {"metadata", "messages"} else r[k] for k in columns]
                     parameters = ','.join(['%s'] * len(columns))
                     insert = f"INSERT INTO {table} ({','.join(columns)})"
@@ -315,7 +324,7 @@ class SQLStorage:
                 if kind == "relations":
                     # The final insert may have committed and reset the tenant setting.
                     account = identity(source)[0]
-                    cur.execute("SELECT set_config('app.account_id', %s, true)", (account,))
+                    self._bind_write_account(cur, account)
                     cur.execute(
                         "UPDATE context_nodes SET relations=%s::jsonb WHERE uri=%s AND account_id=%s",
                         (Json(edges), source, account),

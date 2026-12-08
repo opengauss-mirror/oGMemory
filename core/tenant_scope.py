@@ -23,15 +23,19 @@ class DBTenantScope:
     owner_spaces: tuple[str, ...] = ()
     user_id: str = ""
     user_generation: str = ""
-    worker_mode: Literal["", "tenant_purge"] = ""
+    worker_mode: Literal["", "tenant_purge", "archive_evidence"] = ""
+    agent_id: str = ""
 
     def __post_init__(self):
         _identity(self.account_id, "account_id")
         _identity(self.user_id, "user_id", optional=True)
         _identity(self.user_generation, "user_generation", optional=True)
+        _identity(self.agent_id, "agent_id", optional=True)
         if self.scope_mode not in {"strict", "tenant_admin", "system_worker"}:
             raise ValueError("Unknown database scope mode")
-        if self.worker_mode not in {"", "tenant_purge"} or (self.worker_mode and self.scope_mode != "system_worker"):
+        if self.worker_mode and {"tenant_purge": "system_worker", "archive_evidence": "strict"}.get(
+            self.worker_mode
+        ) != self.scope_mode:
             raise ValueError("Invalid database worker mode")
         owners = tuple(dict.fromkeys(self.owner_spaces))
         for owner in owners:
@@ -57,6 +61,7 @@ class DBTenantScope:
             owner_spaces=tuple(owners),
             user_id=ctx.user_id,
             user_generation=user_generation,
+            agent_id=ctx.agent_id,
         )
 
     def settings(self) -> tuple[tuple[str, str], ...]:
@@ -67,6 +72,7 @@ class DBTenantScope:
             ("app.scope_mode", self.scope_mode),
             ("app.owner_spaces", owners),
             ("app.user_id", self.user_id),
+            ("app.agent_id", self.agent_id),
             ("app.user_generation", self.user_generation),
             ("app.worker_mode", self.worker_mode),
         )

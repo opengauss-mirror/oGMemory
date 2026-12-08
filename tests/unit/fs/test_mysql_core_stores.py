@@ -5,7 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import time
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from datetime import UTC, datetime
 from types import SimpleNamespace
 
@@ -94,6 +94,7 @@ def _make_mysql_pool(conn, dsn="mysql://root:pw@127.0.0.1:3306/ogmem_a"):
         return_connection=lambda _c: None,
         discard_connection=lambda _c: None,
         deadline_connection=_deadline_conn,
+        schema_connection=lambda: nullcontext(conn),
     )
 
 

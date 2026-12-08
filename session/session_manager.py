@@ -23,7 +23,7 @@ from core.errors import NodeNotFoundError
 from core.models import ContextNode, RequestContext
 from providers.token_tracker import UsageTracker
 from session.models import ArchiveEntry, SessionMessage, SessionMeta, SessionWindowState
-from session.session_state import Commitment, SessionState, TaskState
+from session.session_state import Commitment, SessionState, TaskState, state_owner_spaces
 from session.topic_buffer import SessionTopicBuffer
 
 logger = logging.getLogger("ogmem.session")
@@ -648,7 +648,7 @@ class SessionManager:
                     node = fs.read_node(uri, ctx)
                 except NodeNotFoundError:
                     continue
-                if (node.category != "state" or node.owner_space != f"session:{session_id}"
+                if (node.category != "state" or node.owner_space not in state_owner_spaces(ctx.user_id, session_id)
                         or node.metadata.get("owner_user_id") != ctx.user_id
                         or node.metadata.get("owner_agent_id") != ctx.agent_id):
                     raise ValueError("durable extraction state belongs to another owner")
@@ -893,7 +893,7 @@ class SessionManager:
                     context_type="RESOURCE",
                     category="state",
                     level=0,
-                    owner_space=f"session:{session_id}",
+                    owner_space=f"user:{ctx.user_id}",
                     abstract="Session task state and commitments",
                     overview="Session task state and commitments",
                     content=content,

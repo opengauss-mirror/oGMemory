@@ -37,6 +37,8 @@ def test_http_public_lifecycle_routes_delegate_invalidate_cache_and_wake_worker(
         )
     )
     lifecycle = Mock()
+    from server.control_plane_store import ControlPlaneStore
+    service._control_store = ControlPlaneStore("", local_root=str(tmp_path / "control"))
     lifecycle.refresh.return_value = {"status": "PENDING", "uri": "ctx://acct/resources/file"}
     service._get_code_resource_lifecycle_service = Mock(return_value=lifecycle)
     service.invalidate_code_retrieval_cache = Mock()

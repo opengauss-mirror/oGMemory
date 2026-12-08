@@ -206,14 +206,12 @@ class SQLTraceEventStore(PoolAdapterMixin):
     def _ensure_table(self) -> None:
         from fs.sql_adapter.schema import ensure_schema
 
-        conn = self._get_connection()
-        try:
-            ensure_schema(conn, self.sql_dialect)
-        except Exception as exc:
-            conn.rollback()
-            raise RuntimeError(f"Failed to ensure trace schema: {exc}") from exc
-        finally:
-            self._return_connection(conn)
+        with self._schema_connection() as conn:
+            try:
+                ensure_schema(conn, self.sql_dialect)
+            except Exception as exc:
+                conn.rollback()
+                raise RuntimeError(f"Failed to ensure trace schema: {exc}") from exc
 
     def insert(
         self,
@@ -578,7 +576,7 @@ class SQLTraceEventStore(PoolAdapterMixin):
     def dreaming_trace_is_visible(self, evidence_uri, ctx):
         conn = self._get_connection()
         try:
-            self._bind_tenant(conn, ctx.account_id)
+            self.bind_context(conn, ctx)
             with conn.cursor() as cur:
                 cur.execute(
                     "SELECT owner_space, agent_id FROM trace_sessions "
@@ -604,11 +602,21 @@ class SQLTraceEventStore(PoolAdapterMixin):
         with before_persistent_write():
             if after_ordinal < 0 or limit < 1:
                 raise ValueError("after_ordinal must be non-negative and limit must be positive")
+        from core.tenant_scope import current_tenant_scope
+
         d = self.sql_dialect
         backfilled = False
         with self._borrowed_connection() as conn, sql_transaction_outcome(conn, commit_if=lambda: backfilled):
             self._bind_tenant(conn, account_id)
             with conn.cursor() as cur:
+                scope = current_tenant_scope()
+                if not d.capabilities.supports_rls and scope is not None and scope.scope_mode == "strict":
+                    owner_filter, owner_params = d.in_clause("owner_space", scope.owner_spaces)
+                    cur.execute(f"SELECT 1 FROM trace_sessions WHERE account_id = %s AND uri = %s "
+                                f"AND status = 'finalized' AND {owner_filter}",
+                                (account_id, evidence_uri, *owner_params))
+                    if cur.fetchone() is None:
+                        return {"events": [], "next_ordinal": after_ordinal, "done": True}
                 cur.execute(
                     """
                     SELECT 1
@@ -695,6 +703,10 @@ class SQLTraceEventStore(PoolAdapterMixin):
                     FROM trace_session_events
                     WHERE account_id = %s AND evidence_uri = %s
                       AND ordinal > %s
+                      AND EXISTS (SELECT 1 FROM trace_sessions parent
+                                  WHERE parent.account_id = trace_session_events.account_id
+                                    AND parent.uri = trace_session_events.evidence_uri
+                                    AND parent.status = 'finalized')
                     ORDER BY ordinal
                     LIMIT %s
                     """,
@@ -750,8 +762,8 @@ class SQLTraceEventStore(PoolAdapterMixin):
                 cur.execute(
                     """
                     UPDATE skill_candidates AS c
-                    SET assessment = COALESCE(c.assessment, '{}'::jsonb)
-                                     || jsonb_build_object('compaction', %s::jsonb),
+                    SET assessment = jsonb_set(COALESCE(c.assessment, '{}'::jsonb),
+                                               '{compaction}', %s::jsonb, true),
                         lease_until = NOW() + (%s * INTERVAL '1 second'),
                         updated_at = NOW()
                     FROM skill_candidate_evidence e
@@ -2078,10 +2090,8 @@ class SQLTraceEventStore(PoolAdapterMixin):
                     """
                     UPDATE skill_candidates AS c
                     SET capability_key = COALESCE(c.capability_key, %s),
-                        assessment = COALESCE(assessment, '{}'::jsonb)
-                                     || jsonb_build_object(
-                                         'staged_publication', %s::jsonb
-                                     ),
+                        assessment = jsonb_set(COALESCE(assessment, '{}'::jsonb),
+                                               '{staged_publication}', %s::jsonb, true),
                         updated_at = NOW()
                     FROM skill_candidate_evidence e
                     WHERE c.account_id = %s
@@ -2260,19 +2270,29 @@ class SQLTraceEventStore(PoolAdapterMixin):
                 raise ValueError("limit must be between 1 and 10000")
             unique_accounts = (
                 None if account_ids is None
-                else list(dict.fromkeys(str(item) for item in account_ids if item))[:limit]
+                else list(dict.fromkeys(str(item) for item in account_ids if item))
             )
-        now_sql = "NOW(6)" if self.sql_dialect.name == "mysql" else "NOW()"
+        if unique_accounts == []:
+            return []
+        d = self.sql_dialect
+        now_sql = "NOW(6)" if d.name == "mysql" else "NOW()"
         pending: list[str] = []
         with self._borrowed_connection() as conn:
-            if unique_accounts is None:
-                with sql_transaction_outcome(conn, write=False):
-                    with conn.cursor() as cur:
+            with sql_transaction_outcome(conn, write=False):
+                with conn.cursor() as cur:
+                    if unique_accounts is None:
                         cur.execute(
                             "SELECT account_id FROM skill_work_accounts ORDER BY updated_at ASC LIMIT %s",
                             (limit,),
                         )
-                        unique_accounts = [str(row[0]) for row in cur.fetchall()]
+                    else:
+                        account_filter, params = d.in_clause("account_id", unique_accounts)
+                        cur.execute(
+                            f"SELECT account_id FROM skill_work_accounts WHERE {account_filter} "
+                            "ORDER BY updated_at ASC, account_id LIMIT %s",
+                            (*params, limit),
+                        )
+                    unique_accounts = [str(row[0]) for row in cur.fetchall()]
             for account_id in unique_accounts:
                 owned = False
                 with sql_transaction_outcome(conn, commit_if=lambda: owned):

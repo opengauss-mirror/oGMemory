@@ -27,7 +27,7 @@ CREATE TABLE IF NOT EXISTS ogmem_xact_locks (
 CREATE TABLE IF NOT EXISTS context_nodes (
     uri          VARCHAR(512) NOT NULL PRIMARY KEY,
     account_id   VARCHAR(128) NOT NULL,
-    owner_space  VARCHAR(128) NOT NULL,
+    owner_space  VARCHAR(191) NOT NULL,
     category     VARCHAR(64)  NOT NULL,
     context_type VARCHAR(32)  NOT NULL,
     level        INT          NOT NULL DEFAULT 0,
@@ -377,6 +377,32 @@ CREATE TABLE IF NOT EXISTS code_workspace_sync_roots (
     PRIMARY KEY (account_id, root_id),
     INDEX idx_workspace_sync_due (account_id, lease_expires_at, updated_at)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_bin;
+
+CREATE TABLE IF NOT EXISTS code_workspace_sync_accounts (
+    account_id VARCHAR(128) NOT NULL PRIMARY KEY
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_bin;
+
+CREATE TRIGGER trg_remember_workspace_sync_account AFTER INSERT ON code_workspace_sync_roots
+FOR EACH ROW
+BEGIN
+    INSERT IGNORE INTO code_workspace_sync_accounts (account_id) VALUES (NEW.account_id);
+END;
+
+INSERT IGNORE INTO code_workspace_sync_accounts (account_id)
+SELECT DISTINCT account_id FROM code_workspace_sync_roots;
+
+CREATE TABLE IF NOT EXISTS outbox_known_accounts (
+    account_id VARCHAR(128) NOT NULL PRIMARY KEY
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_bin;
+
+CREATE TRIGGER trg_remember_outbox_account AFTER INSERT ON outbox_events
+FOR EACH ROW
+BEGIN
+    INSERT IGNORE INTO outbox_known_accounts (account_id) VALUES (NEW.account_id);
+END;
+
+INSERT IGNORE INTO outbox_known_accounts (account_id)
+SELECT DISTINCT account_id FROM outbox_events;
 
 -- Agent lifecycle traces
 CREATE TABLE IF NOT EXISTS trace_events (
