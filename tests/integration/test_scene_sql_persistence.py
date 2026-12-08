@@ -432,3 +432,39 @@ def test_canonical_adapter_publishes_current_fingerprints_across_source_refresh(
 def test_capacity_review_checkpoints_survive_sql_reload(scene_sql, exercise):
     pool, _, _, jobs, _, _ = scene_sql
     exercise(jobs, reopen=lambda _: SQLSceneJobStore(pool))
+
+
+def test_suspended_tenant_cache_does_not_block_maintenance(scene_sql):
+    from core.models import Role
+    from providers.unified_config import OgMemConfig
+    from server.memory_service import MemoryService
+    from session.session_manager import SessionManager
+    from session.session_state import SessionState
+
+    pool, fs, _, _, _, ctx = scene_sql
+    service = MemoryService(OgMemConfig(
+        provider="mock", vector_db_type="memory", storage_backend="sql",
+        sql_connection_string=pool.connection_string, sql_dialect=pool.dialect,
+        role_control_enabled=True, root_api_key="test-root", session_state_bridge_enabled=False,
+    ), defer_start=True)
+    root = replace(ctx, role=Role.ROOT, user_id="root")
+    keys = service.get_key_manager()
+    keys.create_account(ctx.account_id, ctx.user_id)
+    manager = SessionManager(get_context_fs=lambda: fs)
+    service._tenant_session_managers[ctx.account_id] = manager
+    try:
+        manager.add_message(ctx.session_id, "user", "maintenance checkpoint", ctx)
+        service._checkpoint_sessions_for_maintenance()
+        admin = service.get_tenant_admin_service()
+        assert admin.suspend_account(root, ctx.account_id)["status"] == "suspended"
+        service._tenant_session_managers[ctx.account_id] = manager
+        service._checkpoint_sessions_for_maintenance()
+        assert keys.set_account_status(ctx.account_id, "active")["status"] == "active"
+        uri = SessionState.state_uri(ctx.account_id, ctx.session_id)
+        assert "maintenance checkpoint" in fs.read_node(uri, ctx).content
+        reader = replace(ctx, account_id="read-only-account")
+        keys.create_account(reader.account_id, reader.user_id)
+        assert service.get_session_manager(reader).get_session(reader.session_id, reader)["message_count"] == 0
+        assert admin.suspend_account(root, reader.account_id)["status"] == "suspended"
+    finally:
+        service.shutdown(join_timeout=5)

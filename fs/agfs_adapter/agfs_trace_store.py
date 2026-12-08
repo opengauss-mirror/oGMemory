@@ -70,6 +70,7 @@ class AGFSTraceEventStore:
         self._max_turn_events = max_turn_events
         self._lock = threading.RLock()
         self._recovered_accounts: set[str] = set()
+        self._indexed_work_scopes: set[frozenset[str]] = set()
         self._root = f"{self._mount_prefix}/.ogmemory/trace-store/accounts"
         self._work_accounts_root = f"{self._mount_prefix}/.ogmemory/trace-store/work-accounts"
         self._work_accounts_index = (
@@ -220,9 +221,14 @@ class AGFSTraceEventStore:
         self._remove_if_present(path)
         self._remove_if_present(path + ".bak")
 
-    def _read_work_accounts(self) -> list[tuple[str, bool]]:
+    def _read_work_accounts(self, excluded=frozenset(), *, account_ids=None) -> list[tuple[str, bool]]:
+        excluded_paths = {self._work_account_path(account) for account in excluded}
+        paths = (self._record_paths(self._work_accounts_root) if account_ids is None
+                 else (self._work_account_path(account) for account in account_ids))
         accounts = []
-        for path in self._record_paths(self._work_accounts_root):
+        for path in paths:
+            if path in excluded_paths:
+                continue
             try:
                 record = json.loads(self._read_file(path).decode("utf-8"))
                 account_id = str(record["account_id"])
@@ -1821,14 +1827,15 @@ class AGFSTraceEventStore:
                 for key, items in rows[:limit]
             ]
 
-    def _all_account_ids(self) -> list[str]:
+    def _all_account_ids(self, excluded=frozenset()) -> list[str]:
+        excluded_keys = {self._account_key(account) for account in excluded}
         try:
             entries = self._client.ls(self._root)
         except AGFSClientError:
             return []
         accounts = []
         for entry in entries:
-            if not entry.get("isDir", False):
+            if not entry.get("isDir", False) or entry["name"] in excluded_keys:
                 continue
             try:
                 raw = self._read_file(f"{self._root}/{entry['name']}/state.json")
@@ -1849,29 +1856,44 @@ class AGFSTraceEventStore:
             return
         self._remove_work_account(account_id)
 
-    def _ensure_work_accounts_index(self) -> None:
+    def _work_accounts_index_ready(self, excluded) -> bool:
+        if excluded in self._indexed_work_scopes:
+            return True
         try:
             marker = json.loads(self._read_file(self._work_accounts_index).decode("utf-8"))
-            if marker.get("version") == 1:
-                return
-        except (FileNotFoundError, ValueError, json.JSONDecodeError):
-            pass
-        for account_id in self._all_account_ids():
-            if self._read_active_candidates(account_id):
+        except (FileNotFoundError, ValueError):
+            return False
+        return marker.get("version") == 1
+
+    def _ensure_work_accounts_index(self, excluded=frozenset()) -> None:
+        if self._work_accounts_index_ready(excluded):
+            return
+        indexed = dict(self._read_work_accounts(excluded))
+        for account_id in self._all_account_ids(excluded):
+            repair = indexed.get(account_id, False)
+            if self._read_active_candidates(account_id, repair_indexes=repair) and not repair:
                 self._write_work_account(account_id)
-        self._replace_file(self._work_accounts_index, b'{"version":1}')
+        if excluded:
+            self._indexed_work_scopes.add(excluded)
+        else:
+            self._replace_file(self._work_accounts_index, b'{"version":1}')
 
     def list_pending_skill_accounts(
-        self, *, account_ids: list[str] | None = None, limit: int = 1000
+        self, *, account_ids: list[str] | None = None, limit: int = 1000,
+        excluded_account_ids: tuple[str, ...] = (),
     ) -> list[str]:
         if limit < 1 or limit > 10000:
             raise ValueError("limit must be between 1 and 10000")
+        excluded = frozenset(excluded_account_ids)
         with self._lock:
             if account_ids is None:
-                self._ensure_work_accounts_index()
-                source = self._read_work_accounts()
+                self._ensure_work_accounts_index(excluded)
+                source = self._read_work_accounts(excluded)
             else:
-                source = [(account_id, False) for account_id in account_ids]
+                allowed = [account for account in account_ids if account not in excluded]
+                indexed = dict(self._read_work_accounts(account_ids=allowed))
+                source = [(account, False) for account in allowed if account not in indexed]
+                source.extend(indexed.items())
             values = dict(source)
             pending = []
             for account_id, repair_indexes in values.items():
@@ -1896,17 +1918,29 @@ class AGFSTraceEventStore:
                         break
         return pending
 
-    def count_skill_work_accounts(self) -> int:
+    def count_skill_work_accounts(self, *, account_ids=None, excluded_account_ids=()) -> int:
+        excluded = frozenset(excluded_account_ids)
         with self._lock:
-            self._ensure_work_accounts_index()
+            indexed = dict(self._read_work_accounts(excluded, account_ids=account_ids))
+            if account_ids is None:
+                account_ids = indexed if self._work_accounts_index_ready(excluded) else self._all_account_ids(excluded)
             return sum(
-                1
-                for account_id, repair_indexes in self._read_work_accounts()
-                if any(
-                    item.get("state") in {"pending", "assessed", "processing"}
-                    for item in self._read_active_candidates(
-                        account_id,
-                        repair_indexes=repair_indexes,
-                    )
-                )
+                self._has_skill_backlog(account, indexed.get(account, True))
+                for account in dict.fromkeys(account_ids) if account not in excluded
             )
+
+    def _has_skill_backlog(self, account_id, scan_candidates):
+        if not scan_candidates:
+            work, _ = self._read_collection(account_id, "candidate_work")
+            return any(
+                self._candidate_active(self._read_record(account_id, "candidates", candidate_id) or {})
+                for candidate_id in work
+            )
+        candidates, _ = self._read_collection(account_id, "candidates")
+        if not candidates:
+            try:
+                raw = self._read_file(self._state_path(account_id))
+            except FileNotFoundError:
+                return False
+            candidates = json.loads(raw).get("candidates", {})
+        return any(self._candidate_active(candidate) for candidate in candidates.values())

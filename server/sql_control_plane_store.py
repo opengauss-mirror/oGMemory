@@ -459,6 +459,47 @@ class SQLControlPlaneStore(PoolAdapterMixin):
         agent["created_at"] = self._format_iso(agent["created_at"])
         return agent
 
+    def get_account(self, account_id: str) -> dict | None:
+        conn = self._get_connection()
+        try:
+            with conn.cursor() as cur:
+                cur.execute("SELECT status, authz_rev, created_at FROM cp_accounts WHERE account_id=%s",
+                            (account_id,))
+                row = cur.fetchone()
+                return ({"account_id": account_id, "status": row[0], "authz_rev": row[1],
+                         "created_at": self._format_iso(row[2])} if row else None)
+        finally:
+            conn.rollback()
+            self._return_connection(conn)
+
+    def set_account_status(self, account_id: str, status: str) -> dict:
+        from core.tenant_scope import account_fence_key
+        conn = self._get_connection()
+        try:
+            with conn.cursor() as cur:
+                self.sql_dialect.acquire_xact_lock(cur, account_fence_key(account_id))
+                lock_space_account(cur, account_id, dialect=self.sql_dialect)
+                cur.execute("SELECT status, authz_rev FROM cp_accounts WHERE account_id=%s FOR UPDATE",
+                            (account_id,))
+                row = cur.fetchone()
+                if row is None:
+                    raise FileNotFoundError("account not found")
+                if row[0] == "deleted" and status != "deleted":
+                    raise ValueError("account is deleted")
+                if row[0] == "deleting" and status != "deleting":
+                    raise ValueError("account deletion is in progress")
+                revision = row[1] + (row[0] != status)
+                cur.execute("UPDATE cp_accounts SET status=%s, authz_rev=%s WHERE account_id=%s",
+                            (status, revision, account_id))
+            conn.commit()
+            self._snapshots.values = {}
+            return {"account_id": account_id, "status": status, "authz_rev": revision}
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            self._return_connection(conn)
+
     def create_account_with_admin(self, account_id: str, user_id: str, key: str) -> None:
         key_col = self._col("key")
         conn = self._get_connection()
@@ -651,6 +692,8 @@ class SQLControlPlaneStore(PoolAdapterMixin):
         key_col = self._col("key")
         with self._connection_transaction() as conn:
             with conn.cursor() as cur:
+                if account_id:
+                    self.bind_tenant(conn, account_id, wait_for_fence=False)
                 lock_space_account(cur, account_id or "__accounts__", dialect=self.sql_dialect)
                 had_admin = False
                 if preserve_admin:
