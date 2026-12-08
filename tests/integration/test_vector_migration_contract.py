@@ -106,7 +106,7 @@ def test_shared_record_and_empty_target_contract(vector_target):
     index.check_migration_target()
     original = record()
     index.upsert([original])
-    restored = index.get_record(original.id)
+    restored = index.get_record(original.id, account_id="acme")
     assert (restored.id, restored.uri, restored.level, restored.text) == (
         original.id,
         original.uri,
@@ -127,8 +127,8 @@ def test_shared_record_and_empty_target_contract(vector_target):
 def test_shared_retained_schema_dimension_contract(vector_target):
     index = vector_target()
     index.upsert([record()])
-    index.delete(["contract"])
-    assert index.count() == 0
+    index.delete(["contract"], account_id="acme")
+    assert index.count({"account_id": "acme"}) == 0
     with pytest.raises(ValueError, match="dimension|schema"):
         incompatible = vector_target(4)
         incompatible.check_migration_target()
@@ -151,6 +151,8 @@ def test_vector_backup_restores_original_records_and_embeddings(vector_target, t
         legacy_node_id = str(uuid.uuid4())
         conn = index._get_connection()
         try:
+            from providers.tenant_index import bind_index_scope
+            bind_index_scope(conn, original.filters)
             with conn.cursor() as cur:
                 cur.execute(f"UPDATE {index._table_name} SET space_id=NULL WHERE id=%s", (original.id,))
                 cur.execute("CREATE TABLE context_nodes (uri TEXT, account_id TEXT, node_id UUID)")
@@ -160,8 +162,8 @@ def test_vector_backup_restores_original_records_and_embeddings(vector_target, t
         finally:
             index._return_connection(conn)
         assert index.migrate_legacy_rows()
-        assert index.get_record(original.id).metadata["node_id"] == legacy_node_id
-        assert index.get_records([original.id])[0].metadata["node_id"] == legacy_node_id
+        assert index.get_record(original.id, account_id="acme").metadata["node_id"] == legacy_node_id
+        assert index.get_records([original.id], account_id="acme")[0].metadata["node_id"] == legacy_node_id
         assert not index.search_by_vector([1.0, 0.0, 0.0], original.filters, 10)
         broad = {k: v for k, v in original.filters.items() if k != "space_id"}
         hits = index.search_by_vector([1.0, 0.0, 0.0], broad, 10)
@@ -169,14 +171,14 @@ def test_vector_backup_restores_original_records_and_embeddings(vector_target, t
     backup = VectorBackup(index)
     path = tmp_path / "vectors.sqlite"
     manifest = backup.capture(path)
-    stored = index.get_record(original.id)
-    index.delete([original.id])
+    stored = index.get_record(original.id, account_id="acme")
+    index.delete([original.id], account_id="acme")
     index.upsert([replace(original, id="new", text="new")])
     backup.restore(path, manifest)
-    assert index.get_record("new") is None
+    assert index.get_record("new", account_id="acme") is None
     if legacy_node_id is not None:
         assert not index.search_by_vector([1.0, 0.0, 0.0], original.filters, 10)
         broad = {k: v for k, v in original.filters.items() if k != "space_id"}
         hits = index.search_by_vector([1.0, 0.0, 0.0], broad, 10)
         assert hits[0].metadata["node_id"] == legacy_node_id
-    assert index.get_record(original.id) == stored
+    assert index.get_record(original.id, account_id="acme") == stored

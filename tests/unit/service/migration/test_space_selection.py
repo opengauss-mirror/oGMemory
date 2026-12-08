@@ -37,7 +37,7 @@ def test_whole_space_selection(case, reason, monkeypatch):
     existing = Mock()
     existing.has_records.return_value = case == 'business'
     vector = Mock()
-    vector.count.return_value = int(case == 'vector')
+    vector.migration_record_count.return_value = int(case == 'vector')
     if case == 'vector_free':
         vector = None
     result = select_spaces({'source_backend': 'sql', 'shared_spaces': source}, spaces,

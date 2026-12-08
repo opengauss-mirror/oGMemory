@@ -42,6 +42,7 @@ from typing import Any
 
 from core.clip_lookup import clip_ordinal
 from core.models import IndexRecord
+from m3.config import M3BENCH_USER_ID
 from core.temporal import seconds, temporal_metadata, within_scope
 from core.transcript_lexical import transcript_score, validate_transcript_request
 from m3.context_retrieval import neighbor_plan, validate_context_options
@@ -260,6 +261,7 @@ class EpisodicSearcher:
                 text=rec.get("text", ""),
                 filters={
                     "account_id": account_id,
+                    "owner_space": f"user:{M3BENCH_USER_ID}",
                     "video_id": video_id,
                     "extractor_type": "episodic_memory_generator",
                 },
@@ -382,7 +384,7 @@ class EpisodicSearcher:
 
         # Build the scope filter set. account_id is always present so
         # we don't accidentally return another tenant's clips.
-        filters: dict[str, Any] = {"account_id": self._account_id}
+        filters: dict[str, Any] = {"account_id": self._account_id, "owner_space": f"user:{M3BENCH_USER_ID}"}
         if video_id is not None:
             filters["video_id"] = str(video_id)
         if before_clip is not None:
@@ -415,7 +417,7 @@ class EpisodicSearcher:
         for seed in seed_hits:
             # SeedHit has no id; M3 writers derive it from URI and level.
             rec = (
-                self._index.get_record(IndexRecord.generate_id(seed.uri, seed.level))
+                self._index.get_record(IndexRecord.generate_id(seed.uri, seed.level), account_id=filters["account_id"])
                 if hasattr(self._index, "get_record") else None
             )
             fallback_meta = seed.metadata or {}
@@ -451,7 +453,7 @@ class EpisodicSearcher:
         if transcript_top_k:
             lexical = []
             for seed in lexical_search(query=query, filters=filters, top_k=transcript_top_k):
-                rec = get_record(IndexRecord.generate_id(seed.uri, seed.level))
+                rec = get_record(IndexRecord.generate_id(seed.uri, seed.level), account_id=filters["account_id"])
                 if rec is None or rec.filters.get("account_id") != self._account_id:
                     continue
                 if rec.filters.get("extractor_type") != "episodic_memory_generator":
@@ -694,7 +696,7 @@ def run(args: argparse.Namespace) -> int:
             runtime = _replace(runtime, vector_index_pool_size=int(args.vector_index_pool_size))
         if args.vector_index_backend:
             runtime = _replace(runtime, vector_index_backend=args.vector_index_backend)
-        vi = build_m3_vector_index(runtime)
+        vi = build_m3_vector_index(runtime, initialize_schema=False)
         searcher = EpisodicSearcher.from_vector_index(
             vi,
             embedder=embedder,

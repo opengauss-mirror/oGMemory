@@ -68,6 +68,7 @@ from core.graph_models import (
 )
 from core.interfaces import GraphStore
 from core.models import RequestContext
+from core.tenant_scope import DBTenantScope, current_tenant_scope
 from core.temporal import (
     boundary_transcript,
     contains_time,
@@ -952,7 +953,10 @@ class GraphService:
         # silently dropped — defense in depth against partial writes
         # during indexing.
         if self._vector_index is not None:
+            tenant = current_tenant_scope() or DBTenantScope.from_context(ctx)
             vi_filters: dict = {"account_id": ctx.account_id}
+            if tenant.owner_spaces:
+                vi_filters["owner_space"] = list(tenant.owner_spaces)
             if video_id is not None:
                 vi_filters["video_id"] = video_id
             if before_clip is not None:

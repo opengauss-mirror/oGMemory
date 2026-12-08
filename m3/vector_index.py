@@ -51,15 +51,16 @@ if TYPE_CHECKING:
     from m3.config import M3RuntimeConfig
 
 
-def build_m3_vector_index(runtime: "M3RuntimeConfig") -> "VectorIndex":
+def build_m3_vector_index(
+    runtime: "M3RuntimeConfig",
+    *,
+    initialize_schema: bool = True,
+) -> "VectorIndex":
     """Construct a :class:`VectorIndex` from the M3 runtime config.
 
-    The returned instance is fully constructed (``_ensure_table`` has
-    already run for OpenGauss) so callers can immediately upsert /
-    search without a second bootstrap step. The caller owns the
-    lifecycle — close any pool / persistent-client resources when
-    the pipeline ends (OpenGaussVectorIndex cleans up on GC; Chroma
-    flushes per upsert so no explicit close is needed).
+    OpenGauss prepares the table by default. Query callers open a
+    provisioned table with ``initialize_schema=False`` and a SELECT-only role.
+    The caller owns the lifecycle of pools and persistent clients.
 
     Raises:
         NotImplementedError: If ``runtime.vector_index_backend`` is
@@ -91,6 +92,7 @@ def build_m3_vector_index(runtime: "M3RuntimeConfig") -> "VectorIndex":
             pool_size=runtime.vector_index_pool_size,
             dimension=runtime.embedding_dimension,
             dialect="postgresql" if backend == "pgvector" else "opengauss",
+            initialize_schema=initialize_schema,
         )
 
     if backend == "chroma":

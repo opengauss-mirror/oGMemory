@@ -11,7 +11,7 @@ def indexed_extraction(index, ext, raw, account_id):
     from core.models import IndexRecord
     metadata = raw.metadata or {}
     uri = episodic_uri(account_id, metadata.get("video_id", ""), metadata.get("clip_id"))
-    record = index.get_record(IndexRecord.generate_id(uri, level=2))
+    record = index.get_record(IndexRecord.generate_id(uri, level=2), account_id=account_id)
     if record is None or record.filters.get("account_id") != account_id:
         return False
     if record.metadata.get("extracted_node_id") != ext.node_id:
@@ -35,7 +35,7 @@ def current_text_is_indexed(ctx, stage):
         if not text:
             continue
         uri = episodic_uri(ctx.account_id, *key)
-        saved = ctx.vector_index.get_record(IndexRecord.generate_id(uri, level=2))
+        saved = ctx.vector_index.get_record(IndexRecord.generate_id(uri, level=2), account_id=ctx.account_id)
         if (saved is None or saved.filters.get("account_id") != ctx.account_id
                 or saved.text != text):
             return False

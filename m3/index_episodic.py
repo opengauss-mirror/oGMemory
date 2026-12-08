@@ -32,7 +32,7 @@ from pathlib import Path
 from typing import Any
 
 from core.temporal import temporal_metadata
-from m3.config import load_m3_runtime_config
+from m3.config import M3BENCH_USER_ID, load_m3_runtime_config
 
 logger = logging.getLogger(__name__)
 
@@ -694,6 +694,7 @@ def _upsert_to_vector_index(
             text=ir.get("text", ""),
             filters={
                 "account_id": args.account_id,
+                "owner_space": f"user:{M3BENCH_USER_ID}",
                 "video_id": video_id,
                 "extractor_type": "episodic_memory_generator",
             },

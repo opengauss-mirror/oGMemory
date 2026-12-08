@@ -158,7 +158,7 @@ def sql_index():
 
 def test_sql_query_is_bound_scoped_and_not_vector_retrieval():
     index, conn, cursor = sql_index()
-    index.search_by_transcript("ALBUM ' OR 1=1", {"account_id": "a", "video_id": "v", "before_clip": 2, "before_sec": 15, "extractor_type": ["episodic_memory_generator"]}, 3)
+    index.search_by_transcript("ALBUM ' OR 1=1", {"account_id": "a", "owner_space": "user:m3bench-user", "video_id": "v", "before_clip": 2, "before_sec": 15, "extractor_type": ["episodic_memory_generator"]}, 3)
     sql, params = cursor.execute.call_args.args
     assert "POSITION" in sql and "transcript_search_text" in sql
     assert "ORDER BY score DESC, uri ASC" in sql and "LIMIT %(topk)s" in sql
@@ -172,13 +172,13 @@ def test_sql_query_is_bound_scoped_and_not_vector_retrieval():
 
 def test_sql_no_connection_on_empty_query_or_missing_scope_and_cleanup_on_error():
     index, conn, cursor = sql_index()
-    assert index.search_by_transcript("!!!", {"account_id": "a", "video_id": "v"}, 1) == []
+    assert index.search_by_transcript("!!!", {"account_id": "a", "owner_space": "user:m3bench-user", "video_id": "v"}, 1) == []
     with pytest.raises(ValueError):
         index.search_by_transcript("album", {}, 1)
     index._get_connection.assert_not_called()
     cursor.execute.side_effect = RuntimeError("database failure")
     with pytest.raises(RuntimeError):
-        index.search_by_transcript("album", {"account_id": "a", "video_id": "v"}, 1)
+        index.search_by_transcript("album", {"account_id": "a", "owner_space": "user:m3bench-user", "video_id": "v"}, 1)
     conn.rollback.assert_called_once()
     index._return_connection.assert_called_once_with(conn)
 
@@ -204,7 +204,7 @@ def test_sql_upsert_overwrites_derived_field_without_mutating_record(monkeypatch
     monkeypatch.setattr("providers.vector_index.opengauss_index.Json", lambda obj: obj)
     index, conn, cursor = sql_index()
     rec = IndexRecord(id="r", uri="m3://v/r", level=2, text="description secret",
-                      filters={"account_id": "a", "video_id": "v"},
+                      filters={"account_id": "a", "owner_space": "user:m3bench-user", "video_id": "v"},
                       metadata={"_embedding": [1., 0.], **asr("ALBUM"), "transcript_search_text": "stale"})
     index.upsert([rec])
     params = cursor.execute.call_args.args[1]

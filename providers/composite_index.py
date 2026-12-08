@@ -17,9 +17,12 @@ from core.lexical import (
     LexicalIndex,
     lexical_record_from_index_record,
     lexical_scopes_from_index_records,
+    purge_lexical_account,
 )
 from core.models import IndexRecord
 from core.projection_ownership import check_projection_owner
+from core.tenant_scope import DBTenantScope, tenant_scope
+from providers.tenant_index import active_account, index_scope
 
 logger = logging.getLogger(__name__)
 
@@ -112,7 +115,12 @@ class CompositeProjectionWriter:
                 except Exception:
                     check_projection_owner()
                     self._best_effort_callback(self._on_records_failed, records)
-                    self._best_effort_lexical_delete([record.id for record in records])
+                    ids_by_account: dict[str, list[str]] = {}
+                    for record in records:
+                        ids_by_account.setdefault(record.filters["account_id"], []).append(record.id)
+                    for account, ids in sorted(ids_by_account.items()):
+                        with tenant_scope(DBTenantScope(account, "system_worker")):
+                            self._best_effort_lexical_delete(ids)
                     raise
 
     def _best_effort_lexical_delete(self, record_ids: list[str]) -> None:
@@ -121,12 +129,13 @@ class CompositeProjectionWriter:
         except Exception:
             self._best_effort_callback(self._on_scope_unknown_failed)
 
-    def delete(self, ids: list[str]) -> None:
+    def delete(self, ids: list[str], *, account_id: str = "") -> None:
         if not ids:
             return
-        with self._projection_lock:
+        account = active_account(account_id)
+        with self._projection_lock, tenant_scope(index_scope({"account_id": account})):
             if self.vector_index is not None:
-                self.vector_index.delete(ids)
+                self.vector_index.delete(ids, account_id=account)
             try:
                 self.lexical_index.delete(ids)
             except Exception:
@@ -137,7 +146,7 @@ class CompositeProjectionWriter:
         with self._projection_lock:
             count = self.vector_index.delete_account_data(account_id) if self.vector_index is not None else None
             try:
-                lexical_count = self.lexical_index.delete_scope(account_id=account_id)
+                lexical_count = purge_lexical_account(self.lexical_index, account_id)
             except Exception:
                 self._best_effort_callback(self._on_scope_unknown_failed)
                 raise
@@ -151,6 +160,15 @@ class CompositeProjectionWriter:
             except Exception:
                 self._best_effort_callback(self._on_scope_unknown_failed)
                 raise
+            return lexical_count if count is None else count
+
+    def purge_account_data(self, account_id: str) -> int:
+        with self._projection_lock:
+            count = None
+            if self.vector_index is not None:
+                purge = getattr(self.vector_index, "purge_account_data", self.vector_index.delete_account_data)
+                count = purge(account_id)
+            lexical_count = purge_lexical_account(self.lexical_index, account_id)
             return lexical_count if count is None else count
 
     def close(self, timeout: float = 5.0) -> bool:

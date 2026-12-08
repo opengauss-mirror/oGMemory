@@ -3421,10 +3421,16 @@ class MemoryService:
             from fs.sql_adapter.pool import sql_connections_match
             pool = None
             vector_dsn = getattr(self._provider_cfg, "opengauss_connection_string", None)
+            vector_schema_dsn = getattr(self._cfg, "vector_db_schema_connection_string", None)
             if (self._use_sql
                     and str(self._provider_cfg.vector_db_type).strip().casefold() == "opengauss"
                     and self._cfg.sql_dialect in {"auto", "postgresql", "opengauss"}
-                    and sql_connections_match(vector_dsn, self._cfg.sql_connection_string)):
+                    and sql_connections_match(vector_dsn, self._cfg.sql_connection_string)
+                    and (
+                        not vector_schema_dsn
+                        or sql_connections_match(vector_schema_dsn,
+                                                 self._cfg.sql_schema_connection_string)
+                    )):
                 pool = self._get_shared_sql_pool()
             vector_index = None
             if not self._agfs_retrieval_enabled:
@@ -4335,6 +4341,7 @@ class MemoryService:
                 ),
                 owner_scope_filter_enabled=(
                     self._cfg.shared_spaces_enabled
+                    or self._cfg.vector_db_type.strip().casefold() == "opengauss"
                     or getattr(self._cfg, "retrieval_owner_scope_filter_enabled", False)
                 ),
                 hybrid_enabled=getattr(self._cfg, "retrieval_hybrid_enabled", False),

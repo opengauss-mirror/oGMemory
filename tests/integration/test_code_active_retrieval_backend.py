@@ -27,6 +27,7 @@ from core.models import (
     RetrievedBlock,
     SearchMemoryResult,
 )
+from core.resource_identity import resource_owner_space
 from index.outbox_worker import OutboxWorker
 from providers.embedder.mock_embedder import MockEmbedder
 from providers.relation_store.sql_relation_store import SQLRelationStore
@@ -134,7 +135,7 @@ def sql_backend() -> _SqlBackend:
 
     account_id = f"active-real-{uuid.uuid4().hex[:12]}"
     other_account_id = f"active-other-{uuid.uuid4().hex[:12]}"
-    pool = SharedConnectionPool(dsn, pool_size=8)
+    pool = SharedConnectionPool(dsn, pool_size=8, dialect="auto")
     fs = SQLContextFS(pool=pool)
     outbox = SQLOutboxStore(pool=pool, fs=fs)
     relations = SQLRelationStore(pool=pool)
@@ -158,19 +159,11 @@ def sql_backend() -> _SqlBackend:
 
             conn = psycopg2.connect(dsn)
             try:
-                with conn.cursor() as cur:
-                    cur.execute(
-                        "DELETE FROM relation_edges WHERE account_id = ANY(%s)",
-                        ([account_id, other_account_id],),
-                    )
-                    cur.execute(
-                        "DELETE FROM outbox_events WHERE account_id = ANY(%s)",
-                        ([account_id, other_account_id],),
-                    )
-                    cur.execute(
-                        "DELETE FROM context_nodes WHERE account_id = ANY(%s)",
-                        ([account_id, other_account_id],),
-                    )
+                for account in (account_id, other_account_id):
+                    SQLContextFS.bind_tenant(conn, account)
+                    with conn.cursor() as cur:
+                        for table in ("relation_edges", "outbox_events", "context_nodes"):
+                            cur.execute(f"DELETE FROM {table} WHERE account_id = %s", (account,))
                 conn.commit()
             finally:
                 conn.close()
@@ -249,6 +242,7 @@ class _RealProviderReadAPI:
         del kwargs
         filters = {
             "account_id": ctx.account_id,
+            "owner_space": resource_owner_space(ctx.account_id),
             "context_type": context_type,
             "resource_type": resource_type,
         }

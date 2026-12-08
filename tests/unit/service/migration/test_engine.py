@@ -89,7 +89,7 @@ def archive():
 class Indexes:
     def __init__(self, cfg):
         self.count = 0
-        self.vector = SimpleNamespace(iter_records=lambda: iter(()), get_record=lambda _: None, count=lambda: 0, check_migration_target=lambda **kw: None)
+        self.vector = SimpleNamespace(iter_records=lambda: iter(()), get_record=lambda _, **kw: None, count=lambda: 0, check_migration_target=lambda **kw: None)
         self.embedder = SimpleNamespace(model='mock')
 
     def check_empty(self):

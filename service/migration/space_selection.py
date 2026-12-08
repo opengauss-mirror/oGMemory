@@ -28,8 +28,9 @@ def select_spaces(manifest, spaces, cfg, adapter, existing, vector):
             elif source['schema_sha256'] != target['schema_sha256']:
                 reason = SpaceSkipReason.SCHEMA.value
         if reason is None:
-            if (existing.has_records()
-                    or next(catalog.records(), None) is not None or (vector is not None and vector.count())):
+            count_vectors = None if vector is None else getattr(vector, 'migration_record_count', vector.count)
+            if (existing.has_records() or next(catalog.records(), None) is not None
+                    or (count_vectors is not None and count_vectors())):
                 reason = SpaceSkipReason.NOT_EMPTY.value
             else:
                 reason = spaces.target_identity_error(adapter.conn)

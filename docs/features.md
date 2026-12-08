@@ -37,6 +37,8 @@ oGMemory 是面向 AI Agent 与企业应用的多租户长期记忆与上下文�
 
 ### 启用角色控制与初始化租户
 
+独立 openGauss 向量库可用 `vector_db.schema_connection_string`（环境变量 `VECTOR_DB_SCHEMA_CONNECTION_STRING`）指定向量库的建表角色连接，检索和投影使用 `vector_db.connection_string` 指定的运行连接。
+
 生产与多用户场景应开启 `auth.role_control_enabled`，形成 **`ROOT`（部署管理员） → `accounts`（租户） → `users`（用户） → `agents`（Agent）** 的隔离边界：
 
 ```yaml

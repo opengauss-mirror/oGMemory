@@ -163,6 +163,13 @@ class HybridLexicalIndex(LexicalIndex, LexicalCheckpointStore, Protocol):
     """Exact lexical capability set required by hybrid retrieval."""
 
 
+def purge_lexical_account(index: LexicalIndex, account_id: str) -> int:
+    purge = getattr(index, "delete_account_data", None)
+    if callable(purge):
+        return purge(account_id)
+    return index.delete_scope(account_id=account_id)
+
+
 def lexical_record_from_index_record(record: IndexRecord) -> LexicalRecord:
     """Create a minimal lexical projection from the shared index record."""
 

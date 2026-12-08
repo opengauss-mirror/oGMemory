@@ -219,6 +219,47 @@ python -c 'from m3.qa import main_react_qa; raise SystemExit(main_react_qa())' \
 
 输出的 `qa-results.jsonl` 包含 `predicted_answer`、实际检索轮次 `search_rounds` 以及可回溯到具体片段与时间戳的 `search_history`。
 
+### 5.4 升级后重建旧版 M3 向量索引
+
+启用向量表行级隔离后，旧版缺少 `owner_space` 的 M3 向量需要重建。保留旧表，用原账户、原始 `episodic_memory.jsonl` 和原 Embedding 模型及维度写入一张新表。`m3-build.yaml` 的 `vector_db.connection_string` 使用维护角色。`m3-query.yaml` 使用普通查询角色，需有目标 schema 的 `USAGE` 权限和新表的 `SELECT` 权限。两份配置使用相同的向量库和 Embedding 设置。
+
+```bash
+NEW_TABLE=m3_episodic_vectors_v2
+ACCOUNT_ID=acme                    # 替换为原入库账户
+VIDEO_ID=demo-001                  # 替换为原视频编号
+
+python -m m3.index_episodic --config ./m3-build.yaml --account-id "$ACCOUNT_ID" \
+  --episodic-jsonl ./m3-work/episodic_memory.jsonl \
+  --vector-index-table-name "$NEW_TABLE" --output-index ./episodic_index_v2.jsonl
+
+python -m m3.search --config ./m3-query.yaml --account-id "$ACCOUNT_ID" \
+  --vector-index-table-name "$NEW_TABLE" --video "$VIDEO_ID" \
+  --query '能定位到原有片段的问题' --top-k 5 --json
+```
+
+原索引包含语音转写时，重建命令同时传入 `--asr-manifest` 和原 `voice_asr.jsonl` 路径。缺少原抽取清单时，可在新工作目录按 5.3 节用原视频、账户与流水线设置重新入库，并将该次运行的 `m3.vector_index.table_name` 指向新表。
+
+逐个账户重建原有清单。确认原视频的 `video_id`、`clip_id` 能在新表命中，并用部署的查询角色验证召回。验证通过后，将问答、检索和后续入库配置的 `m3.vector_index.table_name` 切到新表。
+
+#### Chroma 持久化索引
+
+旧版 Chroma 向量缺少归属信息时，也需用原清单重新入库。先停止使用该索引的进程，在原 M3 进程的工作目录备份 `.ogmem_data/chroma/m3`。M3 CLI 在此目录打开 `m3_episodic_vectors` 集合，重建和验证均在同一工作目录执行。
+
+```bash
+BACKUP_DIR=$(mktemp -d .ogmem_data/chroma/m3-before-upgrade.XXXXXX)
+cp -a .ogmem_data/chroma/m3 "$BACKUP_DIR/"
+
+ACCOUNT_ID=acme                    # 替换为原入库账户
+python -m m3.index_episodic --config ./m3.yaml --account-id "$ACCOUNT_ID" \
+  --vector-index-backend chroma --episodic-jsonl ./m3-work/episodic_memory.jsonl \
+  --output-index ./m3-work/episodic_index_chroma_v2.jsonl
+
+python -m m3.search --config ./m3.yaml --account-id "$ACCOUNT_ID" \
+  --vector-index-backend chroma --query '能定位到原有片段的问题' --top-k 5 --json
+```
+
+逐账户处理原入库清单，沿用原 Embedding 模型和维度。有原转写清单时，重建命令同时传入 `--asr-manifest`。重跑相同账户、视频和片段会更新同一条向量。查询结果用 `uri` 中的账户、`videos/<视频>` 和 `clips/<片段>` 核对召回。完成各账户验证后恢复服务。
+
 ---
 
 ## 6. 效果验证与常见问题排查

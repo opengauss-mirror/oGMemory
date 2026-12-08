@@ -166,7 +166,7 @@ def test_live_extraction_keeps_ownership_after_claim_expiry(agfs_server_info):
         first.join(20)
         assert first.exitcode == second.exitcode == 0
         stats = dict(results.get(timeout=2) for _ in range(2))
-        assert stats["second"]["skipped"] == 1, stats
+        assert stats["second"]["processed"] == stats["second"]["failed"] == 0, stats
         assert stats["first"]["succeeded"] == 1, stats
         assert outbox._agent_event_done(event)
         node = fs.read_node(f"ctx://{ctx.account_id}/agents/a/memories/experiences/batch_planning", ctx)

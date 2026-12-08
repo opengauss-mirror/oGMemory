@@ -519,7 +519,7 @@ class MigrationService:
                         new_ids = {item.id for item in records_for_node(record)}
                         obsolete = [item.id for item in records_for_node(old) if item.id not in new_ids]
                         if obsolete:
-                            indexes.vector.delete(obsolete)
+                            indexes.vector.delete(obsolete, account_id=old['account_id'])
                 count = indexes.rebuild(plan.inventory, progress, changed=lambda: plan.changes('nodes'))
                 if selection and selection['action'] == 'import':
                     adapter.publish_space_projections(incoming.spaces.records('space_nodes'), indexes.vector)

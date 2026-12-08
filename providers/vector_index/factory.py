@@ -68,7 +68,10 @@ def _create_opengauss(config) -> VectorIndex:
         table_name=config.opengauss_table_name,
         pool_size=config.opengauss_pool_size,
         dialect=getattr(config, "vector_db_dialect", None),
+        schema_connection_string=getattr(config, "sql_schema_connection_string", None),
+        enforce_db_isolation=getattr(config, "tenancy_enforce_db_isolation", False),
     )
+
 
 
 def _create_chroma(config) -> VectorIndex:

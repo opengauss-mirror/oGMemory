@@ -157,14 +157,15 @@ class ChromaVectorIndex(VectorIndex):
                     metadatas=metadatas[start:end],
                 )
 
-    def delete(self, ids: list[str]) -> None:
+    def delete(self, ids: list[str], *, account_id: str = "") -> None:
         if not ids:
             return
         batch_size = self._provider_batch_size()
         with self._locked():
             check_projection_owner()
             for start in range(0, len(ids), batch_size):
-                self._collection.delete(ids=ids[start : start + batch_size])
+                self._collection.delete(ids=ids[start : start + batch_size],
+                                        **({"where": {"account_id": account_id}} if account_id else {}))
 
     def search_by_vector(
         self,
@@ -506,7 +507,9 @@ class ChromaVectorIndex(VectorIndex):
                 except Exception as exc:
                     raise ValueError("target Chroma index dimension could not be validated") from exc
 
-    def get_record(self, record_id: str, *, include_embedding: bool = True) -> IndexRecord | None:
+    def get_record(
+        self, record_id: str, *, account_id: str = "", include_embedding: bool = True,
+    ) -> IndexRecord | None:
         """Fetch one :class:`IndexRecord` by id.
 
         Returns ``None`` when no row matches. Mirrors the
@@ -524,6 +527,7 @@ class ChromaVectorIndex(VectorIndex):
         result = self._collection.get(
             ids=[record_id],
             include=["documents", "metadatas"] + (["embeddings"] if include_embedding else []),
+            **({"where": {"account_id": account_id}} if account_id else {}),
         )
         ids = (result or {}).get("ids") or []
         if not ids:

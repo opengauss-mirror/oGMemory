@@ -62,6 +62,8 @@ class ProviderConfig:
     opengauss_dimension: int = 1024
     opengauss_table_name: str = "vector_index"
     opengauss_pool_size: int = 5
+    sql_schema_connection_string: str | None = field(default=None, repr=False)
+    tenancy_enforce_db_isolation: bool = False
 
     # ChromaDB configuration
     chroma_persist_directory: str = ".chroma_data"
@@ -117,6 +119,15 @@ class ProviderConfig:
     @classmethod
     def from_ogmem_config(cls, cfg: OgMemConfig) -> ProviderConfig:
         """Create a provider-focused projection from an OgMemConfig instance."""
+        from fs.sql_adapter.pool import sql_connections_match
+
+        vector_schema_dsn = cfg.vector_db_schema_connection_string
+        if not vector_schema_dsn and (
+            not cfg.sql_connection_string
+            or sql_connections_match(cfg.sql_connection_string, cfg.opengauss_connection_string)
+        ):
+            vector_schema_dsn = cfg.sql_schema_connection_string
+
         return cls(
             provider=cfg.provider,  # type: ignore
             openai_api_key=cfg.openai_api_key,
@@ -141,6 +152,8 @@ class ProviderConfig:
             opengauss_dimension=cfg.opengauss_dimension,
             opengauss_table_name=cfg.opengauss_table_name,
             opengauss_pool_size=cfg.opengauss_pool_size,
+            sql_schema_connection_string=vector_schema_dsn,
+            tenancy_enforce_db_isolation=cfg.tenancy_enforce_db_isolation,
             chroma_persist_directory=cfg.chroma_persist_directory,
             chroma_collection_name=cfg.chroma_collection_name,
             milvus_uri=cfg.milvus_uri,

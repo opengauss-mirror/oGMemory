@@ -32,6 +32,7 @@ from core.errors import NodeNotFoundError, WriteRejectedBeforePersistenceError
 from core.interfaces import LLM, ContextFS, Embedder, VectorIndex
 from core.models import IndexRecord, OutboxEvent, RequestContext
 from core.projection_ownership import projection_owner
+from index.index_record_builder import _extract_account_id
 from index.vector_projection import VectorProjection
 from providers.token_tracker import (
     distributed_usage_scope,
@@ -383,7 +384,7 @@ class OutboxWorker:
             current_ids = {record.id for record in records}
             obsolete = [key for key in event.payload.get("ids_to_delete", []) if key not in current_ids]
             if obsolete:
-                self._projection.delete(obsolete)
+                self._projection.delete(obsolete, account_id=_extract_account_id(event.uri))
                 self._delete_bm25(obsolete)
         records = self._current_projection_records(event, records)
         if not records:
@@ -733,7 +734,7 @@ class OutboxWorker:
                     record["id"] for record in current.payload["records"]
                 }
                 if retired and self._projection is not None:
-                    self._projection.delete(sorted(retired))
+                    self._projection.delete(sorted(retired), account_id=_extract_account_id(event.uri))
                     self._delete_bm25(sorted(retired))
                 return self._process_upsert_context(current, ctx)
             self._delete_index_records(event)
@@ -787,7 +788,7 @@ class OutboxWorker:
         activation_id = IndexRecord.generate_id(event.uri,3)
         if activation_id not in ids_to_delete:
             ids_to_delete.append(activation_id)
-        self._projection.delete(ids_to_delete)
+        self._projection.delete(ids_to_delete, account_id=_extract_account_id(event.uri))
         self._delete_bm25(ids_to_delete)
         return len(ids_to_delete)
 
@@ -1163,7 +1164,7 @@ class OutboxWorker:
         self._ensure_processing_owned(outbox_store, event, event.uri)
         if ids and self._projection is not None:
             with self._projection_owner(outbox_store, event, event.uri):
-                self._projection.delete(ids)
+                self._projection.delete(ids, account_id=_extract_account_id(event.uri))
                 self._ensure_processing_owned(outbox_store, event, event.uri)
                 self._delete_bm25(ids)
             logger.info(
