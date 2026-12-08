@@ -14,6 +14,7 @@ from fs.sql_adapter.driver import _close_quietly, decode_json_value
 from fs.sql_adapter.schema import apply_mysql_schema
 
 _MYSQL_SCHEMA_SQL, _MYSQL_PROBE_TIMEOUT_SECONDS, _MYSQL_DUP_ENTRY_ERRNO, _XACT_LOCK_SLOT_COUNT = (Path(__file__).parent / "db_schema_mysql.sql").read_text(encoding="utf-8"), 3.0, 1062, 4096
+_XACT_LOCKS_DDL = _MYSQL_SCHEMA_SQL.split("-- BEGIN TRANSACTION LOCKS", 1)[1].split("-- END TRANSACTION LOCKS", 1)[0]
 _OWNER_SPACE_TABLES = frozenset({"context_nodes", "trace_events", "trace_sessions"})
 _HEX_DIGITS_SQL = " UNION ALL ".join(f"SELECT {i} AS n" for i in range(16))
 _SEED_XACT_LOCKS_SQL = f"INSERT IGNORE INTO ogmem_xact_locks (lock_key) SELECT a.n + b.n * 16 + c.n * 256 FROM ({_HEX_DIGITS_SQL}) a CROSS JOIN ({_HEX_DIGITS_SQL}) b CROSS JOIN ({_HEX_DIGITS_SQL}) c"
@@ -56,17 +57,17 @@ class MySQLDialect(SQLDialect):
         for row in list(cursor.fetchall() or ()):
             if row and (tbl := str(row[0])) in _OWNER_SPACE_TABLES:
                 cursor.execute(f"ALTER TABLE {tbl} MODIFY COLUMN owner_space VARCHAR(191) CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_bin NOT NULL")
-    def _run_locked_ddl(self, cursor: Any, lock_name: str, ddl: str, *, seed_xact_locks: bool = False) -> None:
+    def _run_locked_ddl(self, cursor: Any, lock_name: str, ddl: str, *, migrate_owner_space: bool = False) -> None:
         self._require_idle_for_ddl(conn := getattr(cursor, "connection", None))
         if not (row := self._fetch_one(cursor, "SELECT GET_LOCK(%s, 30)", (lock_name,))) or row[0] != 1:
             raise RuntimeError(f"Failed to acquire MySQL schema lock {lock_name!r}")
         try:
             apply_mysql_schema(cursor, ddl)
-            if seed_xact_locks:
+            if migrate_owner_space:
                 self._widen_owner_space_columns(cursor)
-                cursor.execute(_SEED_XACT_LOCKS_SQL)
-                if conn is not None and not self.driver.get_autocommit(conn) and callable(getattr(conn, "commit", None)):
-                    conn.commit()
+            cursor.execute(_SEED_XACT_LOCKS_SQL)
+            if conn is not None and not self.driver.get_autocommit(conn) and callable(getattr(conn, "commit", None)):
+                conn.commit()
         finally:
             with suppress(Exception):
                 self._fetch_one(cursor, "SELECT RELEASE_LOCK(%s)", (lock_name,))
@@ -75,7 +76,8 @@ class MySQLDialect(SQLDialect):
         self._require_idle_for_ddl(conn)
         with conn.cursor() as cur:
             self.validate_connection(cur)
-            self._run_locked_ddl(cur, "ogmem:cp_schema_init", _MYSQL_SCHEMA_SQL.split("-- BEGIN CONTROL PLANE", 1)[1].split("-- END CONTROL PLANE", 1)[0])
+            cp_ddl = _MYSQL_SCHEMA_SQL.split("-- BEGIN CONTROL PLANE", 1)[1].split("-- END CONTROL PLANE", 1)[0]
+            self._run_locked_ddl(cur, "ogmem:cp_schema_init", _XACT_LOCKS_DDL + cp_ddl)
         conn.commit()
     def schema_target(self, conn: Any, raw: Any, *, in_transaction: bool) -> tuple[Any, ...] | None:
         del in_transaction
@@ -114,7 +116,8 @@ class MySQLDialect(SQLDialect):
                         sock.settimeout(prev_t)
     def bind_tenant(self, conn: Any, account_id: str) -> None: del conn, account_id
     def prepare_schema(self, schema_sql: str) -> str: return _MYSQL_SCHEMA_SQL
-    def apply_schema(self, cursor: Any, schema_sql: str) -> None: self._run_locked_ddl(cursor, "ogmem:schema_init", _MYSQL_SCHEMA_SQL, seed_xact_locks=True)
+    def apply_schema(self, cursor: Any, schema_sql: str) -> None:
+        self._run_locked_ddl(cursor, "ogmem:schema_init", _MYSQL_SCHEMA_SQL, migrate_owner_space=True)
     def set_statement_timeout(self, cursor: Any, timeout_ms: int) -> None:
         with suppress(Exception):
             cursor.execute("SET SESSION max_execution_time = %s", (max(1, int(timeout_ms)),))
@@ -224,7 +227,7 @@ class MySQLDialect(SQLDialect):
     def insert_session_archive(self, cursor: Any, values: tuple[Any, ...]) -> None: _execute_insert_ignore_dup(cursor, "INSERT INTO session_archives (archive_id, session_id, account_id, abstract, overview, messages, metadata, created_at, owner_user_id, owner_agent_id) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)", (*values[:5], self._adapt_mysql_json(values[5]), self._adapt_mysql_json(values[6]), self.driver.adapt_timestamp(values[7]), *values[8:]))
     def upsert_relation_edge(self, cursor: Any, values: tuple[Any, ...]) -> None: cursor.execute("INSERT INTO relation_edges (from_uri, to_uri, relation_type, weight, reason, account_id) VALUES (%s, %s, %s, %s, %s, %s) ON DUPLICATE KEY UPDATE weight=%s, reason=%s, updated_at=NOW(6)", (*values, values[3], values[4]))
     def insert_tool_result_artifact(self, cursor: Any, values: tuple[Any, ...]) -> bool: return _execute_insert_ignore_dup(cursor, "INSERT INTO tool_result_artifacts (account_id, session_id, owner_user_id, owner_agent_id, artifact_id, output_text, metadata, content_sha256, created_at) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)", (*values[:6], self._adapt_mysql_json(values[6]), values[7], self.driver.adapt_timestamp(values[8])))
-    def insert_audit_log(self, cursor: Any, values: tuple[Any, ...]) -> None: _execute_insert_ignore_dup(cursor, "INSERT INTO cp_audit_logs (log_id, account_id, actor, target, action, timestamp, result, trace_id, details) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)", (*values[:5], self.driver.adapt_timestamp(values[5]), *values[6:8], self._adapt_mysql_json(values[8])))
+    def insert_audit_log(self, cursor: Any, values: tuple[Any, ...]) -> None: _execute_insert_ignore_dup(cursor, "INSERT INTO cp_audit_logs (log_id, account_id, actor, target, action, timestamp, result, trace_id, details) VALUES (%s, %s, %s, %s, %s, COALESCE(%s, NOW(6)), %s, %s, %s)", (*values[:5], self.driver.adapt_timestamp(values[5]), *values[6:8], self._adapt_mysql_json(values[8])))
     def insert_trace_event(self, cursor: Any, values: tuple[Any, ...]) -> tuple[bool, Any | None]:
         n = (*values[:7], self.driver.adapt_timestamp(values[7]), self._adapt_mysql_json(values[8]), *values[9:])
         return (True, self._fetch_one(cursor, "SELECT event_id, uri, account_id, owner_space, agent_id, session_id, hook_type, event_index, event_time, content, abstract, overview FROM trace_events WHERE account_id = %s AND event_id = %s", (n[2], n[0]))) if _execute_insert_ignore_dup(cursor, "INSERT INTO trace_events (event_id, uri, account_id, owner_space, agent_id, session_id, hook_type, event_time, content, abstract, overview) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)", n) else (False, None)

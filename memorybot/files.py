@@ -27,6 +27,12 @@ MIME_TYPES = {
 }
 
 
+def parsed_mime_type(file):
+    return (file.get("metadata") or {}).get("parsed_mime_type") or (
+        "text/plain" if file.get("source_kind") == "url" else file["mime_type"]
+    )
+
+
 class _PageText(HTMLParser):
     def __init__(self):
         super().__init__(convert_charrefs=True)

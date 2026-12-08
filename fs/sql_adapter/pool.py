@@ -583,8 +583,9 @@ class SharedConnectionPool:
         """Borrow the deployment owner's connection for schema initialization."""
         from core.errors import before_persistent_write
         if self._schema_connection_string:
+            grant_runtime_access = self._driver.name == "psycopg2"
             roles = self._schema_grant_roles
-            if not roles:
+            if grant_runtime_access and not roles:
                 with pooled_sql_transaction(self.get_connection, self.return_connection,
                                             self.discard_connection, write=False) as runtime:
                     with runtime.cursor() as cur:
@@ -592,11 +593,15 @@ class SharedConnectionPool:
                         role, = cur.fetchone()
                         roles = (role,)
             with before_persistent_write():
-                conn = psycopg2.connect(self._schema_connection_string,
-                                        connect_timeout=self._connect_timeout_seconds)
+                conn = self._driver.connect(
+                    self._schema_connection_string, connect_timeout=self._connect_timeout_seconds,
+                )
             try:
                 yield conn
-                grant_schema_access(conn, roles)
+                if grant_runtime_access:
+                    grant_schema_access(conn, roles)
+                else:
+                    conn.commit()
             finally:
                 conn.close()
         else:

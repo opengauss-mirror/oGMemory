@@ -8,7 +8,6 @@ from providers.vector_index.factory import vector_migration_binding
 from service.migration.local_backup import LocalTreeBackup
 from service.migration.package import PackageError
 from service.migration.resources import agfs_business_roots, sql_business_tables, vector_backup
-from service.migration.sql_backup import SQLBackup
 from service.migration.tree_backup import AGFSTreeBackup, native_recovery_scope
 
 
@@ -69,6 +68,8 @@ def configuration_binding(cfg, asset_root):
 
 def _sql_backup(connection_string, tables, lifetime, *, sequences=(), recovery_write_scope=nullcontext):
     import psycopg2
+
+    from service.migration.sql_backup import SQLBackup
 
     conn = psycopg2.connect(connection_string, connect_timeout=10)
     lifetime.callback(conn.close)

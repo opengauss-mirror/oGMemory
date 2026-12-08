@@ -22,7 +22,7 @@ from mcp import ClientSession
 from mcp.client.streamable_http import streamable_http_client
 
 from core.models import ContextNode, RequestContext
-from fs.sql_adapter.pool import SharedConnectionPool
+from fs.sql_adapter.pool import PoolAdapterMixin, SharedConnectionPool
 from fs.sql_adapter.sql_context_fs import SQLContextFS
 from fs.sql_adapter.sql_trace_store import SQLTraceEventStore
 from server.mcp_resources import external_to_internal_uri
@@ -589,7 +589,7 @@ def _seed_reviewed_skill(dsn: str, *, account_id: str, agent_id: str) -> None:
     conn = psycopg2.connect(dsn)
     try:
         with conn.cursor() as cur:
-            cur.execute("SET app.account_id = %s", (account_id,))
+            PoolAdapterMixin.bind_tenant(conn, account_id, dialect="postgresql")
             cur.execute(
                 "DELETE FROM trace_sessions WHERE account_id = %s AND turn_id = %s",
                 (account_id, "protocol-candidate-turn"),

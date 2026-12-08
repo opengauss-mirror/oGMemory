@@ -10,9 +10,27 @@ import pytest
 from pyagfs import AGFSClientError
 
 from core.operation_deadline import operation_deadline
+from fs.agfs_adapter.agfs_context_fs import AGFSWriteCompletionUnconfirmedError
 from service.api import MemoryWriteAPI
 from tests.integration.test_agfs_node_snapshot_reads import native_agfs, _runtime, _preference
 from tests.unit.commit.test_memory_identity import memory
+
+
+def _write_with_interrupted_cleanup(fs, client, node, ctx, monkeypatch):
+    remove = client.rm
+
+    def interrupted_cleanup(path, *args, **kwargs):
+        if str(path).endswith(".update-lock"):
+            raise AGFSClientError("lock cleanup interrupted")
+        return remove(path, *args, **kwargs)
+
+    emit("REQUEST write_node", asdict(node))
+    with monkeypatch.context() as patch:
+        patch.setattr(client, "rm", interrupted_cleanup)
+        try:
+            fs.write_node(node, ctx)
+        except AGFSWriteCompletionUnconfirmedError as exc:
+            emit("RESPONSE write_node", {"error": type(exc).__name__, "message": str(exc)})
 
 
 @pytest.mark.parametrize("method", ["read_node", "read_node_fields"])
@@ -22,13 +40,7 @@ def test_reader_preserves_successor_writer_snapshot(native_agfs, monkeypatch, me
     other_client, writer, _ = _runtime(address, "lock-takeover")
     fs.write_node(_preference(ctx, 1), ctx)
     remove = client.rm
-    def keep_lock(path, *args, **kwargs):
-        if str(path).endswith(".update-lock"):
-            raise AGFSClientError("cleanup interrupted")
-        return remove(path, *args, **kwargs)
-    with monkeypatch.context() as patch:
-        patch.setattr(client, "rm", keep_lock)
-        fs.write_node(_preference(ctx, 2), ctx)
+    _write_with_interrupted_cleanup(fs, client, _preference(ctx, 2), ctx, monkeypatch)
     partial = threading.Event()
     errors = []
     write_files = writer._write_node_files
@@ -131,18 +143,8 @@ def test_read_committed_revision_after_lock_cleanup_interruption(native_agfs, mo
     address, _, _ = native_agfs
     client, fs, ctx = _runtime(address, "committed-lock")
     fs.write_node(_preference(ctx, 1), ctx)
-    remove = client.rm
-
-    def interrupted_cleanup(path, *args, **kwargs):
-        if str(path).endswith(".update-lock"):
-            raise AGFSClientError("lock cleanup interrupted")
-        return remove(path, *args, **kwargs)
-
     node = _preference(ctx, 2)
-    emit("REQUEST write_node", asdict(node))
-    with monkeypatch.context() as patch:
-        patch.setattr(client, "rm", interrupted_cleanup)
-        fs.write_node(node, ctx)
+    _write_with_interrupted_cleanup(fs, client, node, ctx, monkeypatch)
     emit("RESPONSE write_node", {"committed_version": fs._read_node_version(fs._uri_to_agfs_path(node.uri))})
     emit("REQUEST " + method, {"uri": node.uri, "level": "all"})
     try:

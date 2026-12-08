@@ -68,10 +68,18 @@ def _create_opengauss_native(config) -> HybridLexicalIndex:
     """Create the built-in database-native openGauss lexical index."""
 
     options = _validated_options(config, _OPENGAUSS_NATIVE_OPTIONS, "openGauss")
+    from fs.sql_adapter.dialect import infer_sql_dialect_from_dsn
+
+    sql_dsn = getattr(config, "sql_connection_string", None)
+    sql_is_mysql = (
+        getattr(config, "sql_dialect", None) == "mysql"
+        or infer_sql_dialect_from_dsn(sql_dsn) == "mysql"
+    )
+    sql_fallback = None if sql_is_mysql else sql_dsn
     options["connection_string"] = (
         options.get("connection_string")
         or getattr(config, "opengauss_connection_string", None)
-        or getattr(config, "sql_connection_string", None)
+        or sql_fallback
         or ""
     )
     if not options["connection_string"]:

@@ -8,11 +8,11 @@ from flask import g, request
 from pydantic import Field
 
 from core.errors import NodeNotFoundError
+from memorybot.files import parsed_mime_type
 from memorybot.identity_models import IdentityCreate, IdentityUpdate
 from memorybot.knowledge_sources import read_template_source
 from memorybot.models import BotError, Contract, Scope
 from memorybot.read_scope import memory_owners, native_owner_spaces
-from memorybot.service import parsed_mime_type
 from memorybot.templates import TemplateRegistry
 
 

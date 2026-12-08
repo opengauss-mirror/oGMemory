@@ -270,9 +270,13 @@ def test_native_backup_identity_ignores_inactive_http_endpoint(native, tmp_path)
     from service.migration.bundle import backup_components
     from service.migration.package import PackageError
 
-    client, mount, _ = native
+    client, mount, config = native
     client.mkdir(mount + "/accounts")
-    cfg = SimpleNamespace(storage_backend="agfs", agfs_transport="native", agfs_base_url="http://unused-a")
+    cfg = OgMemConfig(
+        storage_backend="agfs", agfs_transport="native", agfs_base_url="http://unused-a",
+        agfs_mount_prefix=mount, agfs_native_library=os.environ["AGFS_NATIVE_LIBRARY"],
+        agfs_native_config=str(config),
+    )
     adapter = SimpleNamespace(client=client, prefix=mount, _ls=client.ls)
     with ExitStack() as lifetime:
         backup = backup_components(cfg, SimpleNamespace(records=lambda kind: []), adapter,

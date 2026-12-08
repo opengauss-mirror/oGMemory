@@ -61,14 +61,14 @@ def start_headless(args) -> int:
         elif not start("AGFS", [str(agfs_bin), "-c", str(agfs_cfg), "-addr", f":{agfs_port}"], d / "agfs.pid", d / "logs" / "agfs.log", agfs_port, "agfs", agfs_dir):
             return 1
     elif cfg.storage_backend == "sql":
-        from cli.lib.db_setup import check_postgresql
+        from cli.lib.db_setup import check_sql_database
 
         if not cfg.sql_connection_string:
             print(fail("SQL storage requires storage.connection_string or SQL_CONNECTION_STRING"))
             return 1
         if dry:
             print("Would check SQL database connectivity")
-        elif not check_postgresql(cfg.sql_connection_string):
+        elif not check_sql_database(cfg.sql_connection_string, cfg.sql_dialect):
             print(fail("SQL database is not reachable; start the database and check the connection settings"))
             return 1
         else:

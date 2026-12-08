@@ -6302,12 +6302,18 @@ class MemoryService:
         from service.api import MemoryWriteAPI
         nested = active_session_guard() is not None
         if self._write_api is None and self._use_sql:
-            from psycopg2 import InterfaceError, OperationalError
+            from fs.sql_adapter.dialect import infer_sql_driver_for_dialect_or_dsn
+
+            driver = infer_sql_driver_for_dialect_or_dsn(
+                self._cfg.sql_dialect, self._cfg.sql_connection_string
+            )
             deadline = time.monotonic() + 1.0
             try:
                 pool = self._get_shared_sql_pool(deadline=deadline)
-            except (TimeoutError, InterfaceError, OperationalError) as exc:
-                raise SessionMutationBusyError("session mutation dialect discovery unavailable") from exc
+            except Exception as exc:
+                if isinstance(exc, TimeoutError) or driver.is_connection_error(exc):
+                    raise SessionMutationBusyError("session mutation dialect discovery unavailable") from exc
+                raise
             with SQLContextFS.configured_session_mutation_lock(
                 self._cfg.sql_connection_string, ctx, dialect=pool.sql_dialect.name,
                 slots=pool.session_mutation_slots, timeout_seconds=max(0, deadline - time.monotonic()),

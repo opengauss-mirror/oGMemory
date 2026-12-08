@@ -164,6 +164,22 @@ class OpenGaussVectorIndex(PoolAdapterMixin, VectorIndex):
             ValueError: If table_name is invalid
         """
         with before_persistent_write():
+            from fs.sql_adapter.dialect import infer_sql_dialect_from_dsn
+
+            requested_dialect = (
+                pool.sql_dialect
+                if (dialect is None or (pool is not None and normalize_sql_dialect(dialect) == "auto"))
+                and pool is not None
+                else (dialect or "opengauss")
+            )
+            if (
+                (getattr(requested_dialect, "name", None) or normalize_sql_dialect(requested_dialect)) == "mysql"
+                or infer_sql_dialect_from_dsn(connection_string) == "mysql"
+            ):
+                raise ValueError(
+                    "OpenGaussVectorIndex requires openGauss or PostgreSQL with pgvector; "
+                    "MySQL is not supported as a vector_db backend (use chroma, milvus, or memory)"
+                )
             if not OPENGAUSS_AVAILABLE:
                 raise ImportError(
                     "psycopg2 is required for OpenGaussVectorIndex. "
@@ -172,9 +188,12 @@ class OpenGaussVectorIndex(PoolAdapterMixin, VectorIndex):
 
             self._dimension = dimension
             self._table_name = _validate_table_name(table_name)
-            if dialect is None or (pool is not None and normalize_sql_dialect(dialect) == "auto"):
-                dialect = pool.sql_dialect if pool is not None else "opengauss"
-            dialect = resolve_connection_dialect(dialect, connection_string)
+            dialect = resolve_connection_dialect(requested_dialect, connection_string)
+            if dialect.name == "mysql":
+                raise ValueError(
+                    "OpenGaussVectorIndex requires openGauss or PostgreSQL with pgvector; "
+                    "MySQL is not supported as a vector_db backend (use chroma, milvus, or memory)"
+                )
             if pool is not None and pool.sql_dialect.name != dialect.name:
                 raise ValueError("vector index dialect must match shared pool dialect")
             self._init_pool(pool, connection_string, pool_size, dialect=dialect)

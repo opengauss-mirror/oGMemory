@@ -21,8 +21,16 @@ from core.models import Role
 from memorybot import models
 from memorybot.authorization import request_authorization, resolve_request_identity
 from memorybot.identity_routes import register_identity_routes
-from memorybot.models import BotError, jsonable, new_id
-from memorybot.store import TERMINAL, UPLOAD_OPERATION, Conflict, LeaseLost, NotFound
+from memorybot.models import (
+    TERMINAL,
+    UPLOAD_OPERATION,
+    BotError,
+    ConflictError,
+    LeaseLostError,
+    NotFoundError,
+    jsonable,
+    new_id,
+)
 from retrieval.owner_scope import canonical_owner_space
 from server.auth import AuthenticationError, AuthorizationError
 
@@ -103,7 +111,7 @@ def create_blueprint(get_service, *, inherit_upload_limit=True):
             problem = BotError("UNAUTHENTICATED", "用户凭据无效", 401)
         elif isinstance(exc, (AccessDeniedError, AuthorizationError, PermissionError)):
             problem = BotError("PERMISSION_DENIED", "当前用户无权执行此操作", 403)
-        elif isinstance(exc, (NodeNotFoundError, NotFound, FileNotFoundError)):
+        elif isinstance(exc, (NodeNotFoundError, NotFoundError, FileNotFoundError)):
             problem = BotError("NOT_FOUND", "对象不存在或不可访问", 404)
         elif isinstance(exc, UnsupportedMediaType):
             problem = BotError(
@@ -116,9 +124,9 @@ def create_blueprint(get_service, *, inherit_upload_limit=True):
                 413,
                 {"max_size_bytes": 50 * 1024 * 1024},
             )
-        elif isinstance(exc, LeaseLost):
+        elif isinstance(exc, LeaseLostError):
             problem = BotError("TASK_STATE_CONFLICT", "任务执行状态已变化", 409)
-        elif isinstance(exc, Conflict):
+        elif isinstance(exc, ConflictError):
             code = "IDEMPOTENCY_CONFLICT" if "payload" in str(exc) else "TASK_STATE_CONFLICT"
             problem = BotError(code, "请求或对象状态冲突", 409)
         elif isinstance(exc, (ValueError, BadRequest)):

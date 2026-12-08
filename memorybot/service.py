@@ -10,17 +10,11 @@ from urllib.parse import urlsplit
 from psycopg2 import sql
 
 from memorybot.authorization import generation, request_authorization, validate_task_authorization
+from memorybot.files import parsed_mime_type
 from memorybot.knowledge_sources import read_template_source
-from memorybot.models import BotError, ChatInput, Scope, digest, jsonable, new_id, public
+from memorybot.models import TERMINAL, BotError, ChatInput, Scope, digest, jsonable, new_id, public
 from memorybot.read_scope import with_attached_resources
 from memorybot.scheduling import as_utc, next_run
-from memorybot.store import TERMINAL
-
-
-def parsed_mime_type(file):
-    return (file.get("metadata") or {}).get("parsed_mime_type") or (
-        "text/plain" if file.get("source_kind") == "url" else file["mime_type"]
-    )
 
 
 class BotService:

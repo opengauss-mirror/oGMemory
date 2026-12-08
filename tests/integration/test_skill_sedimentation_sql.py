@@ -13,6 +13,7 @@ from psycopg2.extensions import make_dsn
 
 from core.models import ContextNode, RequestContext
 from fs.sql_adapter import schema as sql_schema
+from fs.sql_adapter.pool import PoolAdapterMixin
 from fs.sql_adapter.sql_context_fs import SQLContextFS
 from fs.sql_adapter.sql_trace_store import SQLTraceEventStore
 from skills.artifact import artifact_body_hash
@@ -132,7 +133,7 @@ def sql_dsn():
                 "acct-example-ledger",
             }
             for account_id in test_accounts | set(queued_accounts):
-                cur.execute("SET app.account_id = %s", (account_id,))
+                PoolAdapterMixin.bind_tenant(conn, account_id, dialect="postgresql")
                 cur.execute(
                     "DELETE FROM context_nodes WHERE account_id = %s "
                     "AND metadata->>'ogmemory_generated' = 'true'",
@@ -431,14 +432,14 @@ def test_trace_skill_rows_enforce_rls(sql_dsn):
     conn = psycopg2.connect(sql_dsn)
     try:
         with conn.cursor() as cur:
-            cur.execute("SET app.account_id = 'acct-a'")
+            PoolAdapterMixin.bind_tenant(conn, "acct-a", dialect="postgresql")
             cur.execute("SELECT DISTINCT account_id FROM trace_sessions")
             assert cur.fetchall() == [("acct-a",)]
             cur.execute("SELECT DISTINCT account_id FROM skill_candidates")
             assert cur.fetchall() == [("acct-a",)]
             cur.execute("SELECT DISTINCT account_id FROM skill_candidate_evidence")
             assert cur.fetchall() == [("acct-a",)]
-            cur.execute("SET app.account_id = 'acct-b'")
+            PoolAdapterMixin.bind_tenant(conn, "acct-b", dialect="postgresql")
             cur.execute("SELECT DISTINCT account_id FROM trace_sessions")
             assert cur.fetchall() == [("acct-b",)]
             cur.execute("SELECT DISTINCT account_id FROM skill_candidates")
@@ -617,7 +618,7 @@ def test_agent_catalog_serializes_cross_capability_compilation(sql_dsn):
     conn = psycopg2.connect(sql_dsn)
     try:
         with conn.cursor() as cur:
-            cur.execute("SET app.account_id = %s", (account,))
+            PoolAdapterMixin.bind_tenant(conn, account, dialect="postgresql")
             cur.execute(
                 "SELECT COUNT(*) FROM context_nodes WHERE account_id = %s "
                 "AND metadata->>'ogmemory_generated' = 'true' "
@@ -714,7 +715,7 @@ def test_staged_intent_blocks_earlier_cross_capability_until_recovered(sql_dsn):
     conn = psycopg2.connect(sql_dsn)
     try:
         with conn.cursor() as cur:
-            cur.execute("SET app.account_id = %s", (account,))
+            PoolAdapterMixin.bind_tenant(conn, account, dialect="postgresql")
             cur.execute(
                 "SELECT COUNT(*) FROM context_nodes WHERE account_id = %s "
                 "AND metadata->>'ogmemory_generated' = 'true' "
@@ -783,7 +784,7 @@ def test_oversized_trace_is_claimed_without_loading_payload(sql_dsn):
     conn = psycopg2.connect(sql_dsn)
     try:
         with conn.cursor() as cur:
-            cur.execute("SET app.account_id = 'acct-oversize'")
+            PoolAdapterMixin.bind_tenant(conn, "acct-oversize", dialect="postgresql")
             cur.execute(
                 "UPDATE trace_sessions SET content = %s::jsonb WHERE uri = %s",
                 ('[{"event_type":"user_message","prompt":"' + "x" * 5000 + '"}]', uri),
@@ -820,7 +821,7 @@ def test_trace_event_pages_are_ordered_bounded_and_checkpointed(sql_dsn):
     conn = psycopg2.connect(sql_dsn)
     try:
         with conn.cursor() as cur:
-            cur.execute("SET app.account_id = 'acct-oversize'")
+            PoolAdapterMixin.bind_tenant(conn, "acct-oversize", dialect="postgresql")
             events = [
                 {"event_type": "user_message", "prompt": "first"},
                 {"event_type": "assistant_message", "assistant_message": "second"},
@@ -868,7 +869,7 @@ def test_trace_event_pages_are_ordered_bounded_and_checkpointed(sql_dsn):
     conn = psycopg2.connect(sql_dsn)
     try:
         with conn.cursor() as cur:
-            cur.execute("SET app.account_id = 'acct-oversize'")
+            PoolAdapterMixin.bind_tenant(conn, "acct-oversize", dialect="postgresql")
             cur.execute(
                 "SELECT assessment->'compaction' FROM skill_candidates "
                 "WHERE account_id = %s",
@@ -1826,7 +1827,7 @@ def test_concurrent_services_publish_one_skill_for_one_evidence_set(sql_dsn):
     conn = psycopg2.connect(sql_dsn)
     try:
         with conn.cursor() as cur:
-            cur.execute("SET app.account_id = 'acct-publish'")
+            PoolAdapterMixin.bind_tenant(conn, "acct-publish", dialect="postgresql")
             cur.execute(
                 "SELECT COUNT(*), MAX(version), "
                 "MAX((metadata->>'evidence_count')::int) FROM context_nodes "
@@ -1955,7 +1956,7 @@ def test_crash_after_publish_recovers_by_consuming_existing_hash(sql_dsn):
     conn = psycopg2.connect(sql_dsn)
     try:
         with conn.cursor() as cur:
-            cur.execute("SET app.account_id = 'acct-recover'")
+            PoolAdapterMixin.bind_tenant(conn, "acct-recover", dialect="postgresql")
             cur.execute(
                 "UPDATE skill_candidates SET next_attempt_at = now(), "
                 "lease_until = NOW() - INTERVAL '1 second' "
@@ -1977,7 +1978,7 @@ def test_crash_after_publish_recovers_by_consuming_existing_hash(sql_dsn):
     conn = psycopg2.connect(sql_dsn)
     try:
         with conn.cursor() as cur:
-            cur.execute("SET app.account_id = 'acct-recover'")
+            PoolAdapterMixin.bind_tenant(conn, "acct-recover", dialect="postgresql")
             cur.execute(
                 "SELECT COUNT(*), MAX(version) FROM context_nodes "
                 "WHERE uri = 'ctx://acct-recover/agents/bot/skills/generated/review-code'"
@@ -2013,7 +2014,7 @@ def test_crash_after_stage_before_write_recovers_without_reassessment(sql_dsn):
     conn = psycopg2.connect(sql_dsn)
     try:
         with conn.cursor() as cur:
-            cur.execute("SET app.account_id = 'acct-stage'")
+            PoolAdapterMixin.bind_tenant(conn, "acct-stage", dialect="postgresql")
             cur.execute(
                 "SELECT COUNT(*) FROM skill_candidates WHERE state = 'processing' "
                 "AND assessment ? 'staged_publication'"
@@ -2045,7 +2046,7 @@ def test_crash_after_stage_before_write_recovers_without_reassessment(sql_dsn):
     conn = psycopg2.connect(sql_dsn)
     try:
         with conn.cursor() as cur:
-            cur.execute("SET app.account_id = 'acct-stage'")
+            PoolAdapterMixin.bind_tenant(conn, "acct-stage", dialect="postgresql")
             cur.execute(
                 "SELECT COUNT(*), MAX(version) FROM context_nodes "
                 "WHERE uri = 'ctx://acct-stage/agents/bot/skills/generated/review-code'"

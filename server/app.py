@@ -109,7 +109,6 @@ def _get_bot_service():
             if _bot_service is None:
                 from memorybot.config import BotConfig
                 from memorybot.models import BotError
-                from memorybot.worker import create_service
 
                 cfg = BotConfig.load(ogmem=get_config())
                 if not cfg.enabled:
@@ -117,6 +116,8 @@ def _get_bot_service():
                         "DEPENDENCY_UNAVAILABLE", "请配置机器人开启", 503,
                         {"reason": "BOT_DISABLED"},
                     )
+                from memorybot.worker import create_service
+
                 _bot_service = create_service(_get_service(), cfg)
     return _bot_service
 

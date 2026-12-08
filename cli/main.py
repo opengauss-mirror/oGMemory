@@ -91,7 +91,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_onboard.add_argument("--vector-db-connection", help="Vector database connection string (defaults to SQL connection on first setup)")
     p_onboard.add_argument(
         "--sql-dialect",
-        choices=["postgresql", "opengauss"],
+        choices=["postgresql", "opengauss", "mysql"],
         default="opengauss", action=ExplicitStore,
         help="SQL storage dialect (default: opengauss)",
     )

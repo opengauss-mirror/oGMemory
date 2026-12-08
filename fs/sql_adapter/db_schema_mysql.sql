@@ -18,10 +18,12 @@
 --     with a 64-byte ASCII SHA-256 generated UNIQUE KEY to stay well within
 --     InnoDB's 3072-byte max key length limit.
 
+-- BEGIN TRANSACTION LOCKS
 -- Transaction-scoped advisory lock coordination table (released automatically on COMMIT/ROLLBACK)
 CREATE TABLE IF NOT EXISTS ogmem_xact_locks (
     lock_key BIGINT NOT NULL PRIMARY KEY
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_bin;
+-- END TRANSACTION LOCKS
 
 -- Main node storage
 CREATE TABLE IF NOT EXISTS context_nodes (
@@ -567,6 +569,61 @@ CREATE TABLE IF NOT EXISTS billing_rate_cards (
     PRIMARY KEY (rate_card_id, version, card_kind, meter_key, match_provider, match_model)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_bin;
 
+ALTER TABLE billing_rate_cards ADD COLUMN metric VARCHAR(16)
+    CHECK (metric IN ('calls', 'chars', 'duration_ms', 'events'));
+ALTER TABLE billing_rate_cards ADD COLUMN label VARCHAR(128);
+ALTER TABLE billing_rate_cards ADD COLUMN quota_exempt BOOLEAN;
+ALTER TABLE billing_rate_cards ADD COLUMN pricing_version INT;
+
+CREATE TABLE IF NOT EXISTS billing_rate_catalog (
+    catalog_id SMALLINT NOT NULL PRIMARY KEY CHECK (catalog_id = 1),
+    revision BIGINT NOT NULL
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_bin;
+
+CREATE TABLE IF NOT EXISTS billing_pending_rate_cards (
+    batch_id             BIGINT       NOT NULL AUTO_INCREMENT,
+    preserve_version     BOOLEAN      NOT NULL,
+    rate_card_id         VARCHAR(64)  NOT NULL,
+    version              INT          NOT NULL,
+    card_kind            VARCHAR(16)  NOT NULL,
+    meter_key            VARCHAR(64)  NOT NULL,
+    match_provider       VARCHAR(64)  NOT NULL DEFAULT '*',
+    match_model          VARCHAR(128) NOT NULL DEFAULT '*',
+    base_milli_credits   BIGINT       NOT NULL DEFAULT 0,
+    unit_step            BIGINT       NOT NULL DEFAULT 1,
+    step_milli_credits   BIGINT       NOT NULL DEFAULT 0,
+    internal_cost_micros BIGINT       NOT NULL DEFAULT 0,
+    currency             VARCHAR(8)   NOT NULL DEFAULT 'USD',
+    effective_from       DATETIME(6)  NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
+    effective_to         DATETIME(6)  NULL,
+    metric               VARCHAR(16),
+    label                VARCHAR(128),
+    quota_exempt         BOOLEAN,
+    pricing_version      INT,
+    audit_log_id         VARCHAR(36),
+    CHECK (card_kind IN ('credit_rule', 'internal_cost')),
+    CHECK (base_milli_credits >= 0),
+    CHECK (unit_step >= 1),
+    CHECK (step_milli_credits >= 0),
+    CHECK (internal_cost_micros >= 0),
+    CHECK (metric IN ('calls', 'chars', 'duration_ms', 'events')),
+    PRIMARY KEY (batch_id, rate_card_id, version, card_kind, meter_key, match_provider, match_model),
+    CONSTRAINT fk_bp_rc_audit_log FOREIGN KEY (audit_log_id) REFERENCES cp_audit_logs(log_id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_bin;
+
+CREATE TABLE IF NOT EXISTS billing_expired_rate_card_batches (
+    batch_id BIGINT NOT NULL PRIMARY KEY,
+    version INT NOT NULL,
+    expired_rule_count INT NOT NULL
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_bin;
+
+CREATE TABLE IF NOT EXISTS billing_rate_card_versions (
+    rate_card_id VARCHAR(64) NOT NULL,
+    card_kind VARCHAR(16) NOT NULL,
+    version INT NOT NULL,
+    PRIMARY KEY (rate_card_id, card_kind)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_bin;
+
 CREATE TABLE IF NOT EXISTS billing_credit_events (
     event_id          VARCHAR(36)  NOT NULL PRIMARY KEY,
     idempotency_key   VARCHAR(256) NOT NULL,
@@ -692,6 +749,25 @@ CREATE TABLE IF NOT EXISTS billing_account_subscriptions (
     INDEX idx_bas_plan_id (plan_id),
     CONSTRAINT fk_bas_plan_id
         FOREIGN KEY (plan_id) REFERENCES billing_plans(plan_id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_bin;
+
+CREATE TABLE IF NOT EXISTS billing_plan_pricing_history (
+    plan_id        VARCHAR(64) NOT NULL,
+    effective_from DATETIME(6),
+    revision_id    BIGINT NOT NULL AUTO_INCREMENT PRIMARY KEY,
+    rate_card_id   VARCHAR(64) NOT NULL,
+    INDEX idx_bpph_plan_time (plan_id, effective_from, revision_id),
+    INDEX idx_bpph_pending (effective_from, revision_id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_bin;
+
+CREATE TABLE IF NOT EXISTS billing_subscription_pricing_history (
+    account_id     VARCHAR(128) NOT NULL,
+    effective_from DATETIME(6),
+    revision_id    BIGINT NOT NULL AUTO_INCREMENT PRIMARY KEY,
+    plan_id        VARCHAR(64) NOT NULL,
+    billing_mode   VARCHAR(24) NOT NULL,
+    INDEX idx_bsph_account_time (account_id, effective_from, revision_id),
+    INDEX idx_bsph_pending (effective_from, revision_id)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_bin;
 
 CREATE TABLE IF NOT EXISTS billing_credit_ledger (
