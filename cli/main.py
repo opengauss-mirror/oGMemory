@@ -224,6 +224,11 @@ def build_parser() -> argparse.ArgumentParser:
 
     register_parser(sub)
 
+    from cli.commands.billing import add_arguments as add_billing_arguments
+
+    p_billing = sub.add_parser("billing", help="Inspect Memory Credits usage, exports, and margins")
+    add_billing_arguments(p_billing)
+
     return parser
 
 
@@ -293,6 +298,10 @@ def main(argv: list[str] | None = None) -> int:
         return run(args)
     elif cmd == "bot":
         from cli.bot import run
+
+        return run(args)
+    elif cmd == "billing":
+        from cli.commands.billing import run
 
         return run(args)
     else:
