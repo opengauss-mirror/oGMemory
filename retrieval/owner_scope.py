@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from core.enums import ContextType
 from core.models import RequestContext, TypedQuery
+from core.resource_identity import resource_owner_space
 
 
 def canonical_owner_space(space: str) -> str:
@@ -24,7 +25,7 @@ def allowed_owner_space_filter(
         typed_query.context_type == ContextType.RESOURCE.value
         and typed_query.resource_type == "code"
     ):
-        return None
+        return resource_owner_space(ctx.account_id)
     if not enforce_visible_scope:
         return typed_query.owner_space
 

@@ -92,14 +92,14 @@ def test_planner_rejects_resource_type_without_resource_context():
         )
 
 
-def test_resource_owner_filter_stays_empty_when_visible_scope_enforcement_is_enabled():
+def test_code_resource_owner_filter_uses_the_account_owner():
     assert (
         allowed_owner_space_filter(
             _code_query(),
             _ctx(),
             enforce_visible_scope=True,
         )
-        is None
+        == "resource:acct"
     )
 
     ordinary_resource_query = TypedQuery(
@@ -151,7 +151,7 @@ def test_read_api_propagates_internal_resource_overrides():
     assert captured["resource_type"] == "code"
 
 
-def test_seed_vector_and_bm25_filters_keep_resource_type_without_owner_scope():
+def test_seed_vector_and_bm25_filter_for_account_code_resources():
     captured = {"vector": None, "bm25": None}
 
     class Embedder:
@@ -187,12 +187,13 @@ def test_seed_vector_and_bm25_filters_keep_resource_type_without_owner_scope():
         "account_id": "acct",
         "context_type": "RESOURCE",
         "resource_type": "code",
+        "owner_space": "resource:acct",
     }
     assert captured["vector"] == expected
     assert captured["bm25"] == {key: value for key, value in expected.items() if key != "level"}
 
 
-def test_hierarchical_child_search_keeps_code_filter_without_owner_scope():
+def test_hierarchical_child_search_filters_for_account_code_resources():
     captured = {}
 
     class VectorIndex:
@@ -216,6 +217,7 @@ def test_hierarchical_child_search_keeps_code_filter_without_owner_scope():
         "account_id": "acct",
         "context_type": "RESOURCE",
         "resource_type": "code",
+        "owner_space": "resource:acct",
     }
 
 

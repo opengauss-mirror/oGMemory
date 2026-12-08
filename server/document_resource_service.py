@@ -117,7 +117,7 @@ class DocumentResourceService:
         search_catalog = getattr(self._backend, "search_catalog", None)
         if search_catalog is not None:
             def resolve(ids: list[str]) -> dict[str, DocumentResource]:
-                refs = self._store.list_active(*scope, object_ids=ids)
+                refs = self._store.list_active(*scope, object_ids=ids) if ids else []
                 references.update((ref.resource.uri, ref) for ref in refs)
                 return {ref.object_id: ref.resource for ref in refs}
 
@@ -128,7 +128,16 @@ class DocumentResourceService:
                 return []
             references = {ref.resource.uri: ref for ref in refs}
             hits = self._backend.search(query, refs, limit=limit)
-        return [(references[hit.uri], hit) for hit in hits if hit.uri in references]
+        result = []
+        for hit in hits:
+            ref = references.get(hit.uri)
+            if ref is None:
+                logger.warning("knowledge backend returned an unbound document account_id=%s", self._account_id)
+                continue
+            current = self._binding(ref.resource.resource_id)
+            if current is not None and not current.deleted and current.ref.object_id == ref.object_id:
+                result.append((ref, hit))
+        return result
 
     def _active(self, resource_id: UUID) -> DocumentBinding:
         binding = self._binding(resource_id)
