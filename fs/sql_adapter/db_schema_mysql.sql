@@ -666,3 +666,8 @@ CREATE TABLE IF NOT EXISTS billing_credit_ledger (
     UNIQUE KEY uq_bcl_acct_idem (account_id, idempotency_key),
     INDEX idx_bcl_acct_time (account_id, created_at DESC)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_bin;
+
+CREATE TABLE IF NOT EXISTS billing_known_accounts (
+    account_id VARCHAR(128) NOT NULL PRIMARY KEY,
+    updated_at DATETIME(6)  NOT NULL DEFAULT CURRENT_TIMESTAMP(6)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_bin;

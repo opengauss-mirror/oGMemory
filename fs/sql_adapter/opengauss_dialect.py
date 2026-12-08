@@ -757,3 +757,16 @@ class OpenGaussDialect(PostgreSQLDialect):
             """,
             values,
         ) > 0
+
+    def touch_billing_account(self, cursor: Any, account_id: str) -> None:
+        self._execute_billing_merge(
+            cursor,
+            """
+            MERGE INTO billing_known_accounts target
+            USING (SELECT %s::varchar AS account_id) source
+            ON (target.account_id = source.account_id)
+            WHEN NOT MATCHED THEN INSERT (account_id, updated_at)
+            VALUES (source.account_id, NOW())
+            """,
+            (account_id,),
+        )
