@@ -14,6 +14,7 @@ from fs.sql_adapter.driver import _close_quietly, decode_json_value
 from fs.sql_adapter.schema import apply_mysql_schema
 
 _MYSQL_SCHEMA_SQL, _MYSQL_PROBE_TIMEOUT_SECONDS, _MYSQL_DUP_ENTRY_ERRNO, _XACT_LOCK_SLOT_COUNT = (Path(__file__).parent / "db_schema_mysql.sql").read_text(encoding="utf-8"), 3.0, 1062, 4096
+_TRACE_OWNER_SPACE_TABLES = frozenset({"trace_events", "trace_sessions"})
 _HEX_DIGITS_SQL = " UNION ALL ".join(f"SELECT {i} AS n" for i in range(16))
 _SEED_XACT_LOCKS_SQL = f"INSERT IGNORE INTO ogmem_xact_locks (lock_key) SELECT a.n + b.n * 16 + c.n * 256 FROM ({_HEX_DIGITS_SQL}) a CROSS JOIN ({_HEX_DIGITS_SQL}) b CROSS JOIN ({_HEX_DIGITS_SQL}) c"
 _SAFE_MYSQL_JSON_KEY_RE, _MYSQL_VERSION_RE = re.compile(r"^[A-Za-z0-9_.:-]+$"), re.compile(r"^(\d+)\.(\d+)\.(\d+)")
@@ -50,6 +51,11 @@ class MySQLDialect(SQLDialect):
     def _require_idle_for_ddl(self, conn: Any) -> None:
         if conn is not None and not self.driver.is_idle_transaction(conn):
             raise RuntimeError("Schema initialization for mysql requires an idle connection (DDL causes an implicit commit)")
+    def _widen_trace_owner_space_columns(self, cursor: Any) -> None:
+        cursor.execute("SELECT table_name FROM information_schema.columns WHERE table_schema = DATABASE() AND table_name IN ('trace_events', 'trace_sessions') AND column_name = 'owner_space' AND CHARACTER_MAXIMUM_LENGTH < 191")
+        for row in list(cursor.fetchall() or ()):
+            if row and (tbl := str(row[0])) in _TRACE_OWNER_SPACE_TABLES:
+                cursor.execute(f"ALTER TABLE {tbl} MODIFY COLUMN owner_space VARCHAR(191) CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_bin NOT NULL")
     def _run_locked_ddl(self, cursor: Any, lock_name: str, ddl: str, *, seed_xact_locks: bool = False) -> None:
         self._require_idle_for_ddl(conn := getattr(cursor, "connection", None))
         if not (row := self._fetch_one(cursor, "SELECT GET_LOCK(%s, 30)", (lock_name,))) or row[0] != 1:
@@ -57,6 +63,7 @@ class MySQLDialect(SQLDialect):
         try:
             apply_mysql_schema(cursor, ddl)
             if seed_xact_locks:
+                self._widen_trace_owner_space_columns(cursor)
                 cursor.execute(_SEED_XACT_LOCKS_SQL)
                 if conn is not None and not self.driver.get_autocommit(conn) and callable(getattr(conn, "commit", None)):
                     conn.commit()
@@ -228,16 +235,18 @@ class MySQLDialect(SQLDialect):
     def ensure_skill_candidate(self, cursor: Any, values: tuple[Any, ...]) -> None: _execute_insert_ignore_dup(cursor, "INSERT INTO skill_candidates (candidate_id, account_id, agent_id, state) VALUES (%s, %s, %s, 'pending')", values)
     def ensure_skill_candidate_evidence(self, cursor: Any, values: tuple[Any, ...]) -> None: _execute_insert_ignore_dup(cursor, "INSERT INTO skill_candidate_evidence (account_id, candidate_id, evidence_uri, evidence_type, session_id) VALUES (%s, %s, %s, 'trace', %s)", values)
     def touch_skill_work_account(self, cursor: Any, account_id: str) -> None: cursor.execute("INSERT INTO skill_work_accounts (account_id, updated_at) VALUES (%s, NOW(6)) ON DUPLICATE KEY UPDATE updated_at = NOW(6)", (account_id,))
+    def insert_skill_example_evidence_rows(self, cursor: Any, skill_uri: str | None, account_id: str, rows: Sequence[tuple[Any, Any, Any]]) -> None:
+        for raw_assessment, ev_uri, sess_id in rows:
+            for item in ((decode_json_value(raw_assessment, {}) or {}).get("staged_publication") or {}).get("example_evidence_keys") or ():
+                if isinstance(item, dict) and isinstance(item.get("evidence_uris"), (list, tuple)) and ev_uri in item["evidence_uris"]:
+                    _execute_insert_ignore_dup(cursor, "INSERT INTO skill_example_evidence (account_id, skill_uri, example_id, example_hash, evidence_uri, session_id) VALUES (%s, %s, %s, %s, %s, %s)", (account_id, skill_uri, item.get("example_id"), item.get("example_hash"), ev_uri, sess_id))
     def insert_skill_example_evidence(self, cursor: Any, values: tuple[Any, ...]) -> None:
         skill_uri, account_id, evidence_uris, lease_owner = values
         if not (uris := list(evidence_uris or ())):
             return
         in_sql, in_params = self.in_clause("evidence.evidence_uri", uris)
-        cursor.execute(f"SELECT candidate.account_id, candidate.assessment, evidence.evidence_uri, evidence.session_id FROM skill_candidates AS candidate JOIN skill_candidate_evidence AS evidence ON evidence.account_id = candidate.account_id AND evidence.candidate_id = candidate.candidate_id WHERE candidate.account_id = %s AND {in_sql} AND candidate.state = 'processing' AND candidate.lease_owner = %s AND candidate.lease_until > NOW(6)", (account_id, *in_params, lease_owner))
-        for acct, raw_assessment, ev_uri, sess_id in cursor.fetchall():
-            for item in ((decode_json_value(raw_assessment, {}) or {}).get("staged_publication") or {}).get("example_evidence_keys") or ():
-                if isinstance(item, dict) and isinstance(item.get("evidence_uris"), (list, tuple)) and ev_uri in item["evidence_uris"]:
-                    _execute_insert_ignore_dup(cursor, "INSERT INTO skill_example_evidence (account_id, skill_uri, example_id, example_hash, evidence_uri, session_id) VALUES (%s, %s, %s, %s, %s, %s)", (acct, skill_uri, item.get("example_id"), item.get("example_hash"), ev_uri, sess_id))
+        cursor.execute(f"SELECT candidate.assessment, evidence.evidence_uri, evidence.session_id FROM skill_candidates AS candidate JOIN skill_candidate_evidence AS evidence ON evidence.account_id = candidate.account_id AND evidence.candidate_id = candidate.candidate_id WHERE candidate.account_id = %s AND {in_sql} AND candidate.state = 'processing' AND candidate.lease_owner = %s AND candidate.lease_until > NOW(6)", (account_id, *in_params, lease_owner))
+        self.insert_skill_example_evidence_rows(cursor, skill_uri, account_id, cursor.fetchall())
     def insert_cp_agent(self, cursor: Any, values: tuple[Any, ...]) -> tuple[Any, ...] | None:
         cursor.execute("INSERT INTO cp_agents (account_id, agent_id, owner_user_id, status, purpose, provisioning_operation_id, display_name, description) VALUES (%s, %s, %s, 'active', %s, %s, %s, %s)", values)
         return self._fetch_one(cursor, "SELECT agent_id, owner_user_id, created_at, status, purpose, provisioning_operation_id, display_name, description FROM cp_agents WHERE account_id = %s AND agent_id = %s", (values[0], values[1]))

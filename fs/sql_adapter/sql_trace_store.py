@@ -8,6 +8,12 @@ import logging
 from datetime import UTC, datetime
 
 from core.errors import before_persistent_write
+from fs.sql_adapter.dialect import (
+    SQLDialect,
+    infer_sql_driver_for_dialect_or_dsn,
+    resolve_sql_dialect,
+)
+from fs.sql_adapter.driver import decode_json_value
 from fs.sql_adapter.pool import PoolAdapterMixin, sql_transaction_outcome
 from fs.trace_contract import TRACE_READ_METHODS, TRACE_RUNTIME_WRITES
 from skills.artifact import validate_skill_publication
@@ -45,10 +51,13 @@ def _insert_trace_session_events(
     after_event_index: int,
     stop_event_index: int,
     write_batch_id: str = "",
+    dialect: SQLDialect | None = None,
 ) -> int:
     """Project one complete turn into its indexed event stream."""
+    d = dialect or resolve_sql_dialect("postgresql")
+    batch_expr = d.json_extract_text("content", "write_batch_id")
     cur.execute(
-        """
+        f"""
         INSERT INTO trace_session_events
             (account_id, evidence_uri, ordinal, event)
         SELECT %s, %s,
@@ -58,7 +67,7 @@ def _insert_trace_session_events(
         WHERE account_id = %s AND session_id = %s
           AND owner_space = %s AND agent_id = %s
           AND event_index > %s AND event_index <= %s
-          AND COALESCE(content->>'write_batch_id', '') = %s
+          AND COALESCE({batch_expr}, '') = %s
         ORDER BY event_index
         """,
         (
@@ -125,13 +134,18 @@ class SQLTraceEventStore(PoolAdapterMixin):
         max_turn_events: int = 128,
         dialect: str = "postgresql",
     ) -> None:
-        from fs.sql_adapter.dialect import require_psycopg2_dialect
-        require_psycopg2_dialect("SQLTraceEventStore", dialect, connection_string, pool)
-        if not _HAS_PSYCOPG2:
-            raise ImportError(
-                "psycopg2 is required for SQLTraceEventStore. "
-                "Install with: pip install psycopg2-binary"
-            )
+        driver = infer_sql_driver_for_dialect_or_dsn(
+            pool.sql_dialect if pool is not None else dialect,
+            pool.connection_string if pool is not None else connection_string,
+        )
+        if driver.name == "psycopg2":
+            if not _HAS_PSYCOPG2:
+                raise ImportError(
+                    "psycopg2 is required for SQLTraceEventStore. "
+                    "Install with: pip install psycopg2-binary"
+                )
+        else:
+            driver.require_available("SQLTraceEventStore")
         if max_turn_events < 2 or max_turn_events > 1024:
             raise ValueError("max_turn_events must be between 2 and 1024")
         self._max_turn_events = max_turn_events
@@ -139,9 +153,62 @@ class SQLTraceEventStore(PoolAdapterMixin):
         self._ensure_table()
 
     def _create_connection(self):
-        # Use this module's psycopg2 so unit tests that patch it at module
-        # level keep working (the mixin's default does a fresh import).
-        return psycopg2.connect(self._connection_string)
+        # Use this module's psycopg2 for PG/openGauss so unit tests that patch
+        # it at module level keep working; delegate to sql_driver otherwise.
+        if self.sql_driver.name == "psycopg2":
+            return psycopg2.connect(self._connection_string)
+        return self.sql_driver.connect(self._connection_string)
+
+    def _bind_tenant(self, conn, account_id: str) -> None:
+        if self.sql_dialect.name == "mysql":
+            self.bind_tenant(conn, account_id, dialect=self.sql_dialect)
+        else:
+            self.bind_tenant(conn, account_id)
+
+    def _json(self, value):
+        if self.sql_dialect.name == "mysql":
+            return self.sql_driver.adapt_json(value)
+        return _json_value(value)
+
+    def _require_psycopg2_skill_method(self, method: str) -> None:
+        if self.sql_dialect.name == "mysql":
+            raise ValueError(
+                f"SQLTraceEventStore.{method} requires PostgreSQL/openGauss until skill "
+                "sedimentation MySQL adaptation lands"
+            )
+
+    def _lock_mysql_candidates_by_evidence(
+        self, cur, *, account_id: str, uris: list[str], worker_id: str
+    ) -> list[str]:
+        in_sql, in_params = self.sql_dialect.in_clause("e.evidence_uri", uris)
+        cur.execute(
+            f"SELECT DISTINCT c.candidate_id FROM skill_candidates AS c "
+            f"JOIN skill_candidate_evidence e ON e.account_id = c.account_id AND e.candidate_id = c.candidate_id "
+            f"WHERE c.account_id = %s AND {in_sql} AND c.state = 'processing' "
+            f"  AND c.lease_owner = %s AND c.lease_until > NOW(6) FOR UPDATE OF c",
+            (account_id, *in_params, worker_id),
+        )
+        return [row[0] for row in cur.fetchall()]
+
+    def _update_candidates_by_evidence_sql(self, set_clause: str, extra_where: str) -> str:
+        """Build a dialect-portable multi-table UPDATE over skill_candidates + evidence."""
+        if self.sql_dialect.name == "mysql":
+            return (
+                "UPDATE skill_candidates AS c "
+                "JOIN skill_candidate_evidence e "
+                "  ON e.account_id = c.account_id AND e.candidate_id = c.candidate_id "
+                f"SET {set_clause} "
+                f"WHERE c.account_id = %s AND {extra_where}"
+            )
+        return (
+            "UPDATE skill_candidates AS c "
+            f"SET {set_clause} "
+            "FROM skill_candidate_evidence e "
+            "WHERE c.account_id = %s "
+            "  AND e.account_id = c.account_id "
+            "  AND e.candidate_id = c.candidate_id "
+            f"  AND {extra_where}"
+        )
 
     def _ensure_table(self) -> None:
         from fs.sql_adapter.schema import ensure_schema
@@ -190,7 +257,7 @@ class SQLTraceEventStore(PoolAdapterMixin):
             overview = _event_preview(content, 500)
 
         with self._connection_transaction() as conn:
-            self.bind_tenant(conn, account_id)
+            self._bind_tenant(conn, account_id)
             with conn.cursor() as cur:
                 inserted, row = self.sql_dialect.insert_trace_event(
                     cur,
@@ -203,7 +270,7 @@ class SQLTraceEventStore(PoolAdapterMixin):
                         session_id,
                         hook_type,
                         event_time,
-                        _json_value(content),
+                        self._json(content),
                         abstract,
                         overview,
                     ),
@@ -241,12 +308,14 @@ class SQLTraceEventStore(PoolAdapterMixin):
         if stop_event_index <= 0:
             raise ValueError("stop_event_index must be positive")
 
+        d = self.sql_dialect
+        batch_expr = d.json_extract_text("content", "write_batch_id")
         with self._connection_transaction() as conn:
-            self.bind_tenant(conn, account_id)
+            self._bind_tenant(conn, account_id)
             with conn.cursor() as cur:
                 cur.execute(
-                    """
-                    SELECT event_time, COALESCE(content->>'write_batch_id', '')
+                    f"""
+                    SELECT event_time, COALESCE({batch_expr}, '')
                     FROM trace_events
                     WHERE account_id = %s AND session_id = %s
                       AND owner_space = %s AND agent_id = %s
@@ -269,13 +338,13 @@ class SQLTraceEventStore(PoolAdapterMixin):
                 prev_stop_index = None
                 if not write_batch_id:
                     cur.execute(
-                        """
+                        f"""
                         SELECT MAX(event_index)
                         FROM trace_events
                         WHERE account_id = %s AND session_id = %s
                           AND owner_space = %s AND agent_id = %s
                           AND hook_type IN ('turn_end', 'Stop') AND event_index < %s
-                          AND COALESCE(content->>'write_batch_id', '') = ''
+                          AND COALESCE({batch_expr}, '') = ''
                         """,
                         (
                             account_id,
@@ -326,8 +395,8 @@ class SQLTraceEventStore(PoolAdapterMixin):
                         total_event_count,
                         abstract,
                         abstract,
-                        _json_value(stored_content),
-                        _json_value(metadata),
+                        self._json(stored_content),
+                        self._json(metadata),
                         stop_event_index,
                         prev_stop_index,
                     ),
@@ -349,6 +418,7 @@ class SQLTraceEventStore(PoolAdapterMixin):
                     after_event_index=int(prev_stop_index or 0),
                     stop_event_index=stop_event_index,
                     write_batch_id=write_batch_id,
+                    dialect=d,
                 )
 
         return {
@@ -374,7 +444,7 @@ class SQLTraceEventStore(PoolAdapterMixin):
         """Idempotently make one finalized trace available to skill sedimentation."""
         candidate_id = f"ctx://{account_id}/skills/candidates/{turn_id}"
         with self._connection_transaction() as conn:
-            self.bind_tenant(conn, account_id)
+            self._bind_tenant(conn, account_id)
             with conn.cursor() as cur:
                 self.sql_dialect.ensure_skill_candidate(
                     cur,
@@ -400,6 +470,54 @@ class SQLTraceEventStore(PoolAdapterMixin):
             raise ValueError("valid worker_id is required")
         if min(limit, lease_seconds) < 1:
             raise ValueError("limit and lease_seconds must be positive")
+        d = self.sql_dialect
+        if d.name == "mysql":
+            now_sql, lease_ahead = d.now_sql(), d.interval_seconds_ahead()
+            has_staged = d.json_has_key("c.assessment", "staged_publication")
+            with self._connection_transaction() as conn:
+                self._bind_tenant(conn, account_id)
+                with conn.cursor() as cur:
+                    cur.execute(
+                        f"SELECT c.candidate_id FROM skill_candidates c "
+                        f"JOIN skill_candidate_evidence e ON e.account_id = c.account_id AND e.candidate_id = c.candidate_id "
+                        f"JOIN trace_sessions t ON t.account_id = e.account_id AND t.uri = e.evidence_uri "
+                        f"WHERE c.account_id = %s AND t.status = 'finalized' AND c.next_attempt_at <= {now_sql} "
+                        f"  AND (c.state = 'pending' OR (c.state = 'processing' AND c.lease_until <= {now_sql} "
+                        f"       AND c.capability_key IS NULL AND NOT {has_staged})) "
+                        f"ORDER BY t.ended_at, c.candidate_id LIMIT %s FOR UPDATE OF c SKIP LOCKED",
+                        (account_id, limit),
+                    )
+                    candidate_ids = list(dict.fromkeys(row[0] for row in cur.fetchall()))
+                    rows = []
+                    if candidate_ids:
+                        in_sql, in_params = d.in_clause("candidate_id", candidate_ids)
+                        cur.execute(
+                            f"UPDATE skill_candidates SET state = 'processing', attempts = attempts + 1, "
+                            f"lease_owner = %s, lease_until = {lease_ahead}, error = NULL, updated_at = {now_sql} "
+                            f"WHERE account_id = %s AND {in_sql}",
+                            (worker_id, lease_seconds, account_id, *in_params),
+                        )
+                        c_in_sql, c_in_params = d.in_clause("c.candidate_id", candidate_ids)
+                        cur.execute(
+                            f"SELECT t.turn_id, t.uri, t.account_id, t.owner_space, t.agent_id, t.session_id, "
+                            f"       t.metadata, c.attempts, c.assessment "
+                            f"FROM skill_candidates c "
+                            f"JOIN skill_candidate_evidence e ON e.account_id = c.account_id AND e.candidate_id = c.candidate_id "
+                            f"JOIN trace_sessions t ON t.account_id = e.account_id AND t.uri = e.evidence_uri "
+                            f"WHERE c.account_id = %s AND {c_in_sql} ORDER BY t.ended_at, c.candidate_id",
+                            (account_id, *c_in_params),
+                        )
+                        rows = cur.fetchall()
+            return [
+                {
+                    "turn_id": row[0], "uri": row[1], "account_id": row[2],
+                    "owner_space": row[3], "agent_id": row[4], "session_id": row[5],
+                    "metadata": m if isinstance(m := decode_json_value(row[6], {}), dict) else {},
+                    "skill_attempts": int(row[7]),
+                    "assessment": a if isinstance(a := decode_json_value(row[8], {}), dict) else {},
+                }
+                for row in rows
+            ]
         with self._connection_transaction() as conn:
             self.bind_tenant(conn, account_id)
             with conn.cursor() as cur:
@@ -467,7 +585,7 @@ class SQLTraceEventStore(PoolAdapterMixin):
     def dreaming_trace_is_visible(self, evidence_uri, ctx):
         conn = self._get_connection()
         try:
-            self.bind_tenant(conn, ctx.account_id)
+            self._bind_tenant(conn, ctx.account_id)
             with conn.cursor() as cur:
                 cur.execute(
                     "SELECT owner_space, agent_id FROM trace_sessions "
@@ -493,9 +611,10 @@ class SQLTraceEventStore(PoolAdapterMixin):
         with before_persistent_write():
             if after_ordinal < 0 or limit < 1:
                 raise ValueError("after_ordinal must be non-negative and limit must be positive")
+        d = self.sql_dialect
         backfilled = False
         with self._borrowed_connection() as conn, sql_transaction_outcome(conn, commit_if=lambda: backfilled):
-            self.bind_tenant(conn, account_id)
+            self._bind_tenant(conn, account_id)
             with conn.cursor() as cur:
                 cur.execute(
                     """
@@ -531,6 +650,9 @@ class SQLTraceEventStore(PoolAdapterMixin):
                         (account_id, evidence_uri),
                     )
                     if content_row is not None and cur.fetchone() is None:
+                        decoded_content = decode_json_value(content_row[0], [])
+                        events_list = decoded_content if isinstance(decoded_content, list) else []
+                        last_item = events_list[-1] if events_list and isinstance(events_list[-1], dict) else {}
                         projected_count = _insert_trace_session_events(
                             cur,
                             account_id=account_id,
@@ -540,32 +662,40 @@ class SQLTraceEventStore(PoolAdapterMixin):
                             session_id=content_row[3],
                             after_event_index=int(content_row[5]),
                             stop_event_index=int(content_row[4]),
-                            write_batch_id=content_row[0][-1].get("write_batch_id", "")
-                            if content_row[0] else "",
+                            write_batch_id=last_item.get("write_batch_id", ""),
+                            dialect=d,
                         )
                         if projected_count != int(content_row[6]):
-                            cur.execute(
-                                """
-                                DELETE FROM trace_session_events
-                                WHERE account_id = %s AND evidence_uri = %s
-                                """,
-                                (account_id, evidence_uri),
-                            )
-                            cur.execute(
-                                """
-                                INSERT INTO trace_session_events
-                                    (account_id, evidence_uri, ordinal, event)
-                                SELECT %s, %s, item.ordinality, item.event
-                                FROM jsonb_array_elements(%s::jsonb)
-                                    WITH ORDINALITY AS item(event, ordinality)
-                                """,
-                                (
-                                    account_id,
-                                    evidence_uri,
-                                    _json_value(content_row[0]),
-                                ),
-                            )
-                        backfilled = cur.rowcount > 0
+                            if d.capabilities.supports_native_arrays:
+                                cur.execute(
+                                    """
+                                    DELETE FROM trace_session_events
+                                    WHERE account_id = %s AND evidence_uri = %s
+                                    """,
+                                    (account_id, evidence_uri),
+                                )
+                                cur.execute(
+                                    """
+                                    INSERT INTO trace_session_events
+                                        (account_id, evidence_uri, ordinal, event)
+                                    SELECT %s, %s, item.ordinality, item.event
+                                    FROM jsonb_array_elements(%s::jsonb)
+                                        WITH ORDINALITY AS item(event, ordinality)
+                                    """,
+                                    (
+                                        account_id,
+                                        evidence_uri,
+                                        self._json(events_list),
+                                    ),
+                                )
+                                backfilled = cur.rowcount > 0
+                            else:
+                                d.replace_trace_session_events(
+                                    cur, account_id, evidence_uri, events_list
+                                )
+                                backfilled = bool(events_list)
+                        else:
+                            backfilled = projected_count > 0
                 cur.execute(
                     """
                     SELECT event, ordinal
@@ -579,10 +709,15 @@ class SQLTraceEventStore(PoolAdapterMixin):
                 )
                 rows = cur.fetchall()
         visible = rows[:limit]
-        events = [
-            {"ordinal": int(row[1]), "event": row[0] if isinstance(row[0], dict) else {}}
-            for row in visible
-        ]
+        events = []
+        for row in visible:
+            decoded_ev = decode_json_value(row[0], {})
+            events.append(
+                {
+                    "ordinal": int(row[1]),
+                    "event": decoded_ev if isinstance(decoded_ev, dict) else {},
+                }
+            )
         return {
             "events": events,
             "next_ordinal": events[-1]["ordinal"] if events else after_ordinal,
@@ -599,6 +734,23 @@ class SQLTraceEventStore(PoolAdapterMixin):
         lease_seconds: int,
     ) -> bool:
         """Persist a bounded sanitized compaction cursor under the active lease."""
+        d = self.sql_dialect
+        if d.name == "mysql":
+            with self._connection_transaction() as conn:
+                self._bind_tenant(conn, account_id)
+                with conn.cursor() as cur:
+                    matched = self._lock_mysql_candidates_by_evidence(
+                        cur, account_id=account_id, uris=[uri], worker_id=worker_id
+                    )
+                    if not matched:
+                        return False
+                    cur.execute(
+                        f"UPDATE skill_candidates SET assessment = {d.json_set_path('assessment', 'compaction')}, "
+                        f"lease_until = {d.interval_seconds_ahead()}, updated_at = NOW(6) "
+                        "WHERE account_id = %s AND candidate_id = %s",
+                        (json.dumps(checkpoint), lease_seconds, account_id, matched[0]),
+                    )
+            return True
         with self._connection_transaction() as conn:
             self.bind_tenant(conn, account_id)
             with conn.cursor() as cur:
@@ -635,6 +787,22 @@ class SQLTraceEventStore(PoolAdapterMixin):
             return 0
         if not worker_id or len(worker_id) > 128 or lease_seconds < 1:
             raise ValueError("valid worker_id and positive lease_seconds are required")
+        d = self.sql_dialect
+        if d.name == "mysql":
+            with self._connection_transaction() as conn:
+                self._bind_tenant(conn, account_id)
+                with conn.cursor() as cur:
+                    matched_ids = self._lock_mysql_candidates_by_evidence(
+                        cur, account_id=account_id, uris=uris, worker_id=worker_id
+                    )
+                    if matched_ids:
+                        cid_sql, cid_params = d.in_clause("candidate_id", matched_ids)
+                        cur.execute(
+                            f"UPDATE skill_candidates SET lease_until = {d.interval_seconds_ahead()}, "
+                            f"updated_at = NOW(6) WHERE account_id = %s AND {cid_sql}",
+                            (lease_seconds, account_id, *cid_params),
+                        )
+            return len(matched_ids)
         with self._connection_transaction() as conn:
             self.bind_tenant(conn, account_id)
             with conn.cursor() as cur:
@@ -686,25 +854,16 @@ class SQLTraceEventStore(PoolAdapterMixin):
         """Reject only a turn still owned by the caller's active lease."""
         if state not in {"skipped", "held"}:
             raise ValueError("rejected candidate state must be skipped or held")
+        d = self.sql_dialect
+        now_sql = d.now_sql()
+        sql = self._update_candidates_by_evidence_sql(
+            f"state = %s, error = %s, lease_owner = NULL, lease_until = NULL, updated_at = {now_sql}",
+            f"e.evidence_uri = %s AND c.state = 'processing' AND c.lease_owner = %s AND c.lease_until > {now_sql}",
+        )
         with self._connection_transaction() as conn:
-            self.bind_tenant(conn, account_id)
+            self._bind_tenant(conn, account_id)
             with conn.cursor() as cur:
-                cur.execute(
-                    """
-                    UPDATE skill_candidates AS c
-                    SET state = %s, error = %s,
-                        lease_owner = NULL, lease_until = NULL,
-                        updated_at = NOW()
-                    FROM skill_candidate_evidence e
-                    WHERE c.account_id = %s
-                      AND e.account_id = c.account_id
-                      AND e.candidate_id = c.candidate_id
-                      AND e.evidence_uri = %s
-                      AND c.state = 'processing' AND c.lease_owner = %s
-                      AND c.lease_until > NOW()
-                    """,
-                    (state, error[:2000], account_id, uri, worker_id),
-                )
+                cur.execute(sql, (state, error[:2000], account_id, uri, worker_id))
                 changed = cur.rowcount == 1
         return changed
 
@@ -723,6 +882,40 @@ class SQLTraceEventStore(PoolAdapterMixin):
             raise ValueError("invalid terminal skill state")
         if not uris:
             return 0
+        d = self.sql_dialect
+        if d.name == "mysql":
+            with self._connection_transaction() as conn:
+                self._bind_tenant(conn, account_id)
+                with conn.cursor() as cur:
+                    in_sql, in_params = d.in_clause("e.evidence_uri", uris)
+                    cur.execute(
+                        f"SELECT c.candidate_id, c.assessment, e.evidence_uri, e.session_id "
+                        f"FROM skill_candidates AS c "
+                        f"JOIN skill_candidate_evidence e "
+                        f"  ON e.account_id = c.account_id AND e.candidate_id = c.candidate_id "
+                        f"WHERE c.account_id = %s AND {in_sql} AND c.state = 'processing' "
+                        f"  AND c.lease_owner = %s AND c.lease_until > NOW(6) FOR UPDATE OF c",
+                        (account_id, *in_params, worker_id),
+                    )
+                    locked_rows = list(cur.fetchall())
+                    matched_ids = list(dict.fromkeys(row[0] for row in locked_rows))
+                    if matched_ids:
+                        if state == "consumed":
+                            d.insert_skill_example_evidence_rows(
+                                cur,
+                                skill_uri,
+                                account_id,
+                                [(row[1], row[2], row[3]) for row in locked_rows],
+                            )
+                        cid_sql, cid_params = d.in_clause("candidate_id", matched_ids)
+                        cur.execute(
+                            f"UPDATE skill_candidates SET state = %s, skill_uri = %s, error = %s, "
+                            f"consumed_at = CASE WHEN %s = 'consumed' THEN NOW(6) ELSE NULL END, "
+                            f"lease_owner = NULL, lease_until = NULL, updated_at = NOW(6) "
+                            f"WHERE account_id = %s AND {cid_sql}",
+                            (state, skill_uri, (error or "")[:2000] or None, state, account_id, *cid_params),
+                        )
+            return len(matched_ids)
         with self._connection_transaction() as conn:
             self.bind_tenant(conn, account_id)
             with conn.cursor() as cur:
@@ -779,6 +972,7 @@ class SQLTraceEventStore(PoolAdapterMixin):
         before taking additional turns, preserving evidence diversity under
         the configured bound. Expired compilation leases are reclaimable.
         """
+        self._require_psycopg2_skill_method("claim_skill_evidence")
         if not worker_id or len(worker_id) > 128:
             raise ValueError("valid worker_id is required")
         if not capability_key:
@@ -974,6 +1168,7 @@ class SQLTraceEventStore(PoolAdapterMixin):
         error: str,
     ) -> str:
         """Release an owned batch with separately bounded staged-write recovery."""
+        self._require_psycopg2_skill_method("retry_skill_evidence")
         if not uris:
             return "assessed"
         if min(max_attempts, backoff_base_seconds, backoff_cap_seconds) < 1:
@@ -1063,6 +1258,7 @@ class SQLTraceEventStore(PoolAdapterMixin):
         worker_id: str,
     ) -> int:
         """Release a cancelled compile claim without consuming a retry attempt."""
+        self._require_psycopg2_skill_method("release_cancelled_skill_evidence")
         if not uris:
             return 0
         with self._connection_transaction() as conn:
@@ -1102,6 +1298,7 @@ class SQLTraceEventStore(PoolAdapterMixin):
         error: str,
     ) -> str:
         """Release a candidate with separately bounded staged-write recovery."""
+        self._require_psycopg2_skill_method("retry_skill_candidate")
         if min(max_attempts, backoff_base_seconds, backoff_cap_seconds) < 1:
             raise ValueError("retry limits must be positive")
         with self._connection_transaction() as conn:
@@ -1187,6 +1384,7 @@ class SQLTraceEventStore(PoolAdapterMixin):
         backoff_cap_seconds: int,
     ) -> str:
         """Bound stale rebases and discard only the obsolete staged payload."""
+        self._require_psycopg2_skill_method("reset_stale_skill_publication")
         if not uris:
             return "lost"
         if min(max_attempts, backoff_base_seconds, backoff_cap_seconds) < 1:
@@ -1253,6 +1451,7 @@ class SQLTraceEventStore(PoolAdapterMixin):
         worker_id: str,
     ) -> bool:
         """Release a cancelled assessment claim without consuming a retry attempt."""
+        self._require_psycopg2_skill_method("release_cancelled_skill_candidate")
         with self._connection_transaction() as conn:
             self.bind_tenant(conn, account_id)
             with conn.cursor() as cur:
@@ -1297,6 +1496,7 @@ class SQLTraceEventStore(PoolAdapterMixin):
         This read path is the durable recovery source when a process exits
         after assessment but before compilation is claimed.
         """
+        self._require_psycopg2_skill_method("list_ready_skill_capabilities")
         if min_evidence_turns < 1 or min_distinct_sessions < 1:
             raise ValueError("evidence thresholds must be positive")
         if limit < 1 or limit > 1000:
@@ -1382,6 +1582,7 @@ class SQLTraceEventStore(PoolAdapterMixin):
         worker_id: str,
     ) -> int:
         """Count historical and currently leased evidence sessions exactly once."""
+        self._require_psycopg2_skill_method("count_skill_distinct_sessions")
         if not skill_uri or not evidence_uris:
             raise ValueError("skill_uri and evidence_uris are required")
         if not worker_id or len(worker_id) > 128:
@@ -1428,6 +1629,7 @@ class SQLTraceEventStore(PoolAdapterMixin):
         worker_id: str,
     ) -> dict[str, int]:
         """Count historical and currently leased sessions for each exact example."""
+        self._require_psycopg2_skill_method("count_skill_example_distinct_sessions")
         if not skill_uri or not examples:
             raise ValueError("skill_uri and examples are required")
         if not worker_id or len(worker_id) > 128:
@@ -1506,6 +1708,7 @@ class SQLTraceEventStore(PoolAdapterMixin):
         publication: dict,
     ) -> int:
         """Durably stage a publication on evidence owned by the compiler."""
+        self._require_psycopg2_skill_method("stage_skill_publication")
         if not uris:
             return 0
         if not worker_id or len(worker_id) > 128:
@@ -1542,7 +1745,7 @@ class SQLTraceEventStore(PoolAdapterMixin):
         self, *, account_id: str, uris: list[str], worker_id: str
     ) -> int:
         """Return evidence accidentally co-claimed with a staged recovery batch."""
-
+        self._require_psycopg2_skill_method("release_unstaged_skill_evidence")
         if not uris:
             return 0
         with self._connection_transaction() as conn:
@@ -1576,6 +1779,7 @@ class SQLTraceEventStore(PoolAdapterMixin):
         limit: int = 50,
     ) -> list[dict]:
         """Expose safe candidate summaries without trace content or identifiers."""
+        self._require_psycopg2_skill_method("list_skill_candidates")
         state_map = {None: ("assessed", "held"), "accumulating": ("assessed",), "held": ("held",)}
         if state not in state_map:
             raise ValueError("state must be accumulating or held")
@@ -1636,6 +1840,7 @@ class SQLTraceEventStore(PoolAdapterMixin):
         back before the connection is reused, avoiding any tenant-wide bypass.
         """
         with before_persistent_write():
+            self._require_psycopg2_skill_method("list_pending_skill_accounts")
             if limit < 1 or limit > 10000:
                 raise ValueError("limit must be between 1 and 10000")
             unique_accounts = (
@@ -1728,6 +1933,30 @@ class SQLTraceEventStore(PoolAdapterMixin):
         capability_key: str | None = None,
         assessment: dict | None = None,
     ) -> bool:
+        if self.sql_dialect.name == "mysql":
+            with self._connection_transaction() as conn:
+                self._bind_tenant(conn, account_id)
+                with conn.cursor() as cur:
+                    cur.execute(
+                        "SELECT c.candidate_id, c.assessment FROM skill_candidates AS c "
+                        "JOIN skill_candidate_evidence e ON e.account_id = c.account_id AND e.candidate_id = c.candidate_id "
+                        "WHERE c.account_id = %s AND e.evidence_uri = %s "
+                        "  AND c.state = 'processing' AND c.lease_owner = %s AND c.lease_until > NOW(6) FOR UPDATE OF c",
+                        (account_id, uri, worker_id),
+                    )
+                    row = cur.fetchone()
+                    if row is None:
+                        return False
+                    existing = decode_json_value(row[1], {})
+                    merged = dict(existing) if isinstance(existing, dict) else {}
+                    merged.update({k: v for k, v in (assessment or {}).items() if k != "staged_publication"})
+                    cur.execute(
+                        "UPDATE skill_candidates SET state = %s, capability_key = %s, assessment = %s, "
+                        "lease_owner = NULL, lease_until = NULL, updated_at = NOW(6) "
+                        "WHERE account_id = %s AND candidate_id = %s",
+                        (state, capability_key, self._json(merged), account_id, row[0]),
+                    )
+            return True
         with self._connection_transaction() as conn:
             self.bind_tenant(conn, account_id)
             with conn.cursor() as cur:
@@ -1770,14 +1999,15 @@ class SQLTraceEventStore(PoolAdapterMixin):
         stop_event_index: int,
         write_batch_id: str = "",
     ) -> tuple[list[dict], int, datetime | None, datetime | None]:
+        batch_expr = self.sql_dialect.json_extract_text("content", "write_batch_id")
         cur.execute(
-            """
+            f"""
             SELECT COUNT(*), MIN(event_time), MAX(event_time)
             FROM trace_events
             WHERE account_id = %s AND session_id = %s
               AND owner_space = %s AND agent_id = %s
               AND event_index > %s AND event_index <= %s
-              AND COALESCE(content->>'write_batch_id', '') = %s
+              AND COALESCE({batch_expr}, '') = %s
             """,
             (
                 account_id,
@@ -1795,13 +2025,13 @@ class SQLTraceEventStore(PoolAdapterMixin):
         suffix_limit = self._max_turn_events
         if total_event_count > self._max_turn_events and self._max_turn_events > 1:
             cur.execute(
-                """
+                f"""
                 SELECT event_index, hook_type, event_time, content, abstract
                 FROM trace_events
                 WHERE account_id = %s AND session_id = %s
                   AND owner_space = %s AND agent_id = %s
                   AND event_index > %s AND event_index <= %s
-                  AND COALESCE(content->>'write_batch_id', '') = %s
+                  AND COALESCE({batch_expr}, '') = %s
                 ORDER BY event_index
                 LIMIT 1
                 """,
@@ -1818,13 +2048,13 @@ class SQLTraceEventStore(PoolAdapterMixin):
             first_row = cur.fetchone()
             suffix_limit -= 1
         cur.execute(
-            """
+            f"""
             SELECT event_index, hook_type, event_time, content, abstract
             FROM trace_events
             WHERE account_id = %s AND session_id = %s
               AND owner_space = %s AND agent_id = %s
               AND event_index > %s AND event_index <= %s
-              AND COALESCE(content->>'write_batch_id', '') = %s
+              AND COALESCE({batch_expr}, '') = %s
             ORDER BY event_index DESC
             LIMIT %s
             """,
@@ -1839,20 +2069,22 @@ class SQLTraceEventStore(PoolAdapterMixin):
                 suffix_limit,
             ),
         )
-        rows = cur.fetchall()
+        rows = list(cur.fetchall())
         rows.reverse()
         if first_row is not None and (not rows or first_row[0] != rows[0][0]):
             rows.insert(0, first_row)
-        events = [
-            {
-                "event_index": int(index),
-                "hook_type": hook_type,
-                "event_time": event_time,
-                "content": content if isinstance(content, dict) else {},
-                "abstract": abstract or "",
-            }
-            for index, hook_type, event_time, content, abstract in rows
-        ]
+        events = []
+        for index, hook_type, event_time, content, abstract in rows:
+            decoded_content = decode_json_value(content, {})
+            events.append(
+                {
+                    "event_index": int(index),
+                    "hook_type": hook_type,
+                    "event_time": event_time,
+                    "content": decoded_content if isinstance(decoded_content, dict) else {},
+                    "abstract": abstract or "",
+                }
+            )
         return events, total_event_count, aggregate[1], aggregate[2]
 
     @staticmethod
