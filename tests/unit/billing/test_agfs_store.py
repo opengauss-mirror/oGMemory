@@ -4,6 +4,9 @@ from __future__ import annotations
 
 import json
 import threading
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import suppress
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
@@ -23,6 +26,8 @@ from billing.models import (
     TokenKind,
 )
 from billing.store import floor_hour
+from billing.trace_state import trace_event_scope, trace_id_hash
+from fs.agfs_adapter.client import NativeAGFSHTTPError
 
 
 class FakeAGFSClient:
@@ -111,6 +116,141 @@ class FakeAGFSClient:
                         child_dir = rest.split("/", 1)[0]
                         entries.setdefault(child_dir, {"name": child_dir, "isDir": True, "size": 0})
             return [entries[k] for k in sorted(entries)]
+
+
+class FencedFakeAGFSClient(FakeAGFSClient):
+    def stat(self, path: str) -> dict[str, Any]:
+        p = self._norm(path)
+        with self._lock:
+            if p in self._dirs or p in self._files:
+                return {"isDir": p in self._dirs, "meta": {"Name": "localfs"}}
+        raise NativeAGFSHTTPError("path not found", status_code=404)
+
+    def read(self, path: str) -> bytes:
+        try:
+            return super().read(path)
+        except FileNotFoundError as exc:
+            raise NativeAGFSHTTPError("path not found", status_code=404) from exc
+
+    def mv(self, src: str, dst: str) -> None:
+        s, d = self._norm(src), self._norm(dst)
+        with self._lock:
+            if s not in self._dirs:
+                super().mv(src, dst)
+                return
+            if d in self._dirs or d in self._files:
+                raise NativeAGFSHTTPError("file exists", status_code=409)
+            for name in tuple(self._files):
+                if name.startswith(s + "/"):
+                    self._files[d + name[len(s):]] = self._files.pop(name)
+            moving = {name for name in self._dirs if name == s or name.startswith(s + "/")}
+            self._dirs.difference_update(moving)
+            self._dirs.update(d + name[len(s):] for name in moving)
+
+    def rm(self, path: str, *, recursive: bool = False) -> None:
+        if not recursive:
+            super().rm(path)
+            return
+        p = self._norm(path)
+        with self._lock:
+            if p not in self._dirs:
+                raise NativeAGFSHTTPError("path not found", status_code=404)
+            for name in tuple(self._files):
+                if name.startswith(p + "/"):
+                    del self._files[name]
+            self._dirs.difference_update(name for name in tuple(self._dirs) if name == p or name.startswith(p + "/"))
+
+
+def test_agfs_trace_projection_hydrates_and_reuses_across_hours():
+    client = FencedFakeAGFSClient()
+    store = AGFSBillingStore(client=client)
+    account = "acct-old-trace"
+    now = datetime(2026, 6, 15, 10, 30, tzinfo=UTC)
+    old_event = CreditUsageEvent(
+        account_id=account, stage="writer", meter_key=MeterKey.OP_TRACE_INGEST,
+        input_units=50, milli_credits=1000, idempotency_key="legacy-traces", occurred_at=now,
+        metadata={"trace_event_ids": ["old-trace"]},
+    )
+    raw_path = store._credit_events_path(account, "2026-06-15")
+    client.write(raw_path + ".bak", (json.dumps(old_event.to_dict()) + "\n").encode())
+    old_hash, new_hash = trace_id_hash("old-trace"), trace_id_hash("new-trace")
+    new_event = CreditUsageEvent(
+        account_id=account, stage="writer", meter_key=MeterKey.OP_TRACE_INGEST,
+        input_units=1, milli_credits=1000, idempotency_key="new-traces", occurred_at=now + timedelta(hours=1),
+        metadata={"trace_id_hashes": [new_hash]},
+    )
+    old_scope, new_scope = trace_event_scope(old_event), trace_event_scope(new_event)
+
+    def price(seen, totals):
+        assert seen == {old_hash}
+        assert totals == {old_scope: {1: (50, 1000)}}
+        return [new_event]
+
+    assert store.write_trace_events(account, {old_hash, new_hash}, {old_scope, new_scope}, price) == 1
+
+    def already_priced(seen, totals):
+        assert seen == {old_hash, new_hash}
+        assert totals == {new_scope: {1: (1, 1000)}}
+        return [replace(new_event, event_id="retry-event", occurred_at=new_event.occurred_at + timedelta(minutes=1))]
+
+    reopened = AGFSBillingStore(client=client)
+    assert reopened.write_trace_events(account, {old_hash, new_hash}, {new_scope}, already_priced) == 0
+    assert [row["event_id"] for row in reopened._read_jsonl(raw_path)] == [old_event.event_id, new_event.event_id]
+
+
+def test_agfs_recovers_priced_batch_across_day_shards():
+    client = FencedFakeAGFSClient()
+    store = AGFSBillingStore(client=client)
+    account = "trace-midnight"
+    now = datetime(2026, 6, 30, 23, 59, tzinfo=UTC)
+    events = [
+        CreditUsageEvent(
+            account_id=account, stage="writer", meter_key=MeterKey.OP_TRACE_INGEST,
+            input_units=75, milli_credits=1000 * (index + 1), rate_card_version=index + 1,
+            idempotency_key=f"trace-{index}", occurred_at=now + timedelta(minutes=index),
+            metadata={"trace_id_hashes": [trace_id_hash(str(index))]},
+        )
+        for index in range(2)
+    ]
+    first_day, second_day = (store._credit_events_path(account, day) for day in ("2026-06-30", "2026-07-01"))
+    hashes, scopes = {trace_id_hash(str(i)) for i in range(2)}, {trace_event_scope(item) for item in events}
+    client.fail_once_predicate = lambda op, path: op == "mv" and path == second_day
+    with suppress(OSError):
+        store.write_trace_events(account, hashes, scopes, lambda *_: events)
+    assert store._read_jsonl(first_day) == [events[0].to_dict()]
+    assert not store._read_jsonl(second_day)
+    journal = store._read_json_strict(store._pending_path(account))
+    assert list(journal["credit_appends"]) == ["2026-06-30", "2026-07-01"]
+
+    def after_recovery(seen, totals):
+        assert seen == hashes
+        assert totals == {trace_event_scope(event): {event.rate_card_version: (75, event.milli_credits)} for event in events}
+        return []
+
+    reopened = AGFSBillingStore(client=client)
+    assert reopened.write_trace_events(account, hashes, scopes, after_recovery) == 0
+    assert reopened._read_jsonl(first_day) + reopened._read_jsonl(second_day) == [event.to_dict() for event in events]
+    assert reopened._read_json_strict(reopened._pending_path(account)) == {}
+
+
+def test_agfs_independent_account_registrations_keep_legacy_discovery():
+    class OverlappingClient(FencedFakeAGFSClient):
+        gate = threading.Barrier(2, timeout=5)
+
+        def mv(self, src: str, dst: str) -> None:
+            if dst.endswith(("/registered.json", "/accounts_index.json")):
+                self.gate.wait()
+            super().mv(src, dst)
+
+    client = OverlappingClient()
+    first, second = AGFSBillingStore(client=client), AGFSBillingStore(client=client)
+    client.write(first._accounts_index_path(), b'{"accounts":["legacy-account"]}')
+    with ThreadPoolExecutor(2) as pool:
+        left = pool.submit(first._register_accounts, {"first-new-account"})
+        right = pool.submit(second._register_accounts, {"second-new-account"})
+        left.result(timeout=8)
+        right.result(timeout=8)
+    assert first.list_known_accounts() == ["first-new-account", "legacy-account", "second-new-account"]
 
 
 def test_agfs_core_idempotent_writes_storage_delta_and_unicode_separators():

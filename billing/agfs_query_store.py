@@ -5,7 +5,6 @@ from __future__ import annotations
 import base64
 import json
 from collections import defaultdict
-from contextlib import ExitStack
 from dataclasses import replace
 from datetime import datetime, timedelta
 from typing import Any
@@ -188,6 +187,7 @@ class _AGFSBillingQueryMixin:
 
         if start_dt is None or start_dt <= end_dt:
             with self._account_lock(account_id):
+                self._recover_pending_unlocked(account_id)
                 for ev in self._read_credit_events_range_unlocked(account_id, start_dt, end_dt):
                     if user_id and str(ev.get("user_id") or "") != user_id:
                         continue
@@ -240,6 +240,7 @@ class _AGFSBillingQueryMixin:
             if start_dt is None or start_dt <= eff_end:
                 min_day, max_day = (_date_key(start_dt) if start_dt is not None else None), _date_key(eff_end)
                 with self._account_lock(account_id):
+                    self._recover_pending_unlocked(account_id)
                     cdir = f"{self._account_dir(account_id)}/credit_events"
                     day_files = sorted(
                         (f for f in self._list_dir_names(cdir) if f.endswith(".jsonl") and (min_day is None or f[:-6] >= min_day) and f[:-6] <= max_day),
@@ -274,6 +275,7 @@ class _AGFSBillingQueryMixin:
         total_milli = 0
         if start_dt is None or start_dt <= end_dt:
             with self._account_lock(account_id):
+                self._recover_pending_unlocked(account_id)
                 for ev in self._read_credit_events_range_unlocked(account_id, start_dt, end_dt):
                     mkey = str(ev.get("meter_key") or "")
                     if (user_id and str(ev.get("user_id") or "") != user_id) or (meter_key and mkey != meter_key) or (stage and str(ev.get("stage") or "") != stage):
@@ -385,10 +387,9 @@ class _AGFSBillingQueryMixin:
 
         if start_dt is None or start_dt <= end_dt:
             accounts = sorted(set([account_id] if account_id else self.list_known_accounts()))
-            with ExitStack() as stack:
-                for acct in accounts:
-                    stack.enter_context(self._account_lock(acct))
-                for acct in accounts:
+            for acct in accounts:
+                with self._account_lock(acct):
+                    self._recover_pending_unlocked(acct)
                     cost_rows = self._read_internal_cost_events_range_unlocked(acct, start_dt, end_dt)
                     for cev in cost_rows:
                         code = str(cev.get("currency") or "USD").strip().upper() or "USD"

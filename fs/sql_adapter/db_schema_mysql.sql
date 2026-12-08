@@ -564,7 +564,23 @@ CREATE TABLE IF NOT EXISTS billing_credit_events (
     UNIQUE KEY uq_bce_acct_idem (account_id, idempotency_key),
     INDEX idx_bce_acct_time (account_id, occurred_at DESC),
     INDEX idx_bce_acct_user (account_id, user_id, occurred_at DESC),
-    INDEX idx_bce_trace (account_id, trace_id)
+    INDEX idx_bce_trace (account_id, trace_id),
+    INDEX idx_bce_acct_meter_event (account_id, meter_key, event_id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_bin;
+
+CREATE TABLE IF NOT EXISTS billing_trace_ids (
+    account_id VARCHAR(128) NOT NULL,
+    trace_hash VARCHAR(32) NOT NULL,
+    PRIMARY KEY (account_id, trace_hash)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_bin;
+
+CREATE TABLE IF NOT EXISTS billing_trace_totals (
+    account_id VARCHAR(128) NOT NULL,
+    scope_key VARCHAR(64) NOT NULL,
+    rate_card_version INT NOT NULL,
+    input_units BIGINT NOT NULL,
+    milli_credits BIGINT NOT NULL,
+    PRIMARY KEY (account_id, scope_key, rate_card_version)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_bin;
 
 CREATE TABLE IF NOT EXISTS billing_internal_cost_events (
