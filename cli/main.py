@@ -249,6 +249,7 @@ def main(argv: list[str] | None = None) -> int:
                 parser.error("select an online migration action, or provide --config and --workspace for offline migration")
             from server.migration_server import run
             return run(args)
+        logging.getLogger("httpx").setLevel(logging.DEBUG if args.verbose else logging.WARNING)
         from cli.commands.migration import run
         return run(args)
     elif cmd == "check":

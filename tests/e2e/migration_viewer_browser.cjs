@@ -167,3 +167,99 @@ test('failed recovery keeps its report while the original import still owns main
   assert.match(await page.locator('#connection').textContent(), /业务读写已暂停/);
   assert.equal(await recover.isEnabled(), true);
 });
+
+test('draining diagnostics update during polling and disappear when draining ends', async t => {
+  const job = {id:'import-job',kind:'import',status:'running',phase:'draining'};
+  const maintenance = {id:job.id,mode:'import',phase:'drain',data_phase:'planning',drain:{
+    pending_participants:[{id:'observer',pid:42}],pending_writes:2,elapsed_seconds:8,
+  }};
+  const page = await viewer(t, (route, endpoint) => {
+    if (endpoint === 'status') return route.fulfill({json:status([job], maintenance)});
+    assert.equal(endpoint, 'jobs/' + job.id);
+    return route.fulfill({json:{...job,maintenance}});
+  });
+  const diagnostics = page.locator('#drain-diagnostics');
+  const announce = page.locator('#drain-status');
+  const details = page.getByText('排空等待详情', {exact:true});
+  await details.waitFor();
+  assert.equal(await diagnostics.isVisible(), false);
+  assert.equal(await announce.textContent(), '');
+  await details.focus();
+  await details.press('Enter');
+  await diagnostics.filter({hasText:'已等待 8 秒 · 待处理写入登记 2 条 · 未确认参与者：observer（PID 42）'}).waitFor();
+  await announce.filter({hasText:'待处理写入登记 2 条'}).waitFor({state:'attached'});
+  await announce.evaluate(node => {
+    window.drainAnnouncements = 0;
+    new MutationObserver(() => { window.drainAnnouncements++; }).observe(node, {childList:true});
+  });
+  maintenance.drain.elapsed_seconds = 9;
+  await diagnostics.filter({hasText:'已等待 9 秒'}).waitFor();
+  assert.equal(await page.evaluate(() => window.drainAnnouncements), 0);
+  await details.press('Enter');
+  assert.equal(await diagnostics.isVisible(), false);
+  await page.waitForFunction(() => !document.querySelector('#drain-status').textContent);
+  const afterClosing = await page.evaluate(() => window.drainAnnouncements);
+  maintenance.drain = {pending_participants:[],pending_writes:1,elapsed_seconds:10};
+  await diagnostics.filter({hasText:'已等待 10 秒 · 待处理写入登记 1 条 · 未确认参与者：无'}).waitFor({state:'attached'});
+  assert.equal(await page.evaluate(() => window.drainAnnouncements), afterClosing);
+  await details.press('Enter');
+  await announce.filter({hasText:'待处理写入登记 1 条'}).waitFor({state:'attached'});
+  assert.equal(await page.evaluate(() => document.activeElement.tagName), 'SUMMARY');
+  delete maintenance.drain;
+  job.phase = 'backing_up';
+  await details.waitFor({state:'hidden'});
+  assert.equal(await page.evaluate(() => document.activeElement.id), 'progress-heading');
+});
+
+for (const action of ['import', 'skipped']) {
+  test(`shared spaces are visible in preflight, confirmation and result when action is ${action}`, async t => {
+    const skipped = action === 'skipped';
+    const selection = {action, spaces:2, reason:skipped ? 'target_source_authority_changed' : null};
+    const result = {shared_spaces:selection, shared_space_reason:skipped ? {zh:'目标授权主体权限已变化'} : undefined};
+    const plan = {...preflight, result:{...preflight.result, ...result}};
+    const imported = {id:'shared-import',kind:'import',status:'succeeded',phase:'complete',
+      created_at:time+1,result};
+    let submitted = false;
+    const page = await viewer(t, (route, endpoint) => {
+      if (endpoint === 'status') return route.fulfill({json:status(submitted ? [imported, plan] : [plan])});
+      if (endpoint === 'jobs/plan') return route.fulfill({json:plan});
+      if (endpoint === 'jobs/shared-import') return route.fulfill({json:imported});
+      assert.equal(endpoint, 'jobs');
+      assert.equal(route.request().postDataJSON().preflight_id, plan.id);
+      submitted = true;
+      return route.fulfill({status:202,json:{job_id:imported.id}});
+    });
+    await page.getByRole('button',{name:/预检.*成功.*team\.tar\.gz/}).click();
+    await page.waitForFunction(() => !document.querySelector('#import').disabled);
+    const planned = skipped ? '将整批跳过 2 个共享空间（目标授权主体权限已变化）' : '将迁入 2 个共享空间';
+    assert.ok((await page.locator('#plan-summary').innerText()).includes(planned));
+    const dialog = page.waitForEvent('dialog');
+    const clicking = page.click('#import');
+    const confirmation = await dialog;
+    assert.ok(confirmation.message().includes(planned));
+    await confirmation.accept();
+    await clicking;
+    const completed = skipped ? '已整批跳过 2 个共享空间（目标授权主体权限已变化）' : '已迁入 2 个共享空间';
+    await page.locator('#result-summary').filter({hasText:completed}).waitFor();
+    await page.getByRole('button',{name:/导入.*成功/}).click();
+    await page.locator('#result-summary').filter({hasText:completed}).waitFor();
+  });
+}
+
+test('target index mismatch offers rechecking the retained archive', async t => {
+  const hint = '目标向量索引与正文数据不一致。若仍在构建，等待完成后重新预检；若已完成仍报错，修复目标向量索引后重新预检。';
+  const failed = {...invalid, id:'index-mismatch', artifact_id:'keep-package', archive_name:'usable.tar.gz',
+    error_action:undefined, error_hint:hint, error:'VectorProjectionMismatch: index record count differs from canonical data'};
+  const page = await viewer(t, (route, endpoint) => {
+    if (endpoint === 'status') return route.fulfill({json:status([failed])});
+    assert.equal(endpoint, 'jobs/' + failed.id);
+    return route.fulfill({json:failed});
+  });
+  await page.getByRole('button',{name:/预检.*失败.*usable\.tar\.gz/}).click();
+  await page.locator('#task-error').filter({hasText:hint}).waitFor();
+  await page.click('#tab-import');
+  assert.match(await page.locator('#upload').innerText(), /keep-package.*已保留/);
+  assert.equal(await page.getByRole('button',{name:'重新预检'}).isEnabled(), true);
+  assert.equal(await page.locator('#import').isDisabled(), true);
+  assert.match(await page.locator('#result').textContent(), /VectorProjectionMismatch/);
+});

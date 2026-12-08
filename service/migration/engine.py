@@ -369,7 +369,7 @@ class MigrationService:
             validate_target_model,
             validate_vector_records,
             validate_vector_target,
-            verify_vector_inventory,
+            verify_target_vector_inventory,
         )
 
         with self._validated_input(source) as (package, incoming, assets):
@@ -392,7 +392,7 @@ class MigrationService:
                     adapter.validate_restore(incoming, existing)
                     if not vector_free:
                         validate_vector_records(vector, embedder, self.cfg.to_provider_config().embedding_dimension, incoming)
-                        verify_vector_inventory(vector, existing, include_embedding=False)
+                        verify_target_vector_inventory(vector, existing, include_embedding=False)
                     counts = preview_counts(incoming, existing, applied)
             return {'archive_sha256': package.archive_sha256, 'data': incoming.summary(), 'counts': counts,
                     'compatibility': compatibility(package.manifest.get('source_environment'), target),
@@ -482,9 +482,9 @@ class MigrationService:
                 assets.validate(package, incoming, check_declared=False)
                 adapter.validate_restore(incoming, target)
                 indexes.validate_existing()
-                from service.migration.rebuild import verify_vector_inventory
+                from service.migration.rebuild import verify_target_vector_inventory
                 if indexes.vector is not None:
-                    verify_vector_inventory(indexes.vector, target)
+                    verify_target_vector_inventory(indexes.vector, target)
                 indexes.validate_records(incoming)
 
             def apply():

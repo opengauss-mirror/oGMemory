@@ -335,10 +335,10 @@ def test_diagnostic_failure_does_not_leave_job_running(tmp_path, caplog, monkeyp
         def export(self, destination, progress):
             raise RuntimeError("private failure")
 
-    def broken_diagnostic(error, cfg):
+    def broken_diagnostic(error, cfg, *, extra_secrets):
         raise ValueError("private diagnostic failure")
 
-    monkeypatch.setattr(migration_server, "_failure_diagnostic", broken_diagnostic)
+    monkeypatch.setattr(migration_server, "failure_details", broken_diagnostic)
     app = create_app(cfg(), tmp_path, maintenance_confirmed=True, service=BrokenService())
     client = app.test_client()
     client.post("/api/migration/login", headers={"X-API-Key": "test-secret"})

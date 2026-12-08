@@ -11,7 +11,9 @@ import uuid
 from service.migration.diagnostics import add_export_error_hint
 from service.migration.durability import discard_export_artifacts
 from service.migration.file_lock import exclusive_file
-from service.migration.maintenance import MaintenanceError, MaintenanceStore, ResourceClosePending, sqlite_lock_contended
+from service.migration.maintenance import (
+    PENDING_PARTICIPANT_ACK, MaintenanceError, MaintenanceStore, ResourceClosePending, sqlite_lock_contended,
+)
 from service.migration.participants import Participant
 from service.migration.service_admission import ServiceAdmission
 
@@ -80,6 +82,7 @@ class ExecutorStore(MaintenanceStore):
             db.execute("CREATE INDEX IF NOT EXISTS recent_jobs ON migration_jobs(json_extract(body,'$.created_at') DESC)")
 
             db.execute("CREATE TABLE IF NOT EXISTS imports (id TEXT PRIMARY KEY, binding TEXT NOT NULL, phase TEXT NOT NULL, result TEXT)")
+            self._adopt_legacy_drain(db)
             db.execute("CREATE TABLE IF NOT EXISTS migration_receipts (digest TEXT PRIMARY KEY, target TEXT NOT NULL)")
             # Earlier workers insert two positional values. Keep that table's
             # shape during rolling upgrades. Also read the short-lived inline format.
@@ -92,6 +95,31 @@ class ExecutorStore(MaintenanceStore):
                            "(digest TEXT PRIMARY KEY, created_at TEXT NOT NULL)")
                 self._lookup_receipt = ("SELECT r.target,i.created_at FROM migration_receipts r "
                                         "LEFT JOIN migration_receipt_incarnations i USING(digest) WHERE r.digest=?")
+
+    @staticmethod
+    def _adopt_legacy_drain(db):
+        if not any(column["name"] == "started_at" for column in db.execute("PRAGMA table_info(tasks)")):
+            return
+        # Earlier receipts lost the stage on interruption. Adopt those only
+        # when the gate is still blocked and no target data has been changed.
+        # Consume the old timestamp so a later restart cannot resurrect it.
+        db.execute(f"""
+            UPDATE tasks SET drain_started_at=started_at, started_at=NULL
+            WHERE id=(SELECT task FROM gate WHERE id=1) AND mode='import' AND phase='drain'
+              AND started_at IS NOT NULL AND drain_started_at IS NULL
+              AND NOT EXISTS (SELECT 1 FROM backup_digests WHERE backup_digests.task=tasks.id)
+              AND COALESCE((SELECT phase FROM imports WHERE imports.id=tasks.id), 'planning')
+                  IN ('planning', 'unchanged')
+              AND EXISTS (
+                  SELECT 1 FROM migration_jobs WHERE migration_jobs.id=tasks.id
+                    AND (json_extract(body, '$.phase')='draining'
+                         OR (json_extract(body, '$.phase')='interrupted' AND (
+                             EXISTS (SELECT 1 FROM operations)
+                             OR EXISTS (SELECT 1 FROM participants WHERE participants.task=tasks.id
+                                 AND {PENDING_PARTICIPANT_ACK})
+                         )))
+              )
+        """)
 
     @staticmethod
     def _decode_job(body):
@@ -192,7 +220,8 @@ class ExecutorStore(MaintenanceStore):
                     interrupted = db.execute(self._running_exports).fetchall()
                     for row in interrupted:
                         job = self._decode_job(row['body'])
-                        job.update(status='failed', phase='interrupted', error='导出进程已退出，请重新导出。')
+                        summary = '导出进程已退出，请重新导出。'
+                        job.update(status='failed', phase='interrupted', error=summary, error_summary=summary)
                         self._write_job(db, job)
                     if active:
                         self._reopen(db, active['id'])
@@ -211,14 +240,15 @@ class ExecutorStore(MaintenanceStore):
                 active = self._active(db)
                 for row in db.execute(self._running_target_jobs).fetchall():
                     job = self._decode_job(row['body'])
-                    job.update(status='failed', phase='interrupted',
-                               error='任务执行进程已退出，请检查维护状态并恢复。')
+                    summary = '任务执行进程已退出，请检查维护状态并恢复。'
+                    job.update(status='failed', phase='interrupted', error=summary, error_summary=summary)
                     if job['kind'] in {'import', 'recover'}:
                         task = job['recover_task'] or job['id']
                         outcome = db.execute('SELECT phase,result FROM imports WHERE id=?', (task,)).fetchone()
                         terminal = {'succeeded'} if job['kind'] == 'import' else {'restored', 'unchanged', 'succeeded'}
                         if (not active or active['id'] != task) and outcome and outcome['phase'] in terminal:
                             job.pop('error')
+                            job.pop('error_summary')
                             job.update(status='succeeded', phase='complete', result=target_job_result(outcome))
                     self._write_job(db, job)
         except BlockingIOError:

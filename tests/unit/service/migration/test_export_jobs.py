@@ -117,10 +117,10 @@ def test_diagnostic_failure_does_not_leave_running_job(queue, monkeypatch):
     def fail(*a, **kw):
         raise RuntimeError('private failure')
     queue.migration.export = fail
-    monkeypatch.setattr('service.migration.diagnostics._failure_diagnostic', fail)
+    monkeypatch.setattr('service.migration.diagnostics.failure_details', fail)
     state = wait(queue, queue.submit_export(identity=str(uuid.uuid4()))['id'])
     assert state['status'] == 'failed'
-    assert 'diagnostic unavailable' in state['error']
+    assert state['error'] == state['error_summary'] == 'Migration failed; diagnostic unavailable.'
     assert 'private failure' not in str(state)
 
 

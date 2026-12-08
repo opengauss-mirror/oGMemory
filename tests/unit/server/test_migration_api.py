@@ -262,3 +262,109 @@ def test_invalid_upload_is_actionable_without_losing_diagnostics(client):
     assert job['status'] == 'failed' and job['error_action'] == 'replace_archive'
     assert '重新选择文件' in job['error_hint']
     assert 'invalid or truncated archive' in job['error']
+
+
+def test_root_drain_diagnostics_reports_current_blockers(client, instance):
+    import os
+    from service.migration.maintenance import OperationKind
+
+    gate = instance[1].gate
+    identity = str(uuid.uuid4())
+    gate.register_participant('writer')
+    gate.register_participant('reader')
+    writing = gate.admit(participant_id='writer', kind=OperationKind.CONTENT_WRITE)
+    reading = gate.admit(participant_id='reader')
+    gate.enter(identity, mode='import')
+    gate.start_import(identity, 'binding')
+    job = dict(id=identity, kind='import', phase='draining', status='running', created_at=time.time())
+    gate.save_job(job)
+    status_path = '/api/v1/migration/status'
+    job_path = '/api/v1/migration/jobs/' + identity
+    try:
+        # A held executor lease makes this the same state as live polling.
+        with gate.job_execution_lock():
+            with gate._transaction() as db:
+                db.execute("UPDATE tasks SET drain_started_at=? WHERE id=?", (time.time() - 6, identity))
+            assert client.get(status_path).status_code == 401
+            for path in (status_path, job_path):
+                state = client.get(path, headers=HEADERS).json['maintenance']
+                drain = state['drain']
+                assert drain['elapsed_seconds'] >= 6
+                assert drain['pending_writes'] == 1
+                participants = {entry['id']: entry['pid'] for entry in drain['pending_participants']}
+                assert participants['writer'] == participants['reader'] == os.getpid()
+
+            gate.save_job({**job, 'phase': 'interrupted', 'status': 'failed'})
+            recover_id = str(uuid.uuid4())
+            gate.save_job(dict(id=recover_id, kind='recover', recover_task=identity, phase='queued',
+                               status='running', created_at=time.time()))
+            for path in (status_path, job_path, '/api/v1/migration/jobs/' + recover_id):
+                assert client.get(path, headers=HEADERS).json['maintenance']['drain']['pending_writes'] == 1
+
+            gate.finish_operation(writing)
+            gate.acknowledge('writer', identity, 'drain')
+            drain = client.get(job_path, headers=HEADERS).json['maintenance']['drain']
+            assert drain['pending_writes'] == 0
+            assert 'writer' not in {entry['id'] for entry in drain['pending_participants']}
+            # The persisted wait ends even if the job receipt still shows an interrupted drain.
+            gate.finish_operation(reading)
+            gate.wait_drained(identity, 3)
+            assert 'drain' not in client.get(job_path, headers=HEADERS).json['maintenance']
+            assert 'drain' not in client.get(status_path, headers=HEADERS).json['maintenance']
+    finally:
+        gate.finish_operation(writing)
+        gate.finish_operation(reading)
+        gate.remove_participant('writer')
+        gate.remove_participant('reader')
+        gate.wait_drained(identity, 3)
+        gate.request_refresh(identity)
+        gate.wait_drained(identity, 3)
+        gate.reopen(identity)
+
+
+@pytest.mark.parametrize('mismatch', ['missing_projection', 'extra_projection'])
+def test_target_vector_mismatch_has_retry_guidance(client, instance, tmp_path, mismatch):
+    from dataclasses import replace
+
+    service, migration, _ = instance
+    archive = package(tmp_path)
+    migration.merge(archive, task='seed-index')
+    vector = service._get_shared_vector_index()
+    record = next(iter(vector.iter_records()))
+    if mismatch == 'missing_projection':
+        vector.delete([record.id])
+    else:
+        vector.upsert([replace(record, id='extra-vector')])
+    upload = client.post('/api/v1/migration/uploads', headers=HEADERS,
+                         content_type='application/octet-stream', data=archive.read_bytes())
+    job = submit(client, 'preflight', artifact_id=upload.json['artifact_id'])
+    assert job['status'] == 'failed'
+    assert job['artifact_id'] == upload.json['artifact_id']
+    assert job.get('error_action') != 'replace_archive'
+    assert job['error_summary'].startswith('TargetVectorProjectionMismatch:')
+    assert job['error_summary'] in job['error']
+    assert '等待完成后重新预检' in job['error_hint']
+    assert '修复目标向量索引后重新预检' in job['error_hint']
+    assert job['maintenance'] is None
+
+
+def test_job_labels_shared_skip_for_current_and_historical_receipts(client, instance):
+    from service.migration.space_reasons import SpaceSkipReason
+
+    gate = instance[1].gate
+    for index, reason in enumerate([*SpaceSkipReason, 'future_reason']):
+        identity = str(uuid.uuid4())
+        code = reason.value if isinstance(reason, SpaceSkipReason) else reason
+        selection = {'action': 'skipped', 'spaces': 2, 'reason': code}
+        gate.save_job(dict(id=identity, kind='import', status='succeeded', phase='complete',
+                           created_at=time.time() + index, result={'shared_spaces': selection}))
+        status = client.get('/api/v1/migration/status', headers=HEADERS).json
+        job = client.get('/api/v1/migration/jobs/' + identity, headers=HEADERS).json
+        listed = next(entry for entry in status['jobs'] if entry['id'] == identity)
+        assert listed['result'] == job['result']
+        assert job['result']['shared_spaces'] == selection
+        if isinstance(reason, SpaceSkipReason):
+            assert job['result']['shared_space_reason'] == reason.labels
+        else:
+            assert 'shared_space_reason' not in job['result']
+        assert gate.get_job(identity)['result'] == {'shared_spaces': selection}

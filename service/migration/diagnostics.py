@@ -19,7 +19,7 @@ def add_export_error_hint(job, exc=None):
                              'storage.migration_snapshot_timeout_seconds 后重试。')
 
 
-def _failure_diagnostic(error, cfg, *, extra_secrets=()):
+def failure_details(error, cfg, *, extra_secrets=()):
     from skills.sanitizer import sanitize_trace_text
 
     secrets = set(extra_secrets)
@@ -37,6 +37,7 @@ def _failure_diagnostic(error, cfg, *, extra_secrets=()):
                     pass  # A malformed DSN must not prevent failure reporting.
     secrets.discard("")
     parts, seen = [], set()
+    summary = None
     while error is not None and id(error) not in seen:
         seen.add(id(error))
         # Keep call locations, but never source lines or local variable values.
@@ -47,6 +48,9 @@ def _failure_diagnostic(error, cfg, *, extra_secrets=()):
         reason = sanitize_trace_text("\n".join([str(error), *getattr(error, "__notes__", ())]))
         for secret in sorted(secrets, key=len, reverse=True):
             reason = reason.replace(secret, "[REDACTED_SECRET]")
-        parts.append("\n".join([*frames, f"{type(error).__name__}: {reason}"]))
+        message = f"{type(error).__name__}: {reason}"
+        if summary is None:
+            summary = " ".join(message.partition("\n")[0].split())
+        parts.append("\n".join([*frames, message]))
         error = error.__cause__ or (None if error.__suppress_context__ else error.__context__)
-    return "\nException chain:\n".join(parts)
+    return "\nException chain:\n".join(parts), summary

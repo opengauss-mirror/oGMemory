@@ -1,4 +1,5 @@
 """Small durable state machine for migration maintenance coordination."""
+import os
 import sqlite3
 import time
 import uuid
@@ -16,7 +17,7 @@ class OperationKind(Enum):
     CONTENT_WRITE = auto()
 
 
-_PENDING_ACK = "(participants.stage IS NOT tasks.phase OR participants.error IS NOT NULL)"
+PENDING_PARTICIPANT_ACK = "(participants.stage IS NOT tasks.phase OR participants.error IS NOT NULL)"
 
 
 def sqlite_lock_contended(error):
@@ -71,13 +72,18 @@ class MaintenanceStore:
                 raise MaintenanceError("workspace belongs to another instance")
             db.execute("CREATE TABLE IF NOT EXISTS operations (token TEXT PRIMARY KEY, writing INTEGER NOT NULL, content INTEGER NOT NULL, participant TEXT NOT NULL)")
             db.execute("CREATE TABLE IF NOT EXISTS tasks (id TEXT PRIMARY KEY, mode TEXT NOT NULL, phase TEXT NOT NULL)")
-            if "generation" not in {column["name"] for column in db.execute("PRAGMA table_info(tasks)")}:
+            task_columns = {column["name"] for column in db.execute("PRAGMA table_info(tasks)")}
+            if "generation" not in task_columns:
                 db.execute("ALTER TABLE tasks ADD COLUMN generation TEXT")
+            if "drain_started_at" not in task_columns:
+                db.execute("ALTER TABLE tasks ADD COLUMN drain_started_at REAL")
             db.execute("UPDATE tasks SET generation=? WHERE generation IS NULL", (uuid.uuid4().hex,))
             db.execute("CREATE TABLE IF NOT EXISTS backup_digests (task TEXT PRIMARY KEY, digest TEXT NOT NULL)")
             db.execute("CREATE TABLE IF NOT EXISTS gate (id INTEGER PRIMARY KEY CHECK(id=1), task TEXT)")
             db.execute("INSERT OR IGNORE INTO gate(id,task) VALUES(1,NULL)")
             db.execute("CREATE TABLE IF NOT EXISTS participants (id TEXT PRIMARY KEY, task TEXT, stage TEXT, error TEXT)")
+            if "pid" not in {column["name"] for column in db.execute("PRAGMA table_info(participants)")}:
+                db.execute("ALTER TABLE participants ADD COLUMN pid INTEGER")
 
     @classmethod
     def for_workspace(cls, directory):
@@ -151,8 +157,8 @@ class MaintenanceStore:
             if self._active(db) is not None:
                 raise MaintenanceError("another migration owns maintenance")
             db.execute(
-                "INSERT INTO tasks(id,mode,phase,generation) VALUES(?,?,?,?)",
-                (task_id, mode, "drain", uuid.uuid4().hex),
+                "INSERT INTO tasks(id,mode,phase,generation,drain_started_at) VALUES(?,?,?,?,?)",
+                (task_id, mode, "drain", uuid.uuid4().hex, time.time() if mode == "import" else None),
             )
             db.execute("UPDATE gate SET task=? WHERE id=1", (task_id,))
             if mode == "import":
@@ -164,6 +170,27 @@ class MaintenanceStore:
             if task is not None and (task_id is None or task["id"] == task_id):
                 return dict(task)
             return None
+
+    def drain_diagnostics(self, task_id):
+        """Read the blockers of the active import without advancing its gate."""
+        with self._connection() as db, db:
+            db.execute("BEGIN")
+            task = self._active(db)
+            if not task or task["id"] != task_id or task["phase"] != "drain" or task["drain_started_at"] is None:
+                return None
+            participants = db.execute(
+                "SELECT participants.id, participants.pid FROM participants JOIN tasks ON tasks.id=participants.task "
+                f"WHERE tasks.id=? AND {PENDING_PARTICIPANT_ACK} ORDER BY participants.id",
+                (task_id,),
+            )
+            pending = [dict(row) for row in participants]
+            writes = db.execute("SELECT count(*) FROM operations WHERE writing=1").fetchone()[0]
+            started = task["drain_started_at"]
+            return {
+                "pending_participants": pending,
+                "pending_writes": writes,
+                "elapsed_seconds": max(0, int(time.time() - started)),
+            }
 
     def _owned(self, db, task_id):
         task = self._active(db)
@@ -189,6 +216,8 @@ class MaintenanceStore:
                 else:
                     ready = self._reap_and_check_import_ready(db, task_id)
                 if ready:
+                    if task["phase"] == "drain" and task["drain_started_at"] is not None:
+                        db.execute("UPDATE tasks SET drain_started_at=NULL WHERE id=?", (task_id,))
                     return
             remaining = deadline - time.monotonic()
             if remaining <= 0:
@@ -234,7 +263,7 @@ class MaintenanceStore:
         with self._transaction() as db:
             task = self._active(db)
             task_id = task["id"] if task is not None and task["mode"] == "import" else None
-            db.execute("INSERT INTO participants(id,task) VALUES(?,?)", (participant, task_id))
+            db.execute("INSERT INTO participants(id,task,pid) VALUES(?,?,?)", (participant, task_id, os.getpid()))
 
     def remove_participant(self, participant):
         with self._transaction() as db:
@@ -246,7 +275,7 @@ class MaintenanceStore:
         with self._transaction() as db:
             row = db.execute(
                 "SELECT tasks.id,tasks.phase,participants.stage, "
-                f"{_PENDING_ACK} AS needs_ack, "
+                f"{PENDING_PARTICIPANT_ACK} AS needs_ack, "
                 "EXISTS(SELECT 1 FROM operations WHERE participant=participants.id) AS busy "
                 "FROM gate JOIN tasks ON tasks.id=gate.task "
                 "JOIN participants ON participants.task=tasks.id "
@@ -267,7 +296,7 @@ class MaintenanceStore:
         """Remove stopped participants' read permits before checking stage readiness."""
         pending = db.execute(
             "SELECT participants.id FROM participants JOIN tasks ON participants.task=tasks.id "
-            f"WHERE tasks.id=? AND {_PENDING_ACK}",
+            f"WHERE tasks.id=? AND {PENDING_PARTICIPANT_ACK}",
             (task_id,),
         ).fetchall()
         ready = True

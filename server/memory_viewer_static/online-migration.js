@@ -18,6 +18,34 @@ function progress(done, total, label) {
   else bar.removeAttribute('value');
   el('progress-label').textContent = label;
 }
+let drainAnnouncementKey = null;
+function showDrain(maintenance, focusTarget = el('progress-heading')) {
+  const details = el('drain-details'), detail = el('drain-diagnostics'), drain = maintenance?.drain;
+  if (!drain) {
+    if (document.activeElement && details.contains(document.activeElement)) focusTarget.focus();
+    details.hidden = true;
+    details.open = false;
+    detail.textContent = '';
+    clearDrainAnnouncement();
+    return;
+  }
+  details.hidden = false;
+  const participants = drain.pending_participants.map(({id, pid}) => pid ? `${id}（PID ${pid}）` : id);
+  const elapsed = Number.isFinite(drain.elapsed_seconds) ? `${drain.elapsed_seconds} 秒` : '未知';
+  detail.textContent = `已等待 ${elapsed} · 待处理写入登记 ${drain.pending_writes} 条 · 未确认参与者：${participants.join('、') || '无'}`;
+  const key = JSON.stringify([maintenance.id, drain.pending_writes, participants]);
+  if (details.open && key !== drainAnnouncementKey) {
+    el('drain-status').textContent = `等待目标排空。待处理写入登记 ${drain.pending_writes} 条，未确认参与者 ${participants.length} 个。`;
+    drainAnnouncementKey = key;
+  }
+}
+function clearDrainAnnouncement() {
+  if (drainAnnouncementKey !== null) el('drain-status').textContent = '';
+  drainAnnouncementKey = null;
+}
+el('drain-details').ontoggle = event => {
+  if (!event.currentTarget.open) clearDrainAnnouncement();
+};
 function controls() {
   const locked = requestBusy || activeJob !== null || uncertain || pendingSubmission !== null;
   el('recover').disabled = locked || el('recover').hidden;
@@ -48,6 +76,7 @@ async function api(path, options = {}, current = () => true) {
       ++pollGeneration; uncertain = true; clearPlan();
       el('download').hidden = true;
       el('login-panel').hidden = false; el('operations').hidden = true; el('connection').textContent = '请使用实例管理员身份连接。';
+      showDrain(null, el('root-key'));
       fail(error);
       controls();
     }
@@ -55,13 +84,25 @@ async function api(path, options = {}, current = () => true) {
   }
   return data;
 }
-function summary(data) {
+function sharedSummary({shared_spaces:selection, shared_space_reason:labels}, kind) {
+  if (!selection?.spaces) return '';
+  if (selection.action === 'import')
+    return `${kind === 'preflight' ? '将迁入' : '已迁入'} ${selection.spaces} 个共享空间`;
+  if (selection.action === 'skipped') {
+    const reason = labels?.zh || selection.reason || '原因未知';
+    return `${kind === 'preflight' ? '将整批跳过' : '已整批跳过'} ${selection.spaces} 个共享空间（${reason}）`;
+  }
+  return '';
+}
+function summary(data, kind) {
   if (!data) return '等待统计';
   const labels = {nodes:'记忆节点', relations:'关系', archives:'历史归档'};
   const parts = Object.entries(data.data || data).filter(([key]) => key in labels)
     .map(([key, value]) => `${labels[key]} ${value.count ?? value} 条`);
   if (data.index_records !== undefined) parts.push(`索引 ${data.index_records} 条`);
   if (data.archive_bytes !== undefined) parts.push(`迁移包 ${bytes(data.archive_bytes)}`);
+  const shared = sharedSummary(data, kind);
+  if (shared) parts.push(shared);
   return parts.join(' · ') || '等待统计';
 }
 function showCompatibility(info) {
@@ -113,7 +154,7 @@ function applyPlan(job) {
   preflightId = job.id; preflightAt = job.created_at || 0;
   el('upload').textContent = `预检通过，待导入迁移包 ID：${artifactId}。请核对目标配置后确认导入。`;
   el('plan').textContent = JSON.stringify(job.result, null, 2);
-  showCompatibility(job.result.compatibility); el('plan-summary').textContent = summary(job.result) + (job.result.counts ? ` · 新增 ${job.result.counts.new} · 重复 ${job.result.counts.unchanged} · 冲突 ${job.result.counts.conflicts}` : '');
+  showCompatibility(job.result.compatibility); el('plan-summary').textContent = summary(job.result, job.kind) + (job.result.counts ? ` · 新增 ${job.result.counts.new} · 重复 ${job.result.counts.unchanged} · 冲突 ${job.result.counts.conflicts}` : '');
   expireStalePlan(); selectTab('import'); controls();
 }
 function selectTab(name) {
@@ -125,6 +166,7 @@ function selectTab(name) {
 }
 function jobError(job) {
   if (job.error_hint) return job.kind === 'export' ? '导出失败：' + job.error_hint : job.error_hint;
+  if (job.error_summary) return job.kind === 'export' ? '导出失败：' + job.error_summary : job.error_summary;
   const diagnostic = (job.error || '请查看完整报告。').trim().split('\n');
   const reason = diagnostic.find(line => /^[\w.]+(?:Error|Exception):/.test(line)) || diagnostic.at(-1);
   return job.kind === 'export' ? '导出失败：' + reason : reason;
@@ -146,14 +188,14 @@ function showJob(job) {
   el('copy-path').hidden = !downloadable || !job.result?.export_path;
   if (downloadable) offerDownload(job);
   el('phase').textContent = `${kinds[job.kind] || job.kind} · ${phases[job.phase] || job.phase} · ${states[job.status] || job.status}`;
-  el('result-summary').textContent = summary(job.result || job.counts || {index_records:job.index_records});
+  el('result-summary').textContent = summary(job.result || job.counts || {index_records:job.index_records}, job.kind);
   el('result').textContent = job.error || JSON.stringify(job.result || job.counts || {index_records:job.index_records || 0}, null, 2);
   if (job.status === 'running') {
     const done = job.completed ?? job.index_records;
     progress(done, job.total, job.total ? `${done || 0} / ${job.total}` : done ? `已处理 ${done} 条，任务仍在进行` : '处理中，请稍候…');
   } else if (job.status === 'succeeded') progress(1, 1, job.result?.export_path ? '已保存到服务端：' + job.result.export_path : '此任务已完成');
   else { el('progress').value = 0; el('progress-label').textContent = job.maintenance?.data_phase === 'restored' ? '导入失败，原数据已恢复。' : maintenanceTask ? '目标仍在维护，请查看任务失败原因。' : '任务失败，请查看原因。'; }
-  if (job.maintenance_started_at && job.status === 'running') el('progress-label').textContent += ` · 目标维护 ${Math.floor(Date.now()/1000-job.maintenance_started_at)} 秒`;
+  if (!job.maintenance?.drain && job.maintenance_started_at && job.status === 'running') el('progress-label').textContent += ` · 目标维护 ${Math.floor(Date.now()/1000-job.maintenance_started_at)} 秒`;
   if (job.error_action === 'replace_archive') el('progress-label').textContent = '请选择其他迁移包。';
   if (job.status === 'succeeded' && job.result?.outcome === 'restored') el('phase').textContent = '该任务的原数据已恢复';
 }
@@ -200,6 +242,7 @@ async function refresh({resume = true, showLatest = true, key, recheckGate = tru
   el('export-directory').textContent = data.export_directory ? '服务端导出目录：' + data.export_directory : '';
   connectionSummary = `已连接 · ${data.storage.toUpperCase()} 内容存储 · ${data.vector === 'none' ? '无 Embedding 检索' : data.vector + ' 向量存储'}`;
   el('connection').textContent = connectionSummary;
+  showDrain(data.maintenance);
   const previousGate = maintenanceTask;
   maintenanceTask = data.maintenance?.id || null;
   el('operations').setAttribute('data-gate', data.maintenance?.mode || '');
@@ -341,7 +384,7 @@ el('download-frame').onload = () => {
     el('task-error').textContent = message || '下载失败，请重新检查连接。';
   }
 };
-function handlePollError(error) { uncertain = true; controls(); fail(new Error(`${error.message}。任务状态尚未确认，请刷新任务状态，勿重复提交。`)); }
+function handlePollError(error) { uncertain = true; showDrain(null); controls(); fail(new Error(`${error.message}。任务状态尚未确认，请刷新任务状态，勿重复提交。`)); }
 function presentJob(job, {selectPreflight, submittedArtifact}) {
   observeImport(job);
   showJob(job);
@@ -388,6 +431,7 @@ async function watch(id) {
     }
     if (job.maintenance?.id === maintenanceTask && job.maintenance?.data_phase === 'restored')
       el('connection').textContent = connectionSummary + ' · 原数据已恢复，仍在维护中，请等待业务开放。';
+    showDrain(job.maintenance);
     showJob(job);
     await new Promise((resolve) => setTimeout(resolve, 1500));
   }

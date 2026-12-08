@@ -138,3 +138,60 @@ def test_target_job_reconstructs_result_after_success_receipt_write_fails(queue,
         time.sleep(.01)
     assert state['status'] == 'succeeded'
     assert state['result'] == {'outcome': 'succeeded' if kind == 'import' else 'restored', 'count': 2}
+
+
+def test_failure_summary_is_sanitized_and_keeps_details_in_report():
+    from types import SimpleNamespace
+
+    from service.migration.diagnostics import failure_details
+
+    secret = 'fixture-only-root-key'
+    error = ValueError(f'upload rejected for {secret}')
+    error.add_note(f'additional diagnostic for {secret}')
+    report, summary = failure_details(error, SimpleNamespace(root_api_key=secret))
+    assert summary == 'ValueError: upload rejected for [REDACTED_SECRET]'
+    assert 'additional diagnostic for [REDACTED_SECRET]' in report
+    assert secret not in report
+
+
+@pytest.mark.parametrize(('job_phase', 'data_phase', 'blocked', 'backed_up', 'show_drain'), [
+    ('draining', 'planning', False, False, True),
+    ('interrupted', 'planning', True, False, True),
+    ('interrupted', 'planning', False, False, False),
+    ('interrupted', 'modifying', True, False, False),
+    ('interrupted', 'planning', True, True, False),
+    ('backing_up', 'planning', True, False, False),
+])
+def test_upgrade_preserves_only_active_legacy_drain(queue, job_phase, data_phase, blocked, backed_up, show_drain):
+    from service.migration.executor import ExecutorStore
+    from service.migration.maintenance import OperationKind
+
+    gate = queue.gate
+    task = str(uuid.uuid4())
+    if blocked:
+        gate.register_participant('old-writer')
+        writing = gate.admit(participant_id='old-writer', kind=OperationKind.CONTENT_WRITE)
+    gate.enter(task, mode='import')
+    gate.start_import(task, 'legacy-binding')
+    gate.set_outcome(task, data_phase)
+    if backed_up:
+        gate.record_backup_digest(task, 'legacy-backup-digest')
+    gate.save_job(dict(id=task, kind='import', phase=job_phase, status='running',
+                       created_at=time.time()))
+    with gate._transaction() as db:
+        db.execute('ALTER TABLE tasks ADD COLUMN started_at REAL')
+        db.execute('UPDATE tasks SET started_at=?, drain_started_at=NULL WHERE id=?',
+                   (time.time() - 6, task))
+
+    instance_id = 'test'
+    upgraded = ExecutorStore(gate.path, instance_id)
+    diagnostic = upgraded.drain_diagnostics(task)
+    if show_drain:
+        assert diagnostic['elapsed_seconds'] >= 6
+        assert diagnostic['pending_writes'] == int(blocked)
+        if blocked:
+            upgraded.finish_operation(writing)
+        upgraded.wait_drained(task, 0)
+    else:
+        assert diagnostic is None
+    assert ExecutorStore(gate.path, instance_id).drain_diagnostics(task) is None

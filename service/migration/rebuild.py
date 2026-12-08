@@ -357,14 +357,32 @@ class Rebuilder:
                 raise PackageError("persistent lexical projection contains an unexpected record count")
 
 
+class VectorProjectionMismatch(PackageError):
+    """The persisted vector projection differs from canonical content."""
+
+
+class TargetVectorProjectionMismatch(VectorProjectionMismatch):
+    """Existing target projections must be fixed before retrying preflight."""
+
+    hint = ('目标向量索引与正文数据不一致。请检查目标的索引任务：'
+            '若仍在构建，等待完成后重新预检；若已完成仍报错，修复目标向量索引后重新预检。')
+
+
+def verify_target_vector_inventory(vector, inv, *, include_embedding=True):
+    try:
+        verify_vector_inventory(vector, inv, include_embedding=include_embedding)
+    except VectorProjectionMismatch as exc:
+        raise TargetVectorProjectionMismatch(str(exc)) from exc
+
+
 def verify_vector_inventory(vector, inv, *, include_embedding=True):
     """Read-only canonical projection check shared by preflight and acceptance."""
     expected = 0
     for node in inv.records('nodes'):
         expected += verify_node_projection(vector, node, include_embedding=include_embedding)
     if vector.count() != expected:
-        raise PackageError('index record count differs from canonical data; '
-                           'wait for indexing or repair the target index before importing')
+        raise VectorProjectionMismatch('index record count differs from canonical data; '
+                                       'wait for indexing or repair the target index before importing')
 
 
 def verify_node_projection(vector, node, *, include_embedding=True):
@@ -376,6 +394,6 @@ def verify_node_projection(vector, node, *, include_embedding=True):
                 or ('canonical_revision' in record.metadata and
                     str(actual.metadata.get('canonical_revision')) != str(record.metadata['canonical_revision']))
                 or any(actual.filters.get(key) != value for key, value in record.filters.items())):
-            raise PackageError('index record is not queryable or differs from canonical data; '
-                               'wait for indexing or repair the target index before importing')
+            raise VectorProjectionMismatch('index record is not queryable or differs from canonical data; '
+                                           'wait for indexing or repair the target index before importing')
     return len(records)
