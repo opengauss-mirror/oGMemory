@@ -19,10 +19,16 @@ from billing.models import (
     ensure_utc,
     utc_now,
 )
+from billing.policy import (
+    BillingPolicy,
+    logical_operation,
+    parse_billing_policy,
+    read_policy_yaml,
+    scoped_operation_metric,
+)
 
 logger = logging.getLogger("ogmem.billing.calculator")
 
-_DEFAULT_RATE_CARD_FILE = Path(__file__).parent / "default_rate_cards.yaml"
 _DEFAULT_CREDIT_PRICE_MICROS = 1000  # $0.001 per Credit benchmark for ROOT margin reporting
 _DEFAULT_MODE_MULTIPLIERS = {"managed": 1000, "byok": 400}
 
@@ -35,15 +41,12 @@ def load_rate_card_yaml(
     path: str | Path | None = None,
 ) -> tuple[list[RateCardRule], dict[str, Any]]:
     """Load versioned credit rules and internal cost rules from YAML."""
-    import yaml
+    _, raw = read_policy_yaml(path)
+    policy = parse_billing_policy(raw)
+    return _parse_rate_card(policy.rate_card_document(), policy)
 
-    resolved = Path(path) if path else _DEFAULT_RATE_CARD_FILE
-    if not resolved.is_file():
-        raise FileNotFoundError(f"billing rate card file not found: {resolved}")
-    raw = yaml.safe_load(resolved.read_text(encoding="utf-8")) or {}
-    if not isinstance(raw, dict):
-        raise ValueError(f"invalid billing rate card YAML: {resolved}")
 
+def _parse_rate_card(raw: dict[str, Any], policy: BillingPolicy) -> tuple[list[RateCardRule], dict[str, Any]]:
     rate_card_id = str(raw.get("rate_card_id") or "default")
     version = _require_int(raw.get("version", 1), "version", min_value=1)
     currency = str(raw.get("currency") or "USD")
@@ -94,8 +97,12 @@ def load_rate_card_yaml(
             )
         )
 
+    keys = {(r.rate_card_id, r.version, r.card_kind, r.meter_key, r.match_provider, r.match_model) for r in rules}
+    if len(keys) != len(rules):
+        raise ValueError("duplicate selectors in the same billing rate card version")
     meta = {
         "rate_card_id": rate_card_id,
+        "policy": policy,
         "version": version,
         "currency": currency,
         "credit_price_micros": _require_int(
@@ -134,8 +141,11 @@ class CreditCalculator:
         self._store = store
         self._rate_card_path = rate_card_path
         yaml_rules, meta = load_rate_card_yaml(rate_card_path)
+        self._policy: BillingPolicy = meta["policy"]
         self._default_rules: list[RateCardRule] = list(rules) if rules is not None else yaml_rules
-        self._rule_entries: list[tuple[RateCardRule, int]] = [(r, 1) for r in self._default_rules]
+        fallback = _parse_rate_card(self._policy.fallback_rate_card(), self._policy)[0] if rules is None and self._policy.capabilities else []
+        self._fallback_entries = [(r, -1) for r in fallback]
+        self._rule_entries = self._fallback_entries + [(r, 1) for r in self._default_rules]
         self._credit_price_micros = (
             int(credit_price_micros)
             if credit_price_micros is not None
@@ -186,6 +196,13 @@ class CreditCalculator:
             self._index_rules_unlocked()
 
     @property
+    def policy(self) -> BillingPolicy:
+        return self._policy
+
+    def _rate_card_order(self, rate_card_id: str) -> tuple[str, ...]:
+        return tuple(dict.fromkeys((rate_card_id, self._policy.policy_id, "default")))
+
+    @property
     def default_rules(self) -> list[RateCardRule]:
         return list(self._default_rules)
 
@@ -216,7 +233,7 @@ class CreditCalculator:
                     revision = revision_reader() if callable(revision_reader) else None
                     stored = self._store.list_rate_cards(active_only=False)
                 if stored:
-                    entries = [(r, 0) for r in self._default_rules] + [(r, 1) for r in stored]
+                    entries = self._fallback_entries + [(r, 0) for r in self._default_rules] + [(r, 1) for r in stored]
                     with self._lock:
                         if self._sync_generation != start_gen:
                             return
@@ -241,7 +258,7 @@ class CreditCalculator:
             if self._next_transition_at is not None and now >= self._next_transition_at:
                 self._index_rules_unlocked(now)
             selected: list[RateCardRule] = []
-            for card_id in dict.fromkeys((rate_card_id, "default")):
+            for card_id in self._rate_card_order(rate_card_id):
                 for rule in self._active_index.values():
                     if rule.rate_card_id != card_id or rule.card_kind != "credit_rule" or rule.meter_key not in MeterKey.ALL:
                         continue
@@ -278,29 +295,31 @@ class CreditCalculator:
         rate_card_id: str = "default",
         occurred_at: datetime | None = None,
     ) -> RateCardRule | None:
-        candidates = (
-            (rate_card_id, "credit_rule", meter_key, billing_mode, sub_operation),
-            (rate_card_id, "credit_rule", meter_key, "*", sub_operation),
-            (rate_card_id, "credit_rule", meter_key, billing_mode, "*"),
-            (rate_card_id, "credit_rule", meter_key, "*", "*"),
-            ("default", "credit_rule", meter_key, billing_mode, sub_operation),
-            ("default", "credit_rule", meter_key, "*", sub_operation),
-            ("default", "credit_rule", meter_key, billing_mode, "*"),
-            ("default", "credit_rule", meter_key, "*", "*"),
-        )
+        selector, _, fallback = sub_operation.partition("~fallback:")
+        operation = logical_operation(selector)
+        groups = [tuple(dict.fromkeys((selector, operation)))]
+        if operation != "*" and scoped_operation_metric(selector) is None:
+            groups.append(tuple(dict.fromkeys((fallback or "*", "*"))))
         with self._lock:
-            if occurred_at is not None:
-                ref = ensure_utc(occurred_at)
-                for key in candidates:
-                    for rule in self._historical_index.get(key, ()):
-                        if rule.effective_from <= ref and (rule.effective_to is None or ref < rule.effective_to):
+            ref = ensure_utc(occurred_at) if occurred_at is not None else None
+            if ref is None:
+                self._ensure_fresh_index_unlocked()
+
+            def active_rule(key: tuple[str, str, str, str, str]) -> RateCardRule | None:
+                if ref is None:
+                    return self._active_index.get(key)
+                return next((
+                    rule for rule in self._historical_index.get(key, ())
+                    if rule.effective_from <= ref and (rule.effective_to is None or ref < rule.effective_to)
+                ), None)
+
+            for card_id in self._rate_card_order(rate_card_id):
+                for group in groups:
+                    for mode in (billing_mode, "*"):
+                        candidates = (active_rule((card_id, "credit_rule", meter_key, mode, selector)) for selector in group)
+                        rule = max((r for r in candidates if r is not None), key=lambda r: r.version, default=None)
+                        if rule is not None:
                             return rule
-                return None
-            self._ensure_fresh_index_unlocked()
-            for key in candidates:
-                rule = self._active_index.get(key)
-                if rule is not None:
-                    return rule
         return None
 
     def _find_internal_cost_rule(
@@ -315,7 +334,7 @@ class CreditCalculator:
         mod = (model or "*").strip() or "*"
         mod_suffix = mod.rsplit("/", 1)[-1] if "/" in mod else mod
         candidates: list[tuple[str, str, str, str, str]] = []
-        for card_id in (rate_card_id,) if rate_card_id == "default" else (rate_card_id, "default"):
+        for card_id in self._rate_card_order(rate_card_id):
             candidates.append((card_id, "internal_cost", meter_key, prov, mod))
             candidates.append((card_id, "internal_cost", meter_key, "*", mod))
             if mod_suffix != mod:

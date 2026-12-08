@@ -12,6 +12,7 @@ from collections import defaultdict, deque
 from collections.abc import Callable
 from concurrent.futures import Future
 from dataclasses import replace
+from functools import partial
 from pathlib import Path
 from typing import Any, TypeVar
 from urllib.parse import quote
@@ -28,6 +29,7 @@ from billing.models import (
     iso_utc,
     utc_now,
 )
+from billing.policy import logical_operation, native_operation_metric, scoped_operation_metric
 from billing.store import BillingStore, floor_hour, sanitize_customer_payload
 from billing.trace_state import TraceTotals, trace_id_hash, trace_scope_key, update_trace_totals
 
@@ -96,7 +98,9 @@ class MeteringCollector:
             }
 
     def record_credit_operation(
-        self, *, meter_key: str, stage: str, input_units: int = 0, unit_name: str = "call",
+        self, *, meter_key: str | None = None, stage: str, input_units: int = 0, unit_name: str = "call",
+        metrics: dict[str, int | float] | None = None, effective_duration_ms: int | None = None,
+        retry_count: int = 0, retry_excluded_ms: int = 0,
         sub_operation: str = "*", idempotency_key: str | None = None, ctx: BillingContext | Any | None = None,
         account_id: str | None = None, user_id: str | None = None, agent_id: str | None = None,
         session_id: str | None = None, trace_id: str | None = None, transport: str | None = None,
@@ -127,31 +131,35 @@ class MeteringCollector:
             resolved_mode = str(billing_mode or _inherit(None, "billing_mode", "managed") or "managed")
             rate_card_id = str(rate_card_id or "default")
             ts = ensure_utc(occurred_at) if occurred_at is not None else utc_now()
+            sub_operation = logical_operation(sub_operation or "*")
+
+            if isinstance(input_units, bool):
+                raise ValueError("input_units must be an integer within the ledger range")
+            facts = dict(metrics or {})
+            if effective_duration_ms is not None:
+                facts["effective_duration_ms"] = effective_duration_ms
+            metadata = dict(metadata or {})
+            if (elapsed := facts.get("effective_duration_ms", facts.get("duration_ms"))) is not None:
+                metadata["effective_duration_ms"] = max(0, int(elapsed))
+            if retry_count > 0:
+                metadata.update(retry_count=int(retry_count), retry_excluded_ms=max(0, int(retry_excluded_ms)))
 
             units = max(0, int(input_units or 0))
-            if isinstance(input_units, bool) or units > _MAX_BIGINT:
+            if units > _MAX_BIGINT:
                 raise ValueError("input_units must be an integer within the ledger range")
             clean_idem = str(idempotency_key).strip() if idempotency_key is not None else ""
-
             is_trace = meter_key == MeterKey.OP_TRACE_INGEST
-            if is_trace:
-                idem = clean_idem or str(uuid4())
-            elif clean_idem:
-                idem = clean_idem if clean_idem.startswith("credit:") else f"credit:{resolved_account}:{meter_key}:{clean_idem}"
-            else:
-                req_token = (
-                    str(getattr(match_ctx, "client_request_id", "") or "").strip()
-                    or (match_active.client_request_id.strip() if match_active and match_active.client_request_id else "")
-                    or resolved_trace.strip()
-                    or uuid4().hex
-                )
-                idem = f"credit:{resolved_account}:{meter_key}:{quote(str(stage or '*').strip() or '*', safe='')}:{quote(str(sub_operation or '*').strip() or '*', safe='')}:{req_token}"
+            key_seed = clean_idem or (
+                str(getattr(match_ctx, "client_request_id", "") or "").strip()
+                or (match_active.client_request_id.strip() if match_active and match_active.client_request_id else "")
+                or resolved_trace.strip() or uuid4().hex
+            )
             event = CreditUsageEvent(
                 account_id=resolved_account, user_id=resolved_user, agent_id=resolved_agent, session_id=resolved_session,
-                trace_id=resolved_trace, transport=resolved_transport, stage=stage, meter_key=meter_key,
+                trace_id=resolved_trace, transport=resolved_transport, stage=stage, meter_key=meter_key or "",
                 billing_mode=resolved_mode, input_units=max(1, units) if is_trace else units,
                 unit_name=unit_name, milli_credits=0, occurred_at=ts,
-                idempotency_key=idem if is_trace else _bounded_idempotency_key(idem),
+                idempotency_key=key_seed,
                 metadata={} if is_trace else sanitize_customer_payload(dict(metadata or {})),
             )
             if resolve_subscription:
@@ -166,10 +174,15 @@ class MeteringCollector:
                             if self._closed:
                                 return None
                         pending = {**event.to_dict(), "sub_operation": sub_operation or "*",
-                                   "rate_card_id": rate_card_id, "explicit_mode": bool(billing_mode)}
+                                   "rate_card_id": rate_card_id, "explicit_mode": bool(billing_mode), "routing_facts": facts, "explicit_key": bool(clean_idem)}
                         self._durability_failed |= not self._spill_to_wal([], [], unpriced=[pending])
                     return None
-            if is_trace:
+            requested_operation = sub_operation
+            event, sub_operation = self._route_credit_event(event, requested_operation, resolved_mode, facts)
+            if event is None:
+                return None
+            event = self._operation_key(event, requested_operation, bool(clean_idem))
+            if event.meter_key == MeterKey.OP_TRACE_INGEST:
                 self._enqueue_trace_ingest(self._trace_bucket(event, resolved_mode, rate_card_id, sub_operation))
                 return None
             event = self._price_credit_event(event, sub_operation, resolved_mode, rate_card_id)
@@ -177,6 +190,51 @@ class MeteringCollector:
         except Exception:
             logger.debug("record_credit_operation failed", exc_info=True)
             return None
+
+    @staticmethod
+    def _operation_key(event: CreditUsageEvent, sub_operation: str, explicit: bool) -> CreditUsageEvent:
+        seed = event.idempotency_key
+        if event.meter_key == MeterKey.OP_TRACE_INGEST:
+            return event if explicit else replace(event, idempotency_key=event.event_id)
+        if explicit:
+            key = seed if seed.startswith("credit:") else f"credit:{event.account_id}:{event.meter_key}:{seed}"
+        else:
+            stage = quote(str(event.stage or "").strip() or "*", safe="")
+            operation = quote(logical_operation(sub_operation).strip() or "*", safe="")
+            key = f"credit:{event.account_id}:{event.meter_key}:{stage}:{operation}:{seed}"
+        return replace(event, idempotency_key=_bounded_idempotency_key(key))
+
+    def _route_credit_event(
+        self, event: CreditUsageEvent, sub_operation: str, mode: str, facts: dict,
+    ) -> tuple[CreditUsageEvent | None, str]:
+        scoped = scoped_operation_metric(sub_operation)
+        policy = self._calculator.policy
+        measure = partial(policy.extract_metric_units, metrics=facts, fallback_units=event.input_units, fallback_unit_name=event.unit_name)
+        capability, rule = policy.find_rule(
+            meter_key=event.meter_key, stage=event.stage, sub_operation=sub_operation, transport=event.transport,
+            billing_mode=mode, occurred_at=event.occurred_at,
+            is_measurable=lambda candidate: bool(event.meter_key and not scoped_operation_metric(candidate.sub_operation))
+            or measure(candidate.metric) is not None,
+        )
+        meter = capability.capability_id if capability is not None else event.meter_key
+        selector = rule.price_selector if rule is not None else sub_operation
+        if rule is not None and rule.sub_operation == "*" and sub_operation != "*":
+            selector = f"{sub_operation}~fallback:{selector}"
+        alternate_metric = scoped_operation_metric(rule.sub_operation) if rule is not None else None
+        if event.meter_key and not facts and not (scoped or alternate_metric):
+            return event, selector
+        metric = scoped or (rule.metric if rule else None)
+        if metric is None and meter:
+            metric = native_operation_metric(meter)
+        measured = measure(metric) if metric else None
+        if measured is None:
+            if scoped or not event.meter_key:
+                return None, sub_operation
+            return event, sub_operation if alternate_metric else selector
+        units, unit = measured
+        event = replace(event, meter_key=meter, input_units=max(1, units) if meter == MeterKey.OP_TRACE_INGEST else units,
+                        unit_name=unit, metadata={} if meter == MeterKey.OP_TRACE_INGEST else event.metadata)
+        return (event if meter else None), selector
 
     def _operation_rate(self, event: CreditUsageEvent, rate_card_id: str, explicit_mode: bool) -> tuple[str, str]:
         pricing = self._store.get_account_pricing_at(event.account_id, event.occurred_at)
@@ -186,12 +244,12 @@ class MeteringCollector:
         return event.billing_mode if explicit_mode else mode, card
 
     def _price_credit_event(self, event: CreditUsageEvent, sub_operation: str, mode: str, rate_card_id: str) -> CreditUsageEvent:
-        milli_credits, version = self._calculator.calculate_operation_credits(
-            event.meter_key, input_units=event.input_units, sub_operation=sub_operation,
+        card, version, _, price = self._calculator.operation_credit_quote(
+            event.meter_key, sub_operation=sub_operation,
             billing_mode=mode, rate_card_id=rate_card_id, occurred_at=event.occurred_at,
         )
-        metadata = event.metadata if rate_card_id == "default" else {**event.metadata, "rate_card_id": rate_card_id}
-        return replace(event, billing_mode=mode, milli_credits=milli_credits, rate_card_version=version, metadata=metadata)
+        metadata = event.metadata if card == "default" else {**event.metadata, "rate_card_id": card}
+        return replace(event, billing_mode=mode, milli_credits=price(event.input_units), rate_card_version=version, metadata=metadata)
 
     @staticmethod
     def _trace_bucket(event: CreditUsageEvent, mode: str, rate_card_id: str, sub_operation: str) -> dict[str, Any]:
@@ -600,7 +658,7 @@ class MeteringCollector:
                                 catalog_ready = True
                         if not catalog_ready:
                             pending_unpriced = True
-                            if rtype == "trace_bucket" or ev_dict.get("meter_key") == MeterKey.OP_TRACE_INGEST:
+                            if rtype == "trace_bucket" or ev_dict.get("meter_key") in ("", MeterKey.OP_TRACE_INGEST):
                                 blocked_accounts.add(_wal_account(ev_dict["account_id"]))
                             continue
                     if rtype == "trace_bucket":
@@ -626,9 +684,18 @@ class MeteringCollector:
                             mode, rate_card_id = self._operation_rate(event, rate_card_id, explicit_mode)
                         except Exception:
                             pending_unpriced = True
-                            if event.meter_key == MeterKey.OP_TRACE_INGEST:
+                            if event.meter_key in ("", MeterKey.OP_TRACE_INGEST):
                                 blocked_accounts.add(_wal_account(event.account_id))
                             continue
+                        if "routing_facts" in ev_dict:
+                            facts = ev_dict["routing_facts"]
+                            explicit_key = ev_dict["explicit_key"]
+                            if not isinstance(facts, dict) or type(explicit_key) is not bool:
+                                raise ValueError("invalid billing routing facts or idempotency seed")
+                            event, sub_operation = self._route_credit_event(event, sub_operation, mode, facts)
+                            if event is None:
+                                continue
+                            event = self._operation_key(event, ev_dict["sub_operation"], explicit_key)
                         if event.meter_key == MeterKey.OP_TRACE_INGEST:
                             wal_buckets.append(self._trace_bucket(event, mode, rate_card_id, sub_operation))
                             continue

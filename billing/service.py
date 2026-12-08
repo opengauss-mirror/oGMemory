@@ -30,6 +30,7 @@ from billing.models import (
     utc_now,
     validate_quota_policy,
 )
+from billing.policy import native_operation_metric, scoped_operation_metric
 from billing.quota import QuotaGuard
 from billing.storage_meter import StorageMeteringJob
 from billing.store import BillingStore, sanitize_customer_payload
@@ -117,6 +118,7 @@ class BillingService:
             mode=config.quota_enforcement_mode,
             cache_ttl_sec=config.quota_cache_ttl_sec,
             webhook=self._webhook,
+            quota_exempt_meters=self._calculator.policy.quota_exempt_meters,
         )
         self._collector = collector or MeteringCollector(
             store=store,
@@ -129,6 +131,11 @@ class BillingService:
         )
         self._storage_meter = storage_meter
         self._audit = audit_service
+        for plan in self._calculator.policy.plans:
+            try:
+                self._store.upsert_plan(plan, only_if_absent=True)
+            except Exception:
+                logger.warning("Failed to seed billing plan %s", plan.plan_id, exc_info=True)
 
     @property
     def config(self) -> BillingConfig:
@@ -180,12 +187,16 @@ class BillingService:
     def record_operation(
         self,
         *,
-        meter_key: str,
+        meter_key: str | None = None,
         stage: str,
         ctx: BillingContext | Any | None = None,
         input_units: int = 0,
         unit_name: str = "call",
         sub_operation: str = "*",
+        metrics: dict[str, int | float] | None = None,
+        effective_duration_ms: int | None = None,
+        retry_count: int = 0,
+        retry_excluded_ms: int = 0,
         idempotency_key: str | None = None,
         account_id: str | None = None,
         user_id: str | None = None,
@@ -202,6 +213,10 @@ class BillingService:
             input_units=input_units,
             unit_name=unit_name,
             sub_operation=sub_operation,
+            metrics=metrics,
+            effective_duration_ms=effective_duration_ms,
+            retry_count=retry_count,
+            retry_excluded_ms=retry_excluded_ms,
             idempotency_key=idempotency_key,
             ctx=ctx,
             account_id=account_id,
@@ -436,9 +451,13 @@ class BillingService:
         rules = []
         for rule in selected:
             base, step = self._calculator.operation_display_credits(rule, mode)
+            route = self._calculator.policy.rate_presentation(rule)
             rules.append({
                 "meter_key": rule.meter_key, "billing_mode": rule.match_provider,
                 "sub_operation": rule.match_model, "base_credits": base,
+                "metric": scoped_operation_metric(rule.match_model) or native_operation_metric(rule.meter_key),
+                "stages": route.stages if route is not None else (),
+                "transports": route.transports if route is not None else (),
                 "unit_step": rule.unit_step, "step_credits": step,
             })
         return {
