@@ -1549,6 +1549,9 @@ class SessionManager:
         skip_extraction: bool = False,
         session_time=None,
         archive_id: str | None = None,
+        *,
+        on_archived: Callable[[str, list[SessionMessage]], None] | None = None,
+        before_background: Callable[[], None] | None = None,
     ) -> dict:
         """Two-phase commit.
 
@@ -1601,6 +1604,13 @@ class SessionManager:
                 buf.end_operation()
                 raise
 
+        def _notify_archived(result):
+            if on_archived is not None and self._commit_succeeded(result):
+                try:
+                    on_archived(archive_id, snapshot)
+                except Exception:
+                    logger.exception("Archive notification failed for %s", archive_id)
+
         if wait:
             try:
                 self._process_snapshot(
@@ -1624,6 +1634,7 @@ class SessionManager:
                 if should_save and not self.save_session_state(session_id, ctx) and sql_mutation:
                     self._update_task(task_info, status="failed", error="session checkpoint was not acknowledged")
                     task_snapshot = dict(task_info)
+                _notify_archived(task_snapshot)
             finally:
                 buf.end_operation()
             return {
@@ -1638,6 +1649,8 @@ class SessionManager:
         # Fire background thread
         def _commit_thread():
             try:
+                if before_background is not None:
+                    before_background()
                 self._process_snapshot(
                     snapshot, session_id, archive_id, task_info, ctx
                 )
@@ -1658,13 +1671,28 @@ class SessionManager:
                         if task_snapshot.get("status") == "failed":
                             buf.restore_rollback_state(rollback_state)
                     if should_save and not self.save_session_state(session_id, ctx) and sql_mutation:
-                        self._update_task(task_info, status="failed", error="session checkpoint was not acknowledged")
+                        task_snapshot = self._update_task(
+                            task_info, status="failed", error="session checkpoint was not acknowledged",
+                        )
+                    _notify_archived(task_snapshot)
                 finally:
                     buf.end_operation()
 
+        from billing.context import billing_scope, current_billing_context
+        from providers.token_tracker import request_usage_scope
+
+        billing_ctx = current_billing_context()
+
+        def _run_commit_thread():
+            if billing_ctx is None:
+                _commit_thread()
+                return
+            with request_usage_scope(ctx), billing_scope(billing_ctx):
+                _commit_thread()
+
         try:
             t = threading.Thread(
-                target=_commit_thread,
+                target=_run_commit_thread,
                 daemon=True,
                 name=f"commit-{session_id[:8]}",
             )

@@ -2047,14 +2047,17 @@ class ToolResultGovernanceService:
         finally:
             buf.end_operation()
 
-    def commit_session_buffer(self, params: dict) -> dict:
+    def commit_session_buffer(self, params: dict, *, on_archived=None, before_background=None) -> dict:
         """Commit facade kept as the sole transport entry point."""
         session_id = params.get("sessionId", "unknown")
         ctx = params.get("_ctx") or self.build_context(params)
         mgr = self.get_session_manager()
+        options = {"on_archived": on_archived} if on_archived is not None else {}
+        if before_background is not None:
+            options["before_background"] = before_background
         if self._tool_result_externalizer is None:
             return mgr.commit(
-                session_id, ctx, wait=params.get("wait", False),
+                session_id, ctx, wait=params.get("wait", False), **options,
             )
         buf = mgr.begin_managed_operation(session_id, ctx)
         try:
@@ -2071,7 +2074,7 @@ class ToolResultGovernanceService:
                     **governance,
                 }
             return mgr.commit(
-                session_id, ctx, wait=bool(params.get("wait", False)),
+                session_id, ctx, wait=bool(params.get("wait", False)), **options,
             )
         finally:
             buf.end_operation()

@@ -6,7 +6,7 @@ import re
 from collections.abc import Mapping
 from contextvars import ContextVar
 from dataclasses import dataclass
-from functools import lru_cache
+from functools import lru_cache, wraps
 from importlib.metadata import PackageNotFoundError, version
 from typing import Annotated, Any, Literal, NoReturn
 from urllib.parse import parse_qs
@@ -23,7 +23,14 @@ from pydantic import (
     ValidationInfo,
 )
 
-from core.write_contract import error_fields, normalize_write_result, public_write_result, write_http_status
+from billing.context import billing_scope
+from billing.models import QuotaExceededError
+from core.write_contract import (
+    error_fields,
+    normalize_write_result,
+    public_write_result,
+    write_http_status,
+)
 from features.tool_result_externalization.store_base import (
     ArtifactStoreUnavailableError,
 )
@@ -232,6 +239,15 @@ def _raise_artifact_store_unavailable_mcp(
         data={"status": 503, "retryable": True},
     ) from exc
 
+
+def _raise_quota_exceeded_mcp(exc: QuotaExceededError) -> NoReturn:
+    from mcp.shared.exceptions import MCPError
+
+    raise MCPError(
+        -32005, str(exc),
+        data={"code": exc.error_code, "status": exc.http_status, "quota": exc.decision.to_status_dict()},
+    ) from exc
+
 _BASE_MCP_INSTRUCTIONS = (
     "oGMemory provides persistent memory tools for MCP clients. "
     f"Call {QUERY_MEMORY_TOOL_NAME} before answering when the task may require information not present in the current prompt. "
@@ -306,6 +322,17 @@ def _raw_string_argument(value: Any, info: ValidationInfo) -> Any:
     if info.field_name is None:
         return value
     return _raw_tool_arguments().get(info.field_name, value)
+
+
+def _translate_quota_error(handler):
+    @wraps(handler)
+    def call(*args, **kwargs):
+        try:
+            return handler(*args, **kwargs)
+        except QuotaExceededError as exc:
+            _raise_quota_exceeded_mcp(exc)
+
+    return call
 
 
 class _CaptureMCPRequestContext:
@@ -525,8 +552,8 @@ def create_mcp_server(
         )
 
     if not code_toolset:
-        mcp.tool(name=QUERY_MEMORY_TOOL_NAME)(query_memory)
-        mcp.tool(name=LIST_MEMORY_TOOL_NAME)(list_memories)
+        mcp.tool(name=QUERY_MEMORY_TOOL_NAME)(_translate_quota_error(query_memory))
+        mcp.tool(name=LIST_MEMORY_TOOL_NAME)(_translate_quota_error(list_memories))
 
     if cfg.shared_spaces_enabled and not mcp_search_edit(cfg):
         @mcp.tool(name=SEARCH_SHARED_MEMORY_TOOL_NAME)
@@ -575,6 +602,8 @@ def create_mcp_server(
             )
         except MCPError:
             raise
+        except QuotaExceededError as exc:
+            _raise_quota_exceeded_mcp(exc)
         except Exception as exc:
             message = _code_search_exception_message(exc)
             if message is None:
@@ -783,7 +812,7 @@ def create_mcp_server(
         """Restore filtered tool output by its exact URI."""
         return read_memory(uri=uri, max_chars=max_chars, recover_original=recover_original, ctx=ctx)
 
-    mcp.tool(name=READ_MEMORY_TOOL_NAME)(recover_tool_output if code_toolset else read_memory)
+    mcp.tool(name=READ_MEMORY_TOOL_NAME)(_translate_quota_error(recover_tool_output if code_toolset else read_memory))
 
     def search_skills(
         query: str,
@@ -852,9 +881,9 @@ def create_mcp_server(
         )
 
     if not code_toolset:
-        mcp.tool(name=SEARCH_SKILLS_TOOL_NAME)(search_skills)
-        mcp.tool(name=LIST_SKILLS_TOOL_NAME)(list_skills)
-        mcp.tool(name=READ_SKILL_TOOL_NAME)(read_skill)
+        mcp.tool(name=SEARCH_SKILLS_TOOL_NAME)(_translate_quota_error(search_skills))
+        mcp.tool(name=LIST_SKILLS_TOOL_NAME)(_translate_quota_error(list_skills))
+        mcp.tool(name=READ_SKILL_TOOL_NAME)(_translate_quota_error(read_skill))
         mcp.tool(name=LIST_SKILL_CANDIDATES_TOOL_NAME)(list_skill_candidates)
 
     if not code_toolset and mcp_write_tools_enabled(cfg):
@@ -929,6 +958,7 @@ def create_mcp_server(
     if not code_toolset and mcp_delete_tools_enabled(cfg):
 
         @mcp.tool(name=DELETE_SKILL_TOOL_NAME)
+        @_translate_quota_error
         def delete_skill(
             name: Annotated[
                 str,
@@ -1043,6 +1073,7 @@ def create_mcp_server(
     if not code_toolset and mcp_write_tools_enabled(cfg):
 
         @mcp.tool(name=WRITE_MEMORY_TOOL_NAME)
+        @_translate_quota_error
         def write_memory(
             session_id: Annotated[
                 str,
@@ -1131,6 +1162,7 @@ def create_mcp_server(
     if not code_toolset and mcp_delete_tools_enabled(cfg):
 
         @mcp.tool(name=DELETE_MEMORY_TOOL_NAME)
+        @_translate_quota_error
         def delete_memory(
             uri: Annotated[
                 str,
@@ -1235,15 +1267,17 @@ def create_mcp_server(
         return render_types_resource(service)
 
     @mcp.resource("ogmemory://memories/{memory_type}")
+    @_translate_quota_error
     def memories(memory_type: str, ctx: Context | None = None) -> dict[str, Any]:
         request_ctx = build_mcp_context(
             service,
             {},
             **_auth_kwargs_from_context(ctx),
         )
-        return render_resource(service, f"ogmemory://memories/{memory_type}", request_ctx)
+        return _render_billed_resource(service, f"ogmemory://memories/{memory_type}", request_ctx)
 
     @mcp.resource("ogmemory://memories/{memory_type}/{memory_id}")
+    @_translate_quota_error
     def memory(memory_type: str, memory_id: str, ctx: Context | None = None) -> dict[str, Any]:
         request_ctx = build_mcp_context(
             service,
@@ -1251,14 +1285,16 @@ def create_mcp_server(
             **_auth_kwargs_from_context(ctx),
         )
         uri = f"ogmemory://memories/{memory_type}/{memory_id}"
-        return render_resource(service, uri, request_ctx)
+        return _render_billed_resource(service, uri, request_ctx)
 
     @mcp.resource("ogmemory://skills")
+    @_translate_quota_error
     def skills() -> dict[str, Any]:
         ctx = _CURRENT_MCP_REQUEST_CONTEXT.get()
         return list_skills_tool(service, **_auth_kwargs_from_context(ctx))
 
     @mcp.resource("ogmemory://skills/{source}/{name}")
+    @_translate_quota_error
     def skill(source: str, name: str, ctx: Context | None = None) -> dict[str, Any]:
         return read_skill_tool(
             service,
@@ -1268,6 +1304,7 @@ def create_mcp_server(
         )
 
     @mcp.resource("ogmemory://skills/imported/{name}/{+path}")
+    @_translate_quota_error
     def skill_file(
         name: str, path: str, ctx: Context | None = None
     ) -> dict[str, Any]:
@@ -1280,9 +1317,10 @@ def create_mcp_server(
             use_stdio_agent_default=True,
             **auth_kwargs,
         )
-        return render_resource(service, package_file_uri(name, path), request_ctx)
+        return _render_billed_resource(service, package_file_uri(name, path), request_ctx)
 
     @mcp.resource("ogmemory://skills/{name}")
+    @_translate_quota_error
     def legacy_skill(name: str, ctx: Context | None = None) -> dict[str, Any]:
         return read_skill_tool(
             service,
@@ -1297,6 +1335,7 @@ def create_mcp_server(
         return list_skill_candidates_tool(service, **_auth_kwargs_from_context(ctx))
 
     @mcp.resource("ogmemory://memories/pattern/agent/{memory_id}")
+    @_translate_quota_error
     def agent_pattern_memory(memory_id: str, ctx: Context | None = None) -> dict[str, Any]:
         request_ctx = build_mcp_context(
             service,
@@ -1304,9 +1343,18 @@ def create_mcp_server(
             **_auth_kwargs_from_context(ctx),
         )
         uri = f"ogmemory://memories/pattern/agent/{memory_id}"
-        return render_resource(service, uri, request_ctx)
+        return _render_billed_resource(service, uri, request_ctx)
 
     return mcp
+
+
+def _render_billed_resource(service: MemoryService, uri: str, ctx: Any) -> dict[str, Any]:
+    from server.mcp_tools import check_retrieval_quota, record_retrieval_usage
+
+    stage = "mcp.read_resource"
+    with billing_scope(ctx, transport="mcp", stage=stage):
+        check_retrieval_quota(service, ctx)
+        return record_retrieval_usage(service, ctx, render_resource(service, uri, ctx), stage=stage)
 
 
 def _auth_kwargs_from_context(ctx: Any | None) -> dict[str, Any]:
@@ -1796,6 +1844,10 @@ def _mcp_http_error_response(exc: Exception):
     from starlette.responses import JSONResponse
 
     logger.warning("MCP HTTP harness request failed: %s", exc)
+    if isinstance(exc, QuotaExceededError):
+        return JSONResponse({
+            "error": str(exc), "code": exc.error_code, "quota": exc.decision.to_status_dict(),
+        }, status_code=exc.http_status)
     if isinstance(exc, AuthenticationError):
         return JSONResponse({"error": "authentication_required"}, status_code=401)
     if isinstance(exc, ControlPlaneDisabledError):

@@ -355,7 +355,7 @@ class Dreaming:
             else:
                 outbox.register_once(event, ctx)
 
-    def process(self, event, ctx):
+    def process(self, event, ctx, *, allow_semantic=None):
         started = perf_counter()
         self._resume_visibility(event, ctx)
         if self._enqueue_after_projection and event.payload.get("dreaming_merge"):
@@ -398,7 +398,8 @@ class Dreaming:
         pair = None
         if duplicate is not None:
             pair = (*_representatives(node, duplicate), None)
-        elif self._enqueue_after_projection and self._llm is not None:
+        elif (candidates and self._enqueue_after_projection and self._llm is not None
+              and (allow_semantic is None or allow_semantic())):
             for candidate in candidates:
                 pair = _semantic_pair(node, candidate, self._llm, read_evidence)
                 if pair is not None:

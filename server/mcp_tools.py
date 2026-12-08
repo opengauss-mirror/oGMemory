@@ -13,6 +13,8 @@ from collections.abc import Mapping
 from typing import Any, Protocol
 from urllib.parse import quote, unquote
 
+from billing.context import billing_scope, current_billing_context
+from billing.models import MeterKey
 from core.errors import NodeNotFoundError
 from core.models import RetrievedBlock
 from core.resource_identity import ResourceIdentityError, normalize_posix_relative_path
@@ -201,6 +203,7 @@ def list_memories(
         resolved_identity=resolved_identity,
         use_stdio_agent_default=True,
     )
+    check_retrieval_quota(service, ctx)
     try:
         entries, has_more = _list_memory_node_entries_page(
             service,
@@ -220,9 +223,10 @@ def list_memories(
     }
     if has_more and memories:
         payload["next_cursor"] = _memory_list_cursor(entries[-1])
-    return _truncate_memory_list_payload(
+    payload = _truncate_memory_list_payload(
         payload, _configured_max_response_chars(service), entries
     )
+    return record_retrieval_usage(service, ctx, payload, stage="mcp.list_memories")
 
 
 def _list_memory_node_entries_page(
@@ -355,24 +359,31 @@ def search_skills(
         raise ValueError("query must not be empty")
     if top_k < 1 or top_k > 20:
         raise ValueError("top_k must be between 1 and 20")
-    rows, catalog_truncated = _all_published_skill_summaries(
+    ctx = build_mcp_context(
         service,
-        agent_id=agent_id,
+        {"agent_id": agent_id},
         transport_headers=transport_headers,
         allow_stdio_env_auth=allow_stdio_env_auth,
         resolved_identity=resolved_identity,
+        use_stdio_agent_default=True,
     )
+    if not ctx.agent_id:
+        raise ValueError("agent_id is required to list skills")
+    check_retrieval_quota(service, ctx, MeterKey.OP_MEMORY_SEARCH)
+    rows, catalog_truncated = _all_published_skill_summaries(service, ctx)
     query_tokens = set(_search_tokens(query))
     for row in rows:
         haystack = set(_search_tokens(f"{row['name']} {row.get('description', '')}"))
         row["score"] = len(query_tokens & haystack) / max(1, len(query_tokens | haystack))
     skills = sorted(rows, key=lambda row: (-float(row["score"]), row["name"]))[:top_k]
-    return {
+    payload = {
         "query": query.strip(),
         "skills": skills,
         "truncated": catalog_truncated,
         "artifact_notice": _REVIEWED_SKILL_NOTICE,
     }
+    return record_retrieval_usage(service, ctx, payload, stage="mcp.search_skills", meter_key=MeterKey.OP_MEMORY_SEARCH,
+                                  unit_name="query", top_k=top_k, hits=len(skills))
 
 
 def list_skills(
@@ -384,10 +395,12 @@ def list_skills(
     transport_headers: dict[str, Any] | None = None,
     allow_stdio_env_auth: bool = True,
     resolved_identity: Any | None = None,
+    _bill_read: bool = True,
+    _request_context: Any | None = None,
 ) -> dict[str, Any]:
     """List published Agent Skills without loading full SKILL.md bodies."""
 
-    ctx = build_mcp_context(
+    ctx = _request_context or build_mcp_context(
         service,
         {"agent_id": agent_id},
         transport_headers=transport_headers,
@@ -399,9 +412,13 @@ def list_skills(
         raise ValueError("agent_id is required to list skills")
     if limit < 1 or limit > 100:
         raise ValueError("limit must be between 1 and 100")
+    if _bill_read:
+        check_retrieval_quota(service, ctx)
     payload = service.list_published_skills(ctx, limit=limit, cursor=cursor)
     for row in payload["skills"]:
         row["uri"] = canonical_skill_uri(row["name"], row.get("source"))
+    if _bill_read:
+        return record_retrieval_usage(service, ctx, payload, stage="mcp.list_skills")
     return payload
 
 
@@ -431,6 +448,7 @@ def read_skill(
     )
     if not ctx.agent_id:
         raise ValueError("agent_id is required to read skills")
+    check_retrieval_quota(service, ctx)
     node = (
         service.read_published_skill(ctx, name)
         if source is None
@@ -467,7 +485,7 @@ def read_skill(
             ),
         )
         result["files"] = package_file_manifest(package, source="imported")
-    return result
+    return record_retrieval_usage(service, ctx, result, stage="mcp.read_skill", skill_name=name, source=resolved_source)
 
 
 def list_skill_candidates(
@@ -608,14 +626,14 @@ def delete_skill(
 
 
 def _all_published_skill_summaries(
-    service: SkillCatalogService, **kwargs: Any
+    service: SkillCatalogService, ctx: Any
 ) -> tuple[list[dict[str, Any]], bool]:
     rows: list[dict[str, Any]] = []
     cursor = None
     scan_limit = service.skill_search_scan_limit
     while True:
         page = list_skills(
-            service, limit=min(100, scan_limit - len(rows)), cursor=cursor, **kwargs
+            service, limit=min(100, scan_limit - len(rows)), cursor=cursor, _bill_read=False, _request_context=ctx
         )
         rows.extend(page["skills"])
         if len(rows) >= scan_limit:
@@ -679,17 +697,15 @@ def search_code(
         resolved_identity=resolved_identity,
     )
     normalized_query = _canonical_code_query(query)
-    result = _public_result_mapping(
-        service.search_code_resources(
-            {
-                "query": normalized_query,
-                "scope": dict(scope or {}),
-                "budget": _code_search_budget_for_response(service, budget),
-                "_ctx": ctx,
-            }
-        ),
-        operation="code search",
-    )
+    request = {
+        "query": normalized_query,
+        "scope": dict(scope or {}),
+        "budget": _code_search_budget_for_response(service, budget),
+        "_ctx": ctx,
+    }
+    with billing_scope(ctx, transport="mcp"):
+        outcome = service.search_code_resources(request)
+    result = _public_result_mapping(outcome, operation="code search")
     # search-edit shows workspace-relative paths; its edit tool takes
     # those paths directly, so no caller needs root-qualified edit_target.
     compact = mcp_search_edit(service._cfg)
@@ -1123,6 +1139,12 @@ def query_memory(
         allow_stdio_env_auth=allow_stdio_env_auth,
         resolved_identity=resolved_identity,
     )
+    check_quota = getattr(service, "_billing_check_quota", None)
+    if callable(check_quota):
+        check_quota(ctx, MeterKey.OP_MEMORY_SEARCH)
+    active_billing = current_billing_context()
+    transport = active_billing.transport if active_billing else "mcp"
+    stage = "memory_query"
     categories = list(dict.fromkeys(MEMORY_TYPES[t].internal_category for t in requested_types))
     search_top_k = _internal_search_top_k(service, query, top_k)
     use_agfs = getattr(getattr(service, "_cfg", None), "retrieval_mode", "default") == "vector_free"
@@ -1138,7 +1160,7 @@ def query_memory(
         from fs.sql_adapter.session_mutation import active_session_guard
         for attempt in range(2):
             try:
-                with request_usage_scope(ctx):
+                with request_usage_scope(ctx), billing_scope(ctx, transport=transport, stage=stage):
                     result = service.get_read_api().search_memory(
                         query.strip(),
                         ctx,
@@ -1233,6 +1255,18 @@ def query_memory(
             )
         except Exception:
             logger.debug("retrieval monitoring record failed", exc_info=True)
+    record_operation = getattr(service, "_billing_record", None)
+    if callable(record_operation):
+        with billing_scope(ctx, transport=transport, stage=stage):
+            record_operation(
+                meter_key=MeterKey.OP_MEMORY_SEARCH,
+                stage=stage,
+                ctx=ctx,
+                input_units=1,
+                unit_name="query",
+                idempotency_key=f"search:{result.request_id}" if result.request_id else None,
+                metadata={"top_k": top_k, "hits": len(hits)},
+            )
     return response
 
 
@@ -1371,6 +1405,23 @@ def edit_workspace_file(
     return f"{text} ({refresh})" if refresh else text
 
 
+def check_retrieval_quota(service: Any, ctx: Any, meter_key: str = MeterKey.OP_MEMORY_READ) -> None:
+    check_quota = getattr(service, "_billing_check_quota", None)
+    if callable(check_quota):
+        check_quota(ctx, meter_key)
+
+
+def record_retrieval_usage(service: Any, ctx: Any, payload: dict[str, Any], *, stage: str = "mcp.read_memory",
+                           meter_key: str = MeterKey.OP_MEMORY_READ, unit_name: str = "item", **metadata: Any) -> dict[str, Any]:
+    record_operation = getattr(service, "_billing_record", None)
+    if callable(record_operation) and payload.get("ok") is not False:
+        active_billing = current_billing_context()
+        transport = active_billing.transport if active_billing else "mcp"
+        with billing_scope(ctx, transport=transport, stage=stage):
+            record_operation(meter_key=meter_key, stage=stage, ctx=ctx, input_units=1, unit_name=unit_name, metadata=metadata)
+    return payload
+
+
 def read_memory(
     service: Any,
     *,
@@ -1438,19 +1489,17 @@ def read_memory(
             use_stdio_agent_default=True,
         )
         trusted_agent_id = getattr(ctx, "agent_id", "")
+        active_billing = current_billing_context()
         try:
-            result = _public_result_mapping(
-                service.read_tool_output_original(
-                    {
-                        "memory_uri": uri,
-                        "max_chars": max_chars,
-                        "sessionId": session_id,
-                        "agentId": trusted_agent_id,
-                        "_ctx": ctx,
-                    }
-                ),
-                operation="original-output recovery",
-            )
+            with billing_scope(ctx, transport=active_billing.transport if active_billing else "mcp"):
+                recovered = service.read_tool_output_original({
+                    "memory_uri": uri,
+                    "max_chars": max_chars,
+                    "sessionId": session_id,
+                    "agentId": trusted_agent_id,
+                    "_ctx": ctx,
+                })
+            result = _public_result_mapping(recovered, operation="original-output recovery")
             return _bound_original_output_recovery_response(result, max_chars)
         except Exception as exc:
             raise_not_found_or_not_visible(exc)
@@ -1486,9 +1535,13 @@ def read_memory(
     if unit_key is not None and (parsed.kind != "item" or parsed.memory_type == "skill"):
         raise ValueError("unit_key requires a memory item URI")
 
+    if parsed.kind in {"status", "types"}:
+        return _truncate_payload(render_resource(service, uri, ctx), max_chars)
+    check_retrieval_quota(service, ctx)
+
     if parsed.kind != "item":
         payload = render_resource(service, uri, ctx)
-        return _truncate_payload(payload, max_chars)
+        return record_retrieval_usage(service, ctx, _truncate_payload(payload, max_chars))
 
     try:
         if parsed.memory_type == "skill" and parsed.memory_id:
@@ -1507,7 +1560,7 @@ def read_memory(
                 payload["overview"] = node.overview
             if level in {"content", "all"}:
                 payload["content"] = node.content
-            return _truncate_payload(payload, max_chars)
+            return record_retrieval_usage(service, ctx, _truncate_payload(payload, max_chars), type="skill")
 
         context_fs = service._get_context_fs()
         last_exc: Exception | None = None
@@ -1548,7 +1601,7 @@ def read_memory(
             payload["content"] = node.content
         if unit_key is not None or node.metadata.get("grounding"):
             payload["grounding"] = node.metadata["grounding"]
-        return _truncate_payload(payload, max_chars)
+        return record_retrieval_usage(service, ctx, _truncate_payload(payload, max_chars), type=canonical_parsed.memory_type, level=level)
     except Exception as exc:
         raise_not_found_or_not_visible(exc)
         raise

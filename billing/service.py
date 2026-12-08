@@ -413,10 +413,9 @@ class BillingService:
         )
         freshness = self._read_freshness()
         decision = self._quota_guard.evaluate(target_account, use_cache=False)
-        payload = decision.to_dict()
         if _normalize_role(ctx) not in {"ADMIN", "ROOT"}:
-            fields = ("action", "mode", "warning", "degraded_flags", "reason")
-            return sanitize_customer_payload({**{k: payload[k] for k in fields}, **freshness})
+            return sanitize_customer_payload({**decision.to_status_dict(), **freshness})
+        payload = decision.to_dict()
         sub = self._store.get_subscription(target_account)
         if sub is not None:
             payload["plan_id"] = sub.plan_id

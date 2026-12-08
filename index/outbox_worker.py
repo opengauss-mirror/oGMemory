@@ -18,14 +18,17 @@ import json
 import logging
 import re
 import uuid
-from contextlib import ExitStack, nullcontext
+from collections.abc import Callable
+from contextlib import ExitStack, contextmanager, nullcontext
 from contextvars import ContextVar
 from dataclasses import asdict, dataclass, replace
 from datetime import UTC, datetime, timedelta
 from typing import Protocol, cast
 
+from billing.context import BillingContext, billing_scope
+from billing.models import MeterKey, QuotaDecision
 from core.dreaming_evidence import matches_node_version
-from core.errors import NodeNotFoundError
+from core.errors import NodeNotFoundError, WriteRejectedBeforePersistenceError
 from core.interfaces import LLM, ContextFS, Embedder, VectorIndex
 from core.models import IndexRecord, OutboxEvent, RequestContext
 from core.projection_ownership import projection_owner
@@ -50,6 +53,18 @@ _RESOURCE_PATTERN = re.compile(r"^ctx://(?P<account>[^/]+)/resources(?:/|$)")
 DEFAULT_MAX_RETRY: int = 5
 DEFAULT_BASE_DELAY_MS: int = 1000
 DEFAULT_MAX_DELAY_MS: int = 60000
+
+
+@contextmanager
+def _worker_usage_scope(ctx: RequestContext | None, stage: str):
+    scope = request_usage_scope(ctx) if ctx is not None else usage_scope("", "")
+    billing_ctx = ctx if ctx is not None else BillingContext(account_id="")
+    with scope, billing_scope(billing_ctx, transport="worker", stage=stage):
+        yield
+
+
+class _AgentMemoryQuotaDeferredError(WriteRejectedBeforePersistenceError):
+    pass
 
 
 class _DurableDeletePayloadFS(Protocol):
@@ -106,6 +121,7 @@ class OutboxWorker:
         memory_projection_handler=None,
         edge_projection_components=None,
         dreaming=None,
+        evaluate_billing_quota: Callable[[str, str], QuotaDecision | None] | None = None,
     ) -> None:
         """Initialize the OutboxWorker.
 
@@ -129,6 +145,7 @@ class OutboxWorker:
         self._fs = fs
         self._llm = llm
         self._directory_summary_enabled = directory_summary_enabled
+        self._evaluate_billing_quota = evaluate_billing_quota
         self._bm25_index = bm25_index if embedder is not None else None
         self._agent_memory_handler = agent_memory_handler
         self._dreaming = dreaming
@@ -183,6 +200,12 @@ class OutboxWorker:
         if self._bm25_index is not None:
             self._bm25_index.delete(record_ids)
 
+    def _rejects_memory_write(self, account_id: str) -> bool:
+        if self._evaluate_billing_quota is None or not account_id:
+            return False
+        decision = self._evaluate_billing_quota(account_id, MeterKey.OP_MEMORY_WRITE)
+        return decision is not None and decision.mode == "enforce" and decision.action == "reject"
+
     def process_event(
         self,
         event: OutboxEvent,
@@ -214,9 +237,16 @@ class OutboxWorker:
                 resolved_ctx = ctx or self._build_request_context(event)
                 if self._dreaming is None or resolved_ctx is None:
                     raise ValueError("Dreaming event requires an enabled memory owner")
+
+                def allow_semantic() -> bool:
+                    return not self._rejects_memory_write(resolved_ctx.account_id)
+
                 try:
-                    with request_usage_scope(self._usage_context_for_event(event, resolved_ctx)):
-                        self._dreaming.process(event, resolved_ctx)
+                    with _worker_usage_scope(self._usage_context_for_event(event, resolved_ctx), "dream_memory"):
+                        if self._evaluate_billing_quota is None or not resolved_ctx.account_id:
+                            self._dreaming.process(event, resolved_ctx)
+                        else:
+                            self._dreaming.process(event, resolved_ctx, allow_semantic=allow_semantic)
                 except PromotionArchiveBlockedError as error:
                     return WorkerResult(event_id=event.event_id, success=False, error_message=str(error),
                                         deferred=not error.terminal, moved_to_dlq=error.terminal)
@@ -224,8 +254,19 @@ class OutboxWorker:
             elif event_type == "EXTRACT_AGENT_MEMORY":
                 if self._agent_memory_handler is None:
                     raise RuntimeError("agent memory handler is unavailable")
-                with request_usage_scope(RequestContext(**event.payload["context"])):
-                    self._agent_memory_handler(event)
+                agent_ctx = RequestContext(**event.payload["context"])
+                def require_model_quota() -> None:
+                    if self._rejects_memory_write(agent_ctx.account_id):
+                        raise _AgentMemoryQuotaDeferredError("Agent memory awaits account write quota")
+
+                try:
+                    with _worker_usage_scope(agent_ctx, "agent_memory"):
+                        if self._evaluate_billing_quota is None:
+                            self._agent_memory_handler(event)
+                        else:
+                            self._agent_memory_handler(event, require_model_quota=require_model_quota)
+                except _AgentMemoryQuotaDeferredError as error:
+                    return WorkerResult(event_id=event.event_id, success=False, error_message=str(error), deferred=True)
                 return WorkerResult(event_id=event.event_id, success=True, records_upserted=0)
             elif event_type == "UPSERT_CONTEXT":
                 resolved_ctx = ctx or self._build_request_context(event)
@@ -234,8 +275,7 @@ class OutboxWorker:
                     if resolved_ctx
                     else None
                 )
-                scope = request_usage_scope(usage_ctx) if usage_ctx else nullcontext()
-                with scope, ExitStack() as stack:
+                with _worker_usage_scope(usage_ctx, "outbox_embed"), ExitStack() as stack:
                     if (event.payload.get("agent_memory_version") == 1
                             and self._has_real_method(self._fs, "resource_mutation_lock")):
                         stack.enter_context(self._fs.resource_mutation_lock(event.uri, resolved_ctx))
@@ -247,8 +287,7 @@ class OutboxWorker:
                     if resolved_ctx
                     else None
                 )
-                scope = request_usage_scope(usage_ctx) if usage_ctx else nullcontext()
-                with scope:
+                with _worker_usage_scope(usage_ctx, "directory_summary"):
                     return self._process_upsert_directory(event, resolved_ctx)
             elif event_type == "DELETE_CONTEXT":
                 return self._process_delete_context(event, ctx)
@@ -531,6 +570,13 @@ class OutboxWorker:
                 "UPSERT_DIRECTORY requires RequestContext. "
                 "Pass ctx parameter to process_event()."
             )
+
+        if self._evaluate_billing_quota is not None and ctx.account_id:
+            decision = self._evaluate_billing_quota(ctx.account_id, MeterKey.OP_MEMORY_WRITE)
+            if decision is not None and decision.mode == "enforce" and (
+                decision.action == "reject" or decision.degraded_flags.get("directory_summary") is False
+            ):
+                return WorkerResult(event_id=event.event_id, success=True)
 
         from index.directory_event_handler import DirectoryEventHandler
 
@@ -1342,7 +1388,10 @@ class OutboxWorker:
 
             bucket, bucket_token = push_bucket()
             try:
-                with usage_scope("", ""), distributed_usage_scope(scope_weights, inputs=inputs):
+                with (
+                    _worker_usage_scope(None, "outbox_embed"),
+                    distributed_usage_scope(scope_weights, inputs=inputs),
+                ):
                     all_embeddings = projection.embed(all_records)
             finally:
                 pop_bucket(bucket_token)
@@ -1675,7 +1724,8 @@ class OutboxWorker:
             else:
                 other_events.append((event, node_uri))
 
-        # Preserve one provider batch while distributing its usage by owner.
+        # Preserve one provider batch while distributing both usage and billing dark-ledger
+        # embed tokens proportionally by owner via distributed_usage_scope.
         if upsert_batch:
             self._process_upsert_batch(upsert_batch, outbox_store, stats)
 

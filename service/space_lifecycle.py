@@ -9,8 +9,11 @@ import threading
 import time
 from copy import deepcopy
 
+from billing.context import BillingContext, billing_scope
+from billing.models import MeterKey
 from core.tenant_scope import DBTenantScope, tenant_scope
 from core.tenant_selection import TenantSelection
+from providers.token_tracker import usage_scope
 from server.space_privacy import redact_item, redact_text
 from server.space_rules import memory_definition
 
@@ -191,8 +194,9 @@ def generate_plans(llm, snapshot):
 
 
 class SpaceMemoryWorker:
-    def __init__(self, repository, llm, *, worker_count=4, poll_seconds=5):
+    def __init__(self, repository, llm, *, worker_count=4, poll_seconds=5, evaluate_billing_quota=None):
         self.repository, self.llm = repository, llm
+        self._evaluate_billing_quota = evaluate_billing_quota
         self.worker_count = max(1, min(int(worker_count), 4))
         self.poll_seconds = max(0.05, float(poll_seconds))
         self._stop = threading.Event()
@@ -239,6 +243,10 @@ class SpaceMemoryWorker:
                 self.repository.dispatch_source_events(account_id)
                 self.repository.maintain_due_items(account_id)
                 self.repository.reconcile_due_rules(account_id)
+                if self._evaluate_billing_quota is not None:
+                    decision = self._evaluate_billing_quota(account_id, MeterKey.OP_MEMORY_WRITE)
+                    if decision is not None and decision.mode == "enforce" and decision.action == "reject":
+                        continue
                 job = self.repository.claim_job(account_id)
                 if job:
                     self._execute(job)
@@ -266,8 +274,13 @@ class SpaceMemoryWorker:
         heartbeat = threading.Thread(target=renew, name="space-task-lease", daemon=True)
         heartbeat.start()
         try:
-            snapshot = self.repository.job_snapshot(job)
-            plans = generate_plans(self.llm, snapshot)
+            account_id = str(job.get("account_id") or "")
+            with (
+                usage_scope(account_id, ""),
+                billing_scope(BillingContext(account_id, transport="worker", stage="space_memory")),
+            ):
+                snapshot = self.repository.job_snapshot(job)
+                plans = generate_plans(self.llm, snapshot)
             if not lease_lost.is_set() and not self._stop.is_set():
                 self.repository.complete_job(job, plans)
         except Exception as error:

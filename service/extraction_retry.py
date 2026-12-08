@@ -14,6 +14,7 @@ from functools import wraps
 from queue import Empty, Queue
 from uuid import uuid4
 
+from billing.models import QuotaExceededError
 from commit.outbox_scope import capture_outbox_events
 from core.errors import LLMTransientError, MemoryCardFormatError
 from core.operation_deadline import operation_deadline
@@ -38,6 +39,12 @@ MAX_ATTEMPTS = 2
 MAX_TRANSIENT_ATTEMPTS = 3
 ATTEMPT_SECONDS = 1200
 AGENT_LEASE_SECONDS = 30
+QUOTA_RETRY_SECONDS = 30
+
+
+def _quota_pause_detail(exc: QuotaExceededError, request_id: str) -> dict:
+    detail = error_fields(exc, request_id)["error_detail"]
+    return {**detail, "code": exc.error_code, "component": "billing", "retry_action": "poll"}
 
 
 def is_frozen_source_retry(ctx, batch):
@@ -371,18 +378,26 @@ class ExtractionRetryWorker:
                     return 1
                 transient = isinstance(exc, LLMTransientError)
                 session_busy = isinstance(exc, SessionMutationBusyError)
-                if transient or session_busy:
+                quota_paused = isinstance(exc, QuotaExceededError)
+                if transient or session_busy or quota_paused:
                     task["attempts"] -= int(not initial and not source_only)
                 if transient:
                     task["transient_attempts"] = task.get("transient_attempts", 0) + 1
                 if isinstance(exc, MemoryCardFormatError):
                     task["format_error"] = str(exc)[:1000]
-                blocked = isinstance(exc, RecoveryNeedsConfirmationError) or (source_only and not session_busy)
-                delay = (1 if session_busy else
-                         min(10 * 2 ** max(0, task["transient_attempts"] - 1), 60) if transient else 2)
+                blocked = isinstance(exc, RecoveryNeedsConfirmationError) or (
+                    source_only and not (session_busy or quota_paused))
+                if quota_paused:
+                    delay = QUOTA_RETRY_SECONDS
+                elif transient:
+                    delay = min(10 * 2 ** (task["transient_attempts"] - 1), 60)
+                else:
+                    delay = 1 if session_busy else 2
+                detail = (_quota_pause_detail(exc, request_id) if quota_paused
+                          else error_fields(exc, request_id)["error_detail"])
                 task.update(status="needs_confirmation" if blocked else "queued",
                             source_only=bool(source_only), last_error=str(exc)[:1000],
-                            error_detail=error_fields(exc, request_id)["error_detail"],
+                            error_detail=detail,
                             next_attempt_at=time.time() + delay)
                 task.pop("lease_token", None)
                 task.pop("lease_until", None)
@@ -461,6 +476,13 @@ class ExtractionRetryWorker:
                         ctx, archive_id, task.get("last_error") or "extraction retries exhausted")
                 else:
                     result = self.service.after_turn(params)
+            except QuotaExceededError as exc:
+                task.update(status="queued", attempts=task["attempts"] - int(not source_only),
+                            last_error=str(exc)[:1000],
+                            error_detail=_quota_pause_detail(exc, params["clientRequestId"]),
+                            next_attempt_at=time.time() + QUOTA_RETRY_SECONDS)
+                journal.mutate(lambda batch: batch.update(retry_task=task))
+                return QUOTA_RETRY_SECONDS, False
             finally:
                 _format_feedback.reset(feedback_token)
                 _running.reset(token)

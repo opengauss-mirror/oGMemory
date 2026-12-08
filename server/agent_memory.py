@@ -35,7 +35,8 @@ def trace_memory_event(trace_uri: str, ctx: RequestContext) -> OutboxEvent:
 
 
 def process_trace_memory(event, *, trace_store, outbox, fs, llm,
-                         directory_summary_enabled=False, vector_index=None, embedder=None):
+                         directory_summary_enabled=False, vector_index=None, embedder=None,
+                         require_model_quota=None):
     """Persist reviewed proposals before writing their versioned memory units."""
     ctx = RequestContext(**event.payload["context"])
     trace_uri = event.payload["trace_uri"]
@@ -43,10 +44,11 @@ def process_trace_memory(event, *, trace_store, outbox, fs, llm,
         f"ctx://{ctx.account_id}/traces/{ctx.session_id}/turns/"
     ):
         raise ValueError("trace memory context does not match its finalized turn")
-    if any("items" in candidate.get("structured_fields", {})
-           for candidate in event.payload.get("candidates", [])):
-        event.payload.pop("candidates")
-    if "candidates" not in event.payload or event.payload.get("reextract"):
+    legacy = any("items" in candidate.get("structured_fields", {})
+                 for candidate in event.payload.get("candidates", []))
+    if legacy or "candidates" not in event.payload or event.payload.get("reextract"):
+        if require_model_quota is not None:
+            require_model_quota()
         events, cursor = [], 0
         while True:
             page = trace_store.read_skill_trace_event_page(
@@ -59,6 +61,8 @@ def process_trace_memory(event, *, trace_store, outbox, fs, llm,
             if page["next_ordinal"] <= cursor:
                 raise ValueError("trace paging did not advance")
             cursor = page["next_ordinal"]
+        if legacy:
+            event.payload.pop('candidates')
         extractor = AgentMemoryExtractor(fs, llm, vector_index=vector_index, embedder=embedder)
         if event.payload.get("reextract"):
             index = event.payload.get("committed_count", 0)
@@ -81,7 +85,7 @@ def process_trace_memory(event, *, trace_store, outbox, fs, llm,
         router.register_policy(category, AgentMemoryPolicy(fs, uris))
     writer = ContextWriter(
         fs=fs, llm=llm, policy_router=router,
-        archive_builder=AgentMemoryArchiveBuilder(llm), outbox_store=outbox,
+        archive_builder=AgentMemoryArchiveBuilder(llm, before_summary=require_model_quota), outbox_store=outbox,
         directory_summary_enabled=directory_summary_enabled,
         identity_resolver=MemoryIdentityResolver(fs, uris, registry, router),
         require_index_event=True,
