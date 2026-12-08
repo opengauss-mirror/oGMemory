@@ -557,6 +557,7 @@ def create_mcp_server(
 
     if cfg.shared_spaces_enabled and not mcp_search_edit(cfg):
         @mcp.tool(name=SEARCH_SHARED_MEMORY_TOOL_NAME)
+        @_translate_quota_error
         def search_shared_memory(
             query: str,
             space_ids: list[str],
