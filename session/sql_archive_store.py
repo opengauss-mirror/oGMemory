@@ -7,12 +7,13 @@ per-archive AGFS directories.  Same public interface as
 
 from __future__ import annotations
 
-import json
 import logging
 import uuid
 from datetime import UTC, datetime
 
 from core.models import RequestContext, Role
+from fs.sql_adapter.dialect import infer_sql_driver_for_dialect_or_dsn
+from fs.sql_adapter.driver import decode_json_value, decode_utc_timestamp
 from fs.sql_adapter.pool import PoolAdapterMixin
 from session.models import ArchiveEntry, ArchiveWriteResult
 
@@ -30,9 +31,17 @@ logger = logging.getLogger(__name__)
 
 
 def _metadata_from_db(raw) -> dict:
-    if isinstance(raw, dict):
-        return dict(raw)
-    return json.loads(raw) if isinstance(raw, str) else (raw or {})
+    decoded = decode_json_value(raw, {})
+    return dict(decoded) if isinstance(decoded, dict) else {}
+
+
+def _format_timestamp(value) -> str:
+    if not value:
+        return ""
+    if isinstance(value, datetime):
+        dt = decode_utc_timestamp(value)
+        return str(dt) if dt is not None else str(value)
+    return str(value)
 
 
 def _is_merged_metadata(metadata: dict) -> bool:
@@ -61,24 +70,45 @@ class SQLSessionArchiveStore(PoolAdapterMixin):
         pool=None,
         dialect: str = "postgresql",
     ):
-        from fs.sql_adapter.dialect import require_psycopg2_dialect
-        require_psycopg2_dialect("SQLSessionArchiveStore", dialect, connection_string, pool)
-        if not _HAS_PSYCOPG2:
-            raise ImportError(
-                "psycopg2 is required for SQLSessionArchiveStore. "
-                "Install with: pip install psycopg2-binary"
-            )
+        driver = infer_sql_driver_for_dialect_or_dsn(
+            pool.sql_dialect if pool is not None else dialect,
+            pool.connection_string if pool is not None else connection_string,
+        )
+        if driver.name == "psycopg2":
+            if not _HAS_PSYCOPG2:
+                raise ImportError(
+                    "psycopg2 is required for SQLSessionArchiveStore. "
+                    "Install with: pip install psycopg2-binary"
+                )
+        else:
+            driver.require_available("SQLSessionArchiveStore")
         self._init_pool(pool, connection_string, pool_size, dialect)
         self._ensure_table()
 
     # ------------------------------------------------------------------
     # Connection pool: PoolAdapterMixin provides the bounded standalone
-    # pool; _create_connection uses this module's psycopg2 so unit tests
-    # that patch it keep working.
+    # pool; _create_connection uses this module's psycopg2 for PG/openGauss
+    # so unit tests that patch it keep working, and sql_driver otherwise.
     # ------------------------------------------------------------------
 
     def _create_connection(self):
-        return psycopg2.connect(self._connection_string)
+        if self.sql_driver.name == "psycopg2":
+            return psycopg2.connect(self._connection_string)
+        return self.sql_driver.connect(self._connection_string)
+
+    def _bind_tenant(self, conn, account_id: str) -> None:
+        if self.sql_dialect.capabilities.supports_rls:
+            self.bind_tenant(conn, account_id)
+        else:
+            self.bind_tenant(conn, account_id, dialect=self.sql_dialect)
+
+    def _json(self, value):
+        if self.sql_driver.name == "psycopg2" and Json is not None:
+            return Json(value)
+        return self.sql_driver.adapt_json(value)
+
+    def _ts(self, value):
+        return self.sql_driver.adapt_timestamp(value)
 
     # ------------------------------------------------------------------
     # Schema
@@ -133,7 +163,7 @@ class SQLSessionArchiveStore(PoolAdapterMixin):
         try:
             self._persist_archive(ctx.account_id, (
                 archive_id, session_id, ctx.account_id, abstract or '', overview or '',
-                Json(messages), Json(archive_metadata), now, ctx.user_id, ctx.agent_id,
+                self._json(messages), self._json(archive_metadata), now, ctx.user_id, ctx.agent_id,
             ))
             return ArchiveWriteResult(
                 archive_id=archive_id,
@@ -157,24 +187,27 @@ class SQLSessionArchiveStore(PoolAdapterMixin):
         # Let admission observe the transaction outcome before returning the
         # public ArchiveWriteResult to callers of write_archive.
         with self._connection_transaction() as conn, conn.cursor() as cur:
-            self.bind_tenant(conn, account_id)
+            self._bind_tenant(conn, account_id)
             self.sql_dialect.insert_session_archive(cur, params)
 
     def list_archives(self, session_id: str, ctx: RequestContext) -> list[ArchiveEntry]:
         """List all archives for a session, newest first."""
         self.bind_context(ctx, session_id=session_id)
+        d = self.sql_dialect
+        archive_status_expr = d.json_extract_text("metadata", "archive_status")
+        status_expr = d.json_extract_text("metadata", "status")
         conn = self._get_connection()
         try:
-            self.bind_tenant(conn, ctx.account_id)
+            self._bind_tenant(conn, ctx.account_id)
             with conn.cursor() as cur:
                 cur.execute(
-                    """
+                    f"""
                     SELECT archive_id, session_id, abstract, overview,
                            messages, metadata, created_at
                     FROM session_archives
                     WHERE account_id = %s AND session_id = %s
                       AND UPPER(COALESCE(
-                            metadata->>'archive_status', metadata->>'status', ''
+                            {archive_status_expr}, {status_expr}, ''
                           )) <> 'MERGED'
                     ORDER BY created_at DESC
                     """,
@@ -199,9 +232,7 @@ class SQLSessionArchiveStore(PoolAdapterMixin):
                 created_at,
             ) = row
 
-            meta = (
-                json.loads(metadata_raw) if isinstance(metadata_raw, str) else (metadata_raw or {})
-            )
+            meta = _metadata_from_db(metadata_raw)
             if _is_merged_metadata(meta):
                 continue
 
@@ -212,7 +243,7 @@ class SQLSessionArchiveStore(PoolAdapterMixin):
                     overview=overview or "",
                     abstract=abstract or "",
                     messages=[],  # Don't include full messages in list
-                    created_at=str(created_at) if created_at else "",
+                    created_at=_format_timestamp(created_at),
                     metadata=meta,
                 )
             )
@@ -235,23 +266,26 @@ class SQLSessionArchiveStore(PoolAdapterMixin):
             List of ArchiveEntry with messages included, ordered by created_at DESC
         """
         self.bind_context(ctx)
+        d = self.sql_dialect
+        archive_status_expr = d.json_extract_text("metadata", "archive_status")
+        status_expr = d.json_extract_text("metadata", "status")
         conn = self._get_connection()
         try:
-            self.bind_tenant(conn, ctx.account_id)
+            self._bind_tenant(conn, ctx.account_id)
             with conn.cursor() as cur:
                 cur.execute(
-                    """
+                    f"""
                     SELECT archive_id, session_id, abstract, overview,
                            messages, metadata, created_at
                     FROM session_archives
                     WHERE account_id = %s AND created_at > %s
                       AND UPPER(COALESCE(
-                            metadata->>'archive_status', metadata->>'status', ''
+                            {archive_status_expr}, {status_expr}, ''
                           )) <> 'MERGED'
                     ORDER BY created_at DESC
                     LIMIT %s
                     """,
-                    (ctx.account_id, since, limit),
+                    (ctx.account_id, self._ts(since), limit),
                 )
                 rows = cur.fetchall()
         except Exception:
@@ -273,16 +307,10 @@ class SQLSessionArchiveStore(PoolAdapterMixin):
             ) = row
 
             # Parse messages
-            if isinstance(messages_raw, str):
-                messages = json.loads(messages_raw)
-            elif messages_raw is not None:
-                messages = list(messages_raw)
-            else:
-                messages = []
+            decoded_messages = decode_json_value(messages_raw, [])
+            messages = list(decoded_messages) if decoded_messages is not None else []
 
-            meta = (
-                json.loads(metadata_raw) if isinstance(metadata_raw, str) else (metadata_raw or {})
-            )
+            meta = _metadata_from_db(metadata_raw)
             if _is_merged_metadata(meta):
                 continue
 
@@ -293,7 +321,7 @@ class SQLSessionArchiveStore(PoolAdapterMixin):
                     overview=overview or "",
                     abstract=abstract or "",
                     messages=messages,
-                    created_at=str(created_at) if created_at else "",
+                    created_at=_format_timestamp(created_at),
                     metadata=meta,
                 )
             )
@@ -309,7 +337,7 @@ class SQLSessionArchiveStore(PoolAdapterMixin):
         self.bind_context(ctx, session_id=session_id)
         conn = self._get_connection()
         try:
-            self.bind_tenant(conn, ctx.account_id)
+            self._bind_tenant(conn, ctx.account_id)
             with conn.cursor() as cur:
                 cur.execute(
                     """
@@ -345,14 +373,10 @@ class SQLSessionArchiveStore(PoolAdapterMixin):
         ) = row
 
         # Parse messages
-        if isinstance(messages_raw, str):
-            messages = json.loads(messages_raw)
-        elif messages_raw is not None:
-            messages = list(messages_raw)
-        else:
-            messages = []
+        decoded_messages = decode_json_value(messages_raw, [])
+        messages = list(decoded_messages) if decoded_messages is not None else []
 
-        meta = json.loads(metadata_raw) if isinstance(metadata_raw, str) else (metadata_raw or {})
+        meta = _metadata_from_db(metadata_raw)
 
         return ArchiveEntry(
             archive_id=aid,
@@ -360,7 +384,7 @@ class SQLSessionArchiveStore(PoolAdapterMixin):
             overview=overview or "",
             abstract=abstract or "",
             messages=messages,
-            created_at=str(created_at) if created_at else "",
+            created_at=_format_timestamp(created_at),
             metadata=meta,
         )
 
@@ -371,7 +395,7 @@ class SQLSessionArchiveStore(PoolAdapterMixin):
         self.bind_context(ctx)
         conn = self._get_connection()
         try:
-            self.bind_tenant(conn, ctx.account_id)
+            self._bind_tenant(conn, ctx.account_id)
             with conn.cursor() as cur:
                 cur.execute(
                     "SELECT archive_id, session_id, abstract, overview, messages, metadata, created_at "
@@ -395,7 +419,7 @@ class SQLSessionArchiveStore(PoolAdapterMixin):
         self.bind_context(ctx, session_id=session_id)
         conn = self._get_connection()
         try:
-            self.bind_tenant(conn, ctx.account_id)
+            self._bind_tenant(conn, ctx.account_id)
             with conn.cursor() as cur:
                 cur.execute(
                     """
@@ -425,7 +449,7 @@ class SQLSessionArchiveStore(PoolAdapterMixin):
         self.bind_context(ctx, session_id=session_id)
         conn = self._get_connection()
         try:
-            self.bind_tenant(conn, ctx.account_id)
+            self._bind_tenant(conn, ctx.account_id)
             with conn.cursor() as cur:
                 cur.execute(
                     """
@@ -450,7 +474,7 @@ class SQLSessionArchiveStore(PoolAdapterMixin):
         self.bind_context(ctx, session_id=session_id)
         conn = self._get_connection()
         try:
-            self.bind_tenant(conn, ctx.account_id)
+            self._bind_tenant(conn, ctx.account_id)
             with conn.cursor() as cur:
                 role = ctx.role if isinstance(ctx.role, Role) else Role(str(ctx.role).upper())
                 if role in (Role.ADMIN, Role.ROOT):
@@ -490,7 +514,7 @@ class SQLSessionArchiveStore(PoolAdapterMixin):
         self.bind_context(ctx, session_id=session_id)
         conn = self._get_connection()
         try:
-            self.bind_tenant(conn, ctx.account_id)
+            self._bind_tenant(conn, ctx.account_id)
             with conn.cursor() as cur:
                 cur.execute(
                     """
@@ -527,7 +551,7 @@ class SQLSessionArchiveStore(PoolAdapterMixin):
         self.bind_context(ctx, session_id=session_id)
         conn = self._get_connection()
         try:
-            self.bind_tenant(conn, ctx.account_id)
+            self._bind_tenant(conn, ctx.account_id)
             with conn.cursor() as cur:
                 cur.execute(
                     """
@@ -558,7 +582,7 @@ class SQLSessionArchiveStore(PoolAdapterMixin):
                     SET metadata = %s
                     WHERE archive_id = %s AND session_id = %s AND account_id = %s
                     """,
-                    (Json(metadata), archive_id, session_id, ctx.account_id),
+                    (self._json(metadata), archive_id, session_id, ctx.account_id),
                 )
             conn.commit()
             return True
@@ -577,9 +601,10 @@ class SQLSessionArchiveStore(PoolAdapterMixin):
     ) -> bool:
         """Mark an archive row as merged into another archive."""
         self.bind_context(ctx, session_id=session_id)
+        merge_expr = self.sql_dialect.json_merge_top_level("metadata")
         conn = self._get_connection()
         try:
-            self.bind_tenant(conn, ctx.account_id)
+            self._bind_tenant(conn, ctx.account_id)
             marker = {
                 "archive_status": "MERGED",
                 "merged_into": merged_into,
@@ -587,14 +612,24 @@ class SQLSessionArchiveStore(PoolAdapterMixin):
             }
             with conn.cursor() as cur:
                 cur.execute(
-                    """
+                    f"""
                     UPDATE session_archives
-                    SET metadata = COALESCE(metadata, '{}'::jsonb) || %s::jsonb
+                    SET metadata = {merge_expr}
                     WHERE archive_id = %s AND session_id = %s AND account_id = %s
                     """,
-                    (Json(marker), archive_id, session_id, ctx.account_id),
+                    (self._json(marker), archive_id, session_id, ctx.account_id),
                 )
-                if cur.rowcount != 1:
+                matched = cur.rowcount == 1
+                if not matched and cur.rowcount == 0 and self.sql_dialect.name == "mysql":
+                    cur.execute(
+                        """
+                        SELECT 1 FROM session_archives
+                        WHERE archive_id = %s AND session_id = %s AND account_id = %s
+                        """,
+                        (archive_id, session_id, ctx.account_id),
+                    )
+                    matched = cur.fetchone() is not None
+                if not matched:
                     conn.rollback()
                     return False
             conn.commit()

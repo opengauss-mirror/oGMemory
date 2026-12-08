@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import hashlib
-import json
 import re
+from contextlib import suppress
 
 from core.models import RequestContext
+from fs.sql_adapter.dialect import infer_sql_driver_for_dialect_or_dsn
+from fs.sql_adapter.driver import decode_json_value
 from fs.sql_adapter.pool import PoolAdapterMixin
 
 from .models import ArtifactMetadata
@@ -39,10 +41,15 @@ class SQLToolResultArtifactStore(PoolAdapterMixin, ToolResultArtifactStore):
         pool=None,
         dialect: str = "postgresql",
     ):
-        from fs.sql_adapter.dialect import require_psycopg2_dialect
-        require_psycopg2_dialect("SQLToolResultArtifactStore", dialect, connection_string, pool)
-        if psycopg2 is None:
-            raise ImportError("psycopg2 is required for SQLToolResultArtifactStore")
+        driver = infer_sql_driver_for_dialect_or_dsn(
+            pool.sql_dialect if pool is not None else dialect,
+            pool.connection_string if pool is not None else connection_string,
+        )
+        if driver.name == "psycopg2":
+            if psycopg2 is None:
+                raise ImportError("psycopg2 is required for SQLToolResultArtifactStore")
+        else:
+            driver.require_available("SQLToolResultArtifactStore")
         self._init_pool(pool, connection_string, pool_size, dialect)
         from fs.sql_adapter.schema import ensure_schema
 
@@ -52,31 +59,33 @@ class SQLToolResultArtifactStore(PoolAdapterMixin, ToolResultArtifactStore):
         finally:
             self._return_connection(conn)
 
-    def _get_connection(self):
-        if self._pool:
-            conn = self._pool.pop()
-            if conn.closed == 0:
-                return conn
-        return psycopg2.connect(self._connection_string)
+    def _create_connection(self):
+        if self.sql_driver.name == "psycopg2":
+            return psycopg2.connect(self._connection_string)
+        return self.sql_driver.connect(self._connection_string)
 
-    def _return_connection(self, conn):
-        if len(self._pool) < self._pool_size and conn.closed == 0:
-            self._pool.append(conn)
+    def _bind_tenant(self, conn, account_id: str) -> None:
+        if self.sql_dialect.capabilities.supports_rls:
+            self.bind_tenant(conn, account_id)
         else:
-            conn.close()
+            self.bind_tenant(conn, account_id, dialect=self.sql_dialect)
+
+    def _json(self, value):
+        if self.sql_driver.name == "psycopg2" and Json is not None:
+            return Json(value)
+        return self.sql_driver.adapt_json(value)
 
     @staticmethod
     def _rollback_failed_read(conn) -> None:
         try:
             conn.rollback()
         except Exception:
-            conn.close()
+            with suppress(Exception):
+                conn.close()
 
     @staticmethod
     def _metadata(raw) -> ArtifactMetadata:
-        if isinstance(raw, str):
-            raw = json.loads(raw)
-        return ArtifactMetadata.from_dict(raw)
+        return ArtifactMetadata.from_dict(decode_json_value(raw, {}))
 
     def write(self, metadata: ArtifactMetadata, output_text: str, ctx: RequestContext) -> bool:
         self.bind_context(ctx, session_id=metadata.session_id)
@@ -91,7 +100,7 @@ class SQLToolResultArtifactStore(PoolAdapterMixin, ToolResultArtifactStore):
             raise ValueError("artifact output does not match metadata")
         conn = self._get_connection()
         try:
-            self.bind_tenant(conn, ctx.account_id)
+            self._bind_tenant(conn, ctx.account_id)
             with conn.cursor() as cur:
                 params = (
                     ctx.account_id,
@@ -100,7 +109,7 @@ class SQLToolResultArtifactStore(PoolAdapterMixin, ToolResultArtifactStore):
                     ctx.agent_id,
                     metadata.artifact_id,
                     output_text,
-                    Json(metadata.to_dict()),
+                    self._json(metadata.to_dict()),
                     metadata.sha256,
                     metadata.created_at,
                 )
@@ -152,7 +161,7 @@ class SQLToolResultArtifactStore(PoolAdapterMixin, ToolResultArtifactStore):
         require_session_owner(session_id, ctx)
         conn = self._get_connection()
         try:
-            self.bind_tenant(conn, ctx.account_id)
+            self._bind_tenant(conn, ctx.account_id)
             with conn.cursor() as cur:
                 cur.execute(
                     """
@@ -191,7 +200,7 @@ class SQLToolResultArtifactStore(PoolAdapterMixin, ToolResultArtifactStore):
         require_session_owner(session_id, ctx)
         conn = self._get_connection()
         try:
-            self.bind_tenant(conn, ctx.account_id)
+            self._bind_tenant(conn, ctx.account_id)
             with conn.cursor() as cur:
                 cur.execute(
                     """
@@ -220,15 +229,16 @@ class SQLToolResultArtifactStore(PoolAdapterMixin, ToolResultArtifactStore):
         require_session_owner(session_id, ctx)
         if offset_bytes < 0 or length_bytes < 1:
             raise ValueError("offset_bytes must be non-negative and length_bytes must be positive")
+        slice_expr, length_expr = self.sql_dialect.utf8_byte_slice("output_text")
         conn = self._get_connection()
         try:
-            self.bind_tenant(conn, ctx.account_id)
+            self._bind_tenant(conn, ctx.account_id)
             with conn.cursor() as cur:
                 cur.execute(
-                    """
+                    f"""
                     SELECT metadata,
-                           substring(convert_to(output_text, 'UTF8') from %s for %s),
-                           octet_length(convert_to(output_text, 'UTF8'))
+                           {slice_expr},
+                           {length_expr}
                     FROM tool_result_artifacts
                     WHERE account_id=%s AND session_id=%s AND owner_user_id=%s
                       AND owner_agent_id=%s AND artifact_id=%s
@@ -259,7 +269,13 @@ class SQLToolResultArtifactStore(PoolAdapterMixin, ToolResultArtifactStore):
             raise ArtifactNotVisibleError("not_found_or_not_visible")
         total_bytes = int(row[2])
         base_offset = min(offset_bytes, total_bytes)
-        raw = bytes(row[1] or b"") if base_offset < total_bytes else b""
+        raw_val = row[1]
+        if base_offset >= total_bytes or not raw_val:
+            raw = b""
+        elif isinstance(raw_val, str):
+            raw = raw_val.encode("utf-8")
+        else:
+            raw = bytes(raw_val)
         decoded = decode_utf8_range(raw, 0, length_bytes)
         decoded["actual_offset_bytes"] += base_offset
         decoded["next_offset_bytes"] += base_offset
@@ -277,7 +293,7 @@ class SQLToolResultArtifactStore(PoolAdapterMixin, ToolResultArtifactStore):
             raise ValueError("invalid cursor")
         conn = self._get_connection()
         try:
-            self.bind_tenant(conn, ctx.account_id)
+            self._bind_tenant(conn, ctx.account_id)
             with conn.cursor() as cur:
                 if cursor is not None:
                     cur.execute(
@@ -332,7 +348,7 @@ class SQLToolResultArtifactStore(PoolAdapterMixin, ToolResultArtifactStore):
         require_session_owner(session_id, ctx)
         conn = self._get_connection()
         try:
-            self.bind_tenant(conn, ctx.account_id)
+            self._bind_tenant(conn, ctx.account_id)
             with conn.cursor() as cur:
                 cur.execute(
                     """
