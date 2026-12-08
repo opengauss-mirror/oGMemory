@@ -1,61 +1,260 @@
 """Shared, append-only provider usage ledger (one identity per actual call)."""
 
+import hashlib
+import math
+import time
+from contextlib import contextmanager, suppress
 from datetime import UTC, datetime, timedelta
 
-import psycopg2
-from psycopg2.errors import UniqueViolation
-
+from fs.sql_adapter.dialect import resolve_sql_dialect
+from fs.sql_adapter.driver import _is_timeout_error
 from fs.sql_adapter.pool import wait_for_postgres
 from providers.token_tracker import _empty_daily_counters
+
+try:
+    import psycopg2
+    from psycopg2.errors import UniqueViolation
+except ImportError:
+    psycopg2 = None
+    UniqueViolation = ()
 
 COUNTERS = tuple(_empty_daily_counters()) + (
     "failed_calls",
     "missing_usage_calls",
     "local_cache_hits",
 )
+_MYSQL_WRITE_TIMEOUT_SECONDS = 5.0
 
 
 class SQLModelUsageStore:
     def __init__(self, pool):
-        from fs.sql_adapter.dialect import require_psycopg2_dialect
-        require_psycopg2_dialect("SQLModelUsageStore", None, None, pool)
         self.pool = pool
+        dialect = self._dialect()
+        driver = dialect.driver
+        if driver.name == "psycopg2":
+            if psycopg2 is None:
+                raise ImportError("psycopg2 is required for SQLModelUsageStore")
+        else:
+            driver.require_available("SQLModelUsageStore")
         conn = pool.get_connection()
         try:
             with conn.cursor() as cur:
-                if pool.sql_dialect.table_exists(cur, "model_usage_events"):
+                if dialect.table_exists(cur, "model_usage_events"):
                     conn.rollback()
                     return
-                # Serialize first-start DDL across API, MCP and Index.
-                cur.execute("SELECT pg_advisory_xact_lock(734810291)")
                 columns = ", ".join(f"{name} BIGINT NOT NULL DEFAULT 0" for name in COUNTERS)
-                cur.execute(f"""CREATE TABLE IF NOT EXISTS model_usage_events (
-                    event_id TEXT NOT NULL, account_id TEXT NOT NULL,
-                    owner_space TEXT NOT NULL, model TEXT NOT NULL, kind TEXT NOT NULL,
-                    occurred_at TIMESTAMPTZ NOT NULL, {columns},
-                    PRIMARY KEY (event_id, account_id, owner_space))""")
-                cur.execute("""CREATE INDEX IF NOT EXISTS model_usage_scope_time
-                    ON model_usage_events(account_id, owner_space, occurred_at)""")
+                if dialect.name == "mysql":
+                    cur.execute("SELECT DATABASE()")
+                    db_row = cur.fetchone()
+                    db_name = str(db_row[0]) if db_row and db_row[0] else ""
+                    db_tag = hashlib.sha256(db_name.encode("utf-8")).hexdigest()[:16]
+                    lock_name = f"ogmem:usage_ddl:{db_tag}"
+                    cur.execute("SELECT GET_LOCK(%s, 30)", (lock_name,))
+                    lock_row = cur.fetchone()
+                    if not lock_row or lock_row[0] != 1:
+                        raise RuntimeError(f"Failed to acquire MySQL DDL lock {lock_name!r}")
+                    try:
+                        if not dialect.table_exists(cur, "model_usage_events"):
+                            cur.execute(
+                                f"""CREATE TABLE IF NOT EXISTS model_usage_events (
+                                event_id VARCHAR(191) NOT NULL,
+                                account_id VARCHAR(128) NOT NULL,
+                                owner_space VARCHAR(191) NOT NULL,
+                                model VARCHAR(255) NOT NULL,
+                                kind VARCHAR(32) NOT NULL,
+                                occurred_at DATETIME(6) NOT NULL,
+                                {columns},
+                                PRIMARY KEY (event_id, account_id, owner_space),
+                                INDEX model_usage_scope_time (account_id, owner_space, occurred_at)
+                            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_bin"""
+                            )
+                    finally:
+                        with suppress(Exception):
+                            cur.execute("SELECT RELEASE_LOCK(%s)", (lock_name,))
+                            cur.fetchone()
+                else:
+                    # Serialize first-start DDL across API, MCP and Index.
+                    dialect.acquire_xact_lock(cur, 734810291)
+                    cur.execute(f"""CREATE TABLE IF NOT EXISTS model_usage_events (
+                        event_id TEXT NOT NULL, account_id TEXT NOT NULL,
+                        owner_space TEXT NOT NULL, model TEXT NOT NULL, kind TEXT NOT NULL,
+                        occurred_at TIMESTAMPTZ NOT NULL, {columns},
+                        PRIMARY KEY (event_id, account_id, owner_space))""")
+                    cur.execute("""CREATE INDEX IF NOT EXISTS model_usage_scope_time
+                        ON model_usage_events(account_id, owner_space, occurred_at)""")
             conn.commit()
         finally:
             self._release(conn)
 
-    def _release(self, conn):
+    def _dialect(self):
+        dialect = getattr(self.pool, "sql_dialect", None)
+        return dialect if dialect is not None else resolve_sql_dialect("postgresql")
+
+    def _driver(self):
+        return self._dialect().driver
+
+    @contextmanager
+    def _mysql_socket_budget(self, conn, op_deadline: float):
+        """Cap PyMySQL read/write/socket timeouts until op_deadline, restoring them on exit."""
+        driver = self._driver()
+        saved_attrs: list[tuple[str, object]] = [
+            (attr, getattr(conn, attr))
+            for attr in ("_read_timeout", "_write_timeout")
+            if hasattr(conn, attr)
+        ]
+        sock = getattr(conn, "_sock", None)
+        prev_sock_timeout = None
+        restore_sock = False
+        if (
+            sock is not None
+            and callable(getattr(sock, "gettimeout", None))
+            and callable(getattr(sock, "settimeout", None))
+        ):
+            prev_sock_timeout = sock.gettimeout()
+            restore_sock = prev_sock_timeout is None or (
+                isinstance(prev_sock_timeout, (int, float))
+                and not isinstance(prev_sock_timeout, bool)
+            )
+
+        def _tighten() -> float:
+            rem = op_deadline - time.monotonic()
+            if rem <= 0:
+                raise TimeoutError("MySQL usage write timed out")
+            cap = min(_MYSQL_WRITE_TIMEOUT_SECONDS, rem)
+            for attr, prev in saved_attrs:
+                eff = (
+                    min(float(prev), cap)
+                    if isinstance(prev, (int, float)) and not isinstance(prev, bool) and prev > 0
+                    else cap
+                )
+                setattr(conn, attr, eff)
+            if restore_sock and sock is not None:
+                eff_sock = (
+                    min(float(prev_sock_timeout), cap)
+                    if isinstance(prev_sock_timeout, (int, float)) and prev_sock_timeout > 0
+                    else cap
+                )
+                sock.settimeout(eff_sock)
+            return cap
+
         try:
-            conn.rollback()
-        except psycopg2.Error:
-            conn.close()
+            _tighten()
+            yield _tighten
+        finally:
+            if not driver.is_closed(conn):
+                for attr, prev in saved_attrs:
+                    setattr(conn, attr, prev)
+                if restore_sock and sock is not None:
+                    with suppress(Exception):
+                        sock.settimeout(prev_sock_timeout)
+
+    def _release(self, conn, *, op_deadline: float | None = None):
+        driver = self._driver()
+        try:
+            if driver.name != "psycopg2":
+                if driver.is_closed(conn):
+                    return
+                cleanup_deadline = (
+                    op_deadline
+                    if op_deadline is not None
+                    else time.monotonic() + _MYSQL_WRITE_TIMEOUT_SECONDS
+                )
+                if cleanup_deadline <= time.monotonic():
+                    with suppress(Exception):
+                        conn.close()
+                    return
+                with self._mysql_socket_budget(conn, cleanup_deadline):
+                    conn.rollback()
+            else:
+                conn.rollback()
+        except Exception as exc:
+            if (
+                _is_timeout_error(exc)
+                or driver.is_driver_error(exc)
+                or (psycopg2 is not None and isinstance(exc, psycopg2.Error))
+            ):
+                with suppress(Exception):
+                    conn.close()
+            else:
+                raise
         finally:
             self.pool.return_connection(conn)
 
+    @contextmanager
+    def _mysql_write_budget(self, conn, cur, *, op_deadline: float):
+        """Bound InnoDB lock wait, session parameter restore, and socket I/O for fallback MySQL pools."""
+        driver = self._driver()
+        remaining = op_deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("MySQL operation deadline elapsed")
+        lock_wait_sec = max(1, math.ceil(min(_MYSQL_WRITE_TIMEOUT_SECONDS, remaining)))
+        prev_lock_wait = None
+        lock_wait_changed = False
+
+        with self._mysql_socket_budget(conn, op_deadline) as tighten:
+            try:
+                cur.execute("SELECT @@SESSION.innodb_lock_wait_timeout")
+                row = cur.fetchone()
+                if row is not None and row[0] is not None:
+                    prev_lock_wait = int(row[0])
+                tighten()
+                cur.execute("SET SESSION innodb_lock_wait_timeout = %s", (lock_wait_sec,))
+                lock_wait_changed = True
+                yield tighten
+            except Exception as exc:
+                if _is_timeout_error(exc):
+                    with suppress(Exception):
+                        conn.close()
+                    raise TimeoutError("MySQL usage write timed out") from exc
+                raise
+            finally:
+                if lock_wait_changed and prev_lock_wait is not None and not driver.is_closed(conn):
+                    try:
+                        if op_deadline <= time.monotonic():
+                            raise TimeoutError("MySQL usage write timed out")
+                        tighten()
+                        cur.execute(
+                            "SET SESSION innodb_lock_wait_timeout = %s",
+                            (max(1, prev_lock_wait),),
+                        )
+                    except Exception:
+                        with suppress(Exception):
+                            conn.close()
+
     def _insert_events(self, cur, events, deadline=None):
+        dialect = self._dialect()
+        driver = dialect.driver
+        if driver.name != "psycopg2":
+            value_rows = [
+                (
+                    event["id"],
+                    *scope,
+                    event["model"],
+                    event["kind"],
+                    driver.adapt_timestamp(event["at"]),
+                    *(counters.get(k, 0) for k in COUNTERS),
+                )
+                for event in events
+                for scope, counters in sorted(event["allocations"].items())
+            ]
+            if not value_rows:
+                return
+            placeholders = ", ".join(["%s"] * (6 + len(COUNTERS)))
+            cur.executemany(
+                "INSERT INTO model_usage_events "
+                f"(event_id,account_id,owner_space,model,kind,occurred_at,{','.join(COUNTERS)}) "
+                f"VALUES ({placeholders})",
+                value_rows,
+            )
+            return
+
         def execute(query, params=None):
             cur.execute(query, params)
             if deadline is not None:
                 wait_for_postgres(cur.connection, deadline)
 
         execute("SET LOCAL statement_timeout = '5s'")
-        lock_timeout = self.pool.sql_dialect.lock_timeout_parameter
+        lock_timeout = dialect.lock_timeout_parameter
         if lock_timeout:
             execute(f"SET LOCAL {lock_timeout} = '5s'")
         rows = []
@@ -86,44 +285,92 @@ class SQLModelUsageStore:
         """Persist and replay an atomic batch with stable per-event identities."""
         if not events:
             return
+        driver = self._driver()
+        op_deadline = (
+            deadline if deadline is not None else time.monotonic() + _MYSQL_WRITE_TIMEOUT_SECONDS
+        )
+        use_mysql_deadline = (
+            driver.name != "psycopg2"
+            and callable(getattr(self.pool, "deadline_connection", None))
+        )
         for attempt in range(3):
             conn = None
             try:
-                if deadline is not None:
-                    with self.pool.deadline_connection(deadline) as bounded:
+                if deadline is not None or use_mysql_deadline:
+                    effective_deadline = deadline if driver.name == "psycopg2" else op_deadline
+                    with self.pool.deadline_connection(effective_deadline) as bounded:
                         with bounded.cursor() as cur:
-                            cur.execute("BEGIN")
-                            wait_for_postgres(bounded, deadline)
-                            self._insert_events(cur, events, deadline)
-                            cur.execute("COMMIT")
-                            wait_for_postgres(bounded, deadline)
+                            if driver.name == "psycopg2":
+                                cur.execute("BEGIN")
+                                wait_for_postgres(bounded, effective_deadline)
+                                self._insert_events(cur, events, effective_deadline)
+                                cur.execute("COMMIT")
+                                wait_for_postgres(bounded, effective_deadline)
+                            else:
+                                rem = op_deadline - time.monotonic()
+                                if rem <= 0:
+                                    raise TimeoutError("MySQL operation deadline elapsed")
+                                lock_wait_sec = max(
+                                    1, math.ceil(min(_MYSQL_WRITE_TIMEOUT_SECONDS, rem))
+                                )
+                                cur.execute(
+                                    "SET SESSION innodb_lock_wait_timeout = %s",
+                                    (lock_wait_sec,),
+                                )
+                                self._insert_events(cur, events, op_deadline)
+                                bounded.commit()
                     return
                 conn = self.pool.get_connection()
                 with conn.cursor() as cur:
-                    self._insert_events(cur, events)
-                conn.commit()
+                    if driver.name == "psycopg2":
+                        self._insert_events(cur, events)
+                        conn.commit()
+                    else:
+                        with self._mysql_write_budget(
+                            conn, cur, op_deadline=op_deadline
+                        ) as apply_budget:
+                            self._insert_events(cur, events)
+                            apply_budget()
+                            conn.commit()
                 return
-            except UniqueViolation:
-                return
-            except (psycopg2.OperationalError, psycopg2.InterfaceError):
-                if conn is not None:
-                    conn.close()
-                if attempt == 2:
+            except Exception as exc:
+                if isinstance(exc, TimeoutError):
                     raise
+                if driver.is_unique_violation(exc) or (
+                    UniqueViolation and isinstance(exc, UniqueViolation)
+                ):
+                    return
+                if driver.is_connection_error(exc) or (
+                    psycopg2 is not None
+                    and isinstance(exc, (psycopg2.OperationalError, psycopg2.InterfaceError))
+                ):
+                    if conn is not None:
+                        with suppress(Exception):
+                            conn.close()
+                    if attempt == 2:
+                        raise
+                    continue
+                raise
             finally:
                 if conn is not None:
-                    self._release(conn)
+                    self._release(conn, op_deadline=op_deadline)
 
     def metrics(self, days, account_id, owner_spaces=()):
         """Read cumulative and UTC daily totals from one consistent SQL statement."""
+        dialect = self._dialect()
         days = max(1, min(90, int(days)))
         today = datetime.now(UTC).date()
         dates = [(today - timedelta(days=i)).isoformat() for i in reversed(range(days))]
         where = "account_id = %s"
         params = [account_id]
         if owner_spaces:
-            where += " AND owner_space = ANY(%s)"
-            params.append(list(owner_spaces))
+            if dialect.capabilities.supports_native_arrays:
+                where += " AND owner_space = ANY(%s)"
+                params.append(list(owner_spaces))
+            else:
+                in_sql, in_params = dialect.in_clause("owner_space", owner_spaces)
+                where += f" AND {in_sql}"
+                params.extend(in_params)
         sums = ",".join(
             (
                 f"COUNT(DISTINCT CASE WHEN {k}>0 THEN event_id END)"
@@ -143,13 +390,22 @@ class SQLModelUsageStore:
         conn = self.pool.get_connection()
         try:
             with conn.cursor() as cur:
-                cur.execute(
-                    f"""SELECT (occurred_at AT TIME ZONE 'UTC')::date,
-                    model,kind,{sums} FROM model_usage_events WHERE {where}
-                    GROUP BY GROUPING SETS (
-                        ((occurred_at AT TIME ZONE 'UTC')::date,model,kind), (model,kind))""",
-                    params,
-                )
+                if dialect.capabilities.supports_grouping_sets:
+                    cur.execute(
+                        f"""SELECT (occurred_at AT TIME ZONE 'UTC')::date,
+                        model,kind,{sums} FROM model_usage_events WHERE {where}
+                        GROUP BY GROUPING SETS (
+                            ((occurred_at AT TIME ZONE 'UTC')::date,model,kind), (model,kind))""",
+                        params,
+                    )
+                else:
+                    cur.execute(
+                        f"""SELECT DATE(occurred_at), model, kind, {sums}
+                        FROM model_usage_events WHERE {where}
+                        GROUP BY model, kind, DATE(occurred_at) WITH ROLLUP
+                        HAVING GROUPING(kind) = 0""",
+                        params,
+                    )
                 rows = cur.fetchall()
         finally:
             self._release(conn)
@@ -164,7 +420,8 @@ class SQLModelUsageStore:
                 models.append({"model": model, "kind": kind, **counters})
                 target = decision_total if kind == "decision" else total
             else:
-                target = (decision_daily if kind == "decision" else daily).get(day.isoformat())
+                day_key = day.isoformat()[:10] if hasattr(day, "isoformat") else str(day)[:10]
+                target = (decision_daily if kind == "decision" else daily).get(day_key)
             if target is not None:
                 for k, value in counters.items():
                     target[k] += value
