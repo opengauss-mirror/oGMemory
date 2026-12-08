@@ -14,7 +14,7 @@ from typing import Any, Protocol
 from urllib.parse import quote, unquote
 
 from billing.context import billing_scope, current_billing_context
-from billing.models import MeterKey
+from billing.models import MeterKey, QuotaExceededError
 from core.errors import NodeNotFoundError
 from core.models import RetrievedBlock
 from core.resource_identity import ResourceIdentityError, normalize_posix_relative_path
@@ -50,6 +50,45 @@ from service.evidence_lifecycle import ensure_sources_active
 from skills.artifact import canonical_skill_uri
 
 logger = logging.getLogger(__name__)
+
+
+def _mcp_billing_service(service: Any):
+    getter = getattr(service, "get_billing_service", None)
+    return getter() if callable(getter) else None
+
+
+def _billing_transport() -> str:
+    active = current_billing_context()
+    return active.transport if active is not None else "mcp"
+
+
+def _mcp_billing_record(
+    service: Any,
+    ctx: Any,
+    *,
+    meter_key: str,
+    stage: str,
+    input_units: int = 1,
+    unit_name: str = "call",
+    idempotency_key: str | None = None,
+    metadata: dict[str, Any] | None = None,
+) -> None:
+    try:
+        billing = _mcp_billing_service(service)
+        if billing is not None:
+            with billing_scope(ctx, transport=_billing_transport(), stage=stage):
+                billing.record_operation(
+                    meter_key=meter_key,
+                    stage=stage,
+                    ctx=ctx,
+                    input_units=input_units,
+                    unit_name=unit_name,
+                    idempotency_key=idempotency_key,
+                    metadata=metadata,
+                )
+    except Exception:
+        logger.debug("MCP billing record failed", exc_info=True)
+
 
 _FORBIDDEN_WRITE_FIELDS = {
     "type",
@@ -622,7 +661,8 @@ def delete_skill(
         resolved_identity=resolved_identity,
         use_stdio_agent_default=True,
     )
-    return service.delete_published_skill(ctx, name, source=source)
+    with billing_scope(ctx, transport=_billing_transport(), stage="mcp.delete_skill"):
+        return service.delete_published_skill(ctx, name, source=source)
 
 
 def _all_published_skill_summaries(
@@ -1671,6 +1711,21 @@ def delete_memory(
         raise_not_found_or_not_visible(exc)
         raise
 
+    if result.get("ok", True) and result.get("deleted", True):
+        idempotency_key = None
+        if client_request_id:
+            request_identity = (ctx.user_id, ctx.agent_id, ctx.session_id, internal_uri, client_request_id)
+            idempotency_key = "delete:" + hashlib.sha256(json.dumps(request_identity).encode()).hexdigest()
+        _mcp_billing_record(
+            service,
+            ctx,
+            meter_key=MeterKey.OP_MEMORY_DELETE,
+            stage="mcp.delete_memory",
+            input_units=1,
+            unit_name="item",
+            idempotency_key=idempotency_key,
+            metadata={"uri": uri, "type": parsed.memory_type},
+        )
     return {
         "ok": bool(result.get("ok", True)),
         "deleted": bool(result.get("deleted", True)),
@@ -2357,7 +2412,15 @@ def write_memory(
         params["wait"] = True
 
     try:
-        result = service.after_turn(params)
+        with billing_scope(
+            ctx,
+            transport=_billing_transport(),
+            stage="mcp.write_memory",
+            client_request_id=client_request_id or "",
+        ):
+            result = service.after_turn(params)
+    except QuotaExceededError:
+        raise
     except Exception as exc:
         from core.write_contract import error_fields, normalize_write_result
         fields = error_fields(exc, client_request_id)
@@ -2555,8 +2618,9 @@ def search_shared_memory(
         service, {"agent_id": agent_id}, transport_headers=transport_headers,
         allow_stdio_env_auth=allow_stdio_env_auth, resolved_identity=resolved_identity,
     )
-    return service.search_shared_memory(
-        ctx, query=query, space_ids=space_ids, kind=kind, top_k=top_k,
-        max_context_tokens=max_context_tokens,
-        mode=mode, limit=limit, cursor=cursor,
-    )
+    with billing_scope(ctx, transport=_billing_transport()):
+        return service.search_shared_memory(
+            ctx, query=query, space_ids=space_ids, kind=kind, top_k=top_k,
+            max_context_tokens=max_context_tokens,
+            mode=mode, limit=limit, cursor=cursor,
+        )

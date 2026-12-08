@@ -1089,11 +1089,18 @@ class MemoryService:
         kind: str | None = None, top_k: int = 10, max_context_tokens: int = 4096,
         mode: str = "hybrid", limit: int | None = None, cursor: str | None = None,
     ) -> dict:
-        return self.get_shared_memory_retrieval(mode).search(
-            ctx, query=query, space_ids=space_ids, kind=kind,
-            top_k=top_k, max_context_tokens=max_context_tokens,
-            mode=mode, limit=limit, cursor=cursor,
-        )
+        with request_usage_scope(ctx), billing_scope(ctx, stage="shared_memory_search"):
+            _service_billing_check_quota(self, ctx, MeterKey.OP_MEMORY_SEARCH)
+            result = self.get_shared_memory_retrieval(mode).search(
+                ctx, query=query, space_ids=space_ids, kind=kind,
+                top_k=top_k, max_context_tokens=max_context_tokens,
+                mode=mode, limit=limit, cursor=cursor,
+            )
+            _service_billing_record(
+                self, meter_key=MeterKey.OP_MEMORY_SEARCH, stage="shared_memory_search", ctx=ctx,
+                input_units=1, unit_name="query", metadata={"space_count": len(space_ids), "mode": mode},
+            )
+            return result
 
     @property
     def _use_sql_metadata(self) -> bool:

@@ -9,6 +9,8 @@ from uuid import uuid4
 
 from flask import Blueprint, jsonify, request
 
+from billing.context import billing_scope
+from billing.models import QuotaExceededError
 from server.auth import AuthenticationError, ControlPlaneDisabledError
 
 logger = logging.getLogger(__name__)
@@ -87,7 +89,8 @@ def _endpoint(error_response):
                 if isinstance(exc, SpaceError):
                     response = jsonify({"error": {"code": exc.code, "message": str(exc)}, "request_id": correlation})
                     response.status_code = exc.status
-                elif isinstance(exc, (ValueError, AuthenticationError, ControlPlaneDisabledError, PermissionError)):
+                elif isinstance(exc, (ValueError, AuthenticationError, ControlPlaneDisabledError, PermissionError,
+                                      QuotaExceededError)):
                     response = error_response(exc)
                     from flask import make_response
 
@@ -221,11 +224,12 @@ def create_shared_search_blueprint(get_service, error_response):
         service = get_service()
         ctx = _context(service)
         body = _body()
-        return service.search_shared_memory(
-            ctx, query=body.get("query"), space_ids=body.get("space_ids"),
-            kind=body.get("kind"), top_k=body.get("top_k", 10),
-            max_context_tokens=body.get("max_context_tokens", 4096),
-            mode=body.get("mode", "hybrid"), limit=body.get("limit"), cursor=body.get("cursor"),
-        )
+        with billing_scope(ctx, transport="http"):
+            return service.search_shared_memory(
+                ctx, query=body.get("query"), space_ids=body.get("space_ids"),
+                kind=body.get("kind"), top_k=body.get("top_k", 10),
+                max_context_tokens=body.get("max_context_tokens", 4096),
+                mode=body.get("mode", "hybrid"), limit=body.get("limit"), cursor=body.get("cursor"),
+            )
 
     return blueprint
