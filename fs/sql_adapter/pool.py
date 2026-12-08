@@ -902,7 +902,7 @@ class PoolAdapterMixin:
         return self.sql_dialect.driver
 
     @_DialectAwareMethod
-    def bind_context(conn_or_ctx, ctx=None, *, session_id=None, dialect=None):
+    def bind_context(conn_or_ctx, ctx=None, *, session_id=None, dialect=None, wait_for_fence=True):
         conn = conn_or_ctx if ctx is not None else None
         ctx = ctx if ctx is not None else conn_or_ctx
         from fs.sql_adapter.session_mutation import active_session_guard
@@ -922,7 +922,7 @@ class PoolAdapterMixin:
             active_dialect = _resolve_active_dialect(dialect, guard)
             if active_dialect is not None and not active_dialect.capabilities.supports_rls:
                 return
-            PoolAdapterMixin.bind_scope(conn, scope)
+            PoolAdapterMixin.bind_scope(conn, scope, wait_for_fence=wait_for_fence)
 
     @_DialectAwareMethod
     def bind_scope(conn, scope, *, wait_for_fence=True, dialect=None):

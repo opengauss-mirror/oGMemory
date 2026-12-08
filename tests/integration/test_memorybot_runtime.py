@@ -14,6 +14,7 @@ import yaml
 from flask import Flask
 
 from core.models import ContextNode, RequestContext, Role
+from fs.sql_adapter.pool import PoolAdapterMixin
 from memorybot.config import BotConfig
 from memorybot.files import AGFSFileStore, parse_text
 from memorybot.gateway import MemoryGateway
@@ -160,6 +161,7 @@ def runtime():
             files.delete(account, file["storage_key"])
     memory.shutdown()
     with store.transaction(account) as tx:
+        PoolAdapterMixin.bind_context(tx.connection, ctx)
         for table in (
             "bot_request",
             "bot_delivery",
@@ -1262,7 +1264,9 @@ def test_structured_agent_correction_updates_units_revisions_and_projection(runt
         assert saved.metadata["agent_memory"]["units"]["cursor"]["withdrawn"] is True
     records = build_index_records(saved)
     for record in records:
-        actual = runtime.memory._get_shared_vector_index().get_record(record.id)
+        actual = runtime.memory._get_shared_vector_index().get_record(
+            record.id, account_id=runtime.ctx.account_id
+        )
         assert actual.text == record.text and actual.metadata["canonical_revision"] == 2
     assert active[0]["grounding"][0]["role"] == "user"
     assert active[0]["grounding"][0]["origin"] == "memorybot_explicit_correction"
