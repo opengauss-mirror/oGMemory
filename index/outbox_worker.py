@@ -1040,6 +1040,13 @@ class OutboxWorker:
         return getattr(type(outbox_store), "supports_batch_claim", False) is True
 
     @staticmethod
+    def _enforces_predecessor_order(outbox_store) -> bool:
+        instance_values = getattr(outbox_store, "__dict__", {})
+        if "enforces_predecessor_order" in instance_values:
+            return instance_values["enforces_predecessor_order"] is True
+        return getattr(type(outbox_store), "enforces_predecessor_order", False) is True
+
+    @staticmethod
     def _supports_liveness_check(outbox_store) -> bool:
         """Safely detect is_event_current support.
 
@@ -1495,24 +1502,76 @@ class OutboxWorker:
             return stats
 
         # Collect all pending events across accounts, grouped by type.
-        self._drain_graph(account_ids,stats)
-        # UPSERT_CONTEXT events are batch-embedded for efficiency.
-        all_pending: list[tuple[str, OutboxEvent]] = list(pending_events or [])
-        for account_id in account_ids if pending_events is None else []:
-            try:
-                pending = outbox_store.list_pending(account_id)
-            except Exception as e:
-                logger.error("Failed to list pending events for %s: %s", account_id, e)
-                continue
-            all_pending.extend(pending)
-
+        self._drain_graph(account_ids, stats)
+        ordered_polling = self._enforces_predecessor_order(outbox_store)
         batch_size = max(1, self._config.processing_batch_size)
-        for start in range(0, len(all_pending), batch_size):
-            with ExitStack() as processing_stack:
-                self._process_pending_events(
-                    all_pending[start:start + batch_size], outbox_store, stats,
-                    worker_id, excluded_types, processing_stack,
-                )
+        remaining_pending = list(pending_events) if pending_events is not None else None
+        unique_accounts = list(dict.fromkeys(account_ids))
+        cutoff_seq = outbox_store.current_max_seq(unique_accounts) if ordered_polling and remaining_pending is None and callable(getattr(type(outbox_store), "current_max_seq", None)) else None
+        completed_ids, pass_index = set(), 0
+        while True:
+            if remaining_pending is not None:
+                all_pending = list(remaining_pending)
+            else:
+                all_pending, queues = [], []
+                for account_id in (unique_accounts if ordered_polling else account_ids):
+                    try:
+                        pending = outbox_store.list_pending(account_id, max_seq=cutoff_seq) if cutoff_seq is not None else outbox_store.list_pending(account_id)
+                    except Exception as e:
+                        logger.error("Failed to list pending events for %s: %s", account_id, e)
+                        continue
+                    if not ordered_polling:
+                        all_pending.extend(pending)
+                        continue
+                    filtered = [item for item in pending if item[1].event_id not in completed_ids]
+                    if pass_index == 0:
+                        all_pending.extend(item for item in filtered if item[1].event_type in excluded_types)
+                    actionable = [item for item in filtered if item[1].event_type not in excluded_types]
+                    if actionable:
+                        queues.append(actionable)
+                if ordered_polling and queues:
+                    active, idx = queues, 0
+                    while len(active) > 1:
+                        all_pending.extend(q[idx] for q in active)
+                        idx += 1
+                        active = [q for q in active if idx < len(q)]
+                    if active:
+                        all_pending.extend(active[0][idx:])
+            if not all_pending:
+                break
+            prev_settled, prev_skipped = stats["succeeded"] + stats["moved_to_dlq"], stats["skipped"]
+            for start in range(0, len(all_pending), batch_size):
+                with ExitStack() as processing_stack:
+                    self._process_pending_events(all_pending[start:start + batch_size], outbox_store, stats, worker_id, excluded_types, processing_stack)
+            if not ordered_polling or (stats["succeeded"] + stats["moved_to_dlq"]) <= prev_settled:
+                break
+            completed_ids.update(ev.event_id for _, ev in all_pending if ev.status in ("DONE", "FAILED"))
+            if remaining_pending is not None:
+                actionable_refs = [(u, e.event_id) for u, e in remaining_pending if e.event_type not in excluded_types]
+                if actionable_refs and callable(getattr(type(outbox_store), "list_pending_events", None)):
+                    still_ids = {ev.event_id for _, ev in outbox_store.list_pending_events(actionable_refs)}
+                    next_pending = [(u, e) for u, e in remaining_pending if e.event_id in still_ids and e.event_id not in completed_ids]
+                else:
+                    next_pending = [(u, e) for u, e in remaining_pending if e.event_id not in completed_ids and e.event_type not in excluded_types]
+                if not next_pending:
+                    break
+                stats["skipped"] = max(prev_skipped, stats["skipped"] - len(next_pending))
+                remaining_pending = next_pending
+            pass_index += 1
+        if ordered_polling:
+            pending_count = 0
+            if pending_events is not None and callable(getattr(type(outbox_store), "list_pending_events", None)):
+                outstanding = outbox_store.list_pending_events([(uri, ev.event_id) for uri, ev in pending_events if ev.event_type not in excluded_types])
+                pending_count = sum(ev.event_type not in excluded_types for _, ev in outstanding)
+            elif pending_events is None and callable(getattr(type(outbox_store), "count_unfinished", None)):
+                for account_id in unique_accounts:
+                    try:
+                        counts = outbox_store.count_unfinished(account_id, exclude_event_types=excluded_types)
+                        pending_count += int(counts.get("pending", 0)) + int(counts.get("processing", 0))
+                    except Exception:
+                        pass
+            if pending_count:
+                stats["pending"], stats["deferred"] = pending_count, True
         return stats
 
     def _process_pending_events(self, all_pending, outbox_store, stats, worker_id, excluded_types, processing_stack):
