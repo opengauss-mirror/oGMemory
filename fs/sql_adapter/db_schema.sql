@@ -11,7 +11,7 @@
 CREATE TABLE IF NOT EXISTS context_nodes (
     uri          VARCHAR(512) PRIMARY KEY,
     account_id   VARCHAR(128) NOT NULL,
-    owner_space  VARCHAR(128) NOT NULL,
+    owner_space  VARCHAR(191) NOT NULL,
     category     VARCHAR(64)  NOT NULL,
     context_type VARCHAR(32)  NOT NULL,
     level        INTEGER      NOT NULL DEFAULT 0,
@@ -146,12 +146,13 @@ CREATE INDEX IF NOT EXISTS idx_edge_projection_jobs_target
     ON edge_projection_jobs (account_id, target_uri);
 ALTER TABLE edge_projection_jobs ENABLE ROW LEVEL SECURITY;
 ALTER TABLE edge_projection_jobs FORCE ROW LEVEL SECURITY;
-DO $$ BEGIN
-    CREATE POLICY tenant_isolation ON edge_projection_jobs
-        USING (account_id = current_setting('app.account_id', true))
-        WITH CHECK (account_id = current_setting('app.account_id', true));
-EXCEPTION WHEN duplicate_object THEN NULL;
-END $$;
+DROP POLICY IF EXISTS tenant_isolation ON edge_projection_jobs;
+CREATE POLICY tenant_isolation ON edge_projection_jobs
+    USING (account_id = current_setting('app.account_id', true)
+        AND (current_setting('app.scope_mode', true) = 'system_worker'
+             OR EXISTS (SELECT 1 FROM context_nodes target WHERE target.account_id = edge_projection_jobs.account_id
+                        AND target.uri = edge_projection_jobs.target_uri)))
+    WITH CHECK (account_id = current_setting('app.account_id', true));
 
 CREATE OR REPLACE FUNCTION ogmem_graph_projection_batch_key()
 RETURNS BIGINT AS $$
@@ -166,6 +167,7 @@ CREATE OR REPLACE FUNCTION invalidate_edge_projections_for_node_update()
 RETURNS TRIGGER AS $$
 DECLARE
     job RECORD;
+    caller_scope TEXT := current_setting('app.scope_mode', true);
     refreshed_edges TEXT[] := ARRAY[]::TEXT[];
     active_batch_key BIGINT := ogmem_graph_projection_batch_key();
     wakeup_id TEXT;
@@ -174,6 +176,7 @@ BEGIN
     IF (OLD.version, OLD.content, OLD.abstract, OLD.overview)
        IS DISTINCT FROM
        (NEW.version, NEW.content, NEW.abstract, NEW.overview) THEN
+        PERFORM set_config('app.scope_mode', 'system_worker', true);
         FOR job IN SELECT * FROM edge_projection_jobs
                     WHERE account_id = NEW.account_id
                       AND (source_uri = NEW.uri OR target_uri = NEW.uri)
@@ -240,6 +243,7 @@ BEGIN
            AND (from_uri = NEW.uri OR to_uri = NEW.uri)
            AND projection_edge_id IS NOT NULL
            AND NOT (projection_edge_id = ANY(refreshed_edges));
+        PERFORM set_config('app.scope_mode', COALESCE(caller_scope, ''), true);
     END IF;
     IF array_length(wakeup_ids, 1) > 0 THEN
         PERFORM set_config('ogmemory.node_write_events',
@@ -260,7 +264,9 @@ CREATE OR REPLACE FUNCTION remove_edge_projections_for_node_delete()
 RETURNS TRIGGER AS $$
 DECLARE
     job RECORD;
+    caller_scope TEXT := current_setting('app.scope_mode', true);
 BEGIN
+    PERFORM set_config('app.scope_mode', 'system_worker', true);
     FOR job IN SELECT edge_id FROM edge_projection_jobs
                 WHERE account_id = OLD.account_id
                   AND (source_uri = OLD.uri OR target_uri = OLD.uri)
@@ -272,6 +278,7 @@ BEGIN
     DELETE FROM relation_edges
      WHERE account_id = OLD.account_id
        AND (from_uri = OLD.uri OR to_uri = OLD.uri);
+    PERFORM set_config('app.scope_mode', COALESCE(caller_scope, ''), true);
     RETURN OLD;
 END;
 $$ LANGUAGE plpgsql;
@@ -327,19 +334,58 @@ CREATE INDEX IF NOT EXISTS idx_dream_recalls_time   ON dream_recalls (recalled_a
 -- ============================================================
 -- Row-Level Security: tenant isolation for Agent-facing tables
 -- ============================================================
--- outbox_events is INTENTIONALLY EXCLUDED — the outbox worker
--- needs cross-tenant scan access to claim and dispatch events.
+-- Queue claims use the dedicated worker identity and transaction mode.
 -- All RLS DDL runs inside the same transaction as CREATE TABLE
 -- so psycopg2 cur.execute() in non-autocommit mode works reliably.
 
 -- context_nodes
 ALTER TABLE context_nodes ENABLE ROW LEVEL SECURITY;
 ALTER TABLE context_nodes FORCE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS tenant_isolation ON context_nodes;
 DO $$ BEGIN
-    CREATE POLICY tenant_isolation ON context_nodes
-        USING (account_id = current_setting('app.account_id', true))
-        WITH CHECK (account_id = current_setting('app.account_id', true));
-EXCEPTION WHEN duplicate_object THEN NULL;
+    IF EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema = current_schema()
+               AND table_name = 'context_nodes' AND column_name = 'owner_space'
+               AND character_maximum_length < 191) THEN
+        ALTER TABLE context_nodes DROP CONSTRAINT IF EXISTS context_nodes_tenant_write_guard;
+        ALTER TABLE context_nodes ALTER COLUMN owner_space TYPE VARCHAR(191);
+    END IF;
+END $$;
+CREATE POLICY tenant_isolation ON context_nodes
+    USING (account_id = current_setting('app.account_id', true)
+    AND (
+        current_setting('app.scope_mode', true) IN ('tenant_admin', 'system_worker')
+        OR (owner_space <> '' AND owner_space = ANY(
+            COALESCE(NULLIF(current_setting('app.owner_spaces', true), ''), '{}')::text[]))
+    ))
+    WITH CHECK (account_id = current_setting('app.account_id', true)
+    AND (
+        current_setting('app.scope_mode', true) IN ('tenant_admin', 'system_worker')
+        OR (owner_space <> '' AND owner_space = ANY(
+            COALESCE(NULLIF(current_setting('app.owner_spaces', true), ''), '{}')::text[]))
+    ));
+
+-- Preserve pre-upgrade extraction states and immutable stage results.
+DO $$ DECLARE tenant VARCHAR(128); BEGIN
+    ALTER TABLE context_nodes NO FORCE ROW LEVEL SECURITY;
+    FOR tenant IN
+        SELECT DISTINCT account_id FROM context_nodes
+        WHERE category IN ('state', 'stage_result') AND owner_space LIKE 'session:%'
+    LOOP
+        PERFORM set_config('app.account_id', tenant, true);
+        PERFORM set_config('app.scope_mode', 'system_worker', true);
+        PERFORM set_config('app.owner_spaces', '{}', true);
+        UPDATE context_nodes
+        SET owner_space = 'user:' || (metadata->>'owner_user_id')
+        WHERE account_id = tenant
+          AND category IN ('state', 'stage_result')
+          AND owner_space = 'session:' || (metadata->>'session_id')
+          AND split_part(uri, '/', 3) = tenant
+          AND split_part(uri, '/', 4) = 'sessions'
+          AND split_part(uri, '/', 5) = metadata->>'session_id'
+          AND length(metadata->>'owner_user_id') BETWEEN 1 AND 128
+          AND length(metadata->>'owner_agent_id') > 0;
+    END LOOP;
+    ALTER TABLE context_nodes FORCE ROW LEVEL SECURITY;
 END $$;
 
 -- Content-free recovery directory. The owner backfills existing accounts once;
@@ -366,12 +412,22 @@ END $$;
 -- session_archives
 ALTER TABLE session_archives ENABLE ROW LEVEL SECURITY;
 ALTER TABLE session_archives FORCE ROW LEVEL SECURITY;
-DO $$ BEGIN
-    CREATE POLICY tenant_isolation ON session_archives
-        USING (account_id = current_setting('app.account_id', true))
-        WITH CHECK (account_id = current_setting('app.account_id', true));
-EXCEPTION WHEN duplicate_object THEN NULL;
-END $$;
+DROP POLICY IF EXISTS tenant_isolation ON session_archives;
+CREATE POLICY tenant_isolation ON session_archives
+    USING (account_id = current_setting('app.account_id', true)
+        AND (current_setting('app.scope_mode', true) IN ('tenant_admin', 'system_worker')
+            OR (owner_user_id <> '' AND owner_user_id = current_setting('app.user_id', true)
+                AND owner_agent_id = current_setting('app.agent_id', true))))
+    WITH CHECK (account_id = current_setting('app.account_id', true)
+        AND (current_setting('app.scope_mode', true) IN ('tenant_admin', 'system_worker')
+            OR (owner_user_id <> '' AND owner_user_id = current_setting('app.user_id', true)
+                AND owner_agent_id = current_setting('app.agent_id', true))));
+
+DROP POLICY IF EXISTS archive_evidence ON session_archives;
+CREATE POLICY archive_evidence ON session_archives FOR SELECT
+    USING (account_id = current_setting('app.account_id', true)
+        AND owner_user_id <> '' AND owner_user_id = current_setting('app.user_id', true)
+        AND current_setting('app.worker_mode', true) = 'archive_evidence');
 
 -- Complete logical tool outputs externalized from ordinary memory messages.
 CREATE TABLE IF NOT EXISTS tool_result_artifacts (
@@ -391,22 +447,40 @@ CREATE INDEX IF NOT EXISTS idx_tool_result_artifacts_list
        (account_id, session_id, owner_user_id, owner_agent_id, artifact_id DESC);
 ALTER TABLE tool_result_artifacts ENABLE ROW LEVEL SECURITY;
 ALTER TABLE tool_result_artifacts FORCE ROW LEVEL SECURITY;
-DO $$ BEGIN
+DROP POLICY IF EXISTS tenant_isolation ON tool_result_artifacts;
     CREATE POLICY tenant_isolation ON tool_result_artifacts
-        USING (account_id = current_setting('app.account_id', true))
-        WITH CHECK (account_id = current_setting('app.account_id', true));
-EXCEPTION WHEN duplicate_object THEN NULL;
-END $$;
+        USING (account_id = current_setting('app.account_id', true)
+        AND (
+            current_setting('app.scope_mode', true) IN ('tenant_admin', 'system_worker')
+            OR (owner_user_id <> '' AND owner_agent_id = current_setting('app.agent_id', true)
+                AND ('user:' || owner_user_id) = ANY(
+                COALESCE(NULLIF(current_setting('app.owner_spaces', true), ''), '{}')::text[]))
+        ))
+        WITH CHECK (account_id = current_setting('app.account_id', true)
+        AND (
+            current_setting('app.scope_mode', true) IN ('tenant_admin', 'system_worker')
+            OR (owner_user_id <> '' AND owner_agent_id = current_setting('app.agent_id', true)
+                AND ('user:' || owner_user_id) = ANY(
+                COALESCE(NULLIF(current_setting('app.owner_spaces', true), ''), '{}')::text[]))
+        ));
 
 -- dream_recalls
 ALTER TABLE dream_recalls ENABLE ROW LEVEL SECURITY;
 ALTER TABLE dream_recalls FORCE ROW LEVEL SECURITY;
-DO $$ BEGIN
+DROP POLICY IF EXISTS dream_recalls_tenant ON dream_recalls;
     CREATE POLICY dream_recalls_tenant ON dream_recalls
-        USING (account_id = current_setting('app.account_id', true))
-        WITH CHECK (account_id = current_setting('app.account_id', true));
-EXCEPTION WHEN duplicate_object THEN NULL;
-END $$;
+        USING (account_id = current_setting('app.account_id', true)
+        AND (
+            current_setting('app.scope_mode', true) IN ('tenant_admin', 'system_worker')
+            OR (owner_space <> '' AND owner_space = ANY(
+                COALESCE(NULLIF(current_setting('app.owner_spaces', true), ''), '{}')::text[]))
+        ))
+        WITH CHECK (account_id = current_setting('app.account_id', true)
+        AND (
+            current_setting('app.scope_mode', true) IN ('tenant_admin', 'system_worker')
+            OR (owner_space <> '' AND owner_space = ANY(
+                COALESCE(NULLIF(current_setting('app.owner_spaces', true), ''), '{}')::text[]))
+        ));
 
 -- ============================================================
 -- Control-plane tables (auth, API keys, roles, audit logs)
@@ -517,12 +591,20 @@ CREATE INDEX IF NOT EXISTS idx_trace_events_agent_time
 
 ALTER TABLE trace_events ENABLE ROW LEVEL SECURITY;
 ALTER TABLE trace_events FORCE ROW LEVEL SECURITY;
-DO $$ BEGIN
+DROP POLICY IF EXISTS tenant_isolation ON trace_events;
     CREATE POLICY tenant_isolation ON trace_events
-        USING (account_id = current_setting('app.account_id', true))
-        WITH CHECK (account_id = current_setting('app.account_id', true));
-EXCEPTION WHEN duplicate_object THEN NULL;
-END $$;
+        USING (account_id = current_setting('app.account_id', true)
+        AND (
+            current_setting('app.scope_mode', true) IN ('tenant_admin', 'system_worker')
+            OR (owner_space <> '' AND owner_space = ANY(
+                COALESCE(NULLIF(current_setting('app.owner_spaces', true), ''), '{}')::text[]))
+        ))
+        WITH CHECK (account_id = current_setting('app.account_id', true)
+        AND (
+            current_setting('app.scope_mode', true) IN ('tenant_admin', 'system_worker')
+            OR (owner_space <> '' AND owner_space = ANY(
+                COALESCE(NULLIF(current_setting('app.owner_spaces', true), ''), '{}')::text[]))
+        ));
 
 CREATE TABLE IF NOT EXISTS trace_sessions (
     turn_id                VARCHAR(64)  NOT NULL,
@@ -642,6 +724,7 @@ CREATE TABLE IF NOT EXISTS skill_work_accounts (
 -- DO statement is atomic: an error restores the original FORCE setting.
 DO $$ BEGIN
     ALTER TABLE skill_candidates NO FORCE ROW LEVEL SECURITY;
+    ALTER TABLE skill_candidates DROP CONSTRAINT IF EXISTS skill_candidates_tenant_write_guard;
     UPDATE skill_candidates
     SET state = 'pending', error = NULL, next_attempt_at = NOW(), updated_at = NOW()
     WHERE state = 'skipped'
@@ -651,21 +734,46 @@ END $$;
 
 ALTER TABLE trace_sessions ENABLE ROW LEVEL SECURITY;
 ALTER TABLE trace_sessions FORCE ROW LEVEL SECURITY;
-DO $$ BEGIN
+DROP POLICY IF EXISTS tenant_isolation ON trace_sessions;
     CREATE POLICY tenant_isolation ON trace_sessions
-        USING (account_id = current_setting('app.account_id', true))
-        WITH CHECK (account_id = current_setting('app.account_id', true));
-EXCEPTION WHEN duplicate_object THEN NULL;
-END $$;
+        USING (account_id = current_setting('app.account_id', true)
+        AND (
+            current_setting('app.scope_mode', true) IN ('tenant_admin', 'system_worker')
+            OR (owner_space <> '' AND owner_space = ANY(
+                COALESCE(NULLIF(current_setting('app.owner_spaces', true), ''), '{}')::text[]))
+        ))
+        WITH CHECK (account_id = current_setting('app.account_id', true)
+        AND (
+            current_setting('app.scope_mode', true) IN ('tenant_admin', 'system_worker')
+            OR (owner_space <> '' AND owner_space = ANY(
+                COALESCE(NULLIF(current_setting('app.owner_spaces', true), ''), '{}')::text[]))
+        ));
 
 ALTER TABLE trace_session_events ENABLE ROW LEVEL SECURITY;
 ALTER TABLE trace_session_events FORCE ROW LEVEL SECURITY;
-DO $$ BEGIN
-    CREATE POLICY tenant_isolation ON trace_session_events
-        USING (account_id = current_setting('app.account_id', true))
-        WITH CHECK (account_id = current_setting('app.account_id', true));
-EXCEPTION WHEN duplicate_object THEN NULL;
-END $$;
+DROP POLICY IF EXISTS tenant_isolation ON trace_session_events;
+CREATE POLICY tenant_isolation ON trace_session_events
+    USING (account_id = current_setting('app.account_id', true)
+        AND EXISTS (SELECT 1 FROM trace_sessions parent
+                    WHERE parent.account_id = trace_session_events.account_id
+                      AND parent.uri = trace_session_events.evidence_uri))
+    WITH CHECK (account_id = current_setting('app.account_id', true)
+        AND EXISTS (SELECT 1 FROM trace_sessions parent
+                    WHERE parent.account_id = trace_session_events.account_id
+                      AND parent.uri = trace_session_events.evidence_uri));
+
+CREATE OR REPLACE FUNCTION require_visible_trace_parent() RETURNS trigger AS $$
+BEGIN
+    IF NOT EXISTS (SELECT 1 FROM trace_sessions parent
+                   WHERE parent.account_id = NEW.account_id AND parent.uri = NEW.evidence_uri) THEN
+        RAISE EXCEPTION 'Trace event requires a visible parent trace' USING ERRCODE = '23514';
+    END IF;
+    RETURN NEW;
+END $$ LANGUAGE plpgsql;
+
+DROP TRIGGER IF EXISTS require_visible_trace_parent ON trace_session_events;
+CREATE TRIGGER require_visible_trace_parent BEFORE INSERT OR UPDATE ON trace_session_events
+    FOR EACH ROW EXECUTE PROCEDURE require_visible_trace_parent();
 
 ALTER TABLE skill_candidates ENABLE ROW LEVEL SECURITY;
 ALTER TABLE skill_candidates FORCE ROW LEVEL SECURITY;
@@ -924,3 +1032,58 @@ DO $$ BEGIN
         WITH CHECK (account_id = current_setting('app.account_id', true));
 EXCEPTION WHEN duplicate_object THEN NULL;
 END $$;
+
+DO $$ BEGIN
+    CREATE TABLE code_workspace_sync_accounts (account_id VARCHAR(128) PRIMARY KEY);
+    ALTER TABLE code_workspace_sync_roots NO FORCE ROW LEVEL SECURITY;
+    INSERT INTO code_workspace_sync_accounts SELECT DISTINCT account_id FROM code_workspace_sync_roots;
+    ALTER TABLE code_workspace_sync_roots FORCE ROW LEVEL SECURITY;
+EXCEPTION WHEN duplicate_table THEN NULL;
+END $$;
+
+CREATE OR REPLACE FUNCTION remember_workspace_sync_account() RETURNS trigger AS $$
+BEGIN
+    INSERT INTO code_workspace_sync_accounts VALUES (NEW.account_id);
+    RETURN NEW;
+EXCEPTION WHEN unique_violation THEN RETURN NEW;
+END $$ LANGUAGE plpgsql;
+
+DROP TRIGGER IF EXISTS remember_workspace_sync_account ON code_workspace_sync_roots;
+CREATE TRIGGER remember_workspace_sync_account AFTER INSERT ON code_workspace_sync_roots
+    FOR EACH ROW EXECUTE PROCEDURE remember_workspace_sync_account();
+
+ALTER TABLE outbox_events ENABLE ROW LEVEL SECURITY;
+ALTER TABLE outbox_events FORCE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS tenant_isolation ON outbox_events;
+CREATE POLICY tenant_isolation ON outbox_events
+    USING (account_id = current_setting('app.account_id', true)
+        OR (current_user = 'ogmem_worker' AND current_setting('app.worker_mode', true) = 'outbox_claim'))
+    WITH CHECK (account_id = current_setting('app.account_id', true)
+        OR (current_user = 'ogmem_worker' AND current_setting('app.worker_mode', true) = 'outbox_claim'));
+
+DO $$ BEGIN
+    CREATE TABLE outbox_known_accounts (account_id VARCHAR(128) PRIMARY KEY);
+    ALTER TABLE outbox_events NO FORCE ROW LEVEL SECURITY;
+    INSERT INTO outbox_known_accounts SELECT DISTINCT account_id FROM outbox_events;
+    ALTER TABLE outbox_events FORCE ROW LEVEL SECURITY;
+EXCEPTION WHEN duplicate_table THEN NULL;
+END $$;
+
+CREATE OR REPLACE FUNCTION remember_outbox_account() RETURNS trigger AS $$
+BEGIN
+    INSERT INTO outbox_known_accounts SELECT NEW.account_id
+    WHERE NOT EXISTS (SELECT 1 FROM outbox_known_accounts WHERE account_id = NEW.account_id);
+    RETURN NEW;
+EXCEPTION WHEN unique_violation THEN RETURN NEW;
+END $$ LANGUAGE plpgsql;
+
+DROP TRIGGER IF EXISTS remember_outbox_account ON outbox_events;
+CREATE TRIGGER remember_outbox_account AFTER INSERT ON outbox_events
+    FOR EACH ROW EXECUTE PROCEDURE remember_outbox_account();
+
+ALTER TABLE code_workspace_sync_roots ENABLE ROW LEVEL SECURITY;
+ALTER TABLE code_workspace_sync_roots FORCE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS tenant_isolation ON code_workspace_sync_roots;
+CREATE POLICY tenant_isolation ON code_workspace_sync_roots
+    USING (account_id = current_setting('app.account_id', true))
+    WITH CHECK (account_id = current_setting('app.account_id', true));

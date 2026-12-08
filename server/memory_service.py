@@ -2398,6 +2398,13 @@ class MemoryService:
                 accounts.extend(enumerate_accounts(fs))
         return accounts
 
+    def _outbox_poll_accounts(self, store):
+        accounts = self._extraction_recovery_account_ids()
+        pending_accounts = getattr(type(store), "pending_account_ids", None)
+        if pending_accounts is not None:
+            accounts.extend(pending_accounts(store))
+        return list(dict.fromkeys(accounts))
+
     @staticmethod
     def _supports_batch_claim(outbox_store) -> bool:
         """Safely detect SQL outbox implementations with batch-claim support."""
@@ -3304,6 +3311,9 @@ class MemoryService:
         if archive_uri:
             return None
         if ctx.agent_id == "outbox-worker":
+            read_evidence = getattr(type(store), "read_user_archive_evidence", None)
+            if read_evidence is not None:
+                return read_evidence(store, archive_id, ctx)
             ctx = replace(ctx, agent_id="")
         return store.read_archive_by_id(archive_id, ctx)
 
@@ -3399,7 +3409,7 @@ class MemoryService:
                         self._outbox_wakeup.clear()
                         refresh_accounts = False
                         try:
-                            account_ids = list(dict.fromkeys(self._extraction_recovery_account_ids()))
+                            account_ids = self._outbox_poll_accounts(outbox_store)
                         except Exception as exc:
                             logger.warning("Failed to list accounts for outbox scan: %s", exc)
                     try:
@@ -6402,6 +6412,7 @@ class MemoryService:
         import json
 
         from core.errors import NodeNotFoundError
+        from session.session_state import state_owner_spaces
 
         session_id = str(params.get("sessionId") or params.get("session_id") or "").strip()
         request_id = str(params.get("clientRequestId") or params.get("client_request_id") or "").strip()
@@ -6421,7 +6432,7 @@ class MemoryService:
                 node = fs.read_node(uri, ctx)
             except (NodeNotFoundError, FileNotFoundError):
                 continue
-            if (node.category != "state" or node.owner_space != f"session:{session_id}"
+            if (node.category != "state" or node.owner_space not in state_owner_spaces(ctx.user_id, session_id)
                     or node.metadata.get("owner_user_id") != ctx.user_id
                     or node.metadata.get("owner_agent_id") != ctx.agent_id):
                 raise AccessDeniedError(uri, ctx.account_id, "request receipt owner differs")

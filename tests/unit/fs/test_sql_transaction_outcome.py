@@ -136,7 +136,8 @@ def _insert_trace(store, invalid):
 def _upsert_vector(store, invalid):
     store._table_name = 'vectors'
     vector = ['invalid'] if invalid else [0.1]
-    store.upsert([IndexRecord('example', _TEST_URI, 0, 'text', {}, {'_embedding': vector})])
+    store.upsert([IndexRecord('example', _TEST_URI, 0, 'text',
+                              {'account_id': 'acme', 'owner_space': 'user:alice'}, {'_embedding': vector})])
 
 
 @pytest.mark.parametrize(

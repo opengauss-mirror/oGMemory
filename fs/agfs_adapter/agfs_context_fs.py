@@ -2786,7 +2786,7 @@ class AGFSContextFS:
         """Bind reusable session files to their canonical identity and contents."""
         match = _SESSION_STATE_PATTERN.fullmatch(node.uri)
         if (match is None or node.context_type != "RESOURCE" or node.category != "state"
-                or node.owner_space != "session:" + match["session_id"]
+                or node.owner_space != "user:" + str(node.metadata.get("owner_user_id", ""))
                 or node.metadata.get("session_id") != match["session_id"]
                 or any(not isinstance(node.metadata.get(key), str)
                        for key in ("owner_user_id", "owner_agent_id"))):

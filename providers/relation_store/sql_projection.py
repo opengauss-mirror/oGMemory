@@ -48,11 +48,8 @@ class SQLEdgeProjectionStore(PoolAdapterMixin):
         self._claimed_accounts: dict[str, str] = {}
         self._claimed_tokens: dict[str, str] = {}
         self._component_cache = component_cache
-        conn = self._get_connection()
-        try:
+        with self._schema_connection() as conn:
             ensure_schema(conn, self.sql_dialect)
-        finally:
-            self._return_connection(conn)
 
     def _lock_endpoints(self, cur, account_id, edge_ids):
         """Global write order: canonical nodes, then jobs, then relation rows."""

@@ -9,6 +9,7 @@ from collections import OrderedDict
 from core.models import RequestContext
 from core.write_contract import OUTCOMES_KEY, needs_projection_refresh
 from service.extraction_checkpoint import AGENT_TURN_PROJECTION_BARRIER
+from session.session_state import state_owner_spaces
 
 DISCOVERY_KEY = "memory_extraction_recovery_discovery"
 AGENT_TURN_PENDING = "memory_agent_turn_pending"
@@ -115,10 +116,10 @@ class ExtractionRecoveryDiscovery:
         match = _STATE_URI.fullmatch(uri)
         metadata = row["metadata"]
         if (match is None or match[1] != account_id
-                or row["owner_space"] != "session:" + match[2]
                 or metadata.get("session_id") != match[2]
                 or not all(isinstance(metadata.get(key), str)
-                           for key in ("owner_user_id", "owner_agent_id"))):
+                           for key in ("owner_user_id", "owner_agent_id"))
+                or row["owner_space"] not in state_owner_spaces(metadata["owner_user_id"], match[2])):
             return None
         owner = {"account_id": account_id, "user_id": metadata["owner_user_id"],
                  "agent_id": metadata["owner_agent_id"], "session_id": match[2]}

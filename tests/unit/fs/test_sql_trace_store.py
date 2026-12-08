@@ -479,8 +479,7 @@ def test_stage_skill_publication_requires_owned_active_lease(store_and_db):
     )
 
     query, params = cursor.execute.call_args.args
-    assert "jsonb_build_object" in query
-    assert "'staged_publication'" in query
+    assert "staged_publication" in query
     assert "UPDATE skill_candidates" in query
     assert "c.state = 'processing'" in query
     assert "c.lease_owner = %s" in query

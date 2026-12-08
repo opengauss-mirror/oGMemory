@@ -33,6 +33,7 @@ def mock_sql_outbox_store():
         store._pool = []
         store._get_connection = lambda: mock_conn
         store._return_connection = lambda c: None
+        store._bind_queue = MagicMock()
 
         yield store, mock_pg, mock_conn, mock_cursor
 
@@ -100,8 +101,8 @@ def test_shared_projection_completion_publishes_matching_revision(mock_sql_outbo
     assert "metadata->>'shared_projection_event_id'" in ready_sql
     assert "'{shared_projection_ready}', 'true'::jsonb, true" in ready_sql
     assert "'{indexed_content_rev}', %s::jsonb, true" in ready_sql
-    assert ready_params == (3, event.uri, event.event_id, 3)
-    assert cursor.execute.call_args_list[1].args[1] == ("acme",)
+    assert ready_params == (3, "acme", event.uri, event.event_id, 3)
+    store._bind_queue.assert_called_once_with(conn, uri=event.uri)
     conn.commit.assert_called_once()
 
 
@@ -315,7 +316,7 @@ def test_processing_lock_uses_dedicated_session_advisory_lock(
     mock_pg.connect.return_value = lock_conn
 
     with store.processing_lock("ctx://acme/users/alice/memories/profile"):
-        assert lock_cursor.execute.call_count == 1
+        assert lock_cursor.execute.call_count == 2
 
     assert lock_conn is not pooled_conn
     mock_pg.connect.assert_called_once_with(
@@ -323,9 +324,9 @@ def test_processing_lock_uses_dedicated_session_advisory_lock(
         connect_timeout=5,
     )
     lock_conn.set_session.assert_called_once_with(autocommit=True)
-    assert lock_cursor.execute.call_count == 2
-    lock_sql, lock_params = lock_cursor.execute.call_args_list[0].args
-    unlock_sql, unlock_params = lock_cursor.execute.call_args_list[1].args
+    assert lock_cursor.execute.call_count == 3
+    lock_sql, lock_params = lock_cursor.execute.call_args_list[1].args
+    unlock_sql, unlock_params = lock_cursor.execute.call_args_list[2].args
     assert lock_sql == "SELECT pg_try_advisory_lock(%s)"
     assert unlock_sql == "SELECT pg_advisory_unlock(%s)"
     assert lock_params == unlock_params
@@ -355,7 +356,7 @@ def test_processing_lock_times_out_without_unlocking_unowned_lock(
             ):
                 raise AssertionError("lock body must not run")
 
-    assert lock_cursor.execute.call_count == 1
+    assert lock_cursor.execute.call_count == 2
     assert lock_cursor.execute.call_args.args[0] == (
         "SELECT pg_try_advisory_lock(%s)"
     )

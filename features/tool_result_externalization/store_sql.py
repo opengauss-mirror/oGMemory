@@ -53,22 +53,13 @@ class SQLToolResultArtifactStore(PoolAdapterMixin, ToolResultArtifactStore):
         self._init_pool(pool, connection_string, pool_size, dialect)
         from fs.sql_adapter.schema import ensure_schema
 
-        conn = self._get_connection()
-        try:
+        with self._schema_connection() as conn:
             ensure_schema(conn, self.sql_dialect)
-        finally:
-            self._return_connection(conn)
 
     def _create_connection(self):
         if self.sql_driver.name == "psycopg2":
             return psycopg2.connect(self._connection_string)
         return self.sql_driver.connect(self._connection_string)
-
-    def _bind_tenant(self, conn, account_id: str) -> None:
-        if self.sql_dialect.capabilities.supports_rls:
-            self.bind_tenant(conn, account_id)
-        else:
-            self.bind_tenant(conn, account_id, dialect=self.sql_dialect)
 
     def _json(self, value):
         if self.sql_driver.name == "psycopg2" and Json is not None:
@@ -100,7 +91,7 @@ class SQLToolResultArtifactStore(PoolAdapterMixin, ToolResultArtifactStore):
             raise ValueError("artifact output does not match metadata")
         conn = self._get_connection()
         try:
-            self._bind_tenant(conn, ctx.account_id)
+            self.bind_context(conn, ctx)
             with conn.cursor() as cur:
                 params = (
                     ctx.account_id,
@@ -161,7 +152,7 @@ class SQLToolResultArtifactStore(PoolAdapterMixin, ToolResultArtifactStore):
         require_session_owner(session_id, ctx)
         conn = self._get_connection()
         try:
-            self._bind_tenant(conn, ctx.account_id)
+            self.bind_context(conn, ctx)
             with conn.cursor() as cur:
                 cur.execute(
                     """
@@ -200,7 +191,7 @@ class SQLToolResultArtifactStore(PoolAdapterMixin, ToolResultArtifactStore):
         require_session_owner(session_id, ctx)
         conn = self._get_connection()
         try:
-            self._bind_tenant(conn, ctx.account_id)
+            self.bind_context(conn, ctx)
             with conn.cursor() as cur:
                 cur.execute(
                     """
@@ -232,7 +223,7 @@ class SQLToolResultArtifactStore(PoolAdapterMixin, ToolResultArtifactStore):
         slice_expr, length_expr = self.sql_dialect.utf8_byte_slice("output_text")
         conn = self._get_connection()
         try:
-            self._bind_tenant(conn, ctx.account_id)
+            self.bind_context(conn, ctx)
             with conn.cursor() as cur:
                 cur.execute(
                     f"""
@@ -293,7 +284,7 @@ class SQLToolResultArtifactStore(PoolAdapterMixin, ToolResultArtifactStore):
             raise ValueError("invalid cursor")
         conn = self._get_connection()
         try:
-            self._bind_tenant(conn, ctx.account_id)
+            self.bind_context(conn, ctx)
             with conn.cursor() as cur:
                 if cursor is not None:
                     cur.execute(
@@ -348,7 +339,7 @@ class SQLToolResultArtifactStore(PoolAdapterMixin, ToolResultArtifactStore):
         require_session_owner(session_id, ctx)
         conn = self._get_connection()
         try:
-            self._bind_tenant(conn, ctx.account_id)
+            self.bind_context(conn, ctx)
             with conn.cursor() as cur:
                 cur.execute(
                     """

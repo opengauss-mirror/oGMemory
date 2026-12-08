@@ -721,7 +721,7 @@ def _sql_write_store(monkeypatch, insert_row, existing_row=None):
     store = object.__new__(SQLToolResultArtifactStore)
     store._get_connection = lambda: connection
     store._return_connection = lambda _conn: None
-    store.bind_tenant = lambda _conn, _account_id: None
+    store.bind_context = lambda *_args, **_kwargs: None
     monkeypatch.setattr(store_sql_module, "Json", lambda value: value)
     return store, connection
 

@@ -36,8 +36,7 @@ class SQLModelUsageStore:
                 raise ImportError("psycopg2 is required for SQLModelUsageStore")
         else:
             driver.require_available("SQLModelUsageStore")
-        conn = pool.get_connection()
-        try:
+        with pool.schema_connection() as conn:
             with conn.cursor() as cur:
                 if dialect.table_exists(cur, "model_usage_events"):
                     conn.rollback()
@@ -83,8 +82,6 @@ class SQLModelUsageStore:
                     cur.execute("""CREATE INDEX IF NOT EXISTS model_usage_scope_time
                         ON model_usage_events(account_id, owner_space, occurred_at)""")
             conn.commit()
-        finally:
-            self._release(conn)
 
     def _dialect(self):
         dialect = getattr(self.pool, "sql_dialect", None)

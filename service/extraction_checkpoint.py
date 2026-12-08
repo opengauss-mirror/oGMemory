@@ -321,7 +321,7 @@ class ExtractionBatchJournal:
         saved = {"version": 1, "owner": recovery_owner(self.ctx), "archive_id": self._archive_id,
                  "stage": name, "input_sha256": input_digest, "result": result}
         node = ContextNode(uri=uri, context_type="RESOURCE", category="stage_result", level=0,
-                           owner_space=f"session:{self.ctx.session_id}", abstract="Prepared model stage",
+                           owner_space=f"user:{self.ctx.user_id}", abstract="Prepared model stage",
                            overview="Prepared model stage", content=json.dumps(saved, ensure_ascii=False,
                                                                               separators=(",", ":")),
                            metadata={"session_id": self.ctx.session_id, "owner_user_id": self.ctx.user_id,

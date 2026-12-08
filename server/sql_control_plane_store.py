@@ -12,10 +12,11 @@ import copy
 import logging
 import threading
 from collections.abc import Callable, Mapping
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
 from typing import Any
 
+from core.tenant_scope import current_tenant_scope
 from fs.sql_adapter.pool import PoolAdapterMixin
 from server.control_plane_store import CODE_WORKSPACE_SYNC_BINDINGS_ROOT_ID
 from server.space_locks import lock_space_account
@@ -65,12 +66,15 @@ class SQLControlPlaneStore(PoolAdapterMixin):
                 conn.close()
 
     @contextmanager
-    def _workspace_sync_connection(self, *, write=False):
+    def _workspace_sync_connection(self, account_id=None, *, write=False):
         active = _registration_connection.get()
-        if active is not None and active[0] is self:
-            yield active[1]
-            return
-        with self._connection_transaction(write=write) as conn:
+        transaction = (
+            nullcontext(active[1]) if active is not None and active[0] is self
+            else self._connection_transaction(write=write)
+        )
+        with transaction as conn:
+            if account_id is not None:
+                self.bind_tenant(conn, account_id)
             yield conn
 
     def __init__(
@@ -103,15 +107,9 @@ class SQLControlPlaneStore(PoolAdapterMixin):
     def _ensure_table(self, *, control_plane_only: bool = False) -> None:
         from fs.sql_adapter.schema import ensure_control_plane_schema, ensure_schema
 
-        conn = self._get_connection()
-        try:
-            initializer = ensure_control_plane_schema if control_plane_only else ensure_schema
-            initializer(conn, self.sql_dialect)
-        except Exception:
-            conn.rollback()
-            raise
-        finally:
-            self._return_connection(conn)
+        initialize = ensure_control_plane_schema if control_plane_only else ensure_schema
+        with self._schema_connection() as conn:
+            initialize(conn, self.sql_dialect)
 
     # ------------------------------------------------------------------
     # Path helpers — return sentinel strings
@@ -139,7 +137,7 @@ class SQLControlPlaneStore(PoolAdapterMixin):
         """Read the protected durable state for one registered workspace."""
 
         self._validate_workspace_sync_identity(account_id, root_id)
-        with self._workspace_sync_connection() as conn:
+        with self._workspace_sync_connection(account_id) as conn:
             with conn.cursor() as cur:
                 cur.execute(
                     "SELECT state, lease_owner, lease_expires_at "
@@ -148,12 +146,7 @@ class SQLControlPlaneStore(PoolAdapterMixin):
                     (account_id, root_id),
                 )
                 row = cur.fetchone()
-            if row is None:
-                return None
-            state = dict(row[0]) if isinstance(row[0], Mapping) else {}
-            state["lease_owner"] = row[1]
-            state["lease_expires_at"] = row[2].timestamp() if row[2] is not None else None
-            return state
+            return self._workspace_state(*row) if row is not None else None
 
     def write_code_workspace_sync_state(
         self,
@@ -172,52 +165,49 @@ class SQLControlPlaneStore(PoolAdapterMixin):
         """List one account's durable workspace states for reconciliation."""
 
         self._validate_workspace_sync_identity(account_id, "registry")
-        with self._workspace_sync_connection() as conn:
-            with conn.cursor() as cur:
-                cur.execute(
-                    "SELECT root_id, state, lease_owner, lease_expires_at "
-                    "FROM code_workspace_sync_roots "
-                    "WHERE account_id = %s AND root_id <> %s ORDER BY root_id",
-                    (account_id, CODE_WORKSPACE_SYNC_BINDINGS_ROOT_ID),
-                )
-                rows = cur.fetchall()
-            result: list[tuple[str, dict[str, Any]]] = []
-            for root_id, raw_state, lease_owner, lease_expires_at in rows:
-                state = dict(raw_state) if isinstance(raw_state, Mapping) else {}
-                state["lease_owner"] = lease_owner
-                state["lease_expires_at"] = (
-                    lease_expires_at.timestamp() if lease_expires_at is not None else None
-                )
-                result.append((root_id, state))
-            return result
+        with self._workspace_sync_connection(account_id) as conn, conn.cursor() as cur:
+            return self._list_workspace_states(cur, account_id)
+
+    @staticmethod
+    def _list_workspace_states(cur, account_id):
+        cur.execute(
+            "SELECT root_id, state, lease_owner, lease_expires_at "
+            "FROM code_workspace_sync_roots "
+            "WHERE account_id = %s AND root_id <> %s ORDER BY root_id",
+            (account_id, CODE_WORKSPACE_SYNC_BINDINGS_ROOT_ID),
+        )
+        return [
+            (root_id, SQLControlPlaneStore._workspace_state(raw, owner, expires))
+            for root_id, raw, owner, expires in cur.fetchall()
+        ]
+
+    @staticmethod
+    def _workspace_state(raw, owner, expires):
+        state = dict(raw) if isinstance(raw, Mapping) else {}
+        state["lease_owner"] = owner
+        state["lease_expires_at"] = expires.timestamp() if expires is not None else None
+        return state
 
     def list_code_workspace_sync_registrations(
         self,
     ) -> list[tuple[str, str, dict[str, Any]]]:
-        """List durable workspace registrations for server-owned recovery."""
-
-        with self._workspace_sync_connection() as conn:
-            with conn.cursor() as cur:
-                cur.execute(
-                    "SELECT account_id, root_id, state, lease_owner, lease_expires_at "
-                    "FROM code_workspace_sync_roots "
-                    "WHERE root_id <> %s ORDER BY account_id, root_id",
-                    (CODE_WORKSPACE_SYNC_BINDINGS_ROOT_ID,),
-                )
-                rows = cur.fetchall()
-            result: list[tuple[str, str, dict[str, Any]]] = []
-            for account_id, root_id, raw_state, lease_owner, lease_expires_at in rows:
-                try:
-                    self._validate_workspace_sync_identity(account_id, root_id)
-                except ValueError:
-                    continue
-                state = dict(raw_state) if isinstance(raw_state, Mapping) else {}
-                state["lease_owner"] = lease_owner
-                state["lease_expires_at"] = (
-                    lease_expires_at.timestamp() if lease_expires_at is not None else None
-                )
-                result.append((account_id, root_id, state))
-            return result
+        """Scan registered accounts for recovery and directory conflict checks."""
+        result = []
+        with self._workspace_sync_connection() as conn, conn.cursor() as cur:
+            cur.execute("SELECT account_id FROM code_workspace_sync_accounts ORDER BY account_id")
+            accounts = cur.fetchall()
+            for (account_id,) in accounts:
+                self.sql_dialect.bind_tenant(conn, account_id)
+                for root_id, state in self._list_workspace_states(cur, account_id):
+                    try:
+                        self._validate_workspace_sync_identity(account_id, root_id)
+                    except ValueError:
+                        continue
+                    result.append((account_id, root_id, state))
+            if accounts:
+                scope = current_tenant_scope()
+                self.sql_dialect.bind_tenant(conn, scope.account_id if scope else "")
+        return result
 
     def mutate_code_workspace_sync_state(
         self,
@@ -230,7 +220,7 @@ class SQLControlPlaneStore(PoolAdapterMixin):
         self._validate_workspace_sync_identity(account_id, root_id)
         if not callable(mutator):
             raise ValueError("workspace sync mutator must be callable")
-        with self._workspace_sync_connection(write=True) as conn:
+        with self._workspace_sync_connection(account_id, write=True) as conn:
             with conn.cursor() as cur:
                 self.sql_dialect.ensure_workspace_root(cur, account_id, root_id)
                 cur.execute(
@@ -242,9 +232,7 @@ class SQLControlPlaneStore(PoolAdapterMixin):
                 row = cur.fetchone()
                 if row is None:
                     raise RuntimeError("workspace sync state row was not created")
-                current = dict(row[0]) if isinstance(row[0], Mapping) else {}
-                current["lease_owner"] = row[1]
-                current["lease_expires_at"] = row[2].timestamp() if row[2] is not None else None
+                current = self._workspace_state(*row)
                 updated = mutator(copy.deepcopy(current))
                 if not isinstance(updated, Mapping):
                     raise ValueError("workspace sync mutator must return a mapping")

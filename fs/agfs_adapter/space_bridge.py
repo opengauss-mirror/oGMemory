@@ -22,6 +22,7 @@ from fs.agfs_adapter.agfs_context_fs import AGFSContextFS
 from fs.agfs_adapter.client import ensure_agfs_directory, is_agfs_path_missing
 from fs.sql_adapter.pool import SharedConnectionPool
 from fs.sql_adapter.sql_context_fs import SQLContextFS, _resource_mutation_lock_key
+from fs.sql_adapter.tenant_fence import account_fence_scope
 
 logger = logging.getLogger(__name__)
 
@@ -147,7 +148,9 @@ class AGFSSpaceBridge(SQLContextFS):
         if cur is not None:
             account = urlsplit(uri).netloc
             self._acquire_resource_mutation_lock(cur, account, uri)
-            register_stage = partial(self._record_stage, account, uri)
+            def register_stage(stage_id, digest):
+                with account_fence_scope(cur.connection, account):
+                    self._record_stage(account, uri, stage_id, digest)
         client, prefix = self._agfs._client, self._agfs._mount_prefix
         mkdir = partial(ensure_agfs_directory, client, existing_root=prefix)
         pointer, stage_id = stage_shared_body(
@@ -164,6 +167,7 @@ class AGFSSpaceBridge(SQLContextFS):
         conn = self._stage_pool.get_connection()
         try:
             with conn, conn.cursor() as cur:
+                self.bind_tenant(conn, account)
                 cur.execute("""INSERT INTO outbox_events(event_id,event_type,uri,account_id,payload,status)
                     SELECT %s,'RECLAIM_AGFS_STAGE',%s,%s,%s,'GC_PENDING'
                     WHERE NOT EXISTS (SELECT 1 FROM outbox_events WHERE event_id=%s)""",

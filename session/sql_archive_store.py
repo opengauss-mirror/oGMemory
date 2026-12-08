@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import logging
 import uuid
+from dataclasses import replace
 from datetime import UTC, datetime
 
 from core.models import RequestContext, Role
@@ -96,11 +97,10 @@ class SQLSessionArchiveStore(PoolAdapterMixin):
             return psycopg2.connect(self._connection_string)
         return self.sql_driver.connect(self._connection_string)
 
-    def _bind_tenant(self, conn, account_id: str) -> None:
-        if self.sql_dialect.capabilities.supports_rls:
-            self.bind_tenant(conn, account_id)
-        else:
-            self.bind_tenant(conn, account_id, dialect=self.sql_dialect)
+    def _archive_owner_filter(self, ctx):
+        if self.sql_dialect.capabilities.supports_rls or ctx.role in (Role.ADMIN, Role.ROOT):
+            return "", ()
+        return " AND owner_user_id = %s AND owner_agent_id = %s", (ctx.user_id, ctx.agent_id)
 
     def _json(self, value):
         if self.sql_driver.name == "psycopg2" and Json is not None:
@@ -117,18 +117,12 @@ class SQLSessionArchiveStore(PoolAdapterMixin):
     def _ensure_table(self) -> None:
         from fs.sql_adapter.schema import ensure_schema
 
-        conn = self._get_connection()
-        try:
-            ensure_schema(conn, self.sql_dialect)
-        except Exception as exc:
-            conn.rollback()
-            raise RuntimeError(f"Failed to ensure schema: {exc}") from exc
-        finally:
-            self._return_connection(conn)
-
-    # ------------------------------------------------------------------
-    # Public API (same signatures as SessionArchiveStore)
-    # ------------------------------------------------------------------
+        with self._schema_connection() as conn:
+            try:
+                ensure_schema(conn, self.sql_dialect)
+            except Exception as exc:
+                conn.rollback()
+                raise RuntimeError(f"Failed to ensure schema: {exc}") from exc
 
     def write_archive(
         self,
@@ -161,7 +155,7 @@ class SQLSessionArchiveStore(PoolAdapterMixin):
         )
 
         try:
-            self._persist_archive(ctx.account_id, (
+            self._persist_archive(ctx, (
                 archive_id, session_id, ctx.account_id, abstract or '', overview or '',
                 self._json(messages), self._json(archive_metadata), now, ctx.user_id, ctx.agent_id,
             ))
@@ -183,11 +177,11 @@ class SQLSessionArchiveStore(PoolAdapterMixin):
                 error=str(exc),
             )
 
-    def _persist_archive(self, account_id, params):
+    def _persist_archive(self, ctx, params):
         # Let admission observe the transaction outcome before returning the
         # public ArchiveWriteResult to callers of write_archive.
         with self._connection_transaction() as conn, conn.cursor() as cur:
-            self._bind_tenant(conn, account_id)
+            self.bind_context(conn, ctx)
             self.sql_dialect.insert_session_archive(cur, params)
 
     def list_archives(self, session_id: str, ctx: RequestContext) -> list[ArchiveEntry]:
@@ -196,22 +190,23 @@ class SQLSessionArchiveStore(PoolAdapterMixin):
         d = self.sql_dialect
         archive_status_expr = d.json_extract_text("metadata", "archive_status")
         status_expr = d.json_extract_text("metadata", "status")
+        owner_filter, owner_params = self._archive_owner_filter(ctx)
         conn = self._get_connection()
         try:
-            self._bind_tenant(conn, ctx.account_id)
+            self.bind_context(conn, ctx)
             with conn.cursor() as cur:
                 cur.execute(
                     f"""
                     SELECT archive_id, session_id, abstract, overview,
                            messages, metadata, created_at
                     FROM session_archives
-                    WHERE account_id = %s AND session_id = %s
+                    WHERE account_id = %s AND session_id = %s{owner_filter}
                       AND UPPER(COALESCE(
                             {archive_status_expr}, {status_expr}, ''
                           )) <> 'MERGED'
                     ORDER BY created_at DESC
                     """,
-                    (ctx.account_id, session_id),
+                    (ctx.account_id, session_id, *owner_params),
                 )
                 rows = cur.fetchall()
         except Exception:
@@ -269,23 +264,24 @@ class SQLSessionArchiveStore(PoolAdapterMixin):
         d = self.sql_dialect
         archive_status_expr = d.json_extract_text("metadata", "archive_status")
         status_expr = d.json_extract_text("metadata", "status")
+        owner_filter, owner_params = self._archive_owner_filter(ctx)
         conn = self._get_connection()
         try:
-            self._bind_tenant(conn, ctx.account_id)
+            self.bind_context(conn, ctx)
             with conn.cursor() as cur:
                 cur.execute(
                     f"""
                     SELECT archive_id, session_id, abstract, overview,
                            messages, metadata, created_at
                     FROM session_archives
-                    WHERE account_id = %s AND created_at > %s
+                    WHERE account_id = %s AND created_at > %s{owner_filter}
                       AND UPPER(COALESCE(
                             {archive_status_expr}, {status_expr}, ''
                           )) <> 'MERGED'
                     ORDER BY created_at DESC
                     LIMIT %s
                     """,
-                    (ctx.account_id, self._ts(since), limit),
+                    (ctx.account_id, self._ts(since), *owner_params, limit),
                 )
                 rows = cur.fetchall()
         except Exception:
@@ -335,18 +331,19 @@ class SQLSessionArchiveStore(PoolAdapterMixin):
     ) -> ArchiveEntry | None:
         """Read a full session archive including messages."""
         self.bind_context(ctx, session_id=session_id)
+        owner_filter, owner_params = self._archive_owner_filter(ctx)
         conn = self._get_connection()
         try:
-            self._bind_tenant(conn, ctx.account_id)
+            self.bind_context(conn, ctx)
             with conn.cursor() as cur:
                 cur.execute(
-                    """
+                    f"""
                     SELECT archive_id, session_id, abstract, overview,
                            messages, metadata, created_at
                     FROM session_archives
-                    WHERE archive_id = %s AND session_id = %s AND account_id = %s
+                    WHERE archive_id = %s AND session_id = %s AND account_id = %s{owner_filter}
                     """,
-                    (archive_id, session_id, ctx.account_id),
+                    (archive_id, session_id, ctx.account_id, *owner_params),
                 )
                 row = cur.fetchone()
         except Exception:
@@ -388,6 +385,17 @@ class SQLSessionArchiveStore(PoolAdapterMixin):
             metadata=meta,
         )
 
+    def read_user_archive_evidence(self, archive_id, ctx):
+        from core.tenant_scope import DBTenantScope, current_tenant_scope, tenant_scope
+
+        current = current_tenant_scope()
+        if current and (current.account_id, current.user_id) != (ctx.account_id, ctx.user_id):
+            raise PermissionError("Archive evidence scope differs from the request")
+        evidence_ctx = replace(ctx, agent_id="")
+        scope = DBTenantScope(ctx.account_id, user_id=ctx.user_id, worker_mode="archive_evidence")
+        with tenant_scope(scope):
+            return self.read_archive_by_id(archive_id, evidence_ctx)
+
     def read_archive_by_id(self, archive_id: str, ctx: RequestContext) -> ArchiveEntry | None:
         """Resolve a unique archive within the requested account and owner."""
         if not (ctx.user_id or ctx.agent_id):
@@ -395,7 +403,7 @@ class SQLSessionArchiveStore(PoolAdapterMixin):
         self.bind_context(ctx)
         conn = self._get_connection()
         try:
-            self._bind_tenant(conn, ctx.account_id)
+            self.bind_context(conn, ctx)
             with conn.cursor() as cur:
                 cur.execute(
                     "SELECT archive_id, session_id, abstract, overview, messages, metadata, created_at "
@@ -417,16 +425,17 @@ class SQLSessionArchiveStore(PoolAdapterMixin):
     ) -> str | None:
         """Read only the abstract from an archive."""
         self.bind_context(ctx, session_id=session_id)
+        owner_filter, owner_params = self._archive_owner_filter(ctx)
         conn = self._get_connection()
         try:
-            self._bind_tenant(conn, ctx.account_id)
+            self.bind_context(conn, ctx)
             with conn.cursor() as cur:
                 cur.execute(
-                    """
+                    f"""
                     SELECT abstract, metadata FROM session_archives
-                    WHERE archive_id = %s AND session_id = %s AND account_id = %s
+                    WHERE archive_id = %s AND session_id = %s AND account_id = %s{owner_filter}
                     """,
-                    (archive_id, session_id, ctx.account_id),
+                    (archive_id, session_id, ctx.account_id, *owner_params),
                 )
                 row = cur.fetchone()
         except Exception:
@@ -447,16 +456,17 @@ class SQLSessionArchiveStore(PoolAdapterMixin):
     ) -> bool:
         """Delete a single archive row for the current account and session."""
         self.bind_context(ctx, session_id=session_id)
+        owner_filter, owner_params = self._archive_owner_filter(ctx)
         conn = self._get_connection()
         try:
-            self._bind_tenant(conn, ctx.account_id)
+            self.bind_context(conn, ctx)
             with conn.cursor() as cur:
                 cur.execute(
-                    """
+                    f"""
                     DELETE FROM session_archives
-                    WHERE archive_id = %s AND session_id = %s AND account_id = %s
+                    WHERE archive_id = %s AND session_id = %s AND account_id = %s{owner_filter}
                     """,
-                    (archive_id, session_id, ctx.account_id),
+                    (archive_id, session_id, ctx.account_id, *owner_params),
                 )
                 if cur.rowcount != 1:
                     conn.rollback()
@@ -474,7 +484,7 @@ class SQLSessionArchiveStore(PoolAdapterMixin):
         self.bind_context(ctx, session_id=session_id)
         conn = self._get_connection()
         try:
-            self._bind_tenant(conn, ctx.account_id)
+            self.bind_context(conn, ctx)
             with conn.cursor() as cur:
                 role = ctx.role if isinstance(ctx.role, Role) else Role(str(ctx.role).upper())
                 if role in (Role.ADMIN, Role.ROOT):
@@ -511,10 +521,13 @@ class SQLSessionArchiveStore(PoolAdapterMixin):
             self._return_connection(conn)
 
     def get_session_owner(self, session_id: str, ctx: RequestContext) -> tuple[str, str] | None:
+        from core.tenant_scope import DBTenantScope, tenant_scope
+
         self.bind_context(ctx, session_id=session_id)
         conn = self._get_connection()
         try:
-            self._bind_tenant(conn, ctx.account_id)
+            with tenant_scope(DBTenantScope(ctx.account_id, scope_mode="system_worker")):
+                self.bind_tenant(conn, ctx.account_id)
             with conn.cursor() as cur:
                 cur.execute(
                     """
@@ -549,16 +562,17 @@ class SQLSessionArchiveStore(PoolAdapterMixin):
     ) -> bool:
         """Undo a merge marker when a merge operation rolls back."""
         self.bind_context(ctx, session_id=session_id)
+        owner_filter, owner_params = self._archive_owner_filter(ctx)
         conn = self._get_connection()
         try:
-            self._bind_tenant(conn, ctx.account_id)
+            self.bind_context(conn, ctx)
             with conn.cursor() as cur:
                 cur.execute(
-                    """
+                    f"""
                     SELECT metadata FROM session_archives
-                    WHERE archive_id = %s AND session_id = %s AND account_id = %s
+                    WHERE archive_id = %s AND session_id = %s AND account_id = %s{owner_filter}
                     """,
-                    (archive_id, session_id, ctx.account_id),
+                    (archive_id, session_id, ctx.account_id, *owner_params),
                 )
                 row = cur.fetchone()
                 if row is None:
@@ -577,12 +591,12 @@ class SQLSessionArchiveStore(PoolAdapterMixin):
                 metadata.pop("merged_at", None)
 
                 cur.execute(
-                    """
+                    f"""
                     UPDATE session_archives
                     SET metadata = %s
-                    WHERE archive_id = %s AND session_id = %s AND account_id = %s
+                    WHERE archive_id = %s AND session_id = %s AND account_id = %s{owner_filter}
                     """,
-                    (self._json(metadata), archive_id, session_id, ctx.account_id),
+                    (self._json(metadata), archive_id, session_id, ctx.account_id, *owner_params),
                 )
             conn.commit()
             return True
@@ -602,9 +616,10 @@ class SQLSessionArchiveStore(PoolAdapterMixin):
         """Mark an archive row as merged into another archive."""
         self.bind_context(ctx, session_id=session_id)
         merge_expr = self.sql_dialect.json_merge_top_level("metadata")
+        owner_filter, owner_params = self._archive_owner_filter(ctx)
         conn = self._get_connection()
         try:
-            self._bind_tenant(conn, ctx.account_id)
+            self.bind_context(conn, ctx)
             marker = {
                 "archive_status": "MERGED",
                 "merged_into": merged_into,
@@ -615,18 +630,18 @@ class SQLSessionArchiveStore(PoolAdapterMixin):
                     f"""
                     UPDATE session_archives
                     SET metadata = {merge_expr}
-                    WHERE archive_id = %s AND session_id = %s AND account_id = %s
+                    WHERE archive_id = %s AND session_id = %s AND account_id = %s{owner_filter}
                     """,
-                    (self._json(marker), archive_id, session_id, ctx.account_id),
+                    (self._json(marker), archive_id, session_id, ctx.account_id, *owner_params),
                 )
                 matched = cur.rowcount == 1
                 if not matched and cur.rowcount == 0 and self.sql_dialect.name == "mysql":
                     cur.execute(
-                        """
+                        f"""
                         SELECT 1 FROM session_archives
-                        WHERE archive_id = %s AND session_id = %s AND account_id = %s
+                        WHERE archive_id = %s AND session_id = %s AND account_id = %s{owner_filter}
                         """,
-                        (archive_id, session_id, ctx.account_id),
+                        (archive_id, session_id, ctx.account_id, *owner_params),
                     )
                     matched = cur.fetchone() is not None
                 if not matched:

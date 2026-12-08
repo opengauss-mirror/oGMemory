@@ -81,6 +81,7 @@ def test_source_publication_stages_agfs_before_sql_and_reads_body(bridge, monkey
     ctx = RequestContext("acme", "alice", "ops", "session", "trace")
     saved = []
     cursor = MagicMock()
+    cursor.connection.closed = 0
 
     def commit(self, cur, node, account_id, expected_version, create_only,
                relations_json, extra_meta, new_version, now):

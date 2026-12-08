@@ -23,15 +23,15 @@ from urllib.parse import unquote
 
 from commit.outbox_scope import record_persisted_event
 from core.dreaming_evidence import EVIDENCE_KEY, merge_evidence, node_created_at
-from core.memory_names import merge_name_aliases
 from core.enums import ContextType, EventType, NodeStatus
 from core.errors import (
-    before_persistent_write,
     AccessDeniedError,
     ConcurrentModificationError,
     NodeBrokenError,
     NodeNotFoundError,
+    before_persistent_write,
 )
+from core.memory_names import merge_name_aliases
 from core.models import ContextNode, OutboxEvent, RelationEdge, RequestContext
 from core.operation_deadline import check_deadline
 from core.resource_identity import (
@@ -47,6 +47,7 @@ from fs.sql_adapter.outbox_receipt import projection_receipt_sql
 from fs.sql_adapter.pool import PoolAdapterMixin, SharedConnectionPool
 from fs.sql_adapter.relation_endpoints import lock_relation_endpoints
 from fs.sql_adapter.tenant_fence import account_fence_scope, try_session_account_fence
+
 
 def _stored_node_metadata(raw, created_at, updated_at, version):
     meta = json.loads(raw) if isinstance(raw, str) else dict(raw or {})
@@ -367,14 +368,12 @@ class SQLContextFS(PoolAdapterMixin):
     def _ensure_table(self) -> None:
         from fs.sql_adapter.schema import ensure_schema
 
-        conn = self._get_connection()
-        try:
-            ensure_schema(conn, self.sql_dialect)
-        except Exception as exc:
-            conn.rollback()
-            raise RuntimeError(f"Failed to ensure schema: {exc}") from exc
-        finally:
-            self._return_connection(conn)
+        with self._schema_connection() as conn:
+            try:
+                ensure_schema(conn, self.sql_dialect)
+            except Exception as exc:
+                conn.rollback()
+                raise RuntimeError(f"Failed to ensure schema: {exc}") from exc
 
     def _decode_workspace_state(self, row):
         try:
@@ -400,7 +399,7 @@ class SQLContextFS(PoolAdapterMixin):
             return None
         conn = self._get_connection()
         try:
-            self.bind_tenant(conn, ctx.account_id)
+            self.bind_context(conn, ctx)
             with conn.cursor() as cur:
                 d = self.sql_dialect
                 cur.execute(
@@ -449,6 +448,7 @@ class SQLContextFS(PoolAdapterMixin):
 
         conn = self._get_connection()
         try:
+            self.bind_context(conn, ctx)
             with conn.cursor() as cur:
                 cur.execute(
                     "SELECT state FROM code_workspace_sync_roots "
@@ -480,7 +480,11 @@ class SQLContextFS(PoolAdapterMixin):
 
         conn = self._get_connection()
         try:
+            self.bind_context(conn, ctx)
             with conn.cursor() as cur:
+                self._acquire_resource_mutation_lock(
+                    cur, ctx.account_id, CODE_WORKSPACE_SYNC_BINDINGS_ROOT_ID,
+                )
                 self.sql_dialect.ensure_workspace_root(
                     cur,
                     ctx.account_id,
@@ -568,7 +572,7 @@ class SQLContextFS(PoolAdapterMixin):
     @contextmanager
     def _write_transaction(self, ctx):
         with self._connection_transaction() as conn:
-            self.bind_tenant(conn, ctx.account_id)
+            self.bind_context(conn, ctx)
             yield conn
 
     def _extract_account_id(self, uri: str) -> str:
@@ -726,7 +730,7 @@ class SQLContextFS(PoolAdapterMixin):
                                 time.sleep(min(_TOOL_OUTPUT_LOCK_POLL_SECONDS, remaining))
                                 continue
                             lifetime.enter_context(account_fence_scope(conn, ctx.account_id))
-                        self.bind_tenant(conn, ctx.account_id)
+                        self.bind_context(conn, ctx)
                         tenant_bound = True
                     acquired = self.sql_dialect.try_session_lock(cur, lock_key)
                     if acquired:
@@ -981,7 +985,7 @@ class SQLContextFS(PoolAdapterMixin):
         self._ensure_accessible(node.uri, ctx)
         conn = self._get_connection()
         try:
-            self.bind_tenant(conn, ctx.account_id)
+            self.bind_context(conn, ctx)
             with conn.cursor() as cur:
                 cur.execute(
                     _READ_NODE_SQL + " AND owner_space=%s AND category=%s AND status='ACTIVE' "
@@ -1007,7 +1011,7 @@ class SQLContextFS(PoolAdapterMixin):
         version = node.metadata["version"]
         conn = self._get_connection()
         try:
-            self.bind_tenant(conn, ctx.account_id)
+            self.bind_context(conn, ctx)
             with conn.cursor() as cur:
                 updated = self.sql_dialect.update_dreaming_metadata_cas(
                     cur, account_id=ctx.account_id, uri=node.uri, version=version,
@@ -1039,7 +1043,7 @@ class SQLContextFS(PoolAdapterMixin):
         nodes = {node.uri: node for node in (canonical, duplicate)}
         conn = self._get_connection()
         try:
-            self.bind_tenant(conn, ctx.account_id)
+            self.bind_context(conn, ctx)
             with conn.cursor() as cur:
                 d = self.sql_dialect
                 in_sql, in_params = d.in_clause("uri", sorted(nodes))
@@ -1284,7 +1288,7 @@ class SQLContextFS(PoolAdapterMixin):
         conn = self._get_connection()
         try:
             check_deadline()
-            self.bind_tenant(conn, ctx.account_id)
+            self.bind_context(conn, ctx)
             with conn.cursor() as cur:
                 check_deadline()
                 yield cur
@@ -1324,7 +1328,7 @@ class SQLContextFS(PoolAdapterMixin):
         target_created_at = expected_created_at
         conn = self._get_connection()
         try:
-            self.bind_tenant(conn, ctx.account_id)
+            self.bind_context(conn, ctx)
             with conn.cursor() as cur:
                 while uri not in visited:
                     visited.add(uri)
@@ -1449,7 +1453,7 @@ class SQLContextFS(PoolAdapterMixin):
 
         conn = self._get_connection()
         try:
-            self.bind_tenant(conn, ctx.account_id)
+            self.bind_context(conn, ctx)
             with conn.cursor() as cur:
                 cur.execute(
                     f"""
@@ -1514,7 +1518,7 @@ class SQLContextFS(PoolAdapterMixin):
 
         conn = self._get_connection()
         try:
-            self.bind_tenant(conn, ctx.account_id)
+            self.bind_context(conn, ctx)
             with conn.cursor() as cur:
                 cur.execute(
                     "SELECT 1 FROM context_nodes WHERE uri = %s AND status = 'ACTIVE' LIMIT 1",
@@ -1529,7 +1533,7 @@ class SQLContextFS(PoolAdapterMixin):
         self._ensure_accessible(uri, ctx)
         conn = self._get_connection()
         try:
-            self.bind_tenant(conn, ctx.account_id)
+            self.bind_context(conn, ctx)
             with conn.cursor() as cur:
                 d = self.sql_dialect
                 ts = d.driver.adapt_timestamp(created_at) if created_at is not None else None
@@ -1764,7 +1768,7 @@ class SQLContextFS(PoolAdapterMixin):
 
         conn = self._get_connection()
         try:
-            self.bind_tenant(conn, ctx.account_id)
+            self.bind_context(conn, ctx)
             with conn.cursor() as cur:
                 cur.execute(
                     """
@@ -1800,7 +1804,7 @@ class SQLContextFS(PoolAdapterMixin):
         }
         conn = self._get_connection()
         try:
-            self.bind_tenant(conn, ctx.account_id)
+            self.bind_context(conn, ctx)
             with conn.cursor() as cur:
                 cat_sql, cat_params = self.sql_dialect.in_clause("category", list(dict.fromkeys(allowed.values())))
                 cur.execute(
@@ -1962,6 +1966,9 @@ class SQLContextFS(PoolAdapterMixin):
         from_like, to_like = _esc_like(from_prefix) + "%", _esc_like(to_prefix) + "%"
         from_uri_like = "%" + _esc_like(json.dumps(from_uri, ensure_ascii=False)[1:-1]) + "%"
 
+        from core.tenant_scope import DBTenantScope, current_tenant_scope
+
+        scope = current_tenant_scope() or DBTenantScope.from_context(ctx)
         with self._write_transaction(ctx) as conn:
             with conn.cursor() as cur:
                 # Same write order as projection workers: nodes, jobs, edges.
@@ -1972,6 +1979,9 @@ class SQLContextFS(PoolAdapterMixin):
                     (account_id, from_uri, from_like, from_uri_like),
                 )
                 old_versions = dict(cur.fetchall())
+                set_scope = self.sql_dialect.capabilities.supports_rls
+                if set_scope:
+                    cur.execute("SET LOCAL app.scope_mode = 'system_worker'")
                 cur.execute(
                     "SELECT edge_id,source_uri,target_uri,relation_type FROM edge_projection_jobs WHERE account_id=%s "
                     "AND (source_uri=%s OR source_uri LIKE %s ESCAPE '!' OR target_uri=%s OR target_uri LIKE %s ESCAPE '!') "
@@ -1979,6 +1989,8 @@ class SQLContextFS(PoolAdapterMixin):
                     (account_id, from_uri, from_like, from_uri, from_like),
                 )
                 projection_jobs = cur.fetchall()
+                if set_scope:
+                    cur.execute("SET LOCAL app.scope_mode = %s", (scope.scope_mode,))
                 # 1-2) Move the node and its descendants via dialect strategy
                 new_versions = self.sql_dialect.move_context_nodes_returning(
                     cur, account_id=account_id, from_uri=from_uri, to_uri=to_uri,
@@ -2027,6 +2039,8 @@ class SQLContextFS(PoolAdapterMixin):
                 from providers.relation_store.projection_identity import canonical_edge_id
                 def moved(uri):
                     return old_to_new.get(uri, uri)
+                if projection_jobs and set_scope:
+                    cur.execute("SET LOCAL app.scope_mode = 'system_worker'")
                 for old_id,source,target,relation in projection_jobs:
                     if source not in old_to_new and target not in old_to_new:
                         continue
@@ -2048,6 +2062,8 @@ class SQLContextFS(PoolAdapterMixin):
                         VALUES (%s,'PROJECT_GRAPH',%s,%s,%s,'PENDING',0)""",
                         (str(uuid4()), source, account_id, self._adapt_json({"edge_id": new_id})))
 
+                if projection_jobs and set_scope:
+                    cur.execute("SET LOCAL app.scope_mode = %s", (scope.scope_mode,))
                 # 5) Cascade: update outbox_events (only if table exists)
                 if self.sql_dialect.table_exists(cur, "outbox_events"):
                     import uuid as _uuid

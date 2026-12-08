@@ -81,14 +81,12 @@ class SQLRelationStore(PoolAdapterMixin):
     def _ensure_table(self) -> None:
         from fs.sql_adapter.schema import ensure_schema
 
-        conn = self._get_connection()
-        try:
-            ensure_schema(conn, self.sql_dialect)
-        except Exception as exc:
-            conn.rollback()
-            raise RuntimeError(f"Failed to ensure schema: {exc}") from exc
-        finally:
-            self._return_connection(conn)
+        with self._schema_connection() as conn:
+            try:
+                ensure_schema(conn, self.sql_dialect)
+            except Exception as exc:
+                conn.rollback()
+                raise RuntimeError(f"Failed to ensure schema: {exc}") from exc
 
     def _extract_account_id(self, uri: str) -> str:
         from fs.sql_adapter.sql_context_fs import parse_uri
@@ -180,7 +178,7 @@ class SQLRelationStore(PoolAdapterMixin):
 
         conn = self._get_connection()
         try:
-            self.bind_tenant(conn, ctx.account_id)
+            self.bind_context(conn, ctx)
             with conn.cursor() as cur:
                 cur.execute(
                     """
@@ -224,7 +222,7 @@ class SQLRelationStore(PoolAdapterMixin):
 
         conn = self._get_connection()
         try:
-            self.bind_tenant(conn, ctx.account_id)
+            self.bind_context(conn, ctx)
             with conn.cursor() as cur:
                 cur.execute(
                     """
@@ -305,10 +303,10 @@ class SQLRelationStore(PoolAdapterMixin):
         params += (limit,)
         conn = self._get_connection()
         try:
-            self.bind_tenant(conn, ctx.account_id)
+            self.bind_context(conn, ctx)
             with conn.cursor() as cur:
                 cur.execute(
-                    """
+                    f"""
                     WITH adjacent AS (
                         SELECT re.*,
                                CASE WHEN re.from_uri = %s THEN re.to_uri
@@ -329,7 +327,7 @@ class SQLRelationStore(PoolAdapterMixin):
                       JOIN context_nodes s ON s.uri=a.from_uri AND s.account_id=a.account_id
                       JOIN context_nodes t ON t.uri=a.to_uri AND t.account_id=a.account_id
                      ORDER BY d.weight DESC,d.destination,a.relation_type,a.from_uri,a.to_uri
-                    """.format(projection_gate=projection_gate), params,
+                    """, params,
                 )
                 rows = cur.fetchall()
         finally:
@@ -363,7 +361,7 @@ class SQLRelationStore(PoolAdapterMixin):
         source_uri = strip_l2_suffix(uri)
         conn = self._get_connection()
         try:
-            self.bind_tenant(conn, ctx.account_id)
+            self.bind_context(conn, ctx)
             with conn.cursor() as cur:
                 cur.execute(
                     """
@@ -493,7 +491,7 @@ class SQLRelationStore(PoolAdapterMixin):
 
         events = []
         with self._connection_transaction() as conn:
-            self.bind_tenant(conn, ctx.account_id)
+            self.bind_context(conn, ctx)
             with conn.cursor() as cur:
                 uris = {uri for edge in edges for uri in (edge.from_uri, edge.to_uri)}
                 locked_count = lock_relation_endpoints(cur, ctx.account_id, uris, dialect=self.sql_dialect)
@@ -522,7 +520,7 @@ class SQLRelationStore(PoolAdapterMixin):
 
         conn = self._get_connection()
         try:
-            self.bind_tenant(conn, ctx.account_id)
+            self.bind_context(conn, ctx)
             with conn.cursor() as cur:
                 cur.execute(
                     """

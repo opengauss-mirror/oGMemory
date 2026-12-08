@@ -449,21 +449,10 @@ def test_sql_workspace_sync_registration_enumeration_restores_lease_fields():
     cursor = Mock()
     connection = Mock()
     store = _sql_store_with_cursor(cursor, connection)
-    cursor.fetchall.return_value = [
-        (
-            "acct-a",
-            "root-a",
-            {"workspace_path": "/private/a"},
-            "worker-a",
-            datetime.fromtimestamp(250.0, UTC),
-        ),
-        (
-            "acct-b",
-            "root-b",
-            {"workspace_path": "/private/b"},
-            None,
-            None,
-        ),
+    cursor.fetchall.side_effect = [
+        [("acct-a",), ("acct-b",)],
+        [("root-a", {"workspace_path": "/private/a"}, "worker-a", datetime.fromtimestamp(250.0, UTC))],
+        [("root-b", {"workspace_path": "/private/b"}, None, None)],
     ]
 
     registrations = store.list_code_workspace_sync_registrations()
@@ -488,6 +477,6 @@ def test_sql_workspace_sync_registration_enumeration_restores_lease_fields():
             },
         ),
     ]
-    query = cursor.execute.call_args.args[0]
-    assert "ORDER BY account_id, root_id" in query
+    queries = [call.args[0] for call in cursor.execute.call_args_list]
+    assert any("ORDER BY root_id" in query for query in queries)
     connection.rollback.assert_called_once_with()

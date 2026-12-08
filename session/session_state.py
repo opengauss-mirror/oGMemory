@@ -19,6 +19,10 @@ from core.models import ContextNode, RequestContext
 logger = logging.getLogger("ogmem.session")
 
 
+def state_owner_spaces(user_id: str, session_id: str) -> tuple[str, str]:
+    return f"user:{user_id}", f"session:{session_id}"
+
+
 @dataclass
 class TaskState:
     """Task state for a session.
@@ -361,7 +365,7 @@ class SessionState:
                 context_type="RESOURCE",
                 category="state",
                 level=0,
-                owner_space=f"session:{session_id}",
+                owner_space=f"user:{ctx.user_id}",
                 abstract="Session task state and commitments",
                 overview="Session task state and commitments",
                 content=json.dumps(payload, ensure_ascii=False, indent=2),
