@@ -98,6 +98,33 @@ class RagFlowResourceAdapter:
         with _DATASET_LOCKS[hash(dataset_id) % len(_DATASET_LOCKS)]:
             self._delete_dataset_if_empty(dataset_id, expected_name)
 
+    def delete_owned_dataset(self, dataset_id: str, *, expected_name: str) -> None:
+        """Delete a catalog-owned private dataset after verifying its generated identity."""
+        if not _REMOTE_ID.fullmatch(dataset_id) or not expected_name:
+            raise ValueError("a dataset ID and its managed name are required")
+        with _DATASET_LOCKS[hash(dataset_id) % len(_DATASET_LOCKS)]:
+            rows = self._dataset_rows(dataset_id)
+            if rows == []:
+                return
+            if not isinstance(rows, list) or len(rows) != 1 or not isinstance(rows[0], dict):
+                raise RagFlowError("unexpected RAGFlow dataset identity")
+            dataset = rows[0]
+            if (dataset.get("id"), dataset.get("name"), dataset.get("permission"), dataset.get("connectors")) != (
+                    dataset_id, expected_name, "me", []):
+                raise FileExistsError("dataset ownership must match the managed knowledge base")
+            result = self._json_request("DELETE", "api/v1/datasets", json={"ids": [dataset_id], "delete_all": False})
+            if not isinstance(result, dict) or result.get("success_count") != 1:
+                if not self.is_dataset_missing(dataset_id):
+                    raise RagFlowError("RAGFlow did not confirm dataset deletion")
+
+    def is_dataset_missing(self, dataset_id: str) -> bool:
+        if not _REMOTE_ID.fullmatch(dataset_id):
+            raise ValueError("invalid RAGFlow dataset ID")
+        return self._dataset_rows(dataset_id) == []
+
+    def _dataset_rows(self, dataset_id: str) -> Any:
+        return self._json_request("GET", "api/v1/datasets", params={"ids": dataset_id, "page_size": 1})
+
     def _delete_dataset_if_empty(self, dataset_id: str, expected_name: str | None) -> None:
         path = f"api/v1/datasets/{dataset_id}"
         try:
@@ -141,12 +168,7 @@ class RagFlowResourceAdapter:
             if type(succeeded) is not int or succeeded != 1:
                 raise RagFlowError("RAGFlow did not confirm dataset deletion")
         except RagFlowError:
-            if (
-                self._json_request(
-                    "GET", "api/v1/datasets", params={"ids": dataset_id, "page_size": 1}
-                )
-                != []
-            ):
+            if not self.is_dataset_missing(dataset_id):
                 raise
 
     def upload(

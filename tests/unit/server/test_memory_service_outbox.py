@@ -63,13 +63,14 @@ def test_start_outbox_worker_uses_sql_notify_listener(monkeypatch):
     assert thread_state["started"] is True
 
 
-def test_shared_sql_pool_receives_configured_dialect(monkeypatch):
+def test_shared_sql_pool_receives_configured_dialect_and_isolation(monkeypatch):
     cfg = OgMemConfig(
         provider="mock",
         vector_db_type="memory",
         storage_backend="sql",
         sql_dialect="opengauss",
         sql_connection_string="host=storage dbname=test",
+        tenancy_enforce_db_isolation=True,
     )
     service = MemoryService(config=cfg)
     pool = Mock()
@@ -82,6 +83,7 @@ def test_shared_sql_pool_receives_configured_dialect(monkeypatch):
         pool_size=5,
         dialect="opengauss",
         deadline=None,
+        enforce_db_isolation=True,
     )
 
 

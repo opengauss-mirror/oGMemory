@@ -52,6 +52,12 @@ flowchart LR
   - **个人库（`private`）**：归属单一用户，仅所有者具备读、写与管理权限。
   - **共享库（`shared`）**：归属租户，通过 `knowledge_base_members` 表记录显式 `read` / `write` 成员授权，并绑定用户注册代际 `user_generation`（用户删号重建后旧授权自动失效，须重新授予）。
 - **稳定文档 URI**：所有文档继承所属知识库权限，分配不可变资源 URI `ctx://{account_id}/resources/doc-{resource_id.hex}`。
+- **数据库隔离**：知识库、成员授权、文档绑定和待清理上传在 SQL 层按账号及知识库权限约束。
+  升级时通过账号、后端及数据集标识重建存量文档和待清理上传的知识库绑定。已配置的账号与数据集映射可用于恢复默认库。
+  待核对的旧记录保留原后端、数据集和对象标识，管理员可以按账号找到 `knowledge_base_id` 为空的行。
+  系统工作器在核对数据集后可按原绑定重试清理，成功后删除待清理记录。
+  切换独立 schema 所有者前，由数据库管理员交接以上存量表的所有权，再启动服务执行升级。
+  设置 `tenancy.enforce_db_isolation` 或 `OGMEM_ENFORCE_DB_ISOLATION` 为 `true` 后，文档资源运行时会检查连接是否使用普通应用角色。
 
 ### 2.2 统一 `DocumentBackend` 协议与 RAGFlow 适配
 

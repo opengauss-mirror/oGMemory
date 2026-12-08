@@ -37,6 +37,8 @@ CREATE TABLE IF NOT EXISTS knowledge_base_members (
     FOREIGN KEY (account_id, knowledge_base_id)
         REFERENCES knowledge_bases(account_id, knowledge_base_id) ON DELETE CASCADE
 );
+CREATE UNIQUE INDEX IF NOT EXISTS idx_kb_provider_binding
+    ON knowledge_bases (account_id, knowledge_base_id, backend, namespace);
 """
 
 
@@ -54,17 +56,47 @@ class KnowledgeBaseRepository:
 
     def ensure_default(self, base: KnowledgeBase) -> None:
         with self._transaction() as cur:
+            exists, needs_repair = self._default_state(cur, base)
+            if exists and not needs_repair:
+                return
             cur.execute("SELECT pg_advisory_xact_lock(%s)", (knowledge_base_lock_id(base),))
-            cur.execute(
-                "SELECT backend, namespace FROM knowledge_bases "
-                "WHERE account_id = %s AND knowledge_base_id = %s",
-                (base.account_id, str(base.id)),
-            )
-            row = cur.fetchone()
-            if row is None:
+            exists, needs_repair = self._default_state(cur, base)
+            if not exists:
                 self._insert(cur, base)
-            elif tuple(row) != (base.backend, base.namespace):
-                raise FileExistsError("default knowledge base backend binding has changed")
+            elif not needs_repair:
+                return
+            for table in ("document_resource_bindings", "document_resource_pending_uploads"):
+                cur.execute(
+                    f"UPDATE {table} SET knowledge_base_id = %s "
+                    "WHERE account_id = %s AND backend = %s AND dataset_id = %s "
+                    "AND knowledge_base_id IS NULL",
+                    (str(base.id), base.account_id, base.backend, base.namespace),
+                )
+
+    @staticmethod
+    def _default_state(cur: Any, base: KnowledgeBase) -> tuple[bool, bool]:
+        cur.execute(
+            """
+            SELECT kb.backend, kb.namespace, EXISTS (
+                SELECT 1 FROM document_resource_bindings
+                WHERE account_id = kb.account_id AND backend = kb.backend
+                    AND dataset_id = kb.namespace AND knowledge_base_id IS NULL
+                UNION ALL
+                SELECT 1 FROM document_resource_pending_uploads
+                WHERE account_id = kb.account_id AND backend = kb.backend
+                    AND dataset_id = kb.namespace AND knowledge_base_id IS NULL
+            )
+            FROM knowledge_bases kb WHERE kb.account_id = %s AND kb.knowledge_base_id = %s
+            """,
+            (base.account_id, str(base.id)),
+        )
+        row = cur.fetchone()
+        if row is None:
+            return False, False
+        backend, namespace, needs_repair = row
+        if (backend, namespace) != (base.backend, base.namespace):
+            raise FileExistsError("default knowledge base backend binding has changed")
+        return True, needs_repair
 
     def get(
         self, account_id: str, knowledge_base_id: UUID
@@ -80,14 +112,6 @@ class KnowledgeBaseRepository:
             cur.execute("SELECT pg_advisory_xact_lock(%s)", (knowledge_base_lock_id(base),))
             self._insert(cur, base)
             self._add_members(cur, base, members)
-
-    def uses_namespace(self, backend: str, namespace: str) -> bool:
-        with self._transaction() as cur:
-            cur.execute(
-                "SELECT 1 FROM knowledge_bases WHERE backend = %s AND namespace = %s",
-                (backend, namespace),
-            )
-            return cur.fetchone() is not None
 
     def update(self, base: KnowledgeBase, members: dict[str, KnowledgeBaseGrant] | None) -> None:
         key = (base.account_id, str(base.id))

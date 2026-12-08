@@ -3,7 +3,9 @@
 import logging
 from collections.abc import Iterator
 from contextlib import contextmanager, nullcontext
+from contextvars import ContextVar
 from dataclasses import asdict, replace
+from functools import wraps
 from pathlib import Path
 from threading import Lock
 from typing import Any
@@ -17,6 +19,7 @@ from core.knowledge_base import (
     user_generation,
 )
 from core.models import Role
+from core.tenant_scope import DBTenantScope, tenant_scope
 from fs.sql_adapter.pool import SharedConnectionPool
 from providers.resource_store.ragflow import RagFlowError, RagFlowResourceAdapter
 from providers.resource_store.ragflow_backend import RagFlowDocumentBackend
@@ -41,6 +44,14 @@ class KnowledgeBaseNotConfiguredError(ControlPlaneDisabledError):
     pass
 
 
+def _resource_scope(method):
+    @wraps(method)
+    def scoped(self, ctx, *args, **kwargs):
+        with self._authorized_scope(ctx):
+            return method(self, ctx, *args, **kwargs)
+    return scoped
+
+
 class DocumentResourceRuntime:
     def __init__(
         self,
@@ -55,6 +66,19 @@ class DocumentResourceRuntime:
         self._accounts = TenantAdminService(self._keys, control_store, AuditService(control_store))
         self._bindings: SQLDocumentResourceStore | None = None
         self._lock = Lock()
+        self._request_bindings: ContextVar = ContextVar("document_request_bindings", default=None)
+
+    @contextmanager
+    def _authorized_scope(self, ctx):
+        with tenant_scope(DBTenantScope.from_context(ctx, user_generation=ctx.user_generation or "")):
+            bindings = self._resource_store(ctx)
+            lock_account = getattr(bindings, "lock_account", None)
+            with lock_account(ctx.account_id) if lock_account else nullcontext():
+                token = self._request_bindings.set((ctx.account_id, bindings))
+                try:
+                    yield bindings
+                finally:
+                    self._request_bindings.reset(token)
 
     def authenticate(self, headers: dict) -> KnowledgeBaseContext:
         if not self._auth.role_control_active():
@@ -110,30 +134,38 @@ class DocumentResourceRuntime:
         return account_id, [{"account_id": value} for value in account_ids]
 
     def _resource_store(self, ctx: KnowledgeBaseContext) -> SQLDocumentResourceStore:
+        active = self._request_bindings.get()
+        if active is not None and active[0] == ctx.account_id:
+            return active[1]
         self._accounts.require_active_account(ctx, ctx.account_id, admin_only=False)
         external = self._external_config()
         with self._lock:
             if self._bindings is None:
-                self._bindings = SQLDocumentResourceStore(self._pool)
+                self._bindings = SQLDocumentResourceStore(
+                    self._pool, legacy_default_bases=self._legacy_defaults()
+                )
             bindings = self._bindings
         namespace = external.account_namespaces.get(ctx.account_id)
-        if (
-            namespace
-            and bindings.catalog.get(ctx.account_id, self._default_id(ctx.account_id)) is None
-        ):
-            bindings.catalog.ensure_default(
-                KnowledgeBase(
-                    ctx.account_id,
-                    self._default_id(ctx.account_id),
-                    "默认知识库",
-                    "shared",
-                    None,
-                    RagFlowDocumentBackend.name,
-                    namespace,
-                    is_default=True,
-                )
-            )
+        if namespace:
+            with tenant_scope(DBTenantScope(ctx.account_id, scope_mode="system_worker")):
+                bindings.catalog.ensure_default(self._configured_default(ctx.account_id, namespace))
         return bindings
+
+    def _legacy_defaults(self) -> tuple[KnowledgeBase, ...]:
+        external = self._config.knowledge_base.external
+        if external is None or external.provider != "ragflow":
+            return ()
+        return tuple(
+            self._configured_default(account_id, namespace)
+            for account_id, namespace in external.account_namespaces.items()
+        )
+
+    @classmethod
+    def _configured_default(cls, account_id: str, namespace: str) -> KnowledgeBase:
+        return KnowledgeBase(
+            account_id, cls._default_id(account_id), "默认知识库", "shared", None,
+            RagFlowDocumentBackend.name, namespace, is_default=True,
+        )
 
     @staticmethod
     def _default_id(account_id: str) -> UUID:
@@ -159,6 +191,7 @@ class DocumentResourceRuntime:
             ]
         return payload
 
+    @_resource_scope
     def list_knowledge_bases(self, ctx: KnowledgeBaseContext) -> dict:
         entries = self._resource_store(ctx).catalog.list(ctx.account_id)
         items = [
@@ -179,6 +212,7 @@ class DocumentResourceRuntime:
             },
         }
 
+    @_resource_scope
     def create_knowledge_base(self, ctx: KnowledgeBaseContext, body: dict) -> dict:
         store = self._resource_store(ctx)
         if set(body) - {"name", "visibility", "members"}:
@@ -234,22 +268,16 @@ class DocumentResourceRuntime:
     def _recover_create(
         self, store: SQLDocumentResourceStore, base: KnowledgeBase, *, commit_uncertain: bool
     ) -> tuple[KnowledgeBase, dict[str, KnowledgeBaseGrant]] | None:
-        if commit_uncertain:
-            with store.lock_knowledge_base(base):
+        with store.lock_knowledge_base(base):
+            if commit_uncertain:
                 stored = store.catalog.get(base.account_id, base.id)
                 if stored is not None:
                     return stored
-                used = store.catalog.uses_namespace(base.backend, base.namespace)
-        else:
-            try:
-                used = store.catalog.uses_namespace(base.backend, base.namespace)
-            except DocumentResourceStoreError:
-                used = False
-        if not used and base.namespace not in self._external_config().account_namespaces.values():
             with self._adapter() as adapter:
                 adapter.delete_dataset_if_empty(base.namespace, expected_name=f"ogmemory-{base.id.hex}")
         return None
 
+    @_resource_scope
     def update_knowledge_base(
         self, ctx: KnowledgeBaseContext, knowledge_base_id: UUID, body: dict
     ) -> dict:
@@ -265,6 +293,7 @@ class DocumentResourceRuntime:
             store.catalog.update(updated, grants)
         return self._public(updated, ctx, grants if grants is not None else members)
 
+    @_resource_scope
     def delete_knowledge_base(self, ctx: KnowledgeBaseContext, knowledge_base_id: UUID) -> None:
         store = self._resource_store(ctx)
         base, _ = self._authorized(store, ctx, knowledge_base_id, "manage")
@@ -278,6 +307,7 @@ class DocumentResourceRuntime:
                 adapter.delete_dataset_if_empty(base.namespace)
             store.catalog.remove(base)
 
+    @_resource_scope
     def list_knowledge_base_members(
         self, ctx: KnowledgeBaseContext, knowledge_base_id: UUID, query: str
     ) -> dict:
@@ -305,6 +335,7 @@ class DocumentResourceRuntime:
             "candidate_count": len(candidates),
         }
 
+    @_resource_scope
     def put_knowledge_base_member(
         self, ctx: KnowledgeBaseContext, knowledge_base_id: UUID, user_id: str, body: dict
     ) -> dict:
@@ -321,6 +352,7 @@ class DocumentResourceRuntime:
             store.catalog.put_member(base, user_id, KnowledgeBaseGrant(permission, generation))
         return {"user_id": user_id, "permission": permission}
 
+    @_resource_scope
     def remove_knowledge_base_member(
         self, ctx: KnowledgeBaseContext, knowledge_base_id: UUID, user_id: str
     ) -> None:
@@ -414,17 +446,64 @@ class DocumentResourceRuntime:
         *,
         write: bool = False,
     ) -> Iterator[DocumentResourceService]:
-        bindings = self._resource_store(ctx)
-        identifier = knowledge_base_id or self._default_id(ctx.account_id)
-        permission = "write" if write else "read"
-        base, _ = self._authorized(bindings, ctx, identifier, permission)
-        with bindings.lock_knowledge_base(base) if write else nullcontext():
-            if write:
-                base, _ = self._authorized(bindings, ctx, identifier, permission)
+        with self._authorized_scope(ctx) as bindings:
+            identifier = knowledge_base_id or self._default_id(ctx.account_id)
+            permission = "write" if write else "read"
+            base, _ = self._authorized(bindings, ctx, identifier, permission)
+            with bindings.lock_knowledge_base(base) if write else nullcontext():
+                if write:
+                    base, _ = self._authorized(bindings, ctx, identifier, permission)
+                with self._adapter() as adapter:
+                    yield DocumentResourceService(
+                        bindings, RagFlowDocumentBackend(adapter, base.namespace), ctx.account_id
+                    )
+
+    def purge_account(self, account_id: str, *, pool: SharedConnectionPool) -> dict:
+        """Remove owned external documents while the purge worker holds its account fence."""
+        removed = 0
+        datasets = 0
+        with tenant_scope(DBTenantScope(account_id, scope_mode="system_worker", worker_mode="tenant_purge")):
+            defaults = self._legacy_defaults()
+            store = SQLDocumentResourceStore(pool, legacy_default_bases=defaults)
+            uncatalogued = store.list_unbound_namespaces(account_id)
+            for base in defaults:
+                if base.account_id == account_id and (base.backend, base.namespace) in uncatalogued:
+                    store.catalog.ensure_default(base)
+            bases = store.catalog.list(account_id)
+            uncatalogued -= {
+                (base.backend, base.namespace) for base, _ in bases
+            }
+            if not bases and not uncatalogued:
+                return {"documents": 0, "datasets": 0}
+            bindings = store.list_bindings(account_id) if bases else ()
             with self._adapter() as adapter:
-                yield DocumentResourceService(
-                    bindings, RagFlowDocumentBackend(adapter, base.namespace), ctx.account_id
-                )
+                for base, _ in bases:
+                    if base.backend != RagFlowDocumentBackend.name:
+                        raise DocumentBackendError("knowledge base purge provider is unavailable")
+                    backend = RagFlowDocumentBackend(adapter, base.namespace)
+                    if not base.is_default:
+                        adapter.delete_owned_dataset(base.namespace, expected_name=f"ogmemory-{base.id.hex}")
+                        datasets += 1
+                    for binding in bindings:
+                        if (binding.ref.backend, binding.ref.namespace) != (base.backend, base.namespace):
+                            continue
+                        if base.is_default:
+                            if binding.retired_object_id:
+                                backend.delete(replace(binding.ref, object_id=binding.retired_object_id))
+                            backend.delete(binding.ref)
+                        removed += 1
+                    def discard(ref):
+                        if base.is_default:
+                            backend.delete(ref)
+                        return True
+                    if not store.retry_pending_uploads(account_id, base.backend, base.namespace, discard):
+                        raise DocumentResourceStoreError("pending document cleanup is busy")
+                for backend_name, namespace in sorted(uncatalogued):
+                    if backend_name != RagFlowDocumentBackend.name or not adapter.is_dataset_missing(namespace):
+                        raise DocumentResourceStoreError("cannot verify removal of an uncatalogued dataset")
+                    if not store.retry_pending_uploads(account_id, backend_name, namespace, lambda _: True):
+                        raise DocumentResourceStoreError("pending document cleanup is busy")
+        return {"documents": removed, "datasets": datasets}
 
 
 def _name(value: Any) -> str:
@@ -437,16 +516,19 @@ def _name(value: Any) -> str:
     return value.strip()
 
 
-def create_document_resource_runtime(config: OgMemConfig) -> DocumentResourceRuntime:
+def create_document_resource_runtime(config: OgMemConfig, *, pool: SharedConnectionPool | None = None) -> DocumentResourceRuntime:
     if config.knowledge_base.mode == "local":
         raise KnowledgeBaseNotConfiguredError("Local knowledge base document operations are unavailable")
     if not config.sql_connection_string:
         raise KnowledgeBaseNotConfiguredError("Document resources require SQL connection settings")
-    pool = SharedConnectionPool(
-        config.sql_connection_string,
-        pool_size=config.sql_pool_size,
-        dialect=config.sql_dialect or "postgresql",
-    )
+    if pool is None:
+        pool = SharedConnectionPool(
+            config.sql_connection_string,
+            pool_size=config.sql_pool_size,
+            dialect=config.sql_dialect or "postgresql",
+            schema_connection_string=config.sql_schema_connection_string,
+            enforce_db_isolation=config.tenancy_enforce_db_isolation,
+        )
     control_store: SQLControlPlaneStore | ControlPlaneStore
     if config.storage_backend == "sql" or config.shared_spaces_enabled:
         control_store = SQLControlPlaneStore(pool=pool, control_plane_only=True)

@@ -32,7 +32,7 @@ def test_manage_active_shared_knowledge_base_members(monkeypatch, tmp_path):
             self.rows[(base.account_id, base.id)][1].pop(user_id, None)
 
     class Store:
-        def __init__(self, _pool):
+        def __init__(self, _pool, *, legacy_default_bases=()):
             self.catalog = Catalog()
 
         def lock_knowledge_base(self, _base):

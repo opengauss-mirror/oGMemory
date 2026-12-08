@@ -94,7 +94,7 @@ def test_registered_accounts_use_their_document_namespaces(monkeypatch, tmp_path
             bases[key] = (base, bases[key][1] if members is None else members)
 
     class DocumentStore:
-        def __init__(self, connection_pool):
+        def __init__(self, connection_pool, *, legacy_default_bases=()):
             assert connection_pool is pool
             self.catalog = Catalog()
 

@@ -731,6 +731,7 @@ class OgMemConfig:
     sql_dialect: str | None = None  # Shared vector databases are identified at startup when omitted.
     sql_connection_string: str | None = None
     sql_schema_connection_string: str | None = field(default=None, repr=False)
+    tenancy_enforce_db_isolation: bool = False
     sql_pool_size: int = 5
     trace_max_turn_events: int = 128
     agent_memory_enabled: bool = False
@@ -2280,6 +2281,11 @@ class OgMemConfig:
             ),
             sql_schema_connection_string=_resolve(
                 storage.get("schema_connection_string"), "STORAGE_SCHEMA_CONNECTION_STRING", None,
+            ),
+            tenancy_enforce_db_isolation=_resolve_bool(
+                (raw.get("tenancy") or {}).get("enforce_db_isolation"),
+                "OGMEM_ENFORCE_DB_ISOLATION",
+                False,
             ),
             sql_pool_size=_resolve_with_alias(
                 storage.get("pool_size"), "STORAGE_DB_POOL_SIZE", "SQL_POOL_SIZE",

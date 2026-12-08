@@ -1151,6 +1151,7 @@ class MemoryService:
                     pool_size=self._cfg.sql_pool_size,
                     dialect=self._cfg.sql_dialect,
                     deadline=deadline,
+                    enforce_db_isolation=self._cfg.tenancy_enforce_db_isolation,
                     **schema_options,
                 )
             return self._sql_pool
