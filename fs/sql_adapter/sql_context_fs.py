@@ -17,7 +17,7 @@ import threading
 import time
 import uuid
 from collections.abc import Mapping
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from datetime import UTC, datetime
 from urllib.parse import unquote
 
@@ -41,10 +41,12 @@ from core.resource_identity import (
     resolve_workspace_root_binding_state,
     validate_resource_uri_slug,
 )
+from core.tenant_scope import current_tenant_scope
 from fs.access_control import check_uri_access
 from fs.sql_adapter.outbox_receipt import projection_receipt_sql
 from fs.sql_adapter.pool import PoolAdapterMixin, SharedConnectionPool
 from fs.sql_adapter.relation_endpoints import lock_relation_endpoints
+from fs.sql_adapter.tenant_fence import account_fence_scope, try_session_account_fence
 
 def _stored_node_metadata(raw, created_at, updated_at, version):
     meta = json.loads(raw) if isinstance(raw, str) else dict(raw or {})
@@ -708,17 +710,29 @@ class SQLContextFS(PoolAdapterMixin):
                 self._connection_string,
                 connect_timeout=connect_timeout,
             )
-            self.bind_tenant(conn, ctx.account_id)
-            with conn.cursor() as cur:
+            tenant_bound = False
+            scope = current_tenant_scope()
+            needs_fence = self.sql_dialect.capabilities.supports_rls and (
+                scope is None or scope.worker_mode != "tenant_purge"
+            )
+            with ExitStack() as lifetime, conn.cursor() as cur:
                 while True:
                     remaining = deadline - time.monotonic()
                     if remaining <= 0:
                         raise TimeoutError("timed out acquiring SQL tool-output mutation lock")
+                    if not tenant_bound:
+                        if needs_fence:
+                            if not try_session_account_fence(conn, cur, ctx.account_id):
+                                time.sleep(min(_TOOL_OUTPUT_LOCK_POLL_SECONDS, remaining))
+                                continue
+                            lifetime.enter_context(account_fence_scope(conn, ctx.account_id))
+                        self.bind_tenant(conn, ctx.account_id)
+                        tenant_bound = True
                     acquired = self.sql_dialect.try_session_lock(cur, lock_key)
                     if acquired:
                         break
                     time.sleep(min(_TOOL_OUTPUT_LOCK_POLL_SECONDS, remaining))
-            yield conn
+                yield conn
         finally:
             try:
                 if acquired and conn is not None:

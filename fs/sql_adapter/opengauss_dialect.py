@@ -12,10 +12,7 @@ from fs.sql_adapter.dialect import OPENGAUSS, DialectCapabilities
 from fs.sql_adapter.postgresql_dialect import PostgreSQLDialect
 
 _POLICY_TABLE_RE = re.compile(r"CREATE POLICY\s+\w+\s+ON\s+(\w+)", re.IGNORECASE)
-_WITH_CHECK_RE = re.compile(
-    r"\n\s*WITH CHECK \(account_id = current_setting\('app\.account_id'\)\)",
-    re.IGNORECASE,
-)
+_WITH_CHECK_RE = re.compile(r"\bWITH\s+CHECK\s*\(", re.IGNORECASE)
 
 
 _ADD_COLUMN_RE = re.compile(
@@ -37,17 +34,46 @@ def _add_column_if_missing(match: re.Match[str]) -> str:
     END IF;
 END $$;"""
 
-def _tenant_write_constraints(table_names: list[str]) -> str:
+def _strip_write_checks(schema_sql: str):
+    guards = {}
+    fragments = []
+    previous = 0
+    for match in _WITH_CHECK_RE.finditer(schema_sql):
+        depth, quoted, end = 1, False, match.end()
+        while depth and end < len(schema_sql):
+            char = schema_sql[end]
+            if char == "'":
+                if quoted and end + 1 < len(schema_sql) and schema_sql[end + 1] == "'":
+                    end += 2
+                    continue
+                quoted = not quoted
+            elif not quoted:
+                depth += (char == "(") - (char == ")")
+            end += 1
+        if depth:
+            raise ValueError("Unbalanced policy WITH CHECK expression")
+        predicate = schema_sql[match.end():end - 1]
+        policies = list(_POLICY_TABLE_RE.finditer(schema_sql[:match.start()]))
+        if policies and not re.search(r"\bSELECT\b", predicate, re.IGNORECASE):
+            table = policies[-1].group(1)
+            if table not in {"knowledge_bases", "knowledge_base_members", "document_resource_bindings",
+                             "document_resource_pending_uploads"}:
+                guards[table] = predicate
+        fragments.append(schema_sql[previous:match.start()])
+        previous = end
+    fragments.append(schema_sql[previous:])
+    return "".join(fragments), guards
+
+
+def _tenant_write_constraints(guards: dict[str, str]) -> str:
     return "\n".join(
         f"""
-DO $$ BEGIN
-    ALTER TABLE {table_name}
-        ADD CONSTRAINT {table_name}_tenant_write_guard
-        CHECK (account_id = current_setting('app.account_id')) NOT VALID;
-EXCEPTION WHEN duplicate_object THEN NULL;
-END $$;
+ALTER TABLE {table_name} DROP CONSTRAINT IF EXISTS {table_name}_tenant_write_guard;
+ALTER TABLE {table_name}
+    ADD CONSTRAINT {table_name}_tenant_write_guard
+    CHECK ({predicate}) NOT VALID;
 """
-        for table_name in table_names
+        for table_name, predicate in guards.items()
     )
 
 
@@ -77,14 +103,13 @@ class OpenGaussDialect(PostgreSQLDialect):
                        "ON DUPLICATE KEY UPDATE NOTHING", (account_id,))
 
     def prepare_schema(self, schema_sql: str) -> str:
-        table_names = list(dict.fromkeys(_POLICY_TABLE_RE.findall(schema_sql)))
-        sql = schema_sql.replace(
-            "current_setting('app.account_id', true)",
-            "current_setting('app.account_id')",
+        sql = re.sub(
+            r"current_setting\(('app\.[^']+'),\s*true\)",
+            r"current_setting(\1)", schema_sql,
         )
-        sql = _WITH_CHECK_RE.sub("", sql)
+        sql, guards = _strip_write_checks(sql)
         sql = _ADD_COLUMN_RE.sub(_add_column_if_missing, sql)
-        return sql + "\n" + _tenant_write_constraints(table_names)
+        return sql + "\n" + _tenant_write_constraints(guards)
 
     def validate_connection(self, cursor: Any) -> None:
         cursor.execute("SHOW sql_compatibility")
