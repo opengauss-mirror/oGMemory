@@ -857,6 +857,23 @@ class TestOpenAILLM:
 
 
 class TestCachedOpenAILLM:
+    def test_identical_prompts_are_cached_for_each_tenant(self, fake_client: Mock):
+        from providers.token_tracker import usage_scope
+
+        fake_client.chat.completions.create.side_effect = [
+            _chat_response(content='{"value": 1}'),
+            _chat_response(content='{"value": 2}'),
+        ]
+        llm = openai_llm_module.CachedOpenAILLM(api_key="test-key")
+        schema = {"type": "object"}
+        with usage_scope("account-a"):
+            assert llm.complete_json("repeat", schema) == {"value": 1}
+        with usage_scope("account-b"):
+            assert llm.complete_json("repeat", schema) == {"value": 2}
+        with usage_scope("account-a"):
+            assert llm.complete_json("repeat", schema) == {"value": 1}
+        assert fake_client.chat.completions.create.call_count == 2
+
     def test_cache_hit_and_stats(self, fake_client: Mock):
         fake_client.chat.completions.create.return_value = _chat_response(content='{"value": 1}')
         llm = openai_llm_module.CachedOpenAILLM(api_key="test-key", cache_max_size=2)

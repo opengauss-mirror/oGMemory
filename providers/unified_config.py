@@ -789,6 +789,7 @@ class OgMemConfig:
     # -- Index service ---------------------------------------------------------
     index_interval: int = 30
     index_workers: int = 1
+    outbox_per_tenant_cap: int = 4
 
     # -- Identity --------------------------------------------------------------
     account_id: str = "acct-demo"
@@ -946,6 +947,8 @@ class OgMemConfig:
     def __post_init__(self) -> None:
         if type(self.migration_snapshot_timeout_seconds) is not int or self.migration_snapshot_timeout_seconds <= 0:
             raise ValueError("storage.migration_snapshot_timeout_seconds must be a positive integer")
+        if type(self.outbox_per_tenant_cap) is not int or self.outbox_per_tenant_cap < 1:
+            raise ValueError("index.per_tenant_cap must be a positive integer")
         if self.extraction_engine not in {"llm", "deterministic"}:
             raise ValueError("memory.extraction.engine must be llm or deterministic")
         self.deterministic_config()
@@ -2413,6 +2416,7 @@ class OgMemConfig:
             # Index
             index_interval=_resolve(idx.get("interval"), "INDEX_INTERVAL", 30, int),
             index_workers=_resolve(idx.get("workers"), "INDEX_WORKERS", 1, int),
+            outbox_per_tenant_cap=_resolve(idx.get("per_tenant_cap"), "OGMEM_OUTBOX_PER_TENANT_CAP", 4, int),
             # Identity
             account_id=_resolve(ident.get("account_id"), "OG_ACCOUNT_ID", "acct-demo"),
             user_id=_resolve(ident.get("user_id"), "OG_USER_ID", "u-alice"),

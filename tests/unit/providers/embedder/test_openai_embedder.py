@@ -233,7 +233,7 @@ class TestOpenAIEmbedder:
         assert [c.kwargs["timeout"] for c in fake_client.with_options.call_args_list] == [5, 2]
 
     def test_batch_usage_scopes_compose_with_cache(self, fake_client):
-        from providers.token_tracker import distributed_usage_scope, _embedding_inputs
+        from providers.token_tracker import _embedding_inputs, distributed_usage_scope, usage_scope
 
         fake_client.embeddings.create.side_effect = lambda **kw: _embedding_response(
             [[float(text)] for text in kw["input"]]
@@ -241,7 +241,8 @@ class TestOpenAIEmbedder:
         embedder = openai_embedder_module.CachedOpenAIEmbedder(
             api_key="test", dimension=1, batch_size=2,
         )
-        embedder.embed_texts(["1"])
+        with usage_scope("run"):
+            embedder.embed_texts(["1"])
         scopes = []
         embedder.token_tracker.record_embed = Mock(
             side_effect=lambda *a, **kw: scopes.append(_embedding_inputs.get())
@@ -332,6 +333,27 @@ class TestOpenAIEmbedder:
 
 
 class TestCachedOpenAIEmbedder:
+    @pytest.fixture(autouse=True)
+    def cache_tenant(self):
+        from providers.token_tracker import usage_scope
+
+        with usage_scope("cache-test-tenant"):
+            yield
+
+    def test_mixed_batch_reuses_each_tenants_vector(self, fake_client: Mock):
+        from providers.token_tracker import distributed_usage_scope, usage_scope
+
+        fake_client.embeddings.create.return_value = _embedding_response([[1.0], [2.0]])
+        embedder = openai_embedder_module.CachedOpenAIEmbedder(api_key="test", dimension=1)
+        inputs = [(("account-a", "user:alice"), 1), (("account-b", "user:bob"), 1)]
+        with distributed_usage_scope({}, inputs=inputs):
+            assert embedder.embed_texts(["same text", "same text"]) == [[1.0], [2.0]]
+        with usage_scope("account-a"):
+            assert embedder.embed_texts(["same text"]) == [[1.0]]
+        with usage_scope("account-b"):
+            assert embedder.embed_texts(["same text"]) == [[2.0]]
+        assert fake_client.embeddings.create.call_count == 1
+
     def test_inherited_deadline_capability_dispatches_through_cached_override(
         self,
         fake_client: Mock,
@@ -566,8 +588,9 @@ class TestEmbedDeadlineBudget:
         self, fake_client, monkeypatch
     ):
         import time as _time
-        from openai import APITimeoutError
+
         import httpx
+        from openai import APITimeoutError
         monkeypatch.setenv("OGMEM_EMBED_RETRIES", "2")
         monkeypatch.setenv("OGMEM_EMBED_BASE_DELAY", "30")  # >> the budget
         deadline_client = Mock()
