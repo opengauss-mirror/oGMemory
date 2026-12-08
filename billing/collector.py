@@ -11,6 +11,7 @@ import time
 from collections import defaultdict, deque
 from collections.abc import Callable
 from concurrent.futures import Future
+from dataclasses import replace
 from pathlib import Path
 from typing import Any, TypeVar
 from urllib.parse import quote
@@ -68,7 +69,7 @@ class MeteringCollector:
         self._flush_request = threading.Lock()
         self._credit_queue: deque[CreditUsageEvent] = deque()
         self._cost_queue: deque[InternalCostEvent] = deque()
-        self._trace_buckets: dict[tuple[str, str, str, str, str, str, str], dict[str, Any]] = {}
+        self._trace_buckets: dict[tuple[str, str, str, str, str, str, str, str, str], dict[str, Any]] = {}
         self._pending_trace_ids = 0
         self._dropped_events = self._flushed_credit_events = self._flushed_cost_events = self._wal_spills = 0
         self._wake, self._stop = threading.Event(), threading.Event()
@@ -100,6 +101,7 @@ class MeteringCollector:
         account_id: str | None = None, user_id: str | None = None, agent_id: str | None = None,
         session_id: str | None = None, trace_id: str | None = None, transport: str | None = None,
         billing_mode: str | None = None, metadata: dict[str, Any] | None = None, occurred_at: Any | None = None,
+        rate_card_id: str = "default", resolve_subscription: bool = False,
     ) -> CreditUsageEvent | None:
         """Compute deterministic credits and enqueue a public-ledger event."""
         try:
@@ -123,6 +125,7 @@ class MeteringCollector:
             resolved_session, resolved_trace = _inherit(session_id, "session_id"), _inherit(trace_id, "trace_id")
             resolved_transport = str(transport or _inherit(None, "transport", "http") or "http")
             resolved_mode = str(billing_mode or _inherit(None, "billing_mode", "managed") or "managed")
+            rate_card_id = str(rate_card_id or "default")
             ts = ensure_utc(occurred_at) if occurred_at is not None else utc_now()
 
             units = max(0, int(input_units or 0))
@@ -130,16 +133,10 @@ class MeteringCollector:
                 raise ValueError("input_units must be an integer within the ledger range")
             clean_idem = str(idempotency_key).strip() if idempotency_key is not None else ""
 
-            if meter_key == MeterKey.OP_TRACE_INGEST:
-                self._enqueue_trace_ingest(
-                    account_id=resolved_account, user_id=resolved_user, agent_id=resolved_agent, session_id=resolved_session,
-                    trace_id=resolved_trace, transport=resolved_transport, stage=stage, billing_mode=resolved_mode,
-                    occurred_at=ts, event_count=max(1, units or 1), trace_event_id=clean_idem or str(uuid4()),
-                )
-                return None
-
-            milli_credits, rc_version = self._calculator.calculate_operation_credits(meter_key, input_units=units, sub_operation=sub_operation, billing_mode=resolved_mode)
-            if clean_idem:
+            is_trace = meter_key == MeterKey.OP_TRACE_INGEST
+            if is_trace:
+                idem = clean_idem or str(uuid4())
+            elif clean_idem:
                 idem = clean_idem if clean_idem.startswith("credit:") else f"credit:{resolved_account}:{meter_key}:{clean_idem}"
             else:
                 req_token = (
@@ -152,29 +149,76 @@ class MeteringCollector:
             event = CreditUsageEvent(
                 account_id=resolved_account, user_id=resolved_user, agent_id=resolved_agent, session_id=resolved_session,
                 trace_id=resolved_trace, transport=resolved_transport, stage=stage, meter_key=meter_key,
-                billing_mode=resolved_mode, input_units=units, unit_name=unit_name, milli_credits=milli_credits,
-                rate_card_version=rc_version, idempotency_key=_bounded_idempotency_key(idem), occurred_at=ts,
-                metadata=sanitize_customer_payload(dict(metadata or {})),
+                billing_mode=resolved_mode, input_units=max(1, units) if is_trace else units,
+                unit_name=unit_name, milli_credits=0, occurred_at=ts,
+                idempotency_key=idem if is_trace else _bounded_idempotency_key(idem),
+                metadata={} if is_trace else sanitize_customer_payload(dict(metadata or {})),
             )
+            if resolve_subscription:
+                try:
+                    resolved_mode, selected_card = self._operation_rate(event, rate_card_id, bool(billing_mode))
+                    if not is_trace:
+                        self._calculator.sync_from_store(strict=True, if_changed=True)
+                    rate_card_id = selected_card
+                except Exception:
+                    with self._flush_lock:
+                        with self._lock:
+                            if self._closed:
+                                return None
+                        pending = {**event.to_dict(), "sub_operation": sub_operation or "*",
+                                   "rate_card_id": rate_card_id, "explicit_mode": bool(billing_mode)}
+                        self._durability_failed |= not self._spill_to_wal([], [], unpriced=[pending])
+                    return None
+            if is_trace:
+                self._enqueue_trace_ingest(self._trace_bucket(event, resolved_mode, rate_card_id, sub_operation))
+                return None
+            event = self._price_credit_event(event, sub_operation, resolved_mode, rate_card_id)
             return event if self.enqueue_credit_event(event) else None
         except Exception:
             logger.debug("record_credit_operation failed", exc_info=True)
             return None
 
-    def _enqueue_trace_ingest(
-        self, *, account_id: str, user_id: str, agent_id: str, session_id: str, trace_id: str,
-        transport: str, stage: str, billing_mode: str, occurred_at: Any, event_count: int, trace_event_id: str,
-    ) -> bool:
+    def _operation_rate(self, event: CreditUsageEvent, rate_card_id: str, explicit_mode: bool) -> tuple[str, str]:
+        pricing = self._store.get_account_pricing_at(event.account_id, event.occurred_at)
+        if pricing is None:
+            return event.billing_mode, rate_card_id
+        mode, card = pricing
+        return event.billing_mode if explicit_mode else mode, card
+
+    def _price_credit_event(self, event: CreditUsageEvent, sub_operation: str, mode: str, rate_card_id: str) -> CreditUsageEvent:
+        milli_credits, version = self._calculator.calculate_operation_credits(
+            event.meter_key, input_units=event.input_units, sub_operation=sub_operation,
+            billing_mode=mode, rate_card_id=rate_card_id, occurred_at=event.occurred_at,
+        )
+        metadata = event.metadata if rate_card_id == "default" else {**event.metadata, "rate_card_id": rate_card_id}
+        return replace(event, billing_mode=mode, milli_credits=milli_credits, rate_card_version=version, metadata=metadata)
+
+    @staticmethod
+    def _trace_bucket(event: CreditUsageEvent, mode: str, rate_card_id: str, sub_operation: str) -> dict[str, Any]:
+        return {
+            "account_id": event.account_id, "user_id": event.user_id, "agent_id": event.agent_id,
+            "session_id": event.session_id, "trace_id": event.trace_id, "transport": event.transport,
+            "stage": event.stage, "billing_mode": mode, "occurred_at": event.occurred_at,
+            "events": {event.idempotency_key: event.input_units}, "event_count": event.input_units,
+            "event_times": {event.idempotency_key: event.occurred_at},
+            "rate_card_id": rate_card_id, "sub_operation": sub_operation or "*",
+        }
+
+    def _enqueue_trace_ingest(self, incoming: dict[str, Any]) -> bool:
+        trace_event_id, event_count = next(iter(incoming["events"].items()))
         try:
-            for field in (account_id, user_id, agent_id, session_id, trace_id, transport, stage, billing_mode, trace_event_id):
-                field.encode("utf-8")
+            trace_event_id.encode("utf-8")
+            for field in incoming.values():
+                if isinstance(field, str):
+                    field.encode("utf-8")
         except (UnicodeEncodeError, AttributeError):
             logger.warning("Dropping non-UTF-8 trace event")
             with self._lock:
                 self._dropped_events += 1
             return False
-        hour_iso = iso_utc(floor_hour(occurred_at))
-        key = (account_id, user_id, agent_id, session_id, hour_iso, billing_mode, stage)
+        hour_iso = iso_utc(floor_hour(incoming["occurred_at"]))
+        key = (incoming["account_id"], incoming["user_id"], incoming["agent_id"], incoming["session_id"],
+               hour_iso, incoming["billing_mode"], incoming["stage"], incoming["rate_card_id"], incoming["sub_operation"])
         with self._lock:
             if self._closed:
                 return False
@@ -186,14 +230,10 @@ class MeteringCollector:
                 self._dropped_events += 1
                 return False
             if bucket is None:
-                bucket = {
-                    "account_id": account_id, "user_id": user_id, "agent_id": agent_id,
-                    "session_id": session_id, "trace_id": trace_id, "transport": transport,
-                    "stage": stage, "billing_mode": billing_mode, "occurred_at": occurred_at,
-                    "events": {}, "event_count": 0,
-                }
-                self._trace_buckets[key] = bucket
-            bucket["events"][trace_event_id] = event_count
+                self._trace_buckets[key] = bucket = incoming
+            else:
+                bucket["events"][trace_event_id] = event_count
+                bucket["event_times"][trace_event_id] = incoming["occurred_at"]
             bucket["event_count"] = count + event_count
             self._pending_trace_ids += 1
             should_wake = bucket["event_count"] >= self._flush_batch_size
@@ -292,31 +332,52 @@ class MeteringCollector:
         if not isinstance(raw, dict) or not isinstance(raw.get("account_id"), str) or not raw["account_id"].strip() or not isinstance(raw.get("events"), dict):
             raise ValueError("invalid trace_bucket record")
         raw["account_id"].encode("utf-8")
+        if raw["occurred_at"] is None:
+            raise ValueError("trace_bucket occurred_at is required")
         ts = ensure_utc(raw["occurred_at"])
+        event_times = raw.get("event_times")
+        if event_times is not None and not isinstance(event_times, dict):
+            raise ValueError("invalid trace_bucket event_times")
+        clean_times = {}
         clean_events: dict[str, int] = {}
         rejected = {}
         for eid, cnt in raw["events"].items():
             try:
                 eid.encode("utf-8")
-            except (AttributeError, UnicodeEncodeError):
+                if event_times is None:
+                    occurred_at = ts
+                else:
+                    timestamp = event_times.get(eid)
+                    if not isinstance(timestamp, str):
+                        raise ValueError("invalid trace event timestamp")
+                    occurred_at = ensure_utc(timestamp)
+            except (AttributeError, ValueError, OverflowError):
                 rejected[eid] = cnt
                 continue
             if type(cnt) is not int or not 0 < cnt <= _MAX_BIGINT:
                 rejected[eid] = cnt
                 continue
             clean_events[eid] = cnt
-        defaults = dict(user_id="", agent_id="", session_id="", trace_id="", transport="http", stage="trace_ingest", billing_mode="managed")
-        fields = {key: raw.get(key, default) for key, default in defaults.items()}
+            clean_times[eid] = occurred_at
+        defaults = dict(user_id="", agent_id="", session_id="", trace_id="", transport="http", stage="trace_ingest",
+                        billing_mode="managed", rate_card_id="default", sub_operation="*")
+        fields: dict[str, Any] = {key: raw.get(key, default) for key, default in defaults.items()}
         for val in fields.values():
             if not isinstance(val, str):
                 raise ValueError("invalid trace_bucket field")
             val.encode("utf-8")
+        fields["rate_card_id"] = fields["rate_card_id"] or "default"
         count = sum(clean_events.values())
-        return {"account_id": raw["account_id"], "occurred_at": ts, "events": clean_events, "event_count": count, **fields}, rejected
+        return {"account_id": raw["account_id"], "occurred_at": ts, "events": clean_events,
+                "event_times": clean_times, "event_count": count, **fields}, rejected
 
     @staticmethod
     def _trace_scope(bucket: dict[str, Any]) -> str:
-        return trace_scope_key(bucket["occurred_at"], bucket["user_id"], bucket["agent_id"], bucket["session_id"], bucket["billing_mode"], bucket["stage"])
+        return trace_scope_key(
+            bucket["occurred_at"], bucket["user_id"], bucket["agent_id"], bucket["session_id"],
+            bucket["billing_mode"], bucket["stage"], rate_card_id=bucket["effective_rate_card_id"],
+            rate_card_match=bucket["rate_card_match"],
+        )
 
     def _quarantine_trace_overflow(self, bucket: dict[str, Any], rejected: dict[str, int]) -> None:
         if self._wal_dir is not None:
@@ -328,11 +389,38 @@ class MeteringCollector:
         with self._lock:
             self._dropped_events += len(rejected)
 
-    def _materialize_trace_buckets(self, buckets: list[dict[str, Any]], seen_hashes: set[str], totals: TraceTotals) -> list[CreditUsageEvent]:
-        events = []
+    def _quote_trace_buckets(self, buckets: list[dict[str, Any]]) -> list[tuple[dict[str, Any], Callable[[int], int]]]:
+        quoted = []
         for bucket in buckets:
+            groups = {}
+            for eid, count in bucket["events"].items():
+                occurred_at = bucket["event_times"][eid]
+                card, version, match, price = self._calculator.operation_credit_quote(
+                    MeterKey.OP_TRACE_INGEST, billing_mode=bucket["billing_mode"], sub_operation=bucket["sub_operation"],
+                    rate_card_id=bucket["rate_card_id"], occurred_at=occurred_at,
+                )
+                key = (floor_hour(occurred_at), card, version, match)
+                if key not in groups:
+                    priced = {**bucket, "occurred_at": occurred_at, "effective_rate_card_id": card,
+                              "rate_card_version": version, "rate_card_match": match,
+                              "events": {}, "event_times": {}, "event_count": 0}
+                    groups[key] = priced
+                    quoted.append((priced, price))
+                priced = groups[key]
+                priced["events"][eid] = count
+                priced["event_times"][eid] = occurred_at
+                priced["event_count"] += count
+        return quoted
+
+    def _materialize_trace_buckets(self, buckets: list[tuple[dict[str, Any], Callable[[int], int]]],
+                                   seen_hashes: set[str], totals: TraceTotals) -> list[CreditUsageEvent]:
+        events = []
+        for bucket, price in buckets:
             acct = bucket["account_id"]
             scope = self._trace_scope(bucket)
+            version = bucket["rate_card_version"]
+            rate_card_id = bucket["effective_rate_card_id"]
+            match = bucket["rate_card_match"]
             fresh: dict[str, tuple[str, int]] = {}
             for eid, cnt in bucket["events"].items():
                 h = trace_id_hash(eid)
@@ -340,9 +428,6 @@ class MeteringCollector:
                     fresh.setdefault(h, (eid, cnt))
             if not fresh:
                 continue
-            version, price = self._calculator.operation_credit_pricer(
-                MeterKey.OP_TRACE_INGEST, billing_mode=bucket["billing_mode"],
-            )
             prior_units, prior_milli = totals.get(scope, {}).get(version, (0, 0))
             new_units = sum(count for _, count in fresh.values())
             total_units = prior_units + new_units
@@ -365,6 +450,11 @@ class MeteringCollector:
             seen_hashes.update(fresh_hashes)
             fresh_hashes.sort()
             digest = hashlib.sha256(f"{scope}:{''.join(fresh_hashes)}".encode("ascii")).hexdigest()[:24]
+            metadata = {"coalesced_event_count": new_units, "trace_id_hashes": fresh_hashes}
+            if rate_card_id != "default":
+                metadata["rate_card_id"] = rate_card_id
+            if match != ("*", "*"):
+                metadata["rate_card_match"] = list(match)
             event = CreditUsageEvent(
                 account_id=acct, user_id=bucket["user_id"], agent_id=bucket["agent_id"], session_id=bucket["session_id"],
                 trace_id=bucket["trace_id"], transport=bucket["transport"], stage=bucket["stage"],
@@ -372,18 +462,23 @@ class MeteringCollector:
                 unit_name="events", milli_credits=delta_milli, rate_card_version=version,
                 idempotency_key=f"credit:{acct}:{MeterKey.OP_TRACE_INGEST}:{digest}",
                 occurred_at=bucket["occurred_at"],
-                metadata={"coalesced_event_count": new_units, "trace_id_hashes": fresh_hashes},
+                metadata=metadata,
             )
             update_trace_totals(totals, event)
             events.append(event)
         return events
 
-    def _encode_wal_lines(self, credit_events: list[CreditUsageEvent], cost_events: list[InternalCostEvent], trace_buckets: list[dict[str, Any]] | None = None) -> dict[str, list[bytes]]:
+    def _encode_wal_lines(self, credit_events: list[CreditUsageEvent], cost_events: list[InternalCostEvent],
+                          trace_buckets: list[dict[str, Any]] | None = None, unpriced: list[dict[str, Any]] | None = None) -> dict[str, list[bytes]]:
         encoded: dict[str, list[bytes]] = defaultdict(list)
-        for rtype, items in (("credit", credit_events), ("cost", cost_events), ("trace_bucket", trace_buckets or [])):
+        for rtype, items in (("credit", credit_events), ("cost", cost_events), ("trace_bucket", trace_buckets or []), ("unpriced_credit", unpriced or [])):
             for item in items:
                 try:
-                    payload = {**item, "occurred_at": iso_utc(ensure_utc(item["occurred_at"]))} if rtype == "trace_bucket" else item.to_dict()
+                    if rtype == "trace_bucket":
+                        payload = {**item, "occurred_at": iso_utc(item["occurred_at"]),
+                                   "event_times": {eid: iso_utc(item["event_times"][eid]) for eid in item["events"]}}
+                    else:
+                        payload = item if rtype == "unpriced_credit" else item.to_dict()
                     line = _encode_wal_record(rtype, payload)
                     encoded[_wal_account(str(payload["account_id"]))].append(line)
                 except (KeyError, TypeError, ValueError, OverflowError, UnicodeEncodeError) as exc:
@@ -415,15 +510,16 @@ class MeteringCollector:
             logger.error("Failed to write billing WAL %s: %s", target.name, exc)
             return False
 
-    def _spill_to_wal(self, credit_events: list[CreditUsageEvent], cost_events: list[InternalCostEvent], trace_buckets: list[dict[str, Any]] | None = None) -> bool:
+    def _spill_to_wal(self, credit_events: list[CreditUsageEvent], cost_events: list[InternalCostEvent],
+                      trace_buckets: list[dict[str, Any]] | None = None, *, unpriced: list[dict[str, Any]] | None = None) -> bool:
         tb_list = trace_buckets or []
-        if not credit_events and not cost_events and not tb_list:
+        if not credit_events and not cost_events and not tb_list and not unpriced:
             return True
         if self._wal_dir is None:
             with self._lock:
-                self._dropped_events += len(credit_events) + len(cost_events) + len(tb_list)
+                self._dropped_events += len(credit_events) + len(cost_events) + len(tb_list) + len(unpriced or [])
             return False
-        encoded = self._encode_wal_lines(credit_events, cost_events, tb_list)
+        encoded = self._encode_wal_lines(credit_events, cost_events, tb_list, unpriced)
         spills = dropped = 0
         for account, lines in encoded.items():
             target = self._wal_dir / f"wal-{int(time.time() * 1000)}-{uuid4().hex[:8]}-{account}.jsonl"
@@ -436,7 +532,13 @@ class MeteringCollector:
             self._dropped_events += dropped
         return spills > 0 and dropped == 0
 
-    def _write_trace_buckets(self, buckets: list[dict[str, Any]]) -> tuple[int, list[dict[str, Any]]]:
+    def _write_trace_buckets(self, buckets: list[dict[str, Any]], *, refresh_catalog: bool = False) -> tuple[int, list[dict[str, Any]]]:
+        if buckets and refresh_catalog:
+            try:
+                self._calculator.sync_from_store(strict=True, if_changed=True)
+            except Exception:
+                logger.warning("Billing rate catalog refresh failed; retaining trace input", exc_info=True)
+                return 0, buckets
         by_account = defaultdict(list)
         for bucket in buckets:
             by_account[bucket["account_id"]].append(bucket)
@@ -444,15 +546,18 @@ class MeteringCollector:
         for account, group in by_account.items():
             for offset in range(0, len(group), self._flush_batch_size):
                 chunk = group[offset : offset + self._flush_batch_size]
-                hashes = {trace_id_hash(event_id) for bucket in chunk for event_id in bucket["events"]}
-                scopes = {self._trace_scope(bucket) for bucket in chunk}
+                quoted = []
                 try:
+                    quoted = self._quote_trace_buckets(chunk)
+                    hashes = {trace_id_hash(event_id) for bucket in chunk for event_id in bucket["events"]}
+                    scopes = {self._trace_scope(bucket) for bucket, _ in quoted}
                     written += self._store.write_trace_events(
-                        account, hashes, scopes, lambda seen, totals, chunk=chunk: self._materialize_trace_buckets(chunk, seen, totals),
+                        account, hashes, scopes, lambda seen, totals, quoted=quoted: self._materialize_trace_buckets(quoted, seen, totals),
                     )
                 except Exception:
                     logger.warning("BillingStore trace flush failed; retaining trace input", exc_info=True)
-                    failed.extend(group[offset:])
+                    failed.extend((bucket for bucket, _ in quoted) if quoted else chunk)
+                    failed.extend(group[offset + len(chunk):])
                     break
         with self._lock:
             self._flushed_credit_events += written
@@ -461,9 +566,11 @@ class MeteringCollector:
     def _replay_wal_locked(self) -> tuple[int, bool, set[str | None]]:
         blocked_accounts: set[str | None] = set()
         replayed, all_ok = 0, True
+        catalog_ready = None
         wal_files = self._wal_dir.glob("wal-*.jsonl") if self._wal_dir is not None else ()
         for wal_file in sorted(wal_files):
             credit_batch, cost_batch, wal_buckets, corrupt_lines = [], [], [], []
+            pending_unpriced = False
             try:
                 raw_bytes = wal_file.read_bytes()
             except OSError as exc:
@@ -480,21 +587,52 @@ class MeteringCollector:
                 try:
                     rec = json.loads(trimmed.decode("utf-8"))
                     rtype = rec.get("type") if isinstance(rec, dict) else None
+                    ev_dict = rec.get("bucket" if rtype == "trace_bucket" else "event") if isinstance(rec, dict) else None
+                    if not isinstance(ev_dict, dict):
+                        raise ValueError("WAL record must contain an event object")
+                    if rtype in ("trace_bucket", "unpriced_credit"):
+                        if catalog_ready is None:
+                            try:
+                                self._calculator.sync_from_store(strict=True, if_changed=True)
+                            except Exception:
+                                catalog_ready = False
+                            else:
+                                catalog_ready = True
+                        if not catalog_ready:
+                            pending_unpriced = True
+                            if rtype == "trace_bucket" or ev_dict.get("meter_key") == MeterKey.OP_TRACE_INGEST:
+                                blocked_accounts.add(_wal_account(ev_dict["account_id"]))
+                            continue
                     if rtype == "trace_bucket":
-                        bucket, rejected = self._validate_trace_bucket(rec.get("bucket"))
+                        bucket, rejected = self._validate_trace_bucket(ev_dict)
                         if bucket["events"]:
                             wal_buckets.append(bucket)
                         if rejected:
-                            payload = {**rec["bucket"], "events": rejected}
+                            payload = {**ev_dict, "events": rejected}
                             corrupt_lines.append(json.dumps({"type": rtype, "bucket": payload}, ensure_ascii=True).encode("ascii"))
                         continue
-                    ev_dict = rec.get("event") if isinstance(rec, dict) else None
-                    if not isinstance(ev_dict, dict):
-                        raise ValueError("WAL record must contain an event object")
-                    if rtype not in ("credit", "cost"):
+                    if rtype not in ("credit", "cost", "unpriced_credit"):
                         raise ValueError(f"unknown WAL record type: {rtype!r}")
-                    is_credit = rtype == "credit"
+                    is_credit = rtype != "cost"
                     event = (CreditUsageEvent if is_credit else InternalCostEvent).from_dict(ev_dict)
+                    if rtype == "unpriced_credit":
+                        sub_operation, rate_card_id = ev_dict["sub_operation"], ev_dict["rate_card_id"]
+                        explicit_mode = ev_dict["explicit_mode"]
+                        if (not isinstance(sub_operation, str) or not isinstance(rate_card_id, str) or type(explicit_mode) is not bool
+                                or not event.account_id or not event.idempotency_key or not ev_dict.get("event_id") or not ev_dict.get("occurred_at")
+                                or not self._is_valid_ledger_event(event)):
+                            raise ValueError("WAL record contains an invalid unpriced event")
+                        try:
+                            mode, rate_card_id = self._operation_rate(event, rate_card_id, explicit_mode)
+                        except Exception:
+                            pending_unpriced = True
+                            if event.meter_key == MeterKey.OP_TRACE_INGEST:
+                                blocked_accounts.add(_wal_account(event.account_id))
+                            continue
+                        if event.meter_key == MeterKey.OP_TRACE_INGEST:
+                            wal_buckets.append(self._trace_bucket(event, mode, rate_card_id, sub_operation))
+                            continue
+                        event = self._price_credit_event(event, sub_operation, mode, rate_card_id)
                     if not self._is_valid_ledger_event(event):
                         raise ValueError("WAL record contains an invalid event")
                     (credit_batch if is_credit else cost_batch).append(event)
@@ -513,7 +651,7 @@ class MeteringCollector:
                     all_ok = False
                     continue
                 logger.error("Quarantined %d corrupt WAL record(s) from %s", len(corrupt_lines), wal_file.name)
-            if rem_trace or rem_credit or rem_cost or len(ready) != len(wal_buckets):
+            if pending_unpriced or rem_trace or rem_credit or rem_cost or len(ready) != len(wal_buckets):
                 all_ok = False
                 continue
             try:
@@ -556,7 +694,7 @@ class MeteringCollector:
             cost_batch = list(self._cost_queue)
             self._cost_queue.clear()
         ready = [bucket for bucket in buckets if None not in blocked_accounts and _wal_account(bucket["account_id"]) not in blocked_accounts]
-        written_trace, deferred = self._write_trace_buckets(ready)
+        written_trace, deferred = self._write_trace_buckets(ready, refresh_catalog=True)
         deferred.extend(bucket for bucket in buckets if None in blocked_accounts or _wal_account(bucket["account_id"]) in blocked_accounts)
         written_credit, failed_credit = self._flush_chunks(credit_batch, is_credit=True)
         written_cost, failed_cost = self._flush_chunks(cost_batch, is_credit=False)

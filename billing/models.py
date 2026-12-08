@@ -267,6 +267,13 @@ class RateCardRule:
         )
 
 
+class RateCardPublicationExpiredError(ValueError):
+    def __init__(self, version: int, expired_rule_count: int) -> None:
+        super().__init__("rate card batch's effective window elapsed before publication")
+        self.version = version
+        self.expired_rule_count = expired_rule_count
+
+
 @dataclass(frozen=True)
 class CreditUsageEvent:
     """Customer-facing credit usage event (public ledger — never holds model/token details)."""

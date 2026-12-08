@@ -21,6 +21,7 @@ from billing.models import (
     CreditLedgerEntry,
     CreditUsageEvent,
     QuotaDecision,
+    RateCardPublicationExpiredError,
     RateCardRule,
     StorageSnapshot,
     ensure_utc,
@@ -210,6 +211,7 @@ class BillingService:
             trace_id=trace_id,
             transport=transport,
             billing_mode=billing_mode,
+            resolve_subscription=True,
             metadata=metadata,
         )
 
@@ -575,12 +577,22 @@ class BillingService:
         if not isinstance(raw_rules, list) or not raw_rules:
             raise ValueError("rules must be a non-empty list")
         parsed = [RateCardRule.from_dict(item) for item in raw_rules]
-        new_version = self._store.publish_rate_cards(parsed, preserve_version=False)
+        target = f"rate_card:{parsed[0].rate_card_id}"
+        account_id = str(getattr(ctx, "account_id", "") or "system")
+        try:
+            new_version = self._store.publish_rate_cards(parsed, preserve_version=False)
+        except RateCardPublicationExpiredError as exc:
+            self._record_audit(
+                ctx, account_id=account_id, target=target, action="billing.rate_card.publish_expired",
+                result="expired", details={"version": exc.version, "rule_count": len(parsed),
+                                           "expired_rule_count": exc.expired_rule_count},
+            )
+            raise
         self._calculator.sync_from_store()
         self._record_audit(
             ctx,
-            account_id=str(getattr(ctx, "account_id", "") or "system"),
-            target=f"rate_card:{parsed[0].rate_card_id}",
+            account_id=account_id,
+            target=target,
             action="billing.rate_card.published",
             details={"version": new_version, "rule_count": len(parsed)},
         )

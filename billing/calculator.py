@@ -5,7 +5,7 @@ from __future__ import annotations
 import logging
 import threading
 from collections.abc import Callable
-from datetime import datetime
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -47,8 +47,8 @@ def load_rate_card_yaml(
     rate_card_id = str(raw.get("rate_card_id") or "default")
     version = _require_int(raw.get("version", 1), "version", min_value=1)
     currency = str(raw.get("currency") or "USD")
-    now = utc_now()
-    default_eff_from = ensure_utc(raw["effective_from"]) if raw.get("effective_from") is not None else now
+    default_eff_from = (ensure_utc(raw["effective_from"]) if raw.get("effective_from") is not None
+                        else datetime.min.replace(tzinfo=UTC))
     default_eff_to = ensure_utc(raw["effective_to"]) if raw.get("effective_to") is not None else None
     rules: list[RateCardRule] = []
 
@@ -129,6 +129,7 @@ class CreditCalculator:
         self._lock = threading.RLock()
         self._sync_lock = threading.Lock()
         self._sync_generation = 0
+        self._catalog_revision: str | int | None = None
         self._next_transition_at: datetime | None = None
         self._store = store
         self._rate_card_path = rate_card_path
@@ -151,9 +152,12 @@ class CreditCalculator:
     def _index_rules_unlocked(self, now: datetime | None = None) -> None:
         ref = now if now is not None else utc_now()
         by_key: dict[tuple[str, str, str, str, str], tuple[tuple[int, int, datetime], RateCardRule]] = {}
-        latest_versions: dict[tuple[str, str], int] = {}
+        history = {}
         future_boundaries: list[datetime] = []
         for rule, source_prio in self._rule_entries:
+            lookup = (rule.rate_card_id, rule.card_kind, rule.meter_key, rule.match_provider, rule.match_model)
+            rank = (source_prio, rule.version, rule.effective_from)
+            history.setdefault(lookup, []).append((rank, rule))
             if rule.effective_from > ref:
                 future_boundaries.append(rule.effective_from)
                 continue
@@ -161,12 +165,15 @@ class CreditCalculator:
                 if rule.effective_to <= ref:
                     continue
                 future_boundaries.append(rule.effective_to)
-            lookup = (rule.rate_card_id, rule.card_kind, rule.meter_key, rule.match_provider, rule.match_model)
-            rank = (source_prio, rule.version, rule.effective_from)
             prev = by_key.get(lookup)
             if prev is None or rank >= prev[0]:
                 by_key[lookup] = (rank, rule)
-        self._active_index = {k: v[1] for k, v in by_key.items()}
+        self._active_index = {key: entry[1] for key, entry in by_key.items()}
+        self._historical_index = {
+            key: [rule for _, rule in sorted(reversed(entries), key=lambda entry: entry[0], reverse=True)]
+            for key, entries in history.items()
+        }
+        latest_versions: dict[tuple[str, str], int] = {}
         for rule in self._active_index.values():
             pair = (rule.rate_card_id, rule.card_kind)
             if rule.version > latest_versions.get(pair, 0):
@@ -186,17 +193,27 @@ class CreditCalculator:
     def credit_price_micros(self) -> int:
         return self._credit_price_micros
 
-    def sync_from_store(self) -> None:
+    def sync_from_store(self, *, strict: bool = False, if_changed: bool = False) -> None:
         """Load persisted rate cards from BillingStore, seeding defaults if empty."""
         if self._store is None:
             return
-        with self._sync_lock:
+        try:
+            revision_reader = getattr(self._store, "get_rate_catalog_revision", None)
+            revision = revision_reader() if callable(revision_reader) else None
             with self._lock:
-                start_gen = self._sync_generation
-            try:
+                if if_changed and revision is not None and revision == self._catalog_revision:
+                    return
+            with self._sync_lock:
+                if if_changed and callable(revision_reader):
+                    revision = revision_reader()
+                with self._lock:
+                    if if_changed and revision is not None and revision == self._catalog_revision:
+                        return
+                    start_gen = self._sync_generation
                 stored = self._store.list_rate_cards(active_only=False)
                 if not stored and self._default_rules:
                     self._store.publish_rate_cards(self._default_rules, preserve_version=True)
+                    revision = revision_reader() if callable(revision_reader) else None
                     stored = self._store.list_rate_cards(active_only=False)
                 if stored:
                     entries = [(r, 0) for r in self._default_rules] + [(r, 1) for r in stored]
@@ -204,10 +221,13 @@ class CreditCalculator:
                         if self._sync_generation != start_gen:
                             return
                         self._sync_generation += 1
+                        self._catalog_revision = revision
                         self._rule_entries = entries
                         self._index_rules_unlocked()
-            except Exception as exc:
-                logger.warning("Failed to sync billing rate cards from store: %s", exc)
+        except Exception as exc:
+            if strict:
+                raise
+            logger.warning("Failed to sync billing rate cards from store: %s", exc)
 
     def set_rules(self, rules: list[RateCardRule]) -> None:
         with self._lock:
@@ -227,6 +247,7 @@ class CreditCalculator:
         billing_mode: str = "managed",
         sub_operation: str = "*",
         rate_card_id: str = "default",
+        occurred_at: datetime | None = None,
     ) -> RateCardRule | None:
         candidates = (
             (rate_card_id, "credit_rule", meter_key, billing_mode, sub_operation),
@@ -239,6 +260,13 @@ class CreditCalculator:
             ("default", "credit_rule", meter_key, "*", "*"),
         )
         with self._lock:
+            if occurred_at is not None:
+                ref = ensure_utc(occurred_at)
+                for key in candidates:
+                    for rule in self._historical_index.get(key, ()):
+                        if rule.effective_from <= ref and (rule.effective_to is None or ref < rule.effective_to):
+                            return rule
+                return None
             self._ensure_fresh_index_unlocked()
             for key in candidates:
                 rule = self._active_index.get(key)
@@ -283,10 +311,12 @@ class CreditCalculator:
         billing_mode: str = "managed",
         rate_card_id: str = "default",
         prior_units_by_version: dict[int, int] | None = None,
+        occurred_at: datetime | None = None,
     ) -> tuple[int, int]:
         """Return ``(milli_credits, rate_card_version)`` for a customer operation."""
         version, price = self.operation_credit_pricer(
             meter_key, sub_operation=sub_operation, billing_mode=billing_mode, rate_card_id=rate_card_id,
+            occurred_at=occurred_at,
         )
         if price is _free_credits:
             return 0, version
@@ -295,17 +325,30 @@ class CreditCalculator:
 
     def operation_credit_pricer(
         self, meter_key: str, *, sub_operation: str = "*", billing_mode: str = "managed",
-        rate_card_id: str = "default",
+        rate_card_id: str = "default", occurred_at: datetime | None = None,
     ) -> tuple[int, Callable[[int], int]]:
         """Snapshot the selected version and its price for total operation units."""
+        _, version, _, price = self.operation_credit_quote(
+            meter_key, sub_operation=sub_operation, billing_mode=billing_mode,
+            rate_card_id=rate_card_id, occurred_at=occurred_at,
+        )
+        return version, price
+
+    def operation_credit_quote(
+        self, meter_key: str, *, sub_operation: str = "*", billing_mode: str = "managed",
+        rate_card_id: str = "default", occurred_at: datetime | None = None,
+    ) -> tuple[str, int, tuple[str, str], Callable[[int], int]]:
+        """Return the matched card, version, rule selectors, and pricing function."""
         if meter_key == MeterKey.OP_MEMORY_DELETE:
-            return self.active_version(rate_card_id), _free_credits
+            return rate_card_id, self.active_version(rate_card_id), ("*", "*"), _free_credits
         with self._lock:
             rule = self._find_credit_rule(
                 meter_key, billing_mode=billing_mode, sub_operation=sub_operation or "*", rate_card_id=rate_card_id,
+                occurred_at=occurred_at,
             )
             if rule is None:
-                return int(self._latest_versions.get((rate_card_id, "credit_rule"), 1)), _free_credits
+                version = int(self._latest_versions.get((rate_card_id, "credit_rule"), 1))
+                return rate_card_id, version, ("*", "*"), _free_credits
             multiplier = self._mode_multipliers.get(billing_mode, 1000) if rule.match_provider == "*" else 1000
 
         def price(total_units: int) -> int:
@@ -313,7 +356,7 @@ class CreditCalculator:
             raw_milli = int(rule.base_milli_credits) + steps * int(rule.step_milli_credits)
             return max(0, (raw_milli * multiplier + 500) // 1000)
 
-        return int(rule.version), price
+        return rule.rate_card_id, int(rule.version), (rule.match_provider, rule.match_model), price
 
     def calculate_storage_hourly_credits(
         self,

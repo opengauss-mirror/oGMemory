@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import base64
 import json
+import re
 from collections import defaultdict
 from dataclasses import replace
 from datetime import datetime, timedelta
 from typing import Any
+from uuid import uuid4
 
 from billing.models import (
     MILLI_CREDITS_PER_CREDIT,
@@ -75,11 +77,82 @@ def _require_limit(limit: Any) -> int:
     return max(1, min(1000, int(limit)))
 
 
+_PRICING_DEFAULTS = {"billing_mode": "managed", "plan_id": "free", "rate_card_id": "default"}
+_SUBSCRIPTION_PRICING = ("billing_mode", "plan_id")
+_PricingHistory = list[tuple[datetime | None, tuple[str, ...]]]
+_RATE_CATALOG_PREFIX = re.compile(rb'^\{"revision":"([0-9a-f]{32})","rules":')
+_RATE_CATALOG_PREFIX_SIZE = len(b'{"revision":"","rules":') + 32
+
+
+def _pricing_value(payload: dict[str, Any], fields: tuple[str, ...]) -> tuple[str, ...]:
+    return tuple(str(payload.get(field) or _PRICING_DEFAULTS[field]) for field in fields)
+
+
+def _pricing_history(payload: dict[str, Any] | None, fields: tuple[str, ...]) -> _PricingHistory:
+    if payload is None:
+        return []
+    if not isinstance(payload, dict):
+        raise ValueError("corrupted AGFS pricing record")
+    current = _pricing_value(payload, fields)
+    if "_pricing_history" not in payload:
+        return [(None, current)]
+    rows = payload["_pricing_history"]
+    if not isinstance(rows, list) or not rows:
+        raise ValueError("corrupted AGFS pricing history")
+    history: _PricingHistory = []
+    for row in rows:
+        if not isinstance(row, list) or len(row) != 2:
+            raise ValueError("corrupted AGFS pricing revision")
+        timestamp, values = row
+        if (timestamp is not None and not isinstance(timestamp, str)) or (
+            not isinstance(values, list) or len(values) != len(fields)
+            or not all(isinstance(value, str) and value for value in values)
+        ):
+            raise ValueError("corrupted AGFS pricing revision")
+        effective_at = ensure_utc(timestamp) if timestamp is not None else None
+        if history:
+            previous = history[-1][0]
+            if effective_at is None or (previous is not None and effective_at <= previous):
+                raise ValueError("corrupted AGFS pricing revision order")
+        history.append((effective_at, tuple(values)))
+    if history[-1][1] != current:
+        raise ValueError("AGFS pricing history does not match current pricing")
+    return history
+
+
+def _save_pricing_history(
+    payload: dict[str, Any], history: _PricingHistory, fields: tuple[str, ...], now: datetime,
+) -> None:
+    current = _pricing_value(payload, fields)
+    if not history or history[-1][1] != current:
+        previous = history[-1][0] if history else None
+        if previous is not None:
+            now = max(now, previous + timedelta(microseconds=1))
+        history = [*history, (now, current)]
+    payload["_pricing_history"] = [
+        [iso_utc(timestamp) if timestamp is not None else None, list(values)]
+        for timestamp, values in history
+    ]
+
+
+def _effective_pricing(history: _PricingHistory, at: datetime) -> tuple[str, ...] | None:
+    for effective_at, values in reversed(history):
+        if effective_at is None or effective_at <= at:
+            return values
+    return None
+
+
 class _AGFSBillingQueryMixin:
     """Query, ROOT cost-margin, rate-card, reconciliation, and Phase-2 ledger methods."""
 
     def _pending_ledger_path(self, account_id: str) -> str:
         return f"{self._account_dir(account_id)}/_pending_ledger.json"
+
+    def _clear_pending_ledger(self, path: str) -> None:
+        if self._stream_lease(path) is not None:
+            self._write_json(path, {"settled": True})
+        else:
+            self._remove_if_present(path)
 
     @staticmethod
     def _valid_seq(val: Any) -> int | None:
@@ -114,8 +187,15 @@ class _AGFSBillingQueryMixin:
         if self._read_bytes(p) is None:
             return
         raw = self._read_json(p, None)
+        if raw == {"settled": True}:
+            return
+        sub_path = self._subscription_path(account_id)
+        sub_raw = self._read_dict_or_raise_corrupt(sub_path, "subscription")
+        history = _pricing_history(sub_raw, _SUBSCRIPTION_PRICING)
         recorded_row: dict[str, Any] | None = None
         valid_marker = isinstance(raw, dict) and all(isinstance(raw.get(k), str) and bool(raw[k].strip()) for k in ("ledger_id", "idempotency_key", "month_key"))
+        pending_sub = raw.get("sub") if valid_marker else None
+        pending_history = _pricing_history(pending_sub, _SUBSCRIPTION_PRICING) if isinstance(pending_sub, dict) else []
         if valid_marker:
             lid, ikey, mkey, exp_seq = raw["ledger_id"], raw["idempotency_key"], raw["month_key"], self._valid_seq(raw.get("commit_seq"))
             lpath = self._ledger_path(account_id, mkey)
@@ -139,31 +219,28 @@ class _AGFSBillingQueryMixin:
                 seen_seqs.add(seq)
                 if seq > latest_seq:
                     latest_seq, recorded_row = seq, row
-            sub_check = self._read_dict_or_raise_corrupt(self._subscription_path(account_id), "subscription")
-            if sub_check is not None and (sub_seq := self._valid_seq(sub_check.get("_ledger_seq"))) is not None and latest_seq < sub_seq:
+            if sub_raw is not None and (sub_seq := self._valid_seq(sub_raw.get("_ledger_seq"))) is not None and latest_seq < sub_seq:
                 raise ValueError(f"corrupted pending ledger state: {p}")
 
         if recorded_row is not None:
             if valid_marker and not self._read_clean_ledger_rows_unlocked(account_id)[1]:
                 raise ValueError(f"corrupted ledger history for account: {account_id}")
             new_bal, rec_seq = int(recorded_row.get("balance_after", 0)), self._valid_seq(recorded_row.get("_commit_seq"))
-            if valid_marker:
-                sub_raw = self._read_json(self._subscription_path(account_id), None)
-                base_sub = AccountSubscription.from_dict(sub_raw) if isinstance(sub_raw, dict) else (AccountSubscription.from_dict(raw["sub"]) if isinstance(raw.get("sub"), dict) else AccountSubscription(account_id=account_id))
-            else:
-                sub_raw = self._read_dict_or_raise_corrupt(self._subscription_path(account_id), "subscription")
-                if sub_raw is None:
-                    self._ensure_plan_exists("free", "managed")
-                base_sub = AccountSubscription.from_dict(sub_raw) if sub_raw is not None else AccountSubscription(account_id=account_id, plan_id="free")
+            if len(pending_history) > len(history):
+                sub_raw, history = pending_sub, pending_history
+            if sub_raw is None:
+                self._ensure_plan_exists("free", "managed")
+            base_sub = AccountSubscription.from_dict(sub_raw) if sub_raw is not None else AccountSubscription(account_id=account_id)
             repaired = replace(base_sub, milli_credit_balance=new_bal, quota_overrides=dict(base_sub.quota_overrides), updated_at=utc_now())
             sub_payload = repaired.to_dict()
             prev_seq = self._valid_seq(sub_raw.get("_ledger_seq")) if isinstance(sub_raw, dict) else None
             if (seqs := [s for s in (rec_seq, prev_seq) if s is not None]):
                 sub_payload["_ledger_seq"] = max(seqs)
-            self._write_json(self._subscription_path(account_id), sub_payload)
+            _save_pricing_history(sub_payload, history, _SUBSCRIPTION_PRICING, repaired.updated_at)
+            self._write_json(sub_path, sub_payload)
             self._rebuild_idempotency_namespace_unlocked(account_id, "ledger")
             self._rebuild_idempotency_namespace_unlocked(account_id, "ledger_id")
-        self._remove_if_present(p)
+        self._clear_pending_ledger(p)
 
     def _read_dict_or_raise_corrupt(self, path: str, label: str) -> dict[str, Any] | None:
         if self._read_bytes(path) is None:
@@ -461,10 +538,38 @@ class _AGFSBillingQueryMixin:
 
     # Rate cards
 
+    def _read_rate_catalog_prefix(self) -> bytes | None:
+        path = self._rate_cards_path()
+        prefix = self._read_exact_bytes(path, size=_RATE_CATALOG_PREFIX_SIZE)
+        return prefix if prefix is not None else self._read_exact_bytes(path + ".bak", size=_RATE_CATALOG_PREFIX_SIZE)
+
+    def _write_rate_catalog(self, rules: list[dict[str, Any]]) -> str:
+        revision = uuid4().hex
+        self._write_json(self._rate_cards_path(), {"revision": revision, "rules": rules})
+        return revision
+
+    def get_rate_catalog_revision(self) -> str | None:
+        with self._pricing_config_read_lock():
+            prefix = self._read_rate_catalog_prefix()
+        if prefix is None:
+            return None
+        if match := _RATE_CATALOG_PREFIX.match(prefix):
+            return match.group(1).decode("ascii")
+        with self._pricing_config_lock():
+            if match := _RATE_CATALOG_PREFIX.match(self._read_rate_catalog_prefix() or b""):
+                return match.group(1).decode("ascii")
+            payload = self._read_dict_or_raise_corrupt(self._rate_cards_path(), "rate_cards")
+            if payload is None:
+                return None
+            rules = payload.get("rules", [])
+            if not isinstance(rules, list) or any(not isinstance(rule, dict) for rule in rules):
+                raise ValueError("corrupted AGFS rate catalog")
+            return self._write_rate_catalog(rules)
+
     def list_rate_cards(
         self, rate_card_id: str | None = None, *, card_kind: str | None = None, active_only: bool = False,
     ) -> list[RateCardRule]:
-        with self._config_lock:
+        with self._pricing_config_read_lock():
             payload = self._read_json(self._rate_cards_path(), {"rules": []})
         rules = [RateCardRule.from_dict(r) for r in (payload.get("rules") or [])]
         if rate_card_id:
@@ -489,8 +594,8 @@ class _AGFSBillingQueryMixin:
     def publish_rate_cards(self, rules: list[RateCardRule], *, preserve_version: bool = False) -> int:
         if not rules:
             raise ValueError("at least one rate card rule is required")
-        now = utc_now()
-        with self._config_lock:
+        with self._pricing_config_lock():
+            now = utc_now()
             payload = self._read_dict_or_raise_corrupt(self._rate_cards_path(), "rate_cards") or {"rules": []}
             existing = [RateCardRule.from_dict(r) for r in (payload.get("rules") or [])]
             target_pairs = {(r.rate_card_id, r.card_kind) for r in rules}
@@ -530,7 +635,7 @@ class _AGFSBillingQueryMixin:
                 new_rule = replace(item, version=ver, unit_step=max(1, int(item.unit_step)), effective_from=eff_from, effective_to=eff_to)
                 by_pk[(new_rule.rate_card_id, new_rule.version, new_rule.card_kind, new_rule.meter_key, new_rule.match_provider, new_rule.match_model)] = new_rule
 
-            self._write_json(self._rate_cards_path(), {"rules": [r.to_dict() for r in by_pk.values()]})
+            self._write_rate_catalog([r.to_dict() for r in by_pk.values()])
             return target_version
 
     # Bounded reconciliation & period totals
@@ -611,19 +716,32 @@ class _AGFSBillingQueryMixin:
 
     # Plans, subscriptions, and append-only credit ledger
 
+    def _read_plans_unlocked(self) -> dict[str, Any]:
+        payload = self._read_dict_or_raise_corrupt(self._plans_path(), "plans") or {}
+        plans = payload.get("plans", {})
+        if not isinstance(plans, dict) or any(not isinstance(plan, dict) for plan in plans.values()):
+            raise ValueError("corrupted AGFS plans")
+        return plans
+
+    def _write_plan_unlocked(self, plan: BillingPlan, plans: dict[str, Any]) -> None:
+        history = _pricing_history(plans.get(plan.plan_id), ("rate_card_id",))
+        payload = plan.to_dict()
+        _save_pricing_history(payload, history, ("rate_card_id",), utc_now())
+        plans[plan.plan_id] = payload
+        self._write_json(self._plans_path(), {"plans": plans})
+
     def _ensure_plan_exists(self, plan_id: str, billing_mode: str) -> None:
-        with self._config_lock:
-            plans = dict((self._read_dict_or_raise_corrupt(self._plans_path(), "plans") or {"plans": {}}).get("plans") or {})
+        with self._pricing_config_lock():
+            plans = self._read_plans_unlocked()
             if plan_id not in plans:
-                plans[plan_id] = BillingPlan(plan_id=plan_id, name=plan_id.title(), billing_mode=billing_mode).to_dict()
-                self._write_json(self._plans_path(), {"plans": plans})
+                self._write_plan_unlocked(BillingPlan(plan_id=plan_id, name=plan_id.title(), billing_mode=billing_mode), plans)
+            else:
+                _pricing_history(plans[plan_id], ("rate_card_id",))
 
     def upsert_plan(self, plan: BillingPlan) -> BillingPlan:
         plan.validate_quota()
-        with self._config_lock:
-            plans = dict((self._read_dict_or_raise_corrupt(self._plans_path(), "plans") or {"plans": {}}).get("plans") or {})
-            plans[plan.plan_id] = plan.to_dict()
-            self._write_json(self._plans_path(), {"plans": plans})
+        with self._pricing_config_lock():
+            self._write_plan_unlocked(plan, self._read_plans_unlocked())
         return plan
 
     def get_plan(self, plan_id: str) -> BillingPlan | None:
@@ -641,11 +759,13 @@ class _AGFSBillingQueryMixin:
         with self._account_lock(subscription.account_id):
             self._recover_ledger_unlocked(subscription.account_id)
             existing_raw = self._read_dict_or_raise_corrupt(self._subscription_path(subscription.account_id), "subscription")
+            history = _pricing_history(existing_raw, _SUBSCRIPTION_PRICING)
             bal = AccountSubscription.from_dict(existing_raw).milli_credit_balance if existing_raw is not None else int(subscription.milli_credit_balance)
             self._ensure_plan_exists(subscription.plan_id, subscription.billing_mode)
             self._register_accounts({subscription.account_id})
             updated = replace(subscription, milli_credit_balance=bal, alert_threshold_pct=int(subscription.alert_threshold_pct), quota_overrides=dict(subscription.quota_overrides), updated_at=utc_now())
             sub_payload = updated.to_dict()
+            _save_pricing_history(sub_payload, history, _SUBSCRIPTION_PRICING, updated.updated_at)
             if (prev_seq := self._valid_seq(existing_raw.get("_ledger_seq")) if existing_raw is not None else None) is not None:
                 sub_payload["_ledger_seq"] = prev_seq
             self._write_json(self._subscription_path(updated.account_id), sub_payload)
@@ -657,6 +777,20 @@ class _AGFSBillingQueryMixin:
             raw = self._read_dict_or_raise_corrupt(self._subscription_path(account_id), "subscription")
         return AccountSubscription.from_dict(raw) if raw is not None else None
 
+    def get_account_pricing_at(self, account_id: str, occurred_at: datetime) -> tuple[str, str] | None:
+        at = ensure_utc(occurred_at)
+        with self._account_lock(account_id):
+            self._recover_ledger_unlocked(account_id)
+            sub = self._read_dict_or_raise_corrupt(self._subscription_path(account_id), "subscription")
+            pricing = _effective_pricing(_pricing_history(sub, _SUBSCRIPTION_PRICING), at)
+            if pricing is None:
+                return None
+            billing_mode, plan_id = pricing
+            with self._pricing_config_read_lock():
+                plan = self._read_plans_unlocked().get(plan_id)
+            card = _effective_pricing(_pricing_history(plan, ("rate_card_id",)), at)
+            return billing_mode, card[0] if card is not None else "default"
+
     def append_ledger_entry(self, entry: CreditLedgerEntry) -> tuple[CreditLedgerEntry, AccountSubscription]:
         delta = validate_milli_credits(entry.delta_milli_credits, field="delta_milli_credits")
         if not isinstance(entry.idempotency_key, str) or not entry.idempotency_key.strip():
@@ -665,13 +799,14 @@ class _AGFSBillingQueryMixin:
             raise ValueError("ledger_id must be a non-empty string")
         with self._account_lock(entry.account_id):
             self._recover_ledger_unlocked(entry.account_id)
-            self._register_accounts({entry.account_id})
             raw_sub = self._read_dict_or_raise_corrupt(self._subscription_path(entry.account_id), "subscription")
+            history = _pricing_history(raw_sub, _SUBSCRIPTION_PRICING)
             if raw_sub is not None:
                 sub = AccountSubscription.from_dict(raw_sub)
             else:
                 self._ensure_plan_exists("free", "managed")
                 sub = AccountSubscription(account_id=entry.account_id, plan_id="free")
+            self._register_accounts({entry.account_id})
 
             trie_cache: dict[str, dict[str, Any]] = {}
             exists, _ = self._trie_lookup_unlocked(entry.account_id, "ledger", entry.idempotency_key, trie_cache)
@@ -702,6 +837,7 @@ class _AGFSBillingQueryMixin:
             recorded = replace(entry, balance_after=new_balance)
             updated_sub = replace(sub, milli_credit_balance=new_balance, quota_overrides=dict(sub.quota_overrides), updated_at=utc_now())
             sub_payload = {**updated_sub.to_dict(), "_ledger_seq": next_seq}
+            _save_pricing_history(sub_payload, history, _SUBSCRIPTION_PRICING, updated_sub.updated_at)
             dirty_nodes: set[str] = set()
             dirty_lid_nodes: set[str] = set()
             self._trie_insert_cached(trie_cache, dirty_nodes, recorded.idempotency_key, recorded.ledger_id)
@@ -717,7 +853,7 @@ class _AGFSBillingQueryMixin:
             self._write_json(self._subscription_path(entry.account_id), sub_payload)
             self._write_trie_nodes_unlocked(entry.account_id, "ledger", {p: trie_cache[p] for p in dirty_nodes})
             self._write_trie_nodes_unlocked(entry.account_id, "ledger_id", {p: lid_cache[p] for p in dirty_lid_nodes})
-            self._remove_if_present(self._pending_ledger_path(entry.account_id))
+            self._clear_pending_ledger(self._pending_ledger_path(entry.account_id))
             return recorded, updated_sub
 
     def list_ledger_entries(self, account_id: str, *, limit: int = 100, cursor: str | None = None) -> dict[str, Any]:
