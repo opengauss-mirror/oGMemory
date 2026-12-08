@@ -235,6 +235,35 @@ class CreditCalculator:
             self._rule_entries = [(r, 1) for r in rules]
             self._index_rules_unlocked()
 
+    def effective_credit_rules(self, rate_card_id: str, billing_mode: str) -> list[RateCardRule]:
+        with self._lock:
+            now = utc_now()
+            if self._next_transition_at is not None and now >= self._next_transition_at:
+                self._index_rules_unlocked(now)
+            selected: list[RateCardRule] = []
+            for card_id in dict.fromkeys((rate_card_id, "default")):
+                for rule in self._active_index.values():
+                    if rule.rate_card_id != card_id or rule.card_kind != "credit_rule" or rule.meter_key not in MeterKey.ALL:
+                        continue
+                    if self._find_credit_rule(
+                        rule.meter_key, billing_mode=billing_mode, sub_operation=rule.match_model,
+                        rate_card_id=rate_card_id, occurred_at=now,
+                    ) is rule:
+                        selected.append(rule)
+            return selected
+
+    def _operation_multiplier(self, rule: RateCardRule, billing_mode: str) -> int:
+        return self._mode_multipliers.get(billing_mode, 1000) if rule.match_provider == "*" else 1000
+
+    def operation_display_credits(self, rule: RateCardRule, billing_mode: str) -> tuple[float, float]:
+        if rule.meter_key == MeterKey.OP_MEMORY_DELETE:
+            return 0.0, 0.0
+        multiplier = self._operation_multiplier(rule, billing_mode)
+        base, step = rule.base_milli_credits * multiplier, rule.step_milli_credits * multiplier
+        if step == 0:
+            base = (base + 500) // 1000 * 1000
+        return base / 1_000_000, step / 1_000_000
+
     def active_version(self, rate_card_id: str = "default", card_kind: str = "credit_rule") -> int:
         with self._lock:
             self._ensure_fresh_index_unlocked()
@@ -349,7 +378,7 @@ class CreditCalculator:
             if rule is None:
                 version = int(self._latest_versions.get((rate_card_id, "credit_rule"), 1))
                 return rate_card_id, version, ("*", "*"), _free_credits
-            multiplier = self._mode_multipliers.get(billing_mode, 1000) if rule.match_provider == "*" else 1000
+            multiplier = self._operation_multiplier(rule, billing_mode)
 
         def price(total_units: int) -> int:
             steps = ceil_div(max(0, total_units), rule.unit_step) if rule.step_milli_credits > 0 else 0

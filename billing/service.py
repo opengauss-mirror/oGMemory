@@ -420,9 +420,42 @@ class BillingService:
         if sub is not None:
             payload["plan_id"] = sub.plan_id
             payload["status"] = sub.status
+            plan = self._store.get_plan(sub.plan_id)
+            if plan is not None:
+                payload["plan_name"] = plan.name
+            payload["overage_action"] = decision.overage_action
             payload["billing_mode"] = sub.billing_mode
-            payload["alert_threshold_pct"] = sub.alert_threshold_pct
+            payload["alert_threshold_pct"] = decision.alert_threshold_pct
         return sanitize_customer_payload({**payload, **freshness})
+
+    def get_pricing(self, ctx: Any, *, account_id: str | None = None) -> dict[str, Any]:
+        account, _ = self._resolve_tenant_scope(ctx, requested_account_id=account_id)
+        mode, card_id = self._store.get_account_pricing_at(account, utc_now()) or ("managed", "default")
+        self._calculator.sync_from_store(strict=True, if_changed=True)
+        selected = self._calculator.effective_credit_rules(card_id, mode)
+        rules = []
+        for rule in selected:
+            base, step = self._calculator.operation_display_credits(rule, mode)
+            rules.append({
+                "meter_key": rule.meter_key, "billing_mode": rule.match_provider,
+                "sub_operation": rule.match_model, "base_credits": base,
+                "unit_step": rule.unit_step, "step_credits": step,
+            })
+        return {
+            "billing_mode": mode,
+            "rate_card_version": max((rule.version for rule in selected), default=1),
+            "rules": rules,
+        }
+
+    def get_tenant_ledger(
+        self, ctx: Any, *, account_id: str | None = None, limit: int = 50, cursor: str | None = None
+    ) -> dict[str, Any]:
+        account, _ = self._resolve_tenant_scope(ctx, requested_account_id=account_id, allow_member=False)
+        return sanitize_customer_payload({
+            "account_id": account,
+            "quota": self.get_quota(ctx, account_id=account),
+            "ledger": self._store.list_ledger_entries(account, limit=limit, cursor=cursor),
+        })
 
     def export_statement(
         self,
