@@ -117,7 +117,6 @@ class RecoveryImport:
                 progress(phase="draining")
                 self.gate.wait_drained(task, timeout)
                 self._stopped()
-                self.gate.complete_initial_drain(task)
                 prepare()
                 point = self._point(task)
                 progress(phase="backing_up")

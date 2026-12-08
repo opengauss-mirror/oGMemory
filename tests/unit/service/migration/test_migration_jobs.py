@@ -170,7 +170,7 @@ def test_upgrade_preserves_only_active_legacy_drain(queue, job_phase, data_phase
     task = str(uuid.uuid4())
     if blocked:
         gate.register_participant('old-writer')
-        gate.admit(participant_id='old-writer', kind=OperationKind.CONTENT_WRITE)
+        writing = gate.admit(participant_id='old-writer', kind=OperationKind.CONTENT_WRITE)
     gate.enter(task, mode='import')
     gate.start_import(task, 'legacy-binding')
     gate.set_outcome(task, data_phase)
@@ -189,7 +189,9 @@ def test_upgrade_preserves_only_active_legacy_drain(queue, job_phase, data_phase
     if show_drain:
         assert diagnostic['elapsed_seconds'] >= 6
         assert diagnostic['pending_writes'] == int(blocked)
-        upgraded.complete_initial_drain(task)
+        if blocked:
+            upgraded.finish_operation(writing)
+        upgraded.wait_drained(task, 0)
     else:
         assert diagnostic is None
     assert ExecutorStore(gate.path, instance_id).drain_diagnostics(task) is None

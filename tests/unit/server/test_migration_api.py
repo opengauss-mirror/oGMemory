@@ -307,7 +307,8 @@ def test_root_drain_diagnostics_reports_current_blockers(client, instance):
             assert drain['pending_writes'] == 0
             assert 'writer' not in {entry['id'] for entry in drain['pending_participants']}
             # The persisted wait ends even if the job receipt still shows an interrupted drain.
-            gate.complete_initial_drain(identity)
+            gate.finish_operation(reading)
+            gate.wait_drained(identity, 3)
             assert 'drain' not in client.get(job_path, headers=HEADERS).json['maintenance']
             assert 'drain' not in client.get(status_path, headers=HEADERS).json['maintenance']
     finally:

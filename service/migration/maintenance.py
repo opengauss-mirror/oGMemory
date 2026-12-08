@@ -192,11 +192,6 @@ class MaintenanceStore:
                 "elapsed_seconds": max(0, int(time.time() - started)),
             }
 
-    def complete_initial_drain(self, task_id):
-        with self._transaction() as db:
-            self._owned(db, task_id)
-            db.execute("UPDATE tasks SET drain_started_at=NULL WHERE id=?", (task_id,))
-
     def _owned(self, db, task_id):
         task = self._active(db)
         if task is None or task["id"] != task_id:
@@ -221,6 +216,8 @@ class MaintenanceStore:
                 else:
                     ready = self._reap_and_check_import_ready(db, task_id)
                 if ready:
+                    if task["phase"] == "drain" and task["drain_started_at"] is not None:
+                        db.execute("UPDATE tasks SET drain_started_at=NULL WHERE id=?", (task_id,))
                     return
             remaining = deadline - time.monotonic()
             if remaining <= 0:

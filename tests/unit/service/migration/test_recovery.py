@@ -48,6 +48,53 @@ def test_task_id_recovery_uses_recorded_request_but_import_retry_checks_it(tmp_p
     assert gate.outcome("task")["binding"] == bound.binding
 
 
+def test_interrupted_initial_drain_ends_before_recovery_refresh_preparation(tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    from service.migration.maintenance import OperationKind
+
+    gate = MaintenanceStore(tmp_path / "control.db", "instance")
+    gate.register_participant("writer")
+    writing = gate.admit(participant_id="writer", kind=OperationKind.CONTENT_WRITE)
+    preparing_refresh = Event()
+    release_refresh = Event()
+
+    def refresh():
+        preparing_refresh.set()
+        assert release_refresh.wait(5), "test did not release refresh preparation"
+
+    def interrupt(phase):
+        assert phase == "draining"
+        raise SystemExit("executor stopped during initial drain")
+
+    importer = RecoveryImport(gate, tmp_path, {},
+                              quiesce=lambda: gate.wait_drained("task", 0) is None,
+                              refresh=refresh)
+
+    def unexpected_write():
+        pytest.fail("interrupted initial drain must not apply business writes")
+
+    with pytest.raises(SystemExit, match="executor stopped"):
+        importer.run("task", unexpected_write, unexpected_write, progress=interrupt)
+    with pytest.raises(TimeoutError, match="maintenance has not drained"):
+        importer.recover("task", timeout=0)
+    assert gate.drain_diagnostics("task")["pending_writes"] == 1
+    gate.finish_operation(writing)
+
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        recovering = executor.submit(importer.recover, "task", timeout=2)
+        try:
+            assert preparing_refresh.wait(5), "recovery did not start refresh preparation"
+            assert gate.outcome("task")["phase"] == "unchanged"
+            assert gate.status("task")["phase"] == "drain"
+            assert gate.drain_diagnostics("task") is None
+        finally:
+            release_refresh.set()
+        assert recovering.result(timeout=5)["phase"] == "unchanged"
+    assert gate.status() is None
+
+
 @pytest.fixture
 def stored_vector(tmp_path):
     pytest.importorskip("chromadb")
