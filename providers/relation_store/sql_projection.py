@@ -5,7 +5,10 @@ from __future__ import annotations
 from datetime import UTC, datetime, timedelta
 from uuid import uuid4
 
-from psycopg2.extras import Json
+try:
+    from psycopg2.extras import Json
+except ImportError:
+    Json = None
 
 from fs.sql_adapter.pool import PoolAdapterMixin, sql_transaction_outcome
 from fs.sql_adapter.schema import ensure_schema
@@ -24,23 +27,17 @@ class SQLEdgeProjectionStore(PoolAdapterMixin):
         'has_due_work'
     })
 
-    @staticmethod
-    def _claimable_sql() -> str:
+    def _dialect_adapter(self):
+        from fs.sql_adapter.dialect import SQLDialect, resolve_sql_dialect
+        return self.sql_dialect if isinstance(self.sql_dialect, SQLDialect) else resolve_sql_dialect("postgresql")
+
+    def _claimable_sql(self) -> str:
         """Shared eligibility for bounded mutation coalescing and durable retries."""
-        return """(
-            (status='PENDING' AND (
-                mutation_batch_key IS NULL OR next_retry_at IS NULL OR next_retry_at<=NOW()
-                OR NOT EXISTS (
-                    SELECT 1 FROM pg_locks batch_lock
-                    WHERE batch_lock.locktype='advisory' AND batch_lock.granted
-                      AND batch_lock.objsubid=1
-                      AND batch_lock.database=(SELECT oid FROM pg_database WHERE datname=current_database())
-                      AND batch_lock.classid::bigint=(edge_projection_jobs.mutation_batch_key >> 32)
-                      AND batch_lock.objid::bigint=(edge_projection_jobs.mutation_batch_key & 4294967295)
-                )))
-            OR (status='FAILED' AND (next_retry_at IS NULL OR next_retry_at<=NOW()))
-            OR (status='PROCESSING' AND updated_at<=NOW()-INTERVAL '5 minutes')
-        )"""
+        return self._dialect_adapter().edge_projection_claimable_sql()
+
+    def _adapt_json(self, value):
+        d = self._dialect_adapter()
+        return Json(value) if d.driver_name == "psycopg2" and Json is not None else d.driver.adapt_json(value)
 
     def __init__(self, connection_string: str | None = None, pool_size: int = 5, pool=None,
                  dialect="postgresql", component_cache=None):
@@ -57,14 +54,14 @@ class SQLEdgeProjectionStore(PoolAdapterMixin):
         finally:
             self._return_connection(conn)
 
-    @staticmethod
-    def _lock_endpoints(cur, account_id, edge_ids):
+    def _lock_endpoints(self, cur, account_id, edge_ids):
         """Global write order: canonical nodes, then jobs, then relation rows."""
-        cur.execute("""SELECT uri FROM context_nodes
+        in_sql, in_params = self._dialect_adapter().in_clause("edge_id", edge_ids)
+        cur.execute(f"""SELECT uri FROM context_nodes
             WHERE account_id=%s AND uri IN (
-                SELECT source_uri FROM edge_projection_jobs WHERE account_id=%s AND edge_id=ANY(%s)
-                UNION SELECT target_uri FROM edge_projection_jobs WHERE account_id=%s AND edge_id=ANY(%s))
-            ORDER BY uri FOR UPDATE""", (account_id,account_id,edge_ids,account_id,edge_ids))
+                SELECT source_uri FROM edge_projection_jobs WHERE account_id=%s AND {in_sql}
+                UNION SELECT target_uri FROM edge_projection_jobs WHERE account_id=%s AND {in_sql})
+            ORDER BY uri FOR UPDATE""", (account_id, account_id, *in_params, account_id, *in_params))
         cur.fetchall()
 
     def put_many(self, projections: list[EdgeProjection]) -> None:
@@ -102,7 +99,7 @@ class SQLEdgeProjectionStore(PoolAdapterMixin):
                            SET edge_projection = %s, updated_at = NOW()
                          WHERE account_id = %s AND projection_edge_id = %s
                         """,
-                        (Json(metadata),account_id,item.edge_id),
+                        (self._adapt_json(metadata),account_id,item.edge_id),
                     )
                     cur.execute(
                         """
@@ -160,13 +157,13 @@ class SQLEdgeProjectionStore(PoolAdapterMixin):
                 # Scrub only unfinished pre-upgrade orphan payloads. Completed
                 # history must not be revisited on every claim. New physical
                 # deletes are covered atomically by the node delete trigger.
-                cur.execute("""DELETE FROM edge_projection_jobs j
-                    WHERE j.account_id=%s
-                      AND j.status IN ('PENDING', 'FAILED', 'PROCESSING') AND (
+                cur.execute("""DELETE FROM edge_projection_jobs
+                    WHERE account_id=%s
+                      AND status IN ('PENDING', 'FAILED', 'PROCESSING') AND (
                         NOT EXISTS (SELECT 1 FROM context_nodes s
-                                    WHERE s.account_id=j.account_id AND s.uri=j.source_uri)
+                                    WHERE s.account_id=edge_projection_jobs.account_id AND s.uri=edge_projection_jobs.source_uri)
                         OR NOT EXISTS (SELECT 1 FROM context_nodes t
-                                       WHERE t.account_id=j.account_id AND t.uri=j.target_uri))""",
+                                       WHERE t.account_id=edge_projection_jobs.account_id AND t.uri=edge_projection_jobs.target_uri))""",
                     (account_id,))
                 cur.execute(
                     """
@@ -204,14 +201,15 @@ class SQLEdgeProjectionStore(PoolAdapterMixin):
                 self._claimed_tokens.update((row[0], token) for row in rows)
                 ids = [row[0] for row in rows]
                 if ids:
+                    in_sql, in_params = self._dialect_adapter().in_clause("edge_id", ids)
                     cur.execute(
-                        """
+                        f"""
                         UPDATE edge_projection_jobs
                            SET status = 'PROCESSING', attempt_count = attempt_count + 1,
                                claim_token = %s, updated_at = NOW()
-                         WHERE account_id = %s AND edge_id = ANY(%s)
+                         WHERE account_id = %s AND {in_sql}
                         """,
-                        (token, account_id, ids),
+                        (token, account_id, *in_params),
                     )
         return [
             AcceptedEdgeProjectionInput(
@@ -245,7 +243,7 @@ class SQLEdgeProjectionStore(PoolAdapterMixin):
                         """,
                         (
                             error[:2000],
-                            datetime.now(UTC) + timedelta(minutes=1),
+                            self._dialect_adapter().driver.adapt_timestamp(datetime.now(UTC) + timedelta(minutes=1)),
                             account_id,
                             edge_id, token,
                         ),
@@ -276,14 +274,17 @@ class SQLEdgeProjectionStore(PoolAdapterMixin):
                 ids = [row[0] for row in cur.fetchall()]
                 if ids:
                     self._lock_endpoints(cur, account_id, ids)
-                    cur.execute("""SELECT edge_id FROM edge_projection_jobs
-                        WHERE account_id=%s AND edge_id=ANY(%s)
+                    d = self._dialect_adapter()
+                    in_sql, in_params = d.in_clause("edge_id", ids)
+                    cur.execute(f"""SELECT edge_id FROM edge_projection_jobs
+                        WHERE account_id=%s AND {in_sql}
                           AND (embedding_profile<>%s OR representation_version<>%s)
-                        ORDER BY edge_id FOR UPDATE""", (account_id,ids,*identity))
+                        ORDER BY edge_id FOR UPDATE""", (account_id, *in_params, *identity))
                     locked = [row[0] for row in cur.fetchall()]
+                    concat_sql = d.concat_lines("t.abstract", "t.overview", "t.content")
                     for edge_id in locked:
-                        cur.execute("""SELECT s.version,t.version,
-                            concat_ws(E'\\n',t.abstract,t.overview,t.content),r.reason,j.source_uri
+                        cur.execute(f"""SELECT s.version,t.version,
+                            {concat_sql},r.reason,j.source_uri
                             FROM edge_projection_jobs j
                             JOIN context_nodes s ON s.account_id=j.account_id AND s.uri=j.source_uri
                             JOIN context_nodes t ON t.account_id=j.account_id AND t.uri=j.target_uri
@@ -306,7 +307,7 @@ class SQLEdgeProjectionStore(PoolAdapterMixin):
                         cur.execute("""INSERT INTO outbox_events
                             (event_id,event_type,uri,account_id,payload,status,retry_count)
                             VALUES (%s,'PROJECT_GRAPH',%s,%s,%s,'PENDING',0)""",
-                            (event_id,source_uri,account_id,Json({"edge_id":edge_id})))
+                            (event_id,source_uri,account_id,self._adapt_json({"edge_id":edge_id})))
                         self.sql_dialect.notify_outbox(cur,"ogmem_outbox",json.dumps(
                             dict(event_id=event_id,account_id=account_id,event_type="PROJECT_GRAPH")))
                         migrated.append(edge_id)

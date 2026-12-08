@@ -182,8 +182,10 @@ def _try_lock(guard, key, timeout_seconds):
         if remaining <= 0:
             raise SessionMutationBusyError("session mutation ownership is busy")
         with guard.raw.cursor() as cursor:
-            guard.call(guard.sql_dialect.set_statement_timeout, cursor, max(1, int(remaining * 1000)))
-            acquired = guard.call(guard.sql_dialect.try_session_lock, cursor, key)
+            def _acquire():
+                with guard.sql_dialect.statement_timeout(cursor, max(1, int(remaining * 1000))):
+                    return guard.sql_dialect.try_session_lock(cursor, key)
+            acquired = guard.call(_acquire)
         guard.call(guard.raw.rollback)
         if acquired:
             if time.monotonic() > deadline:

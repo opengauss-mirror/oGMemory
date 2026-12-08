@@ -167,10 +167,17 @@ class OpenGaussDialect(PostgreSQLDialect):
         from_prefix: str,
         to_prefix: str,
         json_wrapper: Callable[[Any], Any],
+        account_id: str | None = None,
+        moved_uris: Any = None,
     ) -> None:
+        moved_set = set(moved_uris) if moved_uris is not None else None
+        if moved_set is not None and not moved_set:
+            return
+        acct_sql = " AND account_id = %s" if account_id is not None else ""
+        extra = (account_id,) if account_id is not None else ()
         cursor.execute(
-            "SELECT uri, relations FROM context_nodes WHERE relations::text LIKE %s FOR UPDATE",
-            ("%" + from_uri + "%",),
+            "SELECT uri, relations FROM context_nodes WHERE relations::text LIKE %s" + acct_sql + " FOR UPDATE",
+            ("%" + from_uri + "%", *extra),
         )
         for node_uri, raw_relations in cursor.fetchall():
             relations = (
@@ -180,8 +187,12 @@ class OpenGaussDialect(PostgreSQLDialect):
             )
             changed = False
             for relation in relations:
+                if not isinstance(relation, dict):
+                    continue
                 for key in ("from_uri", "to_uri"):
                     old_value = str(relation.get(key, ""))
+                    if moved_set is not None and old_value not in moved_set:
+                        continue
                     new_value = self._moved_uri(
                         old_value,
                         from_uri,
@@ -194,8 +205,8 @@ class OpenGaussDialect(PostgreSQLDialect):
                         changed = True
             if changed:
                 cursor.execute(
-                    "UPDATE context_nodes SET relations = %s, updated_at = NOW() WHERE uri = %s",
-                    (json_wrapper(relations), node_uri),
+                    "UPDATE context_nodes SET relations = %s, updated_at = NOW() WHERE uri = %s" + acct_sql,
+                    (json_wrapper(relations), node_uri, *extra),
                 )
 
     def table_exists(self, cursor: Any, table_name: str) -> bool:

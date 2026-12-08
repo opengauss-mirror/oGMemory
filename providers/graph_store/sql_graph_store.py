@@ -91,13 +91,17 @@ class SQLGraphStore(PoolAdapterMixin, GraphStore):
         connection_string: str | None = None,
         pool_size: int = 5,
         pool: SharedConnectionPool | None = None,
+        dialect: str | None = None,
     ):
+        from fs.sql_adapter.dialect import require_psycopg2_dialect
+        require_psycopg2_dialect("SQLGraphStore", dialect, connection_string, pool)
+        effective_dialect = getattr(pool, "sql_dialect", None) or dialect
         if not _HAS_PSYCOPG2:
             raise ImportError(
                 "psycopg2 is required for SQLGraphStore. "
                 "Install with: pip install psycopg2-binary"
             )
-        self._init_pool(pool, connection_string, pool_size)
+        self._init_pool(pool, connection_string, pool_size, effective_dialect or "postgresql")
         self._ensure_schema()
 
     # ------------------------------------------------------------------

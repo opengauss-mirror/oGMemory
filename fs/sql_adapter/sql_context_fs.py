@@ -21,7 +21,7 @@ from contextlib import contextmanager
 from datetime import UTC, datetime
 from urllib.parse import unquote
 
-from commit.outbox_scope import is_capturing_outbox_events, record_persisted_event
+from commit.outbox_scope import record_persisted_event
 from core.dreaming_evidence import EVIDENCE_KEY, merge_evidence, node_created_at
 from core.memory_names import merge_name_aliases
 from core.enums import ContextType, EventType, NodeStatus
@@ -42,7 +42,7 @@ from core.resource_identity import (
     validate_resource_uri_slug,
 )
 from fs.access_control import check_uri_access
-from fs.sql_adapter.outbox_receipt import PROJECTION_RECEIPT_SQL
+from fs.sql_adapter.outbox_receipt import projection_receipt_sql
 from fs.sql_adapter.pool import PoolAdapterMixin, SharedConnectionPool
 from fs.sql_adapter.relation_endpoints import lock_relation_endpoints
 
@@ -335,9 +335,9 @@ class SQLContextFS(PoolAdapterMixin):
         dreaming_enabled: bool = False,
     ):
         if not _HAS_PSYCOPG2:
-            raise ImportError(
-                "psycopg2 is required for SQLContextFS. Install with: pip install psycopg2-binary"
-            )
+            from fs.sql_adapter.dialect import infer_sql_driver_for_dialect_or_dsn
+            if infer_sql_driver_for_dialect_or_dsn(getattr(pool, "sql_dialect", dialect), getattr(pool, "_connection_string", connection_string)).name == "psycopg2":
+                raise ImportError("psycopg2 is required for SQLContextFS. Install with: pip install psycopg2-binary")
         self.dreaming_enabled = dreaming_enabled
         self._init_pool(pool, connection_string, pool_size, dialect)
         self._ensure_table()
@@ -349,7 +349,14 @@ class SQLContextFS(PoolAdapterMixin):
     # ------------------------------------------------------------------
 
     def _create_connection(self):
-        return psycopg2.connect(self._connection_string)
+        if self.sql_dialect.driver_name == "psycopg2":
+            return psycopg2.connect(self._connection_string)
+        return self.sql_dialect.driver.connect(self._connection_string)
+
+    def _adapt_json(self, value):
+        if self.sql_dialect.driver_name == "psycopg2":
+            return Json(value)
+        return self.sql_dialect.driver.adapt_json(value)
 
     # ------------------------------------------------------------------
     # Schema management
@@ -367,12 +374,18 @@ class SQLContextFS(PoolAdapterMixin):
         finally:
             self._return_connection(conn)
 
+    def _decode_workspace_state(self, row):
+        try:
+            raw = self.sql_dialect.driver.decode_json(row[0]) if row is not None else None
+        except ValueError:
+            return None
+        return dict(raw) if isinstance(raw, Mapping) else None
+
     def recovery_account_ids(self):
         """Read the content-free scheduler directory before binding tenant RLS."""
         conn = self._get_connection()
         try:
-            with conn.cursor() as cur:
-                cur.execute("SELECT set_config('statement_timeout', '30000', true)")
+            with conn.cursor() as cur, self.sql_dialect.statement_timeout(cur, 30000):
                 cur.execute("SELECT account_id FROM extraction_work_accounts ORDER BY account_id")
                 return [row[0] for row in cur.fetchall()]
         finally:
@@ -387,11 +400,12 @@ class SQLContextFS(PoolAdapterMixin):
         try:
             self.bind_tenant(conn, ctx.account_id)
             with conn.cursor() as cur:
+                d = self.sql_dialect
                 cur.execute(
-                    "SELECT uri FROM context_nodes WHERE account_id = %s AND category = 'history' "
-                    "AND status = 'ACTIVE' AND metadata->>'archive_id' = %s "
-                    "AND metadata->>'owner_user_id' = %s "
-                    "AND (%s = '' OR metadata->>'owner_agent_id' = %s) LIMIT 2",
+                    f"SELECT uri FROM context_nodes WHERE account_id = %s AND category = 'history' "
+                    f"AND status = 'ACTIVE' AND {d.json_extract_text('metadata', 'archive_id')} = %s "
+                    f"AND {d.json_extract_text('metadata', 'owner_user_id')} = %s "
+                    f"AND (%s = '' OR {d.json_extract_text('metadata', 'owner_agent_id')} = %s) LIMIT 2",
                     (ctx.account_id, archive_id, ctx.user_id, ctx.agent_id, ctx.agent_id),
                 )
                 rows = cur.fetchall()
@@ -406,8 +420,7 @@ class SQLContextFS(PoolAdapterMixin):
         conn = self._get_connection()
         try:
             self.bind_tenant(conn, account_id)
-            with conn.cursor() as cur:
-                cur.execute("SELECT set_config('statement_timeout', '30000', true)")
+            with conn.cursor() as cur, self.sql_dialect.statement_timeout(cur, 30000):
                 cur.execute(
                     "SELECT uri, owner_space, metadata, version, updated_at FROM context_nodes "
                     "WHERE account_id=%s AND category='state' AND status='ACTIVE' AND uri>%s "
@@ -441,7 +454,7 @@ class SQLContextFS(PoolAdapterMixin):
                     (ctx.account_id, CODE_WORKSPACE_SYNC_BINDINGS_ROOT_ID),
                 )
                 row = cur.fetchone()
-            state = dict(row[0]) if row is not None and isinstance(row[0], Mapping) else None
+            state = self._decode_workspace_state(row)
             if row is not None and state is None:
                 raise RootBindingError("workspace root binding state is invalid")
             return resolve_workspace_root_binding_state(
@@ -477,19 +490,20 @@ class SQLContextFS(PoolAdapterMixin):
                     (ctx.account_id, CODE_WORKSPACE_SYNC_BINDINGS_ROOT_ID),
                 )
                 row = cur.fetchone()
-                if row is None or not isinstance(row[0], Mapping):
+                state = self._decode_workspace_state(row)
+                if state is None:
                     raise RootBindingError("workspace root binding state is invalid")
                 updated = reserve_workspace_root_binding_state(
-                    dict(row[0]),
+                    state,
                     account_id=ctx.account_id,
                     root_slug=root_slug,
                     root_fingerprint=root_fingerprint,
                 )
                 cur.execute(
                     "UPDATE code_workspace_sync_roots "
-                    "SET state = %s, updated_at = NOW() "
+                    f"SET state = %s, updated_at = {self.sql_dialect.now_sql()} "
                     "WHERE account_id = %s AND root_id = %s",
-                    (Json(updated), ctx.account_id, CODE_WORKSPACE_SYNC_BINDINGS_ROOT_ID),
+                    (self._adapt_json(updated), ctx.account_id, CODE_WORKSPACE_SYNC_BINDINGS_ROOT_ID),
                 )
             conn.commit()
         except Exception:
@@ -608,11 +622,7 @@ class SQLContextFS(PoolAdapterMixin):
 
     def _acquire_resource_mutation_lock(self, cur, account_id: str, uri: str) -> None:
         """Serialize writes and durable deletes for one account-scoped resource URI."""
-
-        cur.execute(
-            "SELECT pg_advisory_xact_lock(%s)",
-            (_resource_mutation_lock_key(account_id, uri),),
-        )
+        self.sql_dialect.acquire_xact_lock(cur, _resource_mutation_lock_key(account_id, uri))
 
     @contextmanager
     def session_mutation_lock(self, uri: str, ctx: RequestContext, *, timeout_seconds=1.0):
@@ -671,9 +681,9 @@ class SQLContextFS(PoolAdapterMixin):
             ):
                 yield
             return
-        connect = getattr(psycopg2, "connect", None)
+        connect = getattr(psycopg2, "connect", None) if self.sql_dialect.driver_name == "psycopg2" else self.sql_dialect.driver.connect
         if not callable(connect):
-            raise RuntimeError("PostgreSQL advisory locking is unavailable")
+            raise RuntimeError("SQL advisory locking is unavailable")
 
         deadline = time.monotonic() + timeout_seconds
         remaining = deadline - time.monotonic()
@@ -704,9 +714,7 @@ class SQLContextFS(PoolAdapterMixin):
                     remaining = deadline - time.monotonic()
                     if remaining <= 0:
                         raise TimeoutError("timed out acquiring SQL tool-output mutation lock")
-                    cur.execute("SELECT pg_try_advisory_lock(%s)", (lock_key,))
-                    row = cur.fetchone()
-                    acquired = bool(row and row[0])
+                    acquired = self.sql_dialect.try_session_lock(cur, lock_key)
                     if acquired:
                         break
                     time.sleep(min(_TOOL_OUTPUT_LOCK_POLL_SECONDS, remaining))
@@ -716,7 +724,7 @@ class SQLContextFS(PoolAdapterMixin):
                 if acquired and conn is not None:
                     try:
                         with conn.cursor() as cur:
-                            cur.execute("SELECT pg_advisory_unlock(%s)", (lock_key,))
+                            self.sql_dialect.release_session_lock(cur, lock_key)
                     except Exception:
                         # Closing the dedicated session below still releases a
                         # session-level advisory lock.  Do not mask the
@@ -819,21 +827,23 @@ class SQLContextFS(PoolAdapterMixin):
             endpoints = {node.uri}
             for relation in relations_json:
                 endpoints.update((relation["from_uri"], relation["to_uri"]))
-            lock_relation_endpoints(cur, account_id, endpoints)
+            lock_relation_endpoints(cur, account_id, endpoints, dialect=self.sql_dialect)
         if node.category == "state":
             self.sql_dialect.ensure_extraction_work_account(cur, account_id)
         if getattr(self, "dreaming_enabled", False):
             from core.dreaming_access import ACCESS_KEY
 
-            cur.execute("SELECT metadata->%s FROM context_nodes WHERE account_id=%s AND uri=%s FOR UPDATE",
-                        (ACCESS_KEY, account_id, node.uri))
+            cur.execute(
+                f"SELECT {self.sql_dialect.json_extract_key_param('metadata')} FROM context_nodes WHERE account_id=%s AND uri=%s FOR UPDATE",
+                (ACCESS_KEY, account_id, node.uri),
+            )
             row = cur.fetchone()
             extra_meta.pop(ACCESS_KEY, None)
             if row and row[0] is not None:
-                extra_meta[ACCESS_KEY] = row[0]
+                extra_meta[ACCESS_KEY] = self.sql_dialect.driver.decode_json(row[0])
         if expected_version is not None and not create_only:
             cur.execute(
-                """
+                f"""
                 UPDATE context_nodes SET
                     status       = 'ACTIVE',
                     content      = %s,
@@ -842,15 +852,15 @@ class SQLContextFS(PoolAdapterMixin):
                     relations    = %s,
                     metadata     = %s,
                     version      = version + 1,
-                    updated_at   = NOW()
+                    updated_at   = {self.sql_dialect.now_sql()}
                 WHERE uri = %s AND version = %s
                 """,
                 (
                     node.content,
                     node.abstract,
                     node.overview,
-                    Json(relations_json),
-                    Json(extra_meta),
+                    self._adapt_json(relations_json),
+                    self._adapt_json(extra_meta),
                     node.uri,
                     expected_version,
                 ),
@@ -875,8 +885,8 @@ class SQLContextFS(PoolAdapterMixin):
             node.content,
             node.abstract,
             node.overview,
-            Json(relations_json),
-            Json(extra_meta),
+            self._adapt_json(relations_json),
+            self._adapt_json(extra_meta),
             1 if create_only else new_version,
             now if getattr(self, "dreaming_enabled", False) else extra_meta.get("created_at", now),
         )
@@ -891,16 +901,8 @@ class SQLContextFS(PoolAdapterMixin):
 
     @contextmanager
     def _capture_node_trigger_events(self, cur, node, create_only):
-        references = []
-        capture = not create_only and is_capturing_outbox_events()
-        if capture:
-            cur.execute("SELECT set_config('ogmemory.node_write_events', '', true)")
-        yield references
-        if capture:
-            cur.execute("SELECT current_setting('ogmemory.node_write_events')")
-            result = json.loads(cur.fetchone()[0] or "{}")
-            if result.get("uri") == node.uri:
-                references.extend((node.uri, event_id) for event_id in result["event_ids"])
+        with self.sql_dialect.capture_node_trigger_events(cur, node.uri, create_only) as references:
+            yield references
 
     def _enqueue_dreaming(self, cur, node, account_id):
         if getattr(self, "dreaming_enabled", False) is not True:
@@ -911,7 +913,8 @@ class SQLContextFS(PoolAdapterMixin):
             cur.execute("SELECT version, created_at FROM context_nodes WHERE account_id=%s AND uri=%s",
                         (account_id, node.uri))
             version, created_at = cur.fetchone()
-            event = maintenance_event(node.uri, version, created_at=created_at.astimezone(UTC).isoformat())
+            ts = self.sql_dialect.driver.decode_timestamp(created_at)
+            event = maintenance_event(node.uri, version, created_at=(ts.isoformat() if ts else created_at.astimezone(UTC).isoformat()))
             cur.execute("SELECT 1 FROM outbox_events WHERE event_id=%s", (event.event_id,))
             if cur.fetchone() is None:
                 self._insert_dreaming_outbox(cur, event, account_id)
@@ -921,7 +924,7 @@ class SQLContextFS(PoolAdapterMixin):
             "INSERT INTO outbox_events "
             "(event_id,event_type,uri,account_id,payload,status,retry_count) "
             "VALUES (%s,%s,%s,%s,%s,%s,0)",
-            (event.event_id, event.event_type, event.uri, account_id, Json(event.payload), event.status),
+            (event.event_id, event.event_type, event.uri, account_id, self._adapt_json(event.payload), event.status),
         )
         self.sql_dialect.notify_outbox(
             cur, "ogmem_outbox", json.dumps({
@@ -940,11 +943,12 @@ class SQLContextFS(PoolAdapterMixin):
             try:
                 self.bind_tenant(conn, account_id)
                 with conn.cursor() as cur:
+                    cat_sql, cat_params = self.sql_dialect.in_clause("category", categories)
                     cur.execute(
-                        _READ_NODE_SQL + " AND status='ACTIVE' AND category=ANY(%s) "
+                        _READ_NODE_SQL + f" AND status='ACTIVE' AND {cat_sql} "
                         "AND (owner_space LIKE 'user:%%' OR owner_space LIKE 'agent:%%') "
                         "AND uri>%s ORDER BY uri LIMIT %s",
-                        (account_id, categories, after_uri, page_size),
+                        (account_id, *cat_params, after_uri, page_size),
                     )
                     rows = cur.fetchall()
             finally:
@@ -991,15 +995,12 @@ class SQLContextFS(PoolAdapterMixin):
         try:
             self.bind_tenant(conn, ctx.account_id)
             with conn.cursor() as cur:
-                cur.execute(
-                    "UPDATE context_nodes SET metadata=jsonb_set(metadata, %s::text[], %s::jsonb, true) WHERE account_id=%s AND uri=%s "
-                    "AND status='ACTIVE' AND version=%s AND created_at=%s "
-                    "AND COALESCE(metadata->%s, 'null'::jsonb) = %s::jsonb",
-                    ([field], Json(value),
-                     ctx.account_id, node.uri, version, node_created_at(node.metadata),
-                     field, Json(node.metadata.get(field))),
+                updated = self.sql_dialect.update_dreaming_metadata_cas(
+                    cur, account_id=ctx.account_id, uri=node.uri, version=version,
+                    created_at=node_created_at(node.metadata), field=field, new_value=value,
+                    expected_value=node.metadata.get(field),
                 )
-                if cur.rowcount != 1:
+                if updated != 1:
                     raise ConcurrentModificationError(node.uri, version, version)
             conn.commit()
         finally:
@@ -1026,9 +1027,11 @@ class SQLContextFS(PoolAdapterMixin):
         try:
             self.bind_tenant(conn, ctx.account_id)
             with conn.cursor() as cur:
+                d = self.sql_dialect
+                in_sql, in_params = d.in_clause("uri", sorted(nodes))
                 cur.execute(
-                    _READ_NODE_SQL + " AND uri=ANY(%s) AND status='ACTIVE' ORDER BY uri FOR UPDATE",
-                    (ctx.account_id, sorted(nodes)),
+                    _READ_NODE_SQL + f" AND {in_sql} AND status='ACTIVE' ORDER BY uri FOR UPDATE",
+                    (ctx.account_id, *in_params),
                 )
                 locked = {row[0]: row for row in cur.fetchall()}
                 stored = {}
@@ -1043,12 +1046,12 @@ class SQLContextFS(PoolAdapterMixin):
                         raise ConcurrentModificationError(uri, expected, actual)
                     stored[uri] = metadata
                 current, source = stored[canonical.uri], stored[duplicate.uri]
-                if source.get("pinned") or locked[duplicate.uri][8]:
+                if source.get("pinned") or d.driver.decode_json(locked[duplicate.uri][8], []):
                     return False
                 cur.execute(
                     "SELECT EXISTS (SELECT 1 FROM relation_edges WHERE account_id=%s AND (from_uri=%s OR to_uri=%s)) "
-                    "OR EXISTS (SELECT 1 FROM context_nodes WHERE account_id=%s AND relations @> %s::jsonb)",
-                    (ctx.account_id, duplicate.uri, duplicate.uri, ctx.account_id, Json([{"to_uri": duplicate.uri}])),
+                    f"OR EXISTS (SELECT 1 FROM context_nodes WHERE account_id=%s AND {d.json_contains('relations', '%s')})",
+                    (ctx.account_id, duplicate.uri, duplicate.uri, ctx.account_id, self._adapt_json([{"to_uri": duplicate.uri}])),
                 )
                 if cur.fetchone()[0]:
                     return False
@@ -1091,13 +1094,12 @@ class SQLContextFS(PoolAdapterMixin):
                 metadata.pop("expected_version", None)
                 cur.execute(
                     "UPDATE context_nodes SET metadata=%s, version=version+1 WHERE account_id=%s AND uri=%s",
-                    (Json(metadata), ctx.account_id, canonical.uri),
+                    (self._adapt_json(metadata), ctx.account_id, canonical.uri),
                 )
+                set_meta = d.json_set_path(d.json_set_path("metadata", "dreaming_canonical_uri"), "dreaming_canonical_created_at")
                 cur.execute(
-                    "UPDATE context_nodes SET status='ARCHIVED', version=version+1, "
-                    "metadata=jsonb_set(jsonb_set(metadata, '{dreaming_canonical_uri}', %s::jsonb, true), "
-                    "'{dreaming_canonical_created_at}', %s::jsonb, true) WHERE account_id=%s AND uri=%s",
-                    (Json(canonical.uri), Json(node_created_at(current)), ctx.account_id, duplicate.uri),
+                    f"UPDATE context_nodes SET status='ARCHIVED', version=version+1, metadata={set_meta} WHERE account_id=%s AND uri=%s",
+                    (self._adapt_json(canonical.uri), self._adapt_json(node_created_at(current)), ctx.account_id, duplicate.uri),
                 )
                 refreshed = self.read_node_with_cursor(cur, canonical.uri, ctx)
                 event = build_code_resource_write_event(refreshed)
@@ -1239,10 +1241,10 @@ class SQLContextFS(PoolAdapterMixin):
                         outbox_event.event_type,
                         outbox_event.uri,
                         account_id,
-                        Json(outbox_event.payload),
+                        self._adapt_json(outbox_event.payload),
                         outbox_event.status,
                         outbox_event.retry_count,
-                        outbox_event.created_at or datetime.now(UTC).isoformat(),
+                        self.sql_dialect.driver.adapt_timestamp(outbox_event.created_at or datetime.now(UTC)),
                         None,
                     ),
                 )
@@ -1349,8 +1351,9 @@ class SQLContextFS(PoolAdapterMixin):
         if not allowed:
             return results
 
+        in_sql, in_params = self.sql_dialect.in_clause("uri", allowed)
         with self._node_read_cursor(ctx) as cur:
-            cur.execute(_READ_NODE_SQL + " AND uri = ANY(%s)", (ctx.account_id, allowed))
+            cur.execute(f"{_READ_NODE_SQL} AND {in_sql}", (ctx.account_id, *in_params))
             rows = {row[0]: row for row in cur.fetchall()}
 
         for uri in allowed:
@@ -1514,21 +1517,23 @@ class SQLContextFS(PoolAdapterMixin):
         try:
             self.bind_tenant(conn, ctx.account_id)
             with conn.cursor() as cur:
+                d = self.sql_dialect
+                ts = d.driver.adapt_timestamp(created_at) if created_at is not None else None
                 cur.execute(
-                    "SELECT CASE WHEN status = 'ARCHIVED' AND (%s::timestamptz IS NULL OR created_at = %s) "
+                    f"SELECT CASE WHEN status = 'ARCHIVED' AND ({d.timestamp_null_check('%s')} OR created_at = %s) "
                     "THEN version END FROM context_nodes WHERE uri = %s AND account_id = %s",
-                    (created_at, created_at, uri, ctx.account_id),
+                    (ts, ts, uri, ctx.account_id),
                 )
                 row = cur.fetchone()
                 if row is None and created_at:
                     cur.execute(
-                        """
-                        SELECT (event.payload->'dreaming_archive_revision'->>'version')::integer
+                        f"""
+                        SELECT {d.cast_int(d.json_extract_text('event.payload', 'dreaming_archive_revision', 'version'))}
                         FROM outbox_events AS event
                         WHERE event.account_id = %s AND event.uri = %s AND event.event_type = 'ARCHIVE_CONTEXT'
                           AND event.status IN ('PENDING', 'PROCESSING')
-                          AND event.payload->'dreaming_archive_revision'->>'persisted_with_archive' = 'true'
-                          AND event.payload->'dreaming_archive_revision'->>'created_at' = %s
+                          AND {d.json_extract_text('event.payload', 'dreaming_archive_revision', 'persisted_with_archive')} = 'true'
+                          AND {d.json_extract_text('event.payload', 'dreaming_archive_revision', 'created_at')} = %s
                           AND NOT EXISTS (
                             SELECT 1 FROM context_nodes AS node
                             WHERE node.account_id = event.account_id AND node.uri = event.uri
@@ -1627,42 +1632,44 @@ class SQLContextFS(PoolAdapterMixin):
             with conn.cursor() as cur:
                 # Acquire deterministic locks in URI order.  Unlike row locks,
                 # advisory locks also cover targets that do not exist yet.
-                for uri in targets:
+                for uri in (sorted(targets, key=lambda u: (self.sql_dialect.xact_lock_slot(_resource_mutation_lock_key(ctx.account_id, u)), u)) if self.sql_dialect.capabilities.xact_lock_stripe_count else targets):
                     self._acquire_resource_mutation_lock(cur, ctx.account_id, uri)
 
                 # Lock every currently present target row so concurrent writes
                 # that acquired the mutation lock first finish before deletion.
+                in_sql, in_params = self.sql_dialect.in_clause("uri", targets)
+                receipt_sql = projection_receipt_sql(self.sql_dialect)
                 cur.execute(
                     "SELECT uri FROM context_nodes "
-                    "WHERE account_id = %s AND uri = ANY(%s) ORDER BY uri FOR UPDATE",
-                    (ctx.account_id, targets),
+                    f"WHERE account_id = %s AND {in_sql} ORDER BY uri FOR UPDATE",
+                    (ctx.account_id, *in_params),
                 )
                 cur.fetchall()
 
                 cur.execute(
-                    "DELETE FROM context_nodes WHERE account_id = %s AND uri = ANY(%s)",
-                    (ctx.account_id, targets),
+                    f"DELETE FROM context_nodes WHERE account_id = %s AND {in_sql}",
+                    (ctx.account_id, *in_params),
                 )
                 deleted = cur.rowcount if isinstance(cur.rowcount, int) else 0
 
                 cur.execute(
                     "DELETE FROM outbox_events "
-                    "WHERE account_id = %s AND uri = ANY(%s) "
+                    f"WHERE account_id = %s AND {in_sql} "
                     "AND event_type IN (%s, %s) "
                     "AND status IN ('PENDING', 'PROCESSING')",
                     (
                         ctx.account_id,
-                        targets,
+                        *in_params,
                         EventType.UPSERT_CONTEXT.value,
                         EventType.UPSERT_DIRECTORY.value,
                     ),
                 )
 
                 cur.execute(
-                    f"UPDATE outbox_events SET payload = {PROJECTION_RECEIPT_SQL} "
-                    "WHERE account_id = %s AND uri = ANY(%s) AND status = 'DONE' "
-                    f"AND event_type IN (%s, %s) AND payload <> {PROJECTION_RECEIPT_SQL}",
-                    (ctx.account_id, targets, EventType.UPSERT_CONTEXT.value, EventType.UPSERT_DIRECTORY.value),
+                    f"UPDATE outbox_events SET payload = {receipt_sql} "
+                    f"WHERE account_id = %s AND {in_sql} AND status = 'DONE' "
+                    f"AND event_type IN (%s, %s) AND payload <> {receipt_sql}",
+                    (ctx.account_id, *in_params, EventType.UPSERT_CONTEXT.value, EventType.UPSERT_DIRECTORY.value),
                 )
 
                 for uri in targets:
@@ -1679,11 +1686,11 @@ class SQLContextFS(PoolAdapterMixin):
                             event.event_type,
                             uri,
                             ctx.account_id,
-                            Json(event.payload),
+                            self._adapt_json(event.payload),
                             event.status,
                             event.retry_count,
-                            event.created_at or datetime.now(UTC).isoformat(),
-                            event.next_retry_at or None,
+                            self.sql_dialect.driver.adapt_timestamp(event.created_at or datetime.now(UTC)),
+                            self.sql_dialect.driver.adapt_timestamp(event.next_retry_at) if event.next_retry_at else None,
                         ),
                     )
                     self.sql_dialect.notify_outbox(
@@ -1717,11 +1724,11 @@ class SQLContextFS(PoolAdapterMixin):
             with conn.cursor() as cur:
                 cur.execute(
                     "UPDATE context_nodes SET status = 'ARCHIVED', "
-                    "metadata = jsonb_set(metadata, '{archived_at}', %s::jsonb, true), "
-                    "updated_at = NOW() "
+                    f"metadata = {self.sql_dialect.json_set_path('metadata', 'archived_at')}, "
+                    f"updated_at = {self.sql_dialect.now_sql()} "
                     "WHERE uri = %s AND status = 'ACTIVE'",
                     (
-                        Json(datetime.now(UTC).isoformat()),
+                        self._adapt_json(datetime.now(UTC).isoformat()),
                         uri,
                     ),
                 )
@@ -1781,16 +1788,17 @@ class SQLContextFS(PoolAdapterMixin):
         try:
             self.bind_tenant(conn, ctx.account_id)
             with conn.cursor() as cur:
+                cat_sql, cat_params = self.sql_dialect.in_clause("category", list(dict.fromkeys(allowed.values())))
                 cur.execute(
-                    """
+                    f"""
                     SELECT regexp_replace(uri, '/[^/]+$', '') AS parent, category, COUNT(*)
                     FROM context_nodes
                     WHERE account_id = %s AND status = 'ACTIVE'
-                      AND category = ANY(%s)
+                      AND {cat_sql}
                       AND (position('/memories/' in uri) > 0)
                     GROUP BY parent, category
                     """,
-                    (ctx.account_id, list(dict.fromkeys(allowed.values()))),
+                    (ctx.account_id, *cat_params),
                 )
                 rows = cur.fetchall()
         finally:
@@ -1933,63 +1941,55 @@ class SQLContextFS(PoolAdapterMixin):
 
         from_prefix = from_uri.rstrip("/") + "/"
         to_prefix = to_uri.rstrip("/") + "/"
+        if to_uri.startswith(from_prefix):
+            raise ValueError(f"Cannot move node {from_uri!r} into its own descendant {to_uri!r}")
+        def _esc_like(val: str) -> str:
+            return val.replace("!", "!!").replace("%", "!%").replace("_", "!_")
+        from_like, to_like = _esc_like(from_prefix) + "%", _esc_like(to_prefix) + "%"
+        from_uri_like = "%" + _esc_like(json.dumps(from_uri, ensure_ascii=False)[1:-1]) + "%"
 
         with self._write_transaction(ctx) as conn:
             with conn.cursor() as cur:
                 # Same write order as projection workers: nodes, jobs, edges.
-                cur.execute("""SELECT uri,version FROM context_nodes WHERE account_id=%s
-                    AND (uri=%s OR uri LIKE %s OR relations::text LIKE %s)
-                    ORDER BY uri FOR UPDATE""",
-                    (account_id,from_uri,from_prefix+"%","%"+from_uri+"%"))
+                cur.execute(
+                    f"SELECT uri,version FROM context_nodes WHERE account_id=%s "
+                    f"AND (uri=%s OR uri LIKE %s ESCAPE '!' OR {self.sql_dialect.json_text_cast('relations')} LIKE %s ESCAPE '!') "
+                    f"ORDER BY uri FOR UPDATE",
+                    (account_id, from_uri, from_like, from_uri_like),
+                )
                 old_versions = dict(cur.fetchall())
-                cur.execute("""SELECT edge_id,source_uri,target_uri,relation_type
-                    FROM edge_projection_jobs WHERE account_id=%s
-                    AND (source_uri=%s OR source_uri LIKE %s OR target_uri=%s OR target_uri LIKE %s)
-                    ORDER BY edge_id FOR UPDATE""",
-                    (account_id,from_uri,from_prefix+"%",from_uri,from_prefix+"%"))
+                cur.execute(
+                    "SELECT edge_id,source_uri,target_uri,relation_type FROM edge_projection_jobs WHERE account_id=%s "
+                    "AND (source_uri=%s OR source_uri LIKE %s ESCAPE '!' OR target_uri=%s OR target_uri LIKE %s ESCAPE '!') "
+                    "ORDER BY edge_id FOR UPDATE",
+                    (account_id, from_uri, from_like, from_uri, from_like),
+                )
                 projection_jobs = cur.fetchall()
-                # 1) Move the node itself
-                cur.execute(
-                    "UPDATE context_nodes SET uri = %s, updated_at = NOW() WHERE uri = %s RETURNING uri,version",
-                    (to_uri, from_uri),
+                # 1-2) Move the node and its descendants via dialect strategy
+                new_versions = self.sql_dialect.move_context_nodes_returning(
+                    cur, account_id=account_id, from_uri=from_uri, to_uri=to_uri,
+                    from_prefix=from_prefix, to_prefix=to_prefix,
                 )
-                if cur.rowcount == 0:
+                if new_versions is None:
                     raise NodeNotFoundError(from_uri)
-                new_versions = dict(cur.fetchall())
-
-                # 2) Cascade: update children with the old prefix
-                cur.execute(
-                    "UPDATE context_nodes "
-                    "SET uri = concat(%s, substring(uri from %s)), "
-                    "    updated_at = NOW() "
-                    "WHERE uri LIKE %s RETURNING uri,version",
-                    (to_prefix, len(from_prefix) + 1, from_prefix + "%"),
-                )
-
-                new_versions.update(cur.fetchall())
+                old_to_new = {(from_uri if nu == to_uri else from_prefix + nu[len(to_prefix):]): nu for nu in sorted(new_versions)}
+                moved_old_uris = list(old_to_new)
 
                 # 3) Cascade: update relation_edges (only if table exists)
                 if self.sql_dialect.table_exists(cur, "relation_edges"):
                     cur.execute(
-                        "UPDATE relation_edges SET from_uri = %s WHERE from_uri = %s",
-                        (to_uri, from_uri),
+                        "UPDATE relation_edges SET from_uri = %s WHERE account_id = %s AND from_uri = %s",
+                        (to_uri, account_id, from_uri),
                     )
                     cur.execute(
-                        "UPDATE relation_edges SET to_uri = %s WHERE to_uri = %s",
-                        (to_uri, from_uri),
+                        "UPDATE relation_edges SET to_uri = %s WHERE account_id = %s AND to_uri = %s",
+                        (to_uri, account_id, from_uri),
                     )
-                    cur.execute(
-                        "UPDATE relation_edges "
-                        "SET from_uri = concat(%s, substring(from_uri from %s)) "
-                        "WHERE from_uri LIKE %s",
-                        (to_prefix, len(from_prefix) + 1, from_prefix + "%"),
-                    )
-                    cur.execute(
-                        "UPDATE relation_edges "
-                        "SET to_uri = concat(%s, substring(to_uri from %s)) "
-                        "WHERE to_uri LIKE %s",
-                        (to_prefix, len(from_prefix) + 1, from_prefix + "%"),
-                    )
+                    if moved_desc := [u for u in moved_old_uris if u != from_uri]:
+                        fi_sql, fi_p = self.sql_dialect.in_clause("from_uri", moved_desc)
+                        ti_sql, ti_p = self.sql_dialect.in_clause("to_uri", moved_desc)
+                        cur.execute(f"UPDATE relation_edges SET from_uri = concat(%s, substring(from_uri from %s)) WHERE account_id = %s AND {fi_sql}", (to_prefix, len(from_prefix) + 1, account_id, *fi_p))
+                        cur.execute(f"UPDATE relation_edges SET to_uri = concat(%s, substring(to_uri from %s)) WHERE account_id = %s AND {ti_sql}", (to_prefix, len(from_prefix) + 1, account_id, *ti_p))
 
                 # 4) Cascade: rewrite URIs inside context_nodes.relations JSONB
                 #
@@ -2004,16 +2004,18 @@ class SQLContextFS(PoolAdapterMixin):
                     to_uri=to_uri,
                     from_prefix=from_prefix,
                     to_prefix=to_prefix,
-                    json_wrapper=Json,
+                    json_wrapper=self._adapt_json,
+                    account_id=account_id,
+                    moved_uris=moved_old_uris,
                 )
                 from uuid import uuid4
 
                 from providers.relation_store.projection_identity import canonical_edge_id
                 def moved(uri):
-                    if uri == from_uri:
-                        return to_uri
-                    return to_prefix+uri[len(from_prefix):] if uri.startswith(from_prefix) else uri
+                    return old_to_new.get(uri, uri)
                 for old_id,source,target,relation in projection_jobs:
+                    if source not in old_to_new and target not in old_to_new:
+                        continue
                     source_version = old_versions.get(source) if moved(source) in new_versions else None
                     target_version = old_versions.get(target) if moved(target) in new_versions else None
                     source,target=moved(source),moved(target)
@@ -2030,19 +2032,20 @@ class SQLContextFS(PoolAdapterMixin):
                     cur.execute("""INSERT INTO outbox_events
                         (event_id,event_type,uri,account_id,payload,status,retry_count)
                         VALUES (%s,'PROJECT_GRAPH',%s,%s,%s,'PENDING',0)""",
-                        (str(uuid4()),source,account_id,Json({"edge_id":new_id})))
+                        (str(uuid4()), source, account_id, self._adapt_json({"edge_id": new_id})))
 
                 # 5) Cascade: update outbox_events (only if table exists)
                 if self.sql_dialect.table_exists(cur, "outbox_events"):
                     import uuid as _uuid
 
                     # Preserve cancellation receipts for workers and write-status queries.
+                    old_in_sql, old_in_params = self.sql_dialect.in_clause("uri", moved_old_uris)
                     cur.execute(
                         "UPDATE outbox_events SET status = 'CANCELLED', payload = %s, "
                         "worker_id = NULL, locked_at = NULL, next_retry_at = NULL "
-                        "WHERE account_id = %s AND (uri = %s OR uri LIKE %s) "
+                        f"WHERE account_id = %s AND {old_in_sql} "
                         "AND status IN ('PENDING', 'PROCESSING')",
-                        (Json({"cancel_reason": "node_moved"}), account_id, from_uri, from_prefix + "%"),
+                        (self._adapt_json({"cancel_reason": "node_moved"}), account_id, *old_in_params),
                     )
 
                     # --- 5b) Emit DELETE_CONTEXT for old URIs.
@@ -2053,15 +2056,14 @@ class SQLContextFS(PoolAdapterMixin):
                     def _record_id(uri: str, level: int) -> str:
                         return _IndexRecord.generate_id(uri, level)
 
-                    # Collect ALL descendants (not just immediate children).
-                    # The context_nodes UPDATE already moved every row whose
-                    # URI started with from_prefix, so we reconstruct old
-                    # URIs by swapping the prefix back.
+                    # Restrict events strictly to the nodes actually moved by this call
+                    # (never pre-existing children already under to_prefix).
+                    moved_in_sql, moved_in_params = self.sql_dialect.in_clause("uri", sorted(new_versions))
                     cur.execute(
-                        "SELECT uri FROM context_nodes WHERE uri = %s OR uri LIKE %s",
-                        (to_uri, to_prefix + "%"),
+                        f"SELECT uri FROM context_nodes WHERE account_id = %s AND (uri = %s OR uri LIKE %s ESCAPE '!') AND {moved_in_sql}",
+                        (account_id, to_uri, to_like, *moved_in_params),
                     )
-                    all_new_uris = [row[0] for row in cur.fetchall()]
+                    all_new_uris = [row[0] for row in cur.fetchall() if row[0] in new_versions]
 
                     for new_uri in all_new_uris:
                         old_uri = (
@@ -2087,7 +2089,7 @@ class SQLContextFS(PoolAdapterMixin):
                                 str(_uuid.uuid4()),
                                 old_uri,
                                 account_id,
-                                Json({"ids_to_delete": ids_to_delete}),
+                                self._adapt_json({"ids_to_delete": ids_to_delete}),
                             ),
                         )
 
@@ -2099,15 +2101,15 @@ class SQLContextFS(PoolAdapterMixin):
                         "SELECT uri, abstract, overview, content, "
                         "owner_space, category, context_type, metadata, version "
                         "FROM context_nodes "
-                        "WHERE uri = %s OR uri LIKE %s",
-                        (to_uri, to_prefix + "%"),
+                        f"WHERE account_id = %s AND (uri = %s OR uri LIKE %s ESCAPE '!') AND {moved_in_sql}",
+                        (account_id, to_uri, to_like, *moved_in_params),
                     )
-                    moved_rows = cur.fetchall()
+                    moved_rows = [row for row in cur.fetchall() if row[0] in new_versions]
 
                     for row in moved_rows:
                         r_uri, r_abstract, r_overview, r_content, r_owner, r_cat, r_ct, metadata, version = row
                         from index.index_record_builder import build_index_records
-                        metadata = dict(metadata or {})
+                        metadata = dict(self.sql_dialect.driver.decode_json(metadata, {}) or {})
                         metadata.pop("_expected_version", None)
                         metadata.pop("expected_version", None)
                         metadata["version"] = version
@@ -2135,6 +2137,6 @@ class SQLContextFS(PoolAdapterMixin):
                                     str(_uuid.uuid4()),
                                     r_uri,
                                     account_id,
-                                    Json({"records": records}),
+                                    self._adapt_json({"records": records}),
                                 ),
                             )

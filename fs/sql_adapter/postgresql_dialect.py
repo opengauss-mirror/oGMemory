@@ -343,6 +343,8 @@ class PostgreSQLDialect(SQLDialect):
         from_prefix: str,
         to_prefix: str,
     ) -> dict[str, int] | None:
+        if to_uri.startswith(from_prefix):
+            raise ValueError(f"Cannot move node {from_uri!r} into its own descendant {to_uri!r}")
         cursor.execute(
             "UPDATE context_nodes SET uri = %s, updated_at = NOW() "
             "WHERE account_id = %s AND uri = %s RETURNING uri, version",
@@ -409,14 +411,14 @@ class PostgreSQLDialect(SQLDialect):
                 references.extend((node_uri, event_id) for event_id in result["event_ids"])
 
     def edge_projection_claimable_sql(self) -> str:
-        return """((status='PENDING' AND (next_retry_at IS NULL OR next_retry_at<=NOW()
-            OR (mutation_batch_key IS NOT NULL AND NOT EXISTS (
+        return """((status='PENDING' AND (mutation_batch_key IS NULL OR next_retry_at IS NULL OR next_retry_at<=NOW()
+            OR NOT EXISTS (
                 SELECT 1 FROM pg_locks batch_lock
                 WHERE batch_lock.locktype='advisory' AND batch_lock.granted AND batch_lock.objsubid=1
                   AND batch_lock.database=(SELECT oid FROM pg_database WHERE datname=current_database())
                   AND batch_lock.classid::bigint=(edge_projection_jobs.mutation_batch_key >> 32)
                   AND batch_lock.objid::bigint=(edge_projection_jobs.mutation_batch_key & 4294967295)
-            ))))
+            )))
             OR (status='FAILED' AND (next_retry_at IS NULL OR next_retry_at<=NOW()))
             OR (status='PROCESSING' AND updated_at<=NOW()-INTERVAL '5 minutes'))"""
 
@@ -494,8 +496,19 @@ class PostgreSQLDialect(SQLDialect):
         from_prefix: str,
         to_prefix: str,
         json_wrapper: Callable[[Any], Any],
+        account_id: str | None = None,
+        moved_uris: Sequence[str] | None = None,
     ) -> None:
         del json_wrapper
+        acct_sql = " AND account_id = %s" if account_id is not None else ""
+        extra = (account_id,) if account_id is not None else ()
+        if moved_uris is not None:
+            if not (moved_list := list(moved_uris)):
+                return
+            cases = "".join(f" || CASE WHEN elem->>'{k}' = ANY(%s::text[]) AND elem->>'{k}' = %s THEN jsonb_build_object('{k}', %s::text) WHEN elem->>'{k}' = ANY(%s::text[]) AND left(elem->>'{k}', %s) = %s THEN jsonb_build_object('{k}', concat(%s::text, substring(elem->>'{k}' from %s))) ELSE '{{}}'::jsonb END" for k in ("from_uri", "to_uri"))
+            ep = (moved_list, from_uri, to_uri, moved_list, len(from_prefix), from_prefix, to_prefix, len(from_prefix) + 1)
+            cursor.execute("UPDATE context_nodes SET relations = (SELECT COALESCE(jsonb_agg(CASE WHEN jsonb_typeof(elem) = 'object' THEN elem" + cases + " ELSE elem END), '[]'::jsonb) FROM jsonb_array_elements(relations) AS elem), updated_at = NOW() WHERE jsonb_typeof(relations) = 'array'" + acct_sql + " AND EXISTS (SELECT 1 FROM jsonb_array_elements(relations) AS e WHERE jsonb_typeof(e) = 'object' AND (e->>'from_uri' = ANY(%s::text[]) OR e->>'to_uri' = ANY(%s::text[])))", (*ep, *ep, *extra, moved_list, moved_list))
+            return
         cursor.execute(
             """
             UPDATE context_nodes
@@ -527,8 +540,7 @@ class PostgreSQLDialect(SQLDialect):
                     FROM jsonb_array_elements(relations) AS elem
                 ),
                 updated_at = NOW()
-            WHERE relations::text LIKE %s
-            """,
+            WHERE relations::text LIKE %s""" + acct_sql,
             (
                 from_uri,
                 to_uri,
@@ -541,6 +553,7 @@ class PostgreSQLDialect(SQLDialect):
                 to_prefix,
                 len(from_prefix) + 1,
                 "%" + from_uri + "%",
+                *extra,
             ),
         )
 

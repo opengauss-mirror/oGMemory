@@ -125,6 +125,8 @@ class SQLTraceEventStore(PoolAdapterMixin):
         max_turn_events: int = 128,
         dialect: str = "postgresql",
     ) -> None:
+        from fs.sql_adapter.dialect import require_psycopg2_dialect
+        require_psycopg2_dialect("SQLTraceEventStore", dialect, connection_string, pool)
         if not _HAS_PSYCOPG2:
             raise ImportError(
                 "psycopg2 is required for SQLTraceEventStore. "
