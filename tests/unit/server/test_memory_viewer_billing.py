@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
+from unittest.mock import patch
 
 from flask import Flask, jsonify, request
 
@@ -265,5 +266,99 @@ capabilities:
         assert {row["display_sub_operation"] for row in timed.values()} == {"metric:duration_ms"}
         assert len({row["sub_operation"] for row in timed.values()}) == 2
         assert all(row["sub_operation"].startswith("metric:duration_ms~route:") for row in timed.values())
+        selected = timed["HTTP write"]
+        edited = app.test_client().put("/api/v1/admin/billing/policy?account_id=acct-ui", headers={"X-Role": "ROOT"}, json={
+            **{key: selected[key] for key in ("rate_card_id", "meter_key", "billing_mode", "sub_operation")},
+            "expected_version": selected["version"], "step_credits": "3.000",
+        })
+        assert edited.status_code == 200
+        updated = {row["tag"]: row for row in edited.get_json()["rules"] if row.get("metric") == "duration_ms"}
+        assert (updated["HTTP write"]["sub_operation"], updated["HTTP write"]["step_credits"]) == (
+            selected["sub_operation"], 3.0,
+        )
+        assert (updated["Background write"]["sub_operation"], updated["Background write"]["step_credits"]) == (
+            timed["Background write"]["sub_operation"], 1.0,
+        )
+        assert updated["HTTP write"]["editable_metrics"] == []
+    finally:
+        assert billing.shutdown()
+
+
+def test_trace_usage_keeps_its_hourly_price_across_governance_edits(tmp_path, monkeypatch):
+    at = datetime.now(UTC).replace(minute=0, second=0, microsecond=0) - timedelta(hours=1)
+    monkeypatch.setattr("billing.agfs_query_store.utc_now", lambda: at)
+    app, billing = _make_viewer_and_billing_app(tmp_path)
+    try:
+        meter = MeterKey.OP_TRACE_INGEST
+        price_version = billing.store.publish_rate_cards([
+            RateCardRule("default", 1, "credit_rule", meter, unit_step=100, step_milli_credits=1000, effective_from=at),
+        ])
+        for batch in ("before", "after"):
+            if batch == "after":
+                at += timedelta(minutes=1)
+                edit = app.test_client().put("/api/v1/admin/billing/policy", headers={"X-Role": "ROOT"}, json={
+                    "rate_card_id": "default", "meter_key": meter, "billing_mode": "*", "sub_operation": "*",
+                    "expected_version": price_version, "label": "Trace collection",
+                })
+                published = edit.get_json()["updated_rule_version"]
+                assert billing.store.list_rate_edit_audit("acct-ui")[0]["details"]["version"] == published
+            billing.collector.record_credit_operation(
+                meter_key=meter, account_id="acct-ui", stage="trace_ingest", session_id="session",
+                input_units=50, occurred_at=at, idempotency_key=batch,
+            )
+            assert billing.collector.flush()["credit_events"] == 1
+        events = billing.store.query_usage("acct-ui", granularity="raw", meter_key=meter)["events"]
+        assert sorted((r["input_units"], r["milli_credits"], r["rate_card_version"]) for r in events) == [
+            (50, 0, price_version), (50, 1000, price_version),
+        ]
+    finally:
+        assert billing.shutdown()
+
+
+def test_edited_metric_replays_only_measured_units_from_their_rate_versions(tmp_path):
+    app, billing = _make_viewer_and_billing_app(tmp_path)
+    store, collector = billing.store, billing.collector
+    try:
+        meter = MeterKey.OP_MEMORY_WRITE
+        ctx = RequestContext("acct-ui", "alice", "agent-1", "edited-metric", "trace")
+        store.upsert_plan(BillingPlan("metric-plan", "Metric", rate_card_id="metric-card"))
+        store.upsert_subscription(AccountSubscription(account_id=ctx.account_id, plan_id="metric-plan"))
+        v1 = store.publish_rate_cards([
+            RateCardRule("metric-card", 1, "credit_rule", meter, unit_step=1000, step_milli_credits=50, metric="chars"),
+        ])
+        old_at = datetime.now(UTC)
+        client = app.test_client()
+        headers = {"X-Role": "ROOT"}
+        pending = {"meter_key": meter, "stage": "after_turn", "ctx": ctx, "resolve_subscription": True}
+
+        def edit_metric(version, metric, step):
+            response = client.put("/api/v1/admin/billing/policy?account_id=acct-ui", headers=headers, json={
+                "rate_card_id": "metric-card", "meter_key": meter, "billing_mode": "*", "sub_operation": "*",
+                "expected_version": version, "base_credits": "0.100", "unit_step": step,
+                "step_credits": "0.050", "metric": metric,
+            })
+            assert response.status_code == 200
+            data = response.get_json()
+            rule = next(row for row in data["rules"] if row["meter_key"] == meter)
+            assert rule["metric"] == metric
+            assert rule["editable_metrics"] == ["calls", "chars"]
+            return data["updated_rule_version"]
+
+        with patch.object(store, "get_account_pricing_at", side_effect=TimeoutError), patch.object(collector, "_wal_dir", tmp_path / "wal"):
+            collector.record_credit_operation(**pending, occurred_at=old_at, input_units=1200, unit_name="chars", idempotency_key="old-metric")
+        v2 = edit_metric(v1, "calls", 1)
+        call_at = datetime.now(UTC)
+        with patch.object(store, "get_account_pricing_at", side_effect=TimeoutError), patch.object(collector, "_wal_dir", tmp_path / "wal"):
+            collector.record_credit_operation(**pending, occurred_at=call_at, input_units=9000, unit_name="chars", idempotency_key="calls-metric")
+        v3 = edit_metric(v2, "chars", 1000)
+        assert collector.replay_wal() == 2
+        latest = collector.record_credit_operation(**pending, input_units=2200, unit_name="chars", idempotency_key="chars-metric")
+        assert (latest.input_units, latest.unit_name, latest.milli_credits, latest.rate_card_version) == (2200, "chars", 250, v3)
+        events = store.query_usage(ctx.account_id, granularity="raw", meter_key=meter)["events"]
+        measured = {event["idempotency_key"].rsplit(":", 1)[-1]: (
+            event["input_units"], event["unit_name"], event["milli_credits"], event["rate_card_version"],
+        ) for event in events}
+        assert measured["old-metric"] == (1200, "chars", 100, v1)
+        assert measured["calls-metric"] == (1, "calls", 150, v2)
     finally:
         assert billing.shutdown()

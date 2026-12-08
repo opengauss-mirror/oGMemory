@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import asdict, dataclass
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from uuid import uuid4
 
 from server.control_plane_store import ControlPlaneStore
@@ -22,8 +23,9 @@ class AuditLog:
 
 
 class AuditService:
-    def __init__(self, store: ControlPlaneStore):
+    def __init__(self, store: ControlPlaneStore, billing_logs: Callable[[str], list[dict]] | None = None):
         self._store = store
+        self._billing_logs = billing_logs
 
     def record(
         self,
@@ -41,7 +43,7 @@ class AuditService:
             actor=actor,
             target=target,
             action=action,
-            timestamp=datetime.now(timezone.utc).isoformat(),
+            timestamp=datetime.now(UTC).isoformat(),
             result=result,
             trace_id=trace_id,
             details=details or {},
@@ -54,7 +56,11 @@ class AuditService:
 
     def list_logs(self, account_id: str) -> list[dict]:
         payload = self._store.read_json(self._store.audit_logs_path(account_id), {"events": []})
-        return payload.get("events", [])
+        events = payload.get("events", [])
+        if self._billing_logs is None:
+            return events
+        by_id = {entry["log_id"]: entry for entry in [*events, *self._billing_logs(account_id)]}
+        return sorted(by_id.values(), key=lambda entry: entry["timestamp"])
 
     def get_log(self, account_id: str, log_id: str) -> dict | None:
         for entry in self.list_logs(account_id):

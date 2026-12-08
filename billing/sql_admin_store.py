@@ -27,6 +27,7 @@ from billing.models import (
     utc_now,
     validate_milli_credits,
 )
+from billing.rate_edit import RateCardEdit, RateCardEditConflictError
 from billing.store import VALID_COST_MARGIN_GROUP_BY, floor_day, floor_hour
 
 logger = logging.getLogger("ogmem.billing.sql_store")
@@ -42,7 +43,8 @@ _RATE_CATALOG_PUBLICATION_LOCK = _advisory_lock_key("billing_rate_catalog", "rev
 _RATE_CARD_STAGING_LOCK = _advisory_lock_key("billing_rate_catalog", "stage")
 _RATE_CARD_COLUMNS = (
     "rate_card_id, version, card_kind, meter_key, match_provider, match_model, "
-    "base_milli_credits, unit_step, step_milli_credits, internal_cost_micros, currency, effective_from, effective_to"
+    "base_milli_credits, unit_step, step_milli_credits, internal_cost_micros, "
+    "currency, metric, label, quota_exempt, pricing_version, effective_from, effective_to"
 )
 
 
@@ -342,25 +344,13 @@ class _SQLBillingAdminMixin:
                 if active_only:
                     self._pool.sql_dialect.acquire_shared_xact_lock(cur, _RATE_CATALOG_PUBLICATION_LOCK)
                 cur.execute(
-                    "SELECT rate_card_id, version, card_kind, meter_key, match_provider, match_model, "
-                    "base_milli_credits, unit_step, step_milli_credits, internal_cost_micros, "
-                    "currency, effective_from, effective_to FROM billing_rate_cards "
+                    f"SELECT {_RATE_CARD_COLUMNS} FROM billing_rate_cards "
                     f"WHERE {' AND '.join(clauses)} ORDER BY rate_card_id ASC, card_kind ASC, version DESC, meter_key ASC",
                     params,
                 )
                 rows = cur.fetchall() or []
 
-        rules = [
-            RateCardRule(
-                rate_card_id=str(r[0]), version=int(r[1]), card_kind=str(r[2]), meter_key=str(r[3]),
-                match_provider=str(r[4] or "*"), match_model=str(r[5] or "*"),
-                base_milli_credits=int(r[6] or 0), unit_step=max(1, int(r[7] or 1)),
-                step_milli_credits=int(r[8] or 0), internal_cost_micros=int(r[9] or 0),
-                currency=str(r[10] or "USD"), effective_from=ensure_utc(r[11]),
-                effective_to=ensure_utc(r[12]) if r[12] is not None else None,
-            )
-            for r in rows
-        ]
+        rules = [self._rate_rule_from_row(row) for row in rows]
         if active_only:
             chosen: dict[tuple[str, str, str, str, str], RateCardRule] = {}
             for rule in rules:
@@ -374,24 +364,53 @@ class _SQLBillingAdminMixin:
             )
         return rules
 
-    def publish_rate_cards(self, rules: list[RateCardRule], *, preserve_version: bool = False) -> int:
+    @staticmethod
+    def _rate_rule_from_row(r: Any) -> RateCardRule:
+        return RateCardRule(
+            rate_card_id=str(r[0]), version=int(r[1]), card_kind=str(r[2]), meter_key=str(r[3]),
+            match_provider=str(r[4] or "*"), match_model=str(r[5] or "*"),
+            base_milli_credits=int(r[6] or 0), unit_step=max(1, int(r[7] or 1)),
+            step_milli_credits=int(r[8] or 0), internal_cost_micros=int(r[9] or 0),
+            currency=str(r[10] or "USD"), metric=r[11], label=r[12], quota_exempt=r[13],
+            pricing_version=r[14], effective_from=ensure_utc(r[15]), effective_to=ensure_utc(r[16]) if r[16] is not None else None,
+        )
+
+    def _edited_rate_on_cursor(self, cur: Any, edit: RateCardEdit) -> RateCardRule:
+        where = (
+            "WHERE rate_card_id = %s AND meter_key = %s AND match_provider = %s AND match_model = %s "
+            "AND card_kind = 'credit_rule'"
+        )
+        cur.execute("SELECT 1 FROM billing_pending_rate_cards " + where + " LIMIT 1", edit.key)
+        if cur.fetchone() is not None:
+            raise RateCardEditConflictError("a publication for this rate is pending; refresh pricing")
+        cur.execute(f"SELECT {_RATE_CARD_COLUMNS} FROM billing_rate_cards " + where, edit.key)
+        rules = [self._rate_rule_from_row(row) for row in cur.fetchall()]
+        cur.execute("SELECT clock_timestamp()")
+        return edit.replacement(rules, ensure_utc(cur.fetchone()[0]))
+
+    def publish_rate_cards(
+        self, rules: list[RateCardRule], *, preserve_version: bool = False, edit: RateCardEdit | None = None,
+        audit: tuple[str, dict[str, Any]] | None = None,
+    ) -> int:
         from psycopg2 import DataError, IntegrityError
 
-        if not rules:
+        if not rules and edit is None:
             raise ValueError("at least one rate card rule is required")
         now = utc_now()
         dialect = self._pool.sql_dialect
-        target_pairs = sorted({(r.rate_card_id, r.card_kind) for r in rules})
-        ordered_rules = sorted(
-            rules,
-            key=lambda r: (
-                r.rate_card_id, r.card_kind, r.version, r.meter_key,
-                r.match_provider, r.match_model, ensure_utc(r.effective_from),
-            ),
-        )
         with self._connection(write=True) as conn:
             with conn.cursor() as cur:
                 dialect.acquire_xact_lock(cur, _RATE_CARD_STAGING_LOCK)
+                if edit is not None:
+                    rules = [self._edited_rate_on_cursor(cur, edit)]
+                target_pairs = sorted({(r.rate_card_id, r.card_kind) for r in rules})
+                ordered_rules = sorted(
+                    rules,
+                    key=lambda r: (
+                        r.rate_card_id, r.card_kind, r.version, r.meter_key,
+                        r.match_provider, r.match_model, ensure_utc(r.effective_from),
+                    ),
+                )
 
                 if preserve_version:
                     target_version = max(r.version for r in ordered_rules)
@@ -430,7 +449,8 @@ class _SQLBillingAdminMixin:
                     versions[pair] = max(versions.get(pair, 0), ver)
                     prepared.append((
                         *pk, rule.base_milli_credits, rule.unit_step, rule.step_milli_credits,
-                        rule.internal_cost_micros, rule.currency, eff_from, eff_to,
+                        rule.internal_cost_micros, rule.currency, rule.metric, rule.label, rule.quota_exempt,
+                        rule.pricing_version, eff_from, eff_to,
                     ))
                 cur.execute("SELECT nextval(pg_get_serial_sequence('billing_pending_rate_cards', 'batch_id'))")
                 batch_id = cur.fetchone()[0]
@@ -438,7 +458,7 @@ class _SQLBillingAdminMixin:
                     try:
                         cur.execute(
                             f"INSERT INTO billing_pending_rate_cards (batch_id, preserve_version, {_RATE_CARD_COLUMNS}) "
-                            "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s) "
+                            f"VALUES ({', '.join(['%s'] * (len(rule) + 2))}) "
                             "RETURNING rate_card_id, card_kind, meter_key, match_provider, match_model, currency",
                             (batch_id, preserve_version, *rule),
                         )
@@ -446,6 +466,18 @@ class _SQLBillingAdminMixin:
                         raise ValueError("rate card rule exceeds the billing database field constraints") from exc
                     if cur.fetchone() != (rule[0], *rule[2:6], rule[10]):
                         raise ValueError("rate card identifiers must fit the billing database field widths")
+                if audit is not None:
+                    account_id, record = audit
+                    log_id = record["log_id"]
+                    dialect.insert_audit_log(cur, (
+                        log_id, account_id, record["actor"], record["target"], "billing.policy.update_pending",
+                        ensure_utc(record["timestamp"]), "pending", record["trace_id"],
+                        _json_param({**record["details"], "version": target_version}),
+                    ))
+                    if cur.rowcount != 1:
+                        raise RuntimeError("could not reserve rate edit audit receipt")
+                    cur.execute("UPDATE billing_pending_rate_cards SET audit_log_id = %s WHERE batch_id = %s",
+                                (log_id, batch_id))
                 for (card_id, kind), version in versions.items():
                     cur.execute(
                         "UPDATE billing_rate_card_versions SET version = GREATEST(version, %s) "
@@ -465,7 +497,9 @@ class _SQLBillingAdminMixin:
         expired = None
         with self._connection(write=True) as conn, conn.cursor() as cur:
             dialect.acquire_xact_lock(cur, _RATE_CATALOG_PUBLICATION_LOCK)
-            cur.execute(f"DELETE FROM billing_pending_rate_cards RETURNING batch_id, preserve_version, {_RATE_CARD_COLUMNS}")
+            cur.execute(
+                f"DELETE FROM billing_pending_rate_cards RETURNING batch_id, preserve_version, {_RATE_CARD_COLUMNS}, audit_log_id"
+            )
             pending = sorted(cur.fetchall(), key=lambda row: row[0])
             if pending:
                 for batch_id, group in groupby(pending, key=lambda row: row[0]):
@@ -473,14 +507,21 @@ class _SQLBillingAdminMixin:
                     preserve_version = rules[0][1]
                     cur.execute("SELECT clock_timestamp()")
                     now = ensure_utc(cur.fetchone()[0])
-                    expired_rules = sum(row[-1] is not None and row[-1] <= now for row in rules)
+                    expired_rules = sum(row[-2] is not None and row[-2] <= now for row in rules)
+                    if audit_log_id := rules[0][-1]:
+                        expired_edit = expired_rules and not preserve_version
+                        cur.execute(
+                            "UPDATE cp_audit_logs SET action = %s, result = %s, timestamp = %s WHERE log_id = %s",
+                            ("billing.policy.update_expired" if expired_edit else "billing.policy.updated",
+                             "expired" if expired_edit else "success", now, audit_log_id),
+                        )
                     if expired_rules and not preserve_version:
                         cur.execute(
                             "INSERT INTO billing_expired_rate_card_batches VALUES (%s, %s, %s)",
                             (batch_id, rules[0][3], expired_rules),
                         )
                         continue
-                    for _, _, *rule in rules:
+                    for _, _, *rule, _audit_log_id in rules:
                         start, end = rule[-2:]
                         start = start if preserve_version else max(start, now)
                         card_id, _, kind, meter, provider, model = rule[:6]
@@ -509,6 +550,22 @@ class _SQLBillingAdminMixin:
         if expired:
             raise RateCardPublicationExpiredError(*expired)
         return int(row[0]) if row else 0
+
+    def list_rate_edit_audit(self, account_id: str) -> list[dict[str, Any]]:
+        with self._connection() as conn, conn.cursor() as cur:
+            if not self._pool.sql_dialect.table_exists(cur, "cp_audit_logs"):
+                return []
+            cur.execute(
+                "SELECT log_id, actor, target, action, timestamp, result, trace_id, details FROM cp_audit_logs "
+                "WHERE account_id = %s AND action IN ('billing.policy.updated', 'billing.policy.update_expired') "
+                "ORDER BY timestamp, log_id",
+                (account_id,),
+            )
+            return [
+                {"log_id": row[0], "actor": row[1], "target": row[2], "action": row[3], "timestamp": iso_utc(row[4]),
+                 "result": row[5], "trace_id": row[6], "details": _decode_json(row[7], {})}
+                for row in cur.fetchall()
+            ]
 
     def get_rate_catalog_revision(self) -> int:
         with self._connection(write=False) as conn, conn.cursor() as cur:

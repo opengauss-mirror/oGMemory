@@ -1302,6 +1302,15 @@ class MemoryService:
         if billing is not None:
             billing.collector.record_provider_call(payload)
 
+    def _uses_sql_billing_ledger(self, backend: str) -> bool:
+        from fs.sql_adapter.dialect import infer_sql_driver_for_dialect_or_dsn
+
+        return backend == "sql" or (
+            backend == "auto" and self._use_sql_metadata and self._use_sql and infer_sql_driver_for_dialect_or_dsn(
+                self._cfg.sql_dialect, self._cfg.sql_connection_string,
+            ).name == "psycopg2"
+        )
+
     @_serialize_lazy_initialization("_billing_service")
     def get_billing_service(self):
         if self._billing_paused or not getattr(self._cfg, "billing_enabled", False):
@@ -1313,17 +1322,12 @@ class MemoryService:
         from billing.models import BillingConfig
         from billing.service import BillingService
         from billing.storage_meter import StorageMeteringJob
-        from fs.sql_adapter.dialect import infer_sql_driver_for_dialect_or_dsn
 
         config = BillingConfig.from_ogmem_config(self._cfg)
         scan_backend = "agfs"
         if self._use_sql_metadata:
             scan_backend = "sql" if self._use_sql else "hybrid"
-        sql_ledger = config.storage_backend == "sql" or (
-            config.storage_backend == "auto" and scan_backend == "sql" and infer_sql_driver_for_dialect_or_dsn(
-                self._cfg.sql_dialect, self._cfg.sql_connection_string,
-            ).name == "psycopg2"
-        )
+        sql_ledger = self._uses_sql_billing_ledger(config.storage_backend)
         sql_pool = self._get_shared_sql_pool() if scan_backend != "agfs" or sql_ledger else None
         agfs_client = self._get_agfs_client() if scan_backend != "sql" or not sql_ledger else None
         if sql_ledger:
@@ -2763,8 +2767,25 @@ class MemoryService:
     @_serialize_lazy_initialization("_audit")
     def get_audit_service(self) -> AuditService:
         if self._audit is None:
-            self._audit = AuditService(self.get_control_plane_store())
+            self._audit = AuditService(self.get_control_plane_store(), self._list_billing_policy_audit)
         return self._audit
+
+    def _list_billing_policy_audit(self, account_id: str) -> list[dict]:
+        if (billing := self._billing_service) is not None:
+            return billing.store.list_rate_edit_audit(account_id)
+        from billing.models import BillingConfig
+
+        if self._uses_sql_billing_ledger(BillingConfig.from_ogmem_config(self._cfg).storage_backend):
+            if self._use_sql_metadata or (pool := self._get_shared_sql_pool()) is None:
+                return []
+            from billing.sql_store import SQLBillingStore
+            store = SQLBillingStore(pool=pool, ensure_tables=False)
+        elif _HAS_AGFS:
+            from billing.agfs_store import AGFSBillingStore
+            store = AGFSBillingStore(client=self._get_agfs_client(), mount_prefix=self._mount_prefix, ensure_dirs=False)
+        else:
+            return []
+        return store.list_rate_edit_audit(account_id)
 
     @_serialize_lazy_initialization("_tenant_admin")
     def get_tenant_admin_service(self) -> TenantAdminService:

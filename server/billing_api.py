@@ -7,6 +7,7 @@ from collections.abc import Callable
 from flask import Blueprint, Response, jsonify, request
 
 from billing.models import credits_to_milli_credits, validate_milli_credits
+from billing.rate_edit import RateCardEditConflictError
 from billing.service import BillingDisabledError, BillingService
 
 
@@ -212,6 +213,16 @@ def create_billing_blueprint(
                 raise ValueError("request body must be an object containing a 'rules' list")
             result = billing.publish_rate_cards(ctx, body["rules"])
             return jsonify(result), 201
+        except Exception as exc:
+            return _handle_error(exc)
+
+    @blueprint.route("/api/v1/admin/billing/policy", methods=["PUT"])
+    def admin_update_policy_rate():
+        try:
+            billing, ctx = _billing_request(require_root=True)
+            return jsonify(billing.update_policy_rate(ctx, _json_body(), account_id=request.args.get("account_id")))
+        except RateCardEditConflictError as exc:
+            return jsonify({"code": "BILLING_RATE_CONFLICT", "error": str(exc)}), 409
         except Exception as exc:
             return _handle_error(exc)
 

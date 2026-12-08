@@ -828,6 +828,12 @@ CREATE TABLE IF NOT EXISTS billing_rate_cards (
     PRIMARY KEY (rate_card_id, version, card_kind, meter_key, match_provider, match_model)
 );
 
+ALTER TABLE billing_rate_cards ADD COLUMN IF NOT EXISTS metric VARCHAR(16)
+    CHECK (metric IN ('calls', 'chars', 'duration_ms', 'events'));
+ALTER TABLE billing_rate_cards ADD COLUMN IF NOT EXISTS label VARCHAR(128);
+ALTER TABLE billing_rate_cards ADD COLUMN IF NOT EXISTS quota_exempt BOOLEAN;
+ALTER TABLE billing_rate_cards ADD COLUMN IF NOT EXISTS pricing_version INTEGER;
+
 CREATE TABLE IF NOT EXISTS billing_rate_catalog (
     catalog_id SMALLINT PRIMARY KEY CHECK (catalog_id = 1),
     revision BIGINT NOT NULL
@@ -839,6 +845,13 @@ CREATE TABLE IF NOT EXISTS billing_pending_rate_cards (
     LIKE billing_rate_cards INCLUDING CONSTRAINTS,
     PRIMARY KEY (batch_id, rate_card_id, version, card_kind, meter_key, match_provider, match_model)
 );
+
+ALTER TABLE billing_pending_rate_cards ADD COLUMN IF NOT EXISTS metric VARCHAR(16)
+    CHECK (metric IN ('calls', 'chars', 'duration_ms', 'events'));
+ALTER TABLE billing_pending_rate_cards ADD COLUMN IF NOT EXISTS label VARCHAR(128);
+ALTER TABLE billing_pending_rate_cards ADD COLUMN IF NOT EXISTS quota_exempt BOOLEAN;
+ALTER TABLE billing_pending_rate_cards ADD COLUMN IF NOT EXISTS pricing_version INTEGER;
+ALTER TABLE billing_pending_rate_cards ADD COLUMN IF NOT EXISTS audit_log_id VARCHAR(36) REFERENCES cp_audit_logs(log_id);
 
 CREATE TABLE IF NOT EXISTS billing_expired_rate_card_batches (
     batch_id BIGINT PRIMARY KEY,

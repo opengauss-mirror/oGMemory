@@ -14,6 +14,7 @@ from __future__ import annotations
 import logging
 import threading
 import time
+from collections.abc import Callable
 from typing import Any
 
 from billing.context import record_quota_warning
@@ -55,6 +56,7 @@ class QuotaGuard:
         cache_ttl_sec: int = 15,
         webhook: BillingWebhookDispatcher | None = None,
         quota_exempt_meters: frozenset[str] | None = None,
+        quota_override: Callable[[str, str], bool | None] | None = None,
     ) -> None:
         normalized = str(mode or "shadow").strip().lower()
         if normalized not in {"shadow", "enforce"}:
@@ -64,6 +66,7 @@ class QuotaGuard:
         self._cache_ttl_sec = max(0, int(cache_ttl_sec))
         self._webhook = webhook
         self._quota_exempt_meters = MeterKey.QUOTA_EXEMPT_METERS if quota_exempt_meters is None else quota_exempt_meters
+        self._quota_override = quota_override
         self._lock = threading.Lock()
         self._cache: dict[str, tuple[float, QuotaDecision]] = {}
         self._sent_alerts: set[tuple[str, str, str]] = set()
@@ -127,7 +130,17 @@ class QuotaGuard:
         use_cache: bool = True,
     ) -> QuotaDecision:
         """Evaluate current quota state for ``account_id`` without raising."""
-        if meter_key in self._quota_exempt_meters:
+        exempt = meter_key in self._quota_exempt_meters or meter_key in MeterKey.QUOTA_EXEMPT_METERS
+        if self._quota_override is not None and meter_key and meter_key not in MeterKey.QUOTA_EXEMPT_METERS:
+            try:
+                override = self._quota_override(account_id, meter_key)
+                if override is not None:
+                    exempt = override
+            except Exception as exc:
+                if self._mode != "shadow":
+                    raise
+                logger.warning("Shadow quota policy lookup failed for account %r: %s", account_id, exc)
+        if exempt:
             return QuotaDecision(
                 action="allow",
                 mode=self._mode,

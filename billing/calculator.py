@@ -184,11 +184,23 @@ class CreditCalculator:
             for key, entries in history.items()
         }
         latest_versions: dict[tuple[str, str], int] = {}
+        capability_rules: dict[tuple[str, str, str], RateCardRule] = {}
         for rule in self._active_index.values():
+            if rule.card_kind == "credit_rule" and scoped_operation_metric(rule.match_model) is None:
+                scope = (rule.rate_card_id, rule.meter_key, rule.match_provider)
+                previous = capability_rules.get(scope)
+                if previous is None or (logical_operation(rule.match_model) != "*", rule.match_model) < (
+                    logical_operation(previous.match_model) != "*", previous.match_model,
+                ):
+                    capability_rules[scope] = rule
             pair = (rule.rate_card_id, rule.card_kind)
             if rule.version > latest_versions.get(pair, 0):
                 latest_versions[pair] = rule.version
         self._latest_versions = latest_versions
+        self._active_capability_rules = capability_rules
+        self._meters_with_quota_overrides = {
+            rule.meter_key for rule in capability_rules.values() if rule.quota_exempt is not None
+        }
         self._next_transition_at = min(future_boundaries) if future_boundaries else None
 
     def _ensure_fresh_index_unlocked(self) -> None:
@@ -201,6 +213,19 @@ class CreditCalculator:
 
     def _rate_card_order(self, rate_card_id: str) -> tuple[str, ...]:
         return tuple(dict.fromkeys((rate_card_id, self._policy.policy_id, "default")))
+
+    def active_capability_rule(self, rate_card_id: str, billing_mode: str, meter_key: str) -> RateCardRule | None:
+        with self._lock:
+            self._ensure_fresh_index_unlocked()
+            return next((
+                rule for card in self._rate_card_order(rate_card_id) for mode in (billing_mode, "*")
+                if (rule := self._active_capability_rules.get((card, meter_key, mode))) is not None
+            ), None)
+
+    def has_quota_override(self, meter_key: str) -> bool:
+        with self._lock:
+            self._ensure_fresh_index_unlocked()
+            return meter_key in self._meters_with_quota_overrides
 
     @property
     def default_rules(self) -> list[RateCardRule]:
@@ -319,7 +344,7 @@ class CreditCalculator:
                 for group in groups:
                     for mode in (billing_mode, "*"):
                         candidates = (active_rule((card_id, "credit_rule", meter_key, mode, selector)) for selector in group)
-                        rule = max((r for r in candidates if r is not None), key=lambda r: r.version, default=None)
+                        rule = max((r for r in candidates if r is not None), key=lambda r: r.pricing_version or r.version, default=None)
                         if rule is not None:
                             return rule
         return None
@@ -389,8 +414,18 @@ class CreditCalculator:
         rate_card_id: str = "default", occurred_at: datetime | None = None,
     ) -> tuple[str, int, tuple[str, str], Callable[[int], int]]:
         """Return the matched card, version, rule selectors, and pricing function."""
+        card, version, match, price, _ = self.operation_quote_with_metric(
+            meter_key, sub_operation=sub_operation, billing_mode=billing_mode,
+            rate_card_id=rate_card_id, occurred_at=occurred_at,
+        )
+        return card, version, match, price
+
+    def operation_quote_with_metric(
+        self, meter_key: str, *, sub_operation: str = "*", billing_mode: str = "managed",
+        rate_card_id: str = "default", occurred_at: datetime | None = None,
+    ) -> tuple[str, int, tuple[str, str], Callable[[int], int], str | None]:
         if meter_key == MeterKey.OP_MEMORY_DELETE:
-            return rate_card_id, self.active_version(rate_card_id), ("*", "*"), _free_credits
+            return rate_card_id, self.active_version(rate_card_id), ("*", "*"), _free_credits, None
         with self._lock:
             rule = self._find_credit_rule(
                 meter_key, billing_mode=billing_mode, sub_operation=sub_operation or "*", rate_card_id=rate_card_id,
@@ -398,7 +433,7 @@ class CreditCalculator:
             )
             if rule is None:
                 version = int(self._latest_versions.get((rate_card_id, "credit_rule"), 1))
-                return rate_card_id, version, ("*", "*"), _free_credits
+                return rate_card_id, version, ("*", "*"), _free_credits, None
             multiplier = self._operation_multiplier(rule, billing_mode)
 
         def price(total_units: int) -> int:
@@ -406,7 +441,8 @@ class CreditCalculator:
             raw_milli = int(rule.base_milli_credits) + steps * int(rule.step_milli_credits)
             return max(0, (raw_milli * multiplier + 500) // 1000)
 
-        return rule.rate_card_id, int(rule.version), (rule.match_provider, rule.match_model), price
+        version = rule.pricing_version if meter_key == MeterKey.OP_TRACE_INGEST else None
+        return rule.rate_card_id, int(version or rule.version), (rule.match_provider, rule.match_model), price, rule.metric
 
     def calculate_storage_hourly_credits(
         self,

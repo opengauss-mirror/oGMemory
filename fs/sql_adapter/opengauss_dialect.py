@@ -692,7 +692,8 @@ class OpenGaussDialect(PostgreSQLDialect):
                 SELECT %s::varchar AS rate_card_id, %s::integer AS version, %s::varchar AS card_kind,
                        %s::varchar AS meter_key, %s::varchar AS match_provider, %s::varchar AS match_model,
                        %s::bigint AS base_milli_credits, %s::bigint AS unit_step, %s::bigint AS step_milli_credits,
-                       %s::bigint AS internal_cost_micros, %s::varchar AS currency,
+                       %s::bigint AS internal_cost_micros, %s::varchar AS currency, %s::varchar AS metric,
+                       %s::varchar AS label, %s::boolean AS quota_exempt, %s::integer AS pricing_version,
                        %s::timestamptz AS effective_from, %s::timestamptz AS effective_to
             ) source ON (
                 target.rate_card_id = source.rate_card_id AND target.version = source.version
@@ -702,14 +703,16 @@ class OpenGaussDialect(PostgreSQLDialect):
             WHEN MATCHED THEN UPDATE SET
                 base_milli_credits = source.base_milli_credits, unit_step = source.unit_step,
                 step_milli_credits = source.step_milli_credits, internal_cost_micros = source.internal_cost_micros,
-                currency = source.currency, effective_from = source.effective_from, effective_to = source.effective_to
+                currency = source.currency, metric = source.metric, label = source.label, quota_exempt = source.quota_exempt,
+                pricing_version = source.pricing_version, effective_from = source.effective_from, effective_to = source.effective_to
             WHEN NOT MATCHED THEN INSERT
                 (rate_card_id, version, card_kind, meter_key, match_provider, match_model, base_milli_credits,
-                 unit_step, step_milli_credits, internal_cost_micros, currency, effective_from, effective_to)
+                 unit_step, step_milli_credits, internal_cost_micros, currency, metric, label, quota_exempt, pricing_version, effective_from, effective_to)
             VALUES
                 (source.rate_card_id, source.version, source.card_kind, source.meter_key, source.match_provider,
                  source.match_model, source.base_milli_credits, source.unit_step, source.step_milli_credits,
-                 source.internal_cost_micros, source.currency, source.effective_from, source.effective_to)
+                 source.internal_cost_micros, source.currency, source.metric, source.label, source.quota_exempt,
+                 source.pricing_version, source.effective_from, source.effective_to)
             """,
             values,
         )
