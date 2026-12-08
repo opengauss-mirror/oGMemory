@@ -149,6 +149,9 @@ class PostgreSQLDialect(SQLDialect):
     def acquire_xact_lock(self, cursor: Any, lock_key: int) -> None:
         cursor.execute("SELECT pg_advisory_xact_lock(%s)", (lock_key,))
 
+    def acquire_shared_xact_lock(self, cursor: Any, lock_key: int) -> None:
+        cursor.execute("SELECT pg_advisory_xact_lock_shared(%s)", (lock_key,))
+
     def try_xact_lock(self, cursor: Any, lock_key: int) -> bool:
         cursor.execute("SELECT pg_try_advisory_xact_lock(%s)", (lock_key,))
         row = cursor.fetchone()
