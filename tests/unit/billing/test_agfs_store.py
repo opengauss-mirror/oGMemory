@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import threading
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -9,7 +10,18 @@ from typing import Any
 import pytest
 
 from billing.agfs_store import AGFSBillingStore
-from billing.models import CreditUsageEvent, InternalCostEvent, MeterKey, StorageSnapshot, TokenKind
+from billing.calculator import CreditCalculator
+from billing.models import (
+    AccountSubscription,
+    BillingPlan,
+    CreditLedgerEntry,
+    CreditUsageEvent,
+    InternalCostEvent,
+    MeterKey,
+    RateCardRule,
+    StorageSnapshot,
+    TokenKind,
+)
 from billing.store import floor_hour
 
 
@@ -288,3 +300,206 @@ def test_agfs_concurrent_multi_tenant_writes():
     for t in threads:
         t.join(timeout=10)
     assert not errors and sorted(store.list_known_accounts()) == [f"tenant-{i}" for i in range(4)]
+
+
+def test_agfs_queries_cost_margin_reconcile_and_ledger():
+    client = FakeAGFSClient()
+    store = AGFSBillingStore(client=client, mount_prefix="/local")
+    _ = CreditCalculator(store=store)
+    assert len(store.list_rate_cards(active_only=True)) > 0
+
+    hour = floor_hour(datetime(2026, 6, 15, 14, 0, 0, tzinfo=UTC))
+    store.write_credit_events([
+        CreditUsageEvent(account_id="acct-s", user_id="alice", agent_id="a1", session_id="s1", stage="after_turn", meter_key=MeterKey.OP_MEMORY_WRITE, input_units=1024, milli_credits=6000, idempotency_key="credit:acct-s:w1", occurred_at=hour + timedelta(minutes=10)),
+        CreditUsageEvent(account_id="acct-s", user_id="bob", agent_id="a2", session_id="s2", stage="compose", meter_key=MeterKey.OP_MEMORY_SEARCH, input_units=1, milli_credits=1000, idempotency_key="credit:acct-s:s1", occurred_at=hour + timedelta(minutes=15)),
+        CreditUsageEvent(account_id="acct-s", user_id="bob", agent_id="a2", session_id="s2", stage="compose", meter_key=MeterKey.OP_MEMORY_READ, input_units=1, milli_credits=200, idempotency_key="credit:acct-s:prev", occurred_at=hour - timedelta(minutes=30)),
+    ])
+    store.write_internal_cost_events([
+        InternalCostEvent(account_id="acct-s", stage="after_turn", provider="openai", model="gpt-4o-mini", token_kind=TokenKind.LLM_INPUT, tokens=10_000, internal_cost_micros=1500, idempotency_key="cost:acct-s:c1", occurred_at=hour + timedelta(minutes=10))
+    ])
+    store.write_storage_snapshots([
+        StorageSnapshot(account_id="acct-s", owner_space="u:a", snapshot_hour=hour, resource_type="memory_nodes", logical_bytes=2048, object_count=1, milli_credits=100),
+        StorageSnapshot(account_id="acct-s", owner_space="u:b", snapshot_hour=hour, resource_type="memory_nodes", logical_bytes=2048, object_count=1, milli_credits=50),
+    ])
+
+    start, end = hour, hour + timedelta(hours=2)
+    assert store.query_summary("acct-s", start=start, end=end)["total_milli_credits"] == 7150
+    assert store.query_summary("acct-s", start=start, end=end, user_id="alice")["total_milli_credits"] == 6000
+    assert store.query_summary("acct-s", start=hour + timedelta(minutes=12), end=end)["total_milli_credits"] == 1000
+
+    # Keyset pagination on raw usage & exact boundary on hour/day usage (excludes 13:30 and 14:10).
+    p1 = store.query_usage("acct-s", start=start, end=end, granularity="raw", limit=1)
+    assert p1["truncated"] is True and p1["next_cursor"]
+    p2 = store.query_usage("acct-s", start=start, end=end, granularity="raw", limit=1, cursor=p1["next_cursor"])
+    assert len(p2["events"]) == 1 and p2["events"][0]["event_id"] != p1["events"][0]["event_id"] and p2["truncated"] is False
+    partial = store.query_usage("acct-s", start=hour + timedelta(minutes=12), end=hour + timedelta(minutes=30), granularity="hour")
+    assert partial["total_milli_credits"] == 1000
+    with pytest.raises(ValueError, match="invalid cursor"):
+        store.query_usage("acct-s", granularity="raw", cursor="-1")
+    with pytest.raises(ValueError, match="limit"):
+        store.query_usage("acct-s", granularity="raw", limit=True)
+
+    # Multi-owner_space latest storage aggregation + exact start boundary.
+    st = store.query_storage("acct-s", start=start, end=end)
+    assert st["total_storage_milli_credits"] == 150
+    assert st["current"]["memory_nodes"]["owner_space"] == "*" and st["current"]["memory_nodes"]["logical_bytes"] == 4096
+
+    # Cost margin + non-USD currency rejection.
+    margin = store.query_cost_margin(start=start, end=end, group_by="account")
+    assert margin["totals"]["billed_milli_credits"] == 7150 and margin["totals"]["internal_cost_micros"] == 1500
+    store.write_internal_cost_events([
+        InternalCostEvent(account_id="acct-eur", stage="s", provider="mistral", model="m", token_kind=TokenKind.LLM_INPUT, tokens=100, internal_cost_micros=2_000_000, currency="EUR", idempotency_key="cost:eur:1", occurred_at=hour + timedelta(minutes=10))
+    ])
+    with pytest.raises(ValueError, match="EUR"):
+        store.query_cost_margin(account_id="acct-eur", start=start, end=end)
+
+    # Bounded reconcile preserves unaffected 13:00 hour bucket & 2026-06-14 day bucket even when shards
+    # are missing, and skips reading historical shards outside the bounded range.
+    store.write_credit_events([
+        CreditUsageEvent(account_id="acct-s", user_id="bob", agent_id="a2", session_id="s2", stage="compose", meter_key=MeterKey.OP_MEMORY_READ, input_units=1, milli_credits=50, idempotency_key="credit:acct-s:hist", occurred_at=hour - timedelta(days=35)),
+        CreditUsageEvent(account_id="acct-s", user_id="bob", agent_id="a2", session_id="s2", stage="compose", meter_key=MeterKey.OP_MEMORY_READ, input_units=1, milli_credits=300, idempotency_key="credit:acct-s:prevday", occurred_at=hour - timedelta(days=1)),
+    ])
+    client.rm(store._hour_rollup_path("acct-s", "2026-06-15"))
+    client.rm(store._day_rollup_path("acct-s", "2026-06"))
+    r0 = len(client.read_sizes)
+    assert store.reconcile_rollups(start=start, end=end, account_id="acct-s")["accounts_reconciled"] == 1
+    assert [p for p, _ in client.read_sizes[r0:] if "/rollups/" in p and "2026-05" in p] == []
+    hr_all = store._read_rollups_unlocked("acct-s", "hour", hour - timedelta(hours=1), hour + timedelta(hours=1))
+    assert sum(r["total_milli_credits"] for r in hr_all if not r["meter_key"].startswith("internal.")) == 7350
+    day_all = store._read_rollups_unlocked("acct-s", "day", hour - timedelta(days=1), hour + timedelta(days=1))
+    assert sum(r["total_milli_credits"] for r in day_all if not r["meter_key"].startswith("internal.")) == 7650
+
+    # Rate card publish: per-rule-key update preserves other v1 rules, duplicate batch rejected atomically.
+    v2 = store.publish_rate_cards([RateCardRule(rate_card_id="default", version=1, card_kind="credit_rule", meter_key=MeterKey.OP_MEMORY_READ, base_milli_credits=250)])
+    active = {(r.meter_key, r.version) for r in store.list_rate_cards(rate_card_id="default", card_kind="credit_rule", active_only=True)}
+    assert (MeterKey.OP_MEMORY_READ, v2) in active and any(mk == MeterKey.OP_MEMORY_WRITE for mk, _ in active)
+    with pytest.raises(ValueError, match="duplicate rate card rule"):
+        store.publish_rate_cards([
+            RateCardRule(rate_card_id="default", version=1, card_kind="credit_rule", meter_key=MeterKey.OP_MEMORY_READ, base_milli_credits=300, effective_from=hour),
+            RateCardRule(rate_card_id="default", version=1, card_kind="credit_rule", meter_key=MeterKey.OP_MEMORY_READ, base_milli_credits=400, effective_from=hour + timedelta(hours=1)),
+        ])
+
+    # Plans, subscriptions (preserve balance & threshold=0), ledger crash recovery & keyset pagination.
+    store.upsert_plan(BillingPlan(plan_id="pro", name="Pro", monthly_milli_credits=500_000))
+    sub0 = store.upsert_subscription(AccountSubscription(account_id="acct-s", plan_id="pro", milli_credit_balance=100_000, alert_threshold_pct=0))
+    assert sub0.alert_threshold_pct == 0 and sub0.milli_credit_balance == 100_000
+    entry1 = CreditLedgerEntry(account_id="acct-s", idempotency_key="ledger:acct-s:1", entry_type="grant", delta_milli_credits=250_000, note="bonus", created_at=hour)
+    saved1, sub1 = store.append_ledger_entry(entry1)
+    saved2, sub2 = store.append_ledger_entry(entry1)
+    assert saved1.balance_after == 350_000 and saved2.balance_after == 350_000
+    assert sub1.milli_credit_balance == 350_000 and sub2.milli_credit_balance == 350_000
+    # Updating webhook with stale balance=0 preserves DB balance 350_000.
+    upd = store.upsert_subscription(AccountSubscription(account_id="acct-s", plan_id="pro", milli_credit_balance=0, alert_threshold_pct=0, webhook_url="https://hook.test"))
+    assert upd.milli_credit_balance == 350_000 and upd.webhook_url == "https://hook.test" and upd.alert_threshold_pct == 0
+    # Crash after ledger JSONL append & before subscription.json write self-heals balance without double-credit.
+    entry2 = CreditLedgerEntry(account_id="acct-s", idempotency_key="ledger:acct-s:2", entry_type="topup", delta_milli_credits=50_000, note="topup", created_at=hour + timedelta(minutes=1))
+    client.fail_once_predicate = lambda op, p: op == "mv" and p.endswith("subscription.json")
+    with pytest.raises(OSError, match="injected mv failure"):
+        store.append_ledger_entry(entry2)
+    assert store.get_subscription("acct-s").milli_credit_balance == 400_000
+    rec2, sub_after2 = store.append_ledger_entry(entry2)
+    assert rec2.balance_after == 400_000 and sub_after2.milli_credit_balance == 400_000
+    # Keyset pagination on ledger entries.
+    lp1 = store.list_ledger_entries("acct-s", limit=1)
+    assert lp1["truncated"] is True and lp1["entries"][0]["idempotency_key"] == "ledger:acct-s:2"
+    lp2 = store.list_ledger_entries("acct-s", limit=1, cursor=lp1["next_cursor"])
+    assert lp2["truncated"] is False and lp2["entries"][0]["idempotency_key"] == "ledger:acct-s:1"
+    with pytest.raises(ValueError, match="invalid cursor"):
+        store.list_ledger_entries("acct-s", cursor="-1")
+    # Corrupted subscription.json raises instead of silently zeroing balance.
+    client.write(store._subscription_path("acct-s"), b"{corrupt")
+    with pytest.raises(ValueError, match="corrupted subscription"):
+        store.upsert_subscription(AccountSubscription(account_id="acct-s", plan_id="pro", milli_credit_balance=0))
+
+
+def test_agfs_ledger_validation_and_corrupt_marker_recovery():
+    client = FakeAGFSClient()
+    store = AGFSBillingStore(client=client, mount_prefix="/local")
+    t10 = datetime(2026, 6, 15, 10, 0, tzinfo=UTC)
+    t09 = datetime(2026, 6, 15, 9, 0, tzinfo=UTC)
+
+    # Empty / whitespace idempotency_key or ledger_id rejected before persistence.
+    with pytest.raises(ValueError, match="idempotency_key"):
+        store.append_ledger_entry(CreditLedgerEntry(account_id="acct-l", idempotency_key="  ", entry_type="topup", delta_milli_credits=100, created_at=t10))
+    with pytest.raises(ValueError, match="ledger_id"):
+        store.append_ledger_entry(CreditLedgerEntry(account_id="acct-l", ledger_id=" ", idempotency_key="k0", entry_type="topup", delta_milli_credits=100, created_at=t10))
+    assert store.get_subscription("acct-l") is None
+
+    # Duplicate ledger_id with different idempotency_key rejected even after ledger_id trie loss.
+    e1, s1 = store.append_ledger_entry(CreditLedgerEntry(account_id="acct-l", ledger_id="lid-1", idempotency_key="k1", entry_type="topup", delta_milli_credits=100, created_at=t10))
+    assert e1.balance_after == 100 and s1.milli_credit_balance == 100
+    client.rm(store._idempotency_node_path("acct-l", "", "ledger_id"))
+    with pytest.raises(ValueError, match="duplicate ledger_id"):
+        store.append_ledger_entry(CreditLedgerEntry(account_id="acct-l", ledger_id="lid-1", idempotency_key="k2", entry_type="topup", delta_milli_credits=200, created_at=t10))
+
+    # Backfilled earlier created_at (09:00 after 10:00) + corrupt pending marker recovers by _commit_seq (150, not 100).
+    client.fail_once_predicate = lambda op, p: op == "mv" and p.endswith("subscription.json")
+    with pytest.raises(OSError, match="injected mv failure"):
+        store.append_ledger_entry(CreditLedgerEntry(account_id="acct-l", ledger_id="lid-2", idempotency_key="k2", entry_type="topup", delta_milli_credits=50, created_at=t09))
+    client.write(store._pending_ledger_path("acct-l"), b"{corrupt")
+    assert store.get_subscription("acct-l").milli_credit_balance == 150
+    listed = store.list_ledger_entries("acct-l")["entries"]
+    assert len(listed) == 2 and all("_commit_seq" not in row for row in listed)
+
+    # Ambiguous corrupt pending marker (ledger row missing _commit_seq) raises and preserves fault state.
+    store.append_ledger_entry(CreditLedgerEntry(account_id="acct-bad", ledger_id="b1", idempotency_key="bk1", entry_type="topup", delta_milli_credits=100, created_at=t10))
+    lpath = store._ledger_path("acct-bad", "2026-06")
+    raw_rows = [{k: v for k, v in r.items() if k != "_commit_seq"} for r in store._read_jsonl(lpath)]
+    client.write(lpath, (json.dumps(raw_rows[0]) + "\n").encode("utf-8"))
+    client.write(store._pending_ledger_path("acct-bad"), b"{corrupt")
+    with pytest.raises(ValueError, match="corrupted pending ledger state"):
+        store.get_subscription("acct-bad")
+    assert client.read(store._pending_ledger_path("acct-bad")) == b"{corrupt"
+    assert json.loads(client.read(store._subscription_path("acct-bad")).decode("utf-8"))["milli_credit_balance"] == 100
+
+    # Corrupt target ledger shard raises BEFORE overwriting shard or touching balance (even with valid _ledger_seq).
+    corrupt_shard = store._ledger_path("acct-l", "2026-06")
+    orig_corrupt = client.read(corrupt_shard) + b"{broken-json\n"
+    client.write(corrupt_shard, orig_corrupt)
+    with pytest.raises(ValueError, match="corrupted ledger shard"):
+        store.append_ledger_entry(CreditLedgerEntry(account_id="acct-l", ledger_id="lid-3", idempotency_key="k3", entry_type="topup", delta_milli_credits=50, created_at=t10))
+    assert client.read(corrupt_shard) == orig_corrupt and store.get_subscription("acct-l").milli_credit_balance == 150
+
+    # Multi-month ledger pagination prunes irrelevant months & stops early without reading older/newer shards.
+    for mo, lid, mn in ((4, "m4", 0), (5, "m5a", 0), (5, "m5b", 1), (6, "m6a", 0), (6, "m6b", 1)):
+        ts = datetime(2026, mo, 10, 12, mn, tzinfo=UTC)
+        store.append_ledger_entry(CreditLedgerEntry(account_id="acct-pg", ledger_id=lid, idempotency_key=f"ik:{lid}", entry_type="topup", delta_milli_credits=10, created_at=ts))
+    r0 = len(client.read_sizes)
+    pg1 = store.list_ledger_entries("acct-pg", limit=1)
+    assert pg1["entries"][0]["ledger_id"] == "m6b" and pg1["truncated"] is True
+    assert [p for p, _ in client.read_sizes[r0:] if "/ledger/2026-04" in p or "/ledger/2026-05" in p] == []
+    pg2 = store.list_ledger_entries("acct-pg", limit=1, cursor=pg1["next_cursor"])
+    pg3 = store.list_ledger_entries("acct-pg", limit=1, cursor=pg2["next_cursor"])
+    r1 = len(client.read_sizes)
+    pg4 = store.list_ledger_entries("acct-pg", limit=1, cursor=pg3["next_cursor"])
+    assert [pg2["entries"][0]["ledger_id"], pg3["entries"][0]["ledger_id"], pg4["entries"][0]["ledger_id"]] == ["m6a", "m5b", "m5a"]
+    assert [p for p, _ in client.read_sizes[r1:] if "/ledger/2026-06" in p] == []
+
+    # Raw usage pagination: tie-breaks on idempotency_key (including empty event_id) and sanitizes metadata.
+    store.write_credit_events([
+        CreditUsageEvent(event_id="dup-ev", account_id="acct-pg", stage="compose", meter_key=MeterKey.OP_MEMORY_READ, milli_credits=10, idempotency_key="ik-a", occurred_at=t10, metadata={"model": "gpt-4o", "tokens": 99, "internal_cost_micros": 500, "ok": 1}),
+        CreditUsageEvent(event_id="dup-ev", account_id="acct-pg", stage="compose", meter_key=MeterKey.OP_MEMORY_READ, milli_credits=10, idempotency_key="ik-b", occurred_at=t10, metadata={"provider": "openai", "ok": 2}),
+        CreditUsageEvent(event_id="", account_id="acct-pg", stage="compose", meter_key=MeterKey.OP_MEMORY_READ, milli_credits=10, idempotency_key="ik-e2", occurred_at=t09),
+        CreditUsageEvent(event_id="", account_id="acct-pg", stage="compose", meter_key=MeterKey.OP_MEMORY_READ, milli_credits=10, idempotency_key="ik-e1", occurred_at=t09),
+    ])
+    ev_path = store._credit_events_path("acct-pg", "2026-06-15")
+    client.write(ev_path, client.read(ev_path).replace(b'"ok":1', b'"ok":1,"model":"secret","tokens":7'))
+    seen_keys, cur = [], None
+    for _ in range(4):
+        pg = store.query_usage("acct-pg", granularity="raw", limit=1, cursor=cur)
+        ev = pg["events"][0]
+        assert not (set(ev.get("metadata", {})) & {"model", "provider", "tokens", "internal_cost_micros"})
+        seen_keys.append(ev["idempotency_key"])
+        cur = pg["next_cursor"]
+    assert seen_keys == ["ik-b", "ik-a", "ik-e2", "ik-e1"] and cur is None
+
+    # Corrupt historical ledger shard blocks recovery index rebuild & preserves existing idempotency index + marker.
+    old_m = store._ledger_path("acct-pg", "2026-05")
+    client.write(old_m, b"{corrupt-old-month\n")
+    client.fail_once_predicate = lambda op, p: op == "mv" and p.endswith("subscription.json")
+    with pytest.raises(OSError, match="injected mv failure"):
+        store.append_ledger_entry(CreditLedgerEntry(account_id="acct-pg", ledger_id="m6c", idempotency_key="ik:m6c", entry_type="topup", delta_milli_credits=10, created_at=t10))
+    with pytest.raises(ValueError, match="corrupted ledger"):
+        store.get_subscription("acct-pg")
+    assert store._read_bytes(store._pending_ledger_path("acct-pg")) is not None
+    assert store._idempotency_key_exists_unlocked("acct-pg", "ik:m5a", "ledger") is True
