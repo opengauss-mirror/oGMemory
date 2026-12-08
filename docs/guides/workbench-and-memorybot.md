@@ -69,6 +69,7 @@ ssh -N -L 18090:127.0.0.1:8090 "$SSH_TARGET"
 | **检索** | `/memory-viewer/` | 按查询文本、范围、返回数量、类别、最低分数或 Session ID 执行语义/混合检索并预览命中正文。 |
 | **Agent Skill** | `/memory-viewer/` | 浏览各 Agent 下 `generated` 与 `imported` 技能摘要、概览及 `SKILL.md` 完整正文。 |
 | **场景记忆** | `/memory-viewer/#scenes` | 切换用户/Agent 空间，分页浏览场景标题、时间边界、版本号并点击成员查看原记忆详情。 |
+| **计费与配额** | `/memory-viewer/#billing` | 提供计费视图时，通过登记的身份连接。界面角色与 HTTP 查询权限参见[记忆计费与配额指南](billing-credits.md)。 |
 | **控制台 / 监控 / 任务中心** | `/memory-viewer/` | 控制台展示记忆统计与模型调用/Token 趋势（`GET /api/v1/token_stats`、`GET /api/v1/stats/tool-usage`）；监控展示服务、存储、模型、索引与队列健康状态；任务中心支持按类型/状态筛选失败任务并一键 **重新触发**。 |
 
 **控制台与任务中心实景示例**（记忆目录、检索、Agent Skill、场景记忆、资源管理与团队空间的前台实景截图分别见对应专题指南）：

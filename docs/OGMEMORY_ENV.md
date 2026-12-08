@@ -483,6 +483,21 @@ memoryBot 同时支持 **`storage.backend: sql`** 和 **`storage.backend: agfs` 
 | `m3.episodic_llm` / `m3.qa_llm` / `m3.judge_llm` | 继承顶层 `llm` | 分阶段覆盖多模态抽取、ReAct QA 与评委模型及 `request_timeout_seconds` |
 | `m3.qa_context.enabled` | `false` | 启用 ReAct QA 三层有界上下文控制（配合 `context_window`、`max_input_tokens`、`max_top_k`、`max_neighbor_clips` 及 `.[m3-budget]` 本地 tokenizer） |
 
+### 计费与配额配置（`billing`）
+
+计费默认关闭。启用时须设置 `auth.role_control_enabled: true`。配置优先级为 **YAML > 环境变量（`OGMEM_BILLING_*`）> 默认值**，详见 [记忆计费与配额指南](guides/billing-credits.md)：
+
+| YAML 路径 | 环境变量 | 默认值 | 说明 |
+| --- | --- | --- | --- |
+| `billing.enabled` | `OGMEM_BILLING_ENABLED` | `false` | 启用 Memory Credits 双账本计费、配额、HTTP `/api/v1/billing/*` 与按角色授权的账单导出。环境变量仅在 YAML 省略该字段时生效。 |
+| `billing.storage_backend` | `OGMEM_BILLING_STORAGE_BACKEND` | `auto` | 计费账本后端。`auto` 对纯 openGauss/PostgreSQL 存储使用 SQL，其他模式使用 AGFS LocalFS。 |
+| `billing.rate_card_path` | `OGMEM_BILLING_RATE_CARD_PATH` | 内置默认费率卡 | 可选自定义费率卡 YAML 路径（默认加载 `billing/default_rate_cards.yaml`） |
+| `billing.flush_interval_ms` / `flush_batch_size` / `queue_max_size` | `OGMEM_BILLING_FLUSH_INTERVAL_MS` / `OGMEM_BILLING_FLUSH_BATCH_SIZE` / `OGMEM_BILLING_QUEUE_MAX_SIZE` | `1000` / `200` / `50000` | 异步批量刷盘周期（ms）、单批条数与内存缓冲队列上限 |
+| `billing.wal_fallback_dir` | `OGMEM_BILLING_WAL_FALLBACK_DIR` | `./billing_wal` | 计费后端故障时的本地 JSONL WAL 兜底目录（恢复后自动幂等重放） |
+| `billing.storage_snapshot_enabled` / `storage_snapshot_interval_sec` | `OGMEM_BILLING_STORAGE_SNAPSHOT_ENABLED` / `OGMEM_BILLING_STORAGE_SNAPSHOT_INTERVAL_SEC` | `true` / `3600` | 小时级长期存储快照计量开关与采样周期（秒） |
+| `billing.quota_enforcement_mode` / `quota_cache_ttl_sec` | `OGMEM_BILLING_QUOTA_ENFORCEMENT_MODE` / `OGMEM_BILLING_QUOTA_CACHE_TTL_SEC` | `shadow` / `15` | 配额模式（`shadow` 仅观测 / `enforce` 超额降级或拦截）与判定缓存 TTL |
+| `billing.webhook_url` / `webhook_secret` | `OGMEM_BILLING_WEBHOOK_URL` / `OGMEM_BILLING_WEBHOOK_SECRET` | 空 | 配额回调 URL 与投递所需的 HMAC-SHA256 签名密钥 |
+
 ---
 
 ## 并行与可靠性环境变量
@@ -571,6 +586,8 @@ cp config/ogmem.reference.yaml config/ogmem.yaml
 | `/api/v1/knowledge-bases` / `/api/v1/resources/documents` | GET/POST/PUT/PATCH/DELETE | 知识库目录、成员 ACL 与文档资源操作 |
 | `/api/v1/scenes` | GET/POST/PUT/DELETE | 场景记忆查询、自定义管理、热更新配置与 flush |
 | `/api/v1/bot/*` | GET/POST/PATCH | memoryBot 会话、任务、SSE 事件、文件与计划接口 |
+| `/api/v1/billing/*` | GET | 租户/个人 Memory Credits 账单汇总、趋势流水、存储快照、配额与 CSV/JSON 导出 |
+| `/api/v1/admin/billing/*` | GET/POST/PUT | ROOT 专属成本毛利暗账、费率卡发布、套餐订阅、积分钱包与对账重建 |
 | `/api/v1/admin/*` | GET/POST/PATCH/DELETE | 多租户控制面（账户、用户、角色与 Agent 管理） |
 | `/memory-viewer/` | GET | 内置可视化管理台 SPA（同源复用 HTTP 端口） |
 

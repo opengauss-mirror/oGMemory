@@ -6,7 +6,7 @@
 
 ```mermaid
 flowchart LR
-    START["1. 快速开始与配置<br/>Quickstart · YAML/环境变量"] --> GUIDE["2. 特性使用指南<br/>8 大专题操作手册 · 特性总览"]
+    START["1. 快速开始与配置<br/>Quickstart · YAML/环境变量"] --> GUIDE["2. 特性使用指南<br/>9 大专题操作手册 · 特性总览"]
     START --> ARCH["3. 软件架构设计<br/>13 域总览 · 9 篇详细设计"]
     START --> DEPLOY["4. 部署与运维<br/>本地 · Compose · ARM64 · 运维"]
     DEPLOY --> INTEG["5. 外部集成<br/>Agent · 数据库与后端 · API/MCP"]
@@ -45,7 +45,7 @@ flowchart LR
 
 | 文档 | 说明 |
 | --- | --- |
-| [特性使用指南总览](guides/README_zh.md) · [English](guides/README.md) | 8 大特性域选型导航、通用环境变量与 URI 约定、客户端接入及 MCP 权限速查。 |
+| [特性使用指南总览](guides/README_zh.md) · [English](guides/README.md) | 9 大特性域选型导航、通用环境变量与 URI 约定、客户端接入及 MCP 权限速查。 |
 | [记忆生命周期管理指南](guides/memory-lifecycle.md) | 显式与轮次写入、4 种抽取引擎选型、Dreaming 后台整理与时态读写、分页遗忘与 AGFS CacheFS 读加速。 |
 | [记忆检索与上下文治理指南](guides/retrieval-and-context.md) | L0/L1/L2 分层读取、混合检索（BM25 / FTS5）、无向量模式、JEV 决策重排、两阶段压缩、大工具结果外置化与输出过滤。 |
 | [技能沉淀与 Agent 经验记忆指南](guides/skills-and-agent-memory.md) | Agent Skill 校验与上传（JSON / ZIP）、轨迹自动沉淀（Worked Examples IR）、`ogmem skill sync` 与 `agent_memory` 工具/经验单元读取。 |
@@ -53,6 +53,7 @@ flowchart LR
 | [代码理解与知识库文档指南](guides/code-and-knowledge.md) | 代码工作区 Fail-Closed 白名单同步、四路融合检索（`full`/`candidate_local`）、MCP 精确编辑与外部 RAGFlow 知识库 ACL 管理。 |
 | [多模态抽取与 M3 长视频记忆指南](guides/multimodal-and-m3.md) | 13 个内置算子、Python 进程内证据链回溯、HTTP 并行/条件 DAG 流水线、独立 CV 人脸服务与 M3 长视频 ReAct 问答。 |
 | [多租户权限、Agent 共享与团队空间指南](guides/spaces-and-rbac.md) | RBAC 租户初始化、Agent 共享配置、团队共享空间前台六步流程、三层权限模型、幂等/乐观锁接口与隐私脱敏。 |
+| [记忆计费与配额指南（Memory Credits）](guides/billing-credits.md) | Memory Credits 双账本计量、默认/自定义费率卡、三角色账单与存储计量、渐进式配额与 Webhook 及 ROOT 成本毛利对账。 |
 | [Memory Viewer 与 memoryBot 操作指南](guides/workbench-and-memorybot.md) | 服务端口速查、Memory Viewer 全视图与租户管理、memoryBot 单机/多实例部署、模板/计划/引用问答、SSE 断点续传与备份校验。 |
 | [特性能力总览](features.md) · [English](features_en.md) | 单页版全特性速览与中英对照参考。 |
 

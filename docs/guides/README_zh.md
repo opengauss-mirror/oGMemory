@@ -19,7 +19,8 @@ oGMemory 的全部特性可通过三类入口体验：**已对接的 Agent 客�
 | [代码理解与知识库文档指南](code-and-knowledge.md) | **已对接 Coding Agent（MCP）** + **记忆前台** | Coding Agent 经 MCP 调用 `ogm_search_code` / `ogm_edit_file` 完成源码定位与精确编辑；Viewer **资源管理（`#knowledge`）**与 memoryBot 可视化管理知识库、权限与文档检索 |
 | [多模态抽取与 M3 长视频记忆指南](multimodal-and-m3.md) | **Python SDK / HTTP / CLI** | 13 个内置多模态算子、进程内三层图证据链回溯、HTTP 并行/条件 DAG 流水线、独立 CV 人脸检测服务与 M3 长视频 ReAct 问答（当前无独立浏览器前端） |
 | [多租户权限、Agent 共享与团队空间指南](spaces-and-rbac.md) | **记忆前台** + **已对接 Agent** | Viewer 租户管理与团队空间六步可视化配置（成员/来源/规则/检索/ACL）；成员在各自 Agent 中通过 MCP `search_shared_memory` 或共享 Agent 名单跨会话共享经验 |
-| [Memory Viewer 与 memoryBot 操作指南](workbench-and-memorybot.md) | **记忆前台（浏览器直接体验）** | Memory Viewer 控制台/监控/任务中心/租户管理全视图；memoryBot 资料问答、原文引用、5 类模板、定时计划与显式记忆维护 |
+| [记忆计费与配额指南（Memory Credits）](billing-credits.md) | **CLI / HTTP** | Memory Credits 双账本计量、默认费率卡、三角色账单与存储计量、渐进式配额与 HMAC Webhook、ROOT 成本毛利分析与对账重建 |
+| [Memory Viewer 与 memoryBot 操作指南](workbench-and-memorybot.md) | **记忆前台（浏览器直接体验）** | Memory Viewer 控制台/监控/任务中心/租户管理等主要视图；memoryBot 资料问答、原文引用、5 类模板、定时计划与显式记忆维护 |
 
 ---
 

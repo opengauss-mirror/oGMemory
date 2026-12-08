@@ -25,7 +25,8 @@ oGMemory 是面向 AI Agent 与企业应用的多租户长期记忆与上下文�
 | [知识库与文档资源](#知识库与文档资源) | 外部知识库（RAGFlow）集成，支持个人库与账户共享库、成员读写 ACL、文档上传/替换/下载与检索。 | [配置说明](OGMEMORY_ENV.md) |
 | [多模态记忆](#多模态记忆) | 13 个内置多模态抽取算子、支持 `when` 条件与并行的 DAG 流水线，以及 M3 长视频情景记忆与问答流水线。 | [架构与设计](architecture/README_zh.md) |
 | [记忆共享与权限管理](#记忆共享与权限管理) | Agent 共享名单与完整的团队共享空间（成员管理、来源贡献、自由文本规则、单条 ACL 与后台隐私脱敏）。 | [架构与设计](architecture/README_zh.md) |
-| [交互工作台：Memory Viewer 与 memoryBot](#交互工作台memory-viewer-与-memorybot) | 浏览器可视化管理界面（租户、资源库、目录树、监控与任务中心）与内置长期记忆助手 memoryBot（资料问答、模板、计划与多实例接续）。 | [部署与运维](deployment/deployment_operations_guide.md) |
+| [交互工作台：Memory Viewer 与 memoryBot](#交互工作台memory-viewer-与-memorybot) | 浏览器可视化管理界面（租户、资源库、目录树、监控、任务中心与计费配额）与内置长期记忆助手 memoryBot（资料问答、模板、计划与多实例接续）。 | [部署与运维](deployment/deployment_operations_guide.md) |
+| [计费与配额（Memory Credits）](#计费与配额memory-credits) | 面向多租户的统一 Memory Credits 双账本计量、默认/自定义费率卡、小时级存储快照、渐进式配额与 Webhook、Memory Viewer `#billing` 视图及 ROOT 成本毛利分析。 | [计费与配额指南](guides/billing-credits.md) |
 | [接入方式与客户端生态](#接入方式与客户端生态) | HTTP REST、Python SDK、MCP 与主流 Coding / Agent 客户端（OpenClaw、Claude Code、Codex、OpenCode、Hermes 等）一键配置。 | [接入总览](integrations/README_zh.md) |
 
 ---
@@ -1186,6 +1187,53 @@ uv run ogmem bot backup release -c ./ogmem.yaml    --manifest ./bot-files.json  
 | 定时计划 | `schedule create \| list \| show \| update \| pause \| resume \| cancel \| runs` | `POST/GET /schedules`、`GET/PATCH /schedules/{id}`、`GET /schedules/{id}/runs` |
 | 显式记忆与回执 | `memory list \| remember \| correct \| forget`、`delivery list` | `GET /memories`、`POST /memory-actions`、`GET /deliveries` |
 | 后台与备份 | `worker -c ...`、`backup export \| verify \| release` | —（本地运维进程） |
+
+---
+
+## 计费与配额（Memory Credits）
+
+oGMemory 内置面向多租户的 **Memory Credits** 双账本计费与配额治理能力（完整操作与运维排查见 [记忆计费与配额指南](guides/billing-credits.md)）：
+
+- **双账本与严格角色隔离**：对外以 **`1 Credit = 1,000 milli_credits`** 计量业务操作（写入、压缩、检索、读取、轨迹上报、技能沉淀）与小时级存储快照（记忆、向量索引、轨迹），所有对外接口与导出账单均脱敏，不暴露底层模型名称、Token 数与采购成本；对内以 **`1 USD = 1,000,000 micros`** 记录上游 LLM / Embedding / Decision 采购成本暗账，**仅 `ROOT` 角色可见**。
+- **SQL 与 AGFS 账本**：`billing.storage_backend: auto` 对纯 openGauss/PostgreSQL 存储选择 SQL，其他模式使用 AGFS LocalFS。计量事件异步刷盘，可从本地 WAL 恢复。
+- **渐进式配额治理（`QuotaGuard`）**：`shadow` 模式观测用量，`enforce` 模式执行配置的降级或拒绝策略。默认预警阈值为 80%。Webhook 使用 HMAC-SHA256 签名，记忆删除保持免费。
+
+### 快速启用与配置
+
+```yaml
+auth:
+  role_control_enabled: true
+
+billing:
+  enabled: true                        # 省略此字段时读取 OGMEM_BILLING_ENABLED
+  storage_backend: "auto"              # auto | sql | agfs
+  storage_snapshot_enabled: true       # 小时级存储计量（记忆/向量/轨迹）
+  quota_enforcement_mode: "shadow"     # shadow（仅观测）| enforce（超额降级或拦截）
+  webhook_url: ""                      # 可选：配额预警与超额事件回调地址
+  webhook_secret: ""                   # 启用 Webhook 投递时必填
+```
+
+### Memory Viewer 计费入口
+
+在提供计费视图的部署中，可用已注册的身份访问 `/memory-viewer/#billing`。成员可读本人账单和租户简要配额状态，管理员可查询本租户账单。部署级操作使用已鉴权的管理接口。
+
+### HTTP 接口与 `ogmem billing` CLI 速查
+
+```bash
+export OGMEM_HTTP_BASE_URL="http://127.0.0.1:8090"
+export OGMEM_MCP_API_KEY="$ADMIN_KEY"
+
+ogmem billing summary --group-by meter            # 汇总与按维度构成（GET /api/v1/billing/summary）
+ogmem billing usage --granularity day             # 日/小时趋势或 raw 明细（GET /api/v1/billing/usage）
+ogmem billing storage                             # 租户存储快照（GET /api/v1/billing/storage）
+ogmem billing quota                               # 配额状态（GET /api/v1/billing/quota）
+ogmem billing export --format csv -o bill.csv     # 导出脱敏对账单（GET /api/v1/billing/export）
+
+# ROOT 专属管理命令
+ogmem billing --api-key "$ROOT_KEY" cost-margin --group-by model   # GET /api/v1/admin/billing/cost-margin
+ogmem billing --api-key "$ROOT_KEY" rate-cards --active-only       # GET /api/v1/admin/billing/rate-cards
+ogmem billing --api-key "$ROOT_KEY" reconcile --account acme       # POST /api/v1/admin/billing/reconcile
+```
 
 ---
 
