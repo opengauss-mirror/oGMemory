@@ -262,3 +262,68 @@ def test_tenant_purge_cleans_separate_schema_scene_lexical_index(scene_sql, rest
         with control.cursor() as cur:
             cur.execute(psql.SQL("DROP SCHEMA IF EXISTS {} CASCADE").format(psql.Identifier(lex_schema)))
         control.close()
+
+
+def test_independent_lexical_schema_initializes_with_matching_owner_dsn():
+    import os
+    from uuid import uuid4
+    from psycopg2 import sql as psql
+    from psycopg2.extensions import make_dsn
+    from providers.lexical_index.factory import create_lexical_index
+    from providers.unified_config import OgMemConfig
+    from server.memory_service import MemoryService
+
+    app_dsn = os.environ.get("TEST_TENANT_APP_DSN")
+    owner_dsn = os.environ.get("TEST_TENANT_OWNER_DSN")
+    worker_dsn = os.environ.get("TEST_TENANT_WORKER_DSN")
+    if not all((app_dsn, owner_dsn, worker_dsn)):
+        pytest.skip("Three isolated SQL role DSNs select this scenario")
+    if os.environ.get("TEST_TENANT_SQL_DIALECT", "opengauss") != "opengauss":
+        pytest.skip("native BM25 acceptance runs on openGauss")
+
+    main_ns = "lex_main_" + uuid4().hex[:10]
+    lex_ns = "lex_sep_" + uuid4().hex[:10]
+    with closing(psycopg2.connect(owner_dsn)) as owner, owner, owner.cursor() as cur:
+        cur.execute(psql.SQL("CREATE SCHEMA {}").format(psql.Identifier(main_ns)))
+        cur.execute(psql.SQL("CREATE SCHEMA {}").format(psql.Identifier(lex_ns)))
+    try:
+        main_app = make_dsn(app_dsn, options=f"-c search_path={main_ns},public")
+        main_owner = make_dsn(owner_dsn, options=f"-c search_path={main_ns},public")
+        main_worker = make_dsn(worker_dsn, options=f"-c search_path={main_ns},public")
+        lex_app = make_dsn(app_dsn, options=f"-c search_path={lex_ns},public")
+        lex_owner = make_dsn(owner_dsn, options=f"-c search_path={lex_ns},public")
+
+        good_cfg = OgMemConfig(
+            provider="mock", storage_backend="sql", sql_dialect="opengauss",
+            sql_connection_string=main_app, sql_schema_connection_string=main_owner,
+            sql_worker_connection_string=main_worker,
+            role_control_enabled=True, root_api_key="root-secret",
+            tenancy_enforce_db_isolation=True, vector_db_type="memory",
+            retrieval_hybrid_enabled=True, retrieval_lexical_provider="opengauss_native",
+            retrieval_lexical_options={"connection_string": lex_app, "schema_connection_string": lex_owner},
+            scene_enabled=True, scene_generation_enabled=False,
+        )
+        svc = MemoryService(good_cfg)
+        main_idx = scene_idx = None
+        try:
+            main_idx = create_lexical_index(good_cfg)
+            scene_idx = create_lexical_index(svc._scene_lexical_config())
+            assert main_idx.health()["available"] is True
+            assert scene_idx.health()["available"] is True
+        finally:
+            if scene_idx is not None:
+                scene_idx.close()
+            if main_idx is not None:
+                main_idx.close()
+            svc.shutdown(join_timeout=5)
+
+        with closing(psycopg2.connect(owner_dsn)) as check, check, check.cursor() as cur:
+            cur.execute("SELECT COUNT(*) FROM pg_tables WHERE schemaname=%s", (main_ns,))
+            assert cur.fetchone()[0] == 0
+            cur.execute("SELECT COUNT(*) FROM pg_tables WHERE schemaname=%s", (lex_ns,))
+            assert cur.fetchone()[0] == 16
+
+    finally:
+        with closing(psycopg2.connect(owner_dsn)) as owner, owner, owner.cursor() as cur:
+            cur.execute(psql.SQL("DROP SCHEMA IF EXISTS {} CASCADE").format(psql.Identifier(main_ns)))
+            cur.execute(psql.SQL("DROP SCHEMA IF EXISTS {} CASCADE").format(psql.Identifier(lex_ns)))

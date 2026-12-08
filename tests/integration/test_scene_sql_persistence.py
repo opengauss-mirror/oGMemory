@@ -468,3 +468,20 @@ def test_suspended_tenant_cache_does_not_block_maintenance(scene_sql):
         assert admin.suspend_account(root, reader.account_id)["status"] == "suspended"
     finally:
         service.shutdown(join_timeout=5)
+
+
+def test_scene_directory_tracks_account_lifecycle(scene_sql):
+    from server.api_keys import APIKeyManager
+    from server.sql_control_plane_store import SQLControlPlaneStore
+
+    pool, _, _, jobs, _, ctx = scene_sql
+    keys = APIKeyManager(SQLControlPlaneStore(pool=pool, control_plane_only=True))
+    keys.create_account(ctx.account_id, ctx.user_id)
+    queued = jobs.enqueue(ctx.account_id, "user:alice", ["release-note"], token_count=1)
+    eligible = [ctx.account_id in jobs._accounts()]
+    for status in ("suspended", "active"):
+        keys.set_account_status(ctx.account_id, status)
+        eligible.append(ctx.account_id in jobs._accounts())
+
+    assert eligible == [True, False, True]
+    assert jobs.claim("worker").job_id == queued.job_id
