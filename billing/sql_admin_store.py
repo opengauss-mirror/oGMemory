@@ -637,12 +637,14 @@ class _SQLBillingAdminMixin:
                 cur, (plan_id, plan_id.title(), billing_mode, 0, "default", _json_param({}), True, utc_now())
             )
 
-    def upsert_plan(self, plan: BillingPlan) -> BillingPlan:
+    def upsert_plan(self, plan: BillingPlan, *, only_if_absent: bool = False) -> BillingPlan:
         plan.validate_quota()
         dialect = self._pool.sql_dialect
         with self._connection(write=True) as conn:
             with conn.cursor() as cur:
                 dialect.acquire_xact_lock(cur, _advisory_lock_key("billing_plan", plan.plan_id))
+                if only_if_absent and (existing := self._get_plan_on_cursor(cur, plan.plan_id)) is not None:
+                    return existing
                 dialect.upsert_billing_plan(
                     cur,
                     (
@@ -654,16 +656,19 @@ class _SQLBillingAdminMixin:
         self._activate_committed_pricing()
         return plan
 
-    def get_plan(self, plan_id: str) -> BillingPlan | None:
-        with self._connection(write=False) as conn:
-            with conn.cursor() as cur:
-                cur.execute(
-                    "SELECT plan_id, name, billing_mode, monthly_milli_credits, rate_card_id, "
-                    "quota_policy, is_active, created_at FROM billing_plans WHERE plan_id = %s",
-                    (plan_id,),
-                )
-                row = cur.fetchone()
+    @staticmethod
+    def _get_plan_on_cursor(cur: Any, plan_id: str) -> BillingPlan | None:
+        cur.execute(
+            "SELECT plan_id, name, billing_mode, monthly_milli_credits, rate_card_id, "
+            "quota_policy, is_active, created_at FROM billing_plans WHERE plan_id = %s",
+            (plan_id,),
+        )
+        row = cur.fetchone()
         return _plan_from_row(row) if row else None
+
+    def get_plan(self, plan_id: str) -> BillingPlan | None:
+        with self._connection() as conn, conn.cursor() as cur:
+            return self._get_plan_on_cursor(cur, plan_id)
 
     def list_plans(self) -> list[BillingPlan]:
         with self._connection(write=False) as conn:

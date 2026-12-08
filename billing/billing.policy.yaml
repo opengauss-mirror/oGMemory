@@ -1,0 +1,122 @@
+policy_id: "default"
+version: 1
+unit_name: "Credits"
+currency: "USD"
+
+credit_price_micros: 1000
+
+billing_mode_multipliers:
+  managed: 1000
+  byok: 400
+
+analytics_dimensions:
+  - key: "meter"
+    label: "按记忆能力"
+  - key: "user"
+    label: "按用户"
+  - key: "agent"
+    label: "按 Agent"
+  - key: "session"
+    label: "按会话"
+
+metric_units:
+  calls: { label: "次", exclude_retries: false }
+  chars: { label: "字符", exclude_retries: false }
+  bytes: { label: "字节", exclude_retries: false }
+  files: { label: "份文档", exclude_retries: false }
+  items: { label: "条记忆", exclude_retries: false }
+  events: { label: "条轨迹", exclude_retries: false }
+  duration_ms: { label: "秒（不含重试）", display_divisor: 1000, exclude_retries: true }
+
+plans:
+  - plan_id: "starter-2k"
+    name: "Starter 2K Credits"
+    monthly_credits: 2000
+    quota_policy: { overage_action: "reject", alert_threshold_pct: 80 }
+  - plan_id: "pro-10k"
+    name: "Pro 10K Credits"
+    monthly_credits: 10000
+    quota_policy: { overage_action: "degrade", alert_threshold_pct: 80 }
+
+capabilities:
+  - id: "op.memory.write"
+    label: "记忆写入与抽取"
+    rules:
+      - sub_operation: "*"
+        match: { stages: ["after_turn", "write", "ingest_batch", "mcp_write"] }
+        metric: "chars"
+        unit_label: "字符"
+        base_credits: 2.0
+        unit_step: 1000
+        step_credits: 3.0
+
+  - id: "op.memory.search"
+    label: "记忆检索与召回"
+    rules:
+      - tag: "标准"
+        sub_operation: "*"
+        match: { stages: ["compose", "query", "mcp_query"] }
+        metric: "calls"
+        base_credits: 1.0
+      - tag: "预取"
+        sub_operation: "prefetch"
+        match: { stages: ["prefetch"] }
+        metric: "calls"
+        base_credits: 0.5
+
+  - id: "op.memory.compact"
+    label: "会话上下文压缩"
+    rules:
+      - sub_operation: "*"
+        match: { stages: ["compact", "prepare_compaction"] }
+        metric: "chars"
+        unit_label: "字符"
+        base_credits: 2.0
+        unit_step: 2000
+        step_credits: 2.0
+
+  - id: "op.memory.read"
+    label: "记忆直接读取"
+    rules:
+      - sub_operation: "*"
+        match: { stages: ["read", "mcp_read"] }
+        metric: "calls"
+        base_credits: 0.1
+
+  - id: "op.memory.delete"
+    label: "记忆遗忘与删除"
+    quota_exempt: true
+    rules:
+      - sub_operation: "*"
+        match: { stages: ["delete", "mcp_delete"] }
+        metric: "calls"
+        base_credits: 0.0
+
+  - id: "op.skill.sediment"
+    label: "技能自动沉淀"
+    rules:
+      - tag: "评估"
+        sub_operation: "assess"
+        match: { stages: ["skill_assess"] }
+        metric: "calls"
+        base_credits: 3.0
+      - tag: "发布"
+        sub_operation: "publish"
+        match: { stages: ["skill_sediment", "skill_publish"] }
+        metric: "calls"
+        base_credits: 20.0
+
+      - sub_operation: "*"
+        metric: "calls"
+        base_credits: 20.0
+
+  - id: "op.trace.ingest"
+    label: "执行轨迹采集"
+    rules:
+      - sub_operation: "*"
+        match: { stages: ["trace_ingest"] }
+        metric: "events"
+        unit_label: "条轨迹"
+        base_credits: 0.0
+        unit_step: 100
+        step_credits: 1.0

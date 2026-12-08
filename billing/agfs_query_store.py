@@ -738,10 +738,13 @@ class _AGFSBillingQueryMixin:
             else:
                 _pricing_history(plans[plan_id], ("rate_card_id",))
 
-    def upsert_plan(self, plan: BillingPlan) -> BillingPlan:
+    def upsert_plan(self, plan: BillingPlan, *, only_if_absent: bool = False) -> BillingPlan:
         plan.validate_quota()
         with self._pricing_config_lock():
-            self._write_plan_unlocked(plan, self._read_plans_unlocked())
+            plans = self._read_plans_unlocked()
+            if only_if_absent and (existing := plans.get(plan.plan_id)) is not None:
+                return BillingPlan.from_dict(existing)
+            self._write_plan_unlocked(plan, plans)
         return plan
 
     def get_plan(self, plan_id: str) -> BillingPlan | None:

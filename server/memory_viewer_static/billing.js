@@ -39,7 +39,7 @@ window.billingPanel = (() => {
   const OVERAGES = { degrade: '超额降级', reject: '超额拦截', warn: '仅告警' };
   const LEDGERS = { topup: '充值', grant: '赠送', deduct: '扣减', refund: '退款', expire: '过期', adjust: '调账' };
   const STATUSES = { active: '正常', degraded: '超额降级', suspended: '已暂停' };
-  const UNITS = { chars: '字符', events: '条轨迹', call: '次调用', skill: '个技能', bytes: '字节' };
+  const UNITS = { chars: '字符', events: '条轨迹', call: '次调用', calls: '次', skill: '个技能', bytes: '字节', files: '份文档', items: '条记忆' };
 
   let activeTab = 'overview';
   let usagePage = 0;
@@ -329,7 +329,9 @@ window.billingPanel = (() => {
     const unitStep = Number(r.unit_step || 1);
     if (base === 0 && step === 0) return '免费（0 Credits）';
     if (step === 0) return `${base} Credits / 次`;
-    const unitTxt = r.meter_key === 'op.trace.ingest' ? `${unitStep} 条轨迹` : `${unitStep.toLocaleString('en-US')} 字符`;
+    const metric = r.metric || (r.meter_key === 'op.trace.ingest' ? 'events' : 'chars');
+    const stepSize = metric === 'duration_ms' ? unitStep / 1000 : unitStep;
+    const unitTxt = `${stepSize.toLocaleString('en-US')} ${metric === 'duration_ms' ? '秒' : UNITS[metric] || metric}`;
     const formula = base > 0 ? `基础 ${base} Credits + 每 ${unitTxt} ${step} Credits` : `每 ${unitTxt} ${step} Credits`;
     return `${formula}（合计四舍五入至 0.001 Credits）`;
   }
@@ -349,9 +351,15 @@ window.billingPanel = (() => {
       grouped.get(r.meter_key).push(r);
     }
     const rows = Array.from(grouped.entries()).map(([mkey, items]) => {
-      const text = items.length === 1
-        ? formatRuleFormula(items[0])
-        : items.map((r) => `${subTags[mkey]?.[r.sub_operation] || r.sub_operation} ${formatRuleFormula(r)}`).join('；');
+      const text = items.map((r) => {
+        const operation = r.sub_operation.split('~route:', 1)[0];
+        const transports = (r.transports || []).map((name) => TRANSPORTS[name] || name);
+        const stages = (r.stages || []).map((name) => STAGES[name] || name);
+        const scope = [...transports, ...stages].join(' / ');
+        const name = subTags[mkey]?.[operation] || (operation === '*' ? '' : operation);
+        const label = [scope, name].filter(Boolean).join(' · ') || '默认';
+        return items.length === 1 && !scope && !name ? formatRuleFormula(r) : `${label} ${formatRuleFormula(r)}`;
+      }).join('；');
       return [capabilityName(mkey), text];
     });
     renderTable($('#billing-pricing-wrap'), [{ label: '记忆能力' }, { label: '计费规则' }], rows, '暂无计费标准');

@@ -54,6 +54,7 @@ class QuotaGuard:
         mode: str = "shadow",
         cache_ttl_sec: int = 15,
         webhook: BillingWebhookDispatcher | None = None,
+        quota_exempt_meters: frozenset[str] | None = None,
     ) -> None:
         normalized = str(mode or "shadow").strip().lower()
         if normalized not in {"shadow", "enforce"}:
@@ -62,6 +63,7 @@ class QuotaGuard:
         self._mode = normalized
         self._cache_ttl_sec = max(0, int(cache_ttl_sec))
         self._webhook = webhook
+        self._quota_exempt_meters = MeterKey.QUOTA_EXEMPT_METERS if quota_exempt_meters is None else quota_exempt_meters
         self._lock = threading.Lock()
         self._cache: dict[str, tuple[float, QuotaDecision]] = {}
         self._sent_alerts: set[tuple[str, str, str]] = set()
@@ -125,7 +127,7 @@ class QuotaGuard:
         use_cache: bool = True,
     ) -> QuotaDecision:
         """Evaluate current quota state for ``account_id`` without raising."""
-        if meter_key in MeterKey.QUOTA_EXEMPT_METERS:
+        if meter_key in self._quota_exempt_meters:
             return QuotaDecision(
                 action="allow",
                 mode=self._mode,
