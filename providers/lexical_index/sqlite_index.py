@@ -239,6 +239,10 @@ class SQLiteLexicalIndex:
         with self._write() as db:
             check_projection_owner()
             self._touch_accounts(db, (account_id,), self._next_generation(db))
+            db.execute(
+                f"DELETE FROM rebuilds WHERE id IN (SELECT rebuild_id FROM staged_documents AS d WHERE {where})",
+                args,
+            )
             db.execute(f"DELETE FROM scope_checkpoints AS d WHERE {where}", args)
             return db.execute(f"DELETE FROM documents AS d WHERE {where}", args).rowcount
 
@@ -332,22 +336,28 @@ class SQLiteLexicalIndex:
                     raise ValueError("replacement records must belong to the requested scopes")
                 yield (rebuild_id, *self._document(record))
 
+        def rebuild_is_current(db: sqlite3.Connection) -> bool:
+            return db.execute(
+                "SELECT 1 FROM rebuilds r CROSS JOIN projection_state s "
+                "LEFT JOIN account_generations a ON a.account_id=? "
+                "WHERE r.id=? AND r.expires_at>? AND r.generation >= "
+                "MAX(s.all_scopes_dirty,s.records_deleted,COALESCE(a.generation,0))",
+                (account_id, rebuild_id, time.time()),
+            ).fetchone() is not None
+
         staged = staged_records()
         try:
             while batch := list(islice(staged, _REBUILD_BATCH_SIZE)):
                 with self._write() as db:
+                    if not rebuild_is_current(db):
+                        db.execute("DELETE FROM rebuilds WHERE id=?", (rebuild_id,))
+                        return False
                     db.executemany(
                         "INSERT OR REPLACE INTO staged_documents VALUES (?,?,?,?,?,?,?,?,?,?)",
                         batch,
                     )
             with self._write() as db:
-                rebuild = db.execute(
-                    "SELECT r.generation, MAX(s.all_scopes_dirty,s.records_deleted,COALESCE(a.generation,0)) "
-                    "FROM rebuilds r CROSS JOIN projection_state s "
-                    "LEFT JOIN account_generations a ON a.account_id=? WHERE r.id=? AND r.expires_at>?",
-                    (account_id, rebuild_id, time.time()),
-                ).fetchone()
-                publish = rebuild is not None and rebuild[0] >= rebuild[1]
+                publish = rebuild_is_current(db)
                 if publish:
                     where, args = self._filters({"account_id": account_id, "owner_space": scopes})
                     db.execute(f"DELETE FROM documents AS d WHERE {where}", args)

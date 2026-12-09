@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import os
+import shlex
 from collections.abc import Callable
 from threading import RLock
 from typing import Any
@@ -16,6 +18,7 @@ _PROVIDER_LOCK = RLock()
 _OPENGAUSS_NATIVE_OPTIONS = frozenset(
     {
         "connection_string",
+        "schema_connection_string",
         "table_name",
         "pool_size",
         "max_write_batch_size",
@@ -37,12 +40,94 @@ _SQLITE_OPTIONS = frozenset({
 })
 
 
+def _extract_search_path(options_value: str) -> str:
+    tokens = shlex.split(options_value or "")
+    search_path = ""
+    index = 0
+    while index < len(tokens):
+        token = tokens[index]
+        if token == "-c" and index + 1 < len(tokens):
+            assignment = tokens[index + 1]
+            index += 2
+        elif token.startswith("-c"):
+            assignment = token[2:]
+            index += 1
+        elif token.startswith("--search_path="):
+            assignment = token[2:]
+            index += 1
+        else:
+            index += 1
+            continue
+        key, sep, value = assignment.partition("=")
+        if sep and key.strip().casefold() == "search_path":
+            search_path = ",".join(part.strip() for part in value.split(",") if part.strip())
+    return search_path
+
+
+def _sql_target(dsn: str) -> tuple[str, ...]:
+    from psycopg2.extensions import parse_dsn
+
+    values = parse_dsn(dsn)
+    return (
+        values.get("host", ""),
+        values.get("hostaddr", ""),
+        values.get("port") or os.environ.get("PGPORT", "5432"),
+        values.get("dbname", ""),
+        values.get("service", ""),
+        _extract_search_path(values.get("options", "")),
+    )
+
+
+def _resolve_schema_connection(config, runtime_dsn: str, options: dict[str, Any]) -> str | None:
+    explicit = options.get("schema_connection_string")
+    fallback = getattr(config, "sql_schema_connection_string", None)
+    if explicit is not None:
+        schema_dsn = str(explicit).strip()
+        if not schema_dsn:
+            raise ValueError("openGauss lexical schema_connection_string must not be empty")
+        mismatch = (
+            "openGauss lexical schema_connection_string must target the same database and schema as connection_string"
+        )
+    elif fallback:
+        schema_dsn = str(fallback).strip()
+        mismatch = (
+            "separate openGauss lexical database or schema requires "
+            "retrieval.inverted_index.options.schema_connection_string targeting the same database and schema"
+        )
+    else:
+        return None
+
+    if _sql_target(schema_dsn) != _sql_target(runtime_dsn):
+        raise ValueError(mismatch)
+    if getattr(config, "tenancy_enforce_db_isolation", False):
+        from psycopg2.extensions import parse_dsn
+
+        runtime_user = parse_dsn(runtime_dsn).get("user")
+        schema_user = parse_dsn(schema_dsn).get("user")
+        if not runtime_user or not schema_user or runtime_user == schema_user:
+            raise ValueError(
+                "database tenant isolation requires distinct explicit SQL users for lexical "
+                "connection_string and schema_connection_string"
+            )
+    return schema_dsn
+
+
 def _validated_options(config, supported: frozenset[str], provider: str) -> dict[str, Any]:
     options = dict(getattr(config, "retrieval_lexical_options", {}) or {})
     unknown = set(options) - supported
     if unknown:
         raise ValueError(f"unknown {provider} lexical provider options: {sorted(unknown)}")
     return options
+
+
+def _lexical_runtime_roles(config, runtime_dsn, schema_dsn):
+    if not schema_dsn:
+        return ()
+    from psycopg2.extensions import parse_dsn
+
+    worker_dsn = getattr(config, "sql_worker_connection_string", None)
+    users = (parse_dsn(dsn).get("user") for dsn in (runtime_dsn, worker_dsn) if dsn)
+    return tuple(dict.fromkeys(user for user in users if user))
 
 
 def _normalize_provider_name(name: str) -> str:
@@ -76,14 +161,15 @@ def _create_opengauss_native(config) -> HybridLexicalIndex:
         or infer_sql_dialect_from_dsn(sql_dsn) == "mysql"
     )
     sql_fallback = None if sql_is_mysql else sql_dsn
-    options["connection_string"] = (
+    runtime_dsn = str(
         options.get("connection_string")
         or getattr(config, "opengauss_connection_string", None)
         or sql_fallback
         or ""
     )
-    if not options["connection_string"]:
+    if not runtime_dsn:
         raise ValueError("openGauss lexical retrieval requires an openGauss connection")
+    schema_dsn = _resolve_schema_connection(config, runtime_dsn, options)
 
     from providers.lexical_index.native_sql_index import (
         DEFAULT_MAX_QUERY_CHARS,
@@ -95,9 +181,8 @@ def _create_opengauss_native(config) -> HybridLexicalIndex:
         DEFAULT_POOL_SIZE,
         DEFAULT_REBUILD_LEASE_SECONDS,
     )
-
     return OpenGaussLexicalIndex(
-        connection_string=str(options.get("connection_string") or ""),
+        connection_string=runtime_dsn,
         table_name=str(options.get("table_name", "lexical_index_opengauss_native")),
         provider_name="opengauss_native",
         pool_size=int(options.get("pool_size", DEFAULT_POOL_SIZE)),
@@ -119,6 +204,9 @@ def _create_opengauss_native(config) -> HybridLexicalIndex:
         bm25_k1=float(options["bm25_k1"]) if "bm25_k1" in options else None,
         bm25_b=float(options["bm25_b"]) if "bm25_b" in options else None,
         bm25_taat=options.get("bm25_taat"),
+        schema_connection_string=schema_dsn,
+        enforce_db_isolation=getattr(config, "tenancy_enforce_db_isolation", False),
+        schema_grant_roles=_lexical_runtime_roles(config, runtime_dsn, schema_dsn),
     )
 
 

@@ -7,9 +7,11 @@ import threading
 import time
 from collections import OrderedDict
 from collections.abc import Sequence
+from contextlib import nullcontext
 
 from core.canonical_scanner import CanonicalNodeScanner
 from core.lexical import lexical_record_from_index_record
+from fs.sql_adapter.tenant_fence import InactiveAccountError
 from index.index_record_builder import build_index_records
 
 logger = logging.getLogger(__name__)
@@ -144,31 +146,48 @@ class LexicalBackfill:
                 self._condition.notify_all()
 
     def _run_once(self, key: BackfillKey) -> bool:
+        from core.tenant_scope import DBTenantScope, tenant_scope
+        with tenant_scope(DBTenantScope(key[0], "system_worker")):
+            return self._run_scoped(key)
+
+    def _run_scoped(self, key: BackfillKey) -> bool:
         account_id, owner_space = key
         scopes = (owner_space,)
         rebuild_id = None
+        fence = getattr(self._scanner, "account_fence", None)
         try:
-            if self._prepare_projection is not None and not self._prepare_projection(account_id=account_id):
-                return False
-            rebuild_id = self._lexical.begin_rebuild()
-            nodes = self._scanner.scan_active_nodes(
-                account_id=account_id,
-                owner_spaces=scopes,
-                page_size=self._page_size,
-            )
-            records = (
-                lexical_record_from_index_record(record)
-                for node in nodes
-                for record in self._record_builder(node)
-                if record.level in (0, 1, 2)
-            )
-            if not self._lexical.replace_scopes(
-                rebuild_id=rebuild_id,
-                account_id=account_id,
-                owner_spaces=scopes,
-                records=records,
-            ):
-                raise RuntimeError("lexical rebuild was superseded by a newer write")
+            with (fence(account_id) if callable(fence) else nullcontext()):
+                if self._prepare_projection is not None and not self._prepare_projection(account_id=account_id):
+                    return False
+                rebuild_id = self._lexical.begin_rebuild()
+                nodes = self._scanner.scan_active_nodes(
+                    account_id=account_id,
+                    owner_spaces=scopes,
+                    page_size=self._page_size,
+                )
+                records = (
+                    lexical_record_from_index_record(record)
+                    for node in nodes
+                    for record in self._record_builder(node)
+                    if record.level in (0, 1, 2)
+                )
+                if not self._lexical.replace_scopes(
+                    rebuild_id=rebuild_id,
+                    account_id=account_id,
+                    owner_spaces=scopes,
+                    records=records,
+                ):
+                    raise RuntimeError("lexical rebuild was superseded by a newer write")
+            with self._condition:
+                self._failure_count.pop(key, None)
+                self._last_error.pop(key, None)
+            return True
+        except InactiveAccountError:
+            if rebuild_id is not None:
+                try:
+                    self._lexical.abort_rebuild(rebuild_id)
+                except Exception:
+                    logger.warning("Unable to abort lexical rebuild", exc_info=True)
             with self._condition:
                 self._failure_count.pop(key, None)
                 self._last_error.pop(key, None)

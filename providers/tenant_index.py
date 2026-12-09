@@ -1,6 +1,8 @@
 """Tenant scope shared by persistent retrieval projections."""
 
-from core.tenant_scope import DBTenantScope, current_tenant_scope
+from contextlib import contextmanager
+
+from core.tenant_scope import DBTenantScope, current_tenant_scope, tenant_scope
 from fs.sql_adapter.pool import PoolAdapterMixin
 
 
@@ -39,6 +41,16 @@ def bind_index_scope(conn, filters, *, require_owner=False):
     scope = index_scope(filters, require_owner=require_owner)
     PoolAdapterMixin.bind_scope(conn, scope)
     return scope
+
+
+@contextmanager
+def lexical_rebuild_scope(index, account_id, owner_space):
+    with tenant_scope(index_scope({"account_id": account_id, "owner_space": owner_space})):
+        rebuild_id = index.begin_rebuild()
+        try:
+            yield rebuild_id
+        finally:
+            index.abort_rebuild(rebuild_id)
 
 
 def active_account(account_id=""):

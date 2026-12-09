@@ -50,11 +50,11 @@ class LexicalConnectionPool:
             self._close(conn)
             return False
 
-    def _new_connection(self):
+    def open_connection(self, connection_string: str | None = None):
         kwargs = {}
         if self.connect_timeout_seconds is not None:
             kwargs["connect_timeout"] = self.connect_timeout_seconds
-        conn = self._connect(self.connection_string, **kwargs)
+        conn = self._connect(connection_string or self.connection_string, **kwargs)
         if self.session_statement_timeout_ms is not None:
             try:
                 with conn.cursor() as cur:
@@ -85,7 +85,7 @@ class LexicalConnectionPool:
                 self._active += 1
                 active_incremented = True
             if conn is None or not self._alive(conn):
-                conn = self._new_connection()
+                conn = self.open_connection()
             with self._condition:
                 self._borrowed.add(id(conn))
             return conn

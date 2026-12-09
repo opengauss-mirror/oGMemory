@@ -6,6 +6,7 @@ from time import monotonic
 from typing import Protocol
 
 from core.lexical import LexicalIndex, LexicalRecord
+from providers.tenant_index import lexical_rebuild_scope
 from scene.models import SceneSnapshot
 
 
@@ -58,15 +59,12 @@ class LexicalSceneIndex:
                 {"scene_id": scene.scene_id, "scene_version": scene.version,
                  "context_type": "SCENE"},
             ))
-        rebuild = self.index.begin_rebuild()
-        try:
+        with lexical_rebuild_scope(self.index, snapshot.account_id, snapshot.owner_space) as rebuild:
             if not self.index.replace_scopes(
                 rebuild_id=rebuild, account_id=snapshot.account_id,
                 owner_spaces=[snapshot.owner_space], records=records,
             ):
                 raise RuntimeError("scene lexical projection changed during publication")
-        finally:
-            self.index.abort_rebuild(rebuild)
 
     def search(self, query: str, snapshot: SceneSnapshot, limit: int) -> list[str]:
         versions = {s.scene_id: s.version for s in snapshot.scenes if s.status == "ACTIVE"}

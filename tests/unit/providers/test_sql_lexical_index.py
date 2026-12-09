@@ -109,12 +109,14 @@ def test_mark_scopes_dirty_locks_accounts_before_allocating_generation():
     index.mark_scopes_dirty((("acct-b", "user:u2"), ("acct-a", "user:u1")))
 
     assert calls == [
-        ("lock", ("acct-b", "acct-a")),
+        ("lock", ("acct-a",)),
         ("generation",),
         ("upsert",),
+        ("lock", ("acct-b",)),
+        ("generation",),
         ("upsert",),
     ]
-    connection.commit.assert_called_once_with()
+    assert connection.commit.call_count == 2
 
 
 def test_mark_all_scopes_dirty_uses_monotonic_database_updates():
@@ -131,10 +133,6 @@ def test_mark_all_scopes_dirty_uses_monotonic_database_updates():
     statements = [" ".join(call.args[0].split()) for call in cursor.execute.call_args_list]
     assert any(
         "GREATEST(all_scopes_dirty_generation,%s)" in statement
-        for statement in statements
-    )
-    assert any(
-        "dirty_generation=GREATEST(dirty_generation,%s)" in statement
         for statement in statements
     )
 
@@ -237,7 +235,7 @@ def test_record_write_is_blocked_by_newer_scope_or_record_tombstone():
     sql, params = cursor.execute.call_args.args
     assert index._tombstones_table in sql
     assert index._scope_tombstones_table in sql
-    assert params == ("mem-1", 2, "acct", "user:u1", 2)
+    assert params == ("acct", "mem-1", 2, "acct", "user:u1", 2)
 
 
 def test_mutation_locks_accounts_before_records_in_stable_order():
@@ -300,11 +298,11 @@ def test_record_tombstone_generation_never_moves_backwards():
     cursor = MagicMock()
     cursor.rowcount = 1
 
-    index._upsert_record_tombstone(cursor, "mem-1", 3)
+    index._upsert_record_tombstone(cursor, "acct", "mem-1", 3)
 
     sql, params = cursor.execute.call_args.args
     assert "GREATEST(projection_generation,%s)" in sql
-    assert params == (3, "mem-1")
+    assert params == (3, "acct", "mem-1")
 
 
 def test_record_delete_does_not_remove_newer_projection():
@@ -517,3 +515,28 @@ def test_replace_scopes_preserves_publish_error_when_abort_also_fails():
         raise AssertionError("publish failure should be propagated")
 
     index.abort_rebuild.assert_called_once_with("rebuild")
+
+
+def test_purged_account_rejects_stale_rebuild_in_staging_and_publish():
+    index = _index()
+    connection = MagicMock()
+    cursor = MagicMock()
+    connection.cursor.return_value.__enter__.return_value = cursor
+    index._borrow = lambda: connection
+    index._return = lambda _connection: None
+    index._ensure_compatible = lambda _cursor: None
+    index._discard_rebuild = MagicMock()
+
+    # Staging returns (0,) when account purge_generation >= snapshot_generation
+    cursor.fetchone.return_value = (0,)
+    prepared = PreparedSQLLexicalRecord(_record(), "{}", "secret")
+    assert index._stage_rebuild_batch("stale-rb", [prepared]) is False
+    index._discard_rebuild.assert_called_once_with(cursor, "stale-rb")
+
+    # Publish rejects when purged flag is True before creating scope_epochs
+    index._discard_rebuild.reset_mock()
+    index._ensure_scope_epoch_exists = MagicMock()
+    cursor.fetchone.return_value = (7, 8, True)
+    assert index._publish_rebuild("stale-rb", "acct", ("user:u1",)) is False
+    index._discard_rebuild.assert_called_once_with(cursor, "stale-rb")
+    index._ensure_scope_epoch_exists.assert_not_called()

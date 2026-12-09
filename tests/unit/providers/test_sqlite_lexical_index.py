@@ -1,5 +1,9 @@
+import sqlite3
 from concurrent.futures import ThreadPoolExecutor
-from threading import Barrier
+from contextlib import closing
+from threading import Barrier, Event
+
+import pytest
 
 from core.lexical import HybridLexicalIndex, LexicalRecord
 from providers.lexical_index.sqlite_index import SQLiteLexicalIndex
@@ -130,8 +134,55 @@ def test_sqlite_rebuild_keeps_newer_publications_and_retries(tmp_path):
         assert reader.close()
 
 
+@pytest.mark.parametrize("staged_before_cleanup", [0, 1])
+def test_scope_cleanup_settles_concurrent_rebuild(tmp_path, monkeypatch, staged_before_cleanup):
+    from providers.lexical_index import sqlite_index
+
+    monkeypatch.setattr(sqlite_index, "_REBUILD_BATCH_SIZE", 1)
+    path = str(tmp_path / "index.db")
+    writer, cleaner = SQLiteLexicalIndex(path), SQLiteLexicalIndex(path)
+    paused, resume = Event(), Event()
+    samples = []
+
+    def staged_count():
+        with closing(sqlite3.connect(path)) as db:
+            return db.execute(
+                "SELECT count(*) FROM staged_documents WHERE account_id=?", ("academy",)
+            ).fetchone()[0]
+
+    def records():
+        if staged_before_cleanup:
+            yield _record("first", "fixture")
+        paused.set()
+        assert resume.wait(10)
+        yield _record("second", "fixture")
+        samples.append(staged_count())
+
+    try:
+        writer.upsert_many([_record("live", "fixture")])
+        other_rebuild = cleaner.begin_rebuild()
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            running = executor.submit(writer.replace_scopes, rebuild_id=writer.begin_rebuild(),
+                                      account_id="academy", owner_spaces=["user:alice"], records=records())
+            try:
+                assert paused.wait(10)
+                assert staged_count() == staged_before_cleanup
+                assert cleaner.delete_scope(account_id="academy") == 1
+                samples.append(staged_count())
+            finally:
+                resume.set()
+            assert running.result(timeout=10) is False
+        assert max(samples) == 0
+        control = _record("control", "fixture", account="control")
+        assert cleaner.replace_scopes(rebuild_id=other_rebuild, account_id="control",
+                                      owner_spaces=[control.owner_space], records=[control])
+        assert cleaner.matches_scope("control", control.owner_space, [control])
+    finally:
+        writer.close()
+        cleaner.close()
+
+
 def test_migration_verification_rejects_documents_outside_canonical_scopes(tmp_path):
-    import pytest
     from providers.unified_config import OgMemConfig
     from service.migration.engine import inventory
     from service.migration.package import PackageError

@@ -29,8 +29,9 @@ def observe_graph_readiness(runtime):
     ctx, fs, index, relations, projections, outbox, original_worker, nodes, profile = runtime
     source, target, _ = nodes
     prefix = "graph_lex_" + uuid4().hex[:12]
-    lexical = ProjectionStore(connection_string=os.environ["GRAPH_TEST_DSN"], table_name=prefix)
-    scan_pool = SharedConnectionPool(os.environ["GRAPH_TEST_DSN"])
+    dsn = os.environ["GRAPH_TEST_DSN"]
+    scan_pool = SharedConnectionPool(dsn, dialect=os.environ.get("GRAPH_TEST_DIALECT", "postgresql"))
+    lexical = ProjectionStore(connection_string=dsn, table_name=prefix, dialect=scan_pool.sql_dialect)
     scanner = SQLCanonicalNodeScanner(scan_pool)
     coordinator = LexicalBackfill(scanner, lexical)
     scopes = expand_owner_space_aliases([ctx.user_space_name(), ctx.agent_space_name()])
