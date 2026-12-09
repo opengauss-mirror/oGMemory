@@ -316,7 +316,7 @@ def test_bm25_search_preserves_query_error_when_rollback_also_fails():
 
     connection.rollback = fail_rollback
     with pytest.raises(RuntimeError, match="original query error"):
-        index.search("coffee", 5, {"account_id": "acct"})
+        index.search("coffee", 5, {"account_id": "acct", "owner_space": "user:u1"})
 
     assert index._last_error == "RuntimeError"
     assert connection.rollbacks == 1

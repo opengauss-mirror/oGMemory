@@ -10,6 +10,7 @@ from typing import Any
 from core.lexical import LexicalHit, LexicalRecord
 from core.memory_names import AGFS_SEARCH_DIRECTORY_PATTERN
 from core.operation_deadline import check_deadline, remaining_seconds
+from providers.tenant_index import bind_index_scope, index_scope
 from fs.sql_adapter.opengauss_dialect import OpenGaussDialect
 from providers.lexical_index.sql_index import (
     PreparedSQLLexicalRecord,
@@ -157,7 +158,7 @@ class DatabaseNativeLexicalIndex(SQLNativeProjectionStore):
     def _native_projection_health(self) -> dict[str, Any]:
         expected_index = f"idx_{self._table}_native_bm25"
         expected_fragment = "using bm25 (content"
-        conn = self._borrow()
+        conn = self._borrow_unscoped()
         try:
             with conn.cursor() as cur:
                 cur.execute(
@@ -322,7 +323,7 @@ class OpenGaussLexicalIndex(DatabaseNativeLexicalIndex):
             )
 
     def _database_supports_bm25(self) -> bool:
-        conn = self._borrow()
+        conn = self._borrow_unscoped()
         try:
             with conn.cursor() as cur:
                 return supports_native_bm25(cur)
@@ -333,8 +334,11 @@ class OpenGaussLexicalIndex(DatabaseNativeLexicalIndex):
             self._return(conn)
 
     def _create_bm25_index(self) -> None:
+        with self._schema_connection() as conn:
+            self._create_bm25_index_on_connection(conn)
+
+    def _create_bm25_index_on_connection(self, conn) -> None:
         index_name = f"idx_{self._table}_native_bm25"
-        conn = self._borrow()
         try:
             with conn.cursor() as cur:
                 _acquire_schema_lock(cur, self._table)
@@ -348,8 +352,6 @@ class OpenGaussLexicalIndex(DatabaseNativeLexicalIndex):
         except Exception:
             self._rollback_preserving(conn)
             raise
-        finally:
-            self._return(conn)
 
     def search(
         self,
@@ -369,8 +371,10 @@ class OpenGaussLexicalIndex(DatabaseNativeLexicalIndex):
         leaves_only = filters.pop("agfs_leaves_only", False)
 
         started = time.monotonic()
-        conn = self._borrow()
+        index_scope(filters, require_owner=True)
+        conn = self._borrow_unscoped()
         try:
+            bind_index_scope(conn, filters, require_owner=True)
             with conn.cursor() as cur:
                 self._configure_bm25_session(cur, top_k)
                 where_sql, params = self._filter_where(filters)

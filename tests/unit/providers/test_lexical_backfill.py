@@ -211,3 +211,42 @@ def test_persistent_failure_stops_after_bounded_attempts():
     assert lexical.rebuilds == 3
     assert backfill.health()["cooldown_failures"] == 0
     assert backfill.close(timeout=1.0) is True
+
+
+def test_backfill_holds_scanner_account_fence_and_stops_on_inactive_account():
+    from contextlib import contextmanager
+    from fs.sql_adapter.tenant_fence import InactiveAccountError
+
+    events = []
+    scanner = _Scanner()
+
+    @contextmanager
+    def fence(account_id):
+        events.append(("enter", account_id))
+        try:
+            yield
+        finally:
+            events.append(("exit", account_id))
+
+    scanner.account_fence = fence
+    lexical = _Lexical()
+    orig_replace = lexical.replace_scopes
+
+    def tracked_replace(**kwargs):
+        events.append(("replace", kwargs["account_id"]))
+        return orig_replace(**kwargs)
+
+    lexical.replace_scopes = tracked_replace
+    backfill = LexicalBackfill(scanner, lexical)
+    try:
+        assert backfill._run_once(("acct", "user_u1")) is True
+        assert events == [("enter", "acct"), ("replace", "acct"), ("exit", "acct")]
+
+        def inactive_fence(_account_id):
+            raise InactiveAccountError("inactive")
+
+        scanner.account_fence = inactive_fence
+        assert backfill._run_once(("acct", "user_u1")) is True
+        assert backfill.health()["last_errors"] == []
+    finally:
+        backfill.close(timeout=1.0)

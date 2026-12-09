@@ -17,6 +17,8 @@ from providers.lexical_index.native_sql_index import OpenGaussLexicalIndex
 psycopg2 = pytest.importorskip("psycopg2")
 pytestmark = pytest.mark.integration
 
+_OWNER_FILTERS = {"account_id": "acct", "owner_space": "user:u1"}
+
 
 def _record(record_id: str, text: str, *, account_id: str = "acct") -> LexicalRecord:
     return LexicalRecord(
@@ -39,6 +41,7 @@ def _drop_projection(dsn: str, prefix: str) -> None:
         "rebuilds",
         "scope_epochs",
         "scope_tombstones",
+        "purges",
         "metadata",
     )
     with psycopg2.connect(dsn) as conn, conn.cursor() as cur:
@@ -70,9 +73,9 @@ def test_opengauss_native_bm25_path():
         native.upsert_many(
             [_record("m1", "coffee database"), _record("m2", "coffee", account_id="other")]
         )
-        assert [hit.id for hit in native.search("coffee", 5, {"account_id": "acct"})] == ["m1"]
+        assert [hit.id for hit in native.search("coffee", 5, _OWNER_FILTERS)] == ["m1"]
         native.upsert_many([_record("m1", "tea only")])
-        assert native.search("coffee", 5, {"account_id": "acct"}) == []
+        assert native.search("coffee", 5, _OWNER_FILTERS) == []
         rebuild_id = native.begin_rebuild()
         assert native.replace_scopes(
             rebuild_id=rebuild_id,
@@ -80,9 +83,9 @@ def test_opengauss_native_bm25_path():
             owner_spaces=["user:u1"],
             records=[_record("m3", "native coffee retrieval")],
         )
-        assert [hit.id for hit in native.search("coffee", 5, {"account_id": "acct"})] == ["m3"]
-        native.delete(["m3"])
-        assert native.search("coffee", 5, {"account_id": "acct"}) == []
+        assert [hit.id for hit in native.search("coffee", 5, _OWNER_FILTERS)] == ["m3"]
+        native.delete(["m3"], account_id="acct")
+        assert native.search("coffee", 5, _OWNER_FILTERS) == []
         health = native.health()
         assert health["available"] and health["schema_compatible"] and health["index_ready"]
         assert health["query_timeout_ms"] == 5000
@@ -168,9 +171,9 @@ def test_older_inflight_write_cannot_overwrite_published_rebuild():
         assert not rebuild_worker.is_alive()
         assert rebuilt.is_set()
         assert errors == []
-        assert older.search("older", 5, {"account_id": "acct"}) == []
+        assert older.search("older", 5, _OWNER_FILTERS) == []
         assert [
-            hit.id for hit in newer.search("newer", 5, {"account_id": "acct"})
+            hit.id for hit in newer.search("newer", 5, _OWNER_FILTERS)
         ] == ["same-id"]
         assert newer.ready_scopes("acct", ["user:u1"]) == frozenset({"user:u1"})
     finally:
@@ -231,7 +234,7 @@ def test_newer_delete_cannot_be_overwritten_by_older_inflight_upsert():
 
         def delete_newer_generation():
             try:
-                newer.delete(["same-id"])
+                newer.delete(["same-id"], account_id="acct")
                 deleted.set()
             except Exception as exc:
                 errors.append(exc)
@@ -247,7 +250,7 @@ def test_newer_delete_cannot_be_overwritten_by_older_inflight_upsert():
         assert not delete_worker.is_alive()
         assert deleted.is_set()
         assert errors == []
-        assert newer.search("stale", 5, {"account_id": "acct"}) == []
+        assert newer.search("stale", 5, _OWNER_FILTERS) == []
     finally:
         release.set()
         for thread in (worker, delete_worker):

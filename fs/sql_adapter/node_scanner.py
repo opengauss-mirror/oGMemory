@@ -4,11 +4,15 @@ from __future__ import annotations
 
 import json
 from collections.abc import Callable, Iterable, Iterator, Sequence
+from contextlib import contextmanager
+from contextvars import ContextVar
+from typing import Any
 
 from core.enums import EventType
 from core.models import ContextNode
 from fs.sql_adapter.dialect import SQLDialect, resolve_sql_dialect
 from fs.sql_adapter.pool import PoolAdapterMixin
+from fs.sql_adapter.tenant_fence import account_fence_scope
 
 
 def _best_effort_rollback(conn) -> None:
@@ -33,6 +37,39 @@ class SQLCanonicalNodeScanner:
         self._pool = pool
         self._hydrate_nodes = hydrate_nodes
         self._statement_timeout_ms = statement_timeout_ms
+        self._fenced_connection: ContextVar[tuple[str, Any] | None] = ContextVar(
+            f"sql_scanner_fence_{id(self)}", default=None,
+        )
+
+    @contextmanager
+    def account_fence(self, account_id: str) -> Iterator[None]:
+        """Hold a shared main-storage account fence across an entire lexical backfill."""
+        dialect = self._dialect
+        if not dialect.capabilities.supports_rls:
+            yield
+            return
+        conn = self._pool.get_connection(validate=False)
+        discard = False
+        try:
+            PoolAdapterMixin.bind_tenant(conn, account_id, dialect=dialect, wait_for_fence=False)
+            token = self._fenced_connection.set((account_id, conn))
+            try:
+                with account_fence_scope(conn, account_id):
+                    yield
+            finally:
+                self._fenced_connection.reset(token)
+            conn.rollback()
+        except BaseException:
+            try:
+                conn.rollback()
+            except Exception:
+                discard = True
+            raise
+        finally:
+            if discard and hasattr(self._pool, "discard_connection"):
+                self._pool.discard_connection(conn)
+            else:
+                self._pool.return_connection(conn)
 
     @property
     def _dialect(self) -> SQLDialect:
@@ -80,9 +117,12 @@ class SQLCanonicalNodeScanner:
         scopes = list(dict.fromkeys(str(scope) for scope in owner_spaces if scope))
         while scopes:
             scope_sql, scope_params = dialect.in_clause("owner_space", scopes)
-            conn = self._pool.get_connection(validate=False)
+            fenced = self._fenced_connection.get()
+            reused = fenced is not None and fenced[0] == account_id
+            conn = fenced[1] if reused else self._pool.get_connection(validate=False)
             try:
-                PoolAdapterMixin.bind_tenant(conn, account_id, dialect=dialect)
+                if not reused:
+                    PoolAdapterMixin.bind_tenant(conn, account_id, dialect=dialect)
                 with conn.cursor() as cur, self._dialect.statement_timeout(cur, self._statement_timeout_ms):
                     cur.execute(
                         f"""
@@ -96,12 +136,15 @@ class SQLCanonicalNodeScanner:
                         (account_id, *scope_params, last_uri, page_size),
                     )
                     rows = cur.fetchall()
-                conn.rollback()
+                if not reused:
+                    conn.rollback()
             except Exception:
-                _best_effort_rollback(conn)
+                if not reused:
+                    _best_effort_rollback(conn)
                 raise
             finally:
-                self._pool.return_connection(conn)
+                if not reused:
+                    self._pool.return_connection(conn)
             if not rows:
                 return
             nodes = []

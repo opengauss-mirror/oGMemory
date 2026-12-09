@@ -17,6 +17,7 @@ from index.index_record_builder import (
     build_index_records,
     set_shared_projection,
 )
+from providers.tenant_index import lexical_rebuild_scope
 from service.migration.maintenance import ResourceClosePending
 from service.migration.package import PackageError
 from service.migration.records import archive_uri, identity, node_object
@@ -252,8 +253,7 @@ class Rebuilder:
                 progress(phase="reindexing", index_records=count)
         if self.lexical is not None:
             for account, owner in self._lexical_scopes(inv):
-                rebuild_id = self.lexical.begin_rebuild()
-                try:
+                with lexical_rebuild_scope(self.lexical, account, owner) as rebuild_id:
                     success = self.lexical.replace_scopes(
                         rebuild_id=rebuild_id,
                         account_id=account,
@@ -262,8 +262,6 @@ class Rebuilder:
                     )
                     if not success:
                         raise PackageError("lexical rebuild was not published")
-                finally:
-                    self.lexical.abort_rebuild(rebuild_id)
         if self.vector is not None and self.cfg.graph_backend == "sql":
             self._graph(inv)
         return count
