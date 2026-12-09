@@ -25,6 +25,13 @@ class MockJson:
 
 
 @pytest.fixture(autouse=True)
+def tenant_context():
+    from core.tenant_scope import DBTenantScope, tenant_scope
+    with tenant_scope(DBTenantScope("test", "tenant_admin")):
+        yield
+
+
+@pytest.fixture(autouse=True)
 def mock_json_adapter():
     with patch("providers.vector_index.opengauss_index.Json", MockJson):
         yield
@@ -36,10 +43,18 @@ class MockCursor:
     def __init__(self):
         self.executed_sql: list[str] = []
         self.executed_params: list[tuple] = []
+        self.scope_settings = {}
+        self.scope_statements = []
         self.results: list[tuple | dict] = []  # Can be tuples or dicts (for RealDictCursor)
         self.rowcount = 0
 
     def execute(self, sql: str, params: tuple = None):
+        if sql.startswith("SET LOCAL app."):
+            self.scope_settings[sql.split()[2]] = params[0]
+            return
+        if sql.startswith("SELECT pg_advisory_xact_lock_shared") or sql.startswith("DO $$ DECLARE permitted"):
+            self.scope_statements.append(sql)
+            return
         self.executed_sql.append(sql)
         if params:
             self.executed_params.append(params)
@@ -153,7 +168,7 @@ class TestUpsert:
             uri="ctx://test/users/u1/memories/profile",
             level=0,
             text="Test abstract",
-            filters={"account_id": "test", "owner_space": "users/u1"},
+            filters={"account_id": "test", "owner_space": "user:u1"},
             metadata={"_embedding": [0.1] * 1536, "abstract": "Test abstract", "when": "2023-05-07"},
         )
 
@@ -198,7 +213,7 @@ class TestUpsert:
                 uri="ctx://test/users/u1/memories/profile",
                 level=i,
                 text=f"Text {i}",
-                filters={"account_id": "test", "owner_space": "users/u1"},
+                filters={"account_id": "test", "owner_space": "user:u1"},
                 metadata={"_embedding": [0.1] * 1536},
             )
             for i in range(3)
@@ -252,7 +267,7 @@ class TestUpsert:
             uri="ctx://test/users/u1/memories/profile",
             level=0,
             text="Test abstract",
-            filters={"account_id": "test", "owner_space": "users/u1"},
+            filters={"account_id": "test", "owner_space": "user:u1"},
             metadata={},  # Missing _embedding
         )
 
@@ -352,7 +367,7 @@ class TestSearch:
                 "level": 0,
                 "text": "Test abstract",
                 "metadata": {"context_type": "MEMORY", "category": "profile"},
-                "filters": {"owner_space": "users/u1", "account_id": "test"},
+                "filters": {"owner_space": "user:u1", "account_id": "test"},
                 "parent_uri": None,
                 "has_overview": True,
                 "has_content": True,
@@ -365,7 +380,7 @@ class TestSearch:
                 "level": 0,
                 "text": "Pref abstract",
                 "metadata": {"context_type": "MEMORY", "category": "preference"},
-                "filters": {"owner_space": "users/u1", "account_id": "test"},
+                "filters": {"owner_space": "user:u1", "account_id": "test"},
                 "parent_uri": None,
                 "has_overview": False,
                 "has_content": True,
@@ -389,7 +404,7 @@ class TestSearch:
             context_type="MEMORY",
             categories=["profile"],
             account_id="test",
-            owner_space="users/u1",
+            owner_space="user:u1",
             top_k=10,
         )
 
@@ -488,14 +503,14 @@ class TestSearch:
             context_type="MEMORY",
             categories=[],
             account_id="test",
-            owner_space="users/alice",
+            owner_space="user:alice",
             top_k=10,
         )
 
         index.search(query)
 
         sql = mock_cursor.executed_sql[0]
-        assert "COALESCE(owner_space, filters->>'owner_space') = %(f_owner_space)s" in sql
+        assert "owner_space = %(f_owner_space)s" in sql
 
 
 class TestCount:
@@ -824,8 +839,8 @@ class TestAutoInit:
         OpenGaussVectorIndex("postgres://test")
 
         sql_commands = " ".join(mock_cursor.executed_sql)
-        assert "filters->>'account_id'" in sql_commands
-        assert "filters->>'owner_space'" in sql_commands
+        assert "account_id = %(account_id)s" in sql_commands
+        assert "owner_space = %(owner_space)s" in sql_commands
 
     @patch('providers.vector_index.opengauss_index.psycopg2')
     def test_auto_init_custom_table_name(self, mock_psycopg2):

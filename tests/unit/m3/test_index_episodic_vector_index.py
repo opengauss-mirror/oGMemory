@@ -62,6 +62,7 @@ def test_upsert_builds_correct_index_record_shape():
     # _build_where clause reads these directly.
     assert ir.filters == {
         "account_id": "m3bench",
+        "owner_space": "user:m3bench-user",
         "video_id": "vid_a",
         "extractor_type": "episodic_memory_generator",
     }

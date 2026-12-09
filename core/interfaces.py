@@ -257,7 +257,7 @@ class VectorIndex(Protocol):
         """
         ...
 
-    def delete(self, ids: list[str]) -> None:
+    def delete(self, ids: list[str], *, account_id: str = "") -> None:
         """Remove records from the index.
 
         No-op for non-existent ids.
@@ -317,7 +317,9 @@ class VectorIndex(Protocol):
         """
         raise ValueError("vector backend does not support persistent migration")
 
-    def get_record(self, record_id: str, *, include_embedding: bool = True) -> "IndexRecord | None":
+    def get_record(
+        self, record_id: str, *, account_id: str = "", include_embedding: bool = True,
+    ) -> "IndexRecord | None":
         """Fetch one :class:`IndexRecord` by id (round-trip).
 
         Preserve the full text and the agreed filters (account_id, owner_space,

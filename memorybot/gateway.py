@@ -866,7 +866,7 @@ class MemoryGateway:
                 if self.fs.archived_node_version(receipt["uri"], ctx) != receipt["node_version"]:
                     raise BotError("MEMORY_CHANGED", "归档目标已变化", 409)
                 if any(
-                    self.index.get_record(record_id) is not None
+                    self.index.get_record(record_id, account_id=ctx.account_id) is not None
                     for record_id in receipt["ids_to_delete"]
                 ):
                     return False
@@ -878,7 +878,7 @@ class MemoryGateway:
             ):
                 raise BotError("MEMORY_CHANGED", "记忆目标已变化", 409)
             for expected in build_index_records(node):
-                actual = self.index.get_record(expected.id)
+                actual = self.index.get_record(expected.id, account_id=ctx.account_id)
                 if (
                     actual is None
                     or actual.text != expected.text
@@ -889,7 +889,7 @@ class MemoryGateway:
                 ):
                     return False
             if any(
-                self.index.get_record(record_id) is not None
+                self.index.get_record(record_id, account_id=ctx.account_id) is not None
                 for record_id in receipt.get("retired_ids", [])
             ):
                 return False

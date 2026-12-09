@@ -140,7 +140,8 @@ class AGFSMemoryGateway(MemoryGateway):
                     replacement = self.fs.read_node(receipt["uri"], owner_ctx)
                 except NodeNotFoundError:
                     if any(
-                        self.index.get_record(record_id) for record_id in receipt["ids_to_delete"]
+                        self.index.get_record(record_id, account_id=owner_ctx.account_id) is not None
+                        for record_id in receipt["ids_to_delete"]
                     ):
                         return False
                     continue

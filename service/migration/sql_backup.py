@@ -225,6 +225,7 @@ class SQLBackup:
         # COPY must use the stored account, including during rollback. Preserve
         # CSV values exactly; a quoted empty string differs from SQL NULL.
         account_index = names.index('account_id')
+        cur.execute("SELECT set_config('app.scope_mode','system_worker',true)")
         csv.field_size_limit(2**31 - 1)
         encoding = extensions.encodings[self.conn.encoding]
         with path.open('r', encoding=encoding, newline='') as source:

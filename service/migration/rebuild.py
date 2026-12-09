@@ -229,7 +229,8 @@ class Rebuilder:
             return
         self.probe()
         model = getattr(self.embedder, "model", None)
-        for record in self.vector.iter_records():
+        iterate = getattr(self.vector, "iter_recovery_records", self.vector.iter_records)
+        for record in iterate():
             meta = record.metadata
             if (not isinstance(model, str) or not model
                     or meta.get("embedding_dimension") != self.provider.embedding_dimension
@@ -380,7 +381,8 @@ def verify_vector_inventory(vector, inv, *, include_embedding=True):
     expected = 0
     for node in inv.records('nodes'):
         expected += verify_node_projection(vector, node, include_embedding=include_embedding)
-    if vector.count() != expected:
+    count = getattr(vector, "migration_record_count", vector.count)
+    if count() != expected:
         raise VectorProjectionMismatch('index record count differs from canonical data; '
                                        'wait for indexing or repair the target index before importing')
 
@@ -388,8 +390,9 @@ def verify_vector_inventory(vector, inv, *, include_embedding=True):
 def verify_node_projection(vector, node, *, include_embedding=True):
     records = records_for_node(node)
     for record in records:
-        actual = (vector.get_record(record.id) if include_embedding else
-                  vector.get_record(record.id, include_embedding=False))
+        actual = vector.get_record(
+            record.id, account_id=record.filters["account_id"], include_embedding=include_embedding,
+        )
         if (actual is None or actual.uri != record.uri or actual.level != record.level or actual.text != record.text
                 or ('canonical_revision' in record.metadata and
                     str(actual.metadata.get('canonical_revision')) != str(record.metadata['canonical_revision']))

@@ -54,6 +54,8 @@ class MockCursor:
         self.rowcount = 0
 
     def execute(self, sql: str, params: dict = None):
+        if sql.startswith("SET LOCAL app.") or sql.startswith("SELECT pg_advisory_xact_lock_shared") or sql.startswith("DO $$ DECLARE permitted"):
+            return
         self.executed_sql.append(sql)
         if params:
             self.executed_params.append(params)
@@ -101,7 +103,7 @@ class TestOpenGaussDeleteOperations:
         delete_sqls = [sql for sql in mock_cursor.executed_sql if "DELETE FROM" in sql]
         assert len(delete_sqls) == 1
         assert "DELETE FROM vector_index" in delete_sqls[0]
-        assert "filters->>'account_id' = %(account_id)s" in delete_sqls[0]
+        assert "account_id = %(account_id)s" in delete_sqls[0]
         assert mock_cursor.executed_params[0]["account_id"] == "acme"
         assert mock_conn.committed
 
@@ -141,8 +143,8 @@ class TestOpenGaussDeleteOperations:
         delete_sqls = [sql for sql in mock_cursor.executed_sql if "DELETE FROM" in sql]
         assert len(delete_sqls) == 1
         assert "DELETE FROM vector_index" in delete_sqls[0]
-        assert "filters->>'account_id' = %(account_id)s" in delete_sqls[0]
-        assert "filters->>'owner_space' = %(owner_space)s" in delete_sqls[0]
+        assert "account_id = %(account_id)s" in delete_sqls[0]
+        assert "owner_space = %(owner_space)s" in delete_sqls[0]
         assert mock_cursor.executed_params[0]["account_id"] == "acme"
         assert mock_cursor.executed_params[0]["owner_space"] == "user:alice"
         assert mock_conn.committed
@@ -166,8 +168,8 @@ class TestOpenGaussDeleteOperations:
         # Verify both conditions are in WHERE clause
         assert "WHERE" in sql
         assert "AND" in sql
-        assert sql.index("filters->>'account_id'") < sql.index("AND")
-        assert sql.index("AND") < sql.index("filters->>'owner_space'")
+        assert sql.index("account_id") < sql.index("AND")
+        assert sql.index("AND") < sql.index("owner_space")
 
 
 class TestOpenGaussSearchByVector:
@@ -201,7 +203,7 @@ class TestOpenGaussSearchByVector:
         index = OpenGaussVectorIndex("postgres://test")
         results = index.search_by_vector(
             query_vector=[0.1] * 1536,
-            filters={"account_id": "acme"},
+            filters={"account_id": "acme", "owner_space": "user:u1"},
             top_k=10
         )
 
@@ -230,7 +232,7 @@ class TestOpenGaussSearchByVector:
         index.search_children(
             parent_uri="ctx://acme/users/u1/memories/preferences/",
             query_vector=[0.1] * 1536,
-            filters={"account_id": "acme"},
+            filters={"account_id": "acme", "owner_space": "user:u1"},
             top_k=10
         )
 

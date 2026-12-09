@@ -32,7 +32,7 @@ class MockVectorIndex:
         for record in records:
             self.records[record.id] = record
 
-    def delete(self, ids: list[str]) -> None:
+    def delete(self, ids: list[str], *, account_id: str = "") -> None:
         for id_ in ids:
             if id_ in self.records:
                 del self.records[id_]
@@ -694,7 +694,7 @@ class TestOutboxWorkerRunOnce:
         outbox_store = Mock()
 
         # Create events for two accounts
-        def make_side_effect(account_id):
+        def make_side_effect(account_id, *, exclude_event_types=None):
             records = [
                 IndexRecord(
                     id=f"rec_{account_id}",

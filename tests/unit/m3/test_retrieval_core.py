@@ -54,7 +54,7 @@ class Embedder:
 
 
 def ctx():
-    return RequestContext(account_id="m3bench", user_id="u", agent_id="a", session_id="s", trace_id="t")
+    return RequestContext(account_id="m3bench", user_id="m3bench-user", agent_id="a", session_id="s", trace_id="t")
 
 
 def hit(node_id, score, *, transcript=None):
@@ -133,7 +133,7 @@ def test_direct_wider_candidates_can_rescue_keyword_hit_without_neighbors():
     assert [h.source_extracted_node_id for h in evidence] == ["b"]
     assert spy.call_args.kwargs["top_k"] == 4
     assert spy.call_args.kwargs["filters"] == {
-        "account_id": "m3bench", "video_id": "v", "before_clip": 2, "before_sec": 15,
+        "account_id": "m3bench", "owner_space": "user:m3bench-user", "video_id": "v", "before_clip": 2, "before_sec": 15,
         "extractor_type": "episodic_memory_generator",
     }
 

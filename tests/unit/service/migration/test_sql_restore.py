@@ -169,7 +169,7 @@ def test_agfs_sql_vector_checks_only_projected_strings(tmp_path, payload):
         def __init__(self, cfg):
             super().__init__(cfg)
             self.vector = OpenGaussVectorIndex.__new__(OpenGaussVectorIndex)
-            self.vector.count = lambda: 0
+            self.vector.migration_record_count = lambda: 0
             self.vector.check_migration_target = lambda **kw: None
             self.embedder = SimpleNamespace(model=value if payload == 'model' else 'mock')
             self.provider = SimpleNamespace(embedding_dimension=8)

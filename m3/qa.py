@@ -437,7 +437,7 @@ def _build_qa_vector_index(args: argparse.Namespace):
     backend = getattr(args, "vector_index_backend", None)
     if backend:
         runtime = replace(runtime, vector_index_backend=backend)
-    return build_m3_vector_index(runtime)
+    return build_m3_vector_index(runtime, initialize_schema=False)
 
 
 def run_react_qa(args: argparse.Namespace, graph=None, embedder=None, llm=None) -> int:

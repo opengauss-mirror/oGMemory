@@ -25,10 +25,8 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
-import pytest
-
 from core.models import IndexRecord, RequestContext
-from m3.config import M3BENCH_ACCOUNT_ID
+from m3.config import M3BENCH_ACCOUNT_ID, M3BENCH_USER_ID
 from providers.graph_store import MemoryGraphStore
 from providers.vector_index import InMemoryVectorIndex
 from service.graph_service import GraphService
@@ -36,7 +34,7 @@ from service.graph_service import GraphService
 
 def _make_ctx(account_id: str = M3BENCH_ACCOUNT_ID) -> RequestContext:
     return RequestContext(
-        account_id=account_id, user_id="u", agent_id="a",
+        account_id=account_id, user_id=M3BENCH_USER_ID, agent_id="a",
         session_id="m3bench-index-test", trace_id="t-test",
     )
 
@@ -189,7 +187,7 @@ def test_run_skips_records_missing_extracted_node_id(tmp_path: Path):
     # The audit JSONL still lists both records (it's a debug artefact,
     # not a retrieval source). The invalid one survives because we
     # surface all text we processed.
-    records = [json.loads(l) for l in index_path.read_text().splitlines() if l]
+    records = [json.loads(line) for line in index_path.read_text().splitlines() if line]
     assert len(records) == 2
 
 
@@ -210,7 +208,7 @@ def test_run_without_injected_vector_index_returns_zero(tmp_path: Path):
     rc = run(parse_args(args_list))
     assert rc == 0
     assert index_path.exists()
-    records = [json.loads(l) for l in index_path.read_text().splitlines() if l]
+    records = [json.loads(line) for line in index_path.read_text().splitlines() if line]
     assert len(records) == 2
 
 
@@ -230,7 +228,7 @@ def test_audit_jsonl_omits_embedding_field(tmp_path: Path):
     run(parse_args(_make_args(episodic_path, index_path)),
         graph=graph, vector_index=vector_index)
 
-    records = [json.loads(l) for l in index_path.read_text().splitlines() if l]
+    records = [json.loads(line) for line in index_path.read_text().splitlines() if line]
     assert len(records) == 2
     for rec in records:
         assert "embedding" not in rec, (

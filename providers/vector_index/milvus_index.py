@@ -312,7 +312,7 @@ class MilvusVectorIndex(VectorIndex):
             ):
                 raise ValueError("Milvus metadata exceeds 65536 UTF-8 bytes")
             json.dumps(row, allow_nan=False)
-            rows[record.id] = row
+            rows[self._version_key(row)] = row
         return list(rows.values())
 
     def _epoch(self):
@@ -327,10 +327,9 @@ class MilvusVectorIndex(VectorIndex):
             return
         epoch = self._epoch()
         for row in rows:
-            logical_id = row["id"]
-            digest = hashlib.sha256(logical_id.encode()).hexdigest()
+            account_id, logical_id = row["account_id"], row["id"]
             row["logical_id"] = logical_id
-            row["id"] = f"ogv_{epoch:020d}_{int(deleted)}_{digest}"
+            row["id"] = self._version_id(account_id, logical_id, f"{epoch:020d}", deleted)
         for start in range(0, len(rows), _BATCH_SIZE):
             self._rpc(
                 "upsert",
@@ -345,7 +344,10 @@ class MilvusVectorIndex(VectorIndex):
         for start in range(0, len(writes), _URI_BATCH_SIZE):
             batch = writes[start : start + _URI_BATCH_SIZE]
             expr = self._version_filter([row["logical_id"] for row in batch])
-            accounts = {row["account_id"] for row in batch if row["account_id"]}
+            accounts = {row["account_id"] for row in batch}
+            if "" not in accounts:
+                expr = self._account_versions(expr, accounts)
+            accounts.discard("")
             if accounts:
                 expr = f"({expr}) or ({self._marker_filter(accounts)})"
             cutoffs = {}
@@ -355,13 +357,13 @@ class MilvusVectorIndex(VectorIndex):
                 if row["level"] == -2:
                     self._add_marker(cutoffs, row)
                     continue
-                key = row.get("logical_id") or row["id"]
-                rank = row["id"] if row.get("logical_id") else ""
-                current = rank, row["id"]
-                if key in latest:
-                    loser, current = sorted((latest[key], current))
-                    obsolete.append(loser[1])
-                latest[key] = current
+                loser = self._remember_version(latest, row)
+                if loser is not None:
+                    obsolete.append(loser["id"])
+            obsolete.extend(
+                row["id"] for key, (rank, row) in latest.items()
+                if key[0] is not None and not self._after_global_delete(latest, key, rank)
+            )
             retired = [row for row in batch if self._is_live(row) and not self._current_in_scope(row, cutoffs)]
             for offset in range(0, len(retired), _BATCH_SIZE):
                 self._retire_payloads(retired[offset : offset + _BATCH_SIZE])
@@ -376,6 +378,37 @@ class MilvusVectorIndex(VectorIndex):
     def _version_filter(keys):
         literals = json.dumps(keys, ensure_ascii=False)
         return f"logical_id in {literals} or (logical_id is null and id in {literals})"
+
+    def _account_versions(self, expression, accounts):
+        scope = self._build_filter({"account_id": sorted(set(accounts))})
+        return f'(({scope}) or (account_id == "" and level == -1)) and ({expression})'
+
+    @staticmethod
+    def _version_id(account_id, logical_id, epoch, deleted):
+        identity = json.dumps([account_id, logical_id], ensure_ascii=False)
+        digest = hashlib.sha256(identity.encode()).hexdigest()
+        return f"ogv_{epoch}_{int(deleted)}_{digest}"
+
+    @staticmethod
+    def _version_key(row):
+        account = row["account_id"]
+        if not account and row.get("level") == -1:
+            account = None
+        return account, row.get("logical_id") or row["id"]
+
+    def _remember_version(self, versions, row):
+        key = self._version_key(row)
+        rank = row["id"] if row.get("logical_id") else ""
+        previous = versions.get(key)
+        if previous is not None and rank <= previous[0]:
+            return row
+        versions[key] = rank, row
+        return previous[1] if previous is not None else None
+
+    @staticmethod
+    def _after_global_delete(versions, key, rank):
+        marker = versions.get((None, key[1]))
+        return marker is None or rank > marker[0]
 
     @staticmethod
     def _is_live(row):
@@ -400,20 +433,20 @@ class MilvusVectorIndex(VectorIndex):
         bound = max(cutoffs.get((account, ""), ""), cutoffs.get((account, row["owner_space"]), ""))
         return not bound or (row.get("logical_id") and row["id"].split("_", 2)[1] > bound)
 
-    def _heads(self, ids):
+    def _heads(self, ids, *, account_id=""):
         heads = {}
         keys = list(dict.fromkeys(ids))
         for start in range(0, len(keys), _URI_BATCH_SIZE):
             expression = self._version_filter(keys[start : start + _URI_BATCH_SIZE])
+            if account_id:
+                expression = self._account_versions(expression, (account_id,))
             for row in self._key_rows(
                 expression, ["logical_id", "account_id", "owner_space", "level"]
             ):
-                key = row.get("logical_id") or row["id"]
-                rank = row["id"] if row.get("logical_id") else ""
-                if key not in heads or rank > heads[key][0]:
-                    heads[key] = (rank, row)
+                self._remember_version(heads, row)
         live = {
-            key: row for key, (_, row) in heads.items() if row["level"] != -2 and self._is_live(row)
+            key: row for key, (rank, row) in heads.items()
+            if row["level"] != -2 and self._is_live(row) and self._after_global_delete(heads, key, rank)
         }
         cutoffs = {}
         if live:
@@ -432,8 +465,9 @@ class MilvusVectorIndex(VectorIndex):
             "embedding": [1.0] + [0.0] * (self._dimension - 1),
         }
 
-    def delete(self, ids: list[str]) -> None:
-        self._publish([self._marker(key, -1) for key in dict.fromkeys(ids)], deleted=True)
+    def delete(self, ids: list[str], *, account_id: str = "") -> None:
+        markers = [dict(self._marker(key, -1), account_id=account_id) for key in dict.fromkeys(ids)]
+        self._publish(markers, deleted=True)
 
     def search_by_vector(
         self, query_vector: list[float], filters: dict[str, Any], top_k: int
@@ -460,8 +494,8 @@ class MilvusVectorIndex(VectorIndex):
                 consistency_level="Strong",
             )
             matches = result[0]
-            keys = [m["entity"].get("logical_id") or m["id"] for m in matches]
-            heads = self._heads(keys)
+            keys = [(m["entity"]["account_id"], m["entity"].get("logical_id") or m["id"]) for m in matches]
+            heads = self._heads([key for _, key in keys])
             current = [m for key, m in zip(keys, matches) if heads.get(key) == m["id"]]
             if len(current) == len(matches) or len(matches) < top_k:
                 break
@@ -582,14 +616,15 @@ class MilvusVectorIndex(VectorIndex):
         # Include the complete history of canonical URI/level IDs in the same
         # bounded query. Sibling records with custom IDs resolve independently.
         expected_ids = {IndexRecord.generate_id(uri, scope["level"]) for uri in uris}
-        expression = (
-            f"({self._build_filter(scope)}) or ({self._version_filter(sorted(expected_ids))})"
-        )
         account = scope.get("account_id", [])
-        markers = self._marker_filter(account if isinstance(account, list) else [account])
+        accounts = account if isinstance(account, list) else [account]
+        history = self._version_filter(sorted(expected_ids))
+        if accounts:
+            history = self._account_versions(history, accounts)
+        markers = self._marker_filter(accounts)
         newest, cutoffs = {}, {}
         rows = self._pages(
-            f"({expression}) or ({markers})",
+            f"({self._build_filter(scope)}) or ({history}) or ({markers})",
             ["logical_id", "account_id", "owner_space", *scope, *fields],
             page_size,
         )
@@ -599,17 +634,16 @@ class MilvusVectorIndex(VectorIndex):
                 if row["level"] == -2:
                     self._add_marker(cutoffs, row)
                     continue
-                key = row.get("logical_id") or row["id"]
+                _, key = self._version_key(row)
                 if key not in expected_ids:
                     siblings.append(row)
                     continue
-                rank = row["id"] if row.get("logical_id") else ""
-                if key not in newest or rank > newest[key][0]:
-                    newest[key] = rank, row
+                self._remember_version(newest, row)
             yield from self._visible_batch(siblings)
-        for _, row in newest.values():
+        for key, (rank, row) in newest.items():
             if (
                 self._is_live(row)
+                and self._after_global_delete(newest, key, rank)
                 and self._current_in_scope(row, cutoffs)
                 and all(
                     row.get(field) in value if isinstance(value, list) else row.get(field) == value
@@ -619,13 +653,13 @@ class MilvusVectorIndex(VectorIndex):
                 yield row
 
     def _visible_rows(self, filters, fields, page_size=_QUERY_PAGE_SIZE):
-        rows = self._query_rows(filters, ["logical_id", *fields], page_size=page_size)
+        rows = self._query_rows(filters, ["logical_id", "account_id", *fields], page_size=page_size)
         while batch := list(islice(rows, page_size)):
             yield from self._visible_batch(batch)
 
     def _visible_batch(self, batch):
-        keys = [row.get("logical_id") or row["id"] for row in batch]
-        heads = self._heads(keys)
+        keys = [self._version_key(row) for row in batch]
+        heads = self._heads([key for _, key in keys])
         for key, row in zip(keys, batch):
             if heads.get(key) == row["id"]:
                 yield row
@@ -654,13 +688,16 @@ class MilvusVectorIndex(VectorIndex):
         if empty and self.count():
             raise ValueError("target vector index is not empty")
 
-    def get_record(self, record_id: str, *, include_embedding: bool = True) -> IndexRecord | None:
+    def get_record(
+        self, record_id: str, *, account_id: str = "", include_embedding: bool = True,
+    ) -> IndexRecord | None:
         if not record_id:
             return None
         deadline = time.monotonic() + self._timeout
         fields = ["*"] if include_embedding else ["level", "metadata", *_TEXT_FIELDS, *_SCOPE_FIELDS]
         while True:
-            physical = self._heads([record_id]).get(record_id)
+            heads = self._heads([record_id], account_id=account_id)
+            physical = max(heads.values(), key=lambda key: key if key != record_id else "", default=None)
             if physical is None:
                 return None
             rows = self._rpc(
@@ -715,7 +752,7 @@ class MilvusVectorIndex(VectorIndex):
                   output_fields=["id"], limit=1, consistency_level="Strong")
 
     def count(self, filters: dict[str, Any] | None = None) -> int:
-        rows = self._key_rows(self._build_filter(filters or {}), ["logical_id"])
+        rows = self._key_rows(self._build_filter(filters or {}), ["logical_id", "account_id"])
         total = 0
         while batch := list(islice(rows, _KEY_PAGE_SIZE)):
             total += sum(1 for _ in self._visible_batch(batch))
@@ -733,17 +770,17 @@ class MilvusVectorIndex(VectorIndex):
         retiring = f'({scope}) and level >= 0 and (logical_id is null or id < "{prefix}")'
         rows = self._key_rows(retiring, ["logical_id"])
         while batch := list(islice(rows, _BATCH_SIZE)):
-            self._retire_payloads(batch)
+            self._retire_payloads([dict(row, account_id=filters["account_id"]) for row in batch])
         return count
 
     def _retire_payloads(self, batch):
         tombstones = []
         for row in batch:
-            key = row.get("logical_id") or row["id"]
+            account_id, key = self._version_key(row)
             version = row["id"].split("_", 2)[1] if row.get("logical_id") else "0" * 20
-            digest = hashlib.sha256(key.encode()).hexdigest()
-            tombstone = self._marker(f"ogv_{version}_1_{digest}", -1)
+            tombstone = self._marker(self._version_id(account_id, key, version, True), -1)
             tombstone["logical_id"] = key
+            tombstone["account_id"] = account_id
             tombstones.append(tombstone)
         self._rpc("upsert", collection_name=self._collection_name, data=tombstones)
         self._rpc("delete", collection_name=self._collection_name, ids=[row["id"] for row in batch])

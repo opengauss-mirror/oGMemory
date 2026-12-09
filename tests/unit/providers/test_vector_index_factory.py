@@ -42,6 +42,8 @@ def test_factory_builds_opengauss_provider(monkeypatch):
         "table_name": "vectors",
         "pool_size": 9,
         "dialect": None,
+        "schema_connection_string": None,
+        "enforce_db_isolation": False,
     }
 
 

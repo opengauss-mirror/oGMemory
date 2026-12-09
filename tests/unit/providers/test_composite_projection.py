@@ -16,7 +16,7 @@ class _Vector:
             raise RuntimeError("vector failed")
         self.upserts.append(records)
 
-    def delete(self, ids):
+    def delete(self, ids, *, account_id=""):
         self.deletes.append(ids)
 
     def delete_account_data(self, account_id):
@@ -43,7 +43,7 @@ class _Lexical:
             raise RuntimeError("lexical failed")
         self.upserts.append(records)
 
-    def delete(self, ids):
+    def delete(self, ids, *, account_id=""):
         if self.delete_fail:
             raise RuntimeError("lexical delete failed")
         self.deletes.append(ids)
@@ -127,7 +127,7 @@ def test_delete_updates_both_projections():
     vector, lexical = _Vector(), _Lexical()
     writer = CompositeProjectionWriter(vector, lexical)
 
-    writer.delete(["id-1"])
+    writer.delete(["id-1"], account_id="acct")
 
     assert vector.deletes == [["id-1"]]
     assert lexical.deletes == [["id-1"]]
@@ -175,7 +175,7 @@ def test_takeover_keeps_successor_lexical_projection():
         def upsert_many(self, records):
             self.text = records[0].text
 
-        def delete(self, ids):
+        def delete(self, ids, *, account_id=""):
             self.text = None
 
     lexical = Lexical()

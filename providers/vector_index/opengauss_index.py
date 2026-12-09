@@ -10,10 +10,15 @@ from typing import Any
 
 from core.clip_lookup import validate_clip_lookup
 from core.errors import before_persistent_write
-from core.interfaces import VECTOR_MIGRATION_READ_METHODS, VECTOR_MIGRATION_RUNTIME_WRITES, VectorIndex
+from core.interfaces import (
+    VECTOR_MIGRATION_READ_METHODS,
+    VECTOR_MIGRATION_RUNTIME_WRITES,
+    VectorIndex,
+)
 from core.models import SHARED_VECTOR_FILTER_FIELDS, IndexRecord, SeedHit, TypedQuery
 from core.projection_ownership import current_projection_owner
 from core.temporal import contains_time, seconds
+from core.tenant_scope import current_tenant_scope
 from core.transcript_lexical import SEARCH_FIELD, indexed_metadata, validate_transcript_request
 from fs.sql_adapter.dialect import normalize_sql_dialect
 from fs.sql_adapter.pool import (
@@ -23,6 +28,7 @@ from fs.sql_adapter.pool import (
     sql_transaction_outcome,
     sql_write_settled,
 )
+from providers.tenant_index import active_account, bind_index_scope, index_scope
 
 try:
     import psycopg2
@@ -136,7 +142,8 @@ class OpenGaussVectorIndex(PoolAdapterMixin, VectorIndex):
 
     migration_read_methods = VECTOR_MIGRATION_READ_METHODS | {
         'get_records', 'get_records_at_time',
-        'get_records_by_clips', 'iter_records', 'search', 'search_by_transcript',
+        'get_records_by_clips', 'iter_records', 'iter_recovery_records', 'migration_record_count',
+        'search', 'search_by_transcript',
         'validate_records'
     }
 
@@ -148,6 +155,11 @@ class OpenGaussVectorIndex(PoolAdapterMixin, VectorIndex):
         pool_size: int = 5,
         pool=None,
         dialect=None,
+        schema_connection_string=None,
+        enforce_db_isolation=False,
+        schema_grant_roles=(),
+        *,
+        initialize_schema: bool = True,
     ):
         """Initialize OpenGauss index.
 
@@ -158,6 +170,7 @@ class OpenGaussVectorIndex(PoolAdapterMixin, VectorIndex):
             pool_size: Connection pool size (when pool is not provided)
             pool: Optional shared connection pool with matching SQL dialect
             dialect: Explicit dialect or auto detection; omitted inherits the pool or openGauss
+            initialize_schema: Prepare the table, indexes and policies on startup.
 
         Raises:
             ImportError: If psycopg2 is not installed
@@ -196,9 +209,19 @@ class OpenGaussVectorIndex(PoolAdapterMixin, VectorIndex):
                 )
             if pool is not None and pool.sql_dialect.name != dialect.name:
                 raise ValueError("vector index dialect must match shared pool dialect")
+            self._owns_shared_pool = pool is None and bool(schema_connection_string or enforce_db_isolation)
+            if self._owns_shared_pool:
+                from fs.sql_adapter.pool import SharedConnectionPool
+                pool = SharedConnectionPool(
+                    connection_string, pool_size=pool_size, dialect=dialect,
+                    schema_connection_string=schema_connection_string,
+                    enforce_db_isolation=enforce_db_isolation,
+                    schema_grant_roles=schema_grant_roles,
+                )
             self._init_pool(pool, connection_string, pool_size, dialect=dialect)
 
-        self._ensure_table()
+        if initialize_schema:
+            self._ensure_table()
 
     def _ensure_table(self) -> None:
         """Create the vector_index table and indexes if they don't exist.
@@ -266,8 +289,8 @@ class OpenGaussVectorIndex(PoolAdapterMixin, VectorIndex):
                         embedding     vector({dim}) NOT NULL,
                         filters       JSONB NOT NULL,
                         metadata      JSONB NOT NULL DEFAULT '{{}}',
-                        account_id    VARCHAR(128),
-                        owner_space   VARCHAR(128),
+                        account_id    VARCHAR(128) NOT NULL,
+                        owner_space   VARCHAR(128) NOT NULL,
                         node_uri      VARCHAR(512),
                         record_kind   VARCHAR(32) DEFAULT 'node_content',
                         node_status   VARCHAR(16) DEFAULT 'active',
@@ -282,7 +305,7 @@ class OpenGaussVectorIndex(PoolAdapterMixin, VectorIndex):
 
                 # Upgrade path: add columns to pre-existing tables
                 for col, col_type in [
-                    ("account_id",  "VARCHAR(128)"),
+                    ("account_id", "VARCHAR(128)"),
                     ("owner_space", "VARCHAR(128)"),
                     ("node_uri",    "VARCHAR(512)"),
                     ("node_id",     "UUID"),
@@ -299,12 +322,12 @@ class OpenGaussVectorIndex(PoolAdapterMixin, VectorIndex):
                         )
                     )
 
-                # Legacy row backfills are explicitly run once by
-                # scripts/migrate_vector_index.py, never during process startup.
+                from fs.sql_adapter.tenant_rls import owner_policy_sql
+                cur.execute(self.sql_dialect.prepare_schema(owner_policy_sql(tbl, legacy_owner_aliases=True)))
 
                 cur.execute(f"""
                     CREATE INDEX IF NOT EXISTS idx_{tbl}_account
-                        ON {tbl} ((filters->>'account_id'))
+                        ON {tbl} (account_id)
                 """)
                 cur.execute(f"""
                     CREATE INDEX IF NOT EXISTS idx_{tbl}_level
@@ -367,15 +390,25 @@ class OpenGaussVectorIndex(PoolAdapterMixin, VectorIndex):
                     WHERE table_name = %s AND migration = %s""", key)
                 if cur.fetchone() is not None:
                     return False
+                account = "COALESCE(account_id, filters->>'account_id')"
+                owner = "COALESCE(owner_space, filters->>'owner_space')"
+                incomplete = "(account_id IS NULL OR owner_space IS NULL OR node_uri IS NULL OR node_status IS NULL)"
                 cur.execute(f"""
-                    UPDATE {tbl} SET
-                        account_id = COALESCE(account_id, filters->>'account_id'),
-                        owner_space = COALESCE(owner_space, filters->>'owner_space'),
-                        node_uri = COALESCE(node_uri, uri),
-                        node_status = COALESCE(node_status, 'active')
-                    WHERE account_id IS NULL OR owner_space IS NULL
-                       OR node_uri IS NULL OR node_status IS NULL
+                    SELECT DISTINCT {account} FROM {tbl}
+                    WHERE {incomplete} AND NULLIF({account}, '') IS NOT NULL
+                      AND NULLIF({owner}, '') IS NOT NULL
+                    ORDER BY 1
                 """)
+                for (account_id,) in cur.fetchall():
+                    self.bind_tenant(conn, account_id)
+                    cur.execute(f"""
+                        UPDATE {tbl} SET
+                            account_id = {account},
+                            owner_space = {owner},
+                            node_uri = COALESCE(node_uri, uri),
+                            node_status = COALESCE(node_status, 'active')
+                        WHERE {account} = %s AND {incomplete} AND NULLIF({owner}, '') IS NOT NULL
+                    """, (account_id,))
                 cur.execute("""SELECT 1 FROM information_schema.columns
                     WHERE table_schema = current_schema() AND table_name = 'context_nodes'
                       AND column_name = 'node_id'""")
@@ -407,15 +440,24 @@ class OpenGaussVectorIndex(PoolAdapterMixin, VectorIndex):
 
     def trim_duplicate_embeddings(self) -> int:
         """Compact existing metadata using the stored vector as the source."""
+        tbl = self._table_name
+        duplicate = "metadata ? '_embedding' AND embedding IS NOT NULL"
+        changed = 0
         with self._connection_transaction() as conn:
             with conn.cursor() as cur:
                 cur.execute(f"""
-                    UPDATE {self._table_name}
-                    SET metadata = metadata - '_embedding'
-                    WHERE metadata ? '_embedding' AND embedding IS NOT NULL
+                    SELECT DISTINCT account_id FROM {tbl}
+                    WHERE {duplicate} AND NULLIF(account_id, '') IS NOT NULL
+                    ORDER BY account_id
                 """)
-                changed = cur.rowcount
-            return changed
+                for (account_id,) in cur.fetchall():
+                    self.bind_tenant(conn, account_id)
+                    cur.execute(f"""
+                        UPDATE {tbl} SET metadata = metadata - '_embedding'
+                        WHERE account_id = %s AND {duplicate}
+                    """, (account_id,))
+                    changed += cur.rowcount
+        return changed
 
     def _create_connection(self):
         """Open a connection using this module's psycopg2 reference.
@@ -521,6 +563,7 @@ class OpenGaussVectorIndex(PoolAdapterMixin, VectorIndex):
                     # Extract explicit security columns from filters
                     acct = record.filters.get("account_id")
                     owner = record.filters.get("owner_space")
+                    index_scope({"account_id": acct, "owner_space": owner}, require_owner=True)
                     kind = record.metadata.get("record_kind", "node_content")
                     space_id = record.filters.get("space_id")
                     node_id = record.metadata.get("node_id")
@@ -539,6 +582,7 @@ class OpenGaussVectorIndex(PoolAdapterMixin, VectorIndex):
 
                 try:
                     with sql_transaction_outcome(conn), conn.cursor() as cur:
+                        bind_index_scope(conn, {"account_id": acct, "owner_space": owner}, require_owner=True)
                         self._lock_projection(cur, [record.id])
                         # IDs should already be account-scoped. Fail closed on
                         # a legacy/global ID collision: it must hit the unique
@@ -546,8 +590,7 @@ class OpenGaussVectorIndex(PoolAdapterMixin, VectorIndex):
                         cur.execute(f"""
                             MERGE INTO {self._table_name} t
                             USING (SELECT %s AS id, %s AS account_id) s
-                            ON t.id = s.id AND (t.account_id = s.account_id
-                                OR (t.account_id IS NULL AND s.account_id IS NULL))
+                            ON t.id = s.id AND t.account_id = s.account_id
                             WHEN MATCHED THEN UPDATE SET
                                 uri = %s,
                                 level = %s,
@@ -600,6 +643,7 @@ class OpenGaussVectorIndex(PoolAdapterMixin, VectorIndex):
         params["clip_ids"] = clips
         conn = self._get_connection()
         try:
+            bind_index_scope(conn, filters)
             with conn.cursor(cursor_factory=RealDictCursor) as cur:
                 cur.execute(f"""
                     SELECT id, uri, level, text, filters, metadata
@@ -636,6 +680,7 @@ class OpenGaussVectorIndex(PoolAdapterMixin, VectorIndex):
         duration = numeric("source_duration_sec")
         conn = self._get_connection()
         try:
+            bind_index_scope(conn, filters)
             with conn.cursor(cursor_factory=RealDictCursor) as cur:
                 cur.execute(f"""
                     SELECT id, uri, level, text, filters, metadata
@@ -658,18 +703,29 @@ class OpenGaussVectorIndex(PoolAdapterMixin, VectorIndex):
         return [record for record in records if contains_time(record.metadata, timestamp)]
 
     @contextmanager
-    def recovery_table(self):
-        """Resolve the relation on the same connection used to copy its physical rows."""
+    def _migration_connection(self):
+        if current_tenant_scope() is not None:
+            raise PermissionError("vector migration requires an offline administrator")
         conn = self._get_connection()
         try:
+            with conn.cursor() as cur:
+                cur.execute(self.sql_dialect.migration_admin_query)
+                if not cur.fetchone()[0]:
+                    raise PermissionError("vector migration requires a database administrator with RLS bypass")
+            yield conn
+        finally:
+            self._return_connection(conn)
+
+    @contextmanager
+    def recovery_table(self):
+        """Resolve the relation on the same connection used to copy its physical rows."""
+        with self._migration_connection() as conn:
             with conn.cursor() as cur:
                 cur.execute("SELECT n.nspname,c.relname FROM pg_class c "
                             "JOIN pg_namespace n ON n.oid=c.relnamespace WHERE c.oid=%s::regclass",
                             (self._table_name,))
                 schema, table = cur.fetchone()
             yield conn, schema, table
-        finally:
-            self._return_connection(conn)
 
     migration_backup_format = "sql-table"
 
@@ -684,24 +740,28 @@ class OpenGaussVectorIndex(PoolAdapterMixin, VectorIndex):
             self._return_connection(conn)
 
     def check_migration_target(self, *, empty=True, include_embedding=True) -> None:
-        if empty and self.count():
-            raise ValueError("target vector index is not empty")
-        conn = self._get_connection()
-        try:
-            with conn.cursor() as cur:
-                cur.execute(
-                    "SELECT format_type(atttypid, atttypmod) FROM pg_attribute "
-                    "WHERE attrelid=%s::regclass AND attname='embedding' AND NOT attisdropped",
-                    (self._table_name,),
-                )
-                row = cur.fetchone()
-                if not row or row[0] != f"vector({self._dimension})":
-                    raise ValueError("target stored vector dimension differs from configuration")
-        finally:
-            conn.rollback()
-            self._return_connection(conn)
+        with self._migration_connection() as conn, conn.cursor() as cur:
+            if empty:
+                cur.execute(f"SELECT 1 FROM {self._table_name} LIMIT 1")
+                if cur.fetchone():
+                    raise ValueError("target vector index is not empty")
+            cur.execute(
+                "SELECT format_type(atttypid, atttypmod) FROM pg_attribute "
+                "WHERE attrelid=%s::regclass AND attname='embedding' AND NOT attisdropped",
+                (self._table_name,),
+            )
+            row = cur.fetchone()
+            if not row or row[0] != f"vector({self._dimension})":
+                raise ValueError("target stored vector dimension differs from configuration")
 
-    def get_record(self, record_id: str, *, include_embedding: bool = True) -> IndexRecord | None:
+    def migration_record_count(self) -> int:
+        with self._migration_connection() as conn, conn.cursor() as cur:
+            cur.execute(f"SELECT COUNT(*) FROM {self._table_name}")
+            return cur.fetchone()[0]
+
+    def get_record(
+        self, record_id: str, *, account_id: str = "", include_embedding: bool = True,
+    ) -> IndexRecord | None:
         """Fetch one :class:`IndexRecord` by id.
 
         Returns ``None`` when no row matches. Used by
@@ -716,16 +776,18 @@ class OpenGaussVectorIndex(PoolAdapterMixin, VectorIndex):
         """
         if not record_id:
             return None
+        account = active_account(account_id)
         conn = self._get_connection()
         try:
+            bind_index_scope(conn, {"account_id": account})
             with conn.cursor(cursor_factory=RealDictCursor) as cur:
                 cur.execute(
                     f"""
                     SELECT {_RECORD_COLUMNS if include_embedding else _RECORD_METADATA_COLUMNS}
-                    FROM   {self._table_name}
-                    WHERE  id = %(rid)s
+                    FROM {self._table_name}
+                    WHERE account_id = %(account)s AND id = %(rid)s
                     """,
-                    {"rid": record_id},
+                    {"account": account, "rid": record_id},
                 )
                 row = cur.fetchone()
         finally:
@@ -735,15 +797,19 @@ class OpenGaussVectorIndex(PoolAdapterMixin, VectorIndex):
             return None
         return self._row_to_record(row)
 
-    def get_records(self, record_ids: list[str]) -> list[IndexRecord | None]:
+    def get_records(self, record_ids: list[str], *, account_id: str = "") -> list[IndexRecord | None]:
         """Read stored vectors in one round-trip, preserving input order."""
         if not record_ids:
             return []
+        account = active_account(account_id)
         conn = self._get_connection()
         try:
+            bind_index_scope(conn, {"account_id": account})
             with conn.cursor(cursor_factory=RealDictCursor) as cur:
-                cur.execute(f"SELECT {_RECORD_COLUMNS} FROM {self._table_name} WHERE id=ANY(%s)",
-                            (record_ids,))
+                cur.execute(
+                    f"SELECT {_RECORD_COLUMNS} FROM {self._table_name} WHERE account_id = %s AND id = ANY(%s)",
+                    (account, record_ids),
+                )
                 rows = cur.fetchall()
         finally:
             conn.rollback()
@@ -751,30 +817,42 @@ class OpenGaussVectorIndex(PoolAdapterMixin, VectorIndex):
         records = {str(row["id"]):self._row_to_record(row) for row in rows}
         return [records.get(record_id) for record_id in record_ids]
 
-    def iter_records(self, batch_size: int = 256):
+    def iter_records(self, batch_size: int = 256, *, account_id: str = ""):
         """Bounded keyset scan of records while the caller holds maintenance."""
         if type(batch_size) is not int or batch_size < 1:
             raise ValueError("batch_size must be a positive integer")
+        account = active_account(account_id)
         conn = self._get_connection()
         try:
-            last = None
-            while True:
-                with conn.cursor(cursor_factory=RealDictCursor) as cur:
-                    clause = "WHERE id > %s" if last is not None else ""
-                    params = (last, batch_size) if last is not None else (batch_size,)
-                    cur.execute(
-                        f"SELECT {_RECORD_COLUMNS} "
-                        f"FROM {self._table_name} {clause} ORDER BY id LIMIT %s", params,
-                    )
-                    rows = cur.fetchall()
-                if not rows:
-                    return
-                for row in rows:
-                    yield self._row_to_record(row)
-                last = rows[-1]["id"]
+            bind_index_scope(conn, {"account_id": account})
+            yield from self._scan_records(conn, batch_size, account_id=account)
         finally:
             conn.rollback()
             self._return_connection(conn)
+
+    def iter_recovery_records(self):
+        with self._migration_connection() as conn:
+            yield from self._scan_records(conn, 256)
+
+    def _scan_records(self, conn, batch_size, *, account_id=None):
+        scope_sql = ["account_id = %s"] if account_id is not None else []
+        scope_params = [account_id] if account_id is not None else []
+        last = None
+        while True:
+            terms = scope_sql + (["id > %s"] if last is not None else [])
+            params = scope_params + ([last] if last is not None else [])
+            where = "WHERE " + " AND ".join(terms) if terms else ""
+            with conn.cursor(cursor_factory=RealDictCursor) as cur:
+                cur.execute(
+                    f"SELECT {_RECORD_COLUMNS} "
+                    f"FROM {self._table_name} {where} ORDER BY id LIMIT %s", [*params, batch_size],
+                )
+                rows = cur.fetchall()
+            if not rows:
+                return
+            for row in rows:
+                yield self._row_to_record(row)
+            last = rows[-1]["id"]
 
     @staticmethod
     def _row_to_record(row):
@@ -809,17 +887,19 @@ class OpenGaussVectorIndex(PoolAdapterMixin, VectorIndex):
             metadata=meta,
         )
 
-    def delete(self, ids: list[str]) -> None:
+    def delete(self, ids: list[str], *, account_id: str = "") -> None:
         """Remove records from the index."""
         if not ids:
             return
 
+        account = active_account(account_id)
         with self._connection_transaction() as conn:
+            bind_index_scope(conn, {"account_id": account})
             with conn.cursor() as cur:
                 self._lock_projection(cur, ids)
                 cur.execute(
-                    f"DELETE FROM {self._table_name} WHERE id = ANY(%s)",
-                    (ids,)
+                    f"DELETE FROM {self._table_name} WHERE account_id = %s AND id = ANY(%s)",
+                    (account, ids),
                 )
 
     def search_by_vector(
@@ -844,6 +924,7 @@ class OpenGaussVectorIndex(PoolAdapterMixin, VectorIndex):
 
         conn = self._get_connection()
         try:
+            bind_index_scope(conn, filters, require_owner=True)
             with conn.cursor(cursor_factory=RealDictCursor) as cur:
                 cur.execute(sql, params)
                 rows = cur.fetchall()
@@ -882,6 +963,7 @@ class OpenGaussVectorIndex(PoolAdapterMixin, VectorIndex):
         """
         conn = self._get_connection()
         try:
+            bind_index_scope(conn, filters, require_owner=True)
             with conn.cursor(cursor_factory=RealDictCursor) as cur:
                 cur.execute(sql, params)
                 rows = cur.fetchall()
@@ -903,6 +985,7 @@ class OpenGaussVectorIndex(PoolAdapterMixin, VectorIndex):
         params["uris"] = uris
         conn = self._get_connection()
         try:
+            bind_index_scope(conn, filters)
             with conn.cursor() as cur:
                 cur.execute(
                     f"SELECT uri, embedding::text{', text' if expected_texts is not None else ''} FROM {self._table_name} "
@@ -944,6 +1027,7 @@ class OpenGaussVectorIndex(PoolAdapterMixin, VectorIndex):
 
         conn = self._get_connection()
         try:
+            bind_index_scope(conn, filters, require_owner=True)
             with conn.cursor(cursor_factory=RealDictCursor) as cur:
                 cur.execute(sql, params)
                 rows = cur.fetchall()
@@ -954,30 +1038,19 @@ class OpenGaussVectorIndex(PoolAdapterMixin, VectorIndex):
 
     @staticmethod
     def _build_where(f: dict[str, Any]) -> tuple[str, dict[str, Any]]:
-        """Build WHERE clause with legacy tenant-filter compatibility.
-
-        Older index writers populate JSON filters but not the denormalized
-        tenant columns. Fall back only when a column is NULL: an explicit
-        owner always takes precedence. Missing ownership remains excluded,
-        and space/video/temporal grants still require their explicit columns.
-
-        Pure function of ``f`` — reads no instance state, so it can be
-        exercised directly (``OpenGaussVectorIndex._build_where(...)``)
-        in unit tests without standing up a live PG connection. Mirrors
-        the ``@staticmethod`` treatment of :meth:`_row_to_hit`.
-        """
+        """Build predicates from canonical tenant and owner columns."""
         clauses: list[str] = []
         params: dict[str, Any] = {}
 
         if "account_id" in f:
-            clauses.append("COALESCE(account_id, filters->>'account_id') = %(f_account_id)s")
+            clauses.append("account_id = %(f_account_id)s")
             params["f_account_id"] = f["account_id"]
         if "owner_space" in f:
             owner = f["owner_space"]
             if isinstance(owner, list):
-                clauses.append("COALESCE(owner_space, filters->>'owner_space') = ANY(%(f_owner_space)s)")
+                clauses.append("owner_space = ANY(%(f_owner_space)s)")
             else:
-                clauses.append("COALESCE(owner_space, filters->>'owner_space') = %(f_owner_space)s")
+                clauses.append("owner_space = %(f_owner_space)s")
             params["f_owner_space"] = owner
         # Shared projections keep their authoritative scope and revision in
         # filters, independently of descriptive metadata.
@@ -1125,19 +1198,26 @@ class OpenGaussVectorIndex(PoolAdapterMixin, VectorIndex):
         Returns:
             Count of deleted records
         """
+        with before_persistent_write():
+            if index_scope({"account_id": account_id}).scope_mode == "strict":
+                raise PermissionError("account deletion requires a tenant administrator or worker")
         with self._connection_transaction() as conn:
+            bind_index_scope(conn, {"account_id": account_id})
             with conn.cursor() as cur:
                 cur.execute(
-                    f"DELETE FROM {self._table_name} WHERE filters->>'account_id' = %(account_id)s",
+                    f"DELETE FROM {self._table_name} WHERE account_id = %(account_id)s",
                     {"account_id": account_id}
                 )
                 return cur.rowcount
 
     def count(self, filters: dict[str, Any] | None = None) -> int:
         """Count index records, optionally constrained by filters."""
-        where_sql, params = self._build_where(filters or {})
+        filters = dict(filters or {})
+        filters["account_id"] = active_account(filters.get("account_id", ""))
+        where_sql, params = self._build_where(filters)
         conn = self._get_connection()
         try:
+            bind_index_scope(conn, filters)
             with conn.cursor() as cur:
                 cur.execute(f"SELECT COUNT(*) FROM {self._table_name} WHERE {where_sql}", params)
                 row = cur.fetchone()
@@ -1158,11 +1238,12 @@ class OpenGaussVectorIndex(PoolAdapterMixin, VectorIndex):
             Count of deleted records
         """
         with self._connection_transaction() as conn:
+            bind_index_scope(conn, {"account_id": account_id, "owner_space": owner_space})
             with conn.cursor() as cur:
                 cur.execute(
                     f"DELETE FROM {self._table_name} "
-                    "WHERE filters->>'account_id' = %(account_id)s "
-                    "  AND filters->>'owner_space' = %(owner_space)s",
+                    "WHERE account_id = %(account_id)s "
+                    "  AND owner_space = %(owner_space)s",
                     {"account_id": account_id, "owner_space": owner_space}
                 )
                 return cur.rowcount
@@ -1170,6 +1251,8 @@ class OpenGaussVectorIndex(PoolAdapterMixin, VectorIndex):
     def close(self) -> None:
         """Close owned connections, leaving a shared pool to its owner."""
         if getattr(self, "_shared_pool", None) is not None:
+            if getattr(self, "_owns_shared_pool", False):
+                self._shared_pool.close_all()
             return
         for conn in getattr(self, "_pool", []):
             if conn.closed == 0:

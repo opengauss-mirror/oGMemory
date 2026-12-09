@@ -20,5 +20,5 @@ class VectorProjection:
     def upsert(self, records: list[IndexRecord]) -> None:
         self._vector_index.upsert(records)
 
-    def delete(self, ids: list[str]) -> None:
-        self._vector_index.delete(ids)
+    def delete(self, ids: list[str], *, account_id: str = "") -> None:
+        self._vector_index.delete(ids, account_id=account_id)

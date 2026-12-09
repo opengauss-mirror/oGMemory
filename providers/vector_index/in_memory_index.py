@@ -70,7 +70,7 @@ class InMemoryVectorIndex(VectorIndex):
                 else:
                     self._vectors[record.id] = self._mock_vector(record.text)
 
-    def delete(self, ids: list[str]) -> None:
+    def delete(self, ids: list[str], *, account_id: str = "") -> None:
         """Remove records from the index.
 
         Args:
@@ -82,6 +82,9 @@ class InMemoryVectorIndex(VectorIndex):
         with self._write_lock:
             check_projection_owner()
             for record_id in ids:
+                if account_id and (record_id not in self._records or
+                                   self._records[record_id].filters.get("account_id") != account_id):
+                    continue
                 self._records.pop(record_id, None)
                 self._vectors.pop(record_id, None)
 
@@ -279,7 +282,9 @@ class InMemoryVectorIndex(VectorIndex):
             key=lambda record: record.uri,
         )
 
-    def get_record(self, record_id: str, *, include_embedding: bool = True) -> IndexRecord | None:
+    def get_record(
+        self, record_id: str, *, account_id: str = "", include_embedding: bool = True,
+    ) -> IndexRecord | None:
         """Get a record by ID (for testing).
 
         Args:
@@ -288,7 +293,8 @@ class InMemoryVectorIndex(VectorIndex):
         Returns:
             IndexRecord if found, None otherwise
         """
-        return self._records.get(record_id)
+        record = self._records.get(record_id)
+        return record if record is None or not account_id or record.filters.get("account_id") == account_id else None
 
     def count(self, filters: dict[str, Any] | None = None) -> int:
         """Get record count, optionally constrained by filters.

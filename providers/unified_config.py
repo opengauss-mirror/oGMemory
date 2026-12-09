@@ -617,6 +617,7 @@ class OgMemConfig:
     # -- Vector DB -------------------------------------------------------------
     vector_db_type: str = "chroma"
     vector_db_dialect: str | None = None
+    vector_db_schema_connection_string: str | None = field(default=None, repr=False)
     opengauss_connection_string: str | None = None
     opengauss_dimension: int = 1024
     opengauss_table_name: str = "vector_index"
@@ -1598,6 +1599,9 @@ class OgMemConfig:
             # the historical OPENGAUSS_* spellings still work as legacy aliases.
             vector_db_type=_resolve(vdb.get("type"), "VECTOR_DB_TYPE", "chroma"),
             vector_db_dialect=_resolve(vdb.get("dialect"), "VECTOR_DB_DIALECT", None),
+            vector_db_schema_connection_string=_resolve(
+                vdb.get("schema_connection_string"), "VECTOR_DB_SCHEMA_CONNECTION_STRING", None,
+            ),
             opengauss_connection_string=_resolve_with_alias(
                 vdb.get("connection_string"),
                 "VECTOR_DB_CONNECTION_STRING", "OPENGAUSS_CONNECTION_STRING",
