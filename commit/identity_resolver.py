@@ -64,8 +64,9 @@ def occurrence_replay_id(candidate: CandidateMemory) -> str:
     This is deliberately stricter than semantic occurrence matching. Even identical
     evidence is a replay only when every incoming source was recorded for it.
     """
+    from extraction.incremental_edit import INCREMENTAL_REPLAY_KEY
     metadata = {key: value for key, value in candidate.metadata.items()
-                if key not in {"dreaming_deferred", "dreaming_evidence_verified"}}
+                if key not in {"dreaming_deferred", "dreaming_evidence_verified", INCREMENTAL_REPLAY_KEY}}
     payload = occurrence_replay_fields(replace(candidate, metadata=metadata))
     return hashlib.sha256(json.dumps(payload, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
 
@@ -603,8 +604,9 @@ class MemoryIdentityResolver:
         def replay_sources(node):
             # Read pre-fix replay hashes using the descriptor stored on that
             # node. New writes use descriptor-independent factual identity.
+            from extraction.incremental_edit import INCREMENTAL_REPLAY_KEY
             metadata = dict(candidate.metadata)
-            for key in ("dreaming_deferred", "dreaming_evidence_verified"):
+            for key in ("dreaming_deferred", "dreaming_evidence_verified", INCREMENTAL_REPLAY_KEY):
                 metadata.pop(key, None)
             for key in ("update_activation", "update_activation_version"):
                 metadata.pop(key, None)

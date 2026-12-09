@@ -31,7 +31,7 @@ def read(buffer, ctx, request_id, *, include_accepted=False):
     if receipt is not None:
         result = normalize_write_result(deepcopy(receipt), request_id)
         result.update(client_request_id=request_id, plans=compact_plans(result.get("plans", [])))
-        if result.get("source_status") == "ARCHIVED" and result.get("semantic_status") == "COMPLETE":
+        if result.get("source_status") == "ARCHIVED" and result.get("semantic_status") in {"COMPLETE", "PARTIAL"}:
             result["status"] = "completed"
             return result
         message_ids = set(result.get("source_message_ids", [])) - set(result.get("archived_source_ids", []))

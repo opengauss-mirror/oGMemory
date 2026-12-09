@@ -373,3 +373,1805 @@ def test_fast_can_store_agent_memory_types_offered_by_the_registry(category, key
     uri = URIResolver(SchemaRegistry()).resolve(category, {"routing_key": key}, ctx)
     assert fs.read_node(uri, ctx).content == text
     llm.complete_with_tools.assert_called_once()
+
+
+def test_fast_local_salvages_oversized_views_multiline_abstract_routing_key_and_missing_summary():
+    fs = MemoryFS()
+    ctx = RequestContext("acme", "alice", "agent", "session", "trace")
+    source = "Caroline went to the LGBTQ support group on May 7, 2023 and met her mentor."
+    long_abstract = "Line one about Caroline.\n" + ("A" * 210) + " TAIL_ABSTRACT_MARKER"
+    long_overview = "- Bullet about Caroline.\n" + ("B" * 5050) + " TAIL_OVERVIEW_MARKER"
+    llm = SimpleNamespace(complete_with_tools=Mock(return_value=[
+        {"tool": "extract_entity", "input": {
+            "object_name": "Caroline", "scope_ref": "",
+            "routing_key": "entity",
+            "abstract": long_abstract,
+            "overview": long_overview,
+            "content": "# Caroline\n\n## Activities\n- Went to the LGBTQ support group.",
+            "confidence": 0.96,
+        }},
+        _summary(""),
+    ]))
+    api = MemoryWriteAPI(fs, llm, extraction_mode="fast", card_format_enabled=True,
+                         directory_summary_enabled=False)
+
+    result = api.commit_session([{"role": "user", "content": source, "id": "m1"}], ctx, archive_id="archive-1")
+
+    llm.complete_with_tools.assert_called_once()
+    assert not result.get("degraded")
+    assert result["writes_completed"] == 2
+    nodes = [fs.read_node(plan["target_uri"], ctx) for plan in result["plans"]]
+    entity_nodes = [n for n in nodes if n.category == "entity"]
+    summary_nodes = [n for n in nodes if n.category == "session_summary"]
+    assert len(entity_nodes) == 1
+    assert len(summary_nodes) == 1
+    node = entity_nodes[0]
+    assert node.metadata["routing_key"] != "entity"
+    assert len(node.abstract) <= 200
+    assert "\n" not in node.abstract
+    assert len(node.overview) <= 5000
+    assert "TAIL_ABSTRACT_MARKER" in node.content
+    assert "TAIL_OVERVIEW_MARKER" in node.content
+    assert "- - " not in node.content
+    assert "Caroline" in summary_nodes[0].content
+
+
+def test_fast_local_salvages_malformed_entity_and_preference_cards():
+    from extraction.card_format import validate_memory_card
+
+    fs = MemoryFS()
+    ctx = RequestContext("acme", "alice", "agent", "session", "trace")
+    source = "Caroline enjoys pottery and prefers ceramic glazes over acrylic paint."
+    llm = SimpleNamespace(complete_with_tools=Mock(return_value=[
+        {"tool": "extract_entity", "input": {
+            "object_name": "Caroline", "scope_ref": "", "routing_key": "a/b/../" + ("caroline_" * 15),
+            "abstract": "Caroline\nenjoys pottery.",
+            "overview": "Enjoys pottery.\nWorks with clay.",
+            "content": "## Hobbies\n* Enjoys pottery\nPlain detail line",
+            "confidence": 0.95,
+        }},
+        {"tool": "extract_preference", "input": {
+            "object_name": "Art Supplies", "scope_ref": "", "routing_key": "preference",
+            "abstract": "Prefers ceramic glazes\nover acrylic paint.",
+            "overview": "Prefers ceramic glazes over acrylic paint.",
+            "content": "Prefers ceramic glazes over acrylic paint.\nUses stoneware clay.",
+            "confidence": 0.94,
+        }},
+    ]))
+    api = MemoryWriteAPI(fs, llm, extraction_mode="fast", card_format_enabled=True,
+                         directory_summary_enabled=False)
+
+    result = api.commit_session([{"role": "user", "content": source, "id": "m1"}], ctx, archive_id="archive-1")
+
+    llm.complete_with_tools.assert_called_once()
+    assert not result.get("degraded")
+    assert result["writes_completed"] == 3
+    for plan in result["plans"]:
+        node = fs.read_node(plan["target_uri"], ctx)
+        if node.category == "session_summary":
+            continue
+        assert node.content.startswith("# ")
+        assert node.overview.startswith("- ")
+        assert "\n" not in node.abstract
+        assert len(node.metadata["routing_key"]) <= 100
+        assert "/" not in node.metadata["routing_key"]
+        # Validate against strict card validator
+        from core.models import CandidateMemory
+        validate_memory_card(CandidateMemory(
+            category=node.category, owner_scope="user", abstract=node.abstract, overview=node.overview,
+            content=node.content, confidence=0.95, routing_key=node.metadata["routing_key"],
+            object_name=node.metadata.get("object_name", ""),
+        ))
+
+
+def test_fast_incremental_edit_salvages_whitespace_missing_views_and_float_version():
+    fs = MemoryFS()
+    ctx = RequestContext("acme", "alice", "agent", "session", "trace")
+    nate_uri = URIResolver(SchemaRegistry()).resolve("entity", {"routing_key": "nate"}, ctx)
+    seed_content = "# Nate\n\n## Home\n- Lives in Denver.   \n- Works at Acme.\n"
+    fs.write_node(ContextNode(
+        nate_uri, "MEMORY", "entity", 0, ctx.user_space_name(),
+        "Nate lives in Denver.", "- Lives in Denver.", seed_content,
+        {"version": 1, "routing_key": "nate", "object_name": "Nate", "scope_ref": ""},
+    ), ctx)
+    source = "Nate moved to Boston in May."
+    llm = SimpleNamespace(complete_with_tools=Mock(side_effect=[
+        [{"tool": "edit_memory", "input": {
+            "target_uri": nate_uri,
+            "expected_version": 1.0,
+            "search": "- Lives in Denver.\r\n- Works at Acme.",
+            "replacement": "- Lives in Boston.\n- Works at Acme.",
+            "abstract": "",
+            "overview": "",
+            "evidence_quote": source,
+            "confidence": 0.95,
+        }}],
+        [
+            {"tool": "edit_memory", "input": {
+                "target_uri": nate_uri, "expected_version": 2,
+                "search": "- Nonexistent text.", "replacement": "- Replaced.",
+                "abstract": "Updated.", "overview": "- Updated.",
+                "evidence_quote": "Nate adopted a cat named Fern.", "confidence": 0.95,
+            }},
+            {"tool": "extract_entity", "input": {
+                "object_name": "Fern", "scope_ref": "", "routing_key": "fern",
+                "abstract": "Fern is Nate's cat.", "overview": "- Nate adopted Fern.",
+                "content": "# Fern\n\n## Identity\n- Fern is Nate's cat.", "confidence": 0.95,
+            }},
+        ],
+    ]))
+    api = MemoryWriteAPI(fs, llm, extraction_mode="fast", card_format_enabled=True,
+                         directory_summary_enabled=False)
+    node_v1 = fs.read_node(nate_uri, ctx)
+    api._pipeline._extractors[0]._prefetcher = SimpleNamespace(prefetch_for_span=Mock(side_effect=[
+        PrefetchResult(messages=[f"URI: {nate_uri}\nVersion: 1\n{node_v1.content}"],
+                       read_nodes={nate_uri: node_v1}, read_versions={nate_uri: 1}),
+    ]))
+
+    res1 = api.commit_session([{"role": "user", "content": source, "id": "m1"}], ctx, archive_id="archive-1")
+    assert not res1.get("degraded")
+    assert res1["writes_completed"] == 2
+    node_v2 = fs.read_node(nate_uri, ctx)
+    assert node_v2.metadata["version"] == 2
+    assert "- Lives in Boston." in node_v2.content
+    assert node_v2.abstract and "\n" not in node_v2.abstract
+    assert node_v2.overview.startswith("- ")
+
+    api._pipeline._extractors[0]._prefetcher = SimpleNamespace(prefetch_for_span=Mock(return_value=PrefetchResult(
+        messages=[f"URI: {nate_uri}\nVersion: 2\n{node_v2.content}"],
+        read_nodes={nate_uri: node_v2}, read_versions={nate_uri: 2},
+    )))
+    res2 = api.commit_session([{"role": "user", "content": "Nate adopted a cat named Fern.", "id": "m2"}],
+                              ctx, archive_id="archive-2")
+    assert res2["degraded"] is True
+    assert res2["fast_partial"] is True
+    assert res2["writes_completed"] == 2  # Fern + deterministic summary
+    assert [f["tool"] for f in res2["failed_nodes"]] == ["edit_memory"]
+    assert fs.read_node(nate_uri, ctx).metadata["version"] == 2
+    assert llm.complete_with_tools.call_count == 2
+
+
+def test_fast_defer_memory_records_deferred_items_without_degrading():
+    from core.errors import ExtractionOutputError
+
+    fs = MemoryFS()
+    ctx = RequestContext("acme", "alice", "agent", "session", "trace")
+    source = "Caroline joined the hiking club; Melanie might move next year."
+    llm = SimpleNamespace(complete_with_tools=Mock(side_effect=[
+        [
+            {"tool": "extract_entity", "input": {
+                "object_name": "Caroline", "scope_ref": "", "routing_key": "caroline",
+                "abstract": "Caroline joined the hiking club.",
+                "overview": "- Joined the hiking club.",
+                "content": "# Caroline\n\n## Clubs\n- Joined the hiking club.",
+                "confidence": 0.96,
+            }},
+            {"tool": "defer_memory", "input": {
+                "reason": "unconfirmed future plan",
+                "subject": "Melanie",
+                "fact": "might move next year",
+            }},
+            _summary(source),
+        ],
+        [{"tool": "defer_memory", "input": {"reason": "nothing concrete"}}],
+    ]))
+    api = MemoryWriteAPI(fs, llm, extraction_mode="fast", card_format_enabled=True,
+                         directory_summary_enabled=False)
+
+    result = api.commit_session([{"role": "user", "content": source, "id": "m1"}], ctx, archive_id="archive-1")
+    assert not result.get("degraded")
+    assert result["writes_completed"] == 2
+    assert result["deferred_items"] == [{
+        "tool": "defer_memory", "reason": "unconfirmed future plan",
+        "subject": "Melanie", "fact": "might move next year",
+    }]
+
+    with pytest.raises(ExtractionOutputError):
+        api.commit_session([{"role": "user", "content": "Maybe later.", "id": "m2"}], ctx, archive_id="archive-2")
+
+
+@pytest.mark.parametrize("mode", ["non_conflicting_edit", "non_conflicting_append", "conflicting_edit_isolates"])
+def test_fast_replays_incremental_update_on_concurrent_modification_without_extra_llm(mode):
+    fs = MemoryFS()
+    ctx = RequestContext("acme", "alice", "agent", "session", "trace")
+    nate_uri = URIResolver(SchemaRegistry()).resolve("entity", {"routing_key": "nate"}, ctx)
+    seed_content = "# Nate\n\n## Details\n- Lives in Denver.\n- Works at Acme."
+    fs.write_node(ContextNode(
+        nate_uri, "MEMORY", "entity", 0, ctx.user_space_name(),
+        "Nate lives in Denver.", "- Lives in Denver.\n- Works at Acme.", seed_content,
+        {"version": 1, "routing_key": "nate", "object_name": "Nate", "scope_ref": ""},
+    ), ctx)
+    node_v1 = fs.read_node(nate_uri, ctx)
+    source = "Nate moved to Boston and adopted a cat named Fern."
+
+    def model_with_concurrent_writer(**kwargs):
+        # Simulate another concurrent turn updating Nate from v1 -> v2 while LLM is running.
+        current = fs.read_node(nate_uri, ctx)
+        if mode == "conflicting_edit_isolates":
+            concurrent_content = current.content.replace("- Lives in Denver.", "- Lives in Austin.")
+        else:
+            concurrent_content = current.content + "\n- Plays chess."
+        fs.write_node(ContextNode(
+            nate_uri, "MEMORY", "entity", 0, ctx.user_space_name(),
+            current.abstract, current.overview, concurrent_content,
+            {**current.metadata, "expected_version": 1},
+        ), ctx)
+
+        if mode == "non_conflicting_append":
+            calls = [{
+                "tool": "append_memory", "input": {
+                    "target_uri": nate_uri, "expected_version": 1,
+                    "text": "- Adopted a cat named Fern.",
+                    "abstract": "Nate adopted a cat named Fern.",
+                    "overview": "- Lives in Denver.\n- Adopted a cat named Fern.",
+                    "evidence_quote": source, "confidence": 0.95,
+                },
+            }]
+        else:
+            calls = [{
+                "tool": "edit_memory", "input": {
+                    "target_uri": nate_uri, "expected_version": 1,
+                    "search": "- Lives in Denver.", "replacement": "- Lives in Boston.",
+                    "abstract": "Nate moved to Boston.",
+                    "overview": "- Lives in Boston.\n- Works at Acme.",
+                    "evidence_quote": "Nate moved to Boston", "confidence": 0.95,
+                },
+            }]
+        if mode == "conflicting_edit_isolates":
+            calls.append({
+                "tool": "extract_entity", "input": {
+                    "object_name": "Fern", "scope_ref": "", "routing_key": "fern",
+                    "abstract": "Fern is Nate's cat.", "overview": "- Nate adopted Fern.",
+                    "content": "# Fern\n\n## Identity\n- Fern is Nate's cat.", "confidence": 0.95,
+                },
+            })
+        calls.append(_summary(source))
+        return calls
+
+    llm = SimpleNamespace(complete_with_tools=Mock(side_effect=model_with_concurrent_writer))
+    api = MemoryWriteAPI(fs, llm, extraction_mode="fast", card_format_enabled=True,
+                         directory_summary_enabled=False)
+    api._pipeline._extractors[0]._prefetcher = SimpleNamespace(prefetch_for_span=Mock(return_value=PrefetchResult(
+        messages=[f"URI: {nate_uri}\nVersion: 1\n{node_v1.content}"],
+        read_nodes={nate_uri: node_v1}, read_versions={nate_uri: 1},
+    )))
+
+    result = api.commit_session([{"role": "user", "content": source, "id": "m1"}], ctx, archive_id="archive-1")
+
+    llm.complete_with_tools.assert_called_once()
+    updated = fs.read_node(nate_uri, ctx)
+    if mode == "non_conflicting_edit":
+        assert not result.get("degraded")
+        assert updated.metadata["version"] == 3
+        assert "- Lives in Boston." in updated.content
+        assert "- Plays chess." in updated.content
+    elif mode == "non_conflicting_append":
+        assert not result.get("degraded")
+        assert updated.metadata["version"] == 3
+        assert "- Plays chess." in updated.content
+        assert "- Adopted a cat named Fern." in updated.content
+    else:
+        assert result["degraded"] is True
+        assert result["fast_partial"] is True
+        assert result["writes_completed"] == 2  # Fern + summary
+        assert [f["target_uri"] for f in result["failed_nodes"]] == [nate_uri]
+        assert updated.metadata["version"] == 2
+        assert "- Lives in Austin." in updated.content
+        fern_uri = URIResolver(SchemaRegistry()).resolve("entity", {"routing_key": "fern"}, ctx)
+        assert "Fern is Nate's cat." in fs.read_node(fern_uri, ctx).content
+
+
+def test_fast_replay_rejects_whitespace_equivalent_ambiguity_when_concurrent_exact_copy_added():
+    fs = MemoryFS()
+    ctx = RequestContext("acme", "alice", "agent", "session", "trace")
+    nate_uri = URIResolver(SchemaRegistry()).resolve("entity", {"routing_key": "nate"}, ctx)
+    v1_content = "# Nate\r\n\r\n## Home\r\n- Lives in Denver.   \r\n- Works at Acme.\r\n"
+    fs.write_node(ContextNode(
+        nate_uri, "MEMORY", "entity", 0, ctx.user_space_name(),
+        "Nate lives in Denver.", "- Lives in Denver.", v1_content,
+        {"version": 1, "routing_key": "nate", "object_name": "Nate", "scope_ref": ""},
+    ), ctx)
+    node_v1 = fs.read_node(nate_uri, ctx)
+    source = "Nate moved to Boston and Fern is his cat."
+
+    def llm_fn(**kwargs):
+        cur = fs.read_node(nate_uri, ctx)
+        fs.write_node(ContextNode(
+            nate_uri, "MEMORY", "entity", 0, ctx.user_space_name(),
+            cur.abstract, cur.overview,
+            cur.content + "\n## Notes\n- Lives in Denver.\n- Works at Acme.\n",
+            {**cur.metadata, "expected_version": 1},
+        ), ctx)
+        return [
+            {"tool": "edit_memory", "input": {
+                "target_uri": nate_uri, "expected_version": 1,
+                "search": "- Lives in Denver.\n- Works at Acme.",
+                "replacement": "- Lives in Boston.\n- Works at Acme.",
+                "abstract": "Nate lives in Boston.", "overview": "- Lives in Boston.",
+                "evidence_quote": "Nate moved to Boston", "confidence": 0.96,
+            }},
+            {"tool": "extract_entity", "input": {
+                "object_name": "Fern", "scope_ref": "", "routing_key": "fern",
+                "abstract": "Fern is Nate's cat.", "overview": "- Nate's cat.",
+                "content": "# Fern\n\n## Identity\n- Nate's cat.", "confidence": 0.95,
+            }},
+            _summary(source),
+        ]
+
+    llm = SimpleNamespace(complete_with_tools=Mock(side_effect=llm_fn))
+    api = MemoryWriteAPI(fs, llm, extraction_mode="fast", directory_summary_enabled=False)
+    api._pipeline._extractors[0]._prefetcher = SimpleNamespace(prefetch_for_span=Mock(return_value=PrefetchResult(
+        messages=[f"URI: {nate_uri}\nVersion: 1\n{node_v1.content}"],
+        read_nodes={nate_uri: node_v1}, read_versions={nate_uri: 1},
+    )))
+
+    result = api.commit_session([{"role": "user", "content": source, "id": "m1"}], ctx, archive_id="archive-1")
+
+    llm.complete_with_tools.assert_called_once()
+    assert result["degraded"] is True
+    assert result["fast_partial"] is True
+    assert [f["target_uri"] for f in result["failed_nodes"]] == [nate_uri]
+    after = fs.read_node(nate_uri, ctx)
+    assert after.metadata["version"] == 2
+    assert "- Lives in Boston." not in after.content
+    fern_uri = URIResolver(SchemaRegistry()).resolve("entity", {"routing_key": "fern"}, ctx)
+    assert "Nate's cat." in fs.read_node(fern_uri, ctx).content
+
+
+def test_fast_replay_preserves_activation_enabled_in_graph_mode():
+    fs = MemoryFS()
+    ctx = RequestContext("acme", "alice", "agent", "session", "trace")
+    nate_uri = URIResolver(SchemaRegistry()).resolve("entity", {"routing_key": "nate"}, ctx)
+    fs.write_node(ContextNode(
+        nate_uri, "MEMORY", "entity", 0, ctx.user_space_name(),
+        "Nate lives in Denver.", "- Lives in Denver.",
+        "# Nate\n\n## Details\n- Lives in Denver.\n- Works at Acme.",
+        {"version": 1, "routing_key": "nate", "object_name": "Nate", "scope_ref": ""},
+    ), ctx)
+    node_v1 = fs.read_node(nate_uri, ctx)
+    source = "Nate moved to Boston."
+
+    def llm_fn(**kwargs):
+        cur = fs.read_node(nate_uri, ctx)
+        fs.write_node(ContextNode(
+            nate_uri, "MEMORY", "entity", 0, ctx.user_space_name(),
+            cur.abstract, cur.overview, cur.content + "\n- Plays chess.",
+            {**cur.metadata, "expected_version": 1},
+        ), ctx)
+        return [
+            {"tool": "edit_memory", "input": {
+                "target_uri": nate_uri, "expected_version": 1,
+                "search": "- Lives in Denver.", "replacement": "- Lives in Boston.",
+                "abstract": "Nate lives in Boston.", "overview": "- Lives in Boston.",
+                "evidence_quote": "Nate moved to Boston.",
+                "update_activation": "Nate moved from Denver to Boston.",
+                "confidence": 0.96,
+            }},
+            _summary(source),
+        ]
+
+    llm = SimpleNamespace(complete_with_tools=Mock(side_effect=llm_fn))
+    api = MemoryWriteAPI(
+        fs, llm, extraction_mode="fast", graph_enabled=True, relation_store=Mock(),
+        directory_summary_enabled=False,
+    )
+    api._pipeline._extractors[0]._prefetcher = SimpleNamespace(prefetch_for_span=Mock(return_value=PrefetchResult(
+        messages=[f"URI: {nate_uri}\nVersion: 1\n{node_v1.content}"],
+        read_nodes={nate_uri: node_v1}, read_versions={nate_uri: 1},
+    )))
+
+    result = api.commit_session([{"role": "user", "content": source, "id": "m1"}], ctx, archive_id="archive-1")
+
+    llm.complete_with_tools.assert_called_once()
+    assert not result.get("degraded")
+    after = fs.read_node(nate_uri, ctx)
+    assert after.metadata["version"] == 3
+    assert "- Lives in Boston." in after.content
+    assert "- Plays chess." in after.content
+    assert after.metadata["update_activation"] == "Nate moved from Denver to Boston."
+
+
+def test_fast_replay_preserves_concurrent_context_metadata_updates():
+    fs = MemoryFS()
+    ctx = RequestContext("acme", "alice", "agent", "session", "trace")
+    nate_uri = URIResolver(SchemaRegistry()).resolve("entity", {"routing_key": "nate"}, ctx)
+    fs.write_node(ContextNode(
+        nate_uri, "MEMORY", "entity", 0, ctx.user_space_name(),
+        "Nate lives in Denver.", "- Lives in Denver.\n- Works at Acme.\n- Plays guitar.",
+        "# Nate\n\n## Details\n- Lives in Denver.\n- Works at Acme.\n- Plays guitar.",
+        {
+            "version": 1, "routing_key": "nate", "object_name": "Nate", "scope_ref": "",
+            "where": "Denver", "when": "2026-01-01", "who": "Nate",
+        },
+    ), ctx)
+    node_v1 = fs.read_node(nate_uri, ctx)
+    source = "Nate switched from guitar to piano."
+
+    def llm_fn(**kwargs):
+        cur = fs.read_node(nate_uri, ctx)
+        fs.write_node(ContextNode(
+            nate_uri, "MEMORY", "entity", 0, ctx.user_space_name(),
+            "Nate lives in Boston.", "- Lives in Boston.\n- Plays guitar.",
+            cur.content.replace("- Lives in Denver.", "- Lives in Boston."),
+            {**cur.metadata, "where": "Boston", "when": "2026-05-01", "expected_version": 1},
+        ), ctx)
+        return [
+            {"tool": "edit_memory", "input": {
+                "target_uri": nate_uri, "expected_version": 1,
+                "search": "- Plays guitar.", "replacement": "- Plays piano.",
+                "abstract": "Nate plays piano.", "overview": "- Plays piano.",
+                "evidence_quote": source, "confidence": 0.96,
+            }},
+            _summary(source),
+        ]
+
+    llm = SimpleNamespace(complete_with_tools=Mock(side_effect=llm_fn))
+    api = MemoryWriteAPI(fs, llm, extraction_mode="fast", directory_summary_enabled=False)
+    api._pipeline._extractors[0]._prefetcher = SimpleNamespace(prefetch_for_span=Mock(return_value=PrefetchResult(
+        messages=[f"URI: {nate_uri}\nVersion: 1\n{node_v1.content}"],
+        read_nodes={nate_uri: node_v1}, read_versions={nate_uri: 1},
+    )))
+
+    result = api.commit_session([{"role": "user", "content": source, "id": "m1"}], ctx, archive_id="archive-1")
+
+    llm.complete_with_tools.assert_called_once()
+    assert not result.get("degraded")
+    after = fs.read_node(nate_uri, ctx)
+    assert after.metadata["version"] == 3
+    assert "- Lives in Boston." in after.content
+    assert "- Plays piano." in after.content
+    assert after.metadata["where"] == "Boston"
+    assert after.metadata["when"] == "2026-05-01"
+
+
+def test_fast_whitespace_tolerance_never_strips_search_trailing_space_mid_line():
+    fs = MemoryFS()
+    ctx = RequestContext("acme", "alice", "agent", "session", "trace")
+    uri = URIResolver(SchemaRegistry()).resolve("entity", {"routing_key": "ticket"}, ctx)
+    fs.write_node(ContextNode(
+        uri, "MEMORY", "entity", 0, ctx.user_space_name(),
+        "Ticket 12345.", "- ID: 12345",
+        "# Ticket\n\n## Info\n- ID: 12345\n- Code: 123\n- Note: 123 foo",
+        {"version": 1, "routing_key": "ticket", "object_name": "Ticket", "scope_ref": ""},
+    ), ctx)
+    node_v1 = fs.read_node(uri, ctx)
+    source = "Ticket ID changed to 999 and code changed to 456."
+    llm = SimpleNamespace(complete_with_tools=Mock(side_effect=[
+        [
+            {"tool": "edit_memory", "input": {
+                "target_uri": uri, "expected_version": 1,
+                "search": "- ID: 123 ", "replacement": "- ID: 999",
+                "abstract": "Ticket 999.", "overview": "- ID: 999",
+                "evidence_quote": source, "confidence": 0.96,
+            }},
+            _summary(source),
+        ],
+        [
+            {"tool": "edit_memory", "input": {
+                "target_uri": uri, "expected_version": 1,
+                "search": "- Code: 123 ", "replacement": "- Code: 456",
+                "abstract": "Ticket 456.", "overview": "- Code: 456",
+                "evidence_quote": source, "confidence": 0.96,
+            }},
+            _summary(source),
+        ],
+    ]))
+    api = MemoryWriteAPI(fs, llm, extraction_mode="fast", directory_summary_enabled=False)
+    api._pipeline._extractors[0]._prefetcher = SimpleNamespace(prefetch_for_span=Mock(return_value=PrefetchResult(
+        messages=[f"URI: {uri}\nVersion: 1\n{node_v1.content}"],
+        read_nodes={uri: node_v1}, read_versions={uri: 1},
+    )))
+
+    # Trailing space in "- ID: 123 " must NOT match mid-line prefix of "- ID: 12345".
+    res1 = api.commit_session([{"role": "user", "content": source, "id": "m1"}], ctx, archive_id="a1")
+    assert res1["degraded"] is True
+    assert fs.read_node(uri, ctx).metadata["version"] == 1
+    assert "- ID: 12345" in fs.read_node(uri, ctx).content
+    assert "99945" not in fs.read_node(uri, ctx).content
+
+    # Trailing space in "- Code: 123 " IS allowed when content has an actual line end after "123".
+    res2 = api.commit_session([{"role": "user", "content": source, "id": "m2"}], ctx, archive_id="a2")
+    assert not res2.get("degraded")
+    node_v2 = fs.read_node(uri, ctx)
+    assert node_v2.metadata["version"] == 2
+    assert "- Code: 456\n" in node_v2.content
+    assert "- ID: 12345\n" in node_v2.content
+
+
+@pytest.mark.parametrize("change", ["scope_ref", "object_name"])
+def test_fast_replay_rejects_concurrent_identity_or_scope_change(change):
+    fs = MemoryFS()
+    ctx = RequestContext("acme", "alice", "agent", "session", "trace")
+    uri = URIResolver(SchemaRegistry()).resolve("entity", {"routing_key": "atlas"}, ctx)
+    fs.write_node(ContextNode(
+        uri, "MEMORY", "entity", 0, ctx.user_space_name(),
+        "Atlas in Project A.", "- Status: alpha",
+        "# Atlas\n\n## Details\n- Status: alpha\n- Owner: Alice",
+        {"version": 1, "routing_key": "atlas", "object_name": "Atlas", "scope_ref": "Project A"},
+    ), ctx)
+    node_v1 = fs.read_node(uri, ctx)
+    source = "Atlas status changed to beta and Fern is a cat."
+
+    def llm_fn(**kwargs):
+        cur = fs.read_node(uri, ctx)
+        updated_meta = {**cur.metadata, "expected_version": 1}
+        if change == "scope_ref":
+            updated_meta["scope_ref"] = "Project B"
+        else:
+            updated_meta["object_name"] = "Orion"
+            updated_meta["object_name_aliases"] = ["Orion"]
+        fs.write_node(ContextNode(
+            uri, "MEMORY", "entity", 0, ctx.user_space_name(),
+            "Updated node.", "- Status: alpha",
+            "# Atlas\n\n## Details\n- Status: alpha\n- Owner: Bob",
+            updated_meta,
+        ), ctx)
+        return [
+            {"tool": "edit_memory", "input": {
+                "target_uri": uri, "expected_version": 1,
+                "search": "- Status: alpha", "replacement": "- Status: beta",
+                "abstract": "Atlas is beta.", "overview": "- Status: beta",
+                "evidence_quote": "Atlas status changed to beta", "confidence": 0.96,
+            }},
+            {"tool": "extract_entity", "input": {
+                "object_name": "Fern", "scope_ref": "", "routing_key": "fern",
+                "abstract": "Fern is a cat.", "overview": "- Fern is a cat.",
+                "content": "# Fern\n\n## Identity\n- Fern is a cat.", "confidence": 0.95,
+            }},
+            _summary(source),
+        ]
+
+    llm = SimpleNamespace(complete_with_tools=Mock(side_effect=llm_fn))
+    api = MemoryWriteAPI(fs, llm, extraction_mode="fast", directory_summary_enabled=False)
+    api._pipeline._extractors[0]._prefetcher = SimpleNamespace(prefetch_for_span=Mock(return_value=PrefetchResult(
+        messages=[f"URI: {uri}\nVersion: 1\n{node_v1.content}"],
+        read_nodes={uri: node_v1}, read_versions={uri: 1},
+    )))
+
+    result = api.commit_session([{"role": "user", "content": source, "id": "m1"}], ctx, archive_id="a1")
+
+    llm.complete_with_tools.assert_called_once()
+    assert result["degraded"] is True
+    assert result["fast_partial"] is True
+    assert [f["target_uri"] for f in result["failed_nodes"]] == [uri]
+    after = fs.read_node(uri, ctx)
+    assert after.metadata["version"] == 2
+    assert "- Status: alpha" in after.content
+    assert "- Status: beta" not in after.content
+
+
+def test_fast_replay_succeeds_for_coalesced_multi_step_incremental_edits():
+    fs = MemoryFS()
+    ctx = RequestContext("acme", "alice", "agent", "session", "trace")
+    uri = URIResolver(SchemaRegistry()).resolve("entity", {"routing_key": "nate"}, ctx)
+    fs.write_node(ContextNode(
+        uri, "MEMORY", "entity", 0, ctx.user_space_name(),
+        "Nate lives in Denver.", "- Lives in Denver.\n- Works at Acme.\n- Enjoys hiking.",
+        "# Nate\n\n## Details\n- Lives in Denver.\n- Works at Acme.\n- Enjoys hiking.",
+        {"version": 1, "routing_key": "nate", "object_name": "Nate", "scope_ref": ""},
+    ), ctx)
+    node_v1 = fs.read_node(uri, ctx)
+    source = "Nate moved to Boston and Nate now works at Beta."
+
+    def llm_fn(**kwargs):
+        cur = fs.read_node(uri, ctx)
+        fs.write_node(ContextNode(
+            uri, "MEMORY", "entity", 0, ctx.user_space_name(),
+            cur.abstract, cur.overview, cur.content + "\n- Plays chess.",
+            {**cur.metadata, "expected_version": 1},
+        ), ctx)
+        return [
+            {"tool": "edit_memory", "input": {
+                "target_uri": uri, "expected_version": 1,
+                "search": "- Lives in Denver.", "replacement": "- Lives in Boston.",
+                "abstract": "Nate lives in Boston.", "overview": "- Lives in Boston.",
+                "evidence_quote": "Nate moved to Boston", "confidence": 0.96,
+            }},
+            {"tool": "edit_memory", "input": {
+                "target_uri": uri, "expected_version": 1,
+                "search": "- Works at Acme.", "replacement": "- Works at Beta.",
+                "abstract": "Nate lives in Boston and works at Beta.",
+                "overview": "- Lives in Boston.\n- Works at Beta.",
+                "evidence_quote": "Nate now works at Beta.", "confidence": 0.95,
+            }},
+            _summary(source),
+        ]
+
+    llm = SimpleNamespace(complete_with_tools=Mock(side_effect=llm_fn))
+    api = MemoryWriteAPI(fs, llm, extraction_mode="fast", directory_summary_enabled=False)
+    api._pipeline._extractors[0]._prefetcher = SimpleNamespace(prefetch_for_span=Mock(return_value=PrefetchResult(
+        messages=[f"URI: {uri}\nVersion: 1\n{node_v1.content}"],
+        read_nodes={uri: node_v1}, read_versions={uri: 1},
+    )))
+
+    result = api.commit_session([{"role": "user", "content": source, "id": "m1"}], ctx, archive_id="a1")
+
+    llm.complete_with_tools.assert_called_once()
+    assert not result.get("degraded")
+    after = fs.read_node(uri, ctx)
+    assert after.metadata["version"] == 3
+    assert "- Lives in Boston." in after.content
+    assert "- Works at Beta." in after.content
+    assert "- Plays chess." in after.content
+
+
+@pytest.mark.parametrize("mode", ["non_conflicting", "conflicting"])
+def test_fast_uncheckpointed_write_time_conflict_replays_or_records_partial_failure(mode):
+    fs = MemoryFS()
+    ctx = RequestContext("acme", "alice", "agent", "session", "trace")
+    uri = URIResolver(SchemaRegistry()).resolve("entity", {"routing_key": "nate"}, ctx)
+    fs.write_node(ContextNode(
+        uri, "MEMORY", "entity", 0, ctx.user_space_name(),
+        "Nate lives in Denver.", "- Lives in Denver.",
+        "# Nate\n\n## Details\n- Lives in Denver.\n- Works at Acme.",
+        {"version": 1, "routing_key": "nate", "object_name": "Nate", "scope_ref": ""},
+    ), ctx)
+    node_v1 = fs.read_node(uri, ctx)
+    source = "Nate moved to Boston and Fern is his cat."
+    llm = SimpleNamespace(complete_with_tools=Mock(return_value=[
+        {"tool": "edit_memory", "input": {
+            "target_uri": uri, "expected_version": 1,
+            "search": "- Lives in Denver.", "replacement": "- Lives in Boston.",
+            "abstract": "Nate lives in Boston.", "overview": "- Lives in Boston.",
+            "evidence_quote": "Nate moved to Boston", "confidence": 0.96,
+        }},
+        {"tool": "extract_entity", "input": {
+            "object_name": "Fern", "scope_ref": "", "routing_key": "fern",
+            "abstract": "Fern is Nate's cat.", "overview": "- Nate's cat.",
+            "content": "# Fern\n\n## Identity\n- Nate's cat.", "confidence": 0.95,
+        }},
+        _summary(source),
+    ]))
+    api = MemoryWriteAPI(fs, llm, extraction_mode="fast", directory_summary_enabled=False)
+    api._pipeline._extractors[0]._prefetcher = SimpleNamespace(prefetch_for_span=Mock(return_value=PrefetchResult(
+        messages=[f"URI: {uri}\nVersion: 1\n{node_v1.content}"],
+        read_nodes={uri: node_v1}, read_versions={uri: 1},
+    )))
+
+    def concurrent_after_precheck():
+        cur = fs.read_node(uri, ctx)
+        body = (
+            cur.content + "\n- Plays chess."
+            if mode == "non_conflicting"
+            else cur.content.replace("- Lives in Denver.", "- Lives in Austin.")
+        )
+        fs.write_node(ContextNode(
+            uri, "MEMORY", "entity", 0, ctx.user_space_name(),
+            cur.abstract, cur.overview, body, {**cur.metadata, "expected_version": 1},
+        ), ctx)
+
+    result = api.commit_session(
+        [{"role": "user", "content": source, "id": "m1"}],
+        ctx, archive_id="a1", before_write=concurrent_after_precheck,
+    )
+
+    llm.complete_with_tools.assert_called_once()
+    assert result["writes_failed"] == 0
+    after = fs.read_node(uri, ctx)
+    if mode == "non_conflicting":
+        assert not result.get("degraded")
+        assert result["writes_completed"] == 3
+        assert after.metadata["version"] == 3
+        assert "- Lives in Boston." in after.content
+        assert "- Plays chess." in after.content
+    else:
+        assert result["degraded"] is True
+        assert result["fast_partial"] is True
+        assert result["writes_completed"] == 2
+        assert [f["target_uri"] for f in result["failed_nodes"]] == [uri]
+        assert after.metadata["version"] == 2
+        assert "- Lives in Austin." in after.content
+
+
+def test_fast_preference_card_normalization_preserves_heading_semantics_and_rejects_lossy_empty_headings():
+    fs = MemoryFS()
+    ctx = RequestContext("acme", "alice", "agent", "session", "trace")
+    source = "我对花生过敏，我喜欢苹果，不吃辣。"
+    llm = SimpleNamespace(complete_with_tools=Mock(side_effect=[
+        [
+            {"tool": "extract_preference", "input": {
+                "object_name": "饮食", "scope_ref": "", "routing_key": "diet",
+                "abstract": "用户的饮食过敏与偏好。",
+                "overview": "- 过敏：花生\n- 喜欢：苹果",
+                "content": "# 饮食\n## 过敏\n- 花生\n## 喜欢\n- 苹果",
+                "confidence": 0.96,
+            }},
+            _summary(source),
+        ],
+        [
+            {"tool": "extract_preference", "input": {
+                "object_name": "饮食禁忌", "scope_ref": "", "routing_key": "diet_taboo",
+                "abstract": "用户的饮食禁忌。",
+                "overview": "- 不吃辣\n- 喜欢：苹果",
+                "content": "# 饮食禁忌\n## 不吃辣\n## 喜欢\n- 苹果",
+                "confidence": 0.96,
+            }},
+            _summary(source),
+        ],
+    ]))
+    api = MemoryWriteAPI(fs, llm, extraction_mode="fast", card_format_enabled=True, directory_summary_enabled=False)
+
+    res1 = api.commit_session([{"role": "user", "content": source, "id": "m1"}], ctx, archive_id="a1")
+    assert not res1.get("degraded")
+    pref_plans = [p for p in res1["plans"] if "/preferences/" in p["target_uri"]]
+    assert len(pref_plans) == 1
+    assert fs.read_node(pref_plans[0]["target_uri"], ctx).content == "# 饮食\n- 过敏: 花生\n- 喜欢: 苹果"
+
+    res2 = api.commit_session([{"role": "user", "content": source, "id": "m2"}], ctx, archive_id="a2")
+    assert res2["degraded"] is True
+    assert res2["fast_partial"] is True
+    assert [f["tool"] for f in res2["failed_nodes"]] == ["extract_preference"]
+
+
+def test_fast_as_bullet_preserves_negative_signs_flags_and_emphasis():
+    fs = MemoryFS()
+    ctx = RequestContext("acme", "alice", "agent", "session", "trace")
+    source = "该传感器支持的最低温度为 -5 °C，支持 --verbose 参数和 *high* 精度模式。"
+    llm = SimpleNamespace(complete_with_tools=Mock(return_value=[
+        {"tool": "extract_entity", "input": {
+            "object_name": "Sensor", "scope_ref": "", "routing_key": "sensor",
+            "abstract": "传感器最低工作温度为 -5 °C。",
+            "overview": "-5 °C 是最低温度\n--verbose 启用日志\n*high* 精度模式",
+            "content": "# Sensor\n## Specs\n-5 °C 是最低温度\n--verbose 启用日志\n*high* 精度模式\n-\n•内置校准",
+            "confidence": 0.96,
+        }},
+        _summary(source),
+    ]))
+    api = MemoryWriteAPI(fs, llm, extraction_mode="fast", card_format_enabled=True, directory_summary_enabled=False)
+
+    result = api.commit_session([{"role": "user", "content": source, "id": "m1"}], ctx, archive_id="a1")
+
+    assert not result.get("degraded")
+    uri = URIResolver(SchemaRegistry()).resolve("entity", {"routing_key": "sensor"}, ctx)
+    node = fs.read_node(uri, ctx)
+    assert node.content == (
+        "# Sensor\n\n## Specs\n- -5 °C 是最低温度\n- --verbose 启用日志\n- *high* 精度模式\n- 内置校准"
+    )
+    assert node.overview == "- -5 °C 是最低温度\n- --verbose 启用日志\n- *high* 精度模式"
+
+
+def test_fast_entity_card_normalization_preserves_nested_heading_hierarchy():
+    fs = MemoryFS()
+    ctx = RequestContext("acme", "alice", "agent", "session", "trace")
+    source = "Alice 对花生和青霉素过敏，常用标签 #medical。"
+    llm = SimpleNamespace(complete_with_tools=Mock(return_value=[
+        {"tool": "extract_entity", "input": {
+            "object_name": "Alice", "scope_ref": "", "routing_key": "alice",
+            "abstract": "Alice 的过敏信息。",
+            "overview": "- 对花生和青霉素过敏",
+            "content": "# Alice\n## 过敏\n### 食物\n- 花生\n### 药物\n- 青霉素\n## 标签\n#medical",
+            "confidence": 0.96,
+        }},
+        _summary(source),
+    ]))
+    api = MemoryWriteAPI(fs, llm, extraction_mode="fast", card_format_enabled=True, directory_summary_enabled=False)
+
+    result = api.commit_session([{"role": "user", "content": source, "id": "m1"}], ctx, archive_id="a1")
+
+    assert not result.get("degraded")
+    uri = URIResolver(SchemaRegistry()).resolve("entity", {"routing_key": "alice"}, ctx)
+    node = fs.read_node(uri, ctx)
+    assert node.content == (
+        "# Alice\n\n## 过敏 / 食物\n- 花生\n\n## 过敏 / 药物\n- 青霉素\n\n## 标签\n- #medical"
+    )
+
+
+def test_fast_replay_salvages_plain_text_append_when_card_format_enabled():
+    fs = MemoryFS()
+    ctx = RequestContext("acme", "alice", "agent", "session", "trace")
+    uri = URIResolver(SchemaRegistry()).resolve("entity", {"routing_key": "nate"}, ctx)
+    fs.write_node(ContextNode(
+        uri, "MEMORY", "entity", 0, ctx.user_space_name(),
+        "Nate lives in Denver.", "- Lives in Denver.",
+        "# Nate\n\n## Details\n- Lives in Denver.",
+        {"version": 1, "routing_key": "nate", "object_name": "Nate", "scope_ref": ""},
+    ), ctx)
+    node_v1 = fs.read_node(uri, ctx)
+    source = "Nate plays chess."
+
+    def llm_with_concurrent_append(**kwargs):
+        cur = fs.read_node(uri, ctx)
+        fs.write_node(ContextNode(
+            uri, "MEMORY", "entity", 0, ctx.user_space_name(),
+            cur.abstract, cur.overview, cur.content + "\n- Works at Acme.",
+            {**cur.metadata, "expected_version": 1},
+        ), ctx)
+        return [
+            {"tool": "append_memory", "input": {
+                "target_uri": uri, "expected_version": 1,
+                "text": "Plays chess.",
+                "abstract": "Nate plays chess.", "overview": "- Lives in Denver.\n- Plays chess.",
+                "evidence_quote": source, "confidence": 0.96,
+            }},
+            _summary(source),
+        ]
+
+    llm = SimpleNamespace(complete_with_tools=Mock(side_effect=llm_with_concurrent_append))
+    api = MemoryWriteAPI(fs, llm, extraction_mode="fast", card_format_enabled=True, directory_summary_enabled=False)
+    api._pipeline._extractors[0]._prefetcher = SimpleNamespace(prefetch_for_span=Mock(return_value=PrefetchResult(
+        messages=[f"URI: {uri}\nVersion: 1\n{node_v1.content}"],
+        read_nodes={uri: node_v1}, read_versions={uri: 1},
+    )))
+
+    result = api.commit_session([{"role": "user", "content": source, "id": "m1"}], ctx, archive_id="a1")
+
+    llm.complete_with_tools.assert_called_once()
+    assert not result.get("degraded")
+    after = fs.read_node(uri, ctx)
+    assert after.metadata["version"] == 3
+    assert after.content == "# Nate\n\n## Details\n- Lives in Denver.\n- Works at Acme.\n- Plays chess."
+
+
+def test_fast_fallback_summary_excludes_stale_snapshot_facts_from_incremental_updates():
+    fs = MemoryFS()
+    ctx = RequestContext("acme", "alice", "agent", "session", "trace")
+    uris = URIResolver(SchemaRegistry())
+    nate_uri = uris.resolve("entity", {"routing_key": "nate"}, ctx)
+    melanie_uri = uris.resolve("entity", {"routing_key": "melanie"}, ctx)
+    fs.write_node(ContextNode(
+        nate_uri, "MEMORY", "entity", 0, ctx.user_space_name(),
+        "Nate lives in Denver.", "- Lives in Denver.",
+        "# Nate\n\n## Details\n- Lives in Denver.",
+        {"version": 1, "routing_key": "nate", "object_name": "Nate", "scope_ref": ""},
+    ), ctx)
+    fs.write_node(ContextNode(
+        melanie_uri, "MEMORY", "entity", 0, ctx.user_space_name(),
+        "Melanie paints landscapes.", "- Paints landscapes.",
+        "# Melanie\n\n## Art\n- Paints landscapes.",
+        {"version": 1, "routing_key": "melanie", "object_name": "Melanie", "scope_ref": ""},
+    ), ctx)
+    nate_v1 = fs.read_node(nate_uri, ctx)
+    melanie_v1 = fs.read_node(melanie_uri, ctx)
+    source = "Nate moved to Boston and Melanie started sculpting."
+
+    def llm_with_conflict(**kwargs):
+        m = fs.read_node(melanie_uri, ctx)
+        fs.write_node(ContextNode(
+            melanie_uri, "MEMORY", "entity", 0, ctx.user_space_name(),
+            "Melanie paints portraits.", "- Paints portraits.",
+            "# Melanie\n\n## Art\n- Paints portraits.",
+            {**m.metadata, "expected_version": 1},
+        ), ctx)
+        return [
+            {"tool": "edit_memory", "input": {
+                "target_uri": nate_uri, "expected_version": 1,
+                "search": "- Lives in Denver.", "replacement": "- Lives in Boston.",
+                "abstract": "Nate lives in Boston.", "overview": "- Lives in Boston.",
+                "evidence_quote": "Nate moved to Boston", "confidence": 0.96,
+            }},
+            {"tool": "edit_memory", "input": {
+                "target_uri": melanie_uri, "expected_version": 1,
+                "search": "- Paints landscapes.", "replacement": "- Paints landscapes and sculpts.",
+                "abstract": "Melanie paints landscapes and sculpts.",
+                "overview": "- Paints landscapes.\n- Sculpting clay.",
+                "evidence_quote": "Melanie started sculpting.", "confidence": 0.96,
+            }},
+        ]
+
+    llm = SimpleNamespace(complete_with_tools=Mock(side_effect=llm_with_conflict))
+    api = MemoryWriteAPI(fs, llm, extraction_mode="fast", directory_summary_enabled=False)
+    api._pipeline._extractors[0]._prefetcher = SimpleNamespace(prefetch_for_span=Mock(return_value=PrefetchResult(
+        messages=[
+            f"URI: {nate_uri}\nVersion: 1\n{nate_v1.content}",
+            f"URI: {melanie_uri}\nVersion: 1\n{melanie_v1.content}",
+        ],
+        read_nodes={nate_uri: nate_v1, melanie_uri: melanie_v1},
+        read_versions={nate_uri: 1, melanie_uri: 1},
+    )))
+
+    result = api.commit_session([{"role": "user", "content": source, "id": "m1"}], ctx, archive_id="a1")
+
+    assert result["degraded"] is True
+    assert [f["target_uri"] for f in result["failed_nodes"]] == [melanie_uri]
+    summaries = [
+        fs.read_node(plan["target_uri"], ctx) for plan in result["plans"]
+        if plan["action"] != "skip" and fs.read_node(plan["target_uri"], ctx).category == "session_summary"
+    ]
+    assert len(summaries) == 1
+    assert source in summaries[0].content
+    assert "landscapes" not in summaries[0].content
+
+
+@pytest.mark.parametrize("mode", ["non_conflicting", "conflicting"])
+def test_fast_checkpointed_write_replays_or_isolates_resolver_version_value_error(mode):
+    from service.extraction_checkpoint import ExtractionBatchJournal
+    from session.session_manager import SessionManager
+
+    fs = MemoryFS()
+    ctx = RequestContext("acme", "alice", "agent", "session", "trace")
+    manager = SessionManager(get_context_fs=lambda: fs, session_state_bridge_enabled=False)
+    source = "Nate moved to Boston."
+    manager.add_message(ctx.session_id, "user", source, ctx, message_id="m1")
+    buf = manager.get_or_create(ctx.session_id, ctx)
+    journal = ExtractionBatchJournal(
+        manager, buf, ctx, list(buf.messages),
+        archive_id="a1", messages=[{"role": "user", "content": source, "id": "m1"}],
+        session_time=None, session_summary="", tool_stats_text="",
+        client_request_id=f"req-resolver-ve-{mode}",
+        extraction_config={"engine": "llm", "extraction_mode": "fast"},
+    )
+    uri = URIResolver(SchemaRegistry()).resolve("entity", {"routing_key": "nate"}, ctx)
+    fs.write_node(ContextNode(
+        uri, "MEMORY", "entity", 0, ctx.user_space_name(),
+        "Nate lives in Denver.", "- Lives in Denver.",
+        "# Nate\n\n## Details\n- Lives in Denver.\n- Works at Acme.",
+        {"version": 1, "routing_key": "nate", "object_name": "Nate", "scope_ref": ""},
+    ), ctx)
+    node_v1 = fs.read_node(uri, ctx)
+    llm = SimpleNamespace(complete_with_tools=Mock(return_value=[
+        {"tool": "edit_memory", "input": {
+            "target_uri": uri, "expected_version": 1,
+            "search": "- Lives in Denver.", "replacement": "- Lives in Boston.",
+            "abstract": "Nate lives in Boston.", "overview": "- Lives in Boston.",
+            "evidence_quote": source, "confidence": 0.96,
+        }},
+        _summary(source),
+    ]))
+    api = MemoryWriteAPI(fs, llm, extraction_mode="fast", directory_summary_enabled=False)
+    api._pipeline._extractors[0]._prefetcher = SimpleNamespace(prefetch_for_span=Mock(return_value=PrefetchResult(
+        messages=[f"URI: {uri}\nVersion: 1\n{node_v1.content}"],
+        read_nodes={uri: node_v1}, read_versions={uri: 1},
+    )))
+
+    resolver = api._session_writer._identity_resolver
+    orig_write_once = resolver._write_once
+    injected = [False]
+
+    def bump_before_write_once(candidate, request_ctx, commit):
+        if candidate.target_uri == uri and not injected[0]:
+            injected[0] = True
+            cur = fs.read_node(uri, request_ctx)
+            body = (
+                cur.content + "\n- Plays chess."
+                if mode == "non_conflicting"
+                else cur.content.replace("- Lives in Denver.", "- Lives in Austin.")
+            )
+            fs.write_node(ContextNode(
+                uri, "MEMORY", "entity", 0, request_ctx.user_space_name(),
+                cur.abstract, cur.overview, body, {**cur.metadata, "expected_version": 1},
+            ), request_ctx)
+        return orig_write_once(candidate, request_ctx, commit)
+
+    resolver._write_once = bump_before_write_once
+
+    result = api.commit_session(
+        [{"role": "user", "content": source, "id": "m1"}],
+        ctx, archive_id="a1", candidate_checkpoint=journal.checkpoint("chunk:0"),
+    )
+
+    llm.complete_with_tools.assert_called_once()
+    assert result["writes_failed"] == 0
+    after = fs.read_node(uri, ctx)
+    if mode == "non_conflicting":
+        assert not result.get("degraded")
+        assert result["writes_completed"] == 2
+        assert after.metadata["version"] == 3
+        assert "- Lives in Boston." in after.content
+        assert "- Plays chess." in after.content
+    else:
+        assert result["degraded"] is True
+        assert result["fast_partial"] is True
+        assert result["writes_completed"] == 1
+        assert [f["target_uri"] for f in result["failed_nodes"]] == [uri]
+        assert after.metadata["version"] == 2
+        assert "- Lives in Austin." in after.content
+
+
+def test_fast_replay_rejects_edit_when_match_moved_to_different_section_or_context():
+    fs = MemoryFS()
+    ctx = RequestContext("acme", "alice", "agent", "session", "trace")
+    uri = URIResolver(SchemaRegistry()).resolve("entity", {"routing_key": "nate"}, ctx)
+    v1_content = (
+        "# Nate\n\n"
+        "## Current\n"
+        "- Lives in Denver.\n\n"
+        "## History\n"
+        "- Graduated in 2020."
+    )
+    fs.write_node(ContextNode(
+        uri, "MEMORY", "entity", 0, ctx.user_space_name(),
+        "Nate lives in Denver.", "- Lives in Denver.", v1_content,
+        {"version": 1, "routing_key": "nate", "object_name": "Nate", "scope_ref": ""},
+    ), ctx)
+    node_v1 = fs.read_node(uri, ctx)
+    source = "Nate moved to Boston."
+
+    def llm_with_concurrent_move(**kwargs):
+        cur = fs.read_node(uri, ctx)
+        v2_content = (
+            "# Nate\n\n"
+            "## Current\n"
+            "- Lives in Austin.\n\n"
+            "## History\n"
+            "- Graduated in 2020.\n"
+            "- Lives in Denver."
+        )
+        fs.write_node(ContextNode(
+            uri, "MEMORY", "entity", 0, ctx.user_space_name(),
+            cur.abstract, cur.overview, v2_content,
+            {**cur.metadata, "expected_version": 1},
+        ), ctx)
+        return [
+            {"tool": "edit_memory", "input": {
+                "target_uri": uri, "expected_version": 1,
+                "search": "- Lives in Denver.", "replacement": "- Lives in Boston.",
+                "abstract": "Nate lives in Boston.", "overview": "- Lives in Boston.",
+                "evidence_quote": source, "confidence": 0.96,
+            }},
+            _summary(source),
+        ]
+
+    llm = SimpleNamespace(complete_with_tools=Mock(side_effect=llm_with_concurrent_move))
+    api = MemoryWriteAPI(fs, llm, extraction_mode="fast", card_format_enabled=True, directory_summary_enabled=False)
+    api._pipeline._extractors[0]._prefetcher = SimpleNamespace(prefetch_for_span=Mock(return_value=PrefetchResult(
+        messages=[f"URI: {uri}\nVersion: 1\n{node_v1.content}"],
+        read_nodes={uri: node_v1}, read_versions={uri: 1},
+    )))
+
+    result = api.commit_session([{"role": "user", "content": source, "id": "m1"}], ctx, archive_id="a1")
+
+    llm.complete_with_tools.assert_called_once()
+    assert result["degraded"] is True
+    assert result["fast_partial"] is True
+    assert [f["target_uri"] for f in result["failed_nodes"]] == [uri]
+    after = fs.read_node(uri, ctx)
+    assert after.metadata["version"] == 2
+    assert "- Lives in Austin." in after.content
+    assert "- Lives in Denver." in after.content.split("## History", 1)[-1]
+    assert "- Lives in Boston." not in after.content
+
+
+def test_fast_append_memory_dedup_requires_complete_entry_not_substring():
+    fs = MemoryFS()
+    ctx = RequestContext("acme", "alice", "agent", "session", "trace")
+    uri = URIResolver(SchemaRegistry()).resolve("entity", {"routing_key": "nate"}, ctx)
+    fs.write_node(ContextNode(
+        uri, "MEMORY", "entity", 0, ctx.user_space_name(),
+        "Nate has pet Max.", "- Max", "# Nate\n\n## Pets\n- Max",
+        {"version": 1, "routing_key": "nate", "object_name": "Nate", "scope_ref": ""},
+    ), ctx)
+    node_v1 = fs.read_node(uri, ctx)
+    source = "Nate also adopted Fern."
+
+    def llm_with_concurrent_prefix_collision(**kwargs):
+        cur = fs.read_node(uri, ctx)
+        fs.write_node(ContextNode(
+            uri, "MEMORY", "entity", 0, ctx.user_space_name(),
+            cur.abstract, cur.overview, cur.content + "\n- Fern Jr.",
+            {**cur.metadata, "expected_version": 1},
+        ), ctx)
+        return [
+            {"tool": "append_memory", "input": {
+                "target_uri": uri, "expected_version": 1,
+                "text": "- Fern",
+                "abstract": "Nate has pets Max and Fern.", "overview": "- Max\n- Fern",
+                "evidence_quote": source, "confidence": 0.96,
+            }},
+            _summary(source),
+        ]
+
+    llm = SimpleNamespace(complete_with_tools=Mock(side_effect=llm_with_concurrent_prefix_collision))
+    api = MemoryWriteAPI(fs, llm, extraction_mode="fast", card_format_enabled=True, directory_summary_enabled=False)
+    api._pipeline._extractors[0]._prefetcher = SimpleNamespace(prefetch_for_span=Mock(return_value=PrefetchResult(
+        messages=[f"URI: {uri}\nVersion: 1\n{node_v1.content}"],
+        read_nodes={uri: node_v1}, read_versions={uri: 1},
+    )))
+
+    result = api.commit_session([{"role": "user", "content": source, "id": "m1"}], ctx, archive_id="a1")
+
+    assert not result.get("degraded")
+    after = fs.read_node(uri, ctx)
+    assert after.metadata["version"] == 3
+    lines = [line.strip() for line in after.content.splitlines()]
+    assert "- Fern Jr." in lines
+    assert "- Fern" in lines
+
+    # Exact duplicate entry is still deduplicated without repeating.
+    llm2 = SimpleNamespace(complete_with_tools=Mock(return_value=[
+        {"tool": "append_memory", "input": {
+            "target_uri": uri, "expected_version": 3,
+            "text": "- Fern",
+            "abstract": "Nate has pets Max, Fern Jr. and Fern.", "overview": "- Max\n- Fern Jr.\n- Fern",
+            "evidence_quote": source, "confidence": 0.96,
+        }},
+        _summary(source),
+    ]))
+    api2 = MemoryWriteAPI(fs, llm2, extraction_mode="fast", card_format_enabled=True, directory_summary_enabled=False)
+    api2._pipeline._extractors[0]._prefetcher = SimpleNamespace(prefetch_for_span=Mock(return_value=PrefetchResult(
+        messages=[f"URI: {uri}\nVersion: 3\n{after.content}"],
+        read_nodes={uri: after}, read_versions={uri: 3},
+    )))
+    api2.commit_session([{"role": "user", "content": source, "id": "m2"}], ctx, archive_id="a2")
+    final_lines = [line.strip() for line in fs.read_node(uri, ctx).content.splitlines()]
+    assert final_lines.count("- Fern") == 1
+
+
+def test_fast_oversized_content_degrades_instead_of_silently_truncating_trailing_facts():
+    from core.errors import NodeNotFoundError
+    from core.validation import MAX_CONTENT_LEN
+
+    fs = MemoryFS()
+    ctx = RequestContext("acme", "alice", "agent", "session", "trace")
+    uris = URIResolver(SchemaRegistry())
+    alice_uri = uris.resolve("entity", {"routing_key": "alice"}, ctx)
+    bob_uri = uris.resolve("entity", {"routing_key": "bob"}, ctx)
+    fs.write_node(ContextNode(
+        bob_uri, "MEMORY", "entity", 0, ctx.user_space_name(),
+        "Bob lives in NYC.", "- Lives in NYC.", "# Bob\n\n## Details\n- Lives in NYC.",
+        {"version": 1, "routing_key": "bob", "object_name": "Bob", "scope_ref": ""},
+    ), ctx)
+    bob_v1 = fs.read_node(bob_uri, ctx)
+    source = "Alice has a long note and is allergic to peanuts. Bob also has a long note."
+    oversized = "- Long log: " + ("A" * MAX_CONTENT_LEN)
+    llm = SimpleNamespace(complete_with_tools=Mock(return_value=[
+        {"tool": "extract_entity", "input": {
+            "object_name": "Alice", "scope_ref": "", "routing_key": "alice",
+            "abstract": "Alice is allergic to peanuts.",
+            "overview": "- Lives in Seattle.\n- Allergic to peanuts.",
+            "content": f"# Alice\n\n## Details\n- Lives in Seattle.\n{oversized}\n- Allergic to peanuts.",
+            "confidence": 0.96,
+        }},
+        {"tool": "append_memory", "input": {
+            "target_uri": bob_uri, "expected_version": 1,
+            "text": f"{oversized}\n- Plays violin.",
+            "abstract": "Bob plays violin.", "overview": "- Lives in NYC.\n- Plays violin.",
+            "evidence_quote": "Bob also has a long note.", "confidence": 0.96,
+        }},
+        _summary(source),
+    ]))
+    api = MemoryWriteAPI(fs, llm, extraction_mode="fast", card_format_enabled=True, directory_summary_enabled=False)
+    api._pipeline._extractors[0]._prefetcher = SimpleNamespace(prefetch_for_span=Mock(return_value=PrefetchResult(
+        messages=[f"URI: {bob_uri}\nVersion: 1\n{bob_v1.content}"],
+        read_nodes={bob_uri: bob_v1}, read_versions={bob_uri: 1},
+    )))
+
+    result = api.commit_session([{"role": "user", "content": source, "id": "m1"}], ctx, archive_id="a1")
+
+    assert result["degraded"] is True
+    assert result["fast_partial"] is True
+    assert result["writes_completed"] == 1  # summary only; neither oversized card silently truncated
+    assert [f["tool"] for f in result["failed_nodes"]] == ["extract_entity", "append_memory"]
+    with pytest.raises(NodeNotFoundError):
+        fs.read_node(alice_uri, ctx)
+    bob_after = fs.read_node(bob_uri, ctx)
+    assert bob_after.metadata["version"] == 1
+    assert bob_after.content == bob_v1.content
+
+
+def test_fast_entity_card_rejects_lossy_empty_fact_heading():
+    from core.errors import NodeNotFoundError
+
+    fs = MemoryFS()
+    ctx = RequestContext("acme", "alice", "agent", "session", "trace")
+    source = "Alice 不吃辣，喜欢徒步。"
+    llm = SimpleNamespace(complete_with_tools=Mock(side_effect=[
+        [
+            {"tool": "extract_entity", "input": {
+                "object_name": "Alice", "scope_ref": "", "routing_key": "alice",
+                "abstract": "Alice 不吃辣，喜欢徒步。",
+                "overview": "- 不吃辣\n- 喜欢徒步",
+                "content": "# Alice\n## 不吃辣\n## 爱好\n- 徒步",
+                "confidence": 0.96,
+            }},
+            _summary(source),
+        ],
+        [
+            {"tool": "extract_entity", "input": {
+                "object_name": "Alice", "scope_ref": "", "routing_key": "alice",
+                "abstract": "Alice 喜欢徒步，不吃辣。",
+                "overview": "- 喜欢徒步\n- 不吃辣",
+                "content": "# Alice\n## 爱好\n- 徒步\n## 不吃辣",
+                "confidence": 0.96,
+            }},
+            _summary(source),
+        ],
+    ]))
+    api = MemoryWriteAPI(fs, llm, extraction_mode="fast", card_format_enabled=True, directory_summary_enabled=False)
+    alice_uri = URIResolver(SchemaRegistry()).resolve("entity", {"routing_key": "alice"}, ctx)
+
+    for idx in (1, 2):
+        res = api.commit_session([{"role": "user", "content": source, "id": f"m{idx}"}], ctx, archive_id=f"a{idx}")
+        assert res["degraded"] is True
+        assert res["fast_partial"] is True
+        assert [f["tool"] for f in res["failed_nodes"]] == ["extract_entity"]
+        with pytest.raises(NodeNotFoundError):
+            fs.read_node(alice_uri, ctx)
+
+
+def test_fast_unhashable_expected_version_isolates_candidate_without_aborting_batch():
+    fs = MemoryFS()
+    ctx = RequestContext("acme", "alice", "agent", "session", "trace")
+    uris = URIResolver(SchemaRegistry())
+    nate_uri = uris.resolve("entity", {"routing_key": "nate"}, ctx)
+    fern_uri = uris.resolve("entity", {"routing_key": "fern"}, ctx)
+    fs.write_node(ContextNode(
+        nate_uri, "MEMORY", "entity", 0, ctx.user_space_name(),
+        "Nate lives in Denver.", "- Lives in Denver.",
+        "# Nate\n\n## Details\n- Lives in Denver.",
+        {"version": 1, "routing_key": "nate", "object_name": "Nate", "scope_ref": ""},
+    ), ctx)
+    nate_v1 = fs.read_node(nate_uri, ctx)
+    source = "Nate moved to Boston and Fern is his cat."
+    llm = SimpleNamespace(complete_with_tools=Mock(return_value=[
+        {"tool": "edit_memory", "input": {
+            "target_uri": nate_uri, "expected_version": [],
+            "search": "- Lives in Denver.", "replacement": "- Lives in Boston.",
+            "abstract": "Nate lives in Boston.", "overview": "- Lives in Boston.",
+            "evidence_quote": "Nate moved to Boston", "confidence": 0.96,
+        }},
+        {"tool": "extract_entity", "input": {
+            "object_name": "Fern", "scope_ref": "", "routing_key": "fern",
+            "abstract": "Fern is Nate's cat.", "overview": "- Nate's cat.",
+            "content": "# Fern\n\n## Identity\n- Fern is Nate's cat.", "confidence": 0.96,
+        }},
+        _summary(source),
+    ]))
+    api = MemoryWriteAPI(fs, llm, extraction_mode="fast", card_format_enabled=True, directory_summary_enabled=False)
+    api._pipeline._extractors[0]._prefetcher = SimpleNamespace(prefetch_for_span=Mock(return_value=PrefetchResult(
+        messages=[f"URI: {nate_uri}\nVersion: 1\n{nate_v1.content}"],
+        read_nodes={nate_uri: nate_v1}, read_versions={nate_uri: 1},
+    )))
+
+    result = api.commit_session([{"role": "user", "content": source, "id": "m1"}], ctx, archive_id="a1")
+
+    assert result["degraded"] is True
+    assert result["fast_partial"] is True
+    assert result["writes_completed"] == 2  # Fern + summary persisted
+    assert [f["tool"] for f in result["failed_nodes"]] == ["edit_memory"]
+    assert "Fern is Nate's cat." in fs.read_node(fern_uri, ctx).content
+    assert fs.read_node(nate_uri, ctx).metadata["version"] == 1
+
+
+@pytest.mark.parametrize("variant", ["replaced_then_inserted_before_next", "inserted_before_replaced_after_prev"])
+def test_fast_replay_rejects_same_section_displaced_match_before_or_after_replacement(variant):
+    fs = MemoryFS()
+    ctx = RequestContext("acme", "alice", "agent", "session", "trace")
+    uri = URIResolver(SchemaRegistry()).resolve("entity", {"routing_key": "nate"}, ctx)
+    if variant == "replaced_then_inserted_before_next":
+        v1_content = "# Nate\n\n## Details\n- Lives in Denver.\n- Works at Acme."
+        v2_content = "# Nate\n\n## Details\n- Lives in Austin.\n- Lives in Denver.\n- Works at Acme."
+    else:
+        v1_content = "# Nate\n\n## Details\n- Works at Acme.\n- Lives in Denver.\n- Plays guitar."
+        v2_content = "# Nate\n\n## Details\n- Works at Acme.\n- Lives in Denver.\n- Lives in Austin.\n- Plays guitar."
+    fs.write_node(ContextNode(
+        uri, "MEMORY", "entity", 0, ctx.user_space_name(),
+        "Nate lives in Denver.", "- Lives in Denver.", v1_content,
+        {"version": 1, "routing_key": "nate", "object_name": "Nate", "scope_ref": ""},
+    ), ctx)
+    node_v1 = fs.read_node(uri, ctx)
+    source = "Nate moved to Boston."
+
+    def llm_with_same_section_displacement(**kwargs):
+        cur = fs.read_node(uri, ctx)
+        fs.write_node(ContextNode(
+            uri, "MEMORY", "entity", 0, ctx.user_space_name(),
+            cur.abstract, cur.overview, v2_content,
+            {**cur.metadata, "expected_version": 1},
+        ), ctx)
+        return [
+            {"tool": "edit_memory", "input": {
+                "target_uri": uri, "expected_version": 1,
+                "search": "- Lives in Denver.", "replacement": "- Lives in Boston.",
+                "abstract": "Nate lives in Boston.", "overview": "- Lives in Boston.",
+                "evidence_quote": source, "confidence": 0.96,
+            }},
+            _summary(source),
+        ]
+
+    llm = SimpleNamespace(complete_with_tools=Mock(side_effect=llm_with_same_section_displacement))
+    api = MemoryWriteAPI(fs, llm, extraction_mode="fast", card_format_enabled=True, directory_summary_enabled=False)
+    api._pipeline._extractors[0]._prefetcher = SimpleNamespace(prefetch_for_span=Mock(return_value=PrefetchResult(
+        messages=[f"URI: {uri}\nVersion: 1\n{node_v1.content}"],
+        read_nodes={uri: node_v1}, read_versions={uri: 1},
+    )))
+
+    result = api.commit_session([{"role": "user", "content": source, "id": "m1"}], ctx, archive_id="a1")
+
+    assert result["degraded"] is True
+    assert result["fast_partial"] is True
+    assert [f["target_uri"] for f in result["failed_nodes"]] == [uri]
+    after = fs.read_node(uri, ctx)
+    assert after.metadata["version"] == 2
+    assert after.content == v2_content
+
+
+@pytest.mark.parametrize("with_surrounding_lines", [False, True])
+def test_fast_replay_rejects_duplicate_section_heading_history_copy(with_surrounding_lines):
+    fs = MemoryFS()
+    ctx = RequestContext("acme", "alice", "agent", "session", "trace")
+    uri = URIResolver(SchemaRegistry()).resolve("entity", {"routing_key": "nate"}, ctx)
+    if with_surrounding_lines:
+        v1_content = "# Nate\n\n## Location\n- Country: USA\n- Lives in Denver.\n- Zip: 80202"
+        v2_content = (
+            "# Nate\n\n## Location\n- Country: USA\n- Lives in Austin.\n- Zip: 78701\n\n"
+            "## Location\n- Country: USA\n- Lives in Denver.\n- Zip: 80202"
+        )
+    else:
+        v1_content = "# Nate\n\n## Location\n- Lives in Denver."
+        v2_content = "# Nate\n\n## Location\n- Lives in Austin.\n\n## Location\n- Lives in Denver."
+    fs.write_node(ContextNode(
+        uri, "MEMORY", "entity", 0, ctx.user_space_name(),
+        "Nate lives in Denver.", "- Lives in Denver.", v1_content,
+        {"version": 1, "routing_key": "nate", "object_name": "Nate", "scope_ref": ""},
+    ), ctx)
+    node_v1 = fs.read_node(uri, ctx)
+    source = "Nate moved to Boston."
+
+    def llm_with_duplicate_section(**kwargs):
+        cur = fs.read_node(uri, ctx)
+        fs.write_node(ContextNode(
+            uri, "MEMORY", "entity", 0, ctx.user_space_name(),
+            cur.abstract, cur.overview, v2_content,
+            {**cur.metadata, "expected_version": 1},
+        ), ctx)
+        return [
+            {"tool": "edit_memory", "input": {
+                "target_uri": uri, "expected_version": 1,
+                "search": "- Lives in Denver.", "replacement": "- Lives in Boston.",
+                "abstract": "Nate lives in Boston.", "overview": "- Lives in Boston.",
+                "evidence_quote": source, "confidence": 0.96,
+            }},
+            _summary(source),
+        ]
+
+    llm = SimpleNamespace(complete_with_tools=Mock(side_effect=llm_with_duplicate_section))
+    api = MemoryWriteAPI(fs, llm, extraction_mode="fast", card_format_enabled=True, directory_summary_enabled=False)
+    api._pipeline._extractors[0]._prefetcher = SimpleNamespace(prefetch_for_span=Mock(return_value=PrefetchResult(
+        messages=[f"URI: {uri}\nVersion: 1\n{node_v1.content}"],
+        read_nodes={uri: node_v1}, read_versions={uri: 1},
+    )))
+
+    result = api.commit_session([{"role": "user", "content": source, "id": "m1"}], ctx, archive_id="a1")
+
+    assert result["degraded"] is True
+    assert result["fast_partial"] is True
+    assert [f["target_uri"] for f in result["failed_nodes"]] == [uri]
+    after = fs.read_node(uri, ctx)
+    assert after.metadata["version"] == 2
+    assert after.content == v2_content
+
+
+def test_fast_replay_allows_non_adjacent_insert_before_target_in_same_section():
+    fs = MemoryFS()
+    ctx = RequestContext("acme", "alice", "agent", "session", "trace")
+    uri = URIResolver(SchemaRegistry()).resolve("entity", {"routing_key": "nate"}, ctx)
+    v1_content = "# Nate\n\n## Details\n- Works at Acme.\n- Lives in Denver."
+    v2_content = "# Nate\n\n## Details\n- Plays chess.\n- Works at Acme.\n- Lives in Denver."
+    fs.write_node(ContextNode(
+        uri, "MEMORY", "entity", 0, ctx.user_space_name(),
+        "Nate lives in Denver.", "- Works at Acme.\n- Lives in Denver.", v1_content,
+        {"version": 1, "routing_key": "nate", "object_name": "Nate", "scope_ref": ""},
+    ), ctx)
+    node_v1 = fs.read_node(uri, ctx)
+    source = "Nate moved to Boston."
+
+    def llm_with_non_adjacent_insert(**kwargs):
+        cur = fs.read_node(uri, ctx)
+        fs.write_node(ContextNode(
+            uri, "MEMORY", "entity", 0, ctx.user_space_name(),
+            cur.abstract, cur.overview, v2_content,
+            {**cur.metadata, "expected_version": 1},
+        ), ctx)
+        return [
+            {"tool": "edit_memory", "input": {
+                "target_uri": uri, "expected_version": 1,
+                "search": "- Lives in Denver.", "replacement": "- Lives in Boston.",
+                "abstract": "Nate lives in Boston.", "overview": "- Works at Acme.\n- Lives in Boston.",
+                "evidence_quote": source, "confidence": 0.96,
+            }},
+            _summary(source),
+        ]
+
+    llm = SimpleNamespace(complete_with_tools=Mock(side_effect=llm_with_non_adjacent_insert))
+    api = MemoryWriteAPI(fs, llm, extraction_mode="fast", card_format_enabled=True, directory_summary_enabled=False)
+    api._pipeline._extractors[0]._prefetcher = SimpleNamespace(prefetch_for_span=Mock(return_value=PrefetchResult(
+        messages=[f"URI: {uri}\nVersion: 1\n{node_v1.content}"],
+        read_nodes={uri: node_v1}, read_versions={uri: 1},
+    )))
+
+    result = api.commit_session([{"role": "user", "content": source, "id": "m1"}], ctx, archive_id="a1")
+
+    assert not result.get("degraded")
+    after = fs.read_node(uri, ctx)
+    assert after.metadata["version"] == 3
+    assert after.content == "# Nate\n\n## Details\n- Plays chess.\n- Works at Acme.\n- Lives in Boston."
+
+
+def test_fast_replay_rejects_end_of_section_append_touching_edited_last_line():
+    fs = MemoryFS()
+    ctx = RequestContext("acme", "alice", "agent", "session", "trace")
+    uri = URIResolver(SchemaRegistry()).resolve("entity", {"routing_key": "nate"}, ctx)
+    v1_content = "# Nate\n\n## Details\n- Works at Acme.\n- Lives in Denver."
+    v2_content = "# Nate\n\n## Details\n- Works at Acme.\n- Lives in Denver.\n- Lives in Austin."
+    fs.write_node(ContextNode(
+        uri, "MEMORY", "entity", 0, ctx.user_space_name(),
+        "Nate lives in Denver.", "- Works at Acme.\n- Lives in Denver.", v1_content,
+        {"version": 1, "routing_key": "nate", "object_name": "Nate", "scope_ref": ""},
+    ), ctx)
+    node_v1 = fs.read_node(uri, ctx)
+    source = "Nate moved to Boston."
+
+    def llm_with_touching_eof_append(**kwargs):
+        cur = fs.read_node(uri, ctx)
+        fs.write_node(ContextNode(
+            uri, "MEMORY", "entity", 0, ctx.user_space_name(),
+            cur.abstract, cur.overview, v2_content,
+            {**cur.metadata, "expected_version": 1},
+        ), ctx)
+        return [
+            {"tool": "edit_memory", "input": {
+                "target_uri": uri, "expected_version": 1,
+                "search": "- Lives in Denver.", "replacement": "- Lives in Boston.",
+                "abstract": "Nate lives in Boston.", "overview": "- Works at Acme.\n- Lives in Boston.",
+                "evidence_quote": source, "confidence": 0.96,
+            }},
+            _summary(source),
+        ]
+
+    llm = SimpleNamespace(complete_with_tools=Mock(side_effect=llm_with_touching_eof_append))
+    api = MemoryWriteAPI(fs, llm, extraction_mode="fast", card_format_enabled=True, directory_summary_enabled=False)
+    api._pipeline._extractors[0]._prefetcher = SimpleNamespace(prefetch_for_span=Mock(return_value=PrefetchResult(
+        messages=[f"URI: {uri}\nVersion: 1\n{node_v1.content}"],
+        read_nodes={uri: node_v1}, read_versions={uri: 1},
+    )))
+
+    result = api.commit_session([{"role": "user", "content": source, "id": "m1"}], ctx, archive_id="a1")
+
+    assert result["degraded"] is True
+    assert result["fast_partial"] is True
+    assert [f["target_uri"] for f in result["failed_nodes"]] == [uri]
+    after = fs.read_node(uri, ctx)
+    assert after.metadata["version"] == 2
+    assert after.content == v2_content
+
+
+def test_fast_incremental_edit_preserves_oversized_view_facts_and_degrades_if_content_overflows():
+    from core.validation import MAX_ABSTRACT_LEN, MAX_CONTENT_LEN, MAX_OVERVIEW_LEN
+
+    fs = MemoryFS()
+    ctx = RequestContext("acme", "alice", "agent", "session", "trace")
+    uri = URIResolver(SchemaRegistry()).resolve("entity", {"routing_key": "nate"}, ctx)
+    fs.write_node(ContextNode(
+        uri, "MEMORY", "entity", 0, ctx.user_space_name(),
+        "Nate lives in Denver.", "- Lives in Denver.",
+        "# Nate\n\n## Details\n- Lives in Denver.",
+        {"version": 1, "routing_key": "nate", "object_name": "Nate", "scope_ref": ""},
+    ), ctx)
+    node_v1 = fs.read_node(uri, ctx)
+    source = "Nate moved to Boston, speaks Japanese fluently, and collects vintage vinyl."
+    long_abstract = "Nate moved to Boston. " + ("A" * MAX_ABSTRACT_LEN) + " TAIL_ABSTRACT_JAPANESE"
+    long_overview = "- Lives in Boston.\n" + ("B" * (MAX_OVERVIEW_LEN + 50)) + " TAIL_OVERVIEW_VINYL"
+    llm = SimpleNamespace(complete_with_tools=Mock(return_value=[
+        {"tool": "edit_memory", "input": {
+            "target_uri": uri, "expected_version": 1,
+            "search": "- Lives in Denver.", "replacement": "- Lives in Boston.",
+            "abstract": long_abstract, "overview": long_overview,
+            "evidence_quote": "Nate moved to Boston", "confidence": 0.96,
+        }},
+        _summary(source),
+    ]))
+    api = MemoryWriteAPI(fs, llm, extraction_mode="fast", card_format_enabled=True, directory_summary_enabled=False)
+    api._pipeline._extractors[0]._prefetcher = SimpleNamespace(prefetch_for_span=Mock(return_value=PrefetchResult(
+        messages=[f"URI: {uri}\nVersion: 1\n{node_v1.content}"],
+        read_nodes={uri: node_v1}, read_versions={uri: 1},
+    )))
+
+    result = api.commit_session([{"role": "user", "content": source, "id": "m1"}], ctx, archive_id="a1")
+
+    assert not result.get("degraded")
+    after = fs.read_node(uri, ctx)
+    assert after.metadata["version"] == 2
+    assert len(after.abstract) <= MAX_ABSTRACT_LEN
+    assert len(after.overview) <= MAX_OVERVIEW_LEN
+    assert "TAIL_ABSTRACT_JAPANESE" in after.content
+    assert "TAIL_OVERVIEW_VINYL" in after.content
+
+    # When preserving the overflow would exceed MAX_CONTENT_LEN, isolate the candidate without truncating.
+    llm_overflow = SimpleNamespace(complete_with_tools=Mock(return_value=[
+        {"tool": "edit_memory", "input": {
+            "target_uri": uri, "expected_version": 2,
+            "search": "- Lives in Boston.", "replacement": "- Lives in Seattle.",
+            "abstract": "Nate moved to Seattle.",
+            "overview": "- Lives in Seattle.\n- " + ("Z" * MAX_CONTENT_LEN),
+            "evidence_quote": "Nate moved to Boston", "confidence": 0.96,
+        }},
+        _summary(source),
+    ]))
+    api2 = MemoryWriteAPI(fs, llm_overflow, extraction_mode="fast", card_format_enabled=True, directory_summary_enabled=False)
+    api2._pipeline._extractors[0]._prefetcher = SimpleNamespace(prefetch_for_span=Mock(return_value=PrefetchResult(
+        messages=[f"URI: {uri}\nVersion: 2\n{after.content}"],
+        read_nodes={uri: after}, read_versions={uri: 2},
+    )))
+    res2 = api2.commit_session([{"role": "user", "content": source, "id": "m2"}], ctx, archive_id="a2")
+    assert res2["degraded"] is True
+    assert [f["tool"] for f in res2["failed_nodes"]] == ["edit_memory"]
+    assert fs.read_node(uri, ctx).metadata["version"] == 2
+
+
+def test_default_eager_lazy_append_memory_preserves_substring_dedup_contract():
+    from extraction.tool_builder import parse_tool_call
+
+    ctx = RequestContext("acme", "alice", "agent", "session", "trace")
+    registry = SchemaRegistry()
+    uri = URIResolver(registry).resolve("entity", {"routing_key": "nate"}, ctx)
+    node = ContextNode(
+        uri, "MEMORY", "entity", 0, ctx.user_space_name(),
+        "Nate played chess.", "- Recently played chess at lunch.",
+        "# Nate\n\n## Details\n- Recently played chess at lunch.",
+        {"version": 1, "routing_key": "nate", "object_name": "Nate", "scope_ref": ""},
+    )
+    parsed = parse_tool_call(
+        "append_memory",
+        {
+            "target_uri": uri, "expected_version": 1,
+            "text": "played chess",
+            "abstract": "Nate played chess.",
+            "overview": "- Recently played chess at lunch.",
+            "confidence": 0.95,
+        },
+        registry, read_nodes={uri: node}, ctx=ctx,
+    )
+    assert parsed is not None
+    assert parsed[2].content == node.content
+
+
+def test_fast_salvaged_routing_key_remaps_unambiguous_relation_endpoints_only():
+    fs = MemoryFS()
+    ctx = RequestContext("acme", "alice", "agent", "session", "trace")
+    source = "Caroline works at Acme."
+    llm_unambiguous = SimpleNamespace(complete_with_tools=Mock(return_value=[
+        {"tool": "extract_entity", "input": {
+            "object_name": "Caroline", "scope_ref": "", "routing_key": "entity",
+            "abstract": "Caroline works at Acme.", "overview": "- Works at Acme.",
+            "content": "# Caroline\n\n## Work\n- Works at Acme.",
+            "update_activation": "Caroline works at Acme.", "confidence": 0.96,
+        }},
+        {"tool": "extract_entity", "input": {
+            "object_name": "Acme", "scope_ref": "", "routing_key": "acme",
+            "abstract": "Acme employs Caroline.", "overview": "- Employs Caroline.",
+            "content": "# Acme\n\n## Staff\n- Employs Caroline.",
+            "update_activation": "Acme employs Caroline.", "confidence": 0.96,
+        }},
+        {"tool": "extract_relation", "input": {
+            "from_category": "entity", "from_routing_key": "entity",
+            "to_category": "entity", "to_routing_key": "acme",
+            "relation_type": "belongs_to", "weight": 0.9, "reason": "Caroline works at Acme",
+        }},
+        _summary(source),
+    ]))
+    api = MemoryWriteAPI(
+        fs, llm_unambiguous, extraction_mode="fast", card_format_enabled=True,
+        directory_summary_enabled=False, graph_enabled=True, relation_store=Mock(),
+    )
+    res1 = api.commit_session([{"role": "user", "content": source, "id": "m1"}], ctx, archive_id="a1")
+    assert res1["graph"]["native_relation_accepted"] == 1
+    assert res1["graph"]["native_relation_rejections"] == []
+    caroline_uri = URIResolver(SchemaRegistry()).resolve("entity", {"routing_key": "caroline"}, ctx)
+    assert "entity" not in fs.read_node(caroline_uri, ctx).metadata.get("routing_key_aliases", [])
+
+    # Ambiguous: two entities in the same batch both used routing_key="entity" -> do NOT guess endpoint.
+    fs2 = MemoryFS()
+    llm_ambiguous = SimpleNamespace(complete_with_tools=Mock(return_value=[
+        {"tool": "extract_entity", "input": {
+            "object_name": "Caroline", "scope_ref": "", "routing_key": "entity",
+            "abstract": "Caroline works at Acme.", "overview": "- Works at Acme.",
+            "content": "# Caroline\n\n## Work\n- Works at Acme.",
+            "update_activation": "Caroline works at Acme.", "confidence": 0.96,
+        }},
+        {"tool": "extract_entity", "input": {
+            "object_name": "Melanie", "scope_ref": "", "routing_key": "entity",
+            "abstract": "Melanie paints.", "overview": "- Paints.",
+            "content": "# Melanie\n\n## Art\n- Paints.",
+            "update_activation": "Melanie paints.", "confidence": 0.96,
+        }},
+        {"tool": "extract_entity", "input": {
+            "object_name": "Acme", "scope_ref": "", "routing_key": "acme",
+            "abstract": "Acme.", "overview": "- Company.",
+            "content": "# Acme\n\n## Staff\n- Company.",
+            "update_activation": "Acme is a company.", "confidence": 0.96,
+        }},
+        {"tool": "extract_relation", "input": {
+            "from_category": "entity", "from_routing_key": "entity",
+            "to_category": "entity", "to_routing_key": "acme",
+            "relation_type": "belongs_to", "weight": 0.9, "reason": "ambiguous ref",
+        }},
+        _summary(source),
+    ]))
+    api2 = MemoryWriteAPI(
+        fs2, llm_ambiguous, extraction_mode="fast", card_format_enabled=True,
+        directory_summary_enabled=False, graph_enabled=True, relation_store=Mock(),
+    )
+    res2 = api2.commit_session([{"role": "user", "content": source, "id": "m2"}], ctx, archive_id="a2")
+    assert res2["graph"]["native_relation_accepted"] == 0
+    assert res2["graph"]["native_relation_rejections"] == ["missing_endpoint"]
+
+
+def test_fast_diff3_handles_large_repeated_inputs():
+    from extraction.incremental_edit import _edit_anchor_matches, _find_unique_span, compute_edit_anchor
+
+    n_lines = 4000
+    # 1) Suffix fast path: change at top, 4000 repeated lines, target at bottom -> O(N) & merges cleanly.
+    base_suf = "# Doc\n\n## Log\n" + ("- ok\n" * n_lines) + "- Separator.\n- Target line.\n"
+    theirs_suf = "# Doc\n\n## Log\n- new\n" + ("- ok\n" * n_lines) + "- Separator.\n- Target line.\n"
+    anchor_suf = compute_edit_anchor(base_suf, "- Target line.", allow_whitespace_normalization=True)
+    span_suf = _find_unique_span(theirs_suf, "- Target line.", allow_whitespace_normalization=True)
+    assert _edit_anchor_matches(theirs_suf, span_suf, anchor_suf) is True
+
+    # 2) Adversarial middle slice: changes at BOTH top AND bottom around 4000 repeated lines -> fast False.
+    base_mid = "# Doc\n\n## Log\n- Top A\n" + ("- ok\n" * n_lines) + "- Target line.\n- ok\n- Bottom A\n"
+    theirs_mid = "# Doc\n\n## Log\n- Top B\n" + ("- ok\n" * n_lines) + "- Target line.\n- ok\n- Bottom B\n"
+    anchor_mid = compute_edit_anchor(base_mid, "- Target line.", allow_whitespace_normalization=True)
+    span_mid = _find_unique_span(theirs_mid, "- Target line.", allow_whitespace_normalization=True)
+    assert _edit_anchor_matches(theirs_mid, span_mid, anchor_mid) is False
+
+
+def test_fast_replay_preserves_salvaged_oversized_view_facts_without_resurrecting_stale_lines():
+    from core.validation import MAX_ABSTRACT_LEN, MAX_OVERVIEW_LEN
+
+    fs = MemoryFS()
+    ctx = RequestContext("acme", "alice", "agent", "session", "trace")
+    uri = URIResolver(SchemaRegistry()).resolve("entity", {"routing_key": "nate"}, ctx)
+    fs.write_node(ContextNode(
+        uri, "MEMORY", "entity", 0, ctx.user_space_name(),
+        "Nate lives in Denver.", "- Lives in Denver.\n- Works at Acme.\n- Enjoys hiking.",
+        "# Nate\n\n## Details\n- Lives in Denver.\n- Works at Acme.\n- Enjoys hiking.",
+        {"version": 1, "routing_key": "nate", "object_name": "Nate", "scope_ref": ""},
+    ), ctx)
+    node_v1 = fs.read_node(uri, ctx)
+    source = "Nate moved to Boston, speaks Japanese fluently, and collects vintage vinyl."
+    long_abstract = "Nate moved to Boston. " + ("A" * MAX_ABSTRACT_LEN) + " TAIL_ABSTRACT_JAPANESE"
+    long_overview = (
+        "- Lives in Boston.\n- Works at Acme.\n- Enjoys hiking.\n"
+        + ("B" * (MAX_OVERVIEW_LEN + 50)) + " TAIL_OVERVIEW_VINYL"
+    )
+
+    def llm_with_concurrent_edit(**kwargs):
+        cur = fs.read_node(uri, ctx)
+        # Concurrently update '- Enjoys hiking.' -> '- Enjoys cycling.' and append '- Plays chess.'
+        # (leaving '- Works at Acme.' untouched as diff3 separator after '- Lives in Denver.').
+        v2_content = cur.content.replace("- Enjoys hiking.", "- Enjoys cycling.") + "\n- Plays chess."
+        fs.write_node(ContextNode(
+            uri, "MEMORY", "entity", 0, ctx.user_space_name(),
+            cur.abstract, cur.overview, v2_content,
+            {**cur.metadata, "expected_version": 1},
+        ), ctx)
+        return [
+            {"tool": "edit_memory", "input": {
+                "target_uri": uri, "expected_version": 1,
+                "search": "- Lives in Denver.", "replacement": "- Lives in Boston.",
+                "abstract": long_abstract, "overview": long_overview,
+                "evidence_quote": "Nate moved to Boston", "confidence": 0.96,
+            }},
+            _summary(source),
+        ]
+
+    llm = SimpleNamespace(complete_with_tools=Mock(side_effect=llm_with_concurrent_edit))
+    api = MemoryWriteAPI(fs, llm, extraction_mode="fast", card_format_enabled=True, directory_summary_enabled=False)
+    api._pipeline._extractors[0]._prefetcher = SimpleNamespace(prefetch_for_span=Mock(return_value=PrefetchResult(
+        messages=[f"URI: {uri}\nVersion: 1\n{node_v1.content}"],
+        read_nodes={uri: node_v1}, read_versions={uri: 1},
+    )))
+
+    result = api.commit_session([{"role": "user", "content": source, "id": "m1"}], ctx, archive_id="a1")
+
+    assert not result.get("degraded")
+    after = fs.read_node(uri, ctx)
+    assert after.metadata["version"] == 3
+    assert "- Lives in Boston." in after.content
+    assert "- Plays chess." in after.content
+    assert "- Enjoys cycling." in after.content
+    assert "- Enjoys hiking." not in after.content  # stale v1 line from overview was NOT resurrected
+    assert "TAIL_ABSTRACT_JAPANESE" in after.content
+    assert "TAIL_OVERVIEW_VINYL" in after.content
+
+
+def test_fast_append_block_matches_large_repeated_inputs_and_trims_leading_blanks():
+    from extraction.incremental_edit import _append_block_present
+
+    assert _append_block_present("x\nx\nx\ny", "x\nx\ny") is True
+    assert _append_block_present("x\nx\ny\nz", "x\nx\nx") is False
+    assert _append_block_present("- Fern Jr.\n- Max", "- Fern") is False
+    assert _append_block_present("- Fern Jr.\n- Fern", "- Fern") is True
+
+    content = "x\n" * 33000
+    text = ("x\n" * 16000) + "y"
+    assert _append_block_present(content, text) is False
+
+    # Leading blank lines must be trimmed via O(M) indexing, not repeated list.pop(0).
+    leading_blanks_text = ("\n" * 90000) + "- Fact B."
+    assert _append_block_present("# Doc\n\n## Details\n- Fact A.", leading_blanks_text) is False
+
+
+@pytest.mark.parametrize("mode", ["normal", "replay"])
+def test_fast_overflow_dedup_preserves_same_entry_under_distinct_section(mode):
+    from core.validation import MAX_OVERVIEW_LEN
+
+    fs = MemoryFS()
+    ctx = RequestContext("acme", "alice", "agent", "session", "trace")
+    uri = URIResolver(SchemaRegistry()).resolve("entity", {"routing_key": "alice"}, ctx)
+    v1_content = (
+        "# Alice\n\n"
+        "## Family\n"
+        "- Morgan\n\n"
+        "## Notes\n"
+        "- Lives in Denver.\n"
+        "- Works at Acme."
+    )
+    fs.write_node(ContextNode(
+        uri, "MEMORY", "entity", 0, ctx.user_space_name(),
+        "Alice's family and notes.", "- Morgan\n- Lives in Denver.", v1_content,
+        {"version": 1, "routing_key": "alice", "object_name": "Alice", "scope_ref": ""},
+    ), ctx)
+    node_v1 = fs.read_node(uri, ctx)
+    source = "Alice moved to Boston and listed Morgan as her emergency contact."
+    long_overview = (
+        "- Lives in Boston.\n"
+        "- " + ("X" * MAX_OVERVIEW_LEN) + "\n"
+        "## Family\n"
+        "- Morgan\n"
+        "## Emergency Contact\n"
+        "- Morgan"
+    )
+
+    def llm_fn(**kwargs):
+        if mode == "replay":
+            cur = fs.read_node(uri, ctx)
+            fs.write_node(ContextNode(
+                uri, "MEMORY", "entity", 0, ctx.user_space_name(),
+                cur.abstract, cur.overview, cur.content + "\n- Plays chess.",
+                {**cur.metadata, "expected_version": 1},
+            ), ctx)
+        return [
+            {"tool": "edit_memory", "input": {
+                "target_uri": uri, "expected_version": 1,
+                "search": "- Lives in Denver.", "replacement": "- Lives in Boston.",
+                "abstract": "Alice moved to Boston; Morgan is emergency contact.",
+                "overview": long_overview,
+                "evidence_quote": "Alice moved to Boston", "confidence": 0.96,
+            }},
+            _summary(source),
+        ]
+
+    llm = SimpleNamespace(complete_with_tools=Mock(side_effect=llm_fn))
+    api = MemoryWriteAPI(fs, llm, extraction_mode="fast", card_format_enabled=True, directory_summary_enabled=False)
+    api._pipeline._extractors[0]._prefetcher = SimpleNamespace(prefetch_for_span=Mock(return_value=PrefetchResult(
+        messages=[f"URI: {uri}\nVersion: 1\n{node_v1.content}"],
+        read_nodes={uri: node_v1}, read_versions={uri: 1},
+    )))
+
+    result = api.commit_session([{"role": "user", "content": source, "id": "m1"}], ctx, archive_id="a1")
+
+    assert not result.get("degraded")
+    after = fs.read_node(uri, ctx)
+    assert after.metadata["version"] == (3 if mode == "replay" else 2)
+    assert after.content.count("## Family") == 1
+    assert "## Emergency Contact" in after.content
+    assert "- Morgan" in after.content.split("## Emergency Contact", 1)[-1]
+    assert sum(1 for line in after.content.splitlines() if line.strip() == "- Morgan") == 2
+    if mode == "replay":
+        assert "- Plays chess." in after.content
+
+
+def test_fast_overflow_keeps_parent_with_new_children():
+    from extraction.snapshot_repair import extract_missing_overflow
+
+    content = "# Alice\n\n## Pets\n- Dog\n  - Adopted in May."
+    overview = "## Pets\n- Cat\n- Dog\n  - Adopted in May.\n  - Allergic to peanuts.\n  - Likes walks."
+
+    assert extract_missing_overflow(content, [overview]) == (
+        "## Pets\n- Cat\n- Dog\n  - Allergic to peanuts.\n  - Likes walks."
+    )
+
+
+def test_fast_overflow_reuses_flattened_section_path():
+    from extraction.snapshot_repair import extract_missing_overflow
+
+    parent = "Pets / Birds"
+    content = f"# Alice\n## {parent} / Parrot\n- Morgan\n  - Adopted in May."
+    overview = (
+        f"## {parent}\n"
+        + "### Parrot\n- Morgan\n  - Adopted in May.\n" * 500
+        + "### Cockatiel\n- Morgan"
+    )
+
+    assert extract_missing_overflow(content, [overview]) == f"## {parent}\n### Cockatiel\n- Morgan"

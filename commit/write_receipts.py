@@ -98,9 +98,11 @@ class WriteOutcomeUnknownError(RuntimeError):
 
 def operation_digest(candidate: CandidateMemory, ctx: RequestContext) -> str:
     payload = asdict(candidate)
+    from extraction.incremental_edit import INCREMENTAL_REPLAY_KEY
     from extraction.relation_proposals import KEY
     metadata = dict(payload.get("metadata") or {})
     metadata.pop(KEY, None)  # transient edge inputs are not a node-write payload
+    metadata.pop(INCREMENTAL_REPLAY_KEY, None)  # transient replay steps are not a node-write payload
     payload["metadata"] = metadata
     # New opt-in annotations must not invalidate pre-graph durable receipts.
     if not payload.get("metadata"):

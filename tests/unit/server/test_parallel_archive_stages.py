@@ -458,8 +458,8 @@ def test_fast_agent_turn_reuses_single_llm_call_across_agfs_archive_lock_conflic
         "_ctx": ctx, "sessionId": ctx.session_id, "clientRequestId": f"req-{scenario}",
     })
     assert status["source_status"] == "ARCHIVED"
-    assert status["semantic_status"] == "DEGRADED"
-    assert status["writes_completed"] == 1
+    assert status["semantic_status"] == "COMPLETE"
+    assert status["writes_completed"] == 2
 
 
 @pytest.mark.parametrize(
@@ -603,3 +603,362 @@ def test_fast_agent_turn_lock_retry_stops_on_lease_loss_expiry_or_shutdown(monke
         assert batch["retry_task"]["status"] == "queued"
         assert batch["retry_task"]["attempts"] == 0
         assert "lease_token" not in batch["retry_task"]
+
+
+def test_fast_agent_turn_partial_degradation_isolates_failed_candidate_and_surfaces_deferred(monkeypatch):
+    from core.models import ContextNode
+    from service.extraction_recovery_discovery import AGENT_TURN_TASK
+
+    service, fs, _contender_fs, archive_store, manager, ctx, _state_uri = _fast_agfs_agent_service(
+        monkeypatch, timeout_seconds=0.05, poll_seconds=0.01,
+    )
+    service._cfg.card_format_enabled = True
+    melanie_uri = f"ctx://{ctx.account_id}/users/{ctx.user_id}/memories/entities/melanie"
+    fs.write_node(ContextNode(
+        melanie_uri, "MEMORY", "entity", 0, ctx.user_space_name(),
+        "Melanie paints.", "- Paints landscapes.", "# Melanie\n\n## Art\n- Paints landscapes.",
+        {"version": 1, "routing_key": "melanie", "object_name": "Melanie", "scope_ref": ""},
+    ), ctx)
+    source_messages = [
+        {"id": "m1", "role": "user", "content": "Caroline went to the LGBTQ support group on May 7, 2023. Melanie might visit Spain."},
+        {"id": "m2", "role": "assistant", "content": "Got it, thanks for sharing."},
+    ]
+    llm_calls = []
+
+    class FastLLM:
+        model = "fast-partial-model"
+
+        def complete_with_tools(self, **kwargs):
+            llm_calls.append(kwargs)
+            return [
+                {
+                    "tool": "extract_entity",
+                    "input": {
+                        "object_name": "Caroline",
+                        "scope_ref": "",
+                        "routing_key": "entity",
+                        "abstract": "Caroline attended an LGBTQ support group.\n" + ("X" * 220),
+                        "overview": "Attended an LGBTQ support group on May 7, 2023.",
+                        "content": "## Activities\n* Attended an LGBTQ support group on May 7, 2023.",
+                        "confidence": 0.96,
+                    },
+                },
+                {
+                    "tool": "edit_memory",
+                    "input": {
+                        "target_uri": melanie_uri,
+                        "expected_version": 1,
+                        "search": "- Paints landscapes.",
+                        "replacement": "- Moved to Madrid permanently.",
+                        "abstract": "Melanie moved to Madrid.",
+                        "overview": "- Moved to Madrid.",
+                        "evidence_quote": "Melanie bought a house in Madrid.",
+                        "confidence": 0.95,
+                    },
+                },
+                {
+                    "tool": "defer_memory",
+                    "input": {
+                        "reason": "tentative travel plan",
+                        "subject": "Melanie",
+                        "fact": "might visit Spain",
+                    },
+                },
+            ]
+
+    service.get_llm = lambda: FastLLM()
+    write_api = service.get_write_api()
+    melanie_node = fs.read_node(melanie_uri, ctx)
+    from extraction.prefetch import PrefetchResult
+    write_api._pipeline._extractors[0]._prefetcher = type("P", (), {
+        "prefetch_for_span": lambda self, *a, **kw: PrefetchResult(
+            messages=[f"URI: {melanie_uri}\nVersion: 1\n{melanie_node.content}"],
+            read_nodes={melanie_uri: melanie_node}, read_versions={melanie_uri: 1},
+        ),
+    })()
+
+    accepted = service.after_turn({
+        "_ctx": ctx,
+        "sessionId": ctx.session_id,
+        "clientRequestId": "req-fast-partial",
+        "wait": False,
+        "forceExtract": True,
+        "messages": source_messages,
+    })
+    assert accepted["accepted"] is True
+
+    try:
+        delay = service._extraction_retry.run_once(ctx, AGENT_TURN_TASK)
+    finally:
+        service.shutdown(join_timeout=5)
+
+    assert delay == 0
+    assert len(llm_calls) == 1
+    assert len(archive_store.list_archives(ctx.session_id, ctx)) == 1
+    assert manager.get_or_create(ctx.session_id, ctx).messages == []
+
+    # Melanie was NOT mutated by the rejected edit_memory; Caroline + deterministic summary WERE written.
+    assert fs.read_node(melanie_uri, ctx).metadata["version"] == 1
+    status = service.get_write_request_status({
+        "_ctx": ctx, "sessionId": ctx.session_id, "clientRequestId": "req-fast-partial",
+    })
+    assert status["source_status"] == "ARCHIVED"
+    assert status["semantic_status"] == "PARTIAL"
+    assert status["recovery_mode"] == "partial"
+    assert status["writes_completed"] == 2
+    assert status["ok"] is True
+    assert len(status["failed_nodes"]) == 1
+    assert status["failed_nodes"][0]["tool"] == "edit_memory"
+    assert status["failed_nodes"][0]["status"] == "degraded"
+    assert len(status["deferred_items"]) == 1
+    assert status["deferred_items"][0]["subject"] == "Melanie"
+    assert status["deferred_items"][0]["reason"] == "tentative travel plan"
+
+    service.drain_outbox_sync(account_id=ctx.account_id)
+    settled = service.get_write_request_status({
+        "_ctx": ctx, "sessionId": ctx.session_id, "clientRequestId": "req-fast-partial",
+    })
+    assert settled["semantic_status"] == "PARTIAL"
+    assert settled["request_status"] == "SUCCEEDED"
+    assert settled["projection_status"] == "DONE"
+    assert settled["ok"] is True
+    assert settled["terminal"] is True
+    assert settled["retry_action"] == "none"
+
+
+def test_fast_agent_turn_write_time_version_conflict_replays_and_isolates(monkeypatch):
+    from core.models import ContextNode
+    from extraction.prefetch import PrefetchResult
+    from service.extraction_recovery_discovery import AGENT_TURN_TASK
+
+    service, fs, contender_fs, _archive_store, _manager, ctx, _state_uri = _fast_agfs_agent_service(
+        monkeypatch, timeout_seconds=0.05, poll_seconds=0.01,
+    )
+    service._cfg.card_format_enabled = True
+    nate_uri = f"ctx://{ctx.account_id}/users/{ctx.user_id}/memories/entities/nate"
+    melanie_uri = f"ctx://{ctx.account_id}/users/{ctx.user_id}/memories/entities/melanie"
+    fs.write_node(ContextNode(
+        nate_uri, "MEMORY", "entity", 0, ctx.user_space_name(),
+        "Nate lives in Denver.", "- Lives in Denver.\n- Works at Acme.",
+        "# Nate\n\n## Details\n- Lives in Denver.\n- Works at Acme.",
+        {"version": 1, "routing_key": "nate", "object_name": "Nate", "scope_ref": ""},
+    ), ctx)
+    fs.write_node(ContextNode(
+        melanie_uri, "MEMORY", "entity", 0, ctx.user_space_name(),
+        "Melanie paints.", "- Paints landscapes.", "# Melanie\n\n## Art\n- Paints landscapes.",
+        {"version": 1, "routing_key": "melanie", "object_name": "Melanie", "scope_ref": ""},
+    ), ctx)
+    nate_v1 = fs.read_node(nate_uri, ctx)
+    melanie_v1 = fs.read_node(melanie_uri, ctx)
+    source = "Nate moved to Boston and Melanie started sculpting."
+    llm_calls = []
+
+    class FastLLM:
+        model = "fast-conflict-model"
+
+        def complete_with_tools(self, **kwargs):
+            llm_calls.append(kwargs)
+            # Concurrently modify BOTH nodes while LLM is running:
+            # Nate gets a non-conflicting append (replayable!), Melanie overwrites the searched line (conflicting!).
+            n = contender_fs.read_node(nate_uri, ctx)
+            contender_fs.write_node(ContextNode(
+                nate_uri, "MEMORY", "entity", 0, ctx.user_space_name(),
+                n.abstract, n.overview, n.content + "\n- Plays chess.",
+                {**n.metadata, "expected_version": 1},
+            ), ctx)
+            m = contender_fs.read_node(melanie_uri, ctx)
+            contender_fs.write_node(ContextNode(
+                melanie_uri, "MEMORY", "entity", 0, ctx.user_space_name(),
+                m.abstract, m.overview, m.content.replace("- Paints landscapes.", "- Paints portraits."),
+                {**m.metadata, "expected_version": 1},
+            ), ctx)
+            return [
+                {
+                    "tool": "edit_memory",
+                    "input": {
+                        "target_uri": nate_uri, "expected_version": 1,
+                        "search": "- Lives in Denver.", "replacement": "- Lives in Boston.",
+                        "abstract": "Nate lives in Boston.", "overview": "- Lives in Boston.",
+                        "evidence_quote": "Nate moved to Boston", "confidence": 0.96,
+                    },
+                },
+                {
+                    "tool": "edit_memory",
+                    "input": {
+                        "target_uri": melanie_uri, "expected_version": 1,
+                        "search": "- Paints landscapes.", "replacement": "- Sculpting clay.",
+                        "abstract": "Melanie sculpts.", "overview": "- Sculpting clay.",
+                        "evidence_quote": "Melanie started sculpting.", "confidence": 0.96,
+                    },
+                },
+            ]
+
+    service.get_llm = lambda: FastLLM()
+    write_api = service.get_write_api()
+    write_api._pipeline._extractors[0]._prefetcher = type("P", (), {
+        "prefetch_for_span": lambda self, *a, **kw: PrefetchResult(
+            messages=[
+                f"URI: {nate_uri}\nVersion: 1\n{nate_v1.content}",
+                f"URI: {melanie_uri}\nVersion: 1\n{melanie_v1.content}",
+            ],
+            read_nodes={nate_uri: nate_v1, melanie_uri: melanie_v1},
+            read_versions={nate_uri: 1, melanie_uri: 1},
+        ),
+    })()
+
+    accepted = service.after_turn({
+        "_ctx": ctx,
+        "sessionId": ctx.session_id,
+        "clientRequestId": "req-fast-conflict",
+        "wait": False,
+        "forceExtract": True,
+        "messages": [{"id": "m1", "role": "user", "content": source}],
+    })
+    assert accepted["accepted"] is True
+
+    try:
+        delay = service._extraction_retry.run_once(ctx, AGENT_TURN_TASK)
+    finally:
+        service.shutdown(join_timeout=5)
+
+    assert delay == 0
+    assert len(llm_calls) == 1
+    nate_final = fs.read_node(nate_uri, ctx)
+    assert nate_final.metadata["version"] == 3
+    assert "- Lives in Boston." in nate_final.content
+    assert "- Plays chess." in nate_final.content
+    melanie_final = fs.read_node(melanie_uri, ctx)
+    assert melanie_final.metadata["version"] == 2
+    assert "- Paints portraits." in melanie_final.content
+
+    service.drain_outbox_sync(account_id=ctx.account_id)
+    settled = service.get_write_request_status({
+        "_ctx": ctx, "sessionId": ctx.session_id, "clientRequestId": "req-fast-conflict",
+    })
+    assert settled["semantic_status"] == "PARTIAL"
+    assert settled["request_status"] == "SUCCEEDED"
+    assert settled["writes_completed"] == 2  # replayed Nate + deterministic summary
+    assert len(settled["failed_nodes"]) == 1
+    assert settled["failed_nodes"][0]["target_uri"] == melanie_uri
+    assert settled["failed_nodes"][0]["status"] == "degraded"
+
+
+def test_fast_agent_turn_scope_change_reconciles_under_lock_without_blocking_batch(monkeypatch):
+    from core.models import ContextNode
+    from extraction.prefetch import PrefetchResult
+    from service.extraction_recovery_discovery import AGENT_TURN_TASK
+
+    service, fs, contender_fs, _archive_store, _manager, ctx, _state_uri = _fast_agfs_agent_service(
+        monkeypatch, timeout_seconds=0.05, poll_seconds=0.01,
+    )
+    atlas_uri = f"ctx://{ctx.account_id}/users/{ctx.user_id}/memories/entities/atlas"
+    nate_uri = f"ctx://{ctx.account_id}/users/{ctx.user_id}/memories/entities/nate"
+    fs.write_node(ContextNode(
+        atlas_uri, "MEMORY", "entity", 0, ctx.user_space_name(),
+        "Atlas in Project A.", "- Status: alpha",
+        "# Atlas\n\n## Details\n- Status: alpha\n- Owner: Alice",
+        {"version": 1, "routing_key": "atlas", "object_name": "Atlas", "scope_ref": "Project A"},
+    ), ctx)
+    fs.write_node(ContextNode(
+        nate_uri, "MEMORY", "entity", 0, ctx.user_space_name(),
+        "Nate lives in Denver.", "- Lives in Denver.",
+        "# Nate\n\n## Details\n- Lives in Denver.\n- Works at Acme.",
+        {"version": 1, "routing_key": "nate", "object_name": "Nate", "scope_ref": ""},
+    ), ctx)
+    atlas_v1 = fs.read_node(atlas_uri, ctx)
+    nate_v1 = fs.read_node(nate_uri, ctx)
+    source = "Atlas status changed to beta and Nate moved to Boston."
+    llm_calls = []
+
+    class FastLLM:
+        model = "fast-scope-change-model"
+
+        def complete_with_tools(self, **kwargs):
+            llm_calls.append(kwargs)
+            a = contender_fs.read_node(atlas_uri, ctx)
+            contender_fs.write_node(ContextNode(
+                atlas_uri, "MEMORY", "entity", 0, ctx.user_space_name(),
+                "Atlas in Project B.", "- Status: alpha",
+                "# Atlas\n\n## Details\n- Status: alpha\n- Owner: Bob",
+                {**a.metadata, "scope_ref": "Project B", "expected_version": 1},
+            ), ctx)
+            n = contender_fs.read_node(nate_uri, ctx)
+            contender_fs.write_node(ContextNode(
+                nate_uri, "MEMORY", "entity", 0, ctx.user_space_name(),
+                n.abstract, n.overview, n.content + "\n- Plays chess.",
+                {**n.metadata, "expected_version": 1},
+            ), ctx)
+            return [
+                {
+                    "tool": "edit_memory",
+                    "input": {
+                        "target_uri": atlas_uri, "expected_version": 1,
+                        "search": "- Status: alpha", "replacement": "- Status: beta",
+                        "abstract": "Atlas is beta.", "overview": "- Status: beta",
+                        "evidence_quote": "Atlas status changed to beta", "confidence": 0.96,
+                    },
+                },
+                {
+                    "tool": "edit_memory",
+                    "input": {
+                        "target_uri": nate_uri, "expected_version": 1,
+                        "search": "- Lives in Denver.", "replacement": "- Lives in Boston.",
+                        "abstract": "Nate moved to Boston.", "overview": "- Lives in Boston.",
+                        "evidence_quote": "Nate moved to Boston.", "confidence": 0.96,
+                    },
+                },
+                {
+                    "tool": "summarize_session",
+                    "input": {
+                        "events_with_dates": "", "facts_and_details": source,
+                        "preferences": "", "plans_and_intentions": "",
+                    },
+                },
+            ]
+
+    service.get_llm = lambda: FastLLM()
+    write_api = service.get_write_api()
+    write_api._pipeline._extractors[0]._prefetcher = type("P", (), {
+        "prefetch_for_span": lambda self, *a, **kw: PrefetchResult(
+            messages=[
+                f"URI: {atlas_uri}\nVersion: 1\n{atlas_v1.content}",
+                f"URI: {nate_uri}\nVersion: 1\n{nate_v1.content}",
+            ],
+            read_nodes={atlas_uri: atlas_v1, nate_uri: nate_v1},
+            read_versions={atlas_uri: 1, nate_uri: 1},
+        ),
+    })()
+
+    accepted = service.after_turn({
+        "_ctx": ctx, "sessionId": ctx.session_id, "clientRequestId": "req-fast-scope-change",
+        "wait": False, "forceExtract": True,
+        "messages": [{"id": "m1", "role": "user", "content": source}],
+    })
+    assert accepted["accepted"] is True
+
+    try:
+        delay = service._extraction_retry.run_once(ctx, AGENT_TURN_TASK)
+    finally:
+        service.shutdown(join_timeout=5)
+
+    assert delay == 0
+    assert len(llm_calls) == 1
+    nate_final = fs.read_node(nate_uri, ctx)
+    assert nate_final.metadata["version"] == 3
+    assert "- Lives in Boston." in nate_final.content
+    assert "- Plays chess." in nate_final.content
+    atlas_final = fs.read_node(atlas_uri, ctx)
+    assert atlas_final.metadata["version"] == 2
+    assert atlas_final.metadata["scope_ref"] == "Project B"
+    assert "- Status: alpha" in atlas_final.content
+
+    service.drain_outbox_sync(account_id=ctx.account_id)
+    settled = service.get_write_request_status({
+        "_ctx": ctx, "sessionId": ctx.session_id, "clientRequestId": "req-fast-scope-change",
+    })
+    assert settled["semantic_status"] == "PARTIAL"
+    assert settled["request_status"] == "SUCCEEDED"
+    assert settled["writes_completed"] == 2
+    assert len(settled["failed_nodes"]) == 1
+    assert settled["failed_nodes"][0]["target_uri"] == atlas_uri
+    assert settled["failed_nodes"][0]["status"] == "degraded"

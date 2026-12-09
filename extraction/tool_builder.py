@@ -321,6 +321,68 @@ def build_tool_to_category(registry: SchemaRegistry) -> dict[str, tuple[str, str
     }
 
 
+def _parse_incremental_snapshot(
+    tool_name: str,
+    tool_input: dict,
+    registry: SchemaRegistry,
+    *,
+    read_nodes: dict[str, ContextNode] | None,
+    ctx: RequestContext | None,
+    current_content: str | None,
+    activation_enabled: bool,
+    allow_whitespace_normalization: bool,
+    derive_missing_views: bool,
+    strict_append_dedup: bool,
+    validate_snapshot: bool,
+) -> tuple[str, str, CandidateMemory]:
+    incremental_input = dict(tool_input)
+    activation = incremental_input.pop("update_activation", None) if activation_enabled else None
+    assertions = incremental_input.pop(EVIDENCE_INPUT, None) if dreaming_enabled() else None
+    name, full_input = materialize_incremental_input(
+        tool_name, incremental_input, registry, read_nodes, ctx, current_content,
+        allow_whitespace_normalization=allow_whitespace_normalization,
+        derive_missing_views=derive_missing_views,
+        strict_append_dedup=strict_append_dedup,
+    )
+    if activation_enabled:
+        full_input["update_activation"] = activation
+    if assertions is not None:
+        full_input[EVIDENCE_INPUT] = assertions
+    parsed = parse_tool_call(name, full_input, registry, activation_enabled=activation_enabled)
+    if parsed is None:
+        raise ToolCallProtocolError("incremental update did not produce a schema-valid complete snapshot")
+    category, owner, candidate = parsed
+    if validate_snapshot:
+        try:
+            candidate = validate_candidate(candidate)
+        except Exception as exc:
+            raise ToolCallProtocolError("incremental update failed complete snapshot validation") from exc
+    attributed = validate_attribution(candidate, user_id=ctx.user_id if ctx else None)
+    if attributed.category != category or attributed.owner_scope != owner:
+        raise ToolCallProtocolError("incremental update cannot change the read target's attribution")
+    return category, owner, candidate
+
+
+def parse_fast_incremental_draft(
+    tool_name: str,
+    tool_input: dict,
+    registry: SchemaRegistry,
+    *,
+    read_nodes: dict[str, ContextNode] | None,
+    ctx: RequestContext,
+    current_content: str | None,
+    activation_enabled: bool,
+) -> CandidateMemory:
+    """Materialize a read-bound draft for Fast snapshot repair and validation."""
+    _, _, candidate = _parse_incremental_snapshot(
+        tool_name, tool_input, registry, read_nodes=read_nodes, ctx=ctx,
+        current_content=current_content, activation_enabled=activation_enabled,
+        allow_whitespace_normalization=True, derive_missing_views=True,
+        strict_append_dedup=True, validate_snapshot=False,
+    )
+    return candidate
+
+
 def parse_tool_call(
     tool_name: str,
     tool_input: dict,
@@ -330,6 +392,9 @@ def parse_tool_call(
     ctx: RequestContext | None = None,
     current_content: str | None = None,
     activation_enabled: bool = False,
+    allow_whitespace_normalization: bool = False,
+    derive_missing_views: bool = False,
+    strict_append_dedup: bool = False,
 ) -> tuple[str, str, CandidateMemory] | None:
     """Validate and parse a tool call using schema definitions.
 
@@ -343,31 +408,13 @@ def parse_tool_call(
         None if tool_name is unknown or validation fails
     """
     if tool_name in INCREMENTAL_TOOLS:
-        # Keep dev's strict edit validation unchanged: the graph-only descriptor
-        # is validated by the complete snapshot parser, not as an edit command.
-        incremental_input = dict(tool_input)
-        activation = incremental_input.pop("update_activation", None) if activation_enabled else None
-        assertions = incremental_input.pop(EVIDENCE_INPUT, None) if dreaming_enabled() else None
-        name, full_input = materialize_incremental_input(
-            tool_name, incremental_input, registry, read_nodes, ctx, current_content,
+        return _parse_incremental_snapshot(
+            tool_name, tool_input, registry, read_nodes=read_nodes, ctx=ctx,
+            current_content=current_content, activation_enabled=activation_enabled,
+            allow_whitespace_normalization=allow_whitespace_normalization,
+            derive_missing_views=derive_missing_views, strict_append_dedup=strict_append_dedup,
+            validate_snapshot=True,
         )
-        if activation_enabled:
-            full_input["update_activation"] = activation
-        if assertions is not None:
-            full_input[EVIDENCE_INPUT] = assertions
-        parsed = (parse_tool_call(name, full_input, registry, activation_enabled=True)
-                  if activation_enabled else parse_tool_call(name, full_input, registry))
-        if parsed is None:
-            raise ToolCallProtocolError("incremental update did not produce a schema-valid complete snapshot")
-        category, owner, candidate = parsed
-        try:
-            candidate = validate_candidate(candidate)
-        except Exception as exc:
-            raise ToolCallProtocolError("incremental update failed complete snapshot validation") from exc
-        attributed = validate_attribution(candidate, user_id=ctx.user_id if ctx else None)
-        if attributed.category != category or attributed.owner_scope != owner:
-            raise ToolCallProtocolError("incremental update cannot change the read target's attribution")
-        return category, owner, candidate
 
     # Find a compatible schema by tool_name
     schema = None

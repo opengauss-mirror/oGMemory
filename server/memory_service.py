@@ -2406,6 +2406,7 @@ class MemoryService:
             "writes_failed": 0,
             "plans": [],
         }
+        non_fast_degraded = False
 
         for idx, chunk in enumerate(chunking_result.chunks):
             check_deadline()
@@ -2437,8 +2438,16 @@ class MemoryService:
                 aggregated["plans"].extend(chunk_result.get("plans", []))
                 if chunk_result.get("degraded"):
                     aggregated.update(degraded=True, recovery_mode="partial", reason=chunk_result["reason"])
+                    if chunk_result.get("fast_partial") and not non_fast_degraded:
+                        aggregated["fast_partial"] = True
+                    else:
+                        non_fast_degraded = True
+                        aggregated.pop("fast_partial", None)
                     aggregated.setdefault("failed_nodes", []).extend(
                         {"slot": f"chunk:{idx}", **failure} for failure in chunk_result.get("failed_nodes", []))
+                if chunk_result.get("deferred_items"):
+                    aggregated.setdefault("deferred_items", []).extend(
+                        {"slot": f"chunk:{idx}", **item} for item in chunk_result.get("deferred_items", []))
                 # Store raw chunk text for retrieval fallback
                 try:
                     write_api.write_raw_chunk(
@@ -2556,6 +2565,7 @@ class MemoryService:
                     "reason": reason}
         from extraction.node_processing import NodeProcessingPartialError
         failures = []
+        non_fast_degraded = False
         with self._parallel_session_summary(messages, session_time, ctx, session_id, write_api,
                                             journal.checkpoint("summary"),
                                             publication_scope, candidate_future=summary_future) as before_write:
@@ -2578,8 +2588,16 @@ class MemoryService:
                 if journal.fast_extraction and result.get("degraded"):
                     aggregated.update(degraded=True, recovery_mode=result.get("recovery_mode", "partial"),
                                       reason=result.get("reason", "Fast extraction returned partial results"))
+                    if result.get("fast_partial") and not non_fast_degraded:
+                        aggregated["fast_partial"] = True
+                    else:
+                        non_fast_degraded = True
+                        aggregated.pop("fast_partial", None)
                     aggregated.setdefault("failed_nodes", []).extend(
                         {"slot": f"chunk:{index}", **failure} for failure in result.get("failed_nodes", []))
+                if journal.fast_extraction and result.get("deferred_items"):
+                    aggregated.setdefault("deferred_items", []).extend(
+                        {"slot": f"chunk:{index}", **item} for item in result.get("deferred_items", []))
         if failures:
             raise NodeProcessingPartialError([], failures)
         return aggregated
@@ -6497,13 +6515,41 @@ class MemoryService:
         return {"disposed": True, "flushed": False, "status": "background_flush_dispatched"}
 
     @staticmethod
+    def _is_fast_partial(write_result) -> bool:
+        return bool(
+            write_result.get("fast_partial")
+            and write_result.get("writes_completed", 0) > 0
+            and write_result.get("recovery_mode") != "source_only"
+            and write_result.get("failed_nodes")
+        )
+
+    @staticmethod
     def _archived_extraction_outcome(write_result, request_id):
-        degraded = bool(write_result.get("degraded") or write_result.get("recovery_mode") == "source_only")
-        outcome = {"semantic_status": "DEGRADED" if degraded else "COMPLETE",
-                   "request_status": "DEGRADED" if degraded else "PROJECTING",
-                   "accepted": True, "writes_completed": write_result.get("writes_completed", 0),
-                   "candidates_extracted": write_result.get("candidates_extracted", 0)}
-        if degraded:
+        fast_partial = MemoryService._is_fast_partial(write_result)
+        degraded = not fast_partial and bool(
+            write_result.get("degraded") or write_result.get("recovery_mode") == "source_only"
+        )
+        semantic_status = "PARTIAL" if fast_partial else "DEGRADED" if degraded else "COMPLETE"
+        outcome = {
+            "semantic_status": semantic_status,
+            "request_status": "DEGRADED" if degraded else "PROJECTING",
+            "accepted": True,
+            "writes_completed": write_result.get("writes_completed", 0),
+            "candidates_extracted": write_result.get("candidates_extracted", 0),
+        }
+        if fast_partial:
+            outcome["recovery_mode"] = "partial"
+            outcome["failed_nodes"] = [
+                {"status": "degraded", **deepcopy(item)} for item in write_result.get("failed_nodes", [])
+            ]
+            outcome["error_detail"] = {
+                "code": "EXTRACTION_PARTIAL",
+                "component": "extraction",
+                "request_id": request_id,
+                "retry_action": "none",
+                "cause": {"message": str(write_result.get("reason", "fast extraction partial candidate degradation"))[:1000]},
+            }
+        elif degraded:
             outcome["recovery_mode"] = write_result.get("recovery_mode", "source_only")
             outcome["failed_nodes"] = deepcopy(write_result.get("failed_nodes", []))
             outcome["error_detail"] = {
@@ -6511,6 +6557,8 @@ class MemoryService:
                 "component": "extraction", "request_id": request_id, "retry_action": "manual_review",
                 "cause": {"message": str(write_result.get("reason", "source preserved after recovery"))[:1000]},
             }
+        if write_result.get("deferred_items"):
+            outcome["deferred_items"] = deepcopy(write_result["deferred_items"])
         return outcome
 
     def _agent_turn_summary_request(self, ctx, journal, snapshot):
@@ -6996,6 +7044,9 @@ class MemoryService:
             if live_plans and "plans" in result:
                 result["plans"] = [live_plans.get((plan.get("action"), plan.get("target_uri")), plan)
                                    for plan in result["plans"]]
+            result.pop("fast_partial", None)
+            if result.get("semantic_status") == "PARTIAL":
+                result.pop("degraded", None)
             return result
         governance_fallback_token = params.get(
             "toolResultGovernanceFallbackToken"
@@ -7627,7 +7678,8 @@ class MemoryService:
                     return {
                         **write_result,
                         "ok": False,
-                        "status": commit_result.get("status", "failed"),
+                        "status": commit_result["status"],
+                        "retryable": commit_result.get("retryable", False),
                         "error": commit_result.get("error", "archive commit failed"),
                         "drain": drain_stats,
                         "commit": commit_result,
@@ -7913,7 +7965,7 @@ class MemoryService:
                     outcome = self._lifecycle_extraction_outcome(lifecycle)
                     receipt = journal.finish(reset_window_state=True, outcome=outcome,
                                              resolve_outcome=self._resolve_write_outcome)
-                    if receipt.get("semantic_status") == "DEGRADED":
+                    if receipt.get("semantic_status") in {"DEGRADED", "PARTIAL"}:
                         receipt = normalize_write_result(receipt)
                         fields = (*PUBLIC_FIELDS, "ok", "status", "recovery_mode",
                                   "source_message_ids", "archived_source_ids")
@@ -8252,11 +8304,21 @@ class MemoryService:
                 if write_result.get("candidates_extracted", 0) > 0:
                     buf.extraction_summary = _update_extraction_summary(buf.extraction_summary, write_result)
                 result["write_result"] = write_result
+                fast_partial = self._is_fast_partial(write_result)
+                extraction_result = {
+                    key: deepcopy(write_result[key]) for key in
+                    ("writes_completed", "candidates_extracted", "recovery_mode", "failed_nodes", "deferred_items")
+                    if key in write_result
+                }
+                if fast_partial and "failed_nodes" in extraction_result:
+                    extraction_result["failed_nodes"] = [
+                        {"status": "degraded", **item} for item in extraction_result["failed_nodes"]
+                    ]
                 journal.mutate(lambda batch: batch["lifecycle"].update(
-                    semantic_status="DEGRADED" if write_result.get("degraded") else "COMPLETE",
-                    extraction_result={key: deepcopy(write_result[key]) for key in
-                        ("writes_completed", "candidates_extracted", "recovery_mode", "failed_nodes")
-                        if key in write_result}))
+                    semantic_status=("PARTIAL" if fast_partial
+                                     else "DEGRADED" if write_result.get("degraded")
+                                     else "COMPLETE"),
+                    extraction_result=extraction_result))
             result["prepareToken"] = journal.issue_prepare_token()
             source_ids = set(journal.batch["message_ids"])
             buf.extraction_watermark = max((index + 1 for index, message in enumerate(buf.messages)
@@ -8616,6 +8678,14 @@ class MemoryService:
                         for slot, record in journal.batch["slots"].items() if slot.startswith("raw:")
                         for operation in record["operations"].values() if operation.get("status") == "complete"]
                     outcome = self._lifecycle_extraction_outcome(journal.batch["lifecycle"])
+                    if self._is_fast_partial(write_result):
+                        archived_outcome = self._archived_extraction_outcome(
+                            write_result, journal.batch["client_request_id"],
+                        )
+                        outcome.update(archived_outcome)
+                        write_result = {**write_result, **archived_outcome}
+                    elif "deferred_items" in write_result:
+                        outcome["deferred_items"] = deepcopy(write_result["deferred_items"])
                     outcome.update({key: deepcopy(write_result[key]) for key in
                         ("writes_completed", "candidates_extracted", "recovery_mode", "failed_nodes")
                         if key in write_result})

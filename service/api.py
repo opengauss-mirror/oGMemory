@@ -322,13 +322,18 @@ internal_tool_usage_tracker: Optional tracker for oGMem internal tool calls
             result["evidence"] = diagnostics
             return self._complete_commit_result(result, wait)
 
+        fast_diagnostics: dict = {}
+
         def extract():
             thread_bound = getattr(type(self._fs), "requires_thread_bound_access", None)
             execution_options = {"parallel": False} if (
                 self._fast_extraction or self._node_processing_enabled or remaining_seconds() is not None
                 or callable(thread_bound) and thread_bound(self._fs)) else {}
             if self._fast_extraction:
-                execution_options["extractor_options"] = {"confidence_threshold": confidence_threshold}
+                execution_options["extractor_options"] = {
+                    "confidence_threshold": confidence_threshold,
+                    "diagnostics": fast_diagnostics,
+                }
             return self._pipeline.extract(
                 messages, ctx, session_time=session_time,
                 session_summary=session_summary,
@@ -369,6 +374,7 @@ internal_tool_usage_tracker: Optional tracker for oGMem internal tool calls
         others_complete = False
         partial_error = None
         fast_failures = []
+        fast_deferred = []
         partial_checkpoints = candidate_checkpoint.partial_checkpoints() if candidate_checkpoint is not None else []
         for partial in partial_checkpoints:
             stored, extracted, filtered_count = partial.load()
@@ -406,7 +412,10 @@ internal_tool_usage_tracker: Optional tracker for oGMem internal tool calls
                     except FastPartialError as exc:
                         candidates = self._pipeline._validate_candidates(
                             exc.candidates, ctx, allow_session_summary=True)
-                        fast_failures = exc.failures
+                        fast_failures = list(exc.failures)
+                        fast_deferred = list(exc.deferred)
+                    else:
+                        fast_deferred = list(fast_diagnostics.get("deferred_items", []))
                 else:
                     candidates = extract()
                 if self._node_processing_enabled and candidate_checkpoint is not None and not runtime.entries:
@@ -479,27 +488,39 @@ internal_tool_usage_tracker: Optional tracker for oGMem internal tool calls
                 if len(targets) != len(set(targets)):
                     raise ExtractionIncompleteError("memory decisions require one update per target")
                 if publication_scope is None:
-                    for candidate in filtered:
-                        if candidate.target_uri:
-                            current = self._fs.read_node(candidate.target_uri, ctx)
-                            version = current.metadata.get("version", 0)
-                            if version != candidate.expected_version:
-                                raise ConcurrentModificationError(candidate.target_uri, candidate.expected_version, version)
+                    if self._fast_extraction:
+                        if candidate_checkpoint is None:
+                            filtered = self._reconcile_fast_targets(filtered, ctx, fast_failures)
+                    else:
+                        for candidate in filtered:
+                            if candidate.target_uri:
+                                current = self._fs.read_node(candidate.target_uri, ctx)
+                                version = current.metadata.get("version", 0)
+                                if version != candidate.expected_version:
+                                    raise ConcurrentModificationError(
+                                        candidate.target_uri, candidate.expected_version, version)
             if before_write is not None:
                 before_write()
             if candidate_checkpoint is not None:
                 with publish(), topic_scope():
+                    if self._fast_extraction:
+                        filtered = self._reconcile_fast_targets(filtered, ctx, fast_failures)
                     preflight(filtered)
                     check_deadline()
                     if partial_checkpoints:
                         extracted_count = filtered_count = 0
-                    checkpoint_options = {"node_failures": fast_failures} if fast_failures else {}
+                    checkpoint_options = {}
+                    if fast_failures:
+                        checkpoint_options["node_failures"] = fast_failures
+                    if fast_deferred:
+                        checkpoint_options["deferred_items"] = fast_deferred
                     filtered = candidate_checkpoint.accept(filtered, extracted_count, filtered_count,
                                                            **checkpoint_options)
         else:
             filtered, extracted_count, filtered_count = accepted
             if self._fast_extraction:
-                fast_failures = candidate_checkpoint.record.get("node_failures", [])
+                fast_failures = list(candidate_checkpoint.record.get("node_failures", []))
+                fast_deferred = list(candidate_checkpoint.record.get("deferred_items", []))
             if self._graph_enabled:
                 candidate_checkpoint.restore_relation_tracking()
             if before_write is not None:
@@ -523,6 +544,9 @@ internal_tool_usage_tracker: Optional tracker for oGMem internal tool calls
                 plans = self._write_checkpointed_candidates(
                     deduplicated, ctx, candidate_checkpoint, refresh_profile=refresh_profile,
                     publication_scope=publication_scope)
+            elif self._fast_extraction:
+                with publish(), topic_scope():
+                    plans = self._write_fast_uncheckpointed_candidates(deduplicated, ctx)
             else:
                 with publish(), topic_scope():
                     plans = self._session_writer.write_candidates(deduplicated, ctx)
@@ -576,11 +600,166 @@ internal_tool_usage_tracker: Optional tracker for oGMem internal tool calls
             result.update(degraded=True, recovery_mode="partial",
                           failed_nodes=partial_error.failures,
                           reason=str(partial_error))
+        for plan in plans:
+            failure = plan.merged_fields.get("fast_failure")
+            if isinstance(failure, dict) and failure not in fast_failures:
+                fast_failures.append(failure)
         if fast_failures:
-            result.update(degraded=True, recovery_mode="partial",
-                          failed_nodes=fast_failures, reason="fast extraction deferred candidates")
+            result.update(degraded=True, fast_partial=result["writes_completed"] > 0, recovery_mode="partial",
+                          failed_nodes=fast_failures, reason="fast extraction partial candidate degradation")
+        if fast_deferred:
+            result["deferred_items"] = fast_deferred
 
         return self._complete_commit_result(result, wait)
+
+    def _reconcile_fast_targets(self, candidates, ctx, fast_failures):
+        """Reconcile stale or out-of-scope Fast targets via 0-LLM replay or per-candidate isolation."""
+        from core.errors import NodeNotFoundError
+
+        resolver = self._writer._identity_resolver
+        reconciled = []
+        reconcile_failures = []
+        first_conflict = None
+        for candidate in candidates:
+            if not candidate.target_uri:
+                reconciled.append(candidate)
+                continue
+            try:
+                current = self._fs.read_node(candidate.target_uri, ctx)
+            except NodeNotFoundError:
+                current = None
+            version = current.metadata.get("version", 0) if current is not None else 0
+            in_scope = current is not None
+            if in_scope and resolver is not None:
+                normalized = resolver._normalize_subject(candidate, ctx)
+                try:
+                    dir_matches = (
+                        not resolver.handles(normalized)
+                        or candidate.target_uri.rsplit("/", 1)[0] == resolver._directory(normalized, ctx)
+                    )
+                    in_scope = dir_matches and resolver._in_scope(current, normalized, ctx)
+                except ValueError:
+                    in_scope = False
+            if current is not None and version == candidate.expected_version and in_scope:
+                reconciled.append(candidate)
+                continue
+            revised = (
+                self._replay_fast_candidate(candidate, current, ctx)
+                if current is not None and in_scope
+                else None
+            )
+            if revised is not None:
+                reconciled.append(revised)
+                continue
+            conflict = ConcurrentModificationError(
+                candidate.target_uri, candidate.expected_version, version,
+            )
+            if len(candidates) > 1:
+                if first_conflict is None:
+                    first_conflict = conflict
+                reason = "Concurrent modification" if in_scope else "Target identity or scope changed"
+                error = f"{reason} on {candidate.target_uri}: expected v{candidate.expected_version}, found v{version}"
+                reconcile_failures.append(self._fast_failure(candidate, error))
+                continue
+            raise conflict
+        if not reconciled and first_conflict is not None:
+            raise first_conflict
+        fast_failures.extend(reconcile_failures)
+        return reconciled
+
+    @staticmethod
+    def _is_fast_target_conflict(candidate, exc) -> bool:
+        if not candidate.target_uri or exc is None:
+            return False
+        if isinstance(exc, ConcurrentModificationError):
+            return True
+        if isinstance(exc, ValueError):
+            msg = str(exc)
+            return (
+                "memory changed since extraction" in msg
+                or "update target must exist in the candidate scope" in msg
+            )
+        return False
+
+    def _try_replay_stale_fast_target(self, candidate, ctx):
+        from core.errors import NodeNotFoundError
+
+        try:
+            current = self._fs.read_node(candidate.target_uri, ctx)
+        except NodeNotFoundError:
+            return None
+        if current.metadata.get("version") == candidate.expected_version:
+            return None
+        return self._replay_fast_candidate(candidate, current, ctx)
+
+    def _replay_fast_candidate(self, candidate, current, ctx):
+        from extraction.incremental_edit import replay_fast_incremental_candidate
+
+        return replay_fast_incremental_candidate(
+            candidate, current, self._schema_registry, ctx,
+            card_format_enabled=self._card_format_enabled,
+            activation_enabled=self._graph_enabled,
+        )
+
+    @staticmethod
+    def _fast_failure(candidate, error: object) -> dict:
+        from extraction.incremental_edit import INCREMENTAL_REPLAY_KEY, INCREMENTAL_TOOLS
+
+        steps = candidate.metadata.get(INCREMENTAL_REPLAY_KEY)
+        tool = "edit_memory"
+        if isinstance(steps, list):
+            for step in reversed(steps):
+                if isinstance(step, dict) and step.get("tool") in INCREMENTAL_TOOLS:
+                    tool = step["tool"]
+                    break
+        return {"tool": tool, "target_uri": candidate.target_uri, "error": str(error)[:300]}
+
+    @classmethod
+    def _fast_degraded_plan(cls, candidate, error: object) -> WritePlan:
+        return WritePlan(
+            action="skip",
+            target_uri=candidate.target_uri,
+            merged_fields={"status": "fast_partial_degraded", "fast_failure": cls._fast_failure(candidate, error)},
+        )
+
+    def _write_fast_uncheckpointed_candidates(self, candidates, ctx):
+        from core.errors import OperationDeadlineExceededError
+
+        plans = []
+        for candidate in candidates:
+            for attempt in range(3):
+                try:
+                    plans.append(self._session_writer.write_candidate(candidate, ctx))
+                    break
+                except OperationDeadlineExceededError:
+                    raise
+                except (ConcurrentModificationError, ValueError) as exc:
+                    if not self._is_fast_target_conflict(candidate, exc):
+                        logger.error(
+                            "Failed to write candidate %s/%s: %s",
+                            candidate.category, candidate.routing_key, exc,
+                            exc_info=True,
+                        )
+                        break
+                    if attempt < 2:
+                        revised = self._try_replay_stale_fast_target(candidate, ctx)
+                        if revised is not None:
+                            candidate = revised
+                            logger.info(
+                                "Replayed Fast incremental update on refreshed target: %s v%s",
+                                candidate.target_uri, candidate.expected_version,
+                            )
+                            continue
+                    plans.append(self._fast_degraded_plan(candidate, exc))
+                    break
+                except Exception as exc:
+                    logger.error(
+                        "Failed to write candidate %s/%s: %s",
+                        candidate.category, candidate.routing_key, exc,
+                        exc_info=True,
+                    )
+                    break
+        return plans
 
     def _complete_commit_result(self, result, wait):
         # Both engines preserve the existing completed-task contract.
@@ -686,6 +865,24 @@ internal_tool_usage_tracker: Optional tracker for oGMem internal tool calls
                     if (publication_scope is not None and not candidate.target_uri and attempt < 2
                             and isinstance(exc.__cause__, ConcurrentModificationError)):
                         continue
+                    if (self._fast_extraction
+                            and self._is_fast_target_conflict(candidate, exc.__cause__)):
+                        if attempt < 2:
+                            revised = self._try_replay_stale_fast_target(candidate, ctx)
+                            if revised is not None:
+                                with publish():
+                                    candidate = checkpoint.revise_unwritten(index, revised)
+                                logger.info("Replayed Fast incremental update on refreshed target: %s v%s",
+                                            candidate.target_uri, candidate.expected_version)
+                                continue
+                        if len(candidates) > 1 and (
+                            any(plan.action != "skip" for plan in plans) or index < len(candidates) - 1
+                        ):
+                            degraded_plan = self._fast_degraded_plan(candidate, exc.__cause__)
+                            with publish():
+                                checkpoint.complete(index, degraded_plan)
+                            plans.append(degraded_plan)
+                            break
                     if (refresh_profile is not None
                             and candidate.category == "profile" and candidate.target_uri
                             and isinstance(exc.__cause__, ConcurrentModificationError)):
