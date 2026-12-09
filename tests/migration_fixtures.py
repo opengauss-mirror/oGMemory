@@ -1,6 +1,17 @@
 """Shared backend fixtures for migration component tests."""
 from core.models import IndexRecord
 
+
+def load_config(path):
+    import json
+
+    from providers.unified_config import KnowledgeBaseConfig, OgMemConfig
+
+    with open(path) as stream:
+        values = json.load(stream)
+    values["knowledge_base"] = KnowledgeBaseConfig.from_mapping(values.get("knowledge_base"))
+    return OgMemConfig(**values)
+
 class LocalClient:
 
     migration_read_methods = frozenset({'ls', 'read', 'stat'})

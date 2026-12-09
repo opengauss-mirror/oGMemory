@@ -21,8 +21,8 @@ def probe_config(monkeypatch):
         stored.update((record.id, record) for record in value)
 
     index.upsert.side_effect = upsert
-    index.get_record.side_effect = stored.get
-    index.delete.side_effect = lambda ids: [stored.pop(key, None) for key in ids]
+    index.get_record.side_effect = lambda key, *, account_id="": stored.get(key)
+    index.delete.side_effect = lambda ids, *, account_id="": [stored.pop(key, None) for key in ids]
     index.search_by_vector.side_effect = lambda *a: [SimpleNamespace(uri=records[0].uri)]
     config = SimpleNamespace(embedding_dimension=3)
     monkeypatch.setattr(check_milvus, "create_vector_index", Mock(return_value=index))
@@ -38,7 +38,7 @@ def test_preflight_checks_read_search_delete_and_removes_only_its_own_record(mon
     assert record.filters["account_id"].startswith("ogmemory-preflight-")
     assert record.uri.startswith(f"ctx://{record.filters['account_id']}/")
     index.search_by_vector.assert_called_once_with(
-        [1., 0., 0.], {"account_id": record.filters["account_id"]}, 1,
+        [1., 0., 0.], record.filters, 1,
     )
     assert index.delete.call_count == 2
     assert all(call.args == ([record.id],) for call in index.delete.call_args_list)
@@ -58,7 +58,7 @@ def test_preflight_fails_closed_and_closes_client(operation, monkeypatch):
     elif operation == "delete":
         index.delete.side_effect = PermissionError("delete denied")
     else:
-        index.get_record.side_effect = lambda _: records[0]
+        index.get_record.side_effect = lambda _, *, account_id="": records[0]
     with pytest.raises((PermissionError, RuntimeError)):
         check_milvus.check_milvus(config)
     assert index.delete.call_count == (1 if operation == "delete" else 2)

@@ -154,8 +154,13 @@ def test_upload_with_read_only_flask_limit(client, monkeypatch, known_length):
         assert response.status_code == expected, response.json
 
 
-def test_status_reads_gate_after_interrupted_export_cleanup(client, instance):
-    _, migration, _ = instance
+def test_status_reads_gate_after_interrupted_export_cleanup(monkeypatch, request):
+    from service.migration.participants import Participant
+
+    # Let the status request perform recovery for this interrupted export.
+    monkeypatch.setattr(Participant, 'start', lambda self: None)
+    client = request.getfixturevalue('client')
+    _, migration, _ = request.getfixturevalue('instance')
     identity = str(uuid.uuid4())
     with migration.gate.job_execution_lock(), migration.gate.execution_lock():
         migration.gate.save_job(dict(id=identity, kind='export', status='running', created_at=time.time()))

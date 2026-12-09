@@ -143,6 +143,7 @@ class SharedStorage(SQLStorage):
         from fs.sql_adapter.pool import sql_transaction_outcome
 
         with sql_transaction_outcome(self.conn), self.conn.cursor() as cur:
+            cur.execute("SELECT set_config('app.scope_mode','system_worker',true)")
             for record in records:
                 if not verify_node_projection(vector, record):
                     continue

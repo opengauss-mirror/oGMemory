@@ -20,6 +20,10 @@ from core.interfaces import VECTOR_MIGRATION_READ_METHODS, VECTOR_MIGRATION_RUNT
 from core.memory_names import memory_directory
 from core.models import SHARED_VECTOR_FILTER_FIELDS, IndexRecord, SeedHit
 from core.projection_ownership import check_projection_owner
+from core.tenant_scope import current_tenant_scope
+from providers.tenant_index import account_filter, active_account, index_scope
+
+_OWNER_DELETE_LEVEL = -3
 
 _SCOPE_FIELDS = (
     "uri",
@@ -50,7 +54,9 @@ class MilvusVectorIndex(VectorIndex):
 
     migration_runtime_writes = VECTOR_MIGRATION_RUNTIME_WRITES | {'migration_identity'}
 
-    migration_read_methods = VECTOR_MIGRATION_READ_METHODS | {'iter_records', 'probe', 'validate_records'}
+    migration_read_methods = VECTOR_MIGRATION_READ_METHODS | {
+        'iter_records', 'iter_recovery_records', 'migration_record_count', 'probe', 'validate_records',
+    }
 
     def __init__(
         self,
@@ -88,12 +94,14 @@ class MilvusVectorIndex(VectorIndex):
                 schema.add_field("metadata", DataType.JSON)
                 schema.add_field("level", DataType.INT64)
                 for field in _SCOPE_FIELDS:
-                    schema.add_field(field, DataType.VARCHAR, max_length=_VARCHAR_LIMITS[field])
+                    schema.add_field(field, DataType.VARCHAR, max_length=_VARCHAR_LIMITS[field],
+                                     **({"is_partition_key": True} if field == "account_id" else {}))
                 self._create_if_absent(
                     "create_collection",
                     collection_name=collection_name,
                     schema=schema,
                     consistency_level="Strong",
+                    properties={"partitionkey.isolation": True},
                 )
             self._validate_schema(DataType)
             self._ensure_text_fields(DataType)
@@ -143,6 +151,16 @@ class MilvusVectorIndex(VectorIndex):
             raise ValueError(
                 "Existing Milvus collection has an incompatible oGMemory schema/dimension"
             )
+        if not fields["account_id"].get("is_partition_key"):
+            raise ValueError(
+                "Milvus requires account_id as the partition key. Rebuild the index "
+                "from canonical memory in a new collection."
+            )
+        properties = schema.get("properties", {})
+        if isinstance(properties, list):
+            properties = {item["key"]: item["value"] for item in properties}
+        if str(properties.get("partitionkey.isolation", "")).lower() != "true":
+            raise ValueError("Milvus collection requires partition key isolation")
 
     def _ensure_text_fields(self, data_type) -> None:
         # Nullable additive fields preserve collections created before long-text
@@ -206,8 +224,8 @@ class MilvusVectorIndex(VectorIndex):
                 "create_index", collection_name=self._collection_name, index_params=indexes
             )
             info = self._embedding_index()
-        if info is None or info.get("metric_type") != "COSINE":
-            raise ValueError("Existing Milvus collection must have a COSINE embedding index")
+        if info is None or info.get("metric_type") != "COSINE" or info.get("index_type") != "HNSW":
+            raise ValueError("Milvus partition key isolation requires a COSINE HNSW embedding index")
 
     def _ensure_scalar_indexes(self) -> None:
         indexed = set()
@@ -284,6 +302,7 @@ class MilvusVectorIndex(VectorIndex):
         for record in records:
             if not record.filters.get("account_id") or not record.filters.get("owner_space"):
                 raise ValueError("Milvus records require account_id and owner_space")
+            index_scope(record.filters, require_owner=True)
             metadata = {
                 "abstract": record.text[:200],
                 **{key: value for key, value in record.metadata.items() if key != "_embedding"},
@@ -325,11 +344,19 @@ class MilvusVectorIndex(VectorIndex):
     def _publish(self, rows: list[dict], *, deleted: bool = False) -> None:
         if not rows:
             return
+        accounts = {row["account_id"] for row in rows}
+        if len(accounts) > 1:
+            for account in sorted(accounts):
+                self._publish([row for row in rows if row["account_id"] == account], deleted=deleted)
+            return
+        account = next(iter(accounts))
+        index_scope({"account_id": account})
         epoch = self._epoch()
         for row in rows:
             account_id, logical_id = row["account_id"], row["id"]
             row["logical_id"] = logical_id
-            row["id"] = self._version_id(account_id, logical_id, f"{epoch:020d}", deleted)
+            owner = row["owner_space"] if row["level"] == _OWNER_DELETE_LEVEL else None
+            row["id"] = self._version_id(account_id, logical_id, f"{epoch:020d}", deleted, owner=owner)
         for start in range(0, len(rows), _BATCH_SIZE):
             self._rpc(
                 "upsert",
@@ -352,27 +379,28 @@ class MilvusVectorIndex(VectorIndex):
                 expr = f"({expr}) or ({self._marker_filter(accounts)})"
             cutoffs = {}
             latest = {}
-            obsolete = []
+            obsolete = {}
             for row in self._key_rows(expr, ["logical_id", "level", "account_id", "owner_space"]):
                 if row["level"] == -2:
                     self._add_marker(cutoffs, row)
                     continue
                 loser = self._remember_version(latest, row)
                 if loser is not None:
-                    obsolete.append(loser["id"])
-            obsolete.extend(
-                row["id"] for key, (rank, row) in latest.items()
-                if key[0] is not None and not self._after_global_delete(latest, key, rank)
-            )
+                    obsolete.setdefault(loser["account_id"], []).append(loser["id"])
+            for rank, row in latest.values():
+                if self._is_live(row) and not self._after_delete(latest, row, rank):
+                    obsolete.setdefault(row["account_id"], []).append(row["id"])
             retired = [row for row in batch if self._is_live(row) and not self._current_in_scope(row, cutoffs)]
             for offset in range(0, len(retired), _BATCH_SIZE):
                 self._retire_payloads(retired[offset : offset + _BATCH_SIZE])
-            for offset in range(0, len(obsolete), _BATCH_SIZE):
-                self._rpc(
-                    "delete",
-                    collection_name=self._collection_name,
-                    ids=obsolete[offset : offset + _BATCH_SIZE],
-                )
+            for account, ids in obsolete.items():
+                scope = self._build_filter({"account_id": account})
+                for offset in range(0, len(ids), _BATCH_SIZE):
+                    self._rpc(
+                        "delete",
+                        collection_name=self._collection_name,
+                        filter=f"({scope}) and id in " + json.dumps(ids[offset : offset + _BATCH_SIZE]),
+                    )
 
     @staticmethod
     def _version_filter(keys):
@@ -380,21 +408,30 @@ class MilvusVectorIndex(VectorIndex):
         return f"logical_id in {literals} or (logical_id is null and id in {literals})"
 
     def _account_versions(self, expression, accounts):
-        scope = self._build_filter({"account_id": sorted(set(accounts))})
+        accounts = sorted(set(accounts))
+        account_filter = accounts[0] if len(accounts) == 1 else accounts
+        scope = self._build_filter({"account_id": account_filter})
         return f'(({scope}) or (account_id == "" and level == -1)) and ({expression})'
 
     @staticmethod
-    def _version_id(account_id, logical_id, epoch, deleted):
-        identity = json.dumps([account_id, logical_id], ensure_ascii=False)
+    def _version_id(account_id, logical_id, epoch, deleted, *, owner=None):
+        identity = [account_id, logical_id]
+        if owner is not None:
+            identity.append(owner)
+        identity = json.dumps(identity, ensure_ascii=False)
         digest = hashlib.sha256(identity.encode()).hexdigest()
         return f"ogv_{epoch}_{int(deleted)}_{digest}"
 
     @staticmethod
     def _version_key(row):
         account = row["account_id"]
-        if not account and row.get("level") == -1:
+        level = row.get("level")
+        logical_id = row.get("logical_id") or row["id"]
+        if level == _OWNER_DELETE_LEVEL:
+            return account, logical_id, row["owner_space"]
+        if not account and level == -1:
             account = None
-        return account, row.get("logical_id") or row["id"]
+        return account, logical_id
 
     def _remember_version(self, versions, row):
         key = self._version_key(row)
@@ -405,10 +442,11 @@ class MilvusVectorIndex(VectorIndex):
         versions[key] = rank, row
         return previous[1] if previous is not None else None
 
-    @staticmethod
-    def _after_global_delete(versions, key, rank):
-        marker = versions.get((None, key[1]))
-        return marker is None or rank > marker[0]
+    def _after_delete(self, versions, row, rank):
+        account, logical_id = self._version_key(row)
+        global_marker = versions.get((None, logical_id))
+        owner_marker = versions.get((account, logical_id, row.get("owner_space", "")))
+        return all(marker is None or rank > marker[0] for marker in (global_marker, owner_marker))
 
     @staticmethod
     def _is_live(row):
@@ -446,7 +484,7 @@ class MilvusVectorIndex(VectorIndex):
                 self._remember_version(heads, row)
         live = {
             key: row for key, (rank, row) in heads.items()
-            if row["level"] != -2 and self._is_live(row) and self._after_global_delete(heads, key, rank)
+            if row["level"] != -2 and self._is_live(row) and self._after_delete(heads, row, rank)
         }
         cutoffs = {}
         if live:
@@ -466,8 +504,17 @@ class MilvusVectorIndex(VectorIndex):
         }
 
     def delete(self, ids: list[str], *, account_id: str = "") -> None:
-        markers = [dict(self._marker(key, -1), account_id=account_id) for key in dict.fromkeys(ids)]
-        self._publish(markers, deleted=True)
+        if not ids:
+            return
+        account = active_account(account_id)
+        scope = index_scope({"account_id": account})
+        keys = list(dict.fromkeys(ids))
+        if scope.scope_mode == "strict":
+            rows = [dict(self._marker(key, _OWNER_DELETE_LEVEL), account_id=account, owner_space=owner)
+                    for key in keys for owner in sorted(scope.owner_spaces)]
+        else:
+            rows = [dict(self._marker(key, -1), account_id=account) for key in keys]
+        self._publish(rows, deleted=True)
 
     def search_by_vector(
         self, query_vector: list[float], filters: dict[str, Any], top_k: int
@@ -476,6 +523,10 @@ class MilvusVectorIndex(VectorIndex):
             return []
         if top_k > 16384:
             raise ValueError("Milvus top_k must not exceed 16384")
+        scope_context = index_scope(filters, require_owner=True)
+        filters = dict(filters)
+        if "owner_space" not in filters and scope_context.scope_mode == "strict":
+            filters["owner_space"] = list(scope_context.owner_spaces)
         requested = self._build_filter(filters)
         expression = f"({requested}) and level >= 0" if requested else "level >= 0"
         excluded = set()
@@ -495,7 +546,7 @@ class MilvusVectorIndex(VectorIndex):
             )
             matches = result[0]
             keys = [(m["entity"]["account_id"], m["entity"].get("logical_id") or m["id"]) for m in matches]
-            heads = self._heads([key for _, key in keys])
+            heads = self._heads([key for _, key in keys], account_id=filters["account_id"])
             current = [m for key, m in zip(keys, matches) if heads.get(key) == m["id"]]
             if len(current) == len(matches) or len(matches) < top_k:
                 break
@@ -588,6 +639,10 @@ class MilvusVectorIndex(VectorIndex):
     ) -> dict[str, list[float]]:
         if not uris:
             return {}
+        scope_context = index_scope(filters)
+        filters = dict(filters)
+        if "owner_space" not in filters and scope_context.scope_mode == "strict":
+            filters["owner_space"] = list(scope_context.owner_spaces)
         output = {}
         wanted = list(dict.fromkeys(uris))
         fields = ["uri", "embedding"]
@@ -634,16 +689,16 @@ class MilvusVectorIndex(VectorIndex):
                 if row["level"] == -2:
                     self._add_marker(cutoffs, row)
                     continue
-                _, key = self._version_key(row)
+                key = self._version_key(row)[1]
                 if key not in expected_ids:
                     siblings.append(row)
                     continue
                 self._remember_version(newest, row)
             yield from self._visible_batch(siblings)
-        for key, (rank, row) in newest.items():
+        for rank, row in newest.values():
             if (
                 self._is_live(row)
-                and self._after_global_delete(newest, key, rank)
+                and self._after_delete(newest, row, rank)
                 and self._current_in_scope(row, cutoffs)
                 and all(
                     row.get(field) in value if isinstance(value, list) else row.get(field) == value
@@ -653,13 +708,14 @@ class MilvusVectorIndex(VectorIndex):
                 yield row
 
     def _visible_rows(self, filters, fields, page_size=_QUERY_PAGE_SIZE):
-        rows = self._query_rows(filters, ["logical_id", "account_id", *fields], page_size=page_size)
+        rows = self._query_rows(filters, ["logical_id", "account_id", "owner_space", *fields], page_size=page_size)
         while batch := list(islice(rows, page_size)):
-            yield from self._visible_batch(batch)
+            yield from self._visible_batch(batch, filters.get("account_id"))
 
-    def _visible_batch(self, batch):
+    def _visible_batch(self, batch, account_id=None):
+        batch = [row for row in batch if self._is_live(row)]
         keys = [self._version_key(row) for row in batch]
-        heads = self._heads([key for _, key in keys])
+        heads = self._heads([key[1] for key in keys], account_id=account_id or "")
         for key, row in zip(keys, batch):
             if heads.get(key) == row["id"]:
                 yield row
@@ -684,8 +740,9 @@ class MilvusVectorIndex(VectorIndex):
     def check_migration_target(self, *, empty=True, include_embedding=True) -> None:
         from pymilvus import DataType
 
+        self._require_offline_maintenance()
         self._validate_schema(DataType)
-        if empty and self.count():
+        if empty and self.count(management=True):
             raise ValueError("target vector index is not empty")
 
     def get_record(
@@ -693,27 +750,34 @@ class MilvusVectorIndex(VectorIndex):
     ) -> IndexRecord | None:
         if not record_id:
             return None
+        account = active_account(account_id)
+        scope = index_scope({"account_id": account})
+        record_filter = {"account_id": account}
+        if scope.scope_mode == "strict":
+            record_filter["owner_space"] = list(scope.owner_spaces)
         deadline = time.monotonic() + self._timeout
         fields = ["*"] if include_embedding else ["level", "metadata", *_TEXT_FIELDS, *_SCOPE_FIELDS]
         while True:
-            heads = self._heads([record_id], account_id=account_id)
-            physical = max(heads.values(), key=lambda key: key if key != record_id else "", default=None)
+            physical = self._heads([record_id], account_id=account).get((account, record_id))
             if physical is None:
                 return None
             rows = self._rpc(
-                "get",
+                "query",
                 collection_name=self._collection_name,
-                ids=[physical],
+                filter=f'({self._build_filter(record_filter)}) and id == ' + json.dumps(physical),
                 output_fields=fields,
+                limit=1,
                 consistency_level="Strong",
             )
             if rows:
                 break
+            if scope.scope_mode == "strict":
+                return None
             if time.monotonic() >= deadline:
                 raise TimeoutError("Milvus record changed throughout the lookup")
         return self._row_to_record(rows[0], record_id, include_embedding=include_embedding)
 
-    def iter_records(self, batch_size: int = 256):
+    def iter_records(self, batch_size: int = 256, *, account_id: str = "", management: bool = False):
         """Read only visible logical records; caller must validate the revision."""
         if type(batch_size) is not int or not 1 <= batch_size <= 16384:
             raise ValueError("batch_size must be between 1 and 16384")
@@ -722,7 +786,13 @@ class MilvusVectorIndex(VectorIndex):
                      + (len(_TEXT_FIELDS) - 1) * _VARCHAR_LIMITS["text"]
                      + 65536 + self._dimension * 4 + 1024)
         page_size = min(batch_size, max(1, _QUERY_RESPONSE_BUDGET // row_bytes))
-        for row in self._visible_rows({}, ["*"], page_size=page_size):
+        management = management and current_tenant_scope() is None
+        filters = {} if management else {"account_id": active_account(account_id)}
+        if not management:
+            scope = index_scope(filters)
+            if scope.scope_mode == "strict":
+                filters["owner_space"] = list(scope.owner_spaces)
+        for row in self._visible_rows(filters, ["*"], page_size=page_size):
             yield self._row_to_record(row, row.get("logical_id") or row["id"])
 
     def _row_to_record(self, row, record_id, *, include_embedding=True):
@@ -746,19 +816,50 @@ class MilvusVectorIndex(VectorIndex):
             metadata=metadata,
         )
 
+    @staticmethod
+    def _require_offline_maintenance():
+        if current_tenant_scope() is not None:
+            raise PermissionError("vector recovery requires offline maintenance")
+
+    def iter_recovery_records(self):
+        self._require_offline_maintenance()
+        yield from self.iter_records(management=True)
+
+    def migration_record_count(self) -> int:
+        self._require_offline_maintenance()
+        return self.count(management=True)
+
+    def delete_recovery_records(self, identities):
+        self._require_offline_maintenance()
+        accounts = {}
+        for record_id, account_id in identities:
+            accounts.setdefault(account_id, []).append(record_id)
+        for account_id, ids in accounts.items():
+            self.delete(ids, account_id=account_id)
+
     def probe(self, account_id: str) -> None:
         self._rpc("query", collection_name=self._collection_name,
                   filter=self._build_filter({"account_id": account_id}),
                   output_fields=["id"], limit=1, consistency_level="Strong")
 
-    def count(self, filters: dict[str, Any] | None = None) -> int:
-        rows = self._key_rows(self._build_filter(filters or {}), ["logical_id", "account_id"])
+    def count(self, filters: dict[str, Any] | None = None, *, management: bool = False) -> int:
+        management = management and current_tenant_scope() is None
+        filters = dict(filters or {})
+        if not management:
+            filters.setdefault("account_id", active_account(filters.get("account_id", "")))
+            scope = index_scope(filters)
+            if "owner_space" not in filters and scope.scope_mode == "strict":
+                filters["owner_space"] = list(scope.owner_spaces)
+        rows = self._key_rows(self._build_filter(filters), ["logical_id", "account_id", "owner_space"])
         total = 0
         while batch := list(islice(rows, _KEY_PAGE_SIZE)):
-            total += sum(1 for _ in self._visible_batch(batch))
+            total += sum(1 for _ in self._visible_batch(batch, filters.get("account_id")))
         return total
 
     def _delete_where(self, filters: dict[str, Any]) -> int:
+        scope_context = index_scope(filters)
+        if scope_context.scope_mode == "strict" and not filters.get("owner_space"):
+            raise PermissionError("account deletion requires a tenant administrator or worker")
         count = self.count(filters)
         epoch = self._epoch()
         digest = hashlib.sha256(json.dumps(filters, sort_keys=True).encode()).hexdigest()
@@ -768,7 +869,7 @@ class MilvusVectorIndex(VectorIndex):
         scope = self._build_filter(filters)
         prefix = f"ogv_{epoch:020d}_"
         retiring = f'({scope}) and level >= 0 and (logical_id is null or id < "{prefix}")'
-        rows = self._key_rows(retiring, ["logical_id"])
+        rows = self._key_rows(retiring, ["logical_id", "account_id", "owner_space"])
         while batch := list(islice(rows, _BATCH_SIZE)):
             self._retire_payloads([dict(row, account_id=filters["account_id"]) for row in batch])
         return count
@@ -779,14 +880,25 @@ class MilvusVectorIndex(VectorIndex):
             account_id, key = self._version_key(row)
             version = row["id"].split("_", 2)[1] if row.get("logical_id") else "0" * 20
             tombstone = self._marker(self._version_id(account_id, key, version, True), -1)
-            tombstone["logical_id"] = key
-            tombstone["account_id"] = account_id
+            tombstone.update(logical_id=key, account_id=account_id, owner_space=row["owner_space"])
             tombstones.append(tombstone)
         self._rpc("upsert", collection_name=self._collection_name, data=tombstones)
-        self._rpc("delete", collection_name=self._collection_name, ids=[row["id"] for row in batch])
+        for account in sorted({row["account_id"] for row in batch}):
+            ids = [row["id"] for row in batch if row["account_id"] == account]
+            self._rpc("delete", collection_name=self._collection_name,
+                      filter=f'({self._build_filter({"account_id": account})}) and id in ' + json.dumps(ids))
 
     def delete_account_data(self, account_id: str) -> int:
         return self._delete_where({"account_id": account_id})
+
+    def purge_account_data(self, account_id: str) -> int:
+        """Remove payloads and markers after the tenant's writers have drained."""
+        filters = {"account_id": account_id}
+        if index_scope(filters).scope_mode == "strict":
+            raise PermissionError("account purge requires a tenant administrator or worker")
+        count = self.count(filters)
+        self._rpc("delete", collection_name=self._collection_name, filter=self._build_filter(filters))
+        return count
 
     def delete_by_owner_space(self, account_id: str, owner_space: str) -> int:
         return self._delete_where({"account_id": account_id, "owner_space": owner_space})

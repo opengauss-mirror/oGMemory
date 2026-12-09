@@ -61,7 +61,7 @@ def test_real_milvus_lifecycle_isolation_and_reconnect(index):
     content = make_record("target", vector=[0.8, 0.2, 0.0], level=2)
     index.upsert([target, other, outsider, wrong_directory, content])
     index.upsert([target])
-    assert index.count() == 5
+    assert index.count({"account_id": "a"}) == 4
     scope = {
         "account_id": "a",
         "owner_space": "user:u",
@@ -75,17 +75,17 @@ def test_real_milvus_lifecycle_isolation_and_reconnect(index):
     assert hits[0].metadata["grounding"] == [{"source": "target"}]
     assert index.search_children("ctx://a/parent", [1.0, 0.0, 0.0], scope, 1)[0].uri == target.uri
     assert index.search_children("ctx://missing", [1.0, 0.0, 0.0], scope, 1) == []
-    assert index.search_by_vector([1.0, 0.0, 0.0], {"account_id": []}, 1) == []
+    assert index.search_by_vector([1.0, 0.0, 0.0], {**scope, "memory_directory": []}, 1) == []
     assert index.count({"account_id": "b"}) == 1
-    assert index.get_record(target.id).text == target.text
+    assert index.get_record(target.id, account_id="a").text == target.text
     assert index.get_embeddings([target.uri], scope, expected_texts={target.uri: "stale"}) == {}
     assert index.get_embeddings([target.uri], scope, expected_texts={target.uri: target.text})[
         target.uri
     ][0] == pytest.approx(0.8)
     target.text = "updated text"
     index.upsert([target])
-    assert index.count() == 5
-    assert index.get_record(target.id).text == "updated text"
+    assert index.count({"account_id": "a"}) == 4
+    assert index.get_record(target.id, account_id="a").text == "updated text"
     connection = dict(
         uri=os.environ["OGMEM_TEST_MILVUS_URI"],
         token=os.environ.get("MILVUS_TOKEN", ""),
@@ -94,7 +94,7 @@ def test_real_milvus_lifecycle_isolation_and_reconnect(index):
     )
     reopened = MilvusVectorIndex(**connection)
     try:
-        assert reopened.count() == 5
+        assert reopened.count({"account_id": "a"}) == 4
         assert reopened.search_by_vector([1.0, 0.0, 0.0], scope, 1)[0].uri == target.uri
     finally:
         reopened.close()
@@ -103,22 +103,21 @@ def test_real_milvus_lifecycle_isolation_and_reconnect(index):
     assert index.delete_by_owner_space("a", "user:other") == 1
     assert index.count({"account_id": "b"}) == 1
     assert index.delete_account_data("a") == 3
-    assert index.count() == 1
-    index.delete([other.id, "nonexistent"])
-    assert index.count() == 0
+    assert index.count({"account_id": "b"}) == 1
+    index.delete([other.id, "nonexistent"], account_id="b")
+    assert index.count({"account_id": "b"}) == 0
 
 
 def test_real_filter_escaping_and_code_metadata(index):
-    item = make_record("code")
-    item.filters["account_id"] = 'quoted"account'
+    item = make_record("code", account='quoted"account')
     item.metadata.update(resource_type="code", chunk_key="chunk-one", language="python")
     index.upsert([item])
     hits = index.search_by_vector(
-        [1.0, 0.0, 0.0], {"account_id": 'quoted"account', "resource_type": "code"}, 1
+        [1.0, 0.0, 0.0], {**item.filters, "resource_type": "code"}, 1
     )
     assert hits[0].metadata["chunk_key"] == "chunk-one"
-    assert index.search_by_vector([1.0, 0.0, 0.0], {"account_id": 'x" or id != "x'}, 1) == []
-    assert index.count({"resource_type": "code"}) == 1
+    assert index.search_by_vector([1.0, 0.0, 0.0], {**item.filters, "account_id": 'other"account'}, 1) == []
+    assert index.count({**item.filters, "resource_type": "code"}) == 1
 
 
 def test_real_paged_embedding_reads_and_owner_cleanup(index):
@@ -128,7 +127,7 @@ def test_real_paged_embedding_reads_and_owner_cleanup(index):
     vectors = index.get_embeddings([record.uri for record in records], {"account_id": "a"})
     assert len(vectors) == 1005
     assert index.delete_by_owner_space("a", "user:u") == 1005
-    assert index.count() == 0
+    assert index.count({"account_id": "a"}) == 0
 
 
 def test_real_restart_repairs_missing_index_without_losing_data(index):
@@ -145,8 +144,8 @@ def test_real_restart_repairs_missing_index_without_losing_data(index):
         dimension=3,
     )
     try:
-        assert reopened.count() == 1
-        assert reopened.search_by_vector([1.0, 0.0, 0.0], {"account_id": "a"}, 1)[0].uri == item.uri
+        assert reopened.count(item.filters) == 1
+        assert reopened.search_by_vector([1.0, 0.0, 0.0], item.filters, 1)[0].uri == item.uri
     finally:
         reopened.close()
 
@@ -176,7 +175,7 @@ def test_real_concurrent_first_startup(index):
                     failures.append(exc)
             assert not failures, [str(exc) for exc in failures]
         clients[0].upsert([make_record("concurrent")])
-        assert all(client.count() == 1 for client in clients)
+        assert all(client.count({"account_id": "a"}) == 1 for client in clients)
     finally:
         if index._client.has_collection(collection_name=name):
             index._client.drop_collection(collection_name=name)
@@ -192,19 +191,13 @@ def test_real_get_record_reindex_preserves_filter_only_scope(index):
     # Reindexing must use persisted scalar filters without expanding the JSON payload.
     item.metadata["video_id"] = "stale"
     index.upsert([item])
-    saved = index.get_record(item.id)
+    saved = index.get_record(item.id, account_id="a")
     assert saved.filters["video_id"] == "video-1"
     assert saved.metadata["video_id"] == "stale"  # Preserve the original JSON payload.
     assert saved.filters["extractor_type"] == "episodic_memory_generator"
     index.upsert([saved])
-    scope = {
-        "account_id": "a",
-        "video_id": "video-1",
-        "space_id": "space-1",
-        "extractor_type": "episodic_memory_generator",
-    }
-    assert index.count(scope) == 1
-    assert index.search_by_vector([1.0, 0.0, 0.0], scope, 1)[0].uri == item.uri
+    assert index.count(item.filters) == 1
+    assert index.search_by_vector([1.0, 0.0, 0.0], item.filters, 1)[0].uri == item.uri
 
 
 def test_real_metadata_at_capacity_survives_read_and_reindex(index):
@@ -221,7 +214,7 @@ def test_real_metadata_at_capacity_survives_read_and_reindex(index):
     item.metadata["payload"] = "x" * (65536 - overhead)
     index.upsert([item])
     for _ in range(2):
-        saved = index.get_record(item.id)
+        saved = index.get_record(item.id, account_id="a")
         metadata = {k: v for k, v in saved.metadata.items() if k != "_embedding"}
         assert len(json.dumps(metadata, ensure_ascii=False).encode("utf-8")) == 65536
         assert saved.filters["space_id"] == "space-1"
@@ -236,24 +229,23 @@ def test_real_large_unicode_body_and_same_uri_multiple_records(index):
     item.text = "中🙂" * 37449
     siblings = [replace(item, id=f"unit-{n:03}", text=f"unit-{n:03}") for n in range(169)]
     index.upsert([item, *siblings])
-    assert index.count() == 170
-    assert index.get_record(item.id).text == item.text
+    assert index.count(item.filters) == 170
+    assert index.get_record(item.id, account_id="a").text == item.text
     assert index.get_embeddings([item.uri], {"account_id": "a"}, level=2,
                                 expected_texts={item.uri: item.text})
     # The last sibling is beyond the first bounded text page for this URI.
     assert index.get_embeddings([item.uri], {"account_id": "a"}, level=2,
                                 expected_texts={item.uri: siblings[-1].text})
-    saved = index.get_record(item.id)
+    saved = index.get_record(item.id, account_id="a")
     index.upsert([saved])
-    assert index.get_record(item.id).text == item.text
-    index.delete([item.id])
-    assert index.get_record(item.id) is None and index.count() == 169
+    assert index.get_record(item.id, account_id="a").text == item.text
+    index.delete([item.id], account_id="a")
+    assert index.get_record(item.id, account_id="a") is None and index.count(item.filters) == 169
 
 
 def test_real_scalar_index_repair_and_legacy_text_migration(index):
     item = make_record("legacy")
     index.upsert([item])
-    # Simulate the original schema without suffix fields in a separate collection.
     from pymilvus import DataType, MilvusClient
 
     from providers.vector_index.milvus_index import _SCOPE_FIELDS, _VARCHAR_LIMITS
@@ -267,8 +259,10 @@ def test_real_scalar_index_repair_and_legacy_text_migration(index):
     schema.add_field("metadata", DataType.JSON)
     schema.add_field("level", DataType.INT64)
     for field in _SCOPE_FIELDS:
-        schema.add_field(field, DataType.VARCHAR, max_length=_VARCHAR_LIMITS[field])
-    client.create_collection(collection_name=name, schema=schema)
+        schema.add_field(field, DataType.VARCHAR, max_length=_VARCHAR_LIMITS[field],
+                         is_partition_key=field == "account_id")
+    client.create_collection(collection_name=name, schema=schema,
+                             properties={"partitionkey.isolation": True})
     reopened = None
     try:
         row = client.query(collection_name=index._collection_name, filter='uri == ' + json.dumps(item.uri),
@@ -279,7 +273,7 @@ def test_real_scalar_index_repair_and_legacy_text_migration(index):
         reopened = MilvusVectorIndex(uri=os.environ["OGMEM_TEST_MILVUS_URI"],
                                      token=os.environ.get("MILVUS_TOKEN", ""),
                                      collection_name=name, dimension=3)
-        assert reopened.get_record(item.id).text == item.text
+        assert reopened.get_record(item.id, account_id=item.filters["account_id"]).text == item.text
         names = client.list_indexes(collection_name=name)
         fields = {client.describe_index(collection_name=name, index_name=n)["field_name"] for n in names}
         print("RESPONSE describe_index", name, sorted(fields))
@@ -319,13 +313,13 @@ def test_real_cosine_scores_remain_correct_for_safe_vector_magnitudes(index):
                for i, magnitude in enumerate([1e-10, 1., 1e10])]
     index.upsert(records)
     for magnitude in (1e-10, 1., 1e10):
-        hits = index.search_by_vector([magnitude, 0., 0.], {"account_id": "a"}, 3)
+        hits = index.search_by_vector([magnitude, 0., 0.], records[0].filters, 3)
         assert len(hits) == 3
         assert all(math.isclose(hit.score, 1., abs_tol=1e-5) for hit in hits)
     for magnitude in (1e38, 1e-30):
         with pytest.raises(ValueError, match="norm.*FLOAT32"):
             index.upsert([make_record("unsafe", vector=[magnitude, 0., 0.])])
-    assert index.count() == 3
+    assert index.count(records[0].filters) == 3
 
 @pytest.mark.parametrize("deletion", ["record", "owner", "account"])
 def test_milvus_late_projection_search_delete_and_recreate(index, monkeypatch, deletion):
@@ -369,7 +363,7 @@ def test_milvus_late_projection_search_delete_and_recreate(index, monkeypatch, d
         try:
             assert entered.wait(10)
             if deletion == "record":
-                index.delete([old.id])
+                index.delete([old.id], account_id="a")
             elif deletion == "owner":
                 assert index.delete_by_owner_space("a", "user:u") == 1
             else:
@@ -380,16 +374,16 @@ def test_milvus_late_projection_search_delete_and_recreate(index, monkeypatch, d
             late.result()
     assert index.count(scope) == 0
     assert index.search_by_vector([1., 0., 0.], scope, 1) == []
-    assert index.get_record(old.id) is None
+    assert index.get_record(old.id, account_id="a") is None
     index.upsert([new])
-    assert index.get_record(new.id).text == "Friday"
+    assert index.get_record(new.id, account_id="a").text == "Friday"
 
 
 def test_migration_filter_contract_roundtrip(index):
     record = make_record("migration-contract")
     record.filters.update(category="document", context_type="RESOURCE", resource_type="code_chunk")
     index.upsert([record])
-    restored = index.get_record(record.id)
+    restored = index.get_record(record.id, account_id="a")
     assert restored.text == record.text
     assert all(restored.filters.get(k) == v for k, v in record.filters.items())
     assert index.search_by_vector([1.0, 0.0, 0.0], record.filters, 10)

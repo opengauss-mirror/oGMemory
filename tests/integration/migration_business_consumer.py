@@ -1,6 +1,5 @@
 """Fresh-process public read/search checks for data created by MemoryWriteAPI."""
 
-import json
 import sys
 from dataclasses import replace
 
@@ -10,17 +9,17 @@ from core.errors import AccessDeniedError
 from core.models import RequestContext, RetrievalConfig
 from fs.agfs_adapter.agfs_context_fs import AGFSContextFS
 from fs.sql_adapter.sql_context_fs import SQLContextFS
-from providers.unified_config import OgMemConfig
 from retrieval.context_reader import ContextReader
 from retrieval.pipeline import RetrievalPipeline
 from retrieval.query_planner import QueryPlanner
 from retrieval.result_ranker import ResultRanker
 from retrieval.seed_retriever import SeedRetriever
 from service.api import ReadAPI
+from tests.migration_fixtures import load_config
 
 
 def main():
-    cfg = OgMemConfig(**json.load(open(sys.argv[1])))
+    cfg = load_config(sys.argv[1])
     uri, content = sys.argv[2:]
     provider = cfg.to_provider_config()
     index, embedder = provider.create_vector_index(), provider.create_embedder()

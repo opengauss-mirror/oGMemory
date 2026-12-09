@@ -108,8 +108,8 @@ def test_relation_mirrors_once_per_source_across_commits():
 
     def execute(query, params):
         nonlocal tenant
-        if query.startswith('SELECT set_config'):
-            tenant = params[0]
+        if query.startswith("SELECT set_config('app.account_id'"):
+            (tenant,) = params
         elif query.startswith('INSERT'):
             assert params[-1] == tenant
             inserts.append(params)

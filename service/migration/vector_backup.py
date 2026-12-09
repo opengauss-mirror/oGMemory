@@ -9,8 +9,15 @@ from pathlib import Path
 
 from core.interfaces import VectorRecoveryIndex
 from core.models import IndexRecord
-from service.migration.durability import file_digest, open_readonly_backup_db, sync_directory_and_parent
+from service.migration.durability import (
+    file_digest,
+    open_readonly_backup_db,
+    sync_directory_and_parent,
+)
 from service.migration.package import PackageError
+
+
+_ACCOUNT_ID_SQL = "COALESCE(json_extract(body, '$.filters.account_id'), '')"
 
 
 def _encode(record):
@@ -108,8 +115,12 @@ class _RecordBackup:
     def __init__(self, index):
         self.index = index
 
+    def _recovery_records(self):
+        iterate = getattr(self.index, "iter_recovery_records", self.index.iter_records)
+        return iterate()
+
     def _backup_records(self):
-        return self.index.iter_records()
+        return self._recovery_records()
 
     def capture(self, path):
         path = Path(path)
@@ -121,7 +132,8 @@ class _RecordBackup:
         count = 0
         with closing(sqlite3.connect(path)) as db:
             db.execute("PRAGMA synchronous=FULL")
-            db.execute("CREATE TABLE records (id TEXT PRIMARY KEY, body TEXT NOT NULL)")
+            db.execute("CREATE TABLE records (id TEXT NOT NULL, body TEXT NOT NULL)")
+            db.execute(f"CREATE UNIQUE INDEX record_identity ON records (id, {_ACCOUNT_ID_SQL})")
             for record in self._backup_records():
                 db.execute("INSERT INTO records VALUES(?,?)", (record.id, _encode(record)))
                 count += 1
@@ -157,12 +169,17 @@ class _RecordBackup:
     def _restore_prevalidated(self, path, manifest):
         # Snapshot IDs before deleting: offset-based scans would otherwise skip rows.
         with closing(sqlite3.connect("")) as ids:
-            ids.execute("CREATE TABLE ids (id TEXT PRIMARY KEY)")
-            for record in self.index.iter_records():
-                ids.execute("INSERT INTO ids VALUES(?)", (record.id,))
-            cursor = ids.execute("SELECT id FROM ids")
+            ids.execute("CREATE TABLE ids (id TEXT NOT NULL, account_id TEXT NOT NULL, "
+                        "PRIMARY KEY (id, account_id))")
+            for record in self._recovery_records():
+                ids.execute("INSERT INTO ids VALUES(?,?)", (record.id, record.filters.get("account_id", "")))
+            cursor = ids.execute("SELECT id,account_id FROM ids")
             while batch := cursor.fetchmany(256):
-                self.index.delete([row[0] for row in batch])
+                delete = getattr(self.index, "delete_recovery_records", None)
+                if delete is not None:
+                    delete(batch)
+                else:
+                    self.index.delete([row[0] for row in batch])
         with open_readonly_backup_db(path) as db:
             cursor = db.execute("SELECT body FROM records ORDER BY id")
             while batch := cursor.fetchmany(64):
@@ -176,8 +193,10 @@ class _RecordBackup:
     def _verify_live(self, path, manifest):
         with open_readonly_backup_db(path) as db:
             count = 0
+            lookup = f"SELECT body FROM records WHERE id=? AND {_ACCOUNT_ID_SQL}=?"
             for record in self._backup_records():
-                row = db.execute("SELECT body FROM records WHERE id=?", (record.id,)).fetchone()
+                key = record.id, record.filters.get("account_id", "")
+                row = db.execute(lookup, key).fetchone()
                 if row is None or not _equivalent(row[0], record):
                     raise PackageError("restored vector differs from backup")
                 count += 1
