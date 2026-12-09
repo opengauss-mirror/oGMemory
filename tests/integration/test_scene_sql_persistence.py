@@ -295,6 +295,34 @@ def test_legacy_job_payload_acquires_independent_failure_counter(scene_sql):
     assert restarted.mark_succeeded(final).failure_count == 1
 
 
+@pytest.mark.parametrize("scope", ["allow:team-b", "deny:team-a"])
+def test_scene_worker_applies_tenant_selection(scene_sql, monkeypatch, scope):
+    from server.api_keys import APIKeyManager
+    from server.sql_control_plane_store import SQLControlPlaneStore
+
+    pool, fs, repository, jobs, _, ctx = scene_sql
+    keys = APIKeyManager(SQLControlPlaneStore(pool=pool, control_plane_only=True))
+    team_a = f"{ctx.account_id}-a"
+    team_b = f"{ctx.account_id}-b"
+    for account in (team_a, team_b):
+        keys.create_account(account, ctx.user_id)
+        acct_ctx = replace(ctx, account_id=account)
+        memory = _write(fs, acct_ctx, "selection")
+        initial = repository.load_snapshot(account, "user:alice")
+        updated = replace(initial, revision=1, scenes=(_scene("release", memory),))
+        assert repository.compare_and_swap(initial, updated)
+        jobs.enqueue(account, "user:alice", [memory], force=True)
+        sleep(0.05)  # Ensure team_a is due earlier than team_b.
+
+    monkeypatch.setenv(
+        "OGMEM_TENANT_SCOPE",
+        scope.replace("team-a", team_a).replace("team-b", team_b),
+    )
+    assert [snap.account_id for snap in repository.pending_projections()] == [team_b]
+    claimed = jobs.claim("scoped-scene-worker")
+    assert claimed is not None and claimed.account_id == team_b
+
+
 def test_ready_accounts_share_worker_turns_during_backlog_drain(scene_sql):
     _, _, _, jobs, _, _ = scene_sql
     jobs.enqueue("account-a", "user:alice", ["a1", "a2", "a3"], token_count=3, max_pending_nodes=1)
