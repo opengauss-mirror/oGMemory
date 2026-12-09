@@ -2,7 +2,7 @@
 
 import json
 import os
-from threading import Event
+from threading import Event, Lock
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -334,7 +334,10 @@ def test_scheduler_budgets_the_exact_body_it_sends(monkeypatch):
     from fs.agfs_adapter import pathlock_renewal
 
     scheduler = _Renewals()
-    sent, bodies = Event(), []
+    sent, lock = Event(), Lock()
+    bodies, sent_owners = [], set()
+    owners = [f"{i:032x}" for i in range(8)]
+    expected_owners = set(owners)
     backend = CachePathLocks.__new__(CachePathLocks)
     backend.client = Mock(api_base="http://wire/api/v1", timeout=30)
     backend.pid, backend.lease_ms = os.getpid(), 60000
@@ -344,25 +347,24 @@ def test_scheduler_budgets_the_exact_body_it_sends(monkeypatch):
 
     def post(url, **kwargs):
         body = kwargs["data"]
-        bodies.append(body)
-        assert len(body) <= 15000
         request = json.loads(body)
-        assert request["mount_prefix"] == "/local/" + "界" * 900
-        assert all(lease["padding"] == "界" * 700 for lease in request["leases"])
+        with lock:
+            bodies.append((body, request))
+            sent_owners.update(lease["owner"] for lease in request["leases"])
+            if expected_owners <= sent_owners:
+                sent.set()
         response = Mock()
         response.json.return_value = {"contract": "ogmemory.pathlock.refresh_batch.v1",
                                       "status": "refreshed", "lease_ms": 60000,
                                       "statuses": ["acquired"] * len(request["leases"])}
-        if sum(len(json.loads(value)["leases"]) for value in bodies) == 8:
-            sent.set()
         return response
 
     backend.client.session.post.side_effect = post
     entries = []
     try:
         with scheduler.condition:
-            for i in range(8):
-                item = scheduler.add(backend, "acme", f"/local/accounts/acme/{i}", f"{i:032x}", Event(),
+            for i, owner in enumerate(owners):
+                item = scheduler.add(backend, "acme", f"/local/accounts/acme/{i}", owner, Event(),
                                      mount_prefix="/local/" + "界" * 900)
                 item.due = 0
                 entries.append(item)
@@ -370,7 +372,12 @@ def test_scheduler_budgets_the_exact_body_it_sends(monkeypatch):
     finally:
         for item in entries:
             scheduler.remove(item)
-    assert len(bodies) > 1 and not any(item.lost.is_set() for item in entries)
+    assert len(bodies) > 1 and sent_owners == expected_owners
+    for body, request in bodies:
+        assert len(body) <= 15000
+        assert request["mount_prefix"] == "/local/" + "界" * 900
+        assert all(lease["padding"] == "界" * 700 for lease in request["leases"])
+    assert not any(item.lost.is_set() for item in entries)
 
 
 def test_refresh_transport_uses_lease_budget_for_http_and_native(renewal_clock, monkeypatch):

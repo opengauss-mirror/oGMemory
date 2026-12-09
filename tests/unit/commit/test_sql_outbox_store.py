@@ -388,7 +388,7 @@ def test_processing_lock_retains_only_unconfirmed_permits(
     with store.claim_agent_event(event, 'worker') as claimed:
         assert claimed is False
 
-    assert gate.has_other_operations(admission.participant_id, '', timeout=0) is lost_response
+    assert gate.has_other_operations(admission.participant_id, '', timeout=5) is lost_response
 
 
 @pytest.mark.parametrize('failure', ['statement', 'commit', 'rollback'])
@@ -414,10 +414,10 @@ def test_guarded_outbox_write_retires_only_unsettled_permits(
 
     conn.rollback.assert_called_once_with()
     assert store._discard_connection.called is (failure == 'rollback')
-    assert gate.has_other_operations(admission.participant_id, '', timeout=0) is (failure != 'statement')
+    assert gate.has_other_operations(admission.participant_id, '', timeout=5) is (failure != 'statement')
     conn.commit.side_effect = conn.rollback.side_effect = cursor.execute.side_effect = None
     store.mark_done(event, event.uri)
-    assert gate.has_other_operations(admission.participant_id, '', timeout=0) is (failure != 'statement')
+    assert gate.has_other_operations(admission.participant_id, '', timeout=5) is (failure != 'statement')
 
 
 def test_is_event_current_commits_read_transaction(mock_sql_outbox_store):

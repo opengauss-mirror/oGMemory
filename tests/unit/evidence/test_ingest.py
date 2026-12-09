@@ -107,6 +107,8 @@ def test_llm_assistant_only_turn_keeps_archive_only_behavior():
 def test_accepted_batch_recovers_after_engine_switch_without_nlp(monkeypatch, role, mode):
     from service.extraction_checkpoint import EXTENSION_KEY
 
+    monkeypatch.setattr("service.extraction_retry.ExtractionRetryWorker.wake", Mock())
+
     client = _AtomicMemoryAGFSClient()
     client.api_base = "http://test-agfs"
     fs = AGFSContextFS(client, mount_prefix="/local")

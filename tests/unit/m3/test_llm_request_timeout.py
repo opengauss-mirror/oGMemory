@@ -64,7 +64,7 @@ def test_factory_forwards_role_timeout(tmp_path, monkeypatch, role, provider):
 
 def test_minimax_passes_timeout_to_openai_base(monkeypatch):
     from providers.llm.minimax_llm import MiniMaxLLM
-    init = Mock(return_value=None)
-    monkeypatch.setattr("providers.llm.openai_llm.OpenAILLM.__init__", init)
+    client = Mock()
+    monkeypatch.setattr("providers.llm.openai_llm.OpenAI", client)
     MiniMaxLLM(api_key="unit-test-only", request_timeout_seconds=360)
-    assert init.call_args.kwargs["request_timeout_seconds"] == 360
+    assert client.call_args.kwargs["timeout"] == 360

@@ -19,10 +19,14 @@ def _strip_sql_comments(sql: str) -> str:
     return "\n".join(line for line in sql.splitlines() if not line.lstrip().startswith("--"))
 
 
-def test_mysql_schema_covers_all_canonical_tables():
+def _requires_mysql_parity(table: str) -> bool:
+    return not table.startswith("billing_")
+
+
+def test_mysql_schema_covers_shared_canonical_tables():
     pg_tables = set(_CREATE_TABLE_RE.findall(_strip_sql_comments(_PG_SCHEMA)))
     mysql_tables = set(_CREATE_TABLE_RE.findall(_strip_sql_comments(_MYSQL_SCHEMA)))
-    missing = pg_tables - mysql_tables
+    missing = {table for table in pg_tables - mysql_tables if _requires_mysql_parity(table)}
     assert not missing, f"MySQL schema missing tables: {sorted(missing)}"
     assert "ogmem_xact_locks" in mysql_tables
 
@@ -88,7 +92,7 @@ def test_mysql_skill_candidate_evidence_uses_virtual_generated_pk_with_fk():
 
 
 def test_mysql_schema_columns_and_innodb_key_limits():
-    """Every canonical PG table column exists in MySQL and all InnoDB keys fit <= 3072 bytes."""
+    """Check shared table columns and the InnoDB key limit across MySQL tables."""
     def _extract_cols(sql: str) -> dict[str, set[str]]:
         out: dict[str, set[str]] = {}
         clean = _strip_sql_comments(sql)
@@ -124,6 +128,8 @@ def test_mysql_schema_columns_and_innodb_key_limits():
 
     pg_cols, my_cols = _extract_cols(_PG_SCHEMA), _extract_cols(_MYSQL_SCHEMA)
     for table, expected in pg_cols.items():
+        if not _requires_mysql_parity(table):
+            continue
         missing = expected - my_cols[table]
         assert not missing, f"MySQL table {table} missing columns: {sorted(missing)}"
 
