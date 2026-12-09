@@ -12,6 +12,7 @@ import pytest
 from mcp import ClientSession
 from mcp.client.stdio import StdioServerParameters, stdio_client
 
+from fs.sql_adapter.pool import PoolAdapterMixin
 from fs.sql_adapter.sql_trace_store import SQLTraceEventStore
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -247,7 +248,7 @@ def _seed_reviewed_skill(dsn: str, *, account_id: str, agent_id: str) -> None:
     conn = psycopg2.connect(dsn)
     try:
         with conn.cursor() as cur:
-            cur.execute("SET app.account_id = %s", (account_id,))
+            PoolAdapterMixin.bind_tenant(conn, account_id, dialect="postgresql")
             cur.execute(
                 "DELETE FROM trace_sessions WHERE account_id = %s AND turn_id = %s",
                 (account_id, "protocol-candidate-turn"),

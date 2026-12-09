@@ -264,11 +264,14 @@ def test_invalid_upload_is_actionable_without_losing_diagnostics(client):
     assert 'invalid or truncated archive' in job['error']
 
 
-def test_root_drain_diagnostics_reports_current_blockers(client, instance):
+def test_root_drain_diagnostics_reports_current_blockers(client, instance, monkeypatch):
     import os
     from service.migration.maintenance import OperationKind
 
-    gate = instance[1].gate
+    service, migration, _ = instance
+    assert service._drain_service_resources(lambda: 5.0)
+    monkeypatch.setattr(service._migration_participant, 'pause', lambda: True)
+    gate = migration.gate
     identity = str(uuid.uuid4())
     gate.register_participant('writer')
     gate.register_participant('reader')

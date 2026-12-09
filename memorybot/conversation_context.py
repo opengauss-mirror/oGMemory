@@ -7,12 +7,11 @@ import json
 import re
 from pathlib import PurePosixPath
 
-from memorybot.files import parse_text
+from memorybot.files import parse_text, parsed_mime_type
 from memorybot.gateway import WorkPendingError
 from memorybot.knowledge_sources import merge_source_views
 from memorybot.models import BotError
 from memorybot.read_scope import node_uri, with_attached_resources
-from memorybot.service import parsed_mime_type
 from memorybot.templates import TemplateRegistry
 
 _CITATION_RE = re.compile(r"\[(S[1-9][0-9]*)\]")

@@ -126,6 +126,10 @@ class _SQLStore:
     def __init__(self, pool) -> None:
         if pool is None:
             raise ValueError("shared SQL pool is required")
+        if pool.sql_dialect.name == "mysql":
+            raise NotImplementedError(
+                "SQL scene store currently requires PostgreSQL or openGauss"
+            )
         self.pool = pool
         with self._schema_lock:
             connection = pool.get_connection()

@@ -12,7 +12,6 @@ import time
 import urllib.request
 
 import yaml
-from psycopg2.extensions import make_dsn
 
 
 def resolve_config(source: Path, target: Path) -> None:
@@ -33,6 +32,8 @@ def resolve_config(source: Path, target: Path) -> None:
     raw = expand(raw)
     keys = ('HOST', 'PORT', 'DBNAME', 'USER', 'PASSWORD')
     if any(os.environ.get('OPENGAUSS_' + key) for key in keys):
+        from psycopg2.extensions import make_dsn
+
         if not isinstance(raw.get('vector_db'), dict):
             raise ValueError('database overrides require vector_db configuration')
         raw['vector_db']['connection_string'] = make_dsn(

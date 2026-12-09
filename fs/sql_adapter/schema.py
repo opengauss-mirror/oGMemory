@@ -16,6 +16,7 @@ logger = logging.getLogger(__name__)
 
 _SCHEMA_SQL = (Path(__file__).parent / "db_schema.sql").read_text(encoding="utf-8")
 _MYSQL_SCHEMA_SQL = (Path(__file__).parent / "db_schema_mysql.sql").read_text(encoding="utf-8")
+_MYSQL_COLUMN_ALREADY_EXISTS_ERRNO = 1060
 _MYSQL_TRIGGER_ALREADY_EXISTS_ERRNO = 1359
 _MYSQL_COMPOUND_DDL_OBJECTS = frozenset({"TRIGGER", "PROCEDURE", "FUNCTION", "EVENT"})
 _MYSQL_END_MODIFIERS = frozenset({"IF", "LOOP", "WHILE", "REPEAT"})
@@ -133,29 +134,47 @@ def split_mysql_schema_statements(sql: str | None = None) -> list[str]:
     return stmts
 
 
-def _is_mysql_trigger_already_exists_error(exc: BaseException) -> bool:
+def _is_repeatable_mysql_ddl_error(stmt: str, exc: BaseException) -> bool:
     args = getattr(exc, "args", ())
-    return bool(args) and type(args[0]) is int and args[0] == _MYSQL_TRIGGER_ALREADY_EXISTS_ERRNO
+    if not args or type(args[0]) is not int:
+        return False
+    if args[0] == _MYSQL_TRIGGER_ALREADY_EXISTS_ERRNO:
+        return _mysql_create_object_kind(_tokenize_mysql_ddl(stmt)) == "TRIGGER"
+    if args[0] != _MYSQL_COLUMN_ALREADY_EXISTS_ERRNO:
+        return False
+    tokens = _tokenize_mysql_ddl(stmt)
+    prefix = [token[1].upper() for token in tokens[:5]]
+    if (
+        len(tokens) < 6
+        or prefix[:2] != ["ALTER", "TABLE"]
+        or prefix[3:] != ["ADD", "COLUMN"]
+        or tokens[5][1] == "("
+    ):
+        return False
+    depth = 0
+    for _, token, _, _ in tokens[5:]:
+        if token == "(":
+            depth += 1
+        elif token == ")":
+            depth -= 1
+        elif token == "," and depth == 0:
+            return False
+    return True
 
 
 def apply_mysql_schema(cur, sql: str | None = None) -> int:
     """Execute MySQL schema DDL statement-by-statement.
 
-    Only ``CREATE TRIGGER`` statements tolerate MySQL errno 1359
-    (``ER_TRG_ALREADY_EXISTS``), allowing recovery from partially initialized
-    schemas without dropping existing triggers during routine initialization.
+    Reapplying a trigger or a single-column addition tolerates the respective
+    already-exists error so initialization can resume after interrupted DDL.
     """
     stmts = split_mysql_schema_statements(sql)
     for stmt in stmts:
         try:
             cur.execute(stmt)
         except Exception as exc:
-            if (
-                _mysql_create_object_kind(_tokenize_mysql_ddl(stmt)) == "TRIGGER"
-                and _is_mysql_trigger_already_exists_error(exc)
-            ):
-                continue
-            raise
+            if not _is_repeatable_mysql_ddl_error(stmt, exc):
+                raise
     return len(stmts)
 
 # Serialize DDL only for the same resolved storage target, across store pools.

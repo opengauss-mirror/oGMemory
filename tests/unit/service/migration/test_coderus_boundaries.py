@@ -216,6 +216,7 @@ def test_atomic_resource_conflict_keeps_unknown_cleanup(admission, tmp_path, fai
 @pytest.mark.parametrize('failure', ['statement', 'rollback', 'commit'])
 @pytest.mark.parametrize('prior_unknown', [False, True])
 def test_sql_control_failure_completion(admission, tmp_path, method, failure, prior_unknown):
+    from fs.sql_adapter.dialect import resolve_sql_dialect
     from server.sql_control_plane_store import SQLControlPlaneStore
     store = object.__new__(SQLControlPlaneStore)
     connection, cursor = Mock(), Mock()
@@ -224,12 +225,11 @@ def test_sql_control_failure_completion(admission, tmp_path, method, failure, pr
     store._get_connection = lambda: connection
     store._return_connection = lambda _: None
     store._snapshots = SimpleNamespace(values={})
-    store._dialect = Mock()
+    store._dialect = resolve_sql_dialect("postgresql")
     if failure == 'commit':
         connection.commit.side_effect = TimeoutError('commit unknown')
     else:
         cursor.execute.side_effect = ValueError('statement rejected')
-        store._dialect.insert_audit_log.side_effect = ValueError('statement rejected')
         if failure == 'rollback':
             connection.rollback.side_effect = TimeoutError('rollback unknown')
     a = admission

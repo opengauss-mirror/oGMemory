@@ -9,12 +9,11 @@ from threading import Lock
 from typing import Any
 from uuid import UUID
 
-import psycopg2
-
 from core.document_backend import DocumentRef
 from core.knowledge_base import KnowledgeBase
 from core.resource_models import DocumentResource
 from core.tenant_scope import account_fence_key, current_tenant_scope
+from fs.sql_adapter.dialect import require_psycopg2_dialect
 from fs.sql_adapter.pool import PoolAdapterMixin, SharedConnectionPool, validate_runtime_role
 from server.knowledge_base_repository import KnowledgeBaseRepository, knowledge_base_lock_id
 from server.resource_rls import resource_policy_sql
@@ -42,6 +41,7 @@ class SQLDocumentResourceStore:
     def __init__(
         self, pool: SharedConnectionPool, *, legacy_default_bases: tuple[KnowledgeBase, ...] = (),
     ) -> None:
+        require_psycopg2_dialect("SQLDocumentResourceStore", None, pool=pool)
         self._pool = pool
         self._locked_connection: ContextVar[Any] = ContextVar(
             "knowledge_base_connection", default=None
@@ -213,7 +213,7 @@ class SQLDocumentResourceStore:
         token = None
         try:
             try:
-                conn = psycopg2.connect(self._pool.connection_string, connect_timeout=5)
+                conn = self._pool.sql_dialect.driver.connect(self._pool.connection_string, connect_timeout=5)
                 if self._pool.enforce_db_isolation:
                     validate_runtime_role(conn, self._pool.dialect)
             except Exception:

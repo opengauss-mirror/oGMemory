@@ -1001,26 +1001,40 @@ class OgMemConfig:
             "relation-target-v2", "relation-target-factorized-full-v1",
         }:
             raise ValueError("graph.projection_representation must select a supported graph encoding")
-        from fs.sql_adapter.dialect import normalize_sql_dialect
+        from fs.sql_adapter.dialect import infer_sql_dialect_from_dsn, normalize_sql_dialect
         from fs.sql_adapter.pool import sql_connections_match
 
+        vector_type = str(self.vector_db_type).strip().casefold()
         vector_shares_storage = not self.sql_connection_string or sql_connections_match(
             self.sql_connection_string, self.opengauss_connection_string,
         )
+        inferred_sql = infer_sql_dialect_from_dsn(self.sql_connection_string)
         if self.sql_dialect is None:
             shared_opengauss = (
-                str(self.vector_db_type).strip().casefold() == "opengauss"
+                vector_type == "opengauss"
                 and self.opengauss_connection_string
                 and vector_shares_storage
             )
-            self.sql_dialect = "auto" if shared_opengauss else "postgresql"
+            if inferred_sql == "mysql":
+                self.sql_dialect = "mysql"
+            else:
+                self.sql_dialect = "auto" if shared_opengauss else "postgresql"
         self.sql_dialect = normalize_sql_dialect(self.sql_dialect)
+        effective_sql_dialect = inferred_sql if self.sql_dialect == "auto" and inferred_sql else self.sql_dialect
         if self.vector_db_dialect is None:
-            self.vector_db_dialect = self.sql_dialect if vector_shares_storage else "opengauss"
+            shared = vector_shares_storage and effective_sql_dialect != "mysql"
+            self.vector_db_dialect = self.sql_dialect if shared else "opengauss"
         self.vector_db_dialect = normalize_sql_dialect(self.vector_db_dialect)
-        from fs.sql_adapter.dialect import infer_sql_dialect_from_dsn
-        if "mysql" in (self.sql_dialect, self.vector_db_dialect, infer_sql_dialect_from_dsn(self.sql_connection_string), infer_sql_dialect_from_dsn(self.opengauss_connection_string)):
-            raise ValueError("sql_dialect must be postgresql or opengauss")
+        if vector_type == "opengauss" and (
+            self.vector_db_dialect == "mysql"
+            or infer_sql_dialect_from_dsn(self.opengauss_connection_string) == "mysql"
+        ):
+            raise ValueError(
+                "vector_db.type=opengauss does not support MySQL (vector_db.dialect=mysql or mysql:// DSN); "
+                "use chroma, milvus, memory, or a separate PostgreSQL/openGauss vector database"
+            )
+        if self.graph_backend == "sql" and effective_sql_dialect == "mysql":
+            raise ValueError("graph.backend=sql requires postgresql or opengauss (not mysql)")
         if not 2 <= self.trace_max_turn_events <= 1024:
             raise ValueError("trace_max_turn_events must be between 2 and 1024")
         filter_integer_settings = (
@@ -2840,7 +2854,11 @@ class OgMemConfig:
         # but not the newer storage DSN would otherwise be left with an empty
         # storage DSN and fail health checks / ContextFS init. Fall back to the
         # resolved vector DSN so storage is usable.
-        if not cfg.sql_connection_string and cfg.opengauss_connection_string:
+        if (
+            not cfg.sql_connection_string
+            and cfg.opengauss_connection_string
+            and cfg.sql_dialect != "mysql"
+        ):
             cfg.sql_connection_string = cfg.opengauss_connection_string
         cfg._export_perf_env()
         return cfg

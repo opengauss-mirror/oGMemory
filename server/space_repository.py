@@ -48,6 +48,10 @@ def lock_key(account_id, space_id=None):
 
 class SpaceRepository(SpaceJobRepository):
     def __init__(self, pool, initialize=True, content_store=None):
+        if pool.sql_dialect.name == "mysql":
+            raise NotImplementedError(
+                "Shared spaces (SpaceRepository) currently require PostgreSQL or openGauss"
+            )
         self.pool = pool
         self.dialect = pool.sql_dialect
         self.content_store = content_store

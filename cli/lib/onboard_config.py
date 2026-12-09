@@ -33,6 +33,12 @@ def merge_config(existing: dict, generated: dict) -> dict:
              "service": {"http_port"}, "plugin": {"type", "openclaw_config"}}
     for section, values in generated.items():
         current = result.setdefault(section, {})
+        if (
+            section == "vector_db"
+            and "connection_string" in values
+            and values["connection_string"] != current.get("connection_string")
+        ):
+            current.pop("dialect", None)
         for key, value in values.items():
             if key not in current or key in owned.get(section, set()):
                 current[key] = value

@@ -3,9 +3,6 @@ import hashlib
 import json
 from datetime import datetime
 
-from psycopg2 import sql
-from psycopg2.extras import Json
-
 from core.sql_payload import validate_sql_strings
 from service.migration.package import PackageError
 from service.migration.records import iso
@@ -129,6 +126,9 @@ class SpaceCatalog:
 
         The caller validates references and the full target-empty condition.
         """
+        from psycopg2 import sql
+        from psycopg2.extras import Json
+
         from fs.sql_adapter.pool import sql_transaction_outcome
 
         with sql_transaction_outcome(self.conn), self.conn.cursor() as cur:

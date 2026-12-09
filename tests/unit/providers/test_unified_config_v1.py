@@ -807,8 +807,8 @@ def test_sql_dialect_reads_storage_yaml_and_env(monkeypatch):
 
 
 def test_sql_dialect_rejects_unknown_value():
-    with pytest.raises(ValueError, match="postgresql or opengauss"):
-        OgMemConfig(sql_dialect="mysql")
+    with pytest.raises(ValueError, match="sql dialect must be one of"):
+        OgMemConfig(sql_dialect="sqlite")
 
 
 @pytest.mark.parametrize("invalid", [0, 1, 1025])

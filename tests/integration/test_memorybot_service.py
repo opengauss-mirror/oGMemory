@@ -25,7 +25,7 @@ class IdentityProvider:
     def get_auth_service(self):
         return SimpleNamespace(
             role_control_active=lambda: True,
-            _extract_api_key=AuthService._extract_api_key,
+            extract_api_key=AuthService.extract_api_key,
             resolve_identity=lambda headers, **kwargs: ResolvedIdentity(
                 role=Role.MEMBER, account_id=self.account_id, user_id=self.user_id,
                 registered_user=True, user_created_at="2026-11-28T00:00:00+00:00",

@@ -12,11 +12,13 @@ import copy
 import logging
 import threading
 from collections.abc import Callable, Mapping
-from contextlib import contextmanager, nullcontext
+from contextlib import contextmanager, nullcontext, suppress
 from contextvars import ContextVar
 from typing import Any
 
 from core.tenant_scope import current_tenant_scope
+from fs.sql_adapter.dialect import infer_sql_driver_for_dialect_or_dsn
+from fs.sql_adapter.driver import decode_json_value, decode_utc_timestamp
 from fs.sql_adapter.pool import PoolAdapterMixin
 from server.control_plane_store import CODE_WORKSPACE_SYNC_BINDINGS_ROOT_ID
 from server.space_locks import lock_space_account
@@ -27,6 +29,8 @@ try:
 
     _HAS_PSYCOPG2 = True
 except ImportError:
+    psycopg2 = None
+    Json = None
     _HAS_PSYCOPG2 = False
 
 logger = logging.getLogger(__name__)
@@ -51,19 +55,37 @@ class SQLControlPlaneStore(PoolAdapterMixin):
     def code_workspace_registration_lock(self):
         """Use a separate connection so registration also works with pool_size=1."""
         with self._registration_lock:
-            conn = psycopg2.connect(self._connection_string, connect_timeout=5)
+            driver = self.sql_driver
+            dialect = self.sql_dialect
+            if driver.name == "psycopg2":
+                conn = psycopg2.connect(self._connection_string, connect_timeout=5)
+            else:
+                conn = driver.connect(self._connection_string, connect_timeout=5)
             token = _registration_connection.set((self, conn))
             try:
                 # The scan after the advisory lock must see the previous holder's commit.
-                conn.set_session(isolation_level="READ COMMITTED")
+                if driver.name == "psycopg2":
+                    conn.set_session(isolation_level="READ COMMITTED")
+                else:
+                    driver.set_read_committed(conn)
                 with conn.cursor() as cur:
-                    cur.execute("SET LOCAL statement_timeout = 5000")
-                    cur.execute("SELECT pg_advisory_xact_lock(%s)", (0x4F474D5753524547,))
+                    if driver.name == "psycopg2":
+                        cur.execute("SET LOCAL statement_timeout = 5000")
+                    else:
+                        dialect.set_statement_timeout(cur, 5000)
+                        if dialect.name == "mysql":
+                            cur.execute("SET SESSION innodb_lock_wait_timeout = 5")
+                    dialect.acquire_xact_lock(cur, 0x4F474D5753524547)
                 yield
                 conn.commit()
+            except Exception:
+                with suppress(Exception):
+                    conn.rollback()
+                raise
             finally:
                 _registration_connection.reset(token)
-                conn.close()
+                with suppress(Exception):
+                    conn.close()
 
     @contextmanager
     def _workspace_sync_connection(self, account_id=None, *, write=False):
@@ -87,17 +109,47 @@ class SQLControlPlaneStore(PoolAdapterMixin):
         initialize_schema: bool = True,
         control_plane_only: bool = False,
     ):
-        from fs.sql_adapter.dialect import require_psycopg2_dialect
-        require_psycopg2_dialect("SQLControlPlaneStore", dialect, connection_string, pool)
-        if not _HAS_PSYCOPG2:
-            raise ImportError(
-                "psycopg2 is required for SQLControlPlaneStore. "
-                "Install with: pip install psycopg2-binary"
-            )
+        driver = infer_sql_driver_for_dialect_or_dsn(
+            pool.sql_dialect if pool is not None else dialect,
+            pool.connection_string if pool is not None else connection_string,
+        )
+        if driver.name == "psycopg2":
+            if not _HAS_PSYCOPG2:
+                raise ImportError(
+                    "psycopg2 is required for SQLControlPlaneStore. "
+                    "Install with: pip install psycopg2-binary"
+                )
+        else:
+            driver.require_available("SQLControlPlaneStore")
         self._init_pool(pool, connection_string, pool_size, dialect)
         self._snapshots = threading.local()
         if initialize_schema:
             self._ensure_table(control_plane_only=control_plane_only)
+
+    def _json(self, value: Any) -> Any:
+        if self.sql_dialect.name == "mysql":
+            return self.sql_driver.adapt_json(value)
+        if Json is not None:
+            return Json(value)
+        return self.sql_driver.adapt_json(value)
+
+    def _ts(self, value: Any) -> Any:
+        return self.sql_driver.adapt_timestamp(value)
+
+    def _col(self, name: str) -> str:
+        if name == "key" and self.sql_dialect.name == "mysql":
+            return self.sql_dialect.quote_ident(name)
+        return name
+
+    def _value_placeholder(self, field: str) -> str:
+        if field == "created_at" and self.sql_dialect.name == "mysql":
+            return "COALESCE(%s, NOW(6))"
+        return "%s"
+
+    @staticmethod
+    def _format_iso(raw: Any) -> str:
+        dt = decode_utc_timestamp(raw)
+        return dt.isoformat() if dt is not None else ""
 
     # ------------------------------------------------------------------
     # Connection pool: provided by PoolAdapterMixin (bounded standalone
@@ -183,7 +235,9 @@ class SQLControlPlaneStore(PoolAdapterMixin):
 
     @staticmethod
     def _workspace_state(raw, owner, expires):
-        state = dict(raw) if isinstance(raw, Mapping) else {}
+        decoded = decode_json_value(raw, {})
+        state = dict(decoded) if isinstance(decoded, Mapping) else {}
+        expires = decode_utc_timestamp(expires)
         state["lease_owner"] = owner
         state["lease_expires_at"] = expires.timestamp() if expires is not None else None
         return state
@@ -220,9 +274,10 @@ class SQLControlPlaneStore(PoolAdapterMixin):
         self._validate_workspace_sync_identity(account_id, root_id)
         if not callable(mutator):
             raise ValueError("workspace sync mutator must be callable")
+        d = self.sql_dialect
         with self._workspace_sync_connection(account_id, write=True) as conn:
             with conn.cursor() as cur:
-                self.sql_dialect.ensure_workspace_root(cur, account_id, root_id)
+                d.ensure_workspace_root(cur, account_id, root_id)
                 cur.execute(
                     "SELECT state, lease_owner, lease_expires_at "
                     "FROM code_workspace_sync_roots "
@@ -241,11 +296,11 @@ class SQLControlPlaneStore(PoolAdapterMixin):
                 lease_expires_at = result.get("lease_expires_at")
                 cur.execute(
                     "UPDATE code_workspace_sync_roots "
-                    "SET state = %s, lease_owner = %s, lease_expires_at = to_timestamp(%s), "
-                    "updated_at = NOW() "
+                    f"SET state = %s, lease_owner = %s, lease_expires_at = {d.from_unixtime()}, "
+                    f"updated_at = {d.now_sql()} "
                     "WHERE account_id = %s AND root_id = %s",
                     (
-                        Json(result),
+                        self._json(result),
                         str(lease_owner) if lease_owner else None,
                         float(lease_expires_at) if lease_expires_at is not None else None,
                         account_id,
@@ -313,7 +368,12 @@ class SQLControlPlaneStore(PoolAdapterMixin):
                     (after, query, limit + 1),
                 )
                 fields = ("account_id", "status", "created_at", "user_count")
-                return [dict(zip(fields, row, strict=True)) for row in cur.fetchall()]
+                items = [dict(zip(fields, row, strict=True)) for row in cur.fetchall()]
+                if self.sql_dialect.name == "mysql":
+                    for item in items:
+                        if item["created_at"] is not None:
+                            item["created_at"] = decode_utc_timestamp(item["created_at"])
+                return items
         finally:
             conn.rollback()
             self._return_connection(conn)
@@ -340,7 +400,12 @@ class SQLControlPlaneStore(PoolAdapterMixin):
                     (*params, limit + 1),
                 )
                 columns = fields.split(", ")
-                return [dict(zip(columns, row, strict=True)) for row in cur.fetchall()]
+                items = [dict(zip(columns, row, strict=True)) for row in cur.fetchall()]
+                if self.sql_dialect.name == "mysql":
+                    for item in items:
+                        if item.get("created_at") is not None:
+                            item["created_at"] = decode_utc_timestamp(item["created_at"])
+                return items
         finally:
             conn.rollback()
             self._return_connection(conn)
@@ -354,7 +419,7 @@ class SQLControlPlaneStore(PoolAdapterMixin):
                   "provisioning_operation_id", "display_name", "description")
         with self._connection_transaction() as conn:
             with conn.cursor() as cur:
-                lock_space_account(cur, account_id)
+                lock_space_account(cur, account_id, dialect=self.sql_dialect)
                 cur.execute(
                     "SELECT 1 FROM cp_accounts WHERE account_id=%s AND status='active'",
                     (account_id,),
@@ -364,7 +429,7 @@ class SQLControlPlaneStore(PoolAdapterMixin):
                 cur.execute(
                     "SELECT 1 FROM cp_users WHERE account_id=%s AND user_id=%s "
                     "AND status='active' AND created_at=%s FOR UPDATE",
-                    (account_id, user_id, user_created_at),
+                    (account_id, user_id, self._ts(user_created_at)),
                 )
                 if not cur.fetchone():
                     raise PermissionError("user identity has changed")
@@ -382,31 +447,30 @@ class SQLControlPlaneStore(PoolAdapterMixin):
                         ):
                         raise PermissionError("dedicated Agent registration differs from its reservation")
                 else:
-                    cur.execute(
-                        "INSERT INTO cp_agents(account_id,agent_id,owner_user_id,purpose,"
-                        "provisioning_operation_id,display_name,description) "
-                        "VALUES (%s,%s,%s,'memorybot',%s,%s,%s) RETURNING " + ", ".join(fields),
-                        (account_id, agent_id, user_id, operation_id, display_name, description),
+                    inserted = self.sql_dialect.insert_cp_agent(
+                        cur,
+                        (account_id, agent_id, user_id, "memorybot", operation_id, display_name, description),
                     )
-                    agent = dict(zip(fields, cur.fetchone(), strict=True))
+                    agent = dict(zip(fields, inserted, strict=True))
                     cur.execute(
                         "UPDATE cp_accounts SET authz_rev=authz_rev+1 WHERE account_id=%s",
                         (account_id,),
                     )
-        agent["created_at"] = agent["created_at"].isoformat()
+        agent["created_at"] = self._format_iso(agent["created_at"])
         return agent
 
     def create_account_with_admin(self, account_id: str, user_id: str, key: str) -> None:
+        key_col = self._col("key")
         conn = self._get_connection()
         try:
             with conn.cursor() as cur:
-                lock_space_account(cur, "__accounts__")
+                lock_space_account(cur, "__accounts__", dialect=self.sql_dialect)
                 cur.execute("SELECT 1 FROM cp_accounts WHERE account_id=%s", (account_id,))
                 if cur.fetchone():
                     raise ValueError(f"account already exists: {account_id}")
                 cur.execute("INSERT INTO cp_accounts(account_id) VALUES (%s)", (account_id,))
                 cur.execute(
-                    "INSERT INTO cp_users(account_id,user_id,role,key) VALUES (%s,%s,'admin',%s)",
+                    f"INSERT INTO cp_users(account_id,user_id,role,{key_col}) VALUES (%s,%s,'admin',%s)",
                     (account_id, user_id, key),
                 )
             conn.commit()
@@ -417,11 +481,12 @@ class SQLControlPlaneStore(PoolAdapterMixin):
             self._return_connection(conn)
 
     def get_member_key(self, account_id: str, user_id: str) -> str | None:
+        key_col = self._col("key")
         conn = self._get_connection()
         try:
             with conn.cursor() as cur:
                 cur.execute(
-                    "SELECT u.key FROM cp_users u JOIN cp_accounts a USING(account_id) "
+                    f"SELECT u.{key_col} FROM cp_users u JOIN cp_accounts a USING(account_id) "
                     "WHERE u.account_id=%s AND u.user_id=%s AND u.status='active' AND a.status='active' "
                     "AND LOWER(u.role) IN ('user', 'member')",
                     (account_id, user_id),
@@ -435,13 +500,14 @@ class SQLControlPlaneStore(PoolAdapterMixin):
     def resolve_user_key(
         self, api_key: str, account_hint: str | None = None, *, include_generation: bool = False
     ) -> dict | None:
+        key_col = self._col("key")
         conn = self._get_connection()
         try:
             with conn.cursor() as cur:
                 cur.execute(
                     "SELECT u.account_id,u.user_id,u.role,u.created_at FROM cp_users u "
                     "JOIN cp_accounts a USING(account_id) "
-                    "WHERE u.key=%s AND u.status='active' AND a.status='active' "
+                    f"WHERE u.{key_col}=%s AND u.status='active' AND a.status='active' "
                     "AND (%s IS NULL OR u.account_id=%s) LIMIT 1",
                     (api_key, account_hint, account_hint),
                 )
@@ -451,7 +517,7 @@ class SQLControlPlaneStore(PoolAdapterMixin):
                 account_id, user_id, role, created_at = row
                 identity = {"account_id": account_id, "user_id": user_id, "role": role}
                 if include_generation and created_at is not None:
-                    identity["created_at"] = created_at.isoformat()
+                    identity["created_at"] = self._format_iso(created_at)
                 return identity
         finally:
             conn.rollback()
@@ -459,6 +525,7 @@ class SQLControlPlaneStore(PoolAdapterMixin):
 
     def _read_json(self, path: str, default: Any) -> Any:
         entity, account_id = self._parse_path(path)
+        key_col = self._col("key")
         conn = self._get_connection()
         try:
             with conn.cursor() as cur:
@@ -470,7 +537,7 @@ class SQLControlPlaneStore(PoolAdapterMixin):
                     return {
                         "accounts": {
                             r[0]: {
-                                "created_at": r[1].isoformat() if r[1] else "",
+                                "created_at": self._format_iso(r[1]),
                                 "status": r[2],
                             }
                             for r in rows
@@ -479,7 +546,7 @@ class SQLControlPlaneStore(PoolAdapterMixin):
 
                 elif entity == "users":
                     cur.execute(
-                        "SELECT user_id, role, key, created_at, status "
+                        f"SELECT user_id, role, {key_col}, created_at, status "
                         "FROM cp_users WHERE account_id = %s AND status = 'active'",
                         (account_id,),
                     )
@@ -491,7 +558,7 @@ class SQLControlPlaneStore(PoolAdapterMixin):
                             r[0]: {
                                 "role": r[1],
                                 "key": r[2],
-                                "created_at": r[3].isoformat() if r[3] else "",
+                                "created_at": self._format_iso(r[3]),
                                 "status": r[4],
                             }
                             for r in rows
@@ -512,7 +579,7 @@ class SQLControlPlaneStore(PoolAdapterMixin):
                         "agents": {
                             r[0]: {
                                 "owner_user_id": r[1],
-                                "created_at": r[2].isoformat() if r[2] else "",
+                                "created_at": self._format_iso(r[2]),
                                 "status": r[3],
                                 "purpose": r[4],
                                 "provisioning_operation_id": r[5],
@@ -541,10 +608,12 @@ class SQLControlPlaneStore(PoolAdapterMixin):
                                 "actor": r[1],
                                 "target": r[2],
                                 "action": r[3],
-                                "timestamp": r[4].isoformat() if r[4] else "",
+                                "timestamp": self._format_iso(r[4]),
                                 "result": r[5],
                                 "trace_id": r[6],
-                                "details": r[7] if isinstance(r[7], dict) else (r[7] or {}),
+                                "details": (
+                                    decoded if isinstance((decoded := decode_json_value(r[7], {})), dict) else {}
+                                ),
                             }
                             for r in rows
                         ]
@@ -579,9 +648,10 @@ class SQLControlPlaneStore(PoolAdapterMixin):
             "role": "user", "key": "", "status": "active", "owner_user_id": "", "created_at": None,
             "purpose": "", "provisioning_operation_id": "", "display_name": "", "description": "",
         }
+        key_col = self._col("key")
         with self._connection_transaction() as conn:
             with conn.cursor() as cur:
-                lock_space_account(cur, account_id or "__accounts__")
+                lock_space_account(cur, account_id or "__accounts__", dialect=self.sql_dialect)
                 had_admin = False
                 if preserve_admin:
                     cur.execute(
@@ -599,7 +669,7 @@ class SQLControlPlaneStore(PoolAdapterMixin):
                             if cur.fetchone():
                                 raise ValueError("Reassign the user's Agents before removing this user")
                             cur.execute(
-                                "UPDATE cp_users SET status='deleted', key='revoked' "
+                                f"UPDATE cp_users SET status='deleted', {key_col}='revoked' "
                                 "WHERE account_id=%s AND user_id=%s",
                                 (account_id, identity),
                             )
@@ -632,10 +702,19 @@ class SQLControlPlaneStore(PoolAdapterMixin):
                         existing = cur.fetchone()
                         if existing and (entity == "users" or existing[0] != "deleted"):
                             raise ValueError(f"{entity[:-1]} already exists: {identity}")
-                        field_values = [info.get(field, defaults[field]) or (None if field == 'created_at' else defaults[field]) for field in fields]
+                        field_values = [
+                            (
+                                self._ts(info.get(field) or None)
+                                if field == "created_at"
+                                else (info.get(field, defaults[field]) or defaults[field])
+                            )
+                            for field in fields
+                        ]
                         if existing:
                             cur.execute(
-                                f"UPDATE {table} SET " + ','.join(f"{field}=%s" for field in fields) + f" WHERE {where}",
+                                f"UPDATE {table} SET "
+                                + ",".join(f"{self._col(field)}={self._value_placeholder(field)}" for field in fields)
+                                + f" WHERE {where}",
                                 [*field_values, *identity_values],
                             )
                             continue
@@ -644,13 +723,21 @@ class SQLControlPlaneStore(PoolAdapterMixin):
                         if entity != "accounts":
                             columns.insert(0, "account_id")
                             values.insert(0, account_id)
-                        placeholders = ','.join(['%s'] * len(columns))
-                        cur.execute(f"INSERT INTO {table} ({','.join(columns)}) VALUES ({placeholders})", values)
+                        placeholders = ",".join(self._value_placeholder(col) for col in columns)
+                        quoted_cols = ",".join(self._col(col) for col in columns)
+                        cur.execute(f"INSERT INTO {table} ({quoted_cols}) VALUES ({placeholders})", values)
                     else:
                         changed = [field for field in fields if info.get(field) != before.get(field)]
                         if not changed:
                             continue
-                        values = [info.get(field, defaults[field]) for field in changed]
+                        values = [
+                            (
+                                self._ts(info.get(field) or None)
+                                if field == "created_at"
+                                else info.get(field, defaults[field])
+                            )
+                            for field in changed
+                        ]
                         where = f"{id_column}=%s"
                         values.append(identity)
                         if entity != "accounts":
@@ -658,9 +745,22 @@ class SQLControlPlaneStore(PoolAdapterMixin):
                             values.append(account_id)
                         if entity == "users":
                             where += " AND status = 'active'"
-                        cur.execute(f"UPDATE {table} SET " + ','.join(f"{field}=%s" for field in changed) + f" WHERE {where}", values)
+                        cur.execute(
+                            f"UPDATE {table} SET "
+                            + ",".join(f"{self._col(field)}={self._value_placeholder(field)}" for field in changed)
+                            + f" WHERE {where}",
+                            values,
+                        )
                         if entity == "users" and cur.rowcount == 0:
-                            raise ValueError(f"user no longer exists: {identity}")
+                            if self.sql_dialect.name == "mysql":
+                                cur.execute(
+                                    "SELECT 1 FROM cp_users WHERE user_id=%s AND account_id=%s AND status='active'",
+                                    (identity, account_id),
+                                )
+                                if cur.fetchone() is None:
+                                    raise ValueError(f"user no longer exists: {identity}")
+                            else:
+                                raise ValueError(f"user no longer exists: {identity}")
                 if had_admin:
                     cur.execute(
                         "SELECT 1 FROM cp_users WHERE account_id=%s AND role='admin' "
@@ -672,16 +772,18 @@ class SQLControlPlaneStore(PoolAdapterMixin):
                 if entity in ("users", "agents"):
                     cur.execute("UPDATE cp_accounts SET authz_rev=authz_rev+1 WHERE account_id=%s", (account_id,))
 
-    @staticmethod
-    def _delete_user_row(cur, account_id, user_id):
+    def _delete_user_row(self, cur, account_id, user_id):
+        key_col = self._col("key")
         params = (account_id, user_id)
         cur.execute("SAVEPOINT cp_delete_user")
         try:
             cur.execute("DELETE FROM cp_users WHERE account_id = %s AND user_id = %s", params)
-        except psycopg2.errors.ForeignKeyViolation:
+        except Exception as exc:
+            if not self.sql_driver.is_foreign_key_violation(exc):
+                raise
             cur.execute("ROLLBACK TO SAVEPOINT cp_delete_user")
             cur.execute(
-                "UPDATE cp_users SET status = 'deleted', key = 'revoked' "
+                f"UPDATE cp_users SET status = 'deleted', {key_col} = 'revoked' "
                 "WHERE account_id = %s AND user_id = %s",
                 params,
             )
@@ -698,5 +800,5 @@ class SQLControlPlaneStore(PoolAdapterMixin):
                         event.get('log_id'), account_id, event.get('actor', ''),
                         event.get('target', ''), event.get('action', ''),
                         event.get('timestamp') or None, event.get('result', ''),
-                        event.get('trace_id', ''), Json(event.get('details', {})),
+                        event.get('trace_id', ''), self._json(event.get('details', {})),
                     ))

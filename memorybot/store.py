@@ -22,11 +22,19 @@ from psycopg2.extras import Json, RealDictCursor
 from core.errors import OperationDeadlineExceededError
 from core.operation_deadline import check_deadline, remaining_seconds
 from fs.sql_adapter.pool import SharedConnectionPool
+from memorybot.models import (
+    TERMINAL,
+    UPLOAD_OPERATION,
+    ConflictError,
+    LeaseLostError,
+    NotFoundError,
+)
+from memorybot.models import (
+    StoreError as StoreError,
+)
 from memorybot.scheduling import as_utc, due_run, next_run
 
-TERMINAL = frozenset({"succeeded", "cancelled", "failed"})
 GC_OPERATION = "maintenance:file_gc"
-UPLOAD_OPERATION = "maintenance:upload_intent"
 SCHEMA_PATH = Path(__file__).with_name("schema.sql")
 TABLES = frozenset(
     re.findall(r"CREATE TABLE IF NOT EXISTS (bot_\w+)", SCHEMA_PATH.read_text(encoding="utf-8"))
@@ -42,26 +50,8 @@ FILE_REFERENCE_COLUMNS = {
 }
 
 
-class StoreError(RuntimeError):
-    code = "store_error"
-
-
-class NotFoundError(StoreError):
-    code = "not_found"
-
-
-class ConflictError(StoreError):
-    code = "conflict"
-
-
 NotFound = NotFoundError
 Conflict = ConflictError
-
-
-class LeaseLostError(ConflictError):
-    code = "lease_lost"
-
-
 LeaseLost = LeaseLostError
 
 
@@ -438,6 +428,10 @@ class BotStore:
         self.pool = pool or SharedConnectionPool(
             cast(str, connection_string), pool_size=pool_size, dialect=dialect
         )
+        if self.pool.sql_dialect.name == "mysql":
+            raise NotImplementedError(
+                "memoryBot BotStore currently requires PostgreSQL or openGauss"
+            )
         self._owns_pool = pool is None
         self.recover_memory_write = None
         if initialize:

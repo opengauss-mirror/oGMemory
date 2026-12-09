@@ -14,7 +14,7 @@ from core.enums import EventType
 from core.errors import AccessDeniedError
 from core.models import ContextNode, RequestContext
 from core.resource_identity import RootBindingError, compute_root_fingerprint
-from fs.sql_adapter.pool import SharedConnectionPool
+from fs.sql_adapter.pool import PoolAdapterMixin, SharedConnectionPool
 from fs.sql_adapter.sql_context_fs import SQLContextFS
 from index.outbox_worker import OutboxWorker
 from providers.embedder.mock_embedder import MockEmbedder
@@ -292,6 +292,7 @@ def _run_sql_delete_writer_race(
         node_exists = writer_fs.exists(node.uri, ctx)
         conn = delete_pool.get_connection()
         try:
+            PoolAdapterMixin.bind_tenant(conn, account_id, dialect=delete_pool.sql_dialect)
             with conn.cursor() as cur:
                 cur.execute(
                     "SELECT event_type, status FROM outbox_events "

@@ -12,6 +12,25 @@ from zoneinfo import ZoneInfo
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 from pydantic.json_schema import SkipJsonSchema
 
+TERMINAL = frozenset({"succeeded", "cancelled", "failed"})
+UPLOAD_OPERATION = "maintenance:upload_intent"
+
+
+class StoreError(RuntimeError):
+    code = "store_error"
+
+
+class NotFoundError(StoreError):
+    code = "not_found"
+
+
+class ConflictError(StoreError):
+    code = "conflict"
+
+
+class LeaseLostError(ConflictError):
+    code = "lease_lost"
+
 
 class BotError(Exception):
     def __init__(self, code: str, message: str, status: int = 400, details: dict | None = None):
