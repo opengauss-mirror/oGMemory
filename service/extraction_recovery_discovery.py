@@ -43,8 +43,9 @@ def recovery_discovery_hint(payload):
             hint["agent_next_attempt_at"] = max(task.get("next_attempt_at", 0), task.get("lease_until", 0))
     if isinstance(task, dict):
         task = {key: task[key] for key in ("id", "status", "attempts") if key in task}
-    elif (task is None and isinstance(batch.get("snapshot"), list)
-          and isinstance(batch.get("messages"), list) and isinstance(batch.get("owner"), dict)):
+    elif (task is None and isinstance(batch.get("owner"), dict)
+          and (isinstance(payload.get("fast_source_digest"), str)
+               or isinstance(batch.get("snapshot"), list) and isinstance(batch.get("messages"), list))):
         task = {"id": batch.get("archive_id"), "status": "queued", "recovered_source": True}
     else:
         return hint

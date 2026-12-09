@@ -2,8 +2,10 @@
 
 import re
 import unicodedata
+from bisect import bisect_left, bisect_right
 from dataclasses import replace
 from functools import lru_cache
+from operator import itemgetter
 
 from core.errors import ValidationError
 from core.logging_config import get_logger
@@ -21,7 +23,7 @@ def _default_routing_schemas():
     return registry.get("preference"), registry.get("entity")
 
 
-def route_source_preferences(candidates, messages, ctx, registry):
+def route_source_preferences(candidates, messages, ctx, registry, *, source_range=None, turn_cache=None):
     """Conservatively apply the bundled self-only preference contract to new drafts.
 
     Never reinterpret custom schemas, accepted receipts or read-bound snapshots.
@@ -34,7 +36,13 @@ def route_source_preferences(candidates, messages, ctx, registry):
         sources = [m["content"] for m in messages
                    if m.get("role") == "user" and isinstance(m.get("content"), str)]
         source = "\nuser:\n".join(sources)
-        names, turns = _named_turns(source, ctx.user_id)
+        key = (source, ctx.user_id)
+        parsed = turn_cache.get(key) if turn_cache is not None else None
+        if parsed is None:
+            parsed = _named_turns(*key)
+            if turn_cache is not None:
+                turn_cache[key] = parsed
+        names, turns = parsed
     except (OSError, ValueError, TypeError):
         logger.warning("Preference category routing unavailable; retaining original drafts")
         return candidates
@@ -48,7 +56,7 @@ def route_source_preferences(candidates, messages, ctx, registry):
                 and not candidate.legacy_routing_key
                 and candidate.attribution_basis not in {"self_named", "self_first_person"}
                 and quote.strip()):
-            speakers = _quote_speakers(quote, source, turns)
+            speakers = _quote_speakers(quote, source, turns, source_range)
             holder = _identity(candidate.who or "")
             if (len(speakers) == 1 and holder in speakers and holder in names
                     and holder != _identity(ctx.user_id) and holder not in _ROLES
@@ -145,14 +153,16 @@ def _named_turns(source_text: str, user_id: str):
     return names, turns
 
 
-def _quote_speakers(quote: str, source_text: str, turns: list[tuple]) -> set[str]:
+def _quote_speakers(quote: str, source_text: str, turns: list[tuple], source_range=None) -> set[str]:
     if not quote or not quote.strip():
         return set()
     pattern = r"\s+".join(re.escape(part) for part in quote.strip().split())
     speakers = set()
-    for match in re.finditer(pattern, source_text):
-        speakers.update(key for start, end, key in turns
-                        if match.start() < end and match.end() > start)
+    start, end = source_range or (0, len(source_text))
+    for match in re.compile(pattern).finditer(source_text, start, end):
+        first = bisect_right(turns, match.start(), key=itemgetter(1))
+        last = bisect_left(turns, match.end(), lo=first, key=itemgetter(0))
+        speakers.update(key for _, _, key in turns[first:last])
     return speakers
 
 

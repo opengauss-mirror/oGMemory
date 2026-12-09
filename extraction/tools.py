@@ -2739,7 +2739,8 @@ class Extractor:
         self._bind_provenance(candidates, span, archive_id)
 
     @staticmethod
-    def _bind_provenance(candidates: list[CandidateMemory], span: _Span, archive_id: str | None) -> None:
+    def _bind_provenance(candidates: list[CandidateMemory], span: _Span, archive_id: str | None,
+                         *, archive_messages=None, revisions=None) -> None:
         """Attach source IDs and assertions to validated candidates."""
         prov_id = None
         if archive_id and span.message_ids:
@@ -2747,6 +2748,8 @@ class Extractor:
             prov_id = ProvenanceResolver.build_id(
                 "archive", archive_id, span.message_ids
             )
+        if revisions is None:
+            revisions = {}
         for candidate in candidates:
             if prov_id:
                 candidate.provenance_ids.append(prov_id)
@@ -2756,7 +2759,8 @@ class Extractor:
                           if isinstance(row, dict)]
             candidate.metadata.pop(EVIDENCE_INPUT, None)
             if prov_id and assertions:
-                bound = bind_archive_evidence(assertions, prov_id, span.focused_messages)
+                bound = bind_archive_evidence(assertions, prov_id, span.focused_messages,
+                                              archive_messages=archive_messages, revisions=revisions)
                 if bound:
                     candidate.metadata[EVIDENCE_KEY] = merge_evidence(candidate.metadata.get(EVIDENCE_KEY), bound)
 
