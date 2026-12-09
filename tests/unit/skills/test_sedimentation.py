@@ -4539,3 +4539,17 @@ def test_compile_cancellation_releases_evidence_without_retry_or_error():
     assert result["errors"] == []
     assert store.retry_evidence_kwargs is None
     assert store.cancel_evidence_kwargs is not None
+
+
+def test_reviewer_matches_python_only_template_contract():
+    prompt = SkillArtifactGenerator._review_prompt(
+        "## Procedure\n1. Run the SDK matrix through bash.",
+        '{"source_events": [{"language": "javascript"}]}',
+        existing_content=None,
+        failure_refinement=False,
+    )
+    assert "successful executable Python code" in prompt
+    assert "For non-Python commands" in prompt
+    assert "require operationally complete parameterized steps" in prompt
+    assert "do not require an unsupported-language template" in prompt
+    assert "Reject vague prose" in prompt

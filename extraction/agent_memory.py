@@ -91,6 +91,16 @@ class AgentMemoryProposalError(ValueError):
     """A twice-invalid structured proposal needs explicit review/re-extraction."""
 
 
+class AgentMemoryPartialError(RuntimeError):
+    """Keep successful extraction tasks while failed tasks remain retryable."""
+
+    def __init__(self, candidates, completed_tasks, failures):
+        self.candidates = candidates
+        self.completed_tasks = completed_tasks
+        self.failures = failures
+        super().__init__("; ".join(f"{item['task']}: {item['error']}" for item in failures))
+
+
 def agent_source_id(uri):
     """Short wire identity is stable across checkpoints, unlike local s1 labels."""
     return "s" + hashlib.sha256(uri.encode()).hexdigest()[:24]
@@ -289,22 +299,42 @@ class AgentMemoryExtractor:
                          "lines": [[i + 1, text] for i, text in enumerate(split)]})
         return {"goal": goal}, sources, lines, wire
 
-    def extract_candidates(self, trace_uri, events, ctx):
+    def extract_candidates(self, trace_uri, events, ctx, *, completed_tasks=()):
         self.value_reviews = []
         evidence = self._evidence(trace_uri, events)
         existing = self._existing(evidence[0]["goal"], ctx) if evidence[3] else {}
-        candidates = []
+        candidates, failures = [], []
+        self.completed_tasks = list(completed_tasks)
+        tasks = []
         for memory_type in AGENT_CATEGORIES:
             if memory_type == "tool":
-                names = list(dict.fromkeys(s["tool_name"] for s in evidence[3]
-                                          if s["lane"] == "tool" and s["tool_name"] not in ("", "unknown_tool")))
-                for name in names[:AGENT_TOPIC_LIMITS["tool"]]:
-                    selected = [s for s in evidence[3] if s["lane"] == "tool" and s["tool_name"] == name]
-                    candidates.extend(self._extract_type(
-                        trace_uri, ctx, memory_type, (*evidence[:3], selected), existing,
-                    ))
+                names = list(
+                    dict.fromkeys(
+                        s["tool_name"]
+                        for s in evidence[3]
+                        if s["lane"] == "tool" and s["tool_name"] not in ("", "unknown_tool")
+                    )
+                )
+                for name in names[: AGENT_TOPIC_LIMITS["tool"]]:
+                    selected = [
+                        s for s in evidence[3] if s["lane"] == "tool" and s["tool_name"] == name
+                    ]
+                    tasks.append((f"tool:{name}", memory_type, (*evidence[:3], selected)))
             else:
-                candidates.extend(self._extract_type(trace_uri, ctx, memory_type, evidence, existing))
+                tasks.append((memory_type, memory_type, evidence))
+        for task, memory_type, selected in tasks:
+            if task in self.completed_tasks:
+                continue
+            try:
+                candidates.extend(
+                    self._extract_type(trace_uri, ctx, memory_type, selected, existing)
+                )
+            except Exception as exc:
+                failures.append({"task": task, "error": f"{type(exc).__name__}: {exc}"[:1200]})
+                continue
+            self.completed_tasks.append(task)
+        if failures:
+            raise AgentMemoryPartialError(candidates, self.completed_tasks, failures)
         return candidates
 
     @staticmethod
@@ -354,7 +384,7 @@ class AgentMemoryExtractor:
         existing[uri] = selected
 
     def _existing(self, query, ctx):
-        if self.embedder is None or self.vector_index is None:
+        if not query.strip() or self.embedder is None or self.vector_index is None:
             return {}
         vector = self.embedder.embed_texts([query[:2000]])[0]
         hits = self.vector_index.search_by_vector(vector, {
@@ -467,12 +497,22 @@ class AgentMemoryExtractor:
             "Give each unit a clear title and complete distilled content. Include actual reasons and boundaries when supported. "
             "Reuse existing keys and exact wording for equivalent information; changed content requires a correction reason. "
             "Withdrawals require current evidence and an existing unit key. "
-            + ("Use the supplied tool_name and routing_key. Group its distinct knowledge as units in one node. "
-               "Every unit's grounding must come from this tool. Allowed tools: "
-               + json.dumps(tool_nodes, ensure_ascii=False) + "\n" if memory_type == "tool" else
-               "Each Experience node is one conclusion with key, title, content and grounding.\n")
-            + "Types:\n" + self.definitions[memory_type]["extraction"]["prompt"]
-            + "\nKnown typed memories:\n" + json.dumps(supplied, ensure_ascii=False, separators=(",", ":")) + "\n"
+            + (
+                "Use the supplied tool_name and routing_key. Group its distinct knowledge as units in one node. "
+                "Every unit's grounding must come from this tool. Allowed tools: "
+                + json.dumps(tool_nodes, ensure_ascii=False)
+                + "\n"
+                if memory_type == "tool"
+                else "Each Experience node is one conclusion with key, title, content and grounding. "
+                "For a new conclusion use its stable, specific topic key as routing_key; "
+                "do not use generic category names such as experience. Reuse an existing routing_key "
+                "only for the same conclusion key, never append an unrelated conclusion to it.\n"
+            )
+            + "Types:\n"
+            + self.definitions[memory_type]["extraction"]["prompt"]
+            + "\nKnown typed memories:\n"
+            + json.dumps(supplied, ensure_ascii=False, separators=(",", ":"))
+            + "\n"
         )
         evidence_prompt = "\nCaptured evidence:\n" + json.dumps(wire, ensure_ascii=False, separators=(",", ":"))
         schema = self._response_schema(sources, memory_type)
@@ -628,6 +668,19 @@ class AgentMemoryExtractor:
             if not units and not removals:
                 continue
             uri = resolver.resolve(category, {"routing_key": key}, ctx)
+            if category == "experience" and units and not removals and not corrections:
+                topic_key = units[0]["key"]
+                stored = self.fs.read_node(uri, ctx) if self.fs.exists(uri, ctx) else None
+                stored_keys = (
+                    set(stored.metadata.get("agent_memory", {}).get("units", {}))
+                    if stored
+                    else set()
+                )
+                if topic_key not in stored_keys and (
+                    key in {"experience", "experiences", "agent_experience"} or stored
+                ):
+                    key = proposal["routing_key"] = topic_key
+                    uri = resolver.resolve(category, {"routing_key": key}, ctx)
             if uri in targets:
                 raise ValueError(f"Return routing_key={key!r} exactly once")
             targets.add(uri)

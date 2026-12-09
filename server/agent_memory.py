@@ -17,6 +17,7 @@ from extraction.agent_memory import (
     AGENT_CATEGORIES,
     AgentMemoryCandidate,
     AgentMemoryExtractor,
+    AgentMemoryPartialError,
     agent_memory_registry,
 )
 
@@ -44,9 +45,19 @@ def process_trace_memory(event, *, trace_store, outbox, fs, llm,
         f"ctx://{ctx.account_id}/traces/{ctx.session_id}/turns/"
     ):
         raise ValueError("trace memory context does not match its finalized turn")
-    legacy = any("items" in candidate.get("structured_fields", {})
-                 for candidate in event.payload.get("candidates", []))
-    if legacy or "candidates" not in event.payload or event.payload.get("reextract"):
+    if any(
+        "items" in candidate.get("structured_fields", {})
+        for candidate in event.payload.get("candidates", [])
+    ):
+        event.payload.pop("candidates")
+        event.payload["committed_count"] = 0
+        event.payload.pop("committed_indices", None)
+    if (
+        "candidates" not in event.payload
+        or event.payload.get("reextract")
+        or event.payload.get("reextract_indices")
+        or event.payload.get("extraction_pending")
+    ):
         if require_model_quota is not None:
             require_model_quota()
         events, cursor = [], 0
@@ -61,21 +72,45 @@ def process_trace_memory(event, *, trace_store, outbox, fs, llm,
             if page["next_ordinal"] <= cursor:
                 raise ValueError("trace paging did not advance")
             cursor = page["next_ordinal"]
-        if legacy:
-            event.payload.pop('candidates')
         extractor = AgentMemoryExtractor(fs, llm, vector_index=vector_index, embedder=embedder)
-        if event.payload.get("reextract"):
-            index = event.payload.get("committed_count", 0)
-            candidates = extractor.reextract_candidate(trace_uri, events, ctx,
-                                                       event.payload["candidates"][index])
-            event.payload["candidates"][index:index + 1] = [asdict(c) for c in candidates]
-            event.payload.pop("reextract")
+        if event.payload.get("reextract") or event.payload.get("reextract_indices"):
+            indices = event.payload.get(
+                "reextract_indices", [event.payload.get("committed_count", 0)]
+            )
+            for index in list(indices):
+                candidates = extractor.reextract_candidate(
+                    trace_uri, events, ctx, event.payload["candidates"][index]
+                )
+                if len(candidates) > 1:
+                    raise ValueError("Agent conflict retry must resolve one candidate")
+                if candidates:
+                    event.payload["candidates"][index] = asdict(candidates[0])
+                else:
+                    done = event.payload.setdefault("committed_indices", [])
+                    if index not in done:
+                        done.append(index)
+            event.payload.pop("reextract", None)
+            event.payload.pop("reextract_indices", None)
             event.payload.setdefault("value_reviews", []).extend(extractor.value_reviews)
         else:
-            candidates = extractor.extract_candidates(trace_uri, events, ctx)
-            event.payload.update(candidates=[asdict(c) for c in candidates],
-                                 value_reviews=extractor.value_reviews,
-                                 cursor=page["next_ordinal"], committed_count=0)
+            try:
+                kwargs = (
+                    {"completed_tasks": event.payload["completed_extraction_tasks"]}
+                    if "completed_extraction_tasks" in event.payload
+                    else {}
+                )
+                candidates = extractor.extract_candidates(trace_uri, events, ctx, **kwargs)
+                failures = []
+            except AgentMemoryPartialError as exc:
+                candidates, failures = exc.candidates, exc.failures
+            event.payload.setdefault("candidates", []).extend(asdict(c) for c in candidates)
+            event.payload.setdefault("value_reviews", []).extend(extractor.value_reviews)
+            event.payload.update(
+                completed_extraction_tasks=extractor.completed_tasks,
+                extraction_failures=failures,
+                extraction_pending=bool(failures),
+                cursor=page["next_ordinal"],
+            )
         outbox.save_payload(event)
 
     registry = agent_memory_registry()
@@ -90,7 +125,12 @@ def process_trace_memory(event, *, trace_store, outbox, fs, llm,
         identity_resolver=MemoryIdentityResolver(fs, uris, registry, router),
         require_index_event=True,
     )
+    committed = set(event.payload.get("committed_indices", []))
+    committed.update(range(event.payload.get("committed_count", 0)))
+    write_failures = []
     for index in range(event.payload.get("committed_count", 0), len(event.payload["candidates"])):
+        if index in committed:
+            continue
         proposal = event.payload["candidates"][index]
         if proposal["category"] == "agent_skill":
             continue
@@ -100,10 +140,23 @@ def process_trace_memory(event, *, trace_store, outbox, fs, llm,
             cause = exc
             while cause is not None:
                 if isinstance(cause, AgentMemoryConflictError):
-                    event.payload["reextract"] = True
-                    outbox.save_payload(event)
+                    retries = event.payload.setdefault("reextract_indices", [])
+                    if index not in retries:
+                        retries.append(index)
                     break
                 cause = cause.__cause__
-            raise
-        event.payload["committed_count"] = index + 1
+            write_failures.append({"index": index, "error": f"{type(exc).__name__}: {exc}"[:1200]})
+        else:
+            committed.add(index)
+        event.payload["committed_indices"] = sorted(committed)
+        count = event.payload.get("committed_count", 0)
+        while count in committed:
+            count += 1
+        event.payload["committed_count"] = count
+        event.payload["write_failures"] = write_failures
         outbox.save_payload(event)
+    failures = event.payload.get("extraction_failures", []) + write_failures
+    if failures:
+        raise RuntimeError(
+            "Agent memory incomplete: " + "; ".join(item["error"] for item in failures)
+        )

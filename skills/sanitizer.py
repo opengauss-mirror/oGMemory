@@ -1449,8 +1449,32 @@ def _referenced_tools(content: str) -> set[str]:
             for token in match.group(1).split(",")
             if re.fullmatch(_IDENTIFIER, token.strip())
         )
+    # Rendered input contracts name task parameters, including scripts to run.
+    # Bare "run/use <parameter>" is ambiguous; explicit tool wording, runtime
+    # names, execution gates and call syntax still require observed tools.
+    input_names: set[str] = set()
+    in_inputs = False
+    for line in prose.splitlines():
+        if line.startswith("#"):
+            in_inputs = line == "## Inputs"
+        elif in_inputs:
+            declaration = re.match(
+                rf"^- `({_IDENTIFIER})` \(`[^`\r\n]+`; (?:required|optional)\)\.",
+                line,
+            )
+            if declaration:
+                input_names.add(declaration.group(1).casefold())
+    # Node's current executable path is a runtime value, not an Agent tool.
+    runtime_values = {"process.execpath"}
     for index, pattern in enumerate(_STRUCTURED_TOOL_PATTERNS):
         found = {match.group(1) for match in pattern.finditer(prose)}
+        if index in {2, 5}:
+            found = {
+                match.group(1)
+                for match in pattern.finditer(prose)
+                if match.group(1).casefold() not in input_names | runtime_values
+                or re.match(r"[`'\"]?\s+tool\b", prose[match.end() :], re.I)
+            }
         references.update(found)
         if index in {0, 1, 3, 4}:
             explicit_references.update(found)
