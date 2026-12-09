@@ -46,6 +46,7 @@ def configuration_binding(cfg, asset_root):
     if cfg.retrieval_uses_lexical_projection:
         lexical = dict(getattr(cfg, 'retrieval_lexical_options', {}) or {})
         connection = lexical.pop('connection_string', None)
+        lexical.pop('schema_connection_string', None)
         # Provider options are schema-validated by the lexical factory; credentials
         # belong only to its connection field, which is reduced to a locator.
         result['lexical'] = {key: value for key, value in lexical.items() if key == 'table_name' or isinstance(value, (int, float, bool))}

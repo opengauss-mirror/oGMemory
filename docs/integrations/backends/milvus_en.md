@@ -25,7 +25,7 @@ vector_db:
   milvus_timeout: 30
 ```
 
-Supply credentials via `MILVUS_TOKEN` rather than committing tokens to YAML. The target database must already exist; missing collections and indexes are created on startup (HNSW / COSINE). Existing collections must match field types, vector dimensions, and VARCHAR byte capacities.
+Supply credentials via `MILVUS_TOKEN` rather than committing tokens to YAML. The target database must already exist; missing collections and indexes are created on startup (HNSW / COSINE). `account_id` is the Partition Key and the collection enables `partitionkey.isolation`. Startup validates these properties, field types, vector dimensions, and VARCHAR byte capacities. Deploy tenant isolation with a collection matching this schema and rebuild its index from canonical memory text.
 
 The local, headless, and Docker CLI onboarding flows all support `--vector-db milvus`:
 
@@ -59,11 +59,27 @@ Explicit YAML values override environment variables. Switching vector backends d
 
 - Supports idempotent upserts, vector search, child-node search, embedding reuse, direct reads, and tenant/owner-scoped deletions.
 - Tenant, owner, URI, level, directory, and resource-type predicates are filtered inside Milvus before top-k ranking.
+- Vector searches carry one `account_id` equality predicate and the authorized `owner_space` for ordinary users. The Partition Key selects a partition, HNSW Partition Key Isolation selects its index, and scalar predicates enforce tenant and owner scope. See the [Milvus 2.6 Partition Key documentation](https://milvus.io/docs/v2.6.x/use-partition-key.md).
 - Reads use Strong consistency with timed queries and primary-key cursor pagination (avoiding SDK `QueryIterator` untimed init RPCs and offset caps), with startup index recovery and concurrent creation safety.
 - Ensures scalar `AUTOINDEX` on `account_id`, `owner_space`, `level`, `parent_uri`, and `uri` without dropping existing scalar indexes.
 - Validates `FLOAT32` embeddings as finite and non-zero (rejecting squared-norm overflow or subnormal vectors), checks UTF-8 byte limits, and splits large bodies across 5 VARCHAR columns to cover the 256 KiB Skill limit without silent truncation.
 - **Version requirements**: Requires Milvus 2.6.x and `pymilvus >=2.6.17,<2.7` (verified on Milvus 2.6.13 + pymilvus 2.6.17, ARM64 Standalone). Stop older server/worker processes before rolling out upgrades. Startup requires schema/index privileges; writes require server timestamp allocation privileges.
 - **Logical IDs & versioned physical primary keys**: Stores original IDs in nullable `logical_id` with versioned physical primary keys so reads always serve the latest visible version and tombstones block stale delayed writes. Rolling back to older versions requires rebuilding a separate legacy-format index from canonical memory text.
+
+### Tenant Scope and Deletion
+
+Pass the authenticated tenant identity to ID reads, deletion, and version resolution:
+
+```python
+filters = {"account_id": "acme", "owner_space": "user:alice"}
+hits = index.search_by_vector(query_vector, filters, top_k=10)
+record = index.get_record(record_id, account_id="acme")
+index.delete([record_id], account_id="acme")
+```
+
+`get_record`, `count`, and `iter_records` can inherit the current tenant scope, including visible owners for ordinary users. Offline administration can use `count(management=True)` or `iter_records(management=True)` to inventory a collection; an existing tenant scope still limits the operation.
+
+Versioned primary keys include tenant identity. Version resolution and cleanup route by tenant; record and range tombstones retain `account_id`, and owner cleanup retains its owner. Ordinary deletion suppresses delayed writes through tombstones. Tenant purge holds an exclusive account fence, waits for in-flight work, calls `purge_account_data(account_id)` to remove records and tombstones, and saves its receipt.
 
 ## 4. Automated Tests
 

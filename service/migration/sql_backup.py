@@ -19,7 +19,6 @@ from fs.sql_adapter.resource_identity import sql_resource_identity
 from service.migration.durability import file_digest, sync_directory_and_parent
 from service.migration.package import PackageError
 
-
 # Format 3 only includes rows physically owned by each selected table.
 _COPY_FORMAT = 3
 _EXPLICIT_SEQUENCE_FORMAT = 4

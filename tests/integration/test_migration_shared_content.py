@@ -11,6 +11,11 @@ import pytest
 pytestmark = pytest.mark.integration
 
 
+def _vector_count(service):
+    vector = service._get_shared_vector_index()
+    return getattr(vector, 'migration_record_count', vector.count)()
+
+
 @contextmanager
 def shared_deployment(tmp_path, backend, authority, monkeypatch, *, second_space=False):
     dsn = os.environ.get('MIGRATION_TEST_ADMIN_DSN')
@@ -209,7 +214,7 @@ def test_shared_catalog_preserves_produced_content_and_evidence(tmp_path, backen
             if dependent_uri and authority != 'same':
                 with pytest.raises(PackageError, match='depend on skipped'):
                     migration.preview(package_path)
-                assert service._get_shared_vector_index().count() == 0
+                assert _vector_count(service) == 0
                 return
             preview = migration.preview(package_path)
             choice = preview['shared_spaces']
@@ -226,7 +231,7 @@ def test_shared_catalog_preserves_produced_content_and_evidence(tmp_path, backen
                     with closing(SharedStorage(configs[1])) as unchanged:
                         assert list(unchanged.records('nodes')) == []
                         assert list(SpaceCatalog(unchanged).records()) == []
-                    assert service._get_shared_vector_index().count() == 0
+                    assert _vector_count(service) == 0
             if authority == 'same':
                 def reject_verification(self, inv):
                     if workflow == 'dependency':
@@ -245,7 +250,7 @@ def test_shared_catalog_preserves_produced_content_and_evidence(tmp_path, backen
                     assert list(restored.records('nodes')) == []
                     assert list(restored.records('space_nodes')) == []
                     assert list(SpaceCatalog(restored).records()) == []
-                assert service._get_shared_vector_index().count() == 0
+                assert _vector_count(service) == 0
                 assert migration.gate.status() is None
                 search = service.get_shared_memory_retrieval('keyword')
                 for user in ('bob', 'outsider'):

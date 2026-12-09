@@ -89,7 +89,10 @@ def archive():
 class Indexes:
     def __init__(self, cfg):
         self.count = 0
-        self.vector = SimpleNamespace(iter_records=lambda: iter(()), get_record=lambda _, **kw: None, count=lambda: 0, check_migration_target=lambda **kw: None)
+        self.vector = SimpleNamespace(
+            iter_records=lambda: iter(()), get_record=lambda key, *, account_id, include_embedding: None,
+            count=lambda: 0, check_migration_target=lambda **kw: None,
+        )
         self.embedder = SimpleNamespace(model='mock')
 
     def check_empty(self):
@@ -872,7 +875,7 @@ def test_milvus_payload_rejected_before_content_restore(tmp_path, oversize):
     exporter.export(package)
     vector = object.__new__(MilvusVectorIndex)
     vector._dimension = 8
-    vector.count = lambda: 0
+    vector.migration_record_count = lambda: 0
     vector.check_migration_target = lambda **kw: None
 
     class CheckedIndexes(Indexes):

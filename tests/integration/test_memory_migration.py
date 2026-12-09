@@ -303,13 +303,14 @@ from pyagfs import AGFSClient
 raw=json.load(open(sys.argv[1]))
 cfg=OgMemConfig(**raw)
 p=cfg.to_provider_config(); index=p.create_vector_index(); embedder=p.create_embedder()
-assert index.count()==13
-children=index.search_children('ctx://acme/users/alice/memories/',embedder.embed_texts(['preferences'])[0],{'account_id':'acme'},20)
+assert sum(index.count({'account_id': account}) for account in ('acme','other'))==13
+owners=['user:alice','agent:main']
+children=index.search_children('ctx://acme/users/alice/memories/',embedder.embed_texts(['preferences'])[0],{'account_id':'acme','owner_space':owners},20)
 assert len(children)==2 and all(h.uri=='ctx://acme/users/alice/memories/preferences/' for h in children)
-hits=index.search_by_vector(embedder.embed_texts(['dark editor'])[0],top_k=20,filters={'account_id':'acme'})
+hits=index.search_by_vector(embedder.embed_texts(['dark editor'])[0],top_k=20,filters={'account_id':'acme','owner_space':owners})
 assert hits and all(h.uri.startswith('ctx://acme/') for h in hits)
 assert all('/old' not in h.uri for h in hits)
-assert not index.search_by_vector(embedder.embed_texts(['dark editor'])[0],top_k=20,filters={'account_id':'absent'})
+assert not index.search_by_vector(embedder.embed_texts(['dark editor'])[0],top_k=20,filters={'account_id':'absent','owner_space':owners})
 fs=SQLContextFS(connection_string=cfg.sql_connection_string,dialect=cfg.sql_dialect) if cfg.storage_backend=='sql' else AGFSContextFS(AGFSClient(api_base_url=cfg.agfs_base_url),cfg.agfs_mount_prefix)
 ctx=RequestContext(account_id='acme',user_id='alice',agent_id='main',session_id='new',trace_id='verify')
 n=fs.read_node('ctx://acme/users/alice/memories/preferences/editor',ctx)
@@ -360,6 +361,34 @@ def assert_merged_package(path, target, result, expected, asset_root=None):
                     assert row[key] == original[key]
             else:
                 assert row == original
+
+
+def test_merge_removes_obsolete_directory_vector_level(tmp_path):
+    from server.service_factory import close_service, create_service
+    from service.migration.engine import MigrationService as MigrationEngine
+    from service.migration.instance import InstanceMigration
+    from tests.migration_support import write_described_package
+
+    cfg = new_config("sql", "directory-levels")
+    cfg.migration_workspace = str(tmp_path / "control")
+    cfg.opengauss_dimension = 3
+    directory = fixtures()["nodes"][2]
+    seed = tmp_path / "seed.tar.gz"
+    incoming = tmp_path / "incoming.tar.gz"
+    for package, overview in ((seed, "Original overview"), (incoming, "Updated overview")):
+        write_described_package(package, {"nodes": [{**directory, "overview": overview}],
+                                          "archives": [], "relations": []},
+                                source_backend="sql", source_version="test",
+                                vector_backend=cfg.vector_db_type, database_type=cfg.sql_dialect)
+    assert MigrationEngine(cfg).restore(seed)["index_records"] == 2
+    service = create_service(cfg)
+    try:
+        receipt = InstanceMigration(service).merge(incoming, task="merge-directory")
+        assert receipt["phase"] == "succeeded"
+        records = service._get_shared_vector_index().iter_records(account_id=directory["account_id"])
+        assert [(record.uri, record.level) for record in records] == [(directory["uri"], 0)]
+    finally:
+        close_service(service)
 
 
 def test_relation_projection_rebuild(tmp_path):
@@ -457,7 +486,7 @@ def test_real_admin_api_migration_flow(tmp_path, monkeypatch, request, source_ba
         assert any(row["archive_id"] == "archive1" for row in archives)
     index = target.to_provider_config().create_vector_index()
     try:
-        assert index.count() == result['result']['index_records'] > 0
+        assert index.migration_record_count() == result['result']['index_records'] > 0
     finally:
         index.close()
 
@@ -664,7 +693,7 @@ def test_sql_relation_authority_and_embedded_fallback(tmp_path):
     ctx = RequestContext(
         account_id="acme", user_id="alice", agent_id="main", session_id="", trace_id="test"
     )
-    from fs.sql_adapter.pool import SharedConnectionPool
+    from fs.sql_adapter.pool import PoolAdapterMixin, SharedConnectionPool
 
     pool = SharedConnectionPool(
         source.sql_connection_string, dialect=source.sql_dialect, pool_size=2
@@ -683,7 +712,7 @@ def test_sql_relation_authority_and_embedded_fallback(tmp_path):
     from psycopg2.extras import Json
 
     with closing(psycopg2.connect(source.sql_connection_string)) as conn, conn.cursor() as cur:
-        cur.execute("SELECT set_config('app.account_id', %s, true)", ("acme",))
+        PoolAdapterMixin.bind_context(conn, ctx)
         cur.execute(
             "UPDATE context_nodes SET relations=%s WHERE uri=%s",
             (Json([fallback]), fallback["from_uri"]),
@@ -867,7 +896,7 @@ def test_rebuilt_vectors_are_accepted_by_graph_and_activation(tmp_path):
         )
         graph = GraphSupplement(None, None, index, embedder, profile)
         graph_vectors = len(graph._vectors(node["uri"], block, ctx))
-        activation = index.get_record(IndexRecord.generate_id(node["uri"], 3))
+        activation = index.get_record(IndexRecord.generate_id(node["uri"], 3), account_id=ctx.account_id)
         hits = index.search_by_vector(
             embedder.embed_texts([activation.text])[0],
             filters={"account_id": "acme", "owner_space": "user:alice", "level": 3},
@@ -925,7 +954,7 @@ def test_invalid_gzip_rejected_before_target_restore(tmp_path, mutation):
         assert all(not list(adapter.records(kind)) for kind in DATASETS)
     index = target.to_provider_config().create_vector_index()
     try:
-        assert index.count() == 0
+        index.check_migration_target()
     finally:
         index.close()
 
@@ -1414,7 +1443,7 @@ def test_tar_tail_rejected_before_business_restore(tmp_path, tail):
         assert all(not list(adapter.records(kind)) for kind in DATASETS)
     index = target.to_provider_config().create_vector_index()
     try:
-        assert index.count() == 0
+        index.check_migration_target()
     finally:
         index.close()
 
@@ -1449,7 +1478,7 @@ def test_agfs_sql_projection_nul_before_writes(tmp_path, payload):
                 adapter.check(empty=True)
             index = target.to_provider_config().create_vector_index()
             try:
-                assert index.count() == 0
+                index.check_migration_target()
             finally:
                 index.close()
     else:
@@ -1721,7 +1750,7 @@ def _standalone_index_process(cfg, pipe):
                     pipe.send(('projected', result))
                 else:
                     pipe.send(('state', generation, current is not None,
-                               current._vector_index.count() if current and current._vector_index else 0))
+                               current._vector_index.count({"account_id": cfg.account_id}) if current and current._vector_index else 0))
             except MaintenanceError:
                 pipe.send(('blocked',))
     finally:
@@ -1929,7 +1958,7 @@ def test_graph_rebuild_only_retains_unconfirmed_commits(tmp_path, monkeypatch, f
         with storage(target) as adapter:
             assert list(adapter.records("relations")) == []
             assert list(adapter.records("nodes")) == []
-        assert service._get_shared_vector_index().count() == 0
+        assert service._get_shared_vector_index().migration_record_count() == 0
     finally:
         if migration.gate.status() is None:
             close_service(service)
@@ -2111,8 +2140,11 @@ def test_partial_import_restores_target(tmp_path, fault, monkeypatch):
             worker.kill()
             worker.join(10)
             assert worker.exitcode is not None and worker.exitcode != 0
-            jobs.recent()
-            assert jobs.get(task)['phase'] == 'interrupted'
+            deadline = time.monotonic() + 30
+            while (state := jobs.get_after_recovery(task))['status'] == 'running':
+                assert time.monotonic() < deadline, state
+                time.sleep(.05)
+            assert state['phase'] == 'interrupted'
             jobs.artifact(artifact).unlink()
             assert_business_closed()
             successor = spawned.Process(target=_run_crash_recovery_job,

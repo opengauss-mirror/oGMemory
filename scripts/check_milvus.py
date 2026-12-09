@@ -43,22 +43,22 @@ def check_milvus(config: Any) -> None:
         # A real RPC for an absent UUID checks Delete permission before writing.
         # delete([]) would return locally without checking server permissions.
         try:
-            index.delete([record.id])
+            index.delete([record.id], account_id=account)
         except Exception as exc:
             raise MilvusPreflightError("delete-permission", record) from exc
         try:
             index.upsert([record])
-            saved = index.get_record(record.id)
+            saved = index.get_record(record.id, account_id=account)
             if saved is None or saved.text != record.text:
                 raise RuntimeError("Milvus preflight read did not match the written record")
-            hits = index.search_by_vector(vector, {"account_id": account}, 1)
+            hits = index.search_by_vector(vector, record.filters, 1)
             if not hits or hits[0].uri != uri:
                 raise RuntimeError("Milvus preflight search did not return the written record")
         finally:
             try:
                 # Even an unsuccessful write may have committed before timing out.
-                index.delete([record.id])
-                if index.get_record(record.id) is not None:
+                index.delete([record.id], account_id=account)
+                if index.get_record(record.id, account_id=account) is not None:
                     raise RuntimeError("Milvus preflight record was not removed")
             except Exception as exc:
                 # Permission can be revoked after the first check. Identify any

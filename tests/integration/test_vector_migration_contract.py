@@ -182,3 +182,39 @@ def test_vector_backup_restores_original_records_and_embeddings(vector_target, t
         hits = index.search_by_vector([1.0, 0.0, 0.0], broad, 10)
         assert hits[0].metadata["node_id"] == legacy_node_id
     assert index.get_record(original.id, account_id="acme") == stored
+
+
+@pytest.mark.parametrize("vector_target", ["milvus"], indirect=True)
+@pytest.mark.parametrize("legacy", [False, True], ids=["tenant-keys", "legacy-id-keys"])
+def test_milvus_restore_matches_each_tenants_record(vector_target, tmp_path, legacy):
+    import sqlite3
+    from dataclasses import replace
+
+    from service.migration.durability import file_digest
+    from service.migration.vector_backup import VectorBackup, _encode
+
+    index = vector_target()
+    first = record()
+    second = replace(first, id="other-key" if legacy else first.id, text="other document",
+                     uri="ctx://other/resources/document",
+                     filters={"account_id": "other", "owner_space": "resource:other"},
+                     metadata={"_embedding": [0., 1., 0.]})
+    index.upsert([first, second])
+    stored = list(index.iter_recovery_records())
+    assert len(stored) == 2
+    backup = VectorBackup(index)
+    path = tmp_path / "vectors.sqlite"
+    if legacy:
+        with closing(sqlite3.connect(path)) as db:
+            db.execute("CREATE TABLE records (id TEXT PRIMARY KEY, body TEXT NOT NULL)")
+            db.executemany("INSERT INTO records VALUES (?, ?)", [(r.id, _encode(r)) for r in stored])
+            db.commit()
+        manifest = {"resource": index.migration_identity(), "records": len(stored), "sha256": file_digest(path)}
+    else:
+        manifest = backup.capture(path)
+    index.upsert([replace(first, id="imported"), replace(second, id="imported"),
+                  replace(first, text="updated")])
+    backup.restore(path, manifest)
+    assert index.migration_record_count() == 2
+    for row in stored:
+        assert index.get_record(row.id, account_id=row.filters["account_id"]) == row

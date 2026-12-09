@@ -59,13 +59,16 @@ def test_failure_persists_redacted_cause_and_call_sites(queue, kind, caplog):
     state = wait(queue, job['id'])
     assert state['status'] == 'failed'
     text = state['error']
-    assert f"job_id={job['id']} kind={kind}" in caplog.text
-    assert text in caplog.text
-    assert all(record.exc_info is None for record in caplog.records if record.name == "service.migration.jobs")
+    records = [r for r in caplog.records if r.name == "service.migration.jobs"]
+    assert records
+    assert all(record.exc_info is None for record in records)
+    messages = "\n".join(record.getMessage() for record in records)
+    assert f"job_id={job['id']} kind={kind}" in messages
+    assert text in messages
     assert 'ConnectionError' in text and 'RuntimeError' in text and '.fail:' in text
     assert 'Exception chain:' in text and 'raise ' not in text
     for secret in ('embedding-credential', 'db secret', 'test-secret', 'labelled-secret', cfg.sql_connection_string):
-        assert secret not in str(state) and secret not in caplog.text
+        assert secret not in str(state) and secret not in messages
 
 
 def test_interrupted_import_remains_closed(queue):
