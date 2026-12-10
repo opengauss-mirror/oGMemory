@@ -91,6 +91,28 @@ class AgentMemoryProposalError(ValueError):
     """A twice-invalid structured proposal needs explicit review/re-extraction."""
 
 
+class AgentMemoryPartialError(RuntimeError):
+    """Keep successful extraction tasks while failed tasks remain retryable."""
+
+    def __init__(self, candidates, completed_tasks, failures):
+        self.candidates = candidates
+        self.completed_tasks = completed_tasks
+        self.failures = failures
+        super().__init__("; ".join(f"{item['task']}: {item['error']}" for item in failures))
+
+
+def agent_memory_quota_error(error):
+    """Recover the original quota signal from durable-write exception chains."""
+    from billing.models import QuotaExceededError
+    from index.outbox_worker import _AgentMemoryQuotaDeferredError
+
+    while error is not None:
+        if isinstance(error, (_AgentMemoryQuotaDeferredError, QuotaExceededError)):
+            return error
+        error = error.__cause__
+    return None
+
+
 def agent_source_id(uri):
     """Short wire identity is stable across checkpoints, unlike local s1 labels."""
     return "s" + hashlib.sha256(uri.encode()).hexdigest()[:24]
@@ -208,9 +230,11 @@ class AgentMemoryExtractor:
         self.value_reviews = []
         self.registry = agent_memory_registry()
         self.definitions = {}
+        self.definition_stems = {}
         for path in (Path(__file__).parent / "schemas/agent_definitions").glob("*.yaml"):
             definition = yaml.safe_load(path.read_text(encoding="utf-8"))
             self.definitions[definition["memory_type"]] = definition
+            self.definition_stems[definition["memory_type"]] = path.stem
         if set(self.definitions) != set(AGENT_CATEGORIES):
             raise ValueError("agent memory definitions are incomplete")
 
@@ -240,6 +264,19 @@ class AgentMemoryExtractor:
                  "not": {"anyOf": [{"required": [name]} for name in ("key", "title", "content", "grounding")]}}
             ]
         return schema
+
+    def _reserved_experience_routes(self, category, resolver, ctx):
+        return {category, self.definition_stems[category],
+                resolver.get_directory_uri(category, ctx).rstrip("/").rsplit("/", 1)[-1]}
+
+    def _experience_route_from_key(self, topic_key: str) -> str:
+        route = re.sub(r"[-_]+", "_", topic_key).strip("-_")
+        spec = self._response_schema(memory_type="experience")["properties"]["changes"]["items"]["properties"]["routing_key"]
+        try:
+            jsonschema.validate(route, spec)
+        except jsonschema.ValidationError as error:
+            raise ValueError(f"Experience key {topic_key!r} cannot form a valid routing_key") from error
+        return route
 
     def _evidence(self, trace_uri, events):
         projected = sorted(
@@ -289,22 +326,46 @@ class AgentMemoryExtractor:
                          "lines": [[i + 1, text] for i, text in enumerate(split)]})
         return {"goal": goal}, sources, lines, wire
 
-    def extract_candidates(self, trace_uri, events, ctx):
+    def extract_candidates(self, trace_uri, events, ctx, *, completed_tasks=()):
         self.value_reviews = []
+        self.completed_tasks = list(completed_tasks)
+        self.extracted_candidates, self.extraction_failures = [], []
         evidence = self._evidence(trace_uri, events)
         existing = self._existing(evidence[0]["goal"], ctx) if evidence[3] else {}
-        candidates = []
+        candidates, failures = self.extracted_candidates, self.extraction_failures
+        tasks = []
         for memory_type in AGENT_CATEGORIES:
             if memory_type == "tool":
-                names = list(dict.fromkeys(s["tool_name"] for s in evidence[3]
-                                          if s["lane"] == "tool" and s["tool_name"] not in ("", "unknown_tool")))
-                for name in names[:AGENT_TOPIC_LIMITS["tool"]]:
-                    selected = [s for s in evidence[3] if s["lane"] == "tool" and s["tool_name"] == name]
-                    candidates.extend(self._extract_type(
-                        trace_uri, ctx, memory_type, (*evidence[:3], selected), existing,
-                    ))
+                names = list(
+                    dict.fromkeys(
+                        s["tool_name"]
+                        for s in evidence[3]
+                        if s["lane"] == "tool" and s["tool_name"] not in ("", "unknown_tool")
+                    )
+                )
+                for name in names[: AGENT_TOPIC_LIMITS["tool"]]:
+                    selected = [
+                        s for s in evidence[3] if s["lane"] == "tool" and s["tool_name"] == name
+                    ]
+                    tasks.append((f"tool:{name}", memory_type, (*evidence[:3], selected)))
             else:
-                candidates.extend(self._extract_type(trace_uri, ctx, memory_type, evidence, existing))
+                tasks.append((memory_type, memory_type, evidence))
+        for task, memory_type, selected in tasks:
+            if task in self.completed_tasks:
+                continue
+            try:
+                candidates.extend(
+                    self._extract_type(trace_uri, ctx, memory_type, selected, existing)
+                )
+            except Exception as exc:
+                quota_error = agent_memory_quota_error(exc)
+                if quota_error is not None:
+                    raise quota_error
+                failures.append({"task": task, "error": f"{type(exc).__name__}: {exc}"[:1200]})
+                continue
+            self.completed_tasks.append(task)
+        if failures:
+            raise AgentMemoryPartialError(candidates, self.completed_tasks, failures)
         return candidates
 
     @staticmethod
@@ -354,7 +415,7 @@ class AgentMemoryExtractor:
         existing[uri] = selected
 
     def _existing(self, query, ctx):
-        if self.embedder is None or self.vector_index is None:
+        if not query.strip() or self.embedder is None or self.vector_index is None:
             return {}
         vector = self.embedder.embed_texts([query[:2000]])[0]
         hits = self.vector_index.search_by_vector(vector, {
@@ -467,12 +528,22 @@ class AgentMemoryExtractor:
             "Give each unit a clear title and complete distilled content. Include actual reasons and boundaries when supported. "
             "Reuse existing keys and exact wording for equivalent information; changed content requires a correction reason. "
             "Withdrawals require current evidence and an existing unit key. "
-            + ("Use the supplied tool_name and routing_key. Group its distinct knowledge as units in one node. "
-               "Every unit's grounding must come from this tool. Allowed tools: "
-               + json.dumps(tool_nodes, ensure_ascii=False) + "\n" if memory_type == "tool" else
-               "Each Experience node is one conclusion with key, title, content and grounding.\n")
-            + "Types:\n" + self.definitions[memory_type]["extraction"]["prompt"]
-            + "\nKnown typed memories:\n" + json.dumps(supplied, ensure_ascii=False, separators=(",", ":")) + "\n"
+            + (
+                "Use the supplied tool_name and routing_key. Group its distinct knowledge as units in one node. "
+                "Every unit's grounding must come from this tool. Allowed tools: "
+                + json.dumps(tool_nodes, ensure_ascii=False)
+                + "\n"
+                if memory_type == "tool"
+                else "Each Experience node is one conclusion with key, title, content and grounding. "
+                "For a new conclusion use its stable, specific topic key as routing_key; "
+                "do not use generic category names such as experience. Reuse an existing routing_key "
+                "only for the same conclusion key, never append an unrelated conclusion to it.\n"
+            )
+            + "Types:\n"
+            + self.definitions[memory_type]["extraction"]["prompt"]
+            + "\nKnown typed memories:\n"
+            + json.dumps(supplied, ensure_ascii=False, separators=(",", ":"))
+            + "\n"
         )
         evidence_prompt = "\nCaptured evidence:\n" + json.dumps(wire, ensure_ascii=False, separators=(",", ":"))
         schema = self._response_schema(sources, memory_type)
@@ -502,7 +573,8 @@ class AgentMemoryExtractor:
                             for citation in unit["grounding"]:
                                 if sources[citation["source_id"]].get("tool_name") != change["tool_name"]:
                                     raise ValueError("Tool grounding must belong to the same tool")
-                self._parse_candidates(calls, trace_uri, ctx, sources, lines, existing, memory_type)
+                self._parse_candidates(calls, trace_uri, ctx, sources, lines, existing, memory_type,
+                                       target_key=target_key, allow_reroute=target_key is None)
                 break
             except (ValueError, jsonschema.ValidationError) as error:
                 if attempt:
@@ -514,7 +586,8 @@ class AgentMemoryExtractor:
                             + json.dumps([self._known_topic(old) for old in existing.values()], ensure_ascii=False)
                             + "\nPrevious proposal (data):\n" + json.dumps(calls, ensure_ascii=False) + "\n")
         calls = self._review_value(calls, memory_type, wire, existing)
-        candidates = self._parse_candidates(calls, trace_uri, ctx, sources, lines, existing, memory_type)
+        candidates = self._parse_candidates(calls, trace_uri, ctx, sources, lines, existing, memory_type,
+                                            target_key=target_key, allow_reroute=False)
         for candidate in candidates:
             candidate.value_review = copy.deepcopy(self.value_reviews[-1])
         return candidates
@@ -609,7 +682,8 @@ class AgentMemoryExtractor:
         filtered[0]["input"]["changes"] = changes
         return filtered
 
-    def _parse_candidates(self, calls, trace_uri, ctx, sources, lines, existing, category):
+    def _parse_candidates(self, calls, trace_uri, ctx, sources, lines, existing, category,
+                          target_key: str | None = None, allow_reroute: bool = True):
         if (not isinstance(calls, list) or len(calls) != 1
                 or calls[0].get("tool") != "maintain_agent_memory"):
             raise ValueError("Call maintain_agent_memory exactly once")
@@ -620,14 +694,43 @@ class AgentMemoryExtractor:
         resolver = URIResolver(self.registry)
         from commit.agent_memory import AgentMemoryConflictError, AgentMemoryPolicy
         policy = AgentMemoryPolicy(self.fs, resolver)
+        reserved_routes = self._reserved_experience_routes(category, resolver, ctx) if category == "experience" else set()
+        batch_unit_keys = {}
+        if category == "experience" and allow_reroute:
+            for proposal in payload["changes"]:
+                units = memory_units(category, self._change_fields(proposal, category))
+                if units:
+                    uri = resolver.resolve(category, {"routing_key": proposal["routing_key"]}, ctx)
+                    batch_unit_keys.setdefault(uri, set()).add(units[0]["key"])
         for proposal in payload["changes"]:
             key = proposal["routing_key"]
+            if target_key is not None and key != target_key:
+                raise ValueError(f"Return routing_key={target_key!r} for the locked target")
             change = self._change_fields(proposal, category)
             removals, corrections = copy.deepcopy(proposal.get("removals", [])), copy.deepcopy(proposal.get("corrections", []))
             units = memory_units(category, change)
             if not units and not removals:
                 continue
             uri = resolver.resolve(category, {"routing_key": key}, ctx)
+            if category == "experience" and units:
+                topic_key = units[0]["key"]
+                if not removals and not corrections:
+                    stored = self.fs.read_node(uri, ctx) if self.fs.exists(uri, ctx) else None
+                    stored_keys = (
+                        set(stored.metadata.get("agent_memory", {}).get("units", {}))
+                        if stored
+                        else set()
+                    )
+                    if allow_reroute and topic_key not in stored_keys and (
+                        key in reserved_routes or stored is not None or len(batch_unit_keys[uri]) > 1
+                    ):
+                        key = proposal["routing_key"] = self._experience_route_from_key(topic_key)
+                        uri = resolver.resolve(category, {"routing_key": key}, ctx)
+                if key in reserved_routes:
+                    final = self.fs.read_node(uri, ctx) if self.fs.exists(uri, ctx) else None
+                    final_keys = final.metadata.get("agent_memory", {}).get("units", {}) if final else {}
+                    if topic_key not in final_keys:
+                        raise ValueError(f"Experience routing_key={key!r} is reserved; choose a specific conclusion key")
             if uri in targets:
                 raise ValueError(f"Return routing_key={key!r} exactly once")
             targets.add(uri)

@@ -26,7 +26,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Protocol, cast
 
 from billing.context import BillingContext, billing_scope
-from billing.models import MeterKey, QuotaDecision
+from billing.models import MeterKey, QuotaDecision, QuotaExceededError
 from core.dreaming_evidence import matches_node_version
 from core.errors import NodeNotFoundError, WriteRejectedBeforePersistenceError
 from core.interfaces import LLM, ContextFS, Embedder, VectorIndex
@@ -267,7 +267,7 @@ class OutboxWorker:
                             self._agent_memory_handler(event)
                         else:
                             self._agent_memory_handler(event, require_model_quota=require_model_quota)
-                except _AgentMemoryQuotaDeferredError as error:
+                except (_AgentMemoryQuotaDeferredError, QuotaExceededError) as error:
                     return WorkerResult(event_id=event.event_id, success=False, error_message=str(error), deferred=True)
                 return WorkerResult(event_id=event.event_id, success=True, records_upserted=0)
             elif event_type == "UPSERT_CONTEXT":
