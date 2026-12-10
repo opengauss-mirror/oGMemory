@@ -218,9 +218,11 @@ class AgentMemoryExtractor:
         self.value_reviews = []
         self.registry = agent_memory_registry()
         self.definitions = {}
+        self.definition_stems = {}
         for path in (Path(__file__).parent / "schemas/agent_definitions").glob("*.yaml"):
             definition = yaml.safe_load(path.read_text(encoding="utf-8"))
             self.definitions[definition["memory_type"]] = definition
+            self.definition_stems[definition["memory_type"]] = path.stem
         if set(self.definitions) != set(AGENT_CATEGORIES):
             raise ValueError("agent memory definitions are incomplete")
 
@@ -250,6 +252,19 @@ class AgentMemoryExtractor:
                  "not": {"anyOf": [{"required": [name]} for name in ("key", "title", "content", "grounding")]}}
             ]
         return schema
+
+    def _reserved_experience_routes(self, category, resolver, ctx):
+        return {category, self.definition_stems[category],
+                resolver.get_directory_uri(category, ctx).rstrip("/").rsplit("/", 1)[-1]}
+
+    def _experience_route_from_key(self, topic_key: str) -> str:
+        route = re.sub(r"[-_]+", "_", topic_key).strip("-_")
+        spec = self._response_schema(memory_type="experience")["properties"]["changes"]["items"]["properties"]["routing_key"]
+        try:
+            jsonschema.validate(route, spec)
+        except jsonschema.ValidationError as error:
+            raise ValueError(f"Experience key {topic_key!r} cannot form a valid routing_key") from error
+        return route
 
     def _evidence(self, trace_uri, events):
         projected = sorted(
@@ -542,7 +557,8 @@ class AgentMemoryExtractor:
                             for citation in unit["grounding"]:
                                 if sources[citation["source_id"]].get("tool_name") != change["tool_name"]:
                                     raise ValueError("Tool grounding must belong to the same tool")
-                self._parse_candidates(calls, trace_uri, ctx, sources, lines, existing, memory_type)
+                self._parse_candidates(calls, trace_uri, ctx, sources, lines, existing, memory_type,
+                                       target_key=target_key, allow_reroute=target_key is None)
                 break
             except (ValueError, jsonschema.ValidationError) as error:
                 if attempt:
@@ -554,7 +570,8 @@ class AgentMemoryExtractor:
                             + json.dumps([self._known_topic(old) for old in existing.values()], ensure_ascii=False)
                             + "\nPrevious proposal (data):\n" + json.dumps(calls, ensure_ascii=False) + "\n")
         calls = self._review_value(calls, memory_type, wire, existing)
-        candidates = self._parse_candidates(calls, trace_uri, ctx, sources, lines, existing, memory_type)
+        candidates = self._parse_candidates(calls, trace_uri, ctx, sources, lines, existing, memory_type,
+                                            target_key=target_key, allow_reroute=False)
         for candidate in candidates:
             candidate.value_review = copy.deepcopy(self.value_reviews[-1])
         return candidates
@@ -649,7 +666,8 @@ class AgentMemoryExtractor:
         filtered[0]["input"]["changes"] = changes
         return filtered
 
-    def _parse_candidates(self, calls, trace_uri, ctx, sources, lines, existing, category):
+    def _parse_candidates(self, calls, trace_uri, ctx, sources, lines, existing, category,
+                          target_key: str | None = None, allow_reroute: bool = True):
         if (not isinstance(calls, list) or len(calls) != 1
                 or calls[0].get("tool") != "maintain_agent_memory"):
             raise ValueError("Call maintain_agent_memory exactly once")
@@ -660,27 +678,43 @@ class AgentMemoryExtractor:
         resolver = URIResolver(self.registry)
         from commit.agent_memory import AgentMemoryConflictError, AgentMemoryPolicy
         policy = AgentMemoryPolicy(self.fs, resolver)
+        reserved_routes = self._reserved_experience_routes(category, resolver, ctx) if category == "experience" else set()
+        batch_unit_keys = {}
+        if category == "experience" and allow_reroute:
+            for proposal in payload["changes"]:
+                units = memory_units(category, self._change_fields(proposal, category))
+                if units:
+                    uri = resolver.resolve(category, {"routing_key": proposal["routing_key"]}, ctx)
+                    batch_unit_keys.setdefault(uri, set()).add(units[0]["key"])
         for proposal in payload["changes"]:
             key = proposal["routing_key"]
+            if target_key is not None and key != target_key:
+                raise ValueError(f"Return routing_key={target_key!r} for the locked target")
             change = self._change_fields(proposal, category)
             removals, corrections = copy.deepcopy(proposal.get("removals", [])), copy.deepcopy(proposal.get("corrections", []))
             units = memory_units(category, change)
             if not units and not removals:
                 continue
             uri = resolver.resolve(category, {"routing_key": key}, ctx)
-            if category == "experience" and units and not removals and not corrections:
+            if category == "experience" and units:
                 topic_key = units[0]["key"]
-                stored = self.fs.read_node(uri, ctx) if self.fs.exists(uri, ctx) else None
-                stored_keys = (
-                    set(stored.metadata.get("agent_memory", {}).get("units", {}))
-                    if stored
-                    else set()
-                )
-                if topic_key not in stored_keys and (
-                    key in {"experience", "experiences", "agent_experience"} or stored
-                ):
-                    key = proposal["routing_key"] = topic_key
-                    uri = resolver.resolve(category, {"routing_key": key}, ctx)
+                if not removals and not corrections:
+                    stored = self.fs.read_node(uri, ctx) if self.fs.exists(uri, ctx) else None
+                    stored_keys = (
+                        set(stored.metadata.get("agent_memory", {}).get("units", {}))
+                        if stored
+                        else set()
+                    )
+                    if allow_reroute and topic_key not in stored_keys and (
+                        key in reserved_routes or stored is not None or len(batch_unit_keys[uri]) > 1
+                    ):
+                        key = proposal["routing_key"] = self._experience_route_from_key(topic_key)
+                        uri = resolver.resolve(category, {"routing_key": key}, ctx)
+                if key in reserved_routes:
+                    final = self.fs.read_node(uri, ctx) if self.fs.exists(uri, ctx) else None
+                    final_keys = final.metadata.get("agent_memory", {}).get("units", {}) if final else {}
+                    if topic_key not in final_keys:
+                        raise ValueError(f"Experience routing_key={key!r} is reserved; choose a specific conclusion key")
             if uri in targets:
                 raise ValueError(f"Return routing_key={key!r} exactly once")
             targets.add(uri)
