@@ -2,7 +2,7 @@
 
 import json
 import os
-from contextlib import closing
+from contextlib import closing, contextmanager
 from uuid import uuid4
 
 import psycopg2
@@ -40,14 +40,35 @@ def isolated_database():
         pytest.skip("administrator, schema owner, application and worker DSNs select this scenario")
     DSNS = {k: os.environ[v] for k, v in env_map.items()}
     ROLES = {role: parse_dsn(dsn).get("user") for role, dsn in DSNS.items()}
-    namespace = "tenant_iso_" + uuid4().hex
-    exec_sql(DSNS["ogmem_owner"], sql.SQL("CREATE SCHEMA {}").format(sql.Identifier(namespace)))
-    grant_schema_usage(namespace)
-    SCOPED = {k: make_dsn(v, options=f"-c search_path={namespace}") for k, v in DSNS.items()}
-    try:
+    with isolated_schema(DSNS, ROLES) as scoped:
+        SCOPED = scoped
         yield
+
+
+@contextmanager
+def isolated_schema(dsns, roles, *, include_public=False):
+    namespace = "tenant_iso_" + uuid4().hex
+    owner = dsns["ogmem_owner"]
+    exec_sql(owner, sql.SQL("CREATE SCHEMA {}").format(sql.Identifier(namespace)))
+    try:
+        exec_sql(owner, sql.SQL("GRANT USAGE ON SCHEMA {} TO {}, {}").format(
+            sql.Identifier(namespace), sql.Identifier(roles["ogmem_app"]), sql.Identifier(roles["ogmem_worker"]),
+        ))
+        search_path = f"{namespace},public" if include_public else namespace
+        yield {k: make_dsn(v, options=f"-c search_path={search_path}") for k, v in dsns.items()}
     finally:
-        exec_sql(DSNS["ogmem_owner"], sql.SQL("DROP SCHEMA {} CASCADE").format(sql.Identifier(namespace)))
+        exec_sql(owner, sql.SQL("DROP SCHEMA {} CASCADE").format(sql.Identifier(namespace)))
+
+
+@pytest.fixture
+def purge_database():
+    env = {role: f"TEST_TENANT_{role.upper()}_DSN" for role in ("app", "owner", "worker", "admin")}
+    if not all(os.environ.get(name) for name in env.values()):
+        pytest.skip("isolated openGauss role DSNs are required")
+    dsns = {f"ogmem_{role}": os.environ[name] for role, name in env.items()}
+    roles = {role: parse_dsn(dsn)["user"] for role, dsn in dsns.items()}
+    with isolated_schema(dsns, roles, include_public=True) as scoped:
+        yield {role: scoped[f"ogmem_{role}"] for role in env}
 
 
 def grant_schema_usage(namespace: str):
