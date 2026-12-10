@@ -1,5 +1,7 @@
 """Normal tenant deployment, session and provider-cache behavior."""
 
+from unittest.mock import Mock
+
 from core.models import RequestContext
 from core.tenant_scope import DBTenantScope, tenant_scope
 from providers.unified_config import OgMemConfig
@@ -36,3 +38,45 @@ def test_sessions_with_same_name_have_independent_tenant_buffers():
         with tenant_scope(DBTenantScope(account)):
             assert service.get_session_manager() is manager
             assert manager.get_or_create("same-session").messages[0].content == text
+
+
+def test_repeated_embedding_uses_each_tenants_cache():
+    from unittest.mock import patch
+    from providers.embedder.openai_embedder import CachedOpenAIEmbedder, OpenAIEmbedder
+    from providers.token_tracker import usage_scope
+
+    embedder = CachedOpenAIEmbedder.__new__(CachedOpenAIEmbedder)
+    embedder._cache = {}
+    embedder._cache_max_size = 100
+    embedder._model = "test-model"
+    embedder.token_tracker = Mock()
+    with patch.object(OpenAIEmbedder, "embed_texts", return_value=[[0.25, 0.75]]) as provider:
+        for account in ("tenant-a", "tenant-b"):
+            with usage_scope(account, "user:alice"):
+                assert embedder.embed_texts(["shared wording"]) == [[0.25, 0.75]]
+                assert embedder.embed_texts(["shared wording"]) == [[0.25, 0.75]]
+        assert provider.call_count == 2
+        assert embedder.cache_size == 2
+
+
+def test_worker_account_selection_uses_configured_allowlist(monkeypatch):
+    from core.tenant_selection import TenantSelection
+
+    monkeypatch.setenv("OGMEM_TENANT_SCOPE", "allow:tenant-a,tenant-b")
+    selection = TenantSelection.from_environment()
+    assert selection.includes("tenant-a")
+    assert selection.includes("tenant-b")
+    assert selection.predicate("candidate.account_id") == (
+        " AND candidate.account_id = ANY(%s)", (["tenant-a", "tenant-b"],),
+    )
+
+
+def test_recovery_discovers_configured_root_tenant_before_registration(monkeypatch):
+    monkeypatch.setenv("OGMEM_TENANT_SCOPE", "all")
+    config = OgMemConfig(provider="mock", vector_db_type="memory", account_id="default",
+                         role_control_enabled=True, root_api_key="root-test")
+    service = MemoryService(config=config)
+    keys = Mock()
+    keys.get_accounts.return_value = [{"account_id": "registered", "status": "active"}]
+    monkeypatch.setattr(service, "get_key_manager", lambda: keys)
+    assert service._extraction_recovery_account_ids() == ["registered", "default"]
