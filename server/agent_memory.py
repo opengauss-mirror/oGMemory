@@ -109,7 +109,7 @@ def process_trace_memory(event, *, trace_store, outbox, fs, llm,
                     event.payload.setdefault("value_reviews", []).extend(extractor.value_reviews[review_cursor:])
                     review_cursor = len(extractor.value_reviews)
                     outbox.save_payload(event)
-        else:
+        if "candidates" not in event.payload or event.payload.get("extraction_pending"):
             try:
                 kwargs = (
                     {"completed_tasks": event.payload["completed_extraction_tasks"]}

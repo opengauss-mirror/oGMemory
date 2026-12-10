@@ -755,3 +755,176 @@ def test_memory_service_worker_preserves_summary_quota_deferral():
     assert worker.process_event(saved).success
     assert saved.payload["committed_count"] == 2
     assert fs.read_node(tool.uri, CTX) == tool
+
+
+def combined_recovery_job():
+    fs, outbox, store, event = recovery_job()
+    event.payload.update(
+        candidates=event.payload["candidates"][:1],
+        value_reviews=event.payload["value_reviews"][:1],
+        completed_extraction_tasks=["tool:read_file"], extraction_pending=True,
+        extraction_failures=[{"task": "experience", "error": "RuntimeError: old experience failure"}],
+        reextract_indices=[0],
+    )
+    outbox.save_payload(event)
+    return fs, outbox, store, event
+
+
+class CombinedRecoveryLLM(ExtractionLLM):
+    def __init__(self, *, empty_tool=False, error_category=None, error=None):
+        super().__init__()
+        self.empty_tool = empty_tool
+        self.error_category = error_category
+        self.error = error
+        self.requests = {"tool": 0, "experience": 0}
+
+    def complete_with_tools(self, prompt, tools, tool_choice):
+        category = prompt.split()[2].rstrip(";") if tools[0]["name"] == "maintain_agent_memory" else None
+        if category:
+            self.requests[category] += 1
+            if category == self.error_category:
+                raise self.error
+        result = super().complete_with_tools(prompt, tools, tool_choice)
+        if category == "tool" and self.empty_tool:
+            result[0]["input"]["changes"] = []
+        return result
+
+
+@pytest.mark.parametrize("empty_tool", [False, True])
+def test_combined_recovery_completes_both_stages_with_aligned_indices_and_reviews(empty_tool):
+    fs, outbox, store, event = combined_recovery_job()
+    llm = CombinedRecoveryLLM(empty_tool=empty_tool)
+    process_trace_memory(event, trace_store=store, outbox=outbox, fs=fs, llm=llm)
+    saved = pending_recovery(outbox, event)
+    assert llm.requests == {"tool": 1, "experience": 1}
+    assert saved.payload["committed_indices"] == [0, 1]
+    assert saved.payload["committed_count"] == 2
+    assert [c["category"] for c in saved.payload["candidates"]] == ["tool", "experience"]
+    assert [r["memory_type"] for r in saved.payload["value_reviews"]] == ["tool", "tool", "experience"]
+    assert saved.payload["completed_extraction_tasks"] == ["tool:read_file", "experience"]
+    assert saved.payload["extraction_pending"] is False
+    assert saved.payload["extraction_failures"] == []
+    assert saved.payload["reextract_failures"] == []
+    assert saved.payload["write_failures"] == []
+    assert not saved.payload.get("reextract_indices")
+    assert {n.category for n in fs.nodes.values()} == ({"experience"} if empty_tool else {"tool", "experience"})
+    assert all(n.metadata["agent_memory_unit_reviews"] for n in fs.nodes.values())
+
+
+def test_combined_recovery_writes_new_extraction_while_reextract_is_still_failing():
+    fs, outbox, store, event = combined_recovery_job()
+    llm = CombinedRecoveryLLM(error_category="tool", error=RuntimeError("tool reextract unavailable"))
+    with pytest.raises(RuntimeError, match="tool reextract unavailable") as caught:
+        process_trace_memory(event, trace_store=store, outbox=outbox, fs=fs, llm=llm)
+    assert "old experience failure" not in str(caught.value)
+    saved = pending_recovery(outbox, event)
+    assert saved.payload["reextract_indices"] == [0]
+    assert saved.payload["committed_indices"] == [1]
+    assert saved.payload["committed_count"] == 0
+    assert saved.payload["extraction_failures"] == []
+    assert saved.payload["extraction_pending"] is False
+    assert llm.requests == {"tool": 1, "experience": 1}
+    experience = deepcopy(next(n for n in fs.nodes.values() if n.category == "experience"))
+    assert {n.category for n in fs.nodes.values()} == {"experience"}
+    llm.error_category = None
+    process_trace_memory(saved, trace_store=store, outbox=outbox, fs=fs, llm=llm)
+    assert llm.requests == {"tool": 2, "experience": 1}
+    assert saved.payload["committed_count"] == 2
+    assert not saved.payload.get("reextract_indices")
+    assert saved.payload["reextract_failures"] == []
+    assert fs.read_node(experience.uri, CTX) == experience
+
+
+def test_combined_recovery_writes_reextraction_while_extraction_is_still_failing():
+    fs, outbox, store, event = combined_recovery_job()
+    llm = CombinedRecoveryLLM(error_category="experience", error=RuntimeError("experience still unavailable"))
+    with pytest.raises(RuntimeError, match="experience still unavailable"):
+        process_trace_memory(event, trace_store=store, outbox=outbox, fs=fs, llm=llm)
+    saved = pending_recovery(outbox, event)
+    assert not saved.payload.get("reextract_indices")
+    assert saved.payload["committed_indices"] == [0]
+    assert saved.payload["committed_count"] == 1
+    assert saved.payload["extraction_pending"] is True
+    assert llm.requests == {"tool": 1, "experience": 1}
+    tool = deepcopy(next(n for n in fs.nodes.values() if n.category == "tool"))
+    llm.error_category = None
+    process_trace_memory(saved, trace_store=store, outbox=outbox, fs=fs, llm=llm)
+    assert llm.requests == {"tool": 1, "experience": 2}
+    assert saved.payload["committed_count"] == 2
+    assert saved.payload["extraction_failures"] == []
+    assert fs.read_node(tool.uri, CTX) == tool
+
+
+@pytest.mark.parametrize("stage", ["reextract", "extract"])
+@pytest.mark.parametrize("kind", ["worker", "billing"])
+def test_combined_recovery_quota_saves_each_stage_and_resumes_without_repeating_it(stage, kind):
+    fs, outbox, store, event = combined_recovery_job()
+    error = quota_exception(kind)
+    llm = CombinedRecoveryLLM(error_category="tool" if stage == "reextract" else "experience", error=error)
+    with pytest.raises(type(error)) as caught:
+        process_trace_memory(event, trace_store=store, outbox=outbox, fs=fs, llm=llm)
+    assert caught.value is error
+    saved = pending_recovery(outbox, event)
+    assert saved.payload["extraction_pending"] is True
+    assert saved.payload.get("reextract_indices", []) == ([0] if stage == "reextract" else [])
+    assert [r["memory_type"] for r in saved.payload["value_reviews"]] == (["tool"] if stage == "reextract" else ["tool", "tool"])
+    assert not fs.nodes
+    assert llm.requests == {"tool": 1, "experience": 0 if stage == "reextract" else 1}
+    llm.error_category = None
+    process_trace_memory(saved, trace_store=store, outbox=outbox, fs=fs, llm=llm)
+    assert llm.requests == ({"tool": 2, "experience": 1} if stage == "reextract" else {"tool": 1, "experience": 2})
+    assert saved.payload["committed_count"] == 2
+    assert saved.payload["extraction_pending"] is False
+    assert saved.payload["extraction_failures"] == []
+    assert {n.category: n.metadata["version"] for n in fs.nodes.values()} == {"tool": 1, "experience": 1}
+
+
+def test_combined_recovery_finishes_on_last_worker_attempt_instead_of_entering_dlq(monkeypatch):
+    from index.outbox_worker import OutboxWorker, WorkerConfig
+    from providers.vector_index.in_memory_index import InMemoryVectorIndex
+    from tests.unit.server.test_agent_memory import SameEmbedding
+
+    client = _MemoryAGFS()
+    fs = NodeFS(client)
+    outbox = OutboxStore(client, fs)
+    store, turn = finalized_trace(client)
+    event = trace_memory_event(turn["uri"], CTX)
+    outbox.register_once(event, CTX)
+    llm = CombinedRecoveryLLM(error_category="experience", error=RuntimeError("experience temporarily unavailable"))
+    original = ContextWriter.write_candidate
+    concurrent = False
+    def write(writer, candidate, ctx):
+        nonlocal concurrent
+        if candidate.category == "tool" and not concurrent:
+            concurrent = True
+            other_ctx = replace(CTX, session_id="concurrent-combined")
+            other_store, other_turn = finalized_trace(client, other_ctx)
+            page = other_store.read_skill_trace_event_page(account_id=CTX.account_id, evidence_uri=other_turn["uri"],
+                                                          after_ordinal=0, limit=32)
+            other = next(c for c in AgentMemoryExtractor(fs, ExtractionLLM()).extract_candidates(
+                other_turn["uri"], page["events"], other_ctx) if c.category == "tool")
+            original(writer, other, other_ctx)
+        return original(writer, candidate, ctx)
+    monkeypatch.setattr(ContextWriter, "write_candidate", write)
+    worker = OutboxWorker(InMemoryVectorIndex(), SameEmbedding(), fs=fs,
+                          config=WorkerConfig(max_retry=2, base_delay_ms=0, max_delay_ms=0),
+                          agent_memory_handler=lambda job: process_trace_memory(
+                              job, trace_store=store, outbox=outbox, fs=fs, llm=llm))
+    first = worker.run_once(outbox, [CTX.account_id])
+    assert first["failed"] == 1
+    saved = pending_recovery(outbox, event)
+    assert saved.retry_count == 1
+    assert saved.payload["extraction_pending"] is True
+    assert saved.payload["reextract_indices"] == [0]
+    llm.error_category = None
+    second = worker.run_once(outbox, [CTX.account_id])
+    third = worker.run_once(outbox, [CTX.account_id])
+    state = outbox.get_event_status(event.uri, event.event_id)
+    print("max_retry=2 experience_requests=", llm.requests["experience"], "second=", second,
+          "third=", third, "event_status=", state)
+    assert second["moved_to_dlq"] + third["moved_to_dlq"] == 0
+    assert second["failed"] == 0
+    assert state == "DONE"
+    assert llm.requests["experience"] == 2
+    assert {n.category: n.metadata["version"] for n in fs.nodes.values()} == {"tool": 2, "experience": 1}
+    assert len(next(n for n in fs.nodes.values() if n.category == "tool").metadata["provenance_ids"]) == 2
