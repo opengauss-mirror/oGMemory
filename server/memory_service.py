@@ -41,6 +41,7 @@ from core.errors import (
     ValidationError,
     WriteCompletionUnconfirmedError,
 )
+from core.lexical import purge_lexical_account
 from core.models import (
     ArchiveRef,
     CandidateMemory,
@@ -1027,6 +1028,8 @@ class MemoryService:
         if self._cfg.skill_sedimentation_enabled:
             self._start_skill_sedimentation_worker()
         self.start_extraction_recovery()
+        if self._tenant_purge_enabled() and self._cfg.billing_storage_backend != "agfs":
+            self.get_tenant_purge_service()
         workers = self._restart_migration_workers
         if 'code_sync' in workers:
             self._get_code_workspace_sync_service().start()
@@ -1418,17 +1421,21 @@ class MemoryService:
         )
 
     def _sql_runtime_roles(self):
+        from contextlib import closing
         from fs.sql_adapter.dialect import infer_sql_driver_for_dialect_or_dsn
-        from psycopg2.extensions import parse_dsn
 
-        if not self._cfg.sql_schema_connection_string or infer_sql_driver_for_dialect_or_dsn(
-            self._cfg.sql_dialect, self._cfg.sql_connection_string
-        ).name != "psycopg2":
+        if not self._cfg.sql_schema_connection_string:
             return ()
-        return tuple(dict.fromkeys(
-            role for dsn in (self._cfg.sql_connection_string, self._cfg.sql_worker_connection_string)
-            if dsn and (role := parse_dsn(dsn).get("user"))
-        ))
+        driver = infer_sql_driver_for_dialect_or_dsn(self._cfg.sql_dialect, self._cfg.sql_connection_string)
+        if driver.name != "psycopg2":
+            return ()
+        roles = []
+        for dsn in dict.fromkeys(filter(None, (self._cfg.sql_connection_string, self._cfg.sql_worker_connection_string))):
+            with closing(driver.connect(dsn, connect_timeout=5)) as conn, conn.cursor() as cur:
+                cur.execute("SELECT current_user")
+                role, = cur.fetchone()
+                roles.append(role)
+        return tuple(dict.fromkeys(roles))
 
     def _get_worker_sql_pool(self):
         if not self._cfg.sql_worker_connection_string:
@@ -2892,6 +2899,35 @@ class MemoryService:
                     self._tenant_admin.suspend_account, write=True)
         return self._tenant_admin
 
+    def _tenant_purge_enabled(self):
+        from fs.sql_adapter.dialect import infer_sql_driver_for_dialect_or_dsn
+
+        return bool(self._cfg.role_control_enabled and self._use_sql and
+                    infer_sql_driver_for_dialect_or_dsn(
+                        self._cfg.sql_dialect, self._cfg.sql_connection_string,
+                    ).name == "psycopg2")
+
+    @_serialize_lazy_initialization("_tenant_purge_service")
+    def get_tenant_purge_service(self):
+        if not self._tenant_purge_enabled():
+            raise ControlPlaneDisabledError("Tenant deletion requires authenticated openGauss or PostgreSQL storage")
+        if self._cfg.billing_storage_backend == "agfs":
+            raise ControlPlaneDisabledError("Tenant deletion requires SQL billing storage")
+        if self._tenant_purge_service is None:
+            from server.tenant_purge import TenantPurgeService
+            self._tenant_purge_service = TenantPurgeService(
+                self._get_worker_sql_pool(), self.get_key_manager(), self.get_audit_service(),
+                cleanup_external=self._purge_tenant_external,
+                cleanup_indexes=self._purge_tenant_indexes,
+                cleanup_cache=self._purge_tenant_cache,
+            )
+            if self._admission is not None:
+                for name in ("request", "run_once"):
+                    operation = self._admission.wrap(getattr(self._tenant_purge_service, name), write=True)
+                    setattr(self._tenant_purge_service, name, operation)
+            self._tenant_purge_service.start()
+        return self._tenant_purge_service
+
     _SCENE_LEXICAL_TABLE = "scene_lexical_v1"
 
     def _scene_lexical_config(self):
@@ -2903,6 +2939,83 @@ class MemoryService:
             "table_name": self._SCENE_LEXICAL_TABLE,
         }
         return lexical_config
+
+    def _purge_tenant_external(self, account_id):
+        from memorybot.config import BotConfig
+        from memorybot.tenant_cleanup import purge_account_files
+        pool = self._get_worker_sql_pool()
+        bot_files = purge_account_files(account_id, config=BotConfig.load(ogmem=self._cfg), pool=pool)
+        if self._cfg.knowledge_base.mode != "external":
+            from server.document_resource_store import SQLDocumentResourceStore
+            bindings = SQLDocumentResourceStore(pool)
+            backends = {base.backend for base, _ in bindings.catalog.list(account_id)}
+            backends.update(backend for backend, _ in bindings.list_unbound_namespaces(account_id))
+            if any(backend.startswith("external/") for backend in backends):
+                raise ControlPlaneDisabledError("External knowledge-base settings are required for tenant cleanup")
+            return {"bot_files": bot_files}
+        from server.document_resource_runtime import create_document_resource_runtime
+        runtime = create_document_resource_runtime(self._cfg, pool=pool)
+        return {**runtime.purge_account(account_id, pool=pool), "bot_files": bot_files}
+
+    def _purge_scene_lexical_index(self, account_id, lexical):
+        scene_index = getattr(self._scene_source, "candidate_index", None)
+        if scene_index is not None and getattr(scene_index, "initialized", True):
+            purge = getattr(scene_index, "delete_account_data", None)
+            if callable(purge):
+                return purge(account_id)
+        if not self._cfg.retrieval_uses_lexical_projection:
+            return None
+        if self._cfg.retrieval_lexical_options.get("table_name") == self._SCENE_LEXICAL_TABLE:
+            return None
+        from providers.lexical_index.sql_index import SQLNativeProjectionStore
+
+        if isinstance(lexical, SQLNativeProjectionStore):
+            deleted = lexical.delete_account_data(account_id, table_name=self._SCENE_LEXICAL_TABLE)
+            invalidate = getattr(scene_index, "invalidate_account", None)
+            if callable(invalidate):
+                invalidate(account_id)
+            return deleted
+        if not self._cfg.scene_enabled or self._cfg.retrieval_lexical_provider == "sqlite_fts":
+            return None
+        from providers.lexical_index.factory import create_lexical_index
+
+        created = self._guard_storage(create_lexical_index(self._scene_lexical_config()))
+        try:
+            return purge_lexical_account(created, account_id)
+        finally:
+            created.close()
+
+    def _purge_tenant_indexes(self, account_id):
+        result = {}
+        vector = self._get_shared_vector_index()
+        purge = getattr(vector, "purge_account_data", None) or getattr(vector, "delete_account_data", None)
+        if callable(purge):
+            result["vector"] = purge(account_id)
+        lexical = self._lexical_index
+        if lexical is None and self._cfg.retrieval_uses_lexical_projection:
+            self._get_shared_projection_index()
+            lexical = self._lexical_index
+        if lexical is not None:
+            result["lexical"] = purge_lexical_account(lexical, account_id)
+        scene_lexical = self._purge_scene_lexical_index(account_id, lexical)
+        if scene_lexical is not None:
+            result["scene_lexical"] = scene_lexical
+        return result
+
+    def _purge_tenant_cache(self, account_id):
+        from providers.embedder.openai_embedder import CachedOpenAIEmbedder
+        from providers.llm.openai_llm import CachedOpenAILLM
+        for provider in (self._embedder, self._llm):
+            if isinstance(provider, (CachedOpenAIEmbedder, CachedOpenAILLM)):
+                provider.clear_cache(account_id)
+        self._discard_account_sessions(account_id)
+        if self._code_retrieval_service is not None:
+            self._code_retrieval_service.invalidate(account_id)
+        scene_index = getattr(self._scene_source, "candidate_index", None)
+        invalidate = getattr(scene_index, "invalidate_account", None)
+        if callable(invalidate):
+            invalidate(account_id)
+        return {"account_id": account_id}
 
     def _read_profile(self, ctx: RequestContext) -> str:
         """Read user profile L2 content directly from storage.

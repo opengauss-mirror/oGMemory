@@ -287,6 +287,7 @@ def _json_object_body() -> dict:
 
 def _error_response(exc: Exception):
     from core.errors import ConcurrentModificationError
+    from fs.sql_adapter.tenant_fence import AccountFenceBusyError
     from scene.config import ConfigRevisionError
     from server.control_plane_store import IdentityMutationBusyError
     from service.migration.maintenance import MaintenanceError
@@ -311,8 +312,10 @@ def _error_response(exc: Exception):
         return jsonify({"error": exc.description}), 413
     if isinstance(exc, AuthenticationError):
         return jsonify({"error": str(exc)}), 401
-    if isinstance(exc, IdentityMutationBusyError):
-        return jsonify({"error": str(exc), "retryable": True}), 503
+    if isinstance(exc, (IdentityMutationBusyError, AccountFenceBusyError)):
+        response = jsonify({"error": str(exc), "retryable": True})
+        response.headers["Retry-After"] = "1"
+        return response, 503
     if isinstance(exc, ControlPlaneDisabledError):
         return jsonify({"error": str(exc)}), 503
     if isinstance(exc, ArtifactStoreUnavailableError):
@@ -1799,6 +1802,30 @@ def handle_suspend_account(account_id):
         if svc._code_retrieval_service is not None:
             svc._code_retrieval_service.invalidate(account_id)
         return jsonify(result)
+    except Exception as exc:
+        return _error_response(exc)
+
+
+@app.delete("/api/v1/admin/accounts/<account_id>")
+def handle_delete_account(account_id):
+    try:
+        svc = _get_service()
+        if not svc.get_auth_service().role_control_active():
+            raise ControlPlaneDisabledError("Admin API is unavailable when role control is disabled")
+        ctx = _build_authenticated_context({}, include_agent_visibility=False)
+        return jsonify(svc.get_tenant_purge_service().request(ctx, account_id)), 202
+    except Exception as exc:
+        return _error_response(exc)
+
+
+@app.get("/api/v1/admin/accounts/<account_id>/purge")
+def handle_account_purge_status(account_id):
+    try:
+        svc = _get_service()
+        if not svc.get_auth_service().role_control_active():
+            raise ControlPlaneDisabledError("Admin API is unavailable when role control is disabled")
+        ctx = _build_authenticated_context({}, include_agent_visibility=False)
+        return jsonify(svc.get_tenant_purge_service().status(ctx, account_id))
     except Exception as exc:
         return _error_response(exc)
 

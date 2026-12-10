@@ -368,7 +368,8 @@ test('team text rules, backend privacy preservation, pagination, member drafts, 
     await turnPage('members', 'prev', 1);
     await page.select('[data-member-role="user:bob"]', 'member');
     await page.select('#space-picker', 'team-01');
-    await page.waitForFunction(() => document.querySelector('#space-header h2')?.textContent === '团队 01');
+    await page.waitForFunction(() => document.querySelector('#space-header h2')?.textContent === '团队 01'
+      && document.activeElement === document.querySelector('#space-picker'));
     await page.select('#space-picker', 'ops');
     await page.waitForFunction(() => document.querySelector('[data-member-role="user:bob"]')?.value === 'member');
     await click('[data-space-action="restore-members"]');

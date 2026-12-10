@@ -7,7 +7,7 @@ English | [中文](README_zh.md)
 ```mermaid
 flowchart LR
     START["1. Getting Started & Config<br/>Quickstart · YAML & Env"] --> GUIDE["2. Feature Usage Guides<br/>9 Domain Playbooks · Feature Overview"]
-    START --> ARCH["3. Software Architecture<br/>13-Domain Overview · 9 Design Specs"]
+    START --> ARCH["3. Software Architecture<br/>13-Domain Overview · 10 Design Specs"]
     START --> DEPLOY["4. Deployment & Operations<br/>Local · Compose · ARM64 · Ops"]
     DEPLOY --> INTEG["5. External Integrations<br/>Agents · Databases & Backends · APIs"]
     INTEG --> TEST["6. E2E Testing & Benchmarks<br/>Suite Index · Memory Eval · Reports"]
@@ -56,7 +56,7 @@ Dedicated engineering design specifications in `docs/architecture/`.
 
 | Document | Description |
 | --- | --- |
-| [Software Architecture & Design Hub](architecture/README.md) · [中文](architecture/README_zh.md) | 13-domain system architecture overview and index to all subsystem design specs: [Repository Layout](architecture/repository-layout.md), [Memory Pipeline](architecture/memory-pipeline.md), [Dreaming](architecture/dreaming.md), [Storage & CacheFS](architecture/storage-and-cache.md), [Context & Skills](architecture/context-and-skills.md), [Graphs & Scene](architecture/graph-and-scene.md), [Knowledge & Code](architecture/knowledge-and-code.md), [Multimodal & M3](architecture/multimodal-and-m3.md), [Team Spaces & memoryBot](architecture/workspaces-and-spaces.md). |
+| [Software Architecture & Design Hub](architecture/README.md) · [中文](architecture/README_zh.md) | 13-domain system architecture overview and index to all subsystem design specs: [Repository Layout](architecture/repository-layout.md), [Memory Pipeline](architecture/memory-pipeline.md), [Dreaming](architecture/dreaming.md), [Storage & CacheFS](architecture/storage-and-cache.md), [Database Tenant Isolation](architecture/tenant-isolation.md), [Context & Skills](architecture/context-and-skills.md), [Graphs & Scene](architecture/graph-and-scene.md), [Knowledge & Code](architecture/knowledge-and-code.md), [Multimodal & M3](architecture/multimodal-and-m3.md), [Team Spaces & memoryBot](architecture/workspaces-and-spaces.md). |
 
 ---
 

@@ -16,6 +16,7 @@
 | [记忆写入与异步索引设计](memory-pipeline.md) | 实体/偏好卡片格式、两阶段节点处理、写回执、Outbox 异步投影与 `DirectorySummarizer` 摘要流 |
 | [Dreaming 后台整理与召回快照复用设计](dreaming.md) | 证据置信度与价值评分、等价/互补合并、时态压制与历史读取、冷热退役恢复与 `ContextReader` 批读复用 |
 | [存储抽象、缓存运行时与离线迁移设计](storage-and-cache.md) | `ContextFS` 双存储、AGFS 目录规范 v1（4 步原子写序与 `RepairJob`）、`cache_runtime`/CacheFS 与离线迁移协调/恢复 |
+| [数据库租户隔离](tenant-isolation.md) | 数据库角色与行级安全策略、租户索引、后台任务和账户生命周期 |
 | [检索、上下文编排与技能沉淀设计](context-and-skills.md) | L0/L1/L2 分层与原生 BM25 混合检索、8 槽位预算与两阶段压缩、工具结果外置化 v2、技能沉淀（Worked Examples IR）与 Agent 经验记忆 |
 | [记忆关系图与场景运行时设计](graph-and-scene.md) | SQL 语义关系图（`SemanticContextGraph`）、异构图（`MemoryGraph` + 增量 PageRank）与场景记忆运行时（`Scene Runtime`） |
 | [代码理解与知识库资源设计](knowledge-and-code.md) | 白名单代码工作区同步、四路融合检索（`full`/`candidate_local`）、精确编辑与知识库文档资源（`DocumentBackend`/RAGFlow/SQL CAS） |

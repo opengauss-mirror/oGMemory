@@ -21,6 +21,7 @@ from billing.models import (
 )
 from billing.sql_store import SQLBillingStore
 from billing.store import floor_hour
+from core.tenant_scope import account_fence_key
 from fs.sql_adapter.mysql_dialect import MySQLDialect
 from fs.sql_adapter.opengauss_dialect import OpenGaussDialect
 from fs.sql_adapter.postgresql_dialect import PostgreSQLDialect
@@ -29,10 +30,20 @@ from fs.sql_adapter.postgresql_dialect import PostgreSQLDialect
 class _RecordingCursor:
     def __init__(self, log: list[tuple[str, Any]], responses: list[Any]) -> None:
         self.log, self._responses, self.rowcount, self._current = log, responses, 1, []
+        self._account_id = None
 
     def execute(self, sql: str, params: Any = None) -> None:
         text = sql.strip()
         self.log.append((text, params))
+        if text.startswith("SELECT set_config('app.account_id'"):
+            self._account_id = params[0]
+        if text == "SELECT status FROM cp_accounts WHERE account_id=%s":
+            self.rowcount, self._current = 1, [("active",)]
+            return
+        if (text == "SELECT pg_advisory_xact_lock_shared(%s)" and self._account_id is not None
+                and params == (account_fence_key(self._account_id),)):
+            self.rowcount, self._current = 1, []
+            return
         if text.startswith(("SAVEPOINT ", "RELEASE SAVEPOINT ", "ROLLBACK TO SAVEPOINT ")):
             self.rowcount = -1
             return
@@ -240,9 +251,11 @@ def test_sql_billing_store_admin_plans_wallet_locks_and_keyset_ledger():
     responses = [
         {"rowcount": 1}, {"rowcount": 1},  # upsert_plan: lock + upsert
         {"rowcount": 1}, {"rowcount": 0},
+        {"rowcount": 1},  # bind subscription tenant
         {"rowcount": 1}, {"rows": []}, {"rowcount": 1}, {"rows": [(1,)]}, {"rowcount": 1}, {"rowcount": 1},
         {"rows": [("acct-sql", "pro", "managed", "active", 100_000, 0, {}, "", now)]},  # upsert_subscription (new, threshold=0)
         {"rowcount": 1}, {"rowcount": 0},
+        {"rowcount": 1},  # bind subscription tenant
         {"rowcount": 1}, {"rows": [(2_000,)]}, {"rowcount": 1}, {"rows": [(1,)]}, {"rowcount": 1}, {"rowcount": 1},
         {"rows": [("acct-sql", "pro", "managed", "active", 2_000, 0, {}, "https://hook.test", now)]},  # update preserves DB balance
         {"rowcount": 1}, {"rowcount": 0},
@@ -378,5 +391,5 @@ def test_sql_billing_store_rate_cards_cost_margin_and_bounded_reconcile():
     store.write_credit_events([
         CreditUsageEvent(event_id="e1", account_id="acct-1", stage="s", meter_key=MeterKey.OP_MEMORY_READ, milli_credits=10, idempotency_key="k1", occurred_at=t_start)
     ])
-    shared_lock = next(params[0] for sql, params in pool.log[before_wr:] if sql == "SELECT pg_advisory_xact_lock_shared(%s)")
-    assert shared_lock == rec_lock
+    shared_locks = [params[0] for sql, params in pool.log[before_wr:] if sql == "SELECT pg_advisory_xact_lock_shared(%s)"]
+    assert shared_locks == [account_fence_key("acct-1"), rec_lock]

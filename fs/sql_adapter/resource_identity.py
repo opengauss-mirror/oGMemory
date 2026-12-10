@@ -53,7 +53,7 @@ def sql_database_target(
     conn,
     *,
     grant_target_schema: str = "",
-    grant_roles: tuple[str, ...] = (),
+    grant_roles: tuple[str, ...] | None = (),
 ) -> tuple[str, str, str | None, str]:
     with conn.cursor() as cur:
         cur.execute(
@@ -68,8 +68,7 @@ def sql_database_target(
         if (
             grant_target_schema
             and current != grant_target_schema
-            and grant_roles
-            and user in grant_roles
+            and (grant_roles is None or user in grant_roles)
         ):
             candidates = _parse_search_path(search_path, user)
             if grant_target_schema in candidates:
@@ -99,7 +98,6 @@ def validate_sql_role_targets(config):
     if not app:
         raise ValueError("an independent SQL worker requires storage.connection_string")
     driver = infer_sql_driver_for_dialect_or_dsn(config.sql_dialect, app)
-    roles = tuple(filter(None, (driver.parse_dsn(dsn).get("user") for dsn in (app, worker)))) if owner else ()
 
     def target(dsn, owner_schema=""):
         with closing(driver.connect(dsn, connect_timeout=5)) as conn:
@@ -107,7 +105,7 @@ def validate_sql_role_targets(config):
                 with conn.cursor() as cur:
                     cur.execute("SELECT DATABASE(), DATABASE(), @@server_uuid, @@port")
                     return cur.fetchone()
-            return sql_database_target(conn, grant_target_schema=owner_schema, grant_roles=roles)
+            return sql_database_target(conn, grant_target_schema=owner_schema, grant_roles=None if owner else ())
 
     expected = target(owner or app)
     runtime = (app, worker) if owner else (worker,)
