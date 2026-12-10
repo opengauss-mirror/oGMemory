@@ -27,6 +27,8 @@ def create_service(memory_service, config=None):
         config.connection_string,
         pool_size=config.pool_size,
         dialect=memory_service._cfg.sql_dialect,
+        schema_connection_string=memory_service._cfg.sql_schema_connection_string,
+        enforce_db_isolation=memory_service._cfg.tenancy_enforce_db_isolation,
     )
     files = AGFSFileStore(
         config.files_base_url,

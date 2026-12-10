@@ -18,6 +18,7 @@ from werkzeug.wsgi import get_input_stream
 
 from core.errors import AccessDeniedError, NodeNotFoundError
 from core.models import Role
+from fs.sql_adapter.tenant_fence import AccountFenceBusyError
 from memorybot import models
 from memorybot.authorization import request_authorization, resolve_request_identity
 from memorybot.identity_routes import register_identity_routes
@@ -124,6 +125,8 @@ def create_blueprint(get_service, *, inherit_upload_limit=True):
                 413,
                 {"max_size_bytes": 50 * 1024 * 1024},
             )
+        elif isinstance(exc, AccountFenceBusyError):
+            problem = BotError("TENANT_BUSY", "租户维护进行中，请重试", 503, {"retry_after_seconds": 1})
         elif isinstance(exc, LeaseLostError):
             problem = BotError("TASK_STATE_CONFLICT", "任务执行状态已变化", 409)
         elif isinstance(exc, ConflictError):
@@ -487,13 +490,14 @@ def create_blueprint(get_service, *, inherit_upload_limit=True):
                         "expires_at": tx.now() + timedelta(hours=24),
                     },
                 )
-            saved = svc.files.publish(
-                g.bot_ctx.account_id,
-                file_id,
-                content,
-                name=name,
-                mime_type=parsed["mime_type"],
-            )
+            with svc.store.file_publication(g.bot_ctx):
+                saved = svc.files.publish(
+                    g.bot_ctx.account_id,
+                    file_id,
+                    content,
+                    name=name,
+                    mime_type=parsed["mime_type"],
+                )
 
             def accept_upload(tx):
                 reservation = tx.get("bot_request", intent, for_update=True)

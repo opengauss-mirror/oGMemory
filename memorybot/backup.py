@@ -160,7 +160,7 @@ class BotFileBackup:
         retained_until = (
             as_utc(retained_until) if retained_until else datetime.now(UTC) + timedelta(days=90)
         )
-        with self._serialized(account_id) as transaction:
+        with self.store.account_publication(account_id), self._serialized(account_id) as transaction:
             if self._read_json(account_id, self._manifest_key(backup_id, "released.json")):
                 raise ValueError("已解除保护的备份请使用新的备份标识")
             completed = self._read_manifest(account_id, backup_id)
@@ -319,7 +319,7 @@ class BotFileBackup:
         released_key = self._manifest_key(backup_id, "released.json")
         pending_key = self._manifest_key(backup_id, "pending.json")
         self.files._path(account_id, released_key)
-        with self._serialized(account_id) as transaction:
+        with self.store.account_publication(account_id), self._serialized(account_id) as transaction:
             released = self._read_json(account_id, released_key)
             if manifest is None:
                 manifest = self._read_manifest(account_id, backup_id, pending=True)
