@@ -32,7 +32,7 @@ def _clip(text: str, limit: int) -> str:
     return text.encode("utf-8")[:max(0, limit)].decode("utf-8", errors="ignore")
 
 
-def hydrate_evidence(items, read_memory, ctx, limits=LIMITS, *, read_many=None):
+def hydrate_evidence(items, read_memory, ctx, limits=LIMITS, *, read_many=None, observe=False):
     """Read canonical candidates with caller ACL before selecting passages."""
     hydrated, diagnostics, seen = [], [], set()
     total_bytes = 0
@@ -117,6 +117,8 @@ def hydrate_evidence(items, read_memory, ctx, limits=LIMITS, *, read_many=None):
         else:
             total_bytes += length
             entry["reason"] = "ready" if content else "summary_only"
+        if observe:
+            hydrated_item["_feedback_source"] = block
         hydrated_item["_evidence_diagnostic"] = entry
         hydrated.append(hydrated_item)
     return hydrated, {
@@ -202,7 +204,7 @@ def _render_passage(content, block, start, end):
     return f"{prefix}[chars {start}:{end}]\n{content[start:end]}"
 
 
-def select_evidence(items, query, max_chars, *, embedder_factory=None, limits=LIMITS):
+def select_evidence(items, query, max_chars, *, embedder_factory=None, limits=LIMITS, fragments=None):
     """Select complete source spans within Compose's character budget."""
     entries, stats = [], {"embedding_text_count": 0, "embedding_input_bytes": 0,
                           "delivered_uris": [], "delivered_units": []}
@@ -342,6 +344,8 @@ def select_evidence(items, query, max_chars, *, embedder_factory=None, limits=LI
                      delivered_chars=sum(end - start for start, end in ranges))
         if content:
             entry["reason"] = "full_content" if ranges == [[0, len(content)]] else "selected_passages" if ranges else "output_budget"
+        if fragments is not None and "_feedback_source" in item:
+            fragments.append((item, body, rendered, sorted(ranges)))
         entries.append(rendered)
         if body or not (content or item.get("overview")):
             stats["delivered_uris"].append(canonical_uri(item.get("uri", "")))

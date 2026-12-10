@@ -1,0 +1,254 @@
+"""Recall manifests reflect only the evidence the caller actually received."""
+
+import json
+from types import SimpleNamespace
+
+import pytest
+
+from benchmarks.trace_feedback.latency import workload
+from core.models import RetrievedBlock
+from server.mcp_tools import query_memory, read_memory
+
+
+class Manifests:
+    def __init__(self):
+        self.records = {}
+
+    def save_manifest(self, ctx, manifest, *, event=None):
+        self.event = event
+        self.records[manifest["retrieval_id"]] = json.loads(json.dumps(manifest))
+
+    def get_manifest(self, ctx, retrieval_id):
+        return self.records.get(retrieval_id)
+
+
+@pytest.fixture
+def recall():
+    return workload("ac", Manifests())
+
+
+def test_compose_preserves_score_gap_and_binds_final_read_without_storing_text(recall):
+    service, params, store, node, hits = recall
+    result = service.compose(params)
+    manifest = store.records[result["retrieval_id"]]
+    assert manifest["request_ids"] == ["trace-main", "trace-summary"]
+    assert (manifest["session_id"], manifest["run_id"], manifest["attempt_id"]) == ("session", "run", "attempt-1")
+    assert manifest["task_signature"]
+    assert store.event.event_type == "REBUILD_UTILITY"
+    assert [row["score"] for row in manifest["candidates"]] == [0.93, 0.92, 0.91, 0.1]
+    assert manifest["candidates"][-1]["reason"] == "score_gap"
+    assert [item["unit_key"] for item in result["items"]] == ["first", "second", "third"]
+    assert [item["item_id"] for item in result["items"]] == [i["item_id"] for i in manifest["items"]]
+    assert len({item["item_id"] for item in result["items"]}) == 3
+    assert all(i["unit_revision"] == 7 and i["exposure"] == "delivered" for i in manifest["items"])
+    assert all(i["selected"] and i["rendered"] and i["returned"] for i in manifest["items"])
+    assert params["query"] not in json.dumps(manifest)
+    assert "Private instructions" not in json.dumps(manifest)
+
+
+def test_old_compose_and_storage_failure_never_issue_ids(recall, caplog):
+    service, params, store, _, hits = recall
+    hits.clear()
+    service._cfg.feedback_observation_enabled = False
+    baseline = service.compose(params)
+    assert not store.records
+    service._cfg.feedback_observation_enabled = True
+    assert service.compose({**params, "include_feedback_ids": False}) == baseline
+    assert len(store.records) == 1 and not next(iter(store.records.values()))["items"]
+
+    def broken(*args, **kwargs):
+        raise RuntimeError("do not log secrets")
+
+    store.save_manifest = broken
+    assert service.compose(params) == baseline
+    assert "feedback_manifest_missing" in caplog.text and "do not log secrets" not in caplog.text
+
+
+def test_prefetch_links_original_search_even_when_live_search_deduplicates(recall):
+    service, params, store, _, hits = recall
+    del hits[2:]
+    assert service.prefetch(params)["prefetched"] == 2
+    prefetch, = store.records.values()
+    assert prefetch["channel"] == "prefetch" and not prefetch["items"]
+    hits.pop()
+    result = service.compose(params)
+    manifest = store.records[result["retrieval_id"]]
+    assert [item["unit_key"] for item in manifest["items"]] == ["first", "second"]
+    assert all(item["source_retrieval_id"] == prefetch["retrieval_id"] for item in manifest["items"])
+
+
+def test_compose_rechecks_returned_text_and_hides_denied_candidates(recall):
+    service, params, store, node, hits = recall
+    del hits[1:]
+    hits.append(RetrievedBlock("ctx://foreign/users/secret/memories/profile", score=0.8, category="profile"))
+    original = service._to_response
+
+    def omit_evidence(result):
+        result.retrieved_evidence = ""
+        return original(result)
+
+    service._to_response = omit_evidence
+    result = service.compose(params)
+    manifest = store.records[result["retrieval_id"]]
+    assert "foreign" not in json.dumps(manifest) and manifest["denied_count"] == 1
+    item, = manifest["items"]
+    assert item["rendered"] and not item["returned"] and item["exposure"] == "unknown"
+    assert not result["items"]
+
+
+def test_mcp_search_read_link_and_exposure_after_character_budget(recall):
+    service, params, store, node, hits = recall
+    ctx = params["_ctx"]
+    options = dict(request_context=ctx, run_id="run", include_feedback_ids=True)
+    result = query_memory(service, query=params["query"], **options)
+    search = store.records[result["retrieval_id"]]
+    assert search["request_ids"] == [result["request_id"]]
+    assert all(i["exposure"] == "unknown" for i in search["items"])
+    hit = result["hits"][0]
+    source = dict(uri=hit["uri"], unit_key=hit["unit_key"], source_retrieval_id=result["retrieval_id"],
+                  source_item_id=hit["item_id"], level="content")
+    detail = read_memory(service, **source, **options)
+    item, = store.records[detail["retrieval_id"]]["items"]
+    assert (item["item_id"], item["source_item_id"]) == (detail["item_id"], hit["item_id"])
+    assert item["exposure"] == "delivered" and item["unit_revision"] == 7
+    clipped = read_memory(service, max_chars=8, **source, **options)
+    partial, = store.records[clipped["retrieval_id"]]["items"]
+    assert partial["exposure"] == "partial" and partial["ranges"] == [[0, 8]]
+    other = read_memory(service, **source, **{**options, "run_id": "other"})
+    assert "source_item_id" not in store.records[other["retrieval_id"]]["items"][0]
+
+
+def test_grounding_only_keeps_generation_but_correction_tracks_predecessor(recall):
+    service, params, store, node, hits = recall
+    unit = node.metadata["structured_fields"]["units"][0]
+    revisions = node.metadata["agent_memory"]["units"]["first"]
+
+    def read():
+        detail = read_memory(service, uri="ogmemory://memories/tool_evidence/export", unit_key="first",
+                             request_context=params["_ctx"], include_feedback_ids=True)
+        return store.records[detail["retrieval_id"]]["items"][0]
+
+    initial = read()
+    unit["grounding"].append({"locator": "https://example.org/support"})
+    revisions["revision"] += 1
+    extended = read()
+    assert initial["content_hash"] == extended["content_hash"]
+    assert initial["fragment_hash"] != extended["fragment_hash"]
+    before = unit.copy()
+    unit["content"] = "Changed instructions"
+    revisions["revision"] += 1
+    node.metadata["agent_memory"]["revisions"] = [
+        {"key": "first", "action": "correction", "before": before, "after": unit, "revision": 9}]
+    changed = read()
+    assert changed["content_hash"] != initial["content_hash"]
+    assert changed["previous_content_hash"] == initial["content_hash"]
+
+
+def test_mcp_contract_has_opt_in_arguments_and_preserves_old_payloads(recall):
+    import anyio
+
+    from server.mcp_server import create_mcp_server
+
+    service, params, store, _, _ = recall
+    server = create_mcp_server(service=service, config=service._cfg)
+    tools = {tool.name: tool.input_schema for tool in anyio.run(server.list_tools)}
+    for name in ("ogm_query_memory", "ogm_read_memory"):
+        schema = tools[name]
+        fields = {"run_id", "attempt_id", "tool_names", "include_feedback_ids"}
+        if name == "ogm_read_memory":
+            fields.update({"source_retrieval_id", "source_item_id"})
+        assert fields <= schema["properties"].keys()
+        assert fields.isdisjoint(schema["required"])
+    ctx = params["_ctx"]
+    kwargs = dict(query=params["query"], request_context=ctx)
+    result = query_memory(service, **kwargs)
+    assert len(store.records) == 1
+    service._cfg.feedback_observation_enabled = False
+    assert result == query_memory(service, include_feedback_ids=True, **kwargs)
+
+
+def test_mcp_candidate_filters_and_truncation_are_explained(recall):
+    service, params, store, node, hits = recall
+    service._cfg.mcp_max_response_chars = 3
+    hits.insert(0, RetrievedBlock("ctx://ac/users/user/memories/preferences/example", category="preference"))
+    result = query_memory(service, query=params["query"], types=["tool_evidence"], top_k=2,
+                          request_context=params["_ctx"], include_feedback_ids=True)
+    manifest = store.records[result["retrieval_id"]]
+    assert [c["reason"] for c in manifest["candidates"]] == [
+        "type_filter", "truncated", "output_budget", "top_k", "top_k"]
+    assert manifest["truncated"] and len(result["hits"]) == len(manifest["items"]) == 1
+    assert result["hits"][0]["item_id"] == manifest["items"][0]["item_id"]
+
+
+def test_failed_search_preserves_error_and_records_no_query_or_body(recall):
+    service, params, store, node, hits = recall
+
+    def timeout(*a, **kw):
+        raise TimeoutError("private exception")
+
+    service.get_read_api = lambda: SimpleNamespace(search_memory=timeout)
+    with pytest.raises(TimeoutError):
+        query_memory(service, query=params["query"], request_context=params["_ctx"])
+    manifest, = store.records.values()
+    assert manifest["empty"] and manifest["partial"] and manifest["failures"] == ["timeout"]
+    assert "private" not in json.dumps(manifest)
+
+
+def test_mcp_denial_retains_only_anonymous_count(recall):
+    from server.mcp_security import MCPVisibilityError
+
+    service, params, store, node, hits = recall
+
+    def denied(*args):
+        raise PermissionError("private exception")
+
+    service._get_context_fs = lambda: SimpleNamespace(read_node=denied)
+    with pytest.raises(MCPVisibilityError):
+        read_memory(service, uri="ogmemory://memories/tool_evidence/unavailable", unit_key="secret",
+                    request_context=params["_ctx"])
+    manifest, = store.records.values()
+    assert manifest["denied_count"] == 1 and manifest["items"] == []
+    assert "unavailable" not in json.dumps(manifest) and "secret" not in json.dumps(manifest)
+
+
+def test_prefetch_reference_does_not_cross_users_with_identical_session_ids(recall):
+    from dataclasses import replace
+
+    service, params, store, _, hits = recall
+    del hits[1:]
+    assert service.prefetch(params)["prefetched"] == 1
+    result = service.compose({**params, "_ctx": replace(params["_ctx"], user_id="other")})
+    manifest = store.records[result["retrieval_id"]]
+    assert "source_retrieval_id" not in manifest["items"][0]
+
+
+def test_compose_partial_passages_and_unknown_generation_never_learn(recall):
+    service, params, store, node, hits = recall
+    del hits[1:]
+    node.metadata["structured_fields"]["units"][0]["content"] = "export text " * 2000
+    service._get_shared_embedder = lambda: None
+    result = service.compose({**params, "tokenBudget": 55300})
+    item, = store.records[result["retrieval_id"]]["items"]
+    assert item["render_type"] == "passages" and item["exposure"] == "partial"
+    assert item["ranges"] and store.event is None
+    node.metadata.pop("created_at")
+    result = service.compose(params)
+    item, = store.records[result["retrieval_id"]]["items"]
+    assert item["render_type"] == "content" and item["exposure"] == "unknown"
+    assert store.event is None
+
+
+def test_latency_report_uses_paired_deltas_and_checks_each_manifest():
+    from benchmarks.trace_feedback.latency import summarize, verify_counts
+
+    rows = [
+        {False: {"total_ms": 10}, True: {"total_ms": 11, "save_ms": 0.1}},
+        {False: {"total_ms": 1}, True: {"total_ms": 6, "save_ms": 0.5}},
+    ]
+    report = summarize(rows)
+    assert report["paired_delta_ms"]["p95"] == 5
+    assert report["on_ms"]["p95"] - report["off_ms"]["p95"] == 1
+    verify_counts("compose", 4, 3)
+    for counts in ((3, 3), (4, 2)):
+        with pytest.raises(ValueError):
+            verify_counts("compose", *counts)

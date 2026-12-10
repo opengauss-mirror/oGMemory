@@ -36,7 +36,7 @@ def trace_memory_event(trace_uri: str, ctx: RequestContext) -> OutboxEvent:
 
 def process_trace_memory(event, *, trace_store, outbox, fs, llm,
                          directory_summary_enabled=False, vector_index=None, embedder=None,
-                         require_model_quota=None):
+                         require_model_quota=None, feedback_store=None):
     """Persist reviewed proposals before writing their versioned memory units."""
     ctx = RequestContext(**event.payload["context"])
     trace_uri = event.payload["trace_uri"]
@@ -63,7 +63,8 @@ def process_trace_memory(event, *, trace_store, outbox, fs, llm,
             cursor = page["next_ordinal"]
         if legacy:
             event.payload.pop('candidates')
-        extractor = AgentMemoryExtractor(fs, llm, vector_index=vector_index, embedder=embedder)
+        outcomes = feedback_store.outcomes(ctx, trace_uri) if feedback_store is not None else None
+        extractor = AgentMemoryExtractor(fs, llm, vector_index=vector_index, embedder=embedder, outcomes=outcomes)
         if event.payload.get("reextract"):
             index = event.payload.get("committed_count", 0)
             candidates = extractor.reextract_candidate(trace_uri, events, ctx,

@@ -70,11 +70,8 @@ def project_trace(events: list[dict]) -> dict[str, list[dict]]:
             for key in ("assistant_message", "reasoning", "assistant_messages", "status"):
                 if key in event:
                     projected[key] = _clean(event[key])
-            model = {key: value for key, value in projected.items() if key != "status"}
-            if any(
-                model.get(key) for key in ("assistant_message", "reasoning", "assistant_messages")
-            ):
-                result["experience"].append(model)
+            if any(projected.get(key) for key in ("assistant_message", "reasoning", "assistant_messages", "status")):
+                result["experience"].append(projected)
     return result
 
 
@@ -97,7 +94,7 @@ def agent_source_id(uri):
 
 
 def agent_source_body(event):
-    fields = {key: value for key, value in event.items() if key not in {"ordinal", "event_type", "truncated"}}
+    fields = {key: value for key, value in event.items() if key not in {"ordinal", "event_type", "truncated", "status"}}
     return json.dumps(fields, ensure_ascii=False) if fields else ""
 
 
@@ -202,7 +199,8 @@ def summarize_agent_memory(category, fields, llm):
 
 
 class AgentMemoryExtractor:
-    def __init__(self, fs, llm, *, vector_index=None, embedder=None):
+    def __init__(self, fs, llm, *, vector_index=None, embedder=None, outcomes=None):
+        self.outcomes = outcomes
         self.fs, self.llm = fs, llm
         self.vector_index, self.embedder = vector_index, embedder
         self.value_reviews = []
@@ -287,7 +285,13 @@ class AgentMemoryExtractor:
             wire.append({"source_id": ident, **sources[ident],
                          "capture_excerpt_truncated": len(excerpt) < len(body) or bool(event.get("truncated")),
                          "lines": [[i + 1, text] for i, text in enumerate(split)]})
-        return {"goal": goal}, sources, lines, wire
+        context = {"goal": goal}
+        if getattr(self, "outcomes", None) is not None:
+            context["outcomes"] = self.outcomes
+            context["turn_status"] = [self_status for item in events
+                                      if item["event"].get("event_type") == "turn_end"
+                                      and (self_status := _clean(item["event"].get("status", ""))[:64])]
+        return context, sources, lines, wire
 
     def extract_candidates(self, trace_uri, events, ctx):
         self.value_reviews = []
@@ -434,7 +438,7 @@ class AgentMemoryExtractor:
                                   target_key=candidate["routing_key"])
 
     def _extract_type(self, trace_uri, ctx, memory_type, evidence, existing, *, target_key=None):
-        _, all_sources, all_lines, all_wire = evidence
+        context, all_sources, all_lines, all_wire = evidence
         wire = [source for source in all_wire if source["lane"] == memory_type]
         wire.sort(key=lambda source: (source.get("checkpoint_order", 0), source.get("sequence", 0)))
         if not wire:
@@ -474,6 +478,13 @@ class AgentMemoryExtractor:
             + "Types:\n" + self.definitions[memory_type]["extraction"]["prompt"]
             + "\nKnown typed memories:\n" + json.dumps(supplied, ensure_ascii=False, separators=(",", ":")) + "\n"
         )
+        if self.outcomes is not None:
+            prompt += (
+                "Outcome context is not citable. A turn status alone does not prove task success. "
+                "For a failure, preserve supported conditions, the failed action and the observed error. "
+                "Distinguish recovery from first-attempt success. Do not generalize a transient failure.\n"
+                + json.dumps({"outcomes": context["outcomes"], "turn_status": context["turn_status"]}) + "\n"
+            )
         evidence_prompt = "\nCaptured evidence:\n" + json.dumps(wire, ensure_ascii=False, separators=(",", ":"))
         schema = self._response_schema(sources, memory_type)
         if target_key is not None:

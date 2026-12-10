@@ -606,6 +606,21 @@ def _emit_perf_stage(
 app.register_blueprint(create_shared_search_blueprint(_get_service, _error_response))
 
 
+@app.route("/api/v1/feedback", methods=["POST"])
+def handle_feedback():
+    try:
+        params = _json_object_body()
+        ctx = _build_authenticated_context(params)
+        result = _get_service().submit_feedback({"_ctx": ctx, "assessment": params.get("assessment")})
+        return jsonify(result)
+    except Exception as exc:
+        response, status = _error_response(exc)
+        if status == 500:
+            logger.error("Feedback unavailable: %s", type(exc).__name__)
+            return jsonify({"error": "feedback_unavailable", "retryable": True}), 503
+        return response, status
+
+
 @app.route("/api/v1/compose", methods=["POST"])
 def handle_compose():
     """Search memory, return systemPromptAddition for the current turn."""

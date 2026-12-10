@@ -487,6 +487,10 @@ def create_mcp_server(
             BeforeValidator(_raw_string_argument),
             Field(description="Authorized agent scope; omit to use the configured default."),
         ] = None,
+        run_id: Annotated[str | None, Field(max_length=128, description="Host task ID shared across related calls.")] = None,
+        attempt_id: Annotated[str | None, Field(max_length=128)] = None,
+        tool_names: Annotated[list[str] | None, Field(max_length=128)] = None,
+        include_feedback_ids: StrictBool = False,
         ctx: Context | None = None,
     ) -> dict[str, Any]:
         """Semantically recall prior generic memory that may affect the current answer.
@@ -509,6 +513,10 @@ def create_mcp_server(
             use_scene=use_scene,
             session_id=session_id,
             agent_id=agent_id,
+            **({"run_id": run_id} if run_id else {}),
+            **({"attempt_id": attempt_id} if attempt_id else {}),
+            **({"tool_names": tool_names} if tool_names else {}),
+            **({"include_feedback_ids": include_feedback_ids} if include_feedback_ids else {}),
             **_auth_kwargs_from_context(ctx),
         )
 
@@ -772,6 +780,12 @@ def create_mcp_server(
             BeforeValidator(_raw_string_argument),
             Field(description="Authorized agent scope; omit to use the configured default."),
         ] = None,
+        run_id: Annotated[str | None, Field(max_length=128, description="Host task ID shared across related calls.")] = None,
+        attempt_id: Annotated[str | None, Field(max_length=128)] = None,
+        tool_names: Annotated[list[str] | None, Field(max_length=128)] = None,
+        include_feedback_ids: StrictBool = False,
+        source_retrieval_id: Annotated[str | None, Field(max_length=128)] = None,
+        source_item_id: Annotated[str | None, Field(max_length=128)] = None,
         ctx: Context | None = None,
     ) -> dict[str, Any]:
         """Read an exact ogmemory:// URI when a search hit or list summary is insufficient.
@@ -801,6 +815,12 @@ def create_mcp_server(
             recover_original=recover_original,
             session_id=session_id,
             agent_id=agent_id,
+            **({"run_id": run_id} if run_id else {}),
+            **({"attempt_id": attempt_id} if attempt_id else {}),
+            **({"tool_names": tool_names} if tool_names else {}),
+            **({"include_feedback_ids": include_feedback_ids} if include_feedback_ids else {}),
+            **({"source_retrieval_id": source_retrieval_id} if source_retrieval_id else {}),
+            **({"source_item_id": source_item_id} if source_item_id else {}),
             **_auth_kwargs_from_context(ctx),
         )
 
@@ -1152,6 +1172,16 @@ def create_mcp_server(
             return CallToolResult(content=[TextContent(type="text", text=json.dumps(result, ensure_ascii=False))],
                                   structuredContent=result,
                                   isError=result.get("request_status") in {"FAILED", "DEGRADED", "NEEDS_CONFIRMATION"})
+
+        if getattr(cfg, "feedback_observation_enabled", False):
+            @mcp.tool(name="ogm_submit_feedback")
+            def submit_feedback(session_id: str, assessment: dict[str, Any],
+                                agent_id: str | None = None, ctx: Context | None = None) -> dict[str, Any]:
+                """Submit explicit user feedback about a task, tool step or returned memory item."""
+                request_ctx = build_mcp_context(
+                    service, {"session_id": session_id, "agent_id": agent_id}, **_auth_kwargs_from_context(ctx),
+                )
+                return service.submit_feedback({"_ctx": request_ctx, "assessment": assessment})
 
         @mcp.tool(name="ogm_get_write_request_status")
         def get_write_request_status(session_id: str, client_request_id: str,

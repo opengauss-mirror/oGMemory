@@ -46,6 +46,7 @@ from server.mcp_security import (
     with_untrusted_data_notice,
 )
 from server.mcp_trace import capture_write_trace
+from server.recall_observation import RecallObservation
 from service.evidence_lifecycle import ensure_sources_active
 from skills.artifact import canonical_skill_uri
 
@@ -1145,6 +1146,10 @@ def query_memory(
     transport_headers: dict[str, Any] | None = None,
     allow_stdio_env_auth: bool = True,
     resolved_identity: Any | None = None,
+    run_id: str | None = None,
+    attempt_id: str | None = None,
+    tool_names: list[str] | None = None,
+    include_feedback_ids: bool = False,
     request_context: Any | None = None,
 ) -> dict[str, Any]:
     started = time.perf_counter()
@@ -1159,9 +1164,12 @@ def query_memory(
     unknown = sorted(t for t in requested_types if t not in MEMORY_TYPES)
     if unknown:
         raise ValueError(f"Unknown memory types: {', '.join(unknown)}")
+    feedback_params = dict(run_id=run_id, attempt_id=attempt_id, tool_names=tool_names,
+                           include_feedback_ids=include_feedback_ids)
     _validate_request_size(
         service,
         {
+            **{k: v for k, v in feedback_params.items() if v},
             "query": query,
             "types": requested_types,
             "top_k": top_k,
@@ -1195,6 +1203,7 @@ def query_memory(
     ):
         type_filters["memory_directories"] = sorted({MEMORY_TYPES[t].directory for t in requested_types})
 
+    observation = RecallObservation.start(service, ctx, "mcp_search", query, feedback_params)
     try:
         from fs.sql_adapter.pool import psycopg2
         from fs.sql_adapter.session_mutation import active_session_guard
@@ -1245,11 +1254,15 @@ def query_memory(
                 )
             except Exception:
                 logger.debug("retrieval monitoring record failed", exc_info=True)
+        if observation:
+            observation.failure(exc)
+            observation.save(None)
         raise_not_found_or_not_visible(exc)
         raise
 
+    public_hits = []
     hits = []
-    for hit in result.hits:
+    for index, hit in enumerate(result.hits):
         try:
             row = _hit_to_public(hit)
         except ValueError:
@@ -1257,6 +1270,8 @@ def query_memory(
         if requested_types and row["type"] not in requested_types:
             continue
         hits.append(row)
+        if observation:
+            public_hits.append((index, hit))
         if len(hits) == top_k:
             break
 
@@ -1307,6 +1322,9 @@ def query_memory(
                 idempotency_key=f"search:{result.request_id}" if result.request_id else None,
                 metadata={"top_k": top_k, "hits": len(hits)},
             )
+    if observation:
+        observation.search(result, "agfs" if use_agfs else "vector", search_top_k)
+        observation.save(response, public_hits=public_hits, budget=max_chars)
     return response
 
 
@@ -1477,6 +1495,12 @@ def read_memory(
     transport_headers: dict[str, Any] | None = None,
     allow_stdio_env_auth: bool = True,
     resolved_identity: Any | None = None,
+    run_id: str | None = None,
+    attempt_id: str | None = None,
+    tool_names: list[str] | None = None,
+    include_feedback_ids: bool = False,
+    source_retrieval_id: str | None = None,
+    source_item_id: str | None = None,
     request_context: Any | None = None,
 ) -> dict[str, Any]:
     if level not in {"abstract", "overview", "content", "all"}:
@@ -1545,9 +1569,13 @@ def read_memory(
             raise_not_found_or_not_visible(exc)
             raise
 
+    feedback_params = dict(run_id=run_id, attempt_id=attempt_id, tool_names=tool_names,
+                           include_feedback_ids=include_feedback_ids,
+                           source_retrieval_id=source_retrieval_id, source_item_id=source_item_id)
     _validate_request_size(
         service,
         {
+            **{k: v for k, v in feedback_params.items() if v},
             "uri": uri,
             "level": level,
             "unit_key": unit_key,
@@ -1583,6 +1611,8 @@ def read_memory(
         payload = render_resource(service, uri, ctx)
         return record_retrieval_usage(service, ctx, _truncate_payload(payload, max_chars))
 
+    observation = (RecallObservation.start(service, ctx, "mcp_read", uri, feedback_params)
+                   if unit_key is not None else None)
     try:
         if parsed.memory_type == "skill" and parsed.memory_id:
             source = parsed.skill_source or "generated"
@@ -1641,8 +1671,15 @@ def read_memory(
             payload["content"] = node.content
         if unit_key is not None or node.metadata.get("grounding"):
             payload["grounding"] = node.metadata["grounding"]
-        return record_retrieval_usage(service, ctx, _truncate_payload(payload, max_chars), type=canonical_parsed.memory_type, level=level)
+        response = record_retrieval_usage(service, ctx, _truncate_payload(payload, max_chars),
+                                          type=canonical_parsed.memory_type, level=level)
+        if observation:
+            observation.save(response, node=node, budget=max_chars)
+        return response
     except Exception as exc:
+        if observation:
+            observation.failure(exc)
+            observation.save(None)
         raise_not_found_or_not_visible(exc)
         raise
 

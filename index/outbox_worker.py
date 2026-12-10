@@ -123,6 +123,8 @@ class OutboxWorker:
         edge_projection_components=None,
         dreaming=None,
         evaluate_billing_quota: Callable[[str, str], QuotaDecision | None] | None = None,
+        *,
+        feedback_handler=None,
     ) -> None:
         """Initialize the OutboxWorker.
 
@@ -149,6 +151,7 @@ class OutboxWorker:
         self._evaluate_billing_quota = evaluate_billing_quota
         self._bm25_index = bm25_index if embedder is not None else None
         self._agent_memory_handler = agent_memory_handler
+        self._feedback_handler = feedback_handler
         self._dreaming = dreaming
         self._memory_projection_handler = (
             memory_projection_handler if embedder is not None else None
@@ -251,6 +254,11 @@ class OutboxWorker:
                 except PromotionArchiveBlockedError as error:
                     return WorkerResult(event_id=event.event_id, success=False, error_message=str(error),
                                         deferred=not error.terminal, moved_to_dlq=error.terminal)
+                return WorkerResult(event_id=event.event_id, success=True, records_upserted=0)
+            elif event_type in {"ASSESS_TRACE", "REBUILD_UTILITY"}:
+                if self._feedback_handler is None:
+                    raise RuntimeError("feedback handler is unavailable")
+                self._feedback_handler(event)
                 return WorkerResult(event_id=event.event_id, success=True, records_upserted=0)
             elif event_type == "EXTRACT_AGENT_MEMORY":
                 if self._agent_memory_handler is None:
@@ -1466,6 +1474,8 @@ class OutboxWorker:
     def excluded_event_types(self) -> list[str]:
         """Events this worker leaves for a handler that can process them."""
         excluded = ["EXTRACT_AGENT_MEMORY"] if self._agent_memory_handler is None else []
+        if self._feedback_handler is None:
+            excluded.extend(("ASSESS_TRACE", "REBUILD_UTILITY"))
         if self._dreaming is None:
             excluded.append("DREAM_MEMORY")
         if self._edge_projection_store is None:

@@ -102,6 +102,7 @@ from server.auth import (
 from server.control_plane_store import ControlPlaneStore
 from server.internal_tool_usage import InternalToolUsageStore, InternalToolUsageTracker
 from server.mcp_security import CODE_EVIDENCE_UNTRUSTED_NOTICE
+from server.recall_observation import RecallObservation
 from server.tenant_admin import TenantAdminService
 from service.code_file_edit import CodeFileEditService
 from service.code_resource_lifecycle import CodeResourceLifecycleService
@@ -364,7 +365,7 @@ def _serialize_lazy_initialization(attribute: str):
             with self._init_lock:
                 admission = getattr(self, "_admission", None)
                 if (admission is not None and getattr(self, attribute, None) is None
-                        and attribute in {"_sql_pool", "_vector_index", "_trace_event_store", "_scene_manager"}):
+                        and attribute in {"_sql_pool", "_vector_index", "_trace_event_store", "_feedback_store", "_scene_manager"}):
                     with admission.scope(write=True):
                         return method(self, *args, **kwargs)
                 return method(self, *args, **kwargs)
@@ -843,6 +844,7 @@ class MemoryService:
         "_get_shared_vector_index": "_vector_index",
         "_get_shared_projection_index": "_projection_index",
         "_get_trace_event_store": "_trace_event_store",
+        "_get_feedback_store": "_feedback_store",
         "_get_archive_store": "_archive_store",
         "_get_outbox_store": None,
         "_get_relation_store": None,
@@ -2875,7 +2877,7 @@ class MemoryService:
             return [], []
 
 
-    def _search_working_set(self, query: str, ctx: RequestContext) -> tuple[list[dict], list[dict], dict]:
+    def _search_working_set(self, query: str, ctx: RequestContext, *, observation=None) -> tuple[list[dict], list[dict], dict]:
         """Search memory and historical summaries using the configured retrieval pipeline.
 
         All categories → structured items for retrievedEvidence.
@@ -2917,6 +2919,8 @@ class MemoryService:
                     **graph_kwargs,
                     hints={"include_all_memories": True},
                 )
+            if observation:
+                observation.search(result, "agfs" if agfs_retrieval else "vector", 15)
             if agfs_retrieval and result is not None:
                 stats["retrieval"] = {"mode": "vector_free", "status": "partial" if result.partial else "complete"}
             if self._graph_enabled() and result is not None and result.trace is not None:
@@ -2946,6 +2950,10 @@ class MemoryService:
                     items = self._truncate_by_score_gap(vector_items) + graph_items
                 elif not agfs_retrieval:
                     items = self._truncate_by_score_gap(items)
+                if observation:
+                    observation.score_gap = {
+                        memory_identity(h.uri, h.metadata) for h in ordinary_hits
+                    } - {memory_identity(i["uri"], i["metadata"]) for i in items}
 
             if getattr(self._cfg, "code_retrieval_enabled", False):
                 decision = classify_code_retrieval_intent(query)
@@ -2974,6 +2982,8 @@ class MemoryService:
             # Historical session summary with source provenance.
             try:
                 summary_result = summary.result() if summary is not None else summary_search()
+                if observation:
+                    observation.search(summary_result, "summary", 1)
                 if agfs_retrieval and summary_result is not None and summary_result.partial:
                     stats["retrieval"] = {"mode": "vector_free", "status": "partial"}
                 if summary_result and summary_result.hits:
@@ -2995,8 +3005,12 @@ class MemoryService:
                         summary_items[0]["score"] if summary_items else 0,
                     )
             except Exception as exc:
+                if observation:
+                    observation.failure(exc)
                 logger.debug("L0 summary search failed: %s", exc)
         except Exception as exc:
+            if observation:
+                observation.failure(exc)
             logger.warning("Working set search failed: %s", exc)
             return [], [], {}
         finally:
@@ -3154,7 +3168,7 @@ class MemoryService:
 
     def _format_working_set(
         self, working_set: list[dict], budget: dict[str, int], *,
-        query: str = "", delivery_stats: dict | None = None,
+        query: str = "", delivery_stats: dict | None = None, fragments=None,
     ) -> str:
         """Build DYNAMIC working set as user message content.
 
@@ -3207,7 +3221,7 @@ class MemoryService:
             embedder_factory = None if getattr(self, "_agfs_retrieval_enabled", False) else self._get_shared_embedder
             evidence, selection_stats = select_evidence(
                 ordinary_items, query, ordinary_budget,
-                embedder_factory=embedder_factory,
+                embedder_factory=embedder_factory, fragments=fragments,
             )
             if delivery_stats is not None:
                 delivery_stats.update(selection_stats)
@@ -3237,7 +3251,7 @@ class MemoryService:
         for item in graph_items:
             body_budget = sum(len(str(item.get(k) or "")) for k in
                               ("uri", "abstract", "overview", "content", "category")) + 4096
-            evidence, graph_stats = select_evidence([item], "", body_budget)
+            evidence, graph_stats = select_evidence([item], "", body_budget, fragments=fragments)
             addition = "\n\n" + evidence if evidence else ""
             if addition and len(ws_text) + len(addition) <= max_chars:
                 ws_text += addition
@@ -3613,6 +3627,8 @@ class MemoryService:
                 self._evaluate_billing_quota if getattr(self._cfg, "billing_enabled", False) else None
             ),
             agent_memory_handler=self._process_agent_memory,
+            feedback_handler=(self._process_feedback if getattr(self._cfg, "feedback_observation_enabled", False)
+                              and self._use_sql else None),
             edge_projection_components=self._graph_projection_components(),
             memory_projection_handler=self._scene_projection_changed
                 if self._cfg.scene_enabled and self._cfg.scene_generation_enabled else None,
@@ -5001,6 +5017,17 @@ class MemoryService:
                 if getattr(hit, "uri", "")
             ]
             topic_buffer = self.get_session_manager().get_topic_buffer(session_id)
+            observation = RecallObservation.start(self, ctx, "prefetch", query, params)
+            response = {"ok": True, "prefetched": len(hits)}
+            if observation:
+                observation.search(result, "prefetch", top_k)
+                retrieval_id = observation.save(response)
+                if retrieval_id:
+                    from core.feedback import feedback_scope
+
+                    reference = (feedback_scope(ctx), retrieval_id)
+                    for hit in hits:
+                        hit.metadata["_prefetch_reference"] = reference
             topic_buffer.set_pending_injection(hits)
             _service_billing_record(
                 self,
@@ -5012,7 +5039,6 @@ class MemoryService:
                 sub_operation="prefetch",
                 metadata={"prefetched": len(hits)},
             )
-            response = {"ok": True, "prefetched": len(hits)}
             if self._agfs_retrieval_enabled and result is not None:
                 response["retrieval"] = {"mode": "vector_free", "status": "partial" if result.partial else "complete"}
             return response
@@ -5366,6 +5392,11 @@ class MemoryService:
                 return {"ok": False, "cleaned": False, "status": 503, "retryable": True,
                         "session_id": session_id, "steps": {"evidence": {"ok": False, "error": str(exc)}}}
             try:
+                if self._use_sql:
+                    from fs.sql_adapter.feedback_store import SQLFeedbackStore
+
+                    # Erasure still applies after observation has been switched off.
+                    SQLFeedbackStore(self._get_shared_sql_pool(), ensure=False).delete_session(ctx, session_id)
                 deleted = mgr.delete_session_archives(session_id, ctx)
                 steps["archives"] = {"ok": True, "deleted": deleted}
             except Exception as exc:
@@ -5564,7 +5595,11 @@ class MemoryService:
                 archive_count=0,
                 archive_included=False,
             )
-            return self._to_response(result)
+            response = self._to_response(result)
+            observation = RecallObservation.start(self, ctx, "compose", query, params)
+            if observation and ctx:
+                observation.save(response)
+            return response
 
         try:
             ctx = ctx or self.build_context(params)
@@ -5659,10 +5694,15 @@ class MemoryService:
         working_set = []
         summary_items = []
         search_stats: dict = {}
+        observation = RecallObservation.start(self, ctx, "compose", query, params)
         try:
-            working_set, summary_items, search_stats = self._search_working_set(query, ctx)
+            working_set, summary_items, search_stats = self._search_working_set(
+                query, ctx, **({"observation": observation} if observation else {}),
+            )
             working_set.extend(summary_items)
         except Exception as exc:
+            if observation:
+                observation.failure(exc)
             logger.warning("assemble working set search failed: %s", exc)
 
         injection_snapshot = None
@@ -5678,6 +5718,8 @@ class MemoryService:
                     for hit in pending_hits:
                         uri = canonical_uri(hit.uri)
                         identity = memory_identity(uri, hit.metadata)
+                        if observation:
+                            observation.link_prefetch(hit, identity)
                         if not uri or identity in existing_memories or topic_buffer.was_injected(uri, hit.metadata):
                             continue
                         working_set.append(_seed_hit_to_working_set_item(hit))
@@ -5697,11 +5739,16 @@ class MemoryService:
                     return self.get_read_api().read_memories(requests, read_ctx)
             working_set, delivery_stats = hydrate_evidence(
                 ordinary_items, lambda uri, read_ctx, **kwargs: self.get_read_api().read_memory(uri, read_ctx, **kwargs),
-                ctx, read_many=read_many,
+                ctx, read_many=read_many, observe=bool(observation),
             )
+            if observation:
+                observation.sources.extend(delivery_stats["sources"])
             if graph_items:
-                graph_items, _ = hydrate_evidence(
-                    graph_items, lambda uri, read_ctx, **kwargs: self.get_read_api().read_memory(uri, read_ctx, **kwargs), ctx)
+                graph_items, graph_delivery = hydrate_evidence(
+                    graph_items, lambda uri, read_ctx, **kwargs: self.get_read_api().read_memory(uri, read_ctx, **kwargs),
+                    ctx, observe=bool(observation))
+                if observation:
+                    observation.sources.extend(graph_delivery["sources"])
                 working_set.extend(graph_items)
             search_stats["evidence_delivery"] = delivery_stats
             working_set, decision_stats = self._rerank_decision_evidence(query, working_set)
@@ -5781,6 +5828,7 @@ class MemoryService:
         try:
             working_set_msg = self._format_working_set(
                 working_set, working_budget, query=query, delivery_stats=delivery_stats,
+                **({"fragments": observation.fragments} if observation else {}),
             )
         except Exception as exc:
             logger.warning("assemble working_set_msg build failed: %s", exc)
@@ -6042,6 +6090,9 @@ class MemoryService:
                     injection_snapshot, delivery_stats.get("delivered_uris", []) if working_set_msg else [],
                     delivered_units=delivery_stats.get("delivered_units", []) if working_set_msg else [],
                 )
+            if observation:
+                observation.save(response, working_text=working_set_msg,
+                                 budget=working_budget.get("working_set", 0) * 4)
             return response
         except Exception as exc:
             logger.warning("assemble final result construction failed: %s", exc, exc_info=True)
@@ -6056,7 +6107,11 @@ class MemoryService:
                 archive_count=0,
                 archive_included=False,
             )
-            return self._to_response(result)
+            response = self._to_response(result)
+            if observation:
+                observation.failure(exc)
+                observation.save(response)
+            return response
 
     def _to_response(
         self,
@@ -6112,6 +6167,26 @@ class MemoryService:
             "uncertainties": result.uncertainties,
             "budgetUsedBySlot": result.budget_used_by_slot,
         }
+
+    @_serialize_lazy_initialization("_feedback_store")
+    def _get_feedback_store(self):
+        if not getattr(self._cfg, "feedback_observation_enabled", False) or not self._use_sql:
+            return None
+        from fs.sql_adapter.feedback_store import SQLFeedbackStore
+
+        if self._feedback_store is None:
+            self._feedback_store = SQLFeedbackStore(self._get_shared_sql_pool())
+        return self._feedback_store
+
+    def submit_feedback(self, params: dict) -> dict:
+        from server.feedback import submit
+
+        return submit(self, params.get("_ctx"), params.get("assessment"))
+
+    def _process_feedback(self, event):
+        from server.feedback import process
+
+        process(self, event)
 
     def add_session_trace(self, params: dict) -> dict:
         """Persist one bounded agent event directly to SQL."""
@@ -6225,8 +6300,9 @@ class MemoryService:
 
         fs = self._get_context_fs()
         with request_usage_scope(RequestContext(**event.payload["context"])):
+            feedback = self._get_feedback_store() if self._cfg.feedback_observation_enabled else None
             process_trace_memory(
-                event, trace_store=self._get_trace_event_store(),
+                event, feedback_store=feedback, trace_store=self._get_trace_event_store(),
                 outbox=self._get_outbox_store(fs), fs=fs, llm=self.get_llm(),
                 require_model_quota=require_model_quota,
                 directory_summary_enabled=self._cfg.directory_summary_enabled,
@@ -6274,6 +6350,14 @@ class MemoryService:
                 session_id=session_id,
                 stop_event_index=stop_event_index,
             )
+            if (getattr(self._cfg, "feedback_observation_enabled", False) and self._use_sql
+                    and ctx.agent_id and finalized.get("uri")):
+                from server.feedback import feedback_event
+
+                bound = replace(ctx, session_id=session_id)
+                event = feedback_event(bound, "ASSESS_TRACE", finalized["uri"])
+                self._get_outbox_store(self._get_context_fs()).register_once(event, bound)
+                self._start_outbox_worker()
             if self._cfg.agent_memory_enabled and ctx.agent_id and finalized.get("uri"):
                 from server.agent_memory import trace_memory_event
 
