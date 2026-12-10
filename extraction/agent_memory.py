@@ -101,6 +101,18 @@ class AgentMemoryPartialError(RuntimeError):
         super().__init__("; ".join(f"{item['task']}: {item['error']}" for item in failures))
 
 
+def agent_memory_quota_error(error):
+    """Recover the original quota signal from durable-write exception chains."""
+    from billing.models import QuotaExceededError
+    from index.outbox_worker import _AgentMemoryQuotaDeferredError
+
+    while error is not None:
+        if isinstance(error, (_AgentMemoryQuotaDeferredError, QuotaExceededError)):
+            return error
+        error = error.__cause__
+    return None
+
+
 def agent_source_id(uri):
     """Short wire identity is stable across checkpoints, unlike local s1 labels."""
     return "s" + hashlib.sha256(uri.encode()).hexdigest()[:24]
@@ -316,10 +328,11 @@ class AgentMemoryExtractor:
 
     def extract_candidates(self, trace_uri, events, ctx, *, completed_tasks=()):
         self.value_reviews = []
+        self.completed_tasks = list(completed_tasks)
+        self.extracted_candidates, self.extraction_failures = [], []
         evidence = self._evidence(trace_uri, events)
         existing = self._existing(evidence[0]["goal"], ctx) if evidence[3] else {}
-        candidates, failures = [], []
-        self.completed_tasks = list(completed_tasks)
+        candidates, failures = self.extracted_candidates, self.extraction_failures
         tasks = []
         for memory_type in AGENT_CATEGORIES:
             if memory_type == "tool":
@@ -345,6 +358,9 @@ class AgentMemoryExtractor:
                     self._extract_type(trace_uri, ctx, memory_type, selected, existing)
                 )
             except Exception as exc:
+                quota_error = agent_memory_quota_error(exc)
+                if quota_error is not None:
+                    raise quota_error
                 failures.append({"task": task, "error": f"{type(exc).__name__}: {exc}"[:1200]})
                 continue
             self.completed_tasks.append(task)

@@ -530,3 +530,228 @@ def test_new_conclusion_with_removal_cannot_reuse_reserved_history_route(withdra
     assert llm.proposals == []
     assert fs.nodes == {original.uri: original}
     assert "new_topic" not in fs.read_node(original.uri, CTX).metadata["agent_memory"]["units"]
+
+
+def recovery_job():
+    from dataclasses import asdict
+
+    client = _MemoryAGFS()
+    fs, llm = NodeFS(client), ExtractionLLM()
+    store, turn = finalized_trace(client)
+    outbox = OutboxStore(client, fs)
+    event = trace_memory_event(turn["uri"], CTX)
+    outbox.register_once(event, CTX)
+    page = store.read_skill_trace_event_page(account_id=CTX.account_id, evidence_uri=turn["uri"],
+                                            after_ordinal=0, limit=32)
+    extractor = AgentMemoryExtractor(fs, llm)
+    candidates = extractor.extract_candidates(turn["uri"], page["events"], CTX)
+    event.payload.update(candidates=[asdict(c) for c in candidates], value_reviews=extractor.value_reviews,
+                         completed_extraction_tasks=extractor.completed_tasks, cursor=page["next_ordinal"])
+    outbox.save_payload(event)
+    return fs, outbox, store, event
+
+
+def pending_recovery(outbox, event):
+    from core.models import OutboxEvent
+
+    path = outbox._uri_to_agfs_path(event.uri) + ".outbox/" + event.event_id + ".json"
+    return OutboxEvent(**json.loads(outbox._client.read(path)))
+
+
+def quota_exception(kind):
+    from billing.models import QuotaDecision, QuotaExceededError
+    from index.outbox_worker import _AgentMemoryQuotaDeferredError
+
+    if kind == "worker":
+        return _AgentMemoryQuotaDeferredError("Account write quota is temporarily unavailable")
+    return QuotaExceededError("Account write quota is exhausted", decision=QuotaDecision(action="reject", mode="enforce"))
+
+
+@pytest.mark.parametrize("kind", ["worker", "billing"])
+def test_write_quota_preserves_original_exception_and_committed_progress(kind):
+    fs, outbox, store, event = recovery_job()
+    error = quota_exception(kind)
+    quota_calls = 0
+    blocked = True
+    def require_quota():
+        nonlocal quota_calls
+        quota_calls += 1
+        if blocked and quota_calls >= 2:
+            raise error
+    with pytest.raises(type(error)) as caught:
+        process_trace_memory(event, trace_store=store, outbox=outbox, fs=fs, llm=ExtractionLLM(),
+                             require_model_quota=require_quota)
+    assert caught.value is error
+    saved = pending_recovery(outbox, event)
+    assert saved.payload["committed_indices"] == [0]
+    assert saved.payload["committed_count"] == 1
+    tool = deepcopy(next(n for n in fs.nodes.values() if n.category == "tool"))
+    blocked = False
+    process_trace_memory(saved, trace_store=store, outbox=outbox, fs=fs, llm=ExtractionLLM(),
+                         require_model_quota=require_quota)
+    assert saved.payload["committed_count"] == 2
+    assert fs.read_node(tool.uri, CTX) == tool
+    assert {n.category: n.metadata["version"] for n in fs.nodes.values()} == {"tool": 1, "experience": 1}
+
+
+@pytest.mark.parametrize("kind", ["worker", "billing"])
+def test_worker_quota_deferral_does_not_consume_retry_or_enter_dlq(kind):
+    from index.outbox_worker import OutboxWorker
+    from providers.vector_index.in_memory_index import InMemoryVectorIndex
+    from tests.unit.server.test_agent_memory import SameEmbedding
+
+    fs, outbox, _, event = recovery_job()
+    error = quota_exception(kind)
+    def handler(job):
+        raise error
+    worker = OutboxWorker(InMemoryVectorIndex(), SameEmbedding(), fs=fs, agent_memory_handler=handler)
+    result = worker.run_once(outbox, [CTX.account_id])
+    assert result.get("deferred") == 1
+    assert result["failed"] == 0
+    assert result["moved_to_dlq"] == 0
+    assert pending_recovery(outbox, event).retry_count == 0
+
+
+@pytest.mark.parametrize("kind", ["worker", "billing"])
+def test_extraction_quota_preserves_completed_tasks_and_candidates(kind):
+    fs, outbox, store, event = recovery_job()
+    for key in ("candidates", "value_reviews", "completed_extraction_tasks"):
+        event.payload.pop(key)
+    outbox.save_payload(event)
+    error = quota_exception(kind)
+    blocked = True
+    class LLM(ExtractionLLM):
+        def complete_with_tools(self, prompt, tools, tool_choice):
+            if tools[0]["name"] == "maintain_agent_memory" and prompt.startswith("Extract only experience;") and blocked:
+                raise error
+            return super().complete_with_tools(prompt, tools, tool_choice)
+    llm = LLM()
+    with pytest.raises(type(error)) as caught:
+        process_trace_memory(event, trace_store=store, outbox=outbox, fs=fs, llm=llm)
+    assert caught.value is error
+    saved = pending_recovery(outbox, event)
+    assert saved.payload["completed_extraction_tasks"] == ["tool:read_file"]
+    assert [c["category"] for c in saved.payload["candidates"]] == ["tool"]
+    assert saved.payload["extraction_pending"] is True
+    assert not fs.nodes
+    blocked = False
+    process_trace_memory(saved, trace_store=store, outbox=outbox, fs=fs, llm=llm)
+    assert saved.payload["committed_count"] == 2
+    assert sum(name == "maintain_agent_memory" and prompt.startswith("Extract only tool;")
+               for name, prompt in llm.calls) == 1
+    assert {n.category for n in fs.nodes.values()} == {"tool", "experience"}
+
+
+@pytest.mark.parametrize("kind", ["worker", "billing"])
+def test_reextract_quota_saves_completed_reextractions_before_propagating(kind, monkeypatch):
+    fs, outbox, store, event = recovery_job()
+    event.payload.update(reextract_indices=[0, 1], reextract=True)
+    outbox.save_payload(event)
+    error = quota_exception(kind)
+    blocked = True
+    calls = []
+    original = AgentMemoryExtractor.reextract_candidate
+    def reextract(extractor, trace_uri, events, ctx, candidate):
+        calls.append(candidate["category"])
+        return original(extractor, trace_uri, events, ctx, candidate)
+    monkeypatch.setattr(AgentMemoryExtractor, "reextract_candidate", reextract)
+    class LLM(ExtractionLLM):
+        def complete_with_tools(self, prompt, tools, tool_choice):
+            if tools[0]["name"] == "maintain_agent_memory" and prompt.startswith("Extract only experience;") and blocked:
+                raise error
+            return super().complete_with_tools(prompt, tools, tool_choice)
+    before_reviews = len(event.payload["value_reviews"])
+    with pytest.raises(type(error)) as caught:
+        process_trace_memory(event, trace_store=store, outbox=outbox, fs=fs, llm=LLM())
+    assert caught.value is error
+    saved = pending_recovery(outbox, event)
+    assert saved.payload["reextract_indices"] == [1]
+    assert not saved.payload.get("reextract")
+    assert len(saved.payload["value_reviews"]) == before_reviews + 1
+    assert not fs.nodes
+    blocked = False
+    process_trace_memory(saved, trace_store=store, outbox=outbox, fs=fs, llm=LLM())
+    assert calls == ["tool", "experience", "experience"]
+    assert saved.payload["committed_count"] == 2
+    assert {n.category: n.metadata["version"] for n in fs.nodes.values()} == {"tool": 1, "experience": 1}
+
+
+@pytest.mark.parametrize("failed_index", [0, 1])
+@pytest.mark.parametrize("empty_healthy", [False, True])
+def test_reextract_failure_isolates_candidates_and_retries_only_pending(failed_index, empty_healthy, monkeypatch):
+    fs, outbox, store, event = recovery_job()
+    event.payload.update(reextract_indices=[0, 1], reextract=True)
+    outbox.save_payload(event)
+    healthy_index = 1 - failed_index
+    failed_category = ["tool", "experience"][failed_index]
+    healthy_category = ["tool", "experience"][healthy_index]
+    blocked = True
+    calls = []
+    original = AgentMemoryExtractor.reextract_candidate
+    def reextract(extractor, trace_uri, events, ctx, candidate):
+        calls.append(candidate["category"])
+        return original(extractor, trace_uri, events, ctx, candidate)
+    monkeypatch.setattr(AgentMemoryExtractor, "reextract_candidate", reextract)
+    class LLM(ExtractionLLM):
+        def complete_with_tools(self, prompt, tools, tool_choice):
+            if tools[0]["name"] == "maintain_agent_memory" and prompt.startswith(f"Extract only {failed_category};") and blocked:
+                raise RuntimeError("reextract model temporarily unavailable")
+            result = super().complete_with_tools(prompt, tools, tool_choice)
+            if empty_healthy and tools[0]["name"] == "maintain_agent_memory" and prompt.startswith(f"Extract only {healthy_category};"):
+                result[0]["input"]["changes"] = []
+            return result
+    with pytest.raises(RuntimeError, match="reextract model temporarily unavailable"):
+        process_trace_memory(event, trace_store=store, outbox=outbox, fs=fs, llm=LLM())
+    saved = pending_recovery(outbox, event)
+    assert saved.payload["committed_indices"] == [healthy_index]
+    assert saved.payload.get("committed_count", 0) == (1 if healthy_index == 0 else 0)
+    assert saved.payload["reextract_indices"] == [failed_index]
+    assert [failure["index"] for failure in saved.payload["reextract_failures"]] == [failed_index]
+    assert not saved.payload.get("reextract")
+    assert {n.category for n in fs.nodes.values()} == (set() if empty_healthy else {healthy_category})
+    healthy_nodes = deepcopy(fs.nodes)
+    blocked = False
+    process_trace_memory(saved, trace_store=store, outbox=outbox, fs=fs, llm=LLM())
+    assert calls.count(healthy_category) == 1
+    assert calls.count(failed_category) == 2
+    assert saved.payload["committed_count"] == 2
+    assert not saved.payload.get("reextract_indices")
+    assert not saved.payload.get("reextract_failures")
+    assert all(fs.read_node(uri, CTX) == node for uri, node in healthy_nodes.items())
+    assert {n.category for n in fs.nodes.values()} == ({failed_category} if empty_healthy else {"tool", "experience"})
+
+
+def test_memory_service_worker_preserves_summary_quota_deferral():
+    from billing.models import QuotaDecision
+    from index.outbox_worker import OutboxWorker
+    from providers.unified_config import OgMemConfig
+    from providers.vector_index.in_memory_index import InMemoryVectorIndex
+    from server.memory_service import MemoryService
+    from tests.unit.server.test_agent_memory import SameEmbedding
+
+    fs, outbox, store, event = recovery_job()
+    service = MemoryService(OgMemConfig(agent_memory_enabled=True, index_workers=0))
+    service._get_context_fs = lambda: fs
+    service._get_outbox_store = lambda fs: outbox
+    service._get_trace_event_store = lambda: store
+    service._get_shared_vector_index = lambda: None
+    service._get_shared_embedder = lambda: None
+    service.get_llm = lambda: ExtractionLLM()
+    blocked = True
+    def quota(account, meter):
+        reject = blocked and any(n.category == "tool" for n in fs.nodes.values())
+        return QuotaDecision(action="reject" if reject else "allow", mode="enforce")
+    worker = OutboxWorker(InMemoryVectorIndex(), SameEmbedding(), fs=fs,
+                          agent_memory_handler=service._process_agent_memory, evaluate_billing_quota=quota)
+    result = worker.run_once(outbox, [CTX.account_id])
+    assert result.get("deferred") == 1
+    assert result["failed"] == 0
+    assert result["moved_to_dlq"] == 0
+    saved = pending_recovery(outbox, event)
+    assert saved.retry_count == 0
+    assert saved.payload["committed_count"] == 1
+    tool = deepcopy(next(n for n in fs.nodes.values() if n.category == "tool"))
+    blocked = False
+    assert worker.process_event(saved).success
+    assert saved.payload["committed_count"] == 2
+    assert fs.read_node(tool.uri, CTX) == tool

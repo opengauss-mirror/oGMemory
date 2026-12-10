@@ -19,6 +19,7 @@ from extraction.agent_memory import (
     AgentMemoryExtractor,
     AgentMemoryPartialError,
     agent_memory_registry,
+    agent_memory_quota_error,
 )
 
 
@@ -41,6 +42,7 @@ def process_trace_memory(event, *, trace_store, outbox, fs, llm,
     """Persist reviewed proposals before writing their versioned memory units."""
     ctx = RequestContext(**event.payload["context"])
     trace_uri = event.payload["trace_uri"]
+    quota_error = None
     if not ctx.agent_id or not trace_uri.startswith(
         f"ctx://{ctx.account_id}/traces/{ctx.session_id}/turns/"
     ):
@@ -74,24 +76,39 @@ def process_trace_memory(event, *, trace_store, outbox, fs, llm,
             cursor = page["next_ordinal"]
         extractor = AgentMemoryExtractor(fs, llm, vector_index=vector_index, embedder=embedder)
         if event.payload.get("reextract") or event.payload.get("reextract_indices"):
-            indices = event.payload.get(
+            indices = list(event.payload.get(
                 "reextract_indices", [event.payload.get("committed_count", 0)]
-            )
-            for index in list(indices):
-                candidates = extractor.reextract_candidate(
-                    trace_uri, events, ctx, event.payload["candidates"][index]
-                )
-                if len(candidates) > 1:
-                    raise ValueError("Agent conflict retry must resolve one candidate")
-                if candidates:
-                    event.payload["candidates"][index] = asdict(candidates[0])
-                else:
-                    done = event.payload.setdefault("committed_indices", [])
-                    if index not in done:
-                        done.append(index)
+            ))
             event.payload.pop("reextract", None)
-            event.payload.pop("reextract_indices", None)
-            event.payload.setdefault("value_reviews", []).extend(extractor.value_reviews)
+            event.payload["reextract_indices"] = indices
+            failures, review_cursor = [], 0
+            for index in list(indices):
+                try:
+                    candidates = extractor.reextract_candidate(
+                        trace_uri, events, ctx, event.payload["candidates"][index]
+                    )
+                    if len(candidates) > 1:
+                        raise ValueError("Agent conflict retry must resolve one candidate")
+                except Exception as exc:
+                    quota_error = agent_memory_quota_error(exc)
+                    if quota_error is not None:
+                        raise quota_error
+                    failures.append({"index": index, "error": f"{type(exc).__name__}: {exc}"[:1200]})
+                else:
+                    if candidates:
+                        event.payload["candidates"][index] = asdict(candidates[0])
+                    else:
+                        done = event.payload.setdefault("committed_indices", [])
+                        if index not in done:
+                            done.append(index)
+                    indices.remove(index)
+                finally:
+                    if not indices:
+                        event.payload.pop("reextract_indices", None)
+                    event.payload["reextract_failures"] = failures
+                    event.payload.setdefault("value_reviews", []).extend(extractor.value_reviews[review_cursor:])
+                    review_cursor = len(extractor.value_reviews)
+                    outbox.save_payload(event)
         else:
             try:
                 kwargs = (
@@ -103,15 +120,22 @@ def process_trace_memory(event, *, trace_store, outbox, fs, llm,
                 failures = []
             except AgentMemoryPartialError as exc:
                 candidates, failures = exc.candidates, exc.failures
+            except Exception as exc:
+                quota_error = agent_memory_quota_error(exc)
+                if quota_error is None:
+                    raise
+                candidates, failures = extractor.extracted_candidates, extractor.extraction_failures
             event.payload.setdefault("candidates", []).extend(asdict(c) for c in candidates)
             event.payload.setdefault("value_reviews", []).extend(extractor.value_reviews)
             event.payload.update(
                 completed_extraction_tasks=extractor.completed_tasks,
                 extraction_failures=failures,
-                extraction_pending=bool(failures),
+                extraction_pending=bool(failures) or quota_error is not None,
                 cursor=page["next_ordinal"],
             )
         outbox.save_payload(event)
+        if quota_error is not None:
+            raise quota_error
 
     registry = agent_memory_registry()
     uris = URIResolver(registry)
@@ -127,9 +151,15 @@ def process_trace_memory(event, *, trace_store, outbox, fs, llm,
     )
     committed = set(event.payload.get("committed_indices", []))
     committed.update(range(event.payload.get("committed_count", 0)))
+    count = event.payload.get("committed_count", 0)
+    while count in committed:
+        count += 1
+    event.payload.update(committed_indices=sorted(committed), committed_count=count)
+    outbox.save_payload(event)
+    pending = set(event.payload.get("reextract_indices", []))
     write_failures = []
     for index in range(event.payload.get("committed_count", 0), len(event.payload["candidates"])):
-        if index in committed:
+        if index in committed or index in pending:
             continue
         proposal = event.payload["candidates"][index]
         if proposal["category"] == "agent_skill":
@@ -137,6 +167,11 @@ def process_trace_memory(event, *, trace_store, outbox, fs, llm,
         try:
             writer.write_candidate(AgentMemoryCandidate(**proposal), ctx)
         except Exception as exc:
+            quota_error = agent_memory_quota_error(exc)
+            if quota_error is not None:
+                event.payload["write_failures"] = write_failures
+                outbox.save_payload(event)
+                raise quota_error
             cause = exc
             while cause is not None:
                 if isinstance(cause, AgentMemoryConflictError):
@@ -155,7 +190,8 @@ def process_trace_memory(event, *, trace_store, outbox, fs, llm,
         event.payload["committed_count"] = count
         event.payload["write_failures"] = write_failures
         outbox.save_payload(event)
-    failures = event.payload.get("extraction_failures", []) + write_failures
+    failures = (event.payload.get("extraction_failures", [])
+                + event.payload.get("reextract_failures", []) + write_failures)
     if failures:
         raise RuntimeError(
             "Agent memory incomplete: " + "; ".join(item["error"] for item in failures)
