@@ -2564,27 +2564,37 @@ class MemoryService:
                     "failed_nodes": failures, "graph": graph,
                     "reason": reason}
         from extraction.node_processing import NodeProcessingPartialError
+        from service.api import MemoryWriteAPI, accumulate_commit_writes
+
         failures = []
         non_fast_degraded = False
+
+        def semantic_chunks():
+            for index, chunk in enumerate(chunks):
+                slot = f"chunk:{index}"
+                if journal.fast_extraction and isinstance(write_api, MemoryWriteAPI):
+                    yield from write_api.fast_source_parts(chunk, journal.checkpoint(slot), session_time,
+                                                           batch["session_summary"], batch["tool_stats_text"])
+                else:
+                    yield slot, chunk, None
+
         with self._parallel_session_summary(messages, session_time, ctx, session_id, write_api,
                                             journal.checkpoint("summary"),
                                             publication_scope, candidate_future=summary_future) as before_write:
-            for index, chunk in enumerate(chunks):
+            for slot, chunk, source_part in semantic_chunks():
                 check_deadline()
                 try:
                     result = write_api.commit_session(
                         messages=chunk, ctx=ctx, confidence_threshold=.5, wait=True,
                         session_time=session_time, session_summary=batch["session_summary"],
                         tool_stats_text=batch["tool_stats_text"], archive_id=batch["archive_id"],
-                        candidate_checkpoint=journal.checkpoint(f"chunk:{index}"), before_write=before_write,
+                        candidate_checkpoint=journal.checkpoint(slot), before_write=before_write,
+                        **({"fast_source_part": source_part} if source_part is not None else {}),
                         **({"publication_scope": publication_scope} if publication_scope else {}))
                 except NodeProcessingPartialError as exc:
-                    failures.extend({"slot": f"chunk:{index}", **failure} for failure in exc.failures)
+                    failures.extend({"slot": slot, **failure} for failure in exc.failures)
                     continue
-                for key in ("candidates_extracted", "candidates_filtered", "writes_completed",
-                            "writes_skipped", "writes_failed"):
-                    aggregated[key] += result.get(key, 0)
-                aggregated["plans"].extend(result.get("plans", []))
+                accumulate_commit_writes(aggregated, result)
                 if journal.fast_extraction and result.get("degraded"):
                     aggregated.update(degraded=True, recovery_mode=result.get("recovery_mode", "partial"),
                                       reason=result.get("reason", "Fast extraction returned partial results"))
@@ -2594,10 +2604,10 @@ class MemoryService:
                         non_fast_degraded = True
                         aggregated.pop("fast_partial", None)
                     aggregated.setdefault("failed_nodes", []).extend(
-                        {"slot": f"chunk:{index}", **failure} for failure in result.get("failed_nodes", []))
+                        {"slot": slot, **failure} for failure in result.get("failed_nodes", []))
                 if journal.fast_extraction and result.get("deferred_items"):
                     aggregated.setdefault("deferred_items", []).extend(
-                        {"slot": f"chunk:{index}", **item} for item in result.get("deferred_items", []))
+                        {"slot": slot, **item} for item in result.get("deferred_items", []))
         if failures:
             raise NodeProcessingPartialError([], failures)
         return aggregated

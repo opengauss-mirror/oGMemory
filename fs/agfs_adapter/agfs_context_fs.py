@@ -246,7 +246,7 @@ _SESSION_STATE_PATTERN = re.compile(
 )
 
 _SESSION_STAGE_PATTERN = re.compile(
-    r'^ctx://(?P<account>[^/]+)/sessions/(?P<session_id>[^/]+)/stage_results/(?P<stage_id>[0-9a-f]{64})$'
+    r'^ctx://(?P<account>[^/]+)/sessions/(?P<session_id>[^/]+)/stage_results(?:/(?P<stage_id>[0-9a-f]{64}))?$'
 )
 
 
@@ -386,7 +386,7 @@ def uri_to_path(uri: str) -> str:
     if match:
         groups = match.groupdict()
         path = (PurePosixPath('/accounts') / groups['account'] / 'sessions'
-                / groups['session_id'] / 'stage_results' / groups['stage_id'])
+                / groups['session_id'] / 'stage_results' / (groups['stage_id'] or ''))
         return str(path) + '/'
 
     # Try session state pattern
@@ -556,7 +556,7 @@ def parse_uri(uri: str) -> dict:
         groups = match.groupdict()
         return {'account': groups['account'], 'owner_type': 'sessions',
                 'owner_id': groups['session_id'], 'category': 'stage_result',
-                'slug': groups['stage_id']}
+                'slug': groups['stage_id'] or ''}
 
     # Try session state pattern
     match = _SESSION_STATE_PATTERN.match(uri)
@@ -848,6 +848,8 @@ class AGFSContextFS:
     def _validate_write_access(self, uri: str, ctx: RequestContext) -> None:
         """Mark deterministic access rejection before starting a mutation."""
         try:
+            if uri.rstrip("/").endswith("/stage_results") and _SESSION_STAGE_PATTERN.fullmatch(uri.rstrip("/")):
+                raise AccessDeniedError(uri, ctx.account_id, "stage collection is read-only")
             self._ensure_accessible(uri, ctx)
         except AccessDeniedError as exc:
             _settled_agfs_rejection(exc)

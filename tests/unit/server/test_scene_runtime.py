@@ -2,7 +2,7 @@
 
 from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
-from threading import Event
+from threading import Event, Lock
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -30,6 +30,7 @@ class Repository:
     def __init__(self):
         self.snapshots = {}
         self.lexical_revisions = {}
+        self.projection_lock = Lock()
 
     def pending_projections(self):
         for key, snapshot in tuple(self.snapshots.items()):
@@ -38,10 +39,11 @@ class Repository:
 
     def publish_projection(self, snapshot, publish):
         key = snapshot.account_id, snapshot.owner_space
-        if self.load_snapshot(*key).revision == snapshot.revision and self.lexical_revisions.get(key, -1) < snapshot.revision:
-            publish(snapshot)
-            self.lexical_revisions[key] = snapshot.revision
-        return self.lexical_revisions.get(key, -1) == snapshot.revision
+        with self.projection_lock:
+            if self.load_snapshot(*key).revision == snapshot.revision and self.lexical_revisions.get(key, -1) < snapshot.revision:
+                publish(snapshot)
+                self.lexical_revisions[key] = snapshot.revision
+            return self.lexical_revisions.get(key, -1) == snapshot.revision
 
     def load_snapshot(self, account_id, owner_space):
         return self.snapshots.get((account_id, owner_space), SceneSnapshot(account_id, owner_space, 0))

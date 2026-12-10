@@ -104,7 +104,7 @@ _SESSION_STATE_PATTERN = re.compile(
     r"^ctx://(?P<account>[^/]+)/sessions/(?P<session_id>[^/]+)/state(?:\.json)?$"
 )
 _SESSION_STAGE_PATTERN = re.compile(
-    r"^ctx://(?P<account>[^/]+)/sessions/(?P<session_id>[^/]+)/stage_results/(?P<stage_id>[0-9a-f]{64})$"
+    r"^ctx://(?P<account>[^/]+)/sessions/(?P<session_id>[^/]+)/stage_results(?:/(?P<stage_id>[0-9a-f]{64}))?$"
 )
 _READ_NODE_SQL = (
     "SELECT uri, context_type, category, level, owner_space, "
@@ -254,7 +254,7 @@ def parse_uri(uri: str) -> dict:
     if match:
         g = match.groupdict()
         return {"account": g["account"], "owner_type": "sessions", "owner_id": g["session_id"],
-                "category": "stage_result", "slug": g["stage_id"]}
+                "category": "stage_result", "slug": g["stage_id"] or ""}
 
     match = _SESSION_STATE_PATTERN.match(uri)
     if match:
@@ -567,6 +567,8 @@ class SQLContextFS(PoolAdapterMixin):
         """Validate only before acquiring a write connection."""
         with before_persistent_write():
             for uri in uris:
+                if uri.rstrip("/").endswith("/stage_results") and _SESSION_STAGE_PATTERN.fullmatch(uri.rstrip("/")):
+                    raise AccessDeniedError(uri, ctx.account_id, "stage collection is read-only")
                 self._ensure_accessible(uri, ctx)
 
     @contextmanager

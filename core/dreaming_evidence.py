@@ -204,33 +204,53 @@ def _revision(content):
     return sha256(content.encode("utf-8")).hexdigest()
 
 
-def archive_proof_matches(messages, proof, message_ids):
+def _cached_revision(content, revisions):
+    if revisions is None:
+        return _revision(content)
+    if content not in revisions:
+        revisions[content] = _revision(content)
+    return revisions[content]
+
+
+def archive_proof_matches(messages, proof, message_ids, *, revisions=None):
     """Verify one cited user message against the captured source revision."""
     message_id, quote = proof.get("message_id"), proof.get("quote")
     if not isinstance(message_id, str) or message_id not in message_ids or not isinstance(quote, str) or not quote:
         return False
     content = messages.get(message_id)
-    return content is not None and quote in content and _revision(content) == proof.get("source_revision")
+    return content is not None and quote in content and _cached_revision(content, revisions) == proof.get("source_revision")
 
 
-def bind_archive_evidence(rows, source_ref, messages):
-    """Resolve a verbatim quote in exactly one authorized user message."""
+def slice_contains_quote(quote, content, overlap=""):
+    if quote in content:
+        return True
+    # Only a match ending in the new slice owns evidence across a hard cut.
+    edge = len(quote) - 1
+    return bool(overlap and edge > 0 and quote in overlap[-edge:] + content[:edge])
+
+
+def bind_archive_evidence(rows, source_ref, messages, *, archive_messages=None, revisions=None):
+    """Resolve a quote in the visible source and record the archived message revision."""
     if not (ref := archive_evidence_ref(source_ref)):
         return []
     users = archive_user_messages(messages, ref[1])
+    originals = users if archive_messages is None else archive_user_messages(archive_messages, ref[1])
+    overlap = messages[0].get("_fast_overlap", "") if archive_messages is not None and len(messages) == 1 else ""
+    if revisions is None:
+        revisions = {}
     bound = []
     for row in rows:
         if (assertion := Assertion.parse(row)) is None:
             continue
-        matches = [msg_id for msg_id, content in users.items() if assertion.quote in content]
-        if len(matches) == 1:
+        matches = [msg_id for msg_id, content in users.items() if slice_contains_quote(assertion.quote, content, overlap)]
+        if len(matches) == 1 and matches[0] in originals:
             msg_id = matches[0]
             payload = asdict(assertion)
             if not assertion.durability:
                 payload.pop("durability")
             bound.append({
                 **payload, "source_ref": source_ref, "message_id": msg_id,
-                "source_revision": _revision(users[msg_id]),
+                "source_revision": _cached_revision(originals[msg_id], revisions),
             })
     return bound
 

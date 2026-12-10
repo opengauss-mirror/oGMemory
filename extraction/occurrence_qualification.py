@@ -106,10 +106,14 @@ def _prompt(instruction, payload):
     return instruction + "\n\n" + json.dumps(payload, ensure_ascii=False)
 
 
+def remaining_prompt_chars(prompt, schema):
+    """Available space after the JSON-escaped request and output reservation."""
+    return (_CONTEXT_CHARS - _OUTPUT_CHARS - len(json.dumps(prompt, ensure_ascii=False))
+            - len(json.dumps(schema, ensure_ascii=False)))
+
+
 def prompt_fits(prompt, schema):
-    """Reserve output and count the actual JSON-escaped request, including its schema."""
-    return (len(json.dumps(prompt, ensure_ascii=False))
-            + len(json.dumps(schema, ensure_ascii=False)) <= _CONTEXT_CHARS - _OUTPUT_CHARS)
+    return remaining_prompt_chars(prompt, schema) >= 0
 
 
 def validate_snapshot(snapshot):

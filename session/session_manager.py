@@ -13,7 +13,7 @@ import threading
 import uuid
 from contextlib import contextmanager, nullcontext
 from copy import deepcopy
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from dataclasses import fields as dataclass_fields
 from datetime import datetime, timezone
 from time import monotonic
@@ -23,7 +23,7 @@ from core.errors import NodeNotFoundError
 from core.models import ContextNode, RequestContext
 from providers.token_tracker import UsageTracker
 from session.models import ArchiveEntry, SessionMessage, SessionMeta, SessionWindowState
-from session.session_state import Commitment, SessionState, TaskState, state_owner_spaces
+from session.session_state import Commitment, SessionState, TaskState, fast_source_uri, pack_fast_source, read_state_payload, state_owner_spaces
 from session.topic_buffer import SessionTopicBuffer
 
 logger = logging.getLogger("ogmem.session")
@@ -66,6 +66,7 @@ class SessionBuffer:
 
     session_id: str
     durable_state_token: tuple[str, str | None] | None = field(default=None, repr=False, kw_only=True)
+    fast_source_cache: tuple[dict, str] | None = field(default=None, repr=False, kw_only=True)
     ingest_handoff_ids: set[str] = field(default_factory=set, repr=False, kw_only=True)
     messages: list[SessionMessage] = field(default_factory=list)
     meta: SessionMeta = field(default_factory=SessionMeta)
@@ -652,8 +653,8 @@ class SessionManager:
                         or node.metadata.get("owner_user_id") != ctx.user_id
                         or node.metadata.get("owner_agent_id") != ctx.agent_id):
                     raise ValueError("durable extraction state belongs to another owner")
+                node, payload = read_state_payload(node, fs, ctx)
                 state_token = (uri, hashlib.sha256(node.content.encode()).hexdigest())
-                payload = json.loads(node.content or "{}")
                 if (not isinstance(payload, dict)
                         or self._session_state._has_malformed_commitments(payload)):
                     raise ValueError("durable extraction state is invalid")
@@ -885,8 +886,18 @@ class SessionManager:
                         }
                         if buf.runtime_extensions:
                             payload["runtime_extensions"] = buf.runtime_extensions
-                        content = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
                         discovery_hint = recovery_discovery_hint(payload)
+                        source = pack_fast_source(payload)
+                        cached = buf.fast_source_cache
+                        source_content = None
+                        if source is not None:
+                            if cached and cached[0] == source:
+                                digest = cached[1]
+                            else:
+                                source_content = json.dumps(source, ensure_ascii=False, separators=(",", ":"))
+                                digest = hashlib.sha256(source_content.encode()).hexdigest()
+                            payload["fast_source_digest"] = digest
+                        content = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
                 now = datetime.now(timezone.utc).isoformat()
                 node = ContextNode(
                     uri=self._session_state.state_uri(ctx.account_id, session_id),
@@ -905,8 +916,17 @@ class SessionManager:
                         "updated_at": now,
                     },
                 )
+                if source_content is not None:
+                    uri = fast_source_uri(node.uri, digest)
+                    fs.write_node(replace(node, uri=uri, category="stage_result", content=source_content), ctx)
                 fs.write_node(node, ctx)
+                if cached and cached[1] != payload.get("fast_source_digest"):
+                    try:
+                        fs.delete_node(fast_source_uri(node.uri, cached[1]), ctx)
+                    except Exception as exc:
+                        logger.warning("Fast checkpoint source cleanup failed: %s", exc)
                 with self._lock:
+                    buf.fast_source_cache = (source, digest) if source is not None else None
                     buf.durable_state_token = (node.uri, hashlib.sha256(node.content.encode()).hexdigest())
                     self._extraction_recovery_present.add(self._recovery_owner_key(ctx))
                     self._session_state_loaded.add(session_id)
@@ -987,6 +1007,8 @@ class SessionManager:
             buf = self._sessions.get(session_id)
             if buf is None:
                 return
+            digest = payload.get("fast_source_digest")
+            buf.fast_source_cache = (pack_fast_source(dict(payload)), digest) if digest else None
             if self._session_state_bridge_enabled:
                 self._restore_dataclass_fields(
                     buf.meta, payload.get("session_meta") or {}
@@ -2540,22 +2562,21 @@ class SessionManager:
         if fs is None:
             return 0
         self._require_sql_mutation(ctx, fs)
+        state_uri = self._session_state.state_uri(ctx.account_id, session_id)
+        stages = state_uri.rsplit("/", 1)[0] + "/stage_results"
+        list_all = getattr(type(fs), "list_children_including_inactive", None)
+        children = fs.list_children_including_inactive(stages, ctx) if callable(list_all) else fs.list_children(stages, ctx)
         deleted = 0
-        for uri in (
-            self._session_state.state_uri(ctx.account_id, session_id),
-            self._session_state.legacy_state_uri(ctx.account_id, session_id),
-        ):
+        stage_uris = [uri for uri in children if uri.rpartition("/")[0] == stages]
+        state_uris = (state_uri, self._session_state.legacy_state_uri(ctx.account_id, session_id))
+        for uri in (*stage_uris, *state_uris):
             try:
-                if hasattr(fs, "exists") and not fs.exists(uri, ctx):
+                if uri in state_uris and hasattr(fs, "exists") and not fs.exists(uri, ctx):
                     continue
                 fs.delete_node(uri, ctx)
                 deleted += 1
-            except Exception as exc:
-                from core.errors import NodeNotFoundError
-
-                if isinstance(exc, (NodeNotFoundError, FileNotFoundError)):
-                    continue
-                raise
+            except (NodeNotFoundError, FileNotFoundError):
+                continue
         return deleted
 
     def get_pending_session_ids(self) -> list[str]:
