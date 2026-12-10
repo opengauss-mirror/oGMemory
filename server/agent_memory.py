@@ -51,88 +51,119 @@ def process_trace_memory(event, *, trace_store, outbox, fs, llm,
         "items" in candidate.get("structured_fields", {})
         for candidate in event.payload.get("candidates", [])
     ):
-        event.payload.pop("candidates")
-        event.payload["committed_count"] = 0
-        event.payload.pop("committed_indices", None)
-    if (
-        "candidates" not in event.payload
-        or event.payload.get("reextract")
-        or event.payload.get("reextract_indices")
-        or event.payload.get("extraction_pending")
-    ):
+        for key in (
+            "candidates", "committed_indices", "reextract", "reextract_indices",
+            "completed_extraction_tasks", "extraction_failures", "reextract_failures",
+            "write_failures", "cursor",
+        ):
+            event.payload.pop(key, None)
+        event.payload.update(committed_count=0, extraction_pending=True)
+        outbox.save_payload(event)
+    if event.payload.get("reextract"):
+        if not event.payload.get("reextract_indices"):
+            event.payload["reextract_indices"] = [event.payload.get("committed_count", 0)]
+        event.payload.pop("reextract")
+        outbox.save_payload(event)
+    needs_extract = "candidates" not in event.payload or event.payload.get("extraction_pending")
+    if needs_extract or event.payload.get("reextract_indices"):
         if require_model_quota is not None:
             require_model_quota()
-        events, cursor = [], 0
-        while True:
-            page = trace_store.read_skill_trace_event_page(
-                account_id=ctx.account_id, evidence_uri=trace_uri,
-                after_ordinal=cursor, limit=32,
-            )
-            events.extend(page["events"])
-            if page["done"]:
-                break
-            if page["next_ordinal"] <= cursor:
-                raise ValueError("trace paging did not advance")
-            cursor = page["next_ordinal"]
-        extractor = AgentMemoryExtractor(fs, llm, vector_index=vector_index, embedder=embedder)
-        if event.payload.get("reextract") or event.payload.get("reextract_indices"):
-            indices = list(event.payload.get(
-                "reextract_indices", [event.payload.get("committed_count", 0)]
-            ))
-            event.payload.pop("reextract", None)
-            event.payload["reextract_indices"] = indices
-            failures, review_cursor = [], 0
-            for index in list(indices):
-                try:
-                    candidates = extractor.reextract_candidate(
-                        trace_uri, events, ctx, event.payload["candidates"][index]
-                    )
-                    if len(candidates) > 1:
-                        raise ValueError("Agent conflict retry must resolve one candidate")
-                except Exception as exc:
-                    quota_error = agent_memory_quota_error(exc)
-                    if quota_error is not None:
-                        raise quota_error
-                    failures.append({"index": index, "error": f"{type(exc).__name__}: {exc}"[:1200]})
-                else:
-                    if candidates:
-                        event.payload["candidates"][index] = asdict(candidates[0])
-                    else:
-                        done = event.payload.setdefault("committed_indices", [])
-                        if index not in done:
-                            done.append(index)
-                    indices.remove(index)
-                finally:
-                    if not indices:
-                        event.payload.pop("reextract_indices", None)
-                    event.payload["reextract_failures"] = failures
-                    event.payload.setdefault("value_reviews", []).extend(extractor.value_reviews[review_cursor:])
-                    review_cursor = len(extractor.value_reviews)
-                    outbox.save_payload(event)
-        if "candidates" not in event.payload or event.payload.get("extraction_pending"):
-            try:
-                kwargs = (
-                    {"completed_tasks": event.payload["completed_extraction_tasks"]}
-                    if "completed_extraction_tasks" in event.payload
-                    else {}
+        try:
+            events, cursor = [], 0
+            while True:
+                page = trace_store.read_skill_trace_event_page(
+                    account_id=ctx.account_id, evidence_uri=trace_uri,
+                    after_ordinal=cursor, limit=32,
                 )
-                candidates = extractor.extract_candidates(trace_uri, events, ctx, **kwargs)
-                failures = []
-            except AgentMemoryPartialError as exc:
-                candidates, failures = exc.candidates, exc.failures
-            except Exception as exc:
-                quota_error = agent_memory_quota_error(exc)
-                if quota_error is None:
-                    raise
-                candidates, failures = extractor.extracted_candidates, extractor.extraction_failures
-            event.payload.setdefault("candidates", []).extend(asdict(c) for c in candidates)
-            event.payload.setdefault("value_reviews", []).extend(extractor.value_reviews)
-            event.payload.update(
-                completed_extraction_tasks=extractor.completed_tasks,
-                extraction_failures=failures,
-                extraction_pending=bool(failures) or quota_error is not None,
-                cursor=page["next_ordinal"],
-            )
+                events.extend(page["events"])
+                if page["done"]:
+                    break
+                if page["next_ordinal"] <= cursor:
+                    raise ValueError("trace paging did not advance")
+                cursor = page["next_ordinal"]
+            extractor = AgentMemoryExtractor(fs, llm, vector_index=vector_index, embedder=embedder)
+        except Exception as exc:
+            quota_error = agent_memory_quota_error(exc)
+            if quota_error is not None:
+                raise quota_error
+            error = f"{type(exc).__name__}: {exc}"[:1200]
+            event.payload.setdefault("candidates", [])
+            if event.payload.get("reextract_indices"):
+                event.payload["reextract_failures"] = [
+                    {"index": index, "error": error}
+                    for index in event.payload["reextract_indices"]
+                ]
+            if needs_extract:
+                event.payload.update(
+                    extraction_failures=[{"task": "extraction", "error": error}],
+                    extraction_pending=True,
+                )
+        else:
+            if event.payload.get("reextract_indices"):
+                indices = list(event.payload["reextract_indices"])
+                event.payload["reextract_indices"] = indices
+                failures, review_cursor = [], 0
+                for index in list(indices):
+                    try:
+                        candidates = extractor.reextract_candidate(
+                            trace_uri, events, ctx, event.payload["candidates"][index]
+                        )
+                        if len(candidates) > 1:
+                            raise ValueError("Agent conflict retry must resolve one candidate")
+                    except Exception as exc:
+                        quota_error = agent_memory_quota_error(exc)
+                        if quota_error is not None:
+                            raise quota_error
+                        failures.append({"index": index, "error": f"{type(exc).__name__}: {exc}"[:1200]})
+                    else:
+                        if candidates:
+                            event.payload["candidates"][index] = asdict(candidates[0])
+                        else:
+                            done = event.payload.setdefault("committed_indices", [])
+                            if index not in done:
+                                done.append(index)
+                        indices.remove(index)
+                    finally:
+                        if not indices:
+                            event.payload.pop("reextract_indices", None)
+                        event.payload["reextract_failures"] = failures
+                        event.payload.setdefault("value_reviews", []).extend(extractor.value_reviews[review_cursor:])
+                        review_cursor = len(extractor.value_reviews)
+                        outbox.save_payload(event)
+            if needs_extract:
+                previous_reviews = extractor.value_reviews
+                review_cursor = len(previous_reviews)
+                try:
+                    kwargs = (
+                        {"completed_tasks": event.payload["completed_extraction_tasks"]}
+                        if "completed_extraction_tasks" in event.payload
+                        else {}
+                    )
+                    candidates = extractor.extract_candidates(trace_uri, events, ctx, **kwargs)
+                    failures = []
+                except Exception as exc:
+                    if isinstance(exc, AgentMemoryPartialError):
+                        candidates, failures = exc.candidates, exc.failures
+                    else:
+                        quota_error = agent_memory_quota_error(exc)
+                        candidates = getattr(extractor, "extracted_candidates", [])
+                        failures = list(getattr(extractor, "extraction_failures", []))
+                        if quota_error is None:
+                            failures.append({"task": "extraction", "error": f"{type(exc).__name__}: {exc}"[:1200]})
+                event.payload.setdefault("candidates", []).extend(asdict(c) for c in candidates)
+                reviews = extractor.value_reviews
+                # The extractor resets reviews on entry; an earlier failure must not replay re-extraction reviews.
+                if reviews is previous_reviews:
+                    reviews = reviews[review_cursor:]
+                event.payload.setdefault("value_reviews", []).extend(reviews)
+                event.payload.update(
+                    completed_extraction_tasks=getattr(
+                        extractor, "completed_tasks", event.payload.get("completed_extraction_tasks", [])
+                    ),
+                    extraction_failures=failures,
+                    extraction_pending=bool(failures) or quota_error is not None,
+                    cursor=page["next_ordinal"],
+                )
         outbox.save_payload(event)
         if quota_error is not None:
             raise quota_error

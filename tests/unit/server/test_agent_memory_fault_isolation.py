@@ -928,3 +928,473 @@ def test_combined_recovery_finishes_on_last_worker_attempt_instead_of_entering_d
     assert llm.requests["experience"] == 2
     assert {n.category: n.metadata["version"] for n in fs.nodes.values()} == {"tool": 2, "experience": 1}
     assert len(next(n for n in fs.nodes.values() if n.category == "tool").metadata["provenance_ids"]) == 2
+
+
+class StageTwoFault:
+    """Inject retrieval faults only inside extract_candidates, after real re-extraction."""
+
+    def __init__(self, monkeypatch, fs, site, error=None):
+        from types import SimpleNamespace
+
+        self.blocked, self.active = True, False
+        self.error = error or RuntimeError("stage two " + site + " unavailable")
+        self.seed = seed_experience(fs, "historical_topic", "historical_fact") if site.startswith("node_") else None
+        original_extract = AgentMemoryExtractor.extract_candidates
+        original_evidence = AgentMemoryExtractor._evidence
+        original_read = fs.read_node
+
+        def fail():
+            if self.active and self.blocked:
+                raise self.error
+
+        def extract(extractor, *args, **kwargs):
+            self.active = True
+            try:
+                if site == "entry":
+                    fail()
+                result = original_extract(extractor, *args, **kwargs)
+                if site == "after_tasks":
+                    fail()
+                return result
+            finally:
+                self.active = False
+
+        def evidence(extractor, *args):
+            if site == "evidence":
+                fail()
+            return original_evidence(extractor, *args)
+
+        def embed(texts):
+            if site == "embedding":
+                fail()
+            return [[1.0, 0.0] for _ in texts]
+
+        def search(vector, filters, top_k):
+            if site == "search":
+                fail()
+            if self.active and self.seed:
+                return [SimpleNamespace(uri=self.seed.uri, metadata={"agent_memory_unit_key": "historical_fact"})]
+            return []
+
+        def read(uri, ctx):
+            if self.active and self.seed and uri == self.seed.uri:
+                if site == "node_read":
+                    fail()
+                if site == "node_validation" and self.blocked:
+                    return replace(original_read(uri, ctx), owner_space="agent:other")
+            return original_read(uri, ctx)
+
+        monkeypatch.setattr(AgentMemoryExtractor, "extract_candidates", extract)
+        monkeypatch.setattr(AgentMemoryExtractor, "_evidence", evidence)
+        monkeypatch.setattr(fs, "read_node", read)
+        self.options = {"embedder": SimpleNamespace(embed_texts=embed),
+                        "vector_index": SimpleNamespace(search_by_vector=search)}
+
+
+@pytest.mark.parametrize("site", ["evidence", "embedding", "search", "node_read", "node_validation", "entry", "after_tasks"])
+def test_circuit_stage_two_failure_commits_reextraction_and_resumes_only_pending(site, monkeypatch):
+    fs, outbox, store, event = combined_recovery_job()
+    fault = StageTwoFault(monkeypatch, fs, site)
+    llm = CombinedRecoveryLLM()
+    with pytest.raises(RuntimeError, match="Agent memory incomplete:"):
+        process_trace_memory(event, trace_store=store, outbox=outbox, fs=fs, llm=llm, **fault.options)
+    saved = pending_recovery(outbox, event)
+    assert saved.payload["extraction_pending"] is True
+    assert not saved.payload.get("reextract_indices")
+    assert saved.payload["completed_extraction_tasks"] == (["tool:read_file", "experience"] if site == "after_tasks" else ["tool:read_file"])
+    assert saved.payload["committed_indices"] == ([0, 1] if site == "after_tasks" else [0])
+    assert saved.payload["extraction_failures"][-1]["task"] == "extraction"
+    assert [r["memory_type"] for r in saved.payload["value_reviews"]] == (["tool", "tool", "experience"] if site == "after_tasks" else ["tool", "tool"])
+    snapshots = deepcopy(fs.nodes)
+    assert next(n for n in snapshots.values() if n.category == "tool").metadata["version"] == 1
+    fault.blocked = False
+    process_trace_memory(saved, trace_store=store, outbox=outbox, fs=fs, llm=llm, **fault.options)
+    assert llm.requests == {"tool": 1, "experience": 1}
+    assert saved.payload["extraction_pending"] is False
+    assert saved.payload["extraction_failures"] == []
+    assert saved.payload["committed_count"] == 2
+    assert all(fs.read_node(uri, CTX) == node for uri, node in snapshots.items())
+
+
+def fail_preparation(monkeypatch, store, site, error=None):
+    """Return controls for real trace paging or extractor construction failures."""
+    control = {"blocked": True, "ordinals": []}
+    error = error or RuntimeError("shared preparation unavailable")
+    original_page = store.read_skill_trace_event_page
+    original_init = AgentMemoryExtractor.__init__
+
+    def page(**kwargs):
+        ordinal = kwargs["after_ordinal"]
+        control["ordinals"].append(ordinal)
+        if control["blocked"] and site == "first":
+            raise error
+        result = original_page(**kwargs)
+        if control["blocked"] and site in ("later", "stalled"):
+            if ordinal:
+                raise error
+            result = {**result, "events": result["events"][:1], "done": False,
+                      "next_ordinal": 1 if site == "later" else 0}
+        return result
+
+    def initialize(extractor, *args, **kwargs):
+        if control["blocked"] and site == "constructor":
+            raise error
+        return original_init(extractor, *args, **kwargs)
+
+    monkeypatch.setattr(store, "read_skill_trace_event_page", page)
+    monkeypatch.setattr(AgentMemoryExtractor, "__init__", initialize)
+    return control
+
+
+@pytest.mark.parametrize("site", ["first", "later", "stalled", "constructor"])
+@pytest.mark.parametrize("reextract", [False, True])
+def test_circuit_shared_preparation_failure_commits_healthy_and_preserves_cursor(site, reextract, monkeypatch):
+    fs, outbox, store, event = recovery_job()
+    event.payload.update(extraction_pending=True, cursor=73)
+    if reextract:
+        event.payload["reextract_indices"] = [0]
+    before_candidates = deepcopy(event.payload["candidates"])
+    before_tasks = event.payload["completed_extraction_tasks"][:]
+    outbox.save_payload(event)
+    control = fail_preparation(monkeypatch, store, site)
+    llm = CombinedRecoveryLLM()
+    with pytest.raises(RuntimeError, match="Agent memory incomplete:"):
+        run(fs, outbox, llm, store, event)
+    saved = pending_recovery(outbox, event)
+    assert saved.payload["candidates"] == before_candidates
+    assert saved.payload["completed_extraction_tasks"] == before_tasks
+    assert saved.payload["cursor"] == 73
+    assert saved.payload["extraction_pending"] is True
+    assert len(saved.payload["extraction_failures"]) == 1
+    assert [f["index"] for f in saved.payload.get("reextract_failures", [])] == ([0] if reextract else [])
+    assert saved.payload["committed_indices"] == ([1] if reextract else [0, 1])
+    assert llm.requests == {"tool": 0, "experience": 0}
+    assert all(name == "summarize_agent_memory" for name, _ in llm.calls)
+    snapshots = deepcopy(fs.nodes)
+    control["blocked"] = False
+    run(fs, outbox, llm, store, saved)
+    assert saved.payload["extraction_failures"] == []
+    assert not saved.payload.get("reextract_failures")
+    assert saved.payload["extraction_pending"] is False
+    assert saved.payload["committed_count"] == 2
+    assert all(fs.read_node(uri, CTX) == node for uri, node in snapshots.items())
+
+
+@pytest.mark.parametrize("legacy_flag", [False, True])
+def test_circuit_reextract_only_preparation_failure_has_no_orphan_extraction_failure(legacy_flag, monkeypatch):
+    fs, outbox, store, event = recovery_job()
+    event.payload.update({"reextract": True} if legacy_flag else {"reextract_indices": [0]})
+    outbox.save_payload(event)
+    control = fail_preparation(monkeypatch, store, "first")
+    llm = CombinedRecoveryLLM()
+    with pytest.raises(RuntimeError, match="Agent memory incomplete:"):
+        run(fs, outbox, llm, store, event)
+    saved = pending_recovery(outbox, event)
+    assert not saved.payload.get("reextract")
+    assert saved.payload["reextract_indices"] == [0]
+    assert [f["index"] for f in saved.payload["reextract_failures"]] == [0]
+    assert not saved.payload.get("extraction_failures")
+    assert not saved.payload.get("extraction_pending")
+    assert saved.payload["committed_indices"] == [1]
+    assert {n.category for n in fs.nodes.values()} == {"experience"}
+    control["blocked"] = False
+    run(fs, outbox, llm, store, saved)
+    assert not saved.payload.get("reextract_indices")
+    assert saved.payload["reextract_failures"] == []
+    assert not saved.payload.get("extraction_failures")
+    assert llm.requests == {"tool": 1, "experience": 0}
+    assert saved.payload["committed_count"] == 2
+
+
+def test_circuit_first_extraction_preparation_failure_stays_pending_and_recovers(monkeypatch):
+    fs, outbox, store, event = recovery_job()
+    for key in ("candidates", "value_reviews", "completed_extraction_tasks", "cursor"):
+        event.payload.pop(key)
+    outbox.save_payload(event)
+    control = fail_preparation(monkeypatch, store, "first")
+    llm = CombinedRecoveryLLM()
+    with pytest.raises(RuntimeError, match="Agent memory incomplete:"):
+        run(fs, outbox, llm, store, event)
+    saved = pending_recovery(outbox, event)
+    assert saved.payload["candidates"] == []
+    assert saved.payload["extraction_pending"] is True
+    assert saved.payload["extraction_failures"][0]["task"] == "extraction"
+    assert "cursor" not in saved.payload
+    assert not fs.nodes
+    assert not llm.calls
+    control["blocked"] = False
+    run(fs, outbox, llm, store, saved)
+    assert {n.category for n in fs.nodes.values()} == {"tool", "experience"}
+    assert saved.payload["extraction_pending"] is False
+    assert saved.payload["committed_count"] == 2
+
+
+def test_circuit_preparation_failure_still_records_new_write_conflict_and_commits_other_candidate(monkeypatch):
+    fs, outbox, store, event = recovery_job()
+    event.payload["extraction_pending"] = True
+    outbox.save_payload(event)
+    control = fail_preparation(monkeypatch, store, "first")
+    original = ContextWriter.write_candidate
+    concurrent = False
+
+    def write(writer, candidate, ctx):
+        nonlocal concurrent
+        if candidate.category == "tool" and not concurrent:
+            concurrent = True
+            other_ctx = replace(CTX, session_id="preparation-conflict")
+            other_store, turn = finalized_trace(fs.client, other_ctx)
+            page = other_store.read_skill_trace_event_page(account_id=CTX.account_id, evidence_uri=turn["uri"],
+                                                          after_ordinal=0, limit=32)
+            other = AgentMemoryExtractor(fs, ExtractionLLM()).extract_candidates(turn["uri"], page["events"], other_ctx)[0]
+            original(writer, other, other_ctx)
+        return original(writer, candidate, ctx)
+
+    monkeypatch.setattr(ContextWriter, "write_candidate", write)
+    llm = CombinedRecoveryLLM()
+    with pytest.raises(RuntimeError, match="Agent memory incomplete:"):
+        run(fs, outbox, llm, store, event)
+    saved = pending_recovery(outbox, event)
+    assert concurrent
+    assert saved.payload["reextract_indices"] == [0]
+    assert saved.payload["committed_indices"] == [1]
+    assert len(saved.payload["write_failures"]) == 1
+    experience = deepcopy(next(n for n in fs.nodes.values() if n.category == "experience"))
+    control["blocked"] = False
+    run(fs, outbox, llm, store, saved)
+    assert saved.payload["committed_count"] == 2
+    assert fs.read_node(experience.uri, CTX) == experience
+    tool = next(n for n in fs.nodes.values() if n.category == "tool")
+    assert tool.metadata["version"] == 2
+    assert len(tool.metadata["provenance_ids"]) == 2
+
+
+def test_circuit_last_worker_attempt_commits_reextraction_before_failed_retrieval_enters_dlq(monkeypatch):
+    from index.outbox_worker import OutboxWorker, WorkerConfig
+    from providers.vector_index.in_memory_index import InMemoryVectorIndex
+    from tests.unit.server.test_agent_memory import SameEmbedding
+
+    fs, outbox, store, event = combined_recovery_job()
+    class LLM(CombinedRecoveryLLM):
+        blocked = True
+
+        def complete_with_tools(self, prompt, tools, tool_choice):
+            if self.blocked and tools[0]["name"] == "maintain_agent_memory":
+                raise RuntimeError("first retry unavailable")
+            return super().complete_with_tools(prompt, tools, tool_choice)
+
+    llm = LLM()
+    fault = StageTwoFault(monkeypatch, fs, "search")
+    fault.blocked = False
+    worker = OutboxWorker(InMemoryVectorIndex(), SameEmbedding(), fs=fs,
+                          config=WorkerConfig(max_retry=2, base_delay_ms=0, max_delay_ms=0),
+                          agent_memory_handler=lambda job: process_trace_memory(
+                              job, trace_store=store, outbox=outbox, fs=fs, llm=llm, **fault.options))
+    first = worker.run_once(outbox, [CTX.account_id])
+    assert first["failed"] == 1
+    assert pending_recovery(outbox, event).retry_count == 1
+    saved = pending_recovery(outbox, event)
+    assert saved.payload["extraction_pending"] is True
+    assert saved.payload["reextract_indices"] == [0]
+    llm.blocked = False
+    fault.blocked = True
+    second = worker.run_once(outbox, [CTX.account_id])
+    tool = next((n for n in fs.nodes.values() if n.category == "tool"), None)
+    assert tool is not None, "last permitted execution must commit the re-extracted tool"
+    assert tool.metadata["version"] == 1
+    assert second["failed"] == 1
+    assert outbox.get_event_status(event.uri, event.event_id) != "DONE"
+    final = pending_recovery(outbox, event)
+    assert final.retry_count == 2
+    assert final.payload["committed_indices"] == [0]
+    assert final.payload["extraction_pending"] is True
+    assert not final.payload.get("reextract_indices")
+    third = worker.run_once(outbox, [CTX.account_id])
+    print("last-attempt preparation failure:", second, third, "tool version=", tool.metadata["version"])
+    assert second["moved_to_dlq"] + third["moved_to_dlq"] == 1
+    assert outbox.get_event_status(event.uri, event.event_id) == "FAILED"
+    assert fs.read_node(tool.uri, CTX) == tool
+
+
+def legacy_circuit_job(*, old_flag=False):
+    fs, outbox, store, event = recovery_job()
+    event.payload.update(
+        candidates=[{"structured_fields": {"items": [{"key": "legacy"}]}}],
+        committed_count=4, committed_indices=[0, 3], reextract=old_flag, reextract_indices=[0, 7],
+        completed_extraction_tasks=["tool:read_file", "experience"], extraction_pending=False,
+        extraction_failures=[{"task": "experience", "error": "obsolete extraction failure"}],
+        reextract_failures=[{"index": 7, "error": "obsolete reextract failure"}],
+        write_failures=[{"index": 3, "error": "obsolete write failure"}], cursor=93,
+    )
+    if old_flag:
+        event.payload.pop("reextract_indices")
+    outbox.save_payload(event)
+    return fs, outbox, store, event
+
+
+@pytest.mark.parametrize("old_flag, result", [(True, "both"), (False, "short"), (False, "empty")])
+def test_circuit_legacy_migration_resets_all_array_dependent_state_and_reextracts(old_flag, result):
+    fs, outbox, store, event = legacy_circuit_job(old_flag=old_flag)
+    before = pending_recovery(outbox, event)
+    identity = before.event_id, before.uri, before.payload["context"], before.payload["trace_uri"]
+    history = deepcopy(event.payload["value_reviews"])
+
+    class LLM(CombinedRecoveryLLM):
+        def complete_with_tools(self, prompt, tools, tool_choice):
+            calls = super().complete_with_tools(prompt, tools, tool_choice)
+            if tools[0]["name"] == "maintain_agent_memory" and (result == "empty" or (result == "short" and prompt.startswith("Extract only experience;"))):
+                calls[0]["input"]["changes"] = []
+            return calls
+
+    llm = LLM()
+    run(fs, outbox, llm, store, event)
+    saved = pending_recovery(outbox, event)
+    assert (saved.event_id, saved.uri, saved.payload["context"], saved.payload["trace_uri"]) == identity
+    assert saved.payload["value_reviews"][:len(history)] == history
+    assert llm.requests == {"tool": 1, "experience": 1}
+    assert saved.payload["completed_extraction_tasks"] == ["tool:read_file", "experience"]
+    assert saved.payload["committed_count"] == {"both": 2, "short": 1, "empty": 0}[result]
+    assert saved.payload["committed_indices"] == {"both": [0, 1], "short": [0], "empty": []}[result]
+    assert saved.payload["extraction_pending"] is False
+    assert not any(saved.payload.get(k) for k in ("reextract", "reextract_indices", "extraction_failures", "reextract_failures", "write_failures"))
+    assert saved.payload["cursor"] != 93
+    assert {n.category for n in fs.nodes.values()} == {"both": {"tool", "experience"}, "short": {"tool"}, "empty": set()}[result]
+
+
+@pytest.mark.parametrize("kind", ["worker", "billing"])
+def test_circuit_legacy_reset_is_durable_before_quota_precheck(kind):
+    fs, outbox, store, event = legacy_circuit_job(old_flag=True)
+    history = deepcopy(event.payload["value_reviews"])
+    error = quota_exception(kind)
+
+    def quota():
+        saved = pending_recovery(outbox, event)
+        assert saved.payload["committed_count"] == 0
+        assert saved.payload["extraction_pending"] is True
+        assert not any(k in saved.payload for k in ("candidates", "committed_indices", "reextract", "reextract_indices",
+                       "completed_extraction_tasks", "extraction_failures", "reextract_failures", "write_failures", "cursor"))
+        assert saved.payload["value_reviews"] == history
+        raise error
+
+    with pytest.raises(type(error)) as caught:
+        process_trace_memory(event, trace_store=store, outbox=outbox, fs=fs, llm=ExtractionLLM(), require_model_quota=quota)
+    assert caught.value is error
+    assert not fs.nodes
+
+
+@pytest.mark.parametrize("stage", ["legacy", "preparation", "extraction", "reextraction", "reextraction_failure", "after_write"])
+def test_circuit_checkpoint_failure_propagates_and_saved_operation_recovers_idempotently(stage, monkeypatch):
+    if stage == "legacy":
+        fs, outbox, store, event = legacy_circuit_job(old_flag=True)
+    else:
+        fs, outbox, store, event = combined_recovery_job()
+    llm = CombinedRecoveryLLM()
+    if stage == "reextraction_failure":
+        llm.error_category, llm.error = "tool", RuntimeError("reextract unavailable")
+    control = fail_preparation(monkeypatch, store, "first") if stage == "preparation" else None
+    fault = StageTwoFault(monkeypatch, fs, "evidence") if stage == "extraction" else None
+    original_save = outbox.save_payload
+    failure = OSError("checkpoint unavailable")
+    attempts, writes, quota_calls = [], [], []
+    original_write = ContextWriter.write_candidate
+
+    def write(writer, candidate, ctx):
+        writes.append(candidate.category)
+        return original_write(writer, candidate, ctx)
+
+    def quota():
+        quota_calls.append(True)
+
+    def save(job):
+        payload = job.payload
+        target = (stage == "legacy"
+                  or stage == "preparation" and payload.get("extraction_failures", [{}])[-1].get("task") == "extraction"
+                  or stage == "extraction" and payload.get("extraction_failures", [{}])[-1].get("task") == "extraction"
+                  or stage in ("reextraction", "reextraction_failure") and "reextract_failures" in payload
+                  or stage == "after_write" and payload.get("committed_indices") == [0])
+        if target:
+            attempts.append(deepcopy(payload))
+            raise failure
+        return original_save(job)
+
+    monkeypatch.setattr(ContextWriter, "write_candidate", write)
+    monkeypatch.setattr(outbox, "save_payload", save)
+    with pytest.raises(OSError) as caught:
+        process_trace_memory(event, trace_store=store, outbox=outbox, fs=fs, llm=llm,
+                             require_model_quota=quota, **(fault.options if fault else {}))
+    assert caught.value is failure
+    assert len(attempts) == 1
+    assert writes == (["tool"] if stage == "after_write" else [])
+    if stage == "legacy":
+        assert not quota_calls
+    if stage == "after_write":
+        assert len(fs.nodes) == 1
+        node = deepcopy(next(iter(fs.nodes.values())))
+        assert node.metadata["version"] == 1
+    else:
+        assert not fs.nodes
+    monkeypatch.setattr(outbox, "save_payload", original_save)
+    if control:
+        control["blocked"] = False
+    if fault:
+        fault.blocked = False
+    llm.error_category = None
+    restored = pending_recovery(outbox, event)
+    run(fs, outbox, llm, store, restored)
+    assert {n.category: n.metadata["version"] for n in fs.nodes.values()} == {"tool": 1, "experience": 1}
+    assert all(len(n.metadata["provenance_ids"]) == 1 for n in fs.nodes.values())
+    if stage == "after_write":
+        assert fs.read_node(node.uri, CTX) == node
+
+
+@pytest.mark.parametrize("kind", ["worker", "billing"])
+@pytest.mark.parametrize("stage", ["quota_entry", "trace", "constructor", "reextract", "extract", "summary"])
+def test_circuit_quota_identity_defers_worker_without_retry_and_does_not_repeat_completed_stages(stage, kind, monkeypatch):
+    from index.outbox_worker import OutboxWorker, WorkerConfig
+    from providers.vector_index.in_memory_index import InMemoryVectorIndex
+    from tests.unit.server.test_agent_memory import SameEmbedding
+
+    fs, outbox, store, event = combined_recovery_job()
+    error = quota_exception(kind)
+    control = fail_preparation(monkeypatch, store, "constructor" if stage == "constructor" else "first", error) if stage in ("trace", "constructor") else {"blocked": True}
+    fault = StageTwoFault(monkeypatch, fs, "embedding", error) if stage == "extract" else None
+    llm = CombinedRecoveryLLM(error_category="tool" if stage == "reextract" else None, error=error)
+    quota_calls, observed = 0, []
+
+    def quota():
+        nonlocal quota_calls
+        quota_calls += 1
+        if control["blocked"] and (stage == "quota_entry" or stage == "summary" and quota_calls == 3):
+            raise error
+
+    def handler(job):
+        try:
+            process_trace_memory(job, trace_store=store, outbox=outbox, fs=fs, llm=llm,
+                                 require_model_quota=quota, **(fault.options if fault else {}))
+        except Exception as exc:
+            observed.append(exc)
+            raise
+
+    worker = OutboxWorker(InMemoryVectorIndex(), SameEmbedding(), fs=fs,
+                          config=WorkerConfig(max_retry=2, base_delay_ms=0, max_delay_ms=0), agent_memory_handler=handler)
+    first = worker.run_once(outbox, [CTX.account_id])
+    assert observed == [error]
+    assert observed[0] is error
+    assert first.get("deferred") == 1
+    assert first["failed"] == first["moved_to_dlq"] == 0
+    saved = pending_recovery(outbox, event)
+    assert saved.retry_count == 0
+    assert saved.payload.get("committed_indices", []) == ([0] if stage == "summary" else [])
+    snapshots = deepcopy(fs.nodes)
+    assert bool(snapshots) == (stage == "summary")
+    if stage in ("extract", "summary"):
+        assert not saved.payload.get("reextract_indices")
+    control["blocked"] = False
+    if fault:
+        fault.blocked = False
+    llm.error_category = None
+    second = worker.run_once(outbox, [CTX.account_id])
+    assert second["failed"] == second["moved_to_dlq"] == 0
+    assert outbox.get_event_status(event.uri, event.event_id) == "DONE"
+    assert llm.requests == {"tool": 2 if stage == "reextract" else 1, "experience": 1}
+    assert all(fs.read_node(uri, CTX) == node for uri, node in snapshots.items())
+    assert {n.category: n.metadata["version"] for n in fs.nodes.values()} == {"tool": 1, "experience": 1}
