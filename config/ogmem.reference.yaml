@@ -385,6 +385,13 @@ retrieval:
   #     connection_string: "host=127.0.0.1 port=15432 dbname=ogmemory user=gaussdb password=CHANGE_ME"  # opengauss_native only
   #     table_name: lexical_index_opengauss_native  # opengauss_native only
 
+memory_evolution:
+  feedback_observation_enabled: false  # OGMEM_FEEDBACK_OBSERVATION_ENABLED
+  utility_reranking_enabled: false  # OGMEM_UTILITY_RERANKING_ENABLED
+  step_hints_enabled: false  # OGMEM_STEP_HINTS_ENABLED
+  memory_confidence_enabled: false  # OGMEM_MEMORY_CONFIDENCE_ENABLED
+  content_revision_enabled: false  # OGMEM_CONTENT_REVISION_ENABLED
+
 # ---- Cache [all] ----
 agent_memory:
   enabled: false                # OGMEM_AGENT_MEMORY_ENABLED; Tools / Experiences from finalized traces

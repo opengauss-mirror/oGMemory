@@ -836,3 +836,68 @@ SELECT account_id FROM (
     UNION SELECT account_id FROM session_archives UNION SELECT account_id FROM trace_events
     UNION SELECT account_id FROM trace_sessions UNION SELECT account_id FROM trace_session_events
 ) AS storage_accounts WHERE account_id <> '';
+
+-- Replayable recall observations, private assessments and derived utility.
+CREATE TABLE IF NOT EXISTS feedback_manifests (
+    account_id     VARCHAR(128) NOT NULL,
+    owner_space    VARCHAR(191) NOT NULL,
+    agent_id       VARCHAR(128) NOT NULL,
+    scope_id       VARCHAR(64)  NOT NULL,
+    session_id     VARCHAR(128) NOT NULL,
+    run_id         VARCHAR(191) NOT NULL,
+    retrieval_id   VARCHAR(64)  NOT NULL,
+    candidates     JSON NOT NULL,
+    items          JSON NOT NULL,
+    payload        JSON NOT NULL,
+    PRIMARY KEY (account_id, scope_id, retrieval_id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_bin;
+
+CREATE TABLE IF NOT EXISTS feedback_assessments (
+    account_id     VARCHAR(128) NOT NULL,
+    owner_space    VARCHAR(191) NOT NULL,
+    agent_id       VARCHAR(128) NOT NULL,
+    scope_id       VARCHAR(64)  NOT NULL,
+    session_id     VARCHAR(128) NOT NULL,
+    run_id         VARCHAR(191) NOT NULL,
+    assessment_id  VARCHAR(64)  NOT NULL,
+    event_key      VARCHAR(64)  NOT NULL,
+    supersedes_id  VARCHAR(64)  NOT NULL,
+    source_ref     VARCHAR(768) NOT NULL,
+    payload        JSON NOT NULL,
+    PRIMARY KEY (account_id, scope_id, assessment_id),
+    UNIQUE (account_id, scope_id, event_key),
+    INDEX idx_feedback_assessments_run (account_id, scope_id, run_id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_bin;
+
+CREATE TABLE IF NOT EXISTS feedback_revocations (
+    account_id     VARCHAR(128) NOT NULL,
+    owner_space    VARCHAR(191) NOT NULL,
+    agent_id       VARCHAR(128) NOT NULL,
+    scope_id       VARCHAR(64)  NOT NULL,
+    session_id     VARCHAR(128) NOT NULL,
+    source_hash    VARCHAR(64)  NOT NULL,
+    PRIMARY KEY (account_id, scope_id, source_hash)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_bin;
+
+CREATE TABLE IF NOT EXISTS feedback_contributions (
+    account_id     VARCHAR(128) NOT NULL,
+    owner_space    VARCHAR(191) NOT NULL,
+    agent_id       VARCHAR(128) NOT NULL,
+    scope_id       VARCHAR(64)  NOT NULL,
+    assessment_id  VARCHAR(64)  NOT NULL,
+    unit_id        VARCHAR(64)  NOT NULL,
+    payload        JSON NOT NULL,
+    PRIMARY KEY (account_id, scope_id, assessment_id, unit_id),
+    INDEX idx_feedback_contributions_agent (account_id, agent_id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_bin;
+
+CREATE TABLE IF NOT EXISTS feedback_utilities (
+    account_id     VARCHAR(128) NOT NULL,
+    owner_space    VARCHAR(191) NOT NULL,
+    agent_id       VARCHAR(128) NOT NULL,
+    scope_id       VARCHAR(64)  NOT NULL,
+    unit_id        VARCHAR(64)  NOT NULL,
+    task_signature VARCHAR(128) NOT NULL,
+    payload        JSON NOT NULL,
+    PRIMARY KEY (account_id, scope_id, unit_id, task_signature)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_bin;
