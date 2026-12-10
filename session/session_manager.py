@@ -806,6 +806,11 @@ class SessionManager:
             if (buffer.active_operation_count or buffer.extraction_active_count or buffer.commit_in_progress
                     or buffer.dispose_in_progress or buffer.cleaning):
                 raise MaintenanceError('session still has an active business operation')
+            if (self._get_context_fs is None and not self._session_state_bridge_enabled
+                    and not (buffer.messages or buffer.runtime_extensions or buffer.completed_request_ids
+                             or buffer.ingest_handoff_ids or buffer.compaction_prepare_token
+                             or buffer.compaction_prepare_archive_id or buffer.extraction_watermark)):
+                continue
             ctx = self._session_state_context(session_id, buffer.meta, fallback)
             with mutation_scope(ctx, refresh=False):
                 fs = self._get_context_fs() if callable(self._get_context_fs) else None
@@ -2262,7 +2267,7 @@ class SessionManager:
         ctx: RequestContext,
     ) -> dict:
         """Assemble context: profile + archives + active messages."""
-        buf = self.get_or_create(session_id)
+        buf = self.get_or_create(session_id, ctx)
         with self._lock:
             active_tokens = buf.pending_tokens
             active_message_count = len(buf.messages)

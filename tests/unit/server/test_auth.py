@@ -9,7 +9,7 @@ import pytest
 from core.models import Role
 from providers.unified_config import OgMemConfig
 from server.api_keys import APIKeyManager
-from server.auth import AuthService, AuthenticationError
+from server.auth import AuthenticationError, AuthService
 from server.control_plane_store import ControlPlaneStore
 
 
@@ -39,6 +39,15 @@ def test_resolve_root_key(cfg, store):
     assert identity.role == Role.ROOT
     assert identity.account_id == "acct-1"
     assert identity.user_id == "rooter"
+
+
+def test_root_control_plane_resolves_default_account_after_suspension(cfg, store):
+    keys = APIKeyManager(store)
+    auth = AuthService(cfg, keys)
+    keys.set_account_status(cfg.account_id, "suspended")
+    identity = auth.resolve_control_plane_identity({"X-API-Key": "root-key"})
+    assert identity.role == Role.ROOT
+    assert identity.account_id == cfg.account_id
 
 
 def test_resolve_admin_key_from_config(cfg, store):

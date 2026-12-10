@@ -449,7 +449,7 @@ class SharedConnectionPool:
         connect_timeout_seconds: int = 10,
         dialect: str | SQLDialect = "postgresql",
         *, deadline=None, schema_connection_string=None, enforce_db_isolation=False,
-        schema_grant_roles=(),
+        schema_grant_roles=(), schema_pool=None,
     ):
         if connect_timeout_seconds < 1:
             raise ValueError("connect_timeout_seconds must be positive")
@@ -470,6 +470,7 @@ class SharedConnectionPool:
         self._connect_timeout_seconds = connect_timeout_seconds
         self._schema_connection_string = schema_connection_string
         self._schema_grant_roles = tuple(schema_grant_roles)
+        self._schema_pool = schema_pool
         self.enforce_db_isolation = enforce_db_isolation
         self._pool_size = pool_size
         self._pool: list = []
@@ -580,8 +581,13 @@ class SharedConnectionPool:
 
     @contextmanager
     def schema_connection(self):
-        """Borrow the deployment owner's connection for schema initialization."""
+        """Borrow the schema initializer's connection."""
         from core.errors import before_persistent_write
+
+        if self._schema_pool is not None:
+            with self._schema_pool.schema_connection() as conn:
+                yield conn
+            return
         if self._schema_connection_string:
             grant_runtime_access = self._driver.name == "psycopg2"
             roles = self._schema_grant_roles

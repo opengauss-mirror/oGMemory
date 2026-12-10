@@ -223,7 +223,7 @@ def test_sql_lexical_parse_search_path_expands_dollar_user_and_borrow_skips_scop
     from core.tenant_scope import DBTenantScope, tenant_scope
     from providers.lexical_index.sql_index import SQLNativeProjectionStore
 
-    parse = SQLNativeProjectionStore._parse_search_path
+    from fs.sql_adapter.resource_identity import _parse_search_path as parse
     assert parse('"$user",public', "ogmem_owner") == ["ogmem_owner", "public"]
     assert parse('"$user", public', "ogmem_app") == ["ogmem_app", "public"]
     assert parse('Lex_NS, "MixedCase"', "ogmem_app") == ["lex_ns", "MixedCase"]
@@ -249,10 +249,10 @@ def test_connection_target_respects_current_schema_and_usage_privileges():
 
     store = SQLNativeProjectionStore.__new__(SQLNativeProjectionStore)
 
-    def _conn(first_row, nsp_rows=()):
+    def _conn(first_row, nsp_rows=(), *, address="127.0.0.1"):
         conn = MagicMock()
         cur = conn.cursor.return_value.__enter__.return_value
-        cur.fetchone.return_value = first_row
+        cur.fetchone.return_value = (*first_row, address, "5432")
         cur.fetchall.return_value = nsp_rows
         return conn, cur
 
@@ -273,3 +273,9 @@ def test_connection_target_respects_current_schema_and_usage_privileges():
     assert store._connection_target(
         conn_shadow, grant_target_schema="bootstrap_lex", grant_roles=("ogmem_app",),
     ) == ("lexdb", "other_ns")
+
+    from fs.sql_adapter.resource_identity import sql_database_target
+
+    local, _ = _conn(("memory", "ogmem_app", "shared", "shared,public"), address=None)
+    local.info.host = "/run/ogmemory"
+    assert sql_database_target(local) == ("memory", "shared", "/run/ogmemory", "5432")

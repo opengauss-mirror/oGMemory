@@ -521,7 +521,8 @@ def test_codex_skill_authentication_diagnostic(monkeypatch, capsys, enabled, sou
             "truncated": False,
         })
     config = OgMemConfig(role_control_enabled=enabled, root_api_key="test-root" if enabled else None)
-    auth = AuthService(config, None)
+    from types import SimpleNamespace
+    auth = AuthService(config, SimpleNamespace(get_account=lambda _: {"status": "active"}))
     monkeypatch.setattr(service, "get_auth_service", lambda: auth)
     monkeypatch.setattr(app_module, "_service", service)
     path = Path(__file__).resolve().parents[3] / "plugins/codex/scripts/ogmemory_codex_hook.py"

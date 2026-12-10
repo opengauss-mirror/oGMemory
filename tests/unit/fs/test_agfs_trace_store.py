@@ -1266,10 +1266,11 @@ def test_new_work_is_discovered_after_account_index_initialization():
 
 
 @pytest.mark.parametrize("failed_collection", ("candidate_claims", "candidate_work"))
-def test_interrupted_enqueue_repairs_candidate_indexes_after_restart(failed_collection):
+@pytest.mark.parametrize("scope", [{}, {"account_ids": ["acct"]}, {"excluded_account_ids": ("other",)}], ids=["all", "allow", "deny"])
+def test_interrupted_enqueue_repairs_candidate_indexes_after_restart(failed_collection, scope):
     client = _MemoryAGFS()
     store = AGFSTraceEventStore(client=client, mount_prefix="/local")
-    assert store.list_pending_skill_accounts() == []
+    assert store.list_pending_skill_accounts(**scope) == []
     common = {
         "account_id": "acct",
         "owner_space": "user:alice",
@@ -1298,14 +1299,21 @@ def test_interrupted_enqueue_repairs_candidate_indexes_after_restart(failed_coll
 
     restarted = AGFSTraceEventStore(client=client, mount_prefix="/local")
 
-    assert restarted.list_pending_skill_accounts() == ["acct"]
+    work = restarted._collection_dir("acct", "candidate_work")
+    before = (restarted._read_file(restarted._work_account_path("acct")), restarted._record_paths(work))
+    assert restarted.count_skill_work_accounts(excluded_account_ids=("acct",)) == 0
+    assert restarted.count_skill_work_accounts(account_ids=["acct"]) == 1
+    after = (restarted._read_file(restarted._work_account_path("acct")), restarted._record_paths(work))
+    assert after == before
+    assert restarted.list_pending_skill_accounts(**scope) == ["acct"]
     claimed = restarted.claim_skill_candidates(
         account_id="acct", worker_id="worker", limit=1, lease_seconds=60
     )
     assert [item["uri"] for item in claimed] == [turn["uri"]]
 
 
-def test_pending_account_discovery_round_robins_actionable_accounts():
+@pytest.mark.parametrize("account_ids", [None, ["acct-a", "acct-b"]], ids=["all", "allow"])
+def test_pending_account_discovery_round_robins_actionable_accounts(account_ids):
     store = _store()
 
     for account_id in ("acct-a", "acct-b"):
@@ -1333,10 +1341,12 @@ def test_pending_account_discovery_round_robins_actionable_accounts():
             trace_uri=turn["uri"],
         )
 
-    first = store.list_pending_skill_accounts(limit=1)
-    second = store.list_pending_skill_accounts(limit=1)
+    first = store.list_pending_skill_accounts(limit=1, account_ids=account_ids)
+    second = store.list_pending_skill_accounts(limit=1, account_ids=account_ids)
 
     assert set(first + second) == {"acct-a", "acct-b"}
+    assert store.list_pending_skill_accounts(limit=1, excluded_account_ids=("acct-a",)) == ["acct-b"]
+    assert store.list_pending_skill_accounts(limit=1, account_ids=["acct-a"]) == ["acct-a"]
 
 
 def test_skill_evidence_claim_preserves_session_diversity_when_limited():

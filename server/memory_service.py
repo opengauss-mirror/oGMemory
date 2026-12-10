@@ -122,7 +122,11 @@ from service.extraction_checkpoint import (
     request_message_id,
 )
 from service.extraction_receipts import read as read_extraction_receipt
-from service.extraction_recovery_discovery import AGENT_TURN_PENDING, AGENT_TURN_TASK
+from service.extraction_recovery_discovery import (
+    AGENT_TURN_PENDING,
+    AGENT_TURN_READY_AT,
+    AGENT_TURN_TASK,
+)
 from service.extraction_retry import (
     MAX_ATTEMPTS,
     ExtractionRetryWorker,
@@ -131,7 +135,6 @@ from service.extraction_retry import (
     source_only_reason,
     source_only_recovery,
 )
-from service.extraction_recovery_discovery import AGENT_TURN_PENDING, AGENT_TURN_READY_AT, AGENT_TURN_TASK
 from service.lifecycle_checkpoint import LifecycleBatchJournal, lifecycle_kind
 from service.tool_output import ToolOutputFilterService, ToolOutputRepository
 from session.models import ArchiveEntry, SessionMessage, SessionWindowState
@@ -859,6 +862,9 @@ class MemoryService:
         defer_start=False,
     ):
         cfg = config or get_config()
+        if cfg.sql_worker_connection_string and (cfg.storage_backend == "sql" or cfg.shared_spaces_enabled):
+            from fs.sql_adapter.resource_identity import validate_sql_role_targets
+            validate_sql_role_targets(cfg)
         _check_shared_agfs_storage(cfg)
         self._cfg = cfg
         self._provider_cfg = ProviderConfig.from_ogmem_config(cfg)
@@ -874,6 +880,9 @@ class MemoryService:
         self._decision_client = None
         self._session_mgr: SessionManager | None = None
         self._sql_pool = None  # Shared pool for all SQL stores
+        self._tenant_session_managers = {}
+        self._sql_worker_pool = None
+        self._tenant_purge_service = None
 
         # Shared embedding provider for the read API and outbox worker.
         self._embedder = None
@@ -996,6 +1005,7 @@ class MemoryService:
         outcome = gate.outcome(active['id']) if active['mode'] == 'import' else None
         if outcome and outcome['phase'] in {'succeeded', 'restored'}:
             self._session_mgr = None
+            self._tenant_session_managers.clear()
             self._extraction_retry = ExtractionRetryWorker(self)
             self._extraction_discovery = None
 
@@ -1242,6 +1252,7 @@ class MemoryService:
                     dialect=self._cfg.sql_dialect,
                     deadline=deadline,
                     enforce_db_isolation=self._cfg.tenancy_enforce_db_isolation,
+                    schema_grant_roles=self._sql_runtime_roles(),
                     **schema_options,
                 )
             return self._sql_pool
@@ -1406,11 +1417,39 @@ class MemoryService:
             metadata=metadata,
         )
 
-    def _get_outbox_store(self, fs):
+    def _sql_runtime_roles(self):
+        from fs.sql_adapter.dialect import infer_sql_driver_for_dialect_or_dsn
+        from psycopg2.extensions import parse_dsn
+
+        if not self._cfg.sql_schema_connection_string or infer_sql_driver_for_dialect_or_dsn(
+            self._cfg.sql_dialect, self._cfg.sql_connection_string
+        ).name != "psycopg2":
+            return ()
+        return tuple(dict.fromkeys(
+            role for dsn in (self._cfg.sql_connection_string, self._cfg.sql_worker_connection_string)
+            if dsn and (role := parse_dsn(dsn).get("user"))
+        ))
+
+    def _get_worker_sql_pool(self):
+        if not self._cfg.sql_worker_connection_string:
+            return self._get_shared_sql_pool()
+        with self._init_lock:
+            if self._sql_worker_pool is None:
+                from fs.sql_adapter.pool import SharedConnectionPool
+                self._sql_worker_pool = SharedConnectionPool(
+                    connection_string=self._cfg.sql_worker_connection_string,
+                    pool_size=self._cfg.sql_pool_size,
+                    dialect=self._cfg.sql_dialect,
+                    enforce_db_isolation=self._cfg.tenancy_enforce_db_isolation,
+                    schema_pool=self._get_shared_sql_pool(),
+                )
+            return self._sql_worker_pool
+
+    def _get_outbox_store(self, fs, *, worker=False):
         """Create the appropriate OutboxStore implementation based on config."""
         if self._use_sql_metadata:
             return SQLOutboxStore(
-                pool=self._get_shared_sql_pool(),
+                pool=self._get_worker_sql_pool() if worker else self._get_shared_sql_pool(),
                 fs=fs,
                 per_tenant_cap=self._cfg.outbox_per_tenant_cap,
             )
@@ -1422,6 +1461,11 @@ class MemoryService:
                 invalidate_lexical_scopes=invalidate,
             )
         return None
+
+    def _get_worker_outbox_store(self, fs):
+        if self._cfg.sql_worker_connection_string:
+            return self._get_outbox_store(fs, worker=True)
+        return self._get_outbox_store(fs)
 
     def _invalidate_lexical_scopes(self, scopes) -> None:
         self._get_shared_projection_index().lexical_index.mark_scopes_dirty(scopes)
@@ -1580,13 +1624,26 @@ class MemoryService:
         )
         self._skill_sedimentation_thread.start()
 
+    def _skill_account_scope(self):
+        from core.tenant_selection import TenantSelection
+
+        selection = TenantSelection.from_environment()
+        accounts = self.get_key_manager().get_accounts() if self._cfg.role_control_enabled else ()
+        inactive = {row["account_id"] for row in accounts if row.get("status", "active") != "active"}
+        if selection.mode == "allow":
+            return {"account_ids": [account for account in selection.accounts if account not in inactive]}
+        if selection.mode == "deny":
+            inactive.update(selection.accounts)
+        return {"excluded_account_ids": tuple(sorted(inactive))} if inactive else {}
+
     def _skill_account_ids(self) -> list[str]:
         try:
             trace_store = self._get_trace_event_store()
             if trace_store is None:
                 return []
             return trace_store.list_pending_skill_accounts(
-                limit=max(1, self._cfg.skill_account_workers * 2)
+                **({"account_ids": None} | self._skill_account_scope()),
+                limit=max(1, self._cfg.skill_account_workers * 2),
             )
         except Exception:
             logger.warning("Unable to discover accounts with pending skill work", exc_info=True)
@@ -2644,14 +2701,19 @@ class MemoryService:
     def _extraction_recovery_account_ids(self):
         accounts = [self._default_account_id]
         if self._cfg.role_control_enabled:
-            accounts.extend(item["account_id"] for item in self.get_key_manager().get_accounts()
-                            if item.get("account_id"))
+            registered = self.get_key_manager().get_accounts()
+            accounts = [item["account_id"] for item in registered
+                        if item.get("account_id") and item.get("status", "active") == "active"]
+            if self._cfg.root_api_key and all(item["account_id"] != self._default_account_id for item in registered):
+                accounts.append(self._default_account_id)
         else:
             fs = self._get_context_fs()
             enumerate_accounts = getattr(type(fs), "recovery_account_ids", None)
             if enumerate_accounts is not None:
                 accounts.extend(enumerate_accounts(fs))
-        return accounts
+        from core.tenant_selection import TenantSelection
+        selection = TenantSelection.from_environment()
+        return list(dict.fromkeys(account for account in accounts if selection.includes(account)))
 
     def _outbox_poll_accounts(self, store):
         accounts = self._extraction_recovery_account_ids()
@@ -2822,8 +2884,25 @@ class MemoryService:
                 self.get_key_manager(),
                 self.get_control_plane_store(),
                 self.get_audit_service(),
+                checkpoint_sessions=self._checkpoint_account_sessions,
+                discard_sessions=self._discard_account_sessions,
             )
+            if self._admission is not None:
+                self._tenant_admin.suspend_account = self._admission.wrap(
+                    self._tenant_admin.suspend_account, write=True)
         return self._tenant_admin
+
+    _SCENE_LEXICAL_TABLE = "scene_lexical_v1"
+
+    def _scene_lexical_config(self):
+        from copy import copy
+
+        lexical_config = copy(self._cfg)
+        lexical_config.retrieval_lexical_options = {
+            **self._cfg.retrieval_lexical_options,
+            "table_name": self._SCENE_LEXICAL_TABLE,
+        }
+        return lexical_config
 
     def _read_profile(self, ctx: RequestContext) -> str:
         """Read user profile L2 content directly from storage.
@@ -3648,7 +3727,7 @@ class MemoryService:
             fs = self._get_context_fs()
             if fs is None:
                 return
-            outbox_store = self._get_outbox_store(fs)
+            outbox_store = self._get_worker_outbox_store(fs)
             if outbox_store is None:
                 return
 
@@ -3772,7 +3851,7 @@ class MemoryService:
             fs = self._get_context_fs()
             if fs is None:
                 return {"processed": 0, "succeeded": 0, "failed": 0, "skipped": 0}
-            outbox_store = self._get_outbox_store(fs)
+            outbox_store = self._get_worker_outbox_store(fs)
             if outbox_store is None:
                 return {"processed": 0, "succeeded": 0, "failed": 0, "skipped": 0}
 
@@ -3815,6 +3894,10 @@ class MemoryService:
             return self._shutdown_resources(remaining)
 
     def _drain_service_resources(self, remaining) -> bool:
+        if self._tenant_purge_service is not None:
+            if not self._tenant_purge_service.close(timeout=remaining()):
+                return False
+            self._tenant_purge_service = None
         # Scene jobs can still use the outbox and provider clients while stopping.
         if self._scene_manager is not None and not self._scene_manager.stop(timeout=remaining()):
             return False
@@ -3852,12 +3935,38 @@ class MemoryService:
             return False
         return self._agfs_fts is None or self._agfs_fts.close(remaining())
 
-    def _checkpoint_sessions_for_maintenance(self):
-        if self._session_mgr is None:
+    def _discard_account_sessions(self, account_id):
+        with self._init_lock:
+            if account_id == self._default_account_id:
+                self._session_mgr = None
+            else:
+                self._tenant_session_managers.pop(account_id, None)
+
+    def _checkpoint_account_sessions(self, account_id):
+        from fs.sql_adapter.session_mutation import SessionMutationLostError
+        from fs.sql_adapter.tenant_fence import InactiveAccountError
+
+        manager = (self._session_mgr if account_id == self._default_account_id
+                   else self._tenant_session_managers.get(account_id))
+        if manager is None:
             return
-        fallback = RequestContext(self._default_account_id, self._default_user_id,
-                                  self._default_agent_id, '', 'migration', Role.ROOT)
-        self._session_mgr.checkpoint_for_maintenance(fallback, self._session_mutation_scope)
+        keys = self.get_key_manager() if self._cfg.role_control_enabled else None
+        account = keys.get_account(account_id) if keys is not None else None
+        try:
+            if account is None or account.get("status", "active") == "active":
+                fallback = RequestContext(account_id, self._default_user_id,
+                                          self._default_agent_id, '', 'migration', Role.ROOT)
+                manager.checkpoint_for_maintenance(fallback, self._session_mutation_scope)
+                return
+        except (InactiveAccountError, SessionMutationLostError):
+            account = keys.get_account(account_id) if keys is not None else None
+            if account is None or account.get("status", "active") == "active":
+                raise
+        self._discard_account_sessions(account_id)
+
+    def _checkpoint_sessions_for_maintenance(self):
+        for account_id in (self._default_account_id, *self._tenant_session_managers):
+            self._checkpoint_account_sessions(account_id)
 
     def _close_retrieval_resources(self, remaining, *, for_migration=False):
         has_projection = self._lexical_index is not None and self._projection_index is not None
@@ -3890,6 +3999,8 @@ class MemoryService:
         with self._init_lock:
             if self._sql_pool is not None:
                 self._sql_pool.close_all()
+            if self._sql_worker_pool is not None:
+                self._sql_worker_pool.close_all()
             self._outbox_listener = None
             self._outbox_thread = None
             self._outbox_stop.clear()
@@ -3977,15 +4088,10 @@ class MemoryService:
             config = SceneConfig().merged(self._cfg.scene_options)
             repository = self._guard_storage(SQLSceneRepository(pool))
             provider = self._guard_storage(SQLSceneConfigProvider(pool, default=config))
-            from copy import copy
-
             from providers.lexical_index.factory import create_lexical_index
             from scene.candidate_index import LazySceneIndex, SceneIndexRefresh
 
-            lexical_config = copy(self._cfg)
-            lexical_config.retrieval_lexical_options = {
-                **self._cfg.retrieval_lexical_options, "table_name": "scene_lexical_v1",
-            }
+            lexical_config = self._scene_lexical_config()
             def create_scene_index():
                 return self._guard_storage(create_lexical_index(lexical_config))
 
@@ -4866,49 +4972,68 @@ class MemoryService:
 
     # -- Lifecycle handlers ---------------------------------------------------
 
+    def get_session_manager(self, ctx: RequestContext | None = None) -> SessionManager:
+        if not self._cfg.role_control_enabled:
+            return self._get_default_session_manager()
+        from core.tenant_scope import current_tenant_scope
+        scope = current_tenant_scope()
+        account_id = ctx.account_id if ctx is not None else (scope.account_id if scope else self._default_account_id)
+        if account_id == self._default_account_id:
+            return self._get_default_session_manager()
+        with self._init_lock:
+            manager = self._tenant_session_managers.get(account_id)
+            if manager is None:
+                manager = self._create_session_manager()
+                self._tenant_session_managers[account_id] = manager
+            return manager
+
     @_serialize_lazy_initialization("_session_mgr")
-    def get_session_manager(self) -> SessionManager:
-        """Lazy-init SessionManager with current service dependencies."""
+    def _get_default_session_manager(self) -> SessionManager:
         if self._session_mgr is None:
-            # Ordinary SessionState bridge injection and durable runtime state
-            # are separate concerns. Tool-result externalization needs the
-            # ContextFS-backed runtime_extensions for its Strong Identity Turn
-            # Ledger and TTL state even when the ordinary bridge is disabled.
-            # With externalization disabled, the historical bridge-off path
-            # remains a strict no-op and does not initialize ContextFS.
-            from service.api import MemoryWriteAPI as _CheckpointWriteAPI
-            checkpoint_fs = (self._write_api._fs
-                             if isinstance(self._write_api, _CheckpointWriteAPI) else None)
-            durable_runtime_state_enabled = bool(
-                getattr(self._cfg, "session_state_bridge_enabled", True)
-                or self._tool_result_externalizer is not None
-                or checkpoint_fs is not None
-            )
-            session_state_context_fs = (
-                (lambda: checkpoint_fs) if checkpoint_fs is not None else self._get_context_fs
-                if durable_runtime_state_enabled
-                else None
-            )
-            self._session_mgr = SessionManager(
-                get_llm=self.get_llm,
-                fast_archive=self._fast_extraction_enabled(),
-                get_write_api=self.get_write_api,
-                get_agfs=self._get_context_fs,
-                get_archive_store=self._get_archive_store,
-                archive_store_required=self._use_sql_metadata,
-                get_context_fs=session_state_context_fs,
-                archive_max_count=self._cfg.archive_max_count,
-                archive_merge_threshold=self._cfg.archive_merge_threshold,
-                compression_quality_enabled=self._cfg.compression_quality_enabled,
-                compression_quality_persist_metadata=self._cfg.compression_quality_persist_metadata,
-                session_state_bridge_enabled=getattr(
-                    self._cfg,
-                    "session_state_bridge_enabled",
-                    True,
-                ),
-            )
-            logger.info("SessionManager ready")
+            self._session_mgr = self._create_session_manager()
         return self._session_mgr
+
+    def _create_session_manager(self) -> SessionManager:
+        """Lazy-init SessionManager with current service dependencies."""
+        # Ordinary SessionState bridge injection and durable runtime state
+        # are separate concerns. Tool-result externalization needs the
+        # ContextFS-backed runtime_extensions for its Strong Identity Turn
+        # Ledger and TTL state even when the ordinary bridge is disabled.
+        # With externalization disabled, the historical bridge-off path
+        # remains a strict no-op and does not initialize ContextFS.
+        from service.api import MemoryWriteAPI as _CheckpointWriteAPI
+        checkpoint_fs = (self._write_api._fs
+                         if isinstance(self._write_api, _CheckpointWriteAPI) else None)
+        durable_runtime_state_enabled = bool(
+            getattr(self._cfg, "session_state_bridge_enabled", True)
+            or self._tool_result_externalizer is not None
+            or checkpoint_fs is not None
+        )
+        session_state_context_fs = (
+            (lambda: checkpoint_fs) if checkpoint_fs is not None else self._get_context_fs
+            if durable_runtime_state_enabled
+            else None
+        )
+        manager = SessionManager(
+            get_llm=self.get_llm,
+            fast_archive=self._fast_extraction_enabled(),
+            get_write_api=self.get_write_api,
+            get_agfs=self._get_context_fs,
+            get_archive_store=self._get_archive_store,
+            archive_store_required=self._use_sql_metadata,
+            get_context_fs=session_state_context_fs,
+            archive_max_count=self._cfg.archive_max_count,
+            archive_merge_threshold=self._cfg.archive_merge_threshold,
+            compression_quality_enabled=self._cfg.compression_quality_enabled,
+            compression_quality_persist_metadata=self._cfg.compression_quality_persist_metadata,
+            session_state_bridge_enabled=getattr(
+                self._cfg,
+                "session_state_bridge_enabled",
+                True,
+            ),
+        )
+        logger.info("SessionManager ready")
+        return manager
 
     @_serialize_lazy_initialization("_archive_store")
     def _get_archive_store(self):
@@ -4960,7 +5085,7 @@ class MemoryService:
             logger.warning("_get_agfs_fs failed: %s", exc)
             return None
 
-    def _require_global_session_admin(self, params: dict | None) -> None:
+    def _require_global_session_admin(self, params: dict | None) -> RequestContext | None:
         ctx = (params or {}).get("_ctx")
         auth = self.get_auth_service()
         if not isinstance(ctx, RequestContext):
@@ -4968,6 +5093,7 @@ class MemoryService:
                 raise PermissionError("authenticated context required")
             return
         auth.require_role(ctx, Role.ROOT, Role.ADMIN)
+        return ctx
 
     @_attribute_request_usage
     def prefetch(self, params: dict) -> dict:
@@ -5034,19 +5160,19 @@ class MemoryService:
 
     def session_working_set(self, params: dict | None = None) -> dict:
         params = params or {}
-        self._require_global_session_admin(params)
+        ctx = self._require_global_session_admin(params)
         return {
             "ok": True,
-            "sessions": self.get_session_manager().list_session_working_set(),
+            "sessions": self.get_session_manager(ctx).list_session_working_set(),
         }
 
     def evict_idle_sessions(self, params: dict) -> dict:
-        self._require_global_session_admin(params)
+        ctx = self._require_global_session_admin(params)
         max_idle_seconds = _positive_int(params.get("maxIdleSeconds"), 0)
-        evicted = self.get_session_manager().evict_idle_sessions(
+        evicted = self.get_session_manager(ctx).evict_idle_sessions(
             max_idle_seconds=max_idle_seconds,
             now_iso=params.get("nowIso"),
-            ctx=params.get("_ctx"),
+            ctx=ctx,
         )
         return {"ok": True, "evicted": evicted}
 
@@ -6331,6 +6457,11 @@ class MemoryService:
 
     @contextmanager
     def _session_mutation_scope(self, ctx, *, refresh=True):
+        with request_usage_scope(ctx), self._session_mutation_lock(ctx, refresh=refresh) as guard:
+            yield guard
+
+    @contextmanager
+    def _session_mutation_lock(self, ctx, *, refresh):
         import time
 
         from fs.sql_adapter.session_mutation import active_session_guard
@@ -9843,7 +9974,7 @@ class MemoryService:
                 )
                 trace_store = self._get_trace_event_store()
                 worker_status["scheduler_backlog"] = (
-                    trace_store.count_skill_work_accounts() if trace_store else None
+                    trace_store.count_skill_work_accounts(**self._skill_account_scope()) if trace_store else None
                 )
                 info["skill_sedimentation"] = worker_status
                 if not worker_status["thread_alive"]:

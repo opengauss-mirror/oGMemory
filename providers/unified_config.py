@@ -208,14 +208,14 @@ def _resolve_expand_hierarchy(yaml_val: Any) -> bool:
     raise ValueError(f"{source} must be a boolean (true/false, yes/no, 1/0)")
 
 
-def _resolve_optional_bool(yaml_val: Any, env_name: str) -> bool | None:
+def _resolve_optional_bool(yaml_val: Any, env_name: str, *, allow_empty=True) -> bool | None:
     value = yaml_val if yaml_val is not None else os.environ.get(env_name)
     if value is None:
         return None
     if isinstance(value, bool):
         return value
     lowered = str(value).strip().lower()
-    if not lowered:
+    if not lowered and allow_empty:
         return None
     if lowered in ("1", "true", "yes"):
         return True
@@ -732,7 +732,9 @@ class OgMemConfig:
     sql_dialect: str | None = None  # Shared vector databases are identified at startup when omitted.
     sql_connection_string: str | None = None
     sql_schema_connection_string: str | None = field(default=None, repr=False)
-    tenancy_enforce_db_isolation: bool = False
+    sql_worker_connection_string: str | None = field(default=None, repr=False)
+    deployment_mode: str = "development"
+    tenancy_enforce_db_isolation: bool | None = None
     sql_pool_size: int = 5
     trace_max_turn_events: int = 128
     agent_memory_enabled: bool = False
@@ -953,6 +955,32 @@ class OgMemConfig:
         if self.extraction_engine not in {"llm", "deterministic"}:
             raise ValueError("memory.extraction.engine must be llm or deterministic")
         self.deterministic_config()
+        if self.deployment_mode not in {"development", "production"}:
+            raise ValueError("deployment.mode must be development or production")
+        production = self.deployment_mode == "production"
+        if self.tenancy_enforce_db_isolation is None:
+            self.tenancy_enforce_db_isolation = production
+        if type(self.tenancy_enforce_db_isolation) is not bool:
+            raise ValueError("tenancy.enforce_db_isolation must be a boolean")
+        if production and not self.role_control_enabled:
+            raise ValueError("production deployment requires auth.role_control_enabled")
+        if self.tenancy_enforce_db_isolation and (production or self.sql_worker_connection_string):
+            if not self.role_control_enabled:
+                raise ValueError("database tenant isolation requires auth.role_control_enabled")
+            connections = (
+                self.sql_connection_string, self.sql_schema_connection_string, self.sql_worker_connection_string,
+            )
+            if not all(connections):
+                raise ValueError("database tenant isolation requires storage connection_string, "
+                                 "schema_connection_string and worker_connection_string")
+            from psycopg2.extensions import parse_dsn
+            parameters = [parse_dsn(dsn) for dsn in connections]
+            roles = [params.get("user") for params in parameters]
+            if len({params["dbname"] for params in parameters if "dbname" in params}) > 1:
+                raise ValueError("database tenant isolation requires all SQL roles to target the same database")
+            if not all(roles) or len(set(roles)) != 3 or roles[2] != "ogmem_worker":
+                raise ValueError("database tenant isolation requires three distinct explicit SQL users; "
+                                 "the worker user must be ogmem_worker")
         if type(self.agent_turn_workers) is not int or self.agent_turn_workers < 1:
             raise ValueError("memory.extraction.agent_turn_workers must be a positive integer")
         if type(self.agent_turn_scheduler_owner) is not bool:
@@ -2303,10 +2331,14 @@ class OgMemConfig:
             sql_schema_connection_string=_resolve(
                 storage.get("schema_connection_string"), "STORAGE_SCHEMA_CONNECTION_STRING", None,
             ),
-            tenancy_enforce_db_isolation=_resolve_bool(
-                (raw.get("tenancy") or {}).get("enforce_db_isolation"),
-                "OGMEM_ENFORCE_DB_ISOLATION",
-                False,
+            sql_worker_connection_string=_resolve(
+                storage.get("worker_connection_string"), "STORAGE_WORKER_CONNECTION_STRING", None,
+            ),
+            deployment_mode=_resolve(
+                (raw.get("deployment") or {}).get("mode"), "OGMEM_DEPLOYMENT_MODE", "development",
+            ),
+            tenancy_enforce_db_isolation=_resolve_optional_bool(
+                (raw.get("tenancy") or {}).get("enforce_db_isolation"), "OGMEM_ENFORCE_DB_ISOLATION", allow_empty=False,
             ),
             sql_pool_size=_resolve_with_alias(
                 storage.get("pool_size"), "STORAGE_DB_POOL_SIZE", "SQL_POOL_SIZE",

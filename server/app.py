@@ -263,7 +263,12 @@ def _build_authenticated_context(
     role_control_active = auth.role_control_active()
     if require_role_control and not role_control_active:
         raise ControlPlaneDisabledError("Billing requires account role control")
-    identity = auth.resolve_identity(dict(request.headers)) if role_control_active else None
+    identity = None
+    if role_control_active:
+        resolver = auth.resolve_identity
+        if request.path.startswith("/api/v1/admin/"):
+            resolver = auth.resolve_control_plane_identity
+        identity = resolver(dict(request.headers))
     if not include_agent_visibility:
         return svc.build_context(params, identity=identity, include_agent_visibility=False)
     return svc.build_context(params, identity=identity)
@@ -1569,7 +1574,7 @@ def handle_get_session(session_id):
     params["sessionId"] = session_id
     svc = _get_service()
     ctx = _build_authenticated_context(params)
-    mgr = svc.get_session_manager()
+    mgr = svc.get_session_manager(ctx)
     result = mgr.get_session(session_id, ctx)
     return jsonify(result)
 
@@ -1704,7 +1709,7 @@ def handle_get_session_context(session_id):
     try:
         ctx = _build_authenticated_context(params)
         svc._billing_check_quota(ctx, MeterKey.OP_MEMORY_READ)
-        mgr = svc.get_session_manager()
+        mgr = svc.get_session_manager(ctx)
         result = mgr.get_context(session_id, token_budget, ctx)
         svc._billing_record(
             meter_key=MeterKey.OP_MEMORY_READ,
@@ -1777,8 +1782,23 @@ def handle_admin_account(account_id):
     try:
         if not svc.get_auth_service().role_control_active():
             raise ControlPlaneDisabledError("Admin API is unavailable when role control is disabled")
-        ctx = _build_authenticated_context({})
+        ctx = _build_authenticated_context({}, include_agent_visibility=False)
         return jsonify(svc.get_tenant_admin_service().get_account(ctx, account_id))
+    except Exception as exc:
+        return _error_response(exc)
+
+
+@app.post("/api/v1/admin/accounts/<account_id>/suspend")
+def handle_suspend_account(account_id):
+    svc = _get_service()
+    try:
+        if not svc.get_auth_service().role_control_active():
+            raise ControlPlaneDisabledError("Admin API is unavailable when role control is disabled")
+        ctx = _build_authenticated_context({}, include_agent_visibility=False)
+        result = svc.get_tenant_admin_service().suspend_account(ctx, account_id)
+        if svc._code_retrieval_service is not None:
+            svc._code_retrieval_service.invalidate(account_id)
+        return jsonify(result)
     except Exception as exc:
         return _error_response(exc)
 
