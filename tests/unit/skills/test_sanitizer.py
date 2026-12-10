@@ -1216,3 +1216,18 @@ def test_publication_allows_nodes_current_executable_path_value():
 def test_node_runtime_value_does_not_authorize_an_agent_tool(instruction):
     with pytest.raises(UnsafeTraceError, match="unobserved tool"):
         validate_skill_markdown(instruction, {"bash"})
+
+
+@pytest.mark.parametrize("name", ["adapter_test_path", "process.execPath"])
+@pytest.mark.parametrize("verb", ["Call", "Invoke"])
+@pytest.mark.parametrize("quoted", [False, True])
+def test_call_and_invoke_do_not_exempt_input_or_runtime_names(name, verb, quoted):
+    inputs = (
+        "## Inputs\n- `adapter_test_path` (`relative path`; required).\n\n"
+        if name == "adapter_test_path" else ""
+    )
+    reference = f"`{name}`" if quoted else name
+    content = inputs + f"## Procedure\n1. {verb} {reference}.\n"
+    with pytest.raises(UnsafeTraceError, match="unobserved tool"):
+        validate_skill_markdown(content, {"bash"})
+    assert validate_skill_markdown(content, {name}) == content

@@ -1450,8 +1450,9 @@ def _referenced_tools(content: str) -> set[str]:
             if re.fullmatch(_IDENTIFIER, token.strip())
         )
     # Rendered input contracts name task parameters, including scripts to run.
-    # Bare "run/use <parameter>" is ambiguous; explicit tool wording, runtime
-    # names, execution gates and call syntax still require observed tools.
+    # Bare "run/execute/use <parameter>" is ambiguous; explicit tool wording,
+    # call/invoke, runtime names, execution gates and call syntax still require
+    # observed tools.
     input_names: set[str] = set()
     in_inputs = False
     for line in prose.splitlines():
@@ -1473,6 +1474,7 @@ def _referenced_tools(content: str) -> set[str]:
                 match.group(1)
                 for match in pattern.finditer(prose)
                 if match.group(1).casefold() not in input_names | runtime_values
+                or re.match(r"(?:call|invoke)\b", match.group(0), re.I)
                 or re.match(r"[`'\"]?\s+tool\b", prose[match.end() :], re.I)
             }
         references.update(found)
