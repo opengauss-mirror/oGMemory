@@ -154,10 +154,30 @@ class SQLBackup:
                     rule.replay_check(cur, self._table(name), self._table(rule.dependency))
         return layout, ordered
 
+    def _checked_resources(self, *, include_sequences, check_replay_rows=False):
+        layout, order = self._checked_layout(check_replay_rows=check_replay_rows)
+        sequences = []
+        with self.conn.cursor() as cur:
+            for table, column, sequence in self._owned_sequences(layout, include_sequences=include_sequences):
+                try:
+                    if self._dialect.name == "postgresql":
+                        cur.execute(
+                            "SELECT has_sequence_privilege(%s,'SELECT') AND has_sequence_privilege(%s,'UPDATE')",
+                            (sequence, sequence),
+                        )
+                        if not cur.fetchone()[0]:
+                            raise PackageError(f"SQL recovery requires SELECT and UPDATE on sequence {sequence}")
+                    value, called = self._sequence_state(cur, sequence)
+                except (errors.UndefinedTable, errors.InsufficientPrivilege) as exc:
+                    raise PackageError(f"SQL recovery cannot read sequence {sequence}") from exc
+                sequences.append({"table": table, "column": column, "sequence": sequence,
+                                  "value": value, "called": called})
+        return self._identity(include_sequences=include_sequences), layout, order, sequences
+
     def check_compatibility(self):
         try:
             self._client_encoding()
-            self._checked_layout(check_replay_rows=True)
+            self._checked_resources(include_sequences=True, check_replay_rows=True)
         finally:
             self.conn.rollback()
 
@@ -268,11 +288,11 @@ class SQLBackup:
         destination = Path(destination)
         destination.mkdir(mode=0o700)
         files = {}
-        sequences = []
         try:
             encoding = self._client_encoding()
-            resource = self._identity(include_sequences=True)
-            layout, ordered = self._checked_layout(check_replay_rows=True)
+            resource, layout, ordered, sequences = self._checked_resources(
+                include_sequences=True, check_replay_rows=True,
+            )
             columns = _columns_by_table(layout)
             for number, name in enumerate(ordered):
                 filename = f"table-{number}.csv"
@@ -281,11 +301,6 @@ class SQLBackup:
                     stream.flush()
                     os.fsync(stream.fileno())
                 files[name] = {"file": filename, "sha256": file_digest(destination / filename)}
-            with self.conn.cursor() as cur:
-                for name, column, sequence in self._owned_sequences(layout, include_sequences=True):
-                    value, called = self._sequence_state(cur, sequence)
-                    sequences.append({"table": name, "column": column, "sequence": sequence,
-                                      "value": value, "called": called})
             self.conn.rollback()  # Capture is read-only; do not retain a transaction.
         except BaseException:
             self.conn.rollback()
@@ -311,8 +326,8 @@ class SQLBackup:
             raise PackageError("unsupported SQL backup COPY format")
         if self._client_encoding() != manifest.get("client_encoding"):
             raise PackageError("SQL client encoding differs from backup")
-        layout, order = self._checked_layout()
-        if self._identity(include_sequences=include_sequences) != manifest["resource"] or manifest["schema"] != self.schema or layout != manifest["layout"]:
+        resource, layout, order, sequences = self._checked_resources(include_sequences=include_sequences)
+        if resource != manifest["resource"] or manifest["schema"] != self.schema or layout != manifest["layout"]:
             raise PackageError("SQL recovery target or table layout differs from backup")
         if order != manifest["order"] or set(manifest["files"]) != set(self.tables):
             raise PackageError("SQL recovery table scope differs from backup")
@@ -320,7 +335,7 @@ class SQLBackup:
             entry = manifest["files"][name]
             if entry["file"] != f"table-{number}.csv" or file_digest(Path(destination) / entry["file"]) != entry["sha256"]:
                 raise PackageError("SQL backup checksum mismatch")
-        expected = set(self._owned_sequences(manifest["layout"], include_sequences=include_sequences))
+        expected = {(entry["table"], entry["column"], entry["sequence"]) for entry in sequences}
         found = set()
         for entry in manifest["sequences"]:
             key = (entry["table"], entry["column"], entry["sequence"])

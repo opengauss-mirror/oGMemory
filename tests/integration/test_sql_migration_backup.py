@@ -520,3 +520,52 @@ def test_sql_backup_rejects_trace_rows_that_the_enabled_parent_trigger_cannot_re
             conn.rollback()
             cur.execute(sql.SQL('DROP SCHEMA IF EXISTS {} CASCADE').format(sql.Identifier(schema)))
             conn.commit()
+
+
+def test_lexical_sequence_recovery_requires_read_and_restore_privileges(tmp_path):
+    from contextlib import closing
+
+    import psycopg2
+    from psycopg2 import sql
+
+    dsn = os.environ.get("MIGRATION_TEST_ADMIN_DSN")
+    if not dsn:
+        pytest.skip("MIGRATION_TEST_ADMIN_DSN is required")
+    schema = 'seq_scope_' + uuid.uuid4().hex
+    role = schema + '_reader'
+    with closing(psycopg2.connect(dsn)) as conn, conn.cursor() as cur:
+        cur.execute("SELECT version()")
+        if 'opengauss' in cur.fetchone()[0].lower():
+            pytest.skip('PostgreSQL sequence ACLs')
+        try:
+            cur.execute(sql.SQL('CREATE ROLE {}').format(sql.Identifier(role)))
+            cur.execute(sql.SQL('CREATE SCHEMA {}').format(sql.Identifier(schema)))
+            cur.execute(sql.SQL('SET search_path TO {}').format(sql.Identifier(schema)))
+            cur.execute('CREATE TABLE documents (id int PRIMARY KEY)')
+            cur.execute('CREATE SEQUENCE lexical_generation')
+            cur.execute(sql.SQL('GRANT USAGE ON SCHEMA {} TO {}').format(sql.Identifier(schema), sql.Identifier(role)))
+            cur.execute(sql.SQL('GRANT SELECT, INSERT, DELETE ON documents TO {}').format(sql.Identifier(role)))
+            cur.execute(sql.SQL('GRANT USAGE ON SEQUENCE lexical_generation TO {}').format(sql.Identifier(role)))
+            conn.commit()
+            backup = SQLBackup(conn, schema, ['documents'], sequences=('lexical_generation',))
+            for grant_select in (False, True):
+                if grant_select:
+                    cur.execute(sql.SQL('GRANT SELECT ON SEQUENCE lexical_generation TO {}').format(sql.Identifier(role)))
+                cur.execute(sql.SQL('SET ROLE {}').format(sql.Identifier(role)))
+                conn.commit()
+                with pytest.raises(PackageError, match='requires SELECT and UPDATE on sequence.*lexical_generation'):
+                    backup.check_compatibility()
+                cur.execute('RESET ROLE')
+                conn.commit()
+            backup.check_compatibility()
+            backup.capture(tmp_path / 'complete')
+            cur.execute('DROP SEQUENCE lexical_generation')
+            conn.commit()
+            with pytest.raises(PackageError, match='cannot read sequence.*lexical_generation'):
+                backup.check_compatibility()
+        finally:
+            conn.rollback()
+            cur.execute('RESET ROLE')
+            cur.execute(sql.SQL('DROP SCHEMA IF EXISTS {} CASCADE').format(sql.Identifier(schema)))
+            cur.execute(sql.SQL('DROP ROLE IF EXISTS {}').format(sql.Identifier(role)))
+            conn.commit()
