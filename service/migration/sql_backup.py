@@ -10,7 +10,7 @@ import os
 import tempfile
 from collections.abc import Callable
 from contextlib import nullcontext
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from functools import cached_property
 from itertools import groupby
 from pathlib import Path
@@ -75,6 +75,27 @@ def _replayed_triggers(layout):
 
 def _columns_by_table(layout):
     return {table["table"]: table["columns"] for table in layout}
+
+
+@dataclass(frozen=True)
+class _SequenceState:
+    table: str | None
+    column: str | None
+    sequence: str
+    value: int
+    called: bool
+
+    @property
+    def identity(self):
+        return self.table, self.column, self.sequence
+
+
+@dataclass(frozen=True)
+class _CheckedSQLResources:
+    identity: dict
+    layout: list[dict]
+    order: list[str]
+    sequences: list[_SequenceState]
 
 
 class SQLBackup:
@@ -170,9 +191,11 @@ class SQLBackup:
                     value, called = self._sequence_state(cur, sequence)
                 except (errors.UndefinedTable, errors.InsufficientPrivilege) as exc:
                     raise PackageError(f"SQL recovery cannot read sequence {sequence}") from exc
-                sequences.append({"table": table, "column": column, "sequence": sequence,
-                                  "value": value, "called": called})
-        return self._identity(include_sequences=include_sequences), layout, order, sequences
+                sequences.append(_SequenceState(table, column, sequence, value, called))
+        return _CheckedSQLResources(
+            identity=self._identity(include_sequences=include_sequences), layout=layout,
+            order=order, sequences=sequences,
+        )
 
     def check_compatibility(self):
         try:
@@ -290,11 +313,9 @@ class SQLBackup:
         files = {}
         try:
             encoding = self._client_encoding()
-            resource, layout, ordered, sequences = self._checked_resources(
-                include_sequences=True, check_replay_rows=True,
-            )
-            columns = _columns_by_table(layout)
-            for number, name in enumerate(ordered):
+            resources = self._checked_resources(include_sequences=True, check_replay_rows=True)
+            columns = _columns_by_table(resources.layout)
+            for number, name in enumerate(resources.order):
                 filename = f"table-{number}.csv"
                 with (destination / filename).open("xb") as stream:
                     self._copy_out(name, columns[name], stream)
@@ -306,8 +327,8 @@ class SQLBackup:
             self.conn.rollback()
             raise
         sync_directory_and_parent(destination)
-        manifest = {"resource": resource, "schema": self.schema, "layout": layout,
-                    "order": ordered, "files": files, "sequences": sequences,
+        manifest = {"resource": resources.identity, "schema": self.schema, "layout": resources.layout,
+                    "order": resources.order, "files": files, "sequences": [asdict(entry) for entry in resources.sequences],
                     "copy_format": _EXPLICIT_SEQUENCE_FORMAT if self.sequences else _COPY_FORMAT, "client_encoding": encoding}
         self.verify_live(destination, manifest)
         return manifest
@@ -326,16 +347,17 @@ class SQLBackup:
             raise PackageError("unsupported SQL backup COPY format")
         if self._client_encoding() != manifest.get("client_encoding"):
             raise PackageError("SQL client encoding differs from backup")
-        resource, layout, order, sequences = self._checked_resources(include_sequences=include_sequences)
-        if resource != manifest["resource"] or manifest["schema"] != self.schema or layout != manifest["layout"]:
+        resources = self._checked_resources(include_sequences=include_sequences)
+        if (resources.identity != manifest["resource"] or manifest["schema"] != self.schema
+                or resources.layout != manifest["layout"]):
             raise PackageError("SQL recovery target or table layout differs from backup")
-        if order != manifest["order"] or set(manifest["files"]) != set(self.tables):
+        if resources.order != manifest["order"] or set(manifest["files"]) != set(self.tables):
             raise PackageError("SQL recovery table scope differs from backup")
         for number, name in enumerate(manifest["order"]):
             entry = manifest["files"][name]
             if entry["file"] != f"table-{number}.csv" or file_digest(Path(destination) / entry["file"]) != entry["sha256"]:
                 raise PackageError("SQL backup checksum mismatch")
-        expected = {(entry["table"], entry["column"], entry["sequence"]) for entry in sequences}
+        expected = {entry.identity for entry in resources.sequences}
         found = set()
         for entry in manifest["sequences"]:
             key = (entry["table"], entry["column"], entry["sequence"])

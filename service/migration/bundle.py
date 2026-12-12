@@ -112,6 +112,12 @@ def check_sql_recovery(cfg, indexes, lifetime):
             component.check_compatibility()
         except PackageError as exc:
             raise PackageError(f"{name}: {exc}") from exc
+    vector = indexes.vector
+    if getattr(vector, 'migration_backup_format', None) == 'sql-table':
+        try:
+            vector_backup(vector).check_sql_compatibility()
+        except PackageError as exc:
+            raise PackageError(f"vectors: {exc}") from exc
 
 
 def backup_components(cfg, incoming, adapter, indexes, lifetime, *, asset_root=None,

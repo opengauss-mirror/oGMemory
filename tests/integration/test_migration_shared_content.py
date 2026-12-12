@@ -164,6 +164,28 @@ def test_sql_recovery_rejects_schema_drift_in_preview_and_import(tmp_path, backe
         assert _vector_count(migration.service) == 0
 
 
+def test_sql_vector_recovery_rejects_schema_drift_in_preview_and_import(tmp_path, monkeypatch):
+    import psycopg2
+    from psycopg2 import sql
+
+    from service.migration.package import PackageError
+
+    monkeypatch.setenv('MIGRATION_TEST_VECTOR_BACKEND', 'opengauss')
+    with shared_migration_target(tmp_path, 'agfs', monkeypatch) as (migration, archive, selection, dsn):
+        with closing(psycopg2.connect(dsn)) as conn, conn, conn.cursor() as cur:
+            cur.execute("CREATE FUNCTION unexpected_vector_trigger() RETURNS trigger "
+                        "AS $$ BEGIN RETURN NEW; END; $$ LANGUAGE plpgsql")
+            cur.execute(sql.SQL("CREATE TRIGGER unexpected_vector_trigger BEFORE INSERT ON {} "
+                                "FOR EACH ROW EXECUTE PROCEDURE unexpected_vector_trigger()")
+                        .format(sql.Identifier(migration.cfg.opengauss_table_name)))
+        with pytest.raises(PackageError, match=r'vectors: .*unexpected_vector_trigger'):
+            migration.preview(archive)
+        with pytest.raises(PackageError, match='unexpected_vector_trigger'):
+            migration.merge(archive, task=str(uuid4()), shared_selection=selection)
+        assert migration.gate.status() is None
+        assert _vector_count(migration.service) == 0
+
+
 @pytest.mark.parametrize('backend', ['sql', 'agfs'])
 def test_failed_import_restores_sql_account_directories(tmp_path, backend, monkeypatch):
     import psycopg2

@@ -522,7 +522,8 @@ def test_sql_backup_rejects_trace_rows_that_the_enabled_parent_trigger_cannot_re
             conn.commit()
 
 
-def test_lexical_sequence_recovery_requires_read_and_restore_privileges(tmp_path):
+@pytest.fixture
+def lexical_sequence_schema():
     from contextlib import closing
 
     import psycopg2
@@ -532,17 +533,32 @@ def test_lexical_sequence_recovery_requires_read_and_restore_privileges(tmp_path
     if not dsn:
         pytest.skip("MIGRATION_TEST_ADMIN_DSN is required")
     schema = 'seq_scope_' + uuid.uuid4().hex
-    role = schema + '_reader'
     with closing(psycopg2.connect(dsn)) as conn, conn.cursor() as cur:
+        try:
+            cur.execute(sql.SQL('CREATE SCHEMA {}').format(sql.Identifier(schema)))
+            cur.execute(sql.SQL('SET search_path TO {}').format(sql.Identifier(schema)))
+            cur.execute('CREATE TABLE documents (id int PRIMARY KEY)')
+            cur.execute('CREATE SEQUENCE lexical_generation')
+            conn.commit()
+            yield conn, schema
+        finally:
+            conn.rollback()
+            cur.execute('RESET ROLE')
+            cur.execute(sql.SQL('DROP SCHEMA IF EXISTS {} CASCADE').format(sql.Identifier(schema)))
+            conn.commit()
+
+
+def test_lexical_sequence_recovery_requires_read_and_restore_privileges(lexical_sequence_schema):
+    from psycopg2 import sql
+
+    conn, schema = lexical_sequence_schema
+    role = schema + '_reader'
+    with conn.cursor() as cur:
         cur.execute("SELECT version()")
         if 'opengauss' in cur.fetchone()[0].lower():
             pytest.skip('PostgreSQL sequence ACLs')
         try:
             cur.execute(sql.SQL('CREATE ROLE {}').format(sql.Identifier(role)))
-            cur.execute(sql.SQL('CREATE SCHEMA {}').format(sql.Identifier(schema)))
-            cur.execute(sql.SQL('SET search_path TO {}').format(sql.Identifier(schema)))
-            cur.execute('CREATE TABLE documents (id int PRIMARY KEY)')
-            cur.execute('CREATE SEQUENCE lexical_generation')
             cur.execute(sql.SQL('GRANT USAGE ON SCHEMA {} TO {}').format(sql.Identifier(schema), sql.Identifier(role)))
             cur.execute(sql.SQL('GRANT SELECT, INSERT, DELETE ON documents TO {}').format(sql.Identifier(role)))
             cur.execute(sql.SQL('GRANT USAGE ON SEQUENCE lexical_generation TO {}').format(sql.Identifier(role)))
@@ -557,15 +573,20 @@ def test_lexical_sequence_recovery_requires_read_and_restore_privileges(tmp_path
                     backup.check_compatibility()
                 cur.execute('RESET ROLE')
                 conn.commit()
-            backup.check_compatibility()
-            backup.capture(tmp_path / 'complete')
-            cur.execute('DROP SEQUENCE lexical_generation')
-            conn.commit()
-            with pytest.raises(PackageError, match='cannot read sequence.*lexical_generation'):
-                backup.check_compatibility()
         finally:
             conn.rollback()
             cur.execute('RESET ROLE')
-            cur.execute(sql.SQL('DROP SCHEMA IF EXISTS {} CASCADE').format(sql.Identifier(schema)))
+            cur.execute(sql.SQL('DROP OWNED BY {}').format(sql.Identifier(role)))
             cur.execute(sql.SQL('DROP ROLE IF EXISTS {}').format(sql.Identifier(role)))
             conn.commit()
+
+
+def test_sql_recovery_preflight_rejects_missing_lexical_sequence(lexical_sequence_schema, tmp_path):
+    conn, schema = lexical_sequence_schema
+    backup = SQLBackup(conn, schema, ['documents'], sequences=('lexical_generation',))
+    backup.check_compatibility()
+    backup.capture(tmp_path / 'complete')
+    with conn, conn.cursor() as cur:
+        cur.execute('DROP SEQUENCE lexical_generation')
+    with pytest.raises(PackageError, match='cannot read sequence.*lexical_generation'):
+        backup.check_compatibility()

@@ -56,6 +56,10 @@ class VectorBackup:
         else:
             raise PackageError("vector provider has no supported migration backup format")
 
+    def check_sql_compatibility(self):
+        if isinstance(self._adapter, _SQLVectorBackup):
+            self._adapter.check_compatibility()
+
     def capture(self, path):
         return self._adapter.capture(path)
 
@@ -84,6 +88,10 @@ class _SQLVectorBackup:
 
         with self.index.recovery_table() as (conn, schema, table):
             yield SQLBackup(conn, schema, [table], recovery_write_scope=self._recovery_write_scope)
+
+    def check_compatibility(self):
+        with self._table() as table:
+            table.check_compatibility()
 
     def capture(self, path):
         with self._table() as table:

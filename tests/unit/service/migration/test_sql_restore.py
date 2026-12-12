@@ -136,13 +136,15 @@ def test_relation_mirrors_once_per_source_across_commits():
 
 @pytest.mark.parametrize('payload', ['text', 'filters', 'metadata', 'model', 'archived',
                                    'disabled', 'unprojected', 'archive'])
-def test_agfs_sql_vector_checks_only_projected_strings(tmp_path, payload):
+def test_agfs_sql_vector_checks_only_projected_strings(tmp_path, payload, monkeypatch):
     from types import SimpleNamespace
 
     from providers.vector_index.opengauss_index import OpenGaussVectorIndex
     from service.migration.rebuild import Rebuilder
     from tests.unit.service.migration.test_engine import Indexes
 
+    monkeypatch.setattr('service.migration.bundle.vector_backup',
+                        lambda _: SimpleNamespace(check_sql_compatibility=lambda: None))
     row, archived = node(), archive()
     value = 'before\x00after'
     if payload in {'text', 'archived', 'disabled'}:
