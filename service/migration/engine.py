@@ -364,7 +364,7 @@ class MigrationService:
                 yield package, inv, assets
 
     def preview(self, source, *, indexes=None, applied=None):
-        from service.migration.bundle import check_business_sql_recovery
+        from service.migration.bundle import check_sql_recovery
         from service.migration.merge import preview_counts
         from service.migration.rebuild import (
             validate_target_model,
@@ -395,7 +395,7 @@ class MigrationService:
                         validate_vector_records(vector, embedder, self.cfg.to_provider_config().embedding_dimension, incoming)
                         verify_target_vector_inventory(vector, existing, include_embedding=False)
                     counts = preview_counts(incoming, existing, applied)
-                check_business_sql_recovery(self.cfg, lifetime)
+                check_sql_recovery(self.cfg, projection, lifetime)
             return {'archive_sha256': package.archive_sha256, 'data': incoming.summary(), 'counts': counts,
                     'compatibility': compatibility(package.manifest.get('source_environment'), target),
                     **({'shared_spaces': selection} if selection else {})}

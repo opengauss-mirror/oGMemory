@@ -67,7 +67,7 @@ def test_sql_nul_rejected_before_any_write(tmp_path, field):
 @pytest.mark.parametrize('field', ['text', 'metadata_value', 'metadata_key', 'message',
                                    'archive_metadata', 'reason'])
 def test_sql_accepts_literal_escape(tmp_path, field, monkeypatch):
-    monkeypatch.setattr('service.migration.bundle.check_business_sql_recovery', lambda *args: None)
+    monkeypatch.setattr('service.migration.bundle.check_sql_recovery', lambda *args: None)
     path = package(tmp_path, field, r'a\u0000b')
     target, _ = sql_target()
     target.preview(path)

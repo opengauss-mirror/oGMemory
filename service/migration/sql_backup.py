@@ -8,7 +8,9 @@ import csv
 import hashlib
 import os
 import tempfile
+from collections.abc import Callable
 from contextlib import nullcontext
+from dataclasses import dataclass
 from functools import cached_property
 from itertools import groupby
 from pathlib import Path
@@ -25,19 +27,50 @@ _COPY_FORMAT = 3
 _EXPLICIT_SEQUENCE_FORMAT = 4
 
 
-# These account directories are updated by business table triggers, and tenant
-# purge is registered as a writer on the same maintenance gate.
-_ACCOUNT_DIRECTORY_TRIGGERS = {
-    "trg_billing_storage_account": (
-        {"context_nodes", "relation_edges", "session_archives", "trace_events", "trace_sessions", "trace_session_events"},
+def _check_trace_parents(cur, events, sessions):
+    cur.execute(sql.SQL(
+        "SELECT 1 FROM ONLY {} AS event WHERE NOT EXISTS "
+        "(SELECT 1 FROM ONLY {} AS parent WHERE parent.uri=event.evidence_uri "
+        "AND parent.account_id=event.account_id) LIMIT 1"
+    ).format(events, sessions))
+    if cur.fetchone() is not None:
+        raise PackageError("SQL recovery trace_session_events has events without a same-account parent")
+
+
+@dataclass(frozen=True)
+class _TriggerRule:
+    tables: frozenset[str]
+    function: str
+    dependency: str
+    # A replay check identifies a trigger that must remain enabled while restoring.
+    replay_check: Callable | None = None
+
+
+# The same gate also covers tenant purge, which removes account directory rows.
+_TRIGGER_RULES = {
+    "trg_billing_storage_account": _TriggerRule(
+        frozenset({"context_nodes", "relation_edges", "session_archives", "trace_events",
+                   "trace_sessions", "trace_session_events"}),
         "ogmem_register_billing_storage_account", "billing_storage_accounts",
     ),
-    "remember_workspace_sync_account": (
-        {"code_workspace_sync_roots"}, "remember_workspace_sync_account", "code_workspace_sync_accounts",
+    "remember_workspace_sync_account": _TriggerRule(
+        frozenset({"code_workspace_sync_roots"}), "remember_workspace_sync_account", "code_workspace_sync_accounts",
     ),
-    "remember_outbox_account": ({"outbox_events"}, "remember_outbox_account", "outbox_known_accounts"),
+    "remember_outbox_account": _TriggerRule(
+        frozenset({"outbox_events"}), "remember_outbox_account", "outbox_known_accounts",
+    ),
+    "require_visible_trace_parent": _TriggerRule(
+        frozenset({"trace_session_events"}), "require_visible_trace_parent", "trace_sessions", _check_trace_parents,
+    ),
 }
-_TRACE_PARENT_TRIGGER = "require_visible_trace_parent"
+
+
+def _replayed_triggers(layout):
+    for table in layout:
+        for trigger, enabled in table["triggers"]:
+            rule = _TRIGGER_RULES.get(trigger)
+            if enabled == "O" and rule and rule.replay_check:
+                yield table["table"], trigger, rule
 
 
 def _columns_by_table(layout):
@@ -93,19 +126,15 @@ class SQLBackup:
             if trigger in {"ogmemory_queue_agfs_cleanup", "ogmemory_space_source_change"} and "outbox_events" not in self.tables:
                 raise PackageError("context recovery must include its AGFS cleanup queue")
             return
-        binding = _ACCOUNT_DIRECTORY_TRIGGERS.get(trigger)
-        if trigger == _TRACE_PARENT_TRIGGER:
-            binding = ({"trace_session_events"}, _TRACE_PARENT_TRIGGER, "trace_sessions")
-        if binding:
-            tables, expected_function, dependency = binding
-            if (table in tables and function == expected_function and namespace == self.schema
-                    and enabled in {"O", "D"}):
-                if dependency not in self.tables:
-                    raise PackageError(f"SQL recovery for {table}.{trigger} must include {dependency}")
-                return
+        rule = _TRIGGER_RULES.get(trigger)
+        if (rule and table in rule.tables and function == rule.function and namespace == self.schema
+                and enabled in {"O", "D"}):
+            if rule.dependency not in self.tables:
+                raise PackageError(f"SQL recovery for {table}.{trigger} must include {rule.dependency}")
+            return
         raise PackageError(f"SQL recovery table has unsupported side-effect triggers: {table}.{trigger}")
 
-    def _checked_layout(self, *, check_trace_parents=False):
+    def _checked_layout(self, *, check_replay_rows=False):
         layout = self._layout()
         ordered = self._order(layout)
         with self.conn.cursor() as cur:
@@ -120,22 +149,15 @@ class SQLBackup:
                         raise PackageError(f"SQL recovery connection lacks write privileges for {name}")
                 except errors.InsufficientPrivilege as exc:
                     raise PackageError(f"SQL recovery connection cannot read all rows of {name}; check privileges and RLS") from exc
-            if check_trace_parents and any(
-                [_TRACE_PARENT_TRIGGER, "O"] in table["triggers"] for table in layout
-            ):
-                cur.execute(sql.SQL(
-                    "SELECT 1 FROM ONLY {} AS event WHERE NOT EXISTS "
-                    "(SELECT 1 FROM ONLY {} AS parent WHERE parent.uri=event.evidence_uri "
-                    "AND parent.account_id=event.account_id) LIMIT 1"
-                ).format(self._table("trace_session_events"), self._table("trace_sessions")))
-                if cur.fetchone() is not None:
-                    raise PackageError("SQL recovery trace_session_events has events without a same-account parent")
+            if check_replay_rows:
+                for name, _, rule in _replayed_triggers(layout):
+                    rule.replay_check(cur, self._table(name), self._table(rule.dependency))
         return layout, ordered
 
     def check_compatibility(self):
         try:
             self._client_encoding()
-            self._checked_layout(check_trace_parents=True)
+            self._checked_layout(check_replay_rows=True)
         finally:
             self.conn.rollback()
 
@@ -169,6 +191,8 @@ class SQLBackup:
                     raise PackageError("SQL backup scope has an external dependent table")
                 if child in names and parent in names and child != parent:
                     dependencies[names[child]].add(names[parent])
+        for name, _, rule in _replayed_triggers(layout):
+            dependencies[name].add(rule.dependency)
         ordered = []
         while dependencies:
             ready = sorted(name for name, parents in dependencies.items() if not parents)
@@ -248,7 +272,7 @@ class SQLBackup:
         try:
             encoding = self._client_encoding()
             resource = self._identity(include_sequences=True)
-            layout, ordered = self._checked_layout(check_trace_parents=True)
+            layout, ordered = self._checked_layout(check_replay_rows=True)
             columns = _columns_by_table(layout)
             for number, name in enumerate(ordered):
                 filename = f"table-{number}.csv"
@@ -345,11 +369,12 @@ class SQLBackup:
     def _restore_prevalidated(self, destination, manifest):
         with self._recovery_write_scope(), sql_transaction_outcome(self.conn):
             columns = _columns_by_table(manifest["layout"])
+            replayed = {(name, trigger) for name, trigger, _ in _replayed_triggers(manifest["layout"])}
             triggers = [
                 (self._table(table["table"]), sql.Identifier(trigger))
                 for table in manifest["layout"]
                 for trigger, enabled in table["triggers"]
-                if enabled == "O" and trigger != _TRACE_PARENT_TRIGGER
+                if enabled == "O" and (table["table"], trigger) not in replayed
             ]
             with self.conn.cursor() as cur:
                 self._set_copy_format(cur)

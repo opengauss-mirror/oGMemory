@@ -470,7 +470,8 @@ def test_sql_recovery_rejects_a_role_with_filtered_visibility(tmp_path):
 
 
 @pytest.mark.integration
-def test_sql_backup_rejects_trace_rows_that_the_enabled_parent_trigger_cannot_restore(tmp_path):
+@pytest.mark.parametrize('with_fk', [False, True])
+def test_sql_backup_rejects_trace_rows_that_the_enabled_parent_trigger_cannot_restore(tmp_path, with_fk):
     from contextlib import closing
 
     import psycopg2
@@ -485,8 +486,8 @@ def test_sql_backup_rejects_trace_rows_that_the_enabled_parent_trigger_cannot_re
             cur.execute(sql.SQL('CREATE SCHEMA {}').format(sql.Identifier(schema)))
             cur.execute(sql.SQL('SET search_path TO {}').format(sql.Identifier(schema)))
             cur.execute("CREATE TABLE trace_sessions (uri text PRIMARY KEY, account_id text NOT NULL)")
-            cur.execute("CREATE TABLE trace_session_events (evidence_uri text REFERENCES trace_sessions(uri), "
-                        "account_id text NOT NULL)")
+            parent_fk = " REFERENCES trace_sessions(uri)" if with_fk else ""
+            cur.execute(f"CREATE TABLE trace_session_events (evidence_uri text{parent_fk}, account_id text NOT NULL)")
             # The older foreign key requires a parent URI but ignores account ownership.
             cur.execute("INSERT INTO trace_sessions VALUES ('trace', 'original')")
             cur.execute("INSERT INTO trace_session_events VALUES ('trace', 'other')")
@@ -513,6 +514,7 @@ def test_sql_backup_rejects_trace_rows_that_the_enabled_parent_trigger_cannot_re
             conn.commit()
             backup.check_compatibility()
             manifest = backup.capture(tmp_path / 'valid')
+            assert manifest['order'] == ['trace_sessions', 'trace_session_events']
             backup.restore(tmp_path / 'valid', manifest)
         finally:
             conn.rollback()
