@@ -66,7 +66,8 @@ def test_sql_nul_rejected_before_any_write(tmp_path, field):
 
 @pytest.mark.parametrize('field', ['text', 'metadata_value', 'metadata_key', 'message',
                                    'archive_metadata', 'reason'])
-def test_sql_accepts_literal_escape(tmp_path, field):
+def test_sql_accepts_literal_escape(tmp_path, field, monkeypatch):
+    monkeypatch.setattr('service.migration.bundle.check_business_sql_recovery', lambda *args: None)
     path = package(tmp_path, field, r'a\u0000b')
     target, _ = sql_target()
     target.preview(path)
@@ -226,6 +227,7 @@ def test_sql_mutations_keep_only_unconfirmed_write_permits(tmp_path, operation, 
     with pytest.raises(type(failure)) as caught:
         if operation == "backup":
             scope = lambda: gate.mutation("task", component="sql-restore:content", settled=sql_write_settled)
+            cursor.fetchone.return_value = ("PostgreSQL 16.0",)
             backup = SQLBackup(conn, "public", ["context_nodes"], recovery_write_scope=scope)
             backup._restore_prevalidated(tmp_path, {"layout": [], "order": [], "sequences": []})
         elif operation == "restore":

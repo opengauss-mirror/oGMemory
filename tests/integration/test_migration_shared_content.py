@@ -220,6 +220,27 @@ def test_shared_catalog_preserves_produced_content_and_evidence(tmp_path, backen
             choice = preview['shared_spaces']
             assert choice['action'] == ('import' if authority == 'same' else 'skipped')
             if authority == 'same' and workflow == 'online':
+                # The same read-only SQL check rejects drift both during
+                # preflight and between a preflight and the actual import.
+                import psycopg2
+
+                with closing(psycopg2.connect(configs[1].sql_connection_string)) as conn:
+                    try:
+                        with conn, conn.cursor() as cur:
+                            cur.execute("CREATE FUNCTION unexpected_migration_trigger() RETURNS trigger "
+                                        "AS $$ BEGIN RETURN NEW; END; $$ LANGUAGE plpgsql")
+                            cur.execute("CREATE TRIGGER unexpected_migration_trigger BEFORE INSERT ON context_nodes "
+                                        "FOR EACH ROW EXECUTE PROCEDURE unexpected_migration_trigger()")
+                        with pytest.raises(PackageError, match='context_nodes.unexpected_migration_trigger'):
+                            migration.preview(package_path)
+                        with pytest.raises(PackageError, match='context_nodes.unexpected_migration_trigger'):
+                            migration.merge(package_path, task='schema-drift-' + uuid4().hex, shared_selection=choice)
+                        assert migration.gate.status() is None
+                        assert _vector_count(service) == 0
+                    finally:
+                        with conn, conn.cursor() as cur:
+                            cur.execute("DROP TRIGGER IF EXISTS unexpected_migration_trigger ON context_nodes")
+                            cur.execute("DROP FUNCTION IF EXISTS unexpected_migration_trigger()")
                 # Change real target identity state after preview, in both
                 # directions; neither stale selection may write business data.
                 for status in ('deleted', 'active'):
@@ -233,7 +254,39 @@ def test_shared_catalog_preserves_produced_content_and_evidence(tmp_path, backen
                         assert list(SpaceCatalog(unchanged).records()) == []
                     assert _vector_count(service) == 0
             if authority == 'same':
+                if workflow == 'online':
+                    # Use the deployed schema's real triggers to register an
+                    # account introduced during the failed target mutation.
+                    from psycopg2 import sql
+
+                    directories = ('billing_storage_accounts', 'outbox_known_accounts', 'code_workspace_sync_accounts')
+                    def read_directories():
+                        with closing(psycopg2.connect(configs[1].sql_connection_string)) as conn, conn.cursor() as cur:
+                            rows = {}
+                            for name in directories:
+                                cur.execute(sql.SQL("SELECT account_id FROM {} ORDER BY account_id").format(sql.Identifier(name)))
+                                rows[name] = [row[0] for row in cur.fetchall()]
+                            return rows
+
+                    with closing(psycopg2.connect(configs[1].sql_connection_string)) as conn, conn, conn.cursor() as cur:
+                        for name in directories:
+                            cur.execute(sql.SQL("INSERT INTO {} (account_id) VALUES ('original')").format(sql.Identifier(name)))
+                    original_directories = read_directories()
+
                 def reject_verification(self, inv):
+                    if workflow == 'online':
+                        with closing(psycopg2.connect(configs[1].sql_connection_string)) as conn, conn, conn.cursor() as cur:
+                            cur.execute("SELECT set_config('app.account_id','during-import',true), "
+                                        "set_config('app.scope_mode','system_worker',true), "
+                                        "set_config('app.owner_spaces','{}',true)")
+                            cur.execute("INSERT INTO context_nodes (uri,account_id,owner_space,category,context_type) VALUES "
+                                        "('ctx://during-import/users/alice/memories/preferences/test',"
+                                        "'during-import','user:alice','preference','MEMORY')")
+                            cur.execute("INSERT INTO outbox_events (event_id,event_type,uri,account_id,status) "
+                                        "VALUES ('rollback-registry-test','UPSERT_CONTEXT','test','during-import','DONE')")
+                            cur.execute("INSERT INTO code_workspace_sync_roots (account_id,root_id) "
+                                        "VALUES ('during-import','rollback-registry-test')")
+                        assert all('during-import' in rows for rows in read_directories().values())
                     if workflow == 'dependency':
                         raise SystemExit('injected executor interruption')
                     raise RuntimeError('injected failure after shared restore and index writes')
@@ -246,6 +299,8 @@ def test_shared_catalog_preserves_produced_content_and_evidence(tmp_path, backen
                     assert migration.gate.outcome(failed_task)['phase'] == 'modifying'
                     assert migration.recover(task=failed_task)['phase'] == 'restored'
                 assert migration.gate.outcome(failed_task)['phase'] == 'restored'
+                if workflow == 'online':
+                    assert read_directories() == original_directories
                 with closing(SharedStorage(configs[1])) as restored:
                     assert list(restored.records('nodes')) == []
                     assert list(restored.records('space_nodes')) == []

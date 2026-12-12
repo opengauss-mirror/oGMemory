@@ -81,6 +81,11 @@ def _sql_backup(connection_string, tables, lifetime, *, sequences=(), recovery_w
     return SQLBackup(conn, schema, names, sequences=sequences, recovery_write_scope=recovery_write_scope)
 
 
+def check_business_sql_recovery(cfg, lifetime):
+    if cfg.storage_backend == 'sql' or getattr(cfg, 'shared_spaces_enabled', False):
+        _sql_backup(cfg.sql_connection_string, sql_business_tables, lifetime).check_compatibility()
+
+
 def backup_components(cfg, incoming, adapter, indexes, lifetime, *, asset_root=None,
                       recovery_write_scope=nullcontext, sql_recovery_write_scope=nullcontext, agfs_roots=None):
     """Call only after all processes have acknowledged the maintenance drain."""

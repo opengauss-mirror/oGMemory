@@ -9,12 +9,13 @@ import hashlib
 import os
 import tempfile
 from contextlib import nullcontext
+from functools import cached_property
 from itertools import groupby
 from pathlib import Path
 
-from psycopg2 import extensions, sql
+from psycopg2 import errors, extensions, sql
 
-from fs.sql_adapter.pool import sql_transaction_outcome
+from fs.sql_adapter.pool import dialect_from_server_version, sql_transaction_outcome
 from fs.sql_adapter.resource_identity import sql_resource_identity
 from service.migration.durability import file_digest, sync_directory_and_parent
 from service.migration.package import PackageError
@@ -22,6 +23,21 @@ from service.migration.package import PackageError
 # Format 3 only includes rows physically owned by each selected table.
 _COPY_FORMAT = 3
 _EXPLICIT_SEQUENCE_FORMAT = 4
+
+
+# These account directories are updated by business table triggers, and tenant
+# purge is registered as a writer on the same maintenance gate.
+_ACCOUNT_DIRECTORY_TRIGGERS = {
+    "trg_billing_storage_account": (
+        {"context_nodes", "relation_edges", "session_archives", "trace_events", "trace_sessions", "trace_session_events"},
+        "ogmem_register_billing_storage_account", "billing_storage_accounts",
+    ),
+    "remember_workspace_sync_account": (
+        {"code_workspace_sync_roots"}, "remember_workspace_sync_account", "code_workspace_sync_accounts",
+    ),
+    "remember_outbox_account": ({"outbox_events"}, "remember_outbox_account", "outbox_known_accounts"),
+}
+_TRACE_PARENT_TRIGGER = "require_visible_trace_parent"
 
 
 def _columns_by_table(layout):
@@ -56,19 +72,92 @@ class SQLBackup:
                 if not row:
                     raise PackageError("SQL recovery table is missing")
                 oid = row[0]
-                cur.execute("SELECT tgname,tgenabled FROM pg_trigger WHERE tgrelid=%s AND NOT tgisinternal ORDER BY tgname", (oid,))
-                triggers = [list(row) for row in cur]
-                allowed = {"trg_invalidate_edge_projections", "trg_remove_edge_projections",
-                           "ogmemory_space_source_revision", "ogmemory_space_source_change",
-                           "ogmemory_queue_agfs_cleanup"} if name == "context_nodes" else set()
-                if any(trigger not in allowed or enabled not in {'O', 'D'} for trigger, enabled in triggers):
-                    raise PackageError("SQL recovery table has unsupported side-effect triggers")
-                if any(trigger in {'ogmemory_queue_agfs_cleanup', 'ogmemory_space_source_change'}
-                       for trigger, _ in triggers) and 'outbox_events' not in self.tables:
-                    raise PackageError("context recovery must include its AGFS cleanup queue")
+                cur.execute(
+                    "SELECT t.tgname,t.tgenabled,p.proname,n.nspname "
+                    "FROM pg_trigger t JOIN pg_proc p ON p.oid=t.tgfoid "
+                    "JOIN pg_namespace n ON n.oid=p.pronamespace "
+                    "WHERE t.tgrelid=%s AND NOT t.tgisinternal ORDER BY t.tgname", (oid,),
+                )
+                triggers = []
+                for trigger, enabled, function, namespace in cur.fetchall():
+                    self._check_trigger(name, trigger, enabled, function, namespace)
+                    triggers.append([trigger, enabled])
                 cur.execute("SELECT attname,format_type(atttypid,atttypmod),attnotnull FROM pg_attribute WHERE attrelid=%s AND attnum>0 AND NOT attisdropped ORDER BY attnum", (oid,))
                 result.append({"table": name, "oid": oid, "columns": [list(r) for r in cur], "triggers": triggers})
         return result
+
+    def _check_trigger(self, table, trigger, enabled, function, namespace):
+        legacy = {"trg_invalidate_edge_projections", "trg_remove_edge_projections",
+                  "ogmemory_space_source_revision", "ogmemory_space_source_change", "ogmemory_queue_agfs_cleanup"}
+        if table == "context_nodes" and trigger in legacy and enabled in {"O", "D"}:
+            if trigger in {"ogmemory_queue_agfs_cleanup", "ogmemory_space_source_change"} and "outbox_events" not in self.tables:
+                raise PackageError("context recovery must include its AGFS cleanup queue")
+            return
+        binding = _ACCOUNT_DIRECTORY_TRIGGERS.get(trigger)
+        if trigger == _TRACE_PARENT_TRIGGER:
+            binding = ({"trace_session_events"}, _TRACE_PARENT_TRIGGER, "trace_sessions")
+        if binding:
+            tables, expected_function, dependency = binding
+            if (table in tables and function == expected_function and namespace == self.schema
+                    and enabled in {"O", "D"}):
+                if dependency not in self.tables:
+                    raise PackageError(f"SQL recovery for {table}.{trigger} must include {dependency}")
+                return
+        raise PackageError(f"SQL recovery table has unsupported side-effect triggers: {table}.{trigger}")
+
+    def _checked_layout(self, *, check_trace_parents=False):
+        layout = self._layout()
+        ordered = self._order(layout)
+        with self.conn.cursor() as cur:
+            self._require_unfiltered_reads(cur)
+            for name in ordered:
+                try:
+                    cur.execute(sql.SQL("SELECT * FROM ONLY {} LIMIT 0").format(self._table(name)))
+                    qualified = self._table(name).as_string(self.conn)
+                    cur.execute("SELECT has_table_privilege(%s,'INSERT') AND has_table_privilege(%s,'DELETE')",
+                                (qualified, qualified))
+                    if not cur.fetchone()[0]:
+                        raise PackageError(f"SQL recovery connection lacks write privileges for {name}")
+                except errors.InsufficientPrivilege as exc:
+                    raise PackageError(f"SQL recovery connection cannot read all rows of {name}; check privileges and RLS") from exc
+            if check_trace_parents and any(
+                [_TRACE_PARENT_TRIGGER, "O"] in table["triggers"] for table in layout
+            ):
+                cur.execute(sql.SQL(
+                    "SELECT 1 FROM ONLY {} AS event WHERE NOT EXISTS "
+                    "(SELECT 1 FROM ONLY {} AS parent WHERE parent.uri=event.evidence_uri "
+                    "AND parent.account_id=event.account_id) LIMIT 1"
+                ).format(self._table("trace_session_events"), self._table("trace_sessions")))
+                if cur.fetchone() is not None:
+                    raise PackageError("SQL recovery trace_session_events has events without a same-account parent")
+        return layout, ordered
+
+    def check_compatibility(self):
+        try:
+            self._client_encoding()
+            self._checked_layout(check_trace_parents=True)
+        finally:
+            self.conn.rollback()
+
+    @cached_property
+    def _dialect(self):
+        with self.conn.cursor() as cur:
+            cur.execute("SELECT version()")
+            return dialect_from_server_version(cur.fetchone()[0])
+
+    def _require_unfiltered_reads(self, cur):
+        if self._dialect.name == "postgresql":
+            # Fail queries that would be filtered without granting extra privileges.
+            cur.execute("SET LOCAL row_security = off")
+            return
+        # openGauss lacks PostgreSQL's row_security setting. Use the same
+        # role requirement as the all-account SQL migration adapter.
+        query = self._dialect.migration_admin_query
+        if query is not None:
+            cur.execute(query)
+            if cur.fetchone()[0]:
+                return
+        raise PackageError("SQL recovery requires a database administrator with RLS bypass")
 
     def _order(self, layout):
         names = {table["oid"]: table["table"] for table in layout}
@@ -102,7 +191,11 @@ class SQLBackup:
         ).format(self._table(name), order)
         with self.conn.cursor() as cur:
             self._set_copy_format(cur)
-            cur.copy_expert(query.as_string(self.conn), file)
+            self._require_unfiltered_reads(cur)
+            try:
+                cur.copy_expert(query.as_string(self.conn), file)
+            except errors.InsufficientPrivilege as exc:
+                raise PackageError(f"SQL recovery connection cannot read all rows of {name}; check privileges and RLS") from exc
 
     @staticmethod
     def _set_copy_format(cur):
@@ -150,14 +243,13 @@ class SQLBackup:
     def capture(self, destination):
         destination = Path(destination)
         destination.mkdir(mode=0o700)
-        resource = self._identity(include_sequences=True)
-        layout = self._layout()
-        ordered = self._order(layout)
-        columns = _columns_by_table(layout)
         files = {}
         sequences = []
         try:
             encoding = self._client_encoding()
+            resource = self._identity(include_sequences=True)
+            layout, ordered = self._checked_layout(check_trace_parents=True)
+            columns = _columns_by_table(layout)
             for number, name in enumerate(ordered):
                 filename = f"table-{number}.csv"
                 with (destination / filename).open("xb") as stream:
@@ -195,9 +287,10 @@ class SQLBackup:
             raise PackageError("unsupported SQL backup COPY format")
         if self._client_encoding() != manifest.get("client_encoding"):
             raise PackageError("SQL client encoding differs from backup")
-        if self._identity(include_sequences=include_sequences) != manifest["resource"] or manifest["schema"] != self.schema or self._layout() != manifest["layout"]:
+        layout, order = self._checked_layout()
+        if self._identity(include_sequences=include_sequences) != manifest["resource"] or manifest["schema"] != self.schema or layout != manifest["layout"]:
             raise PackageError("SQL recovery target or table layout differs from backup")
-        if self._order(manifest["layout"]) != manifest["order"] or set(manifest["files"]) != set(self.tables):
+        if order != manifest["order"] or set(manifest["files"]) != set(self.tables):
             raise PackageError("SQL recovery table scope differs from backup")
         for number, name in enumerate(manifest["order"]):
             entry = manifest["files"][name]
@@ -255,10 +348,12 @@ class SQLBackup:
             triggers = [
                 (self._table(table["table"]), sql.Identifier(trigger))
                 for table in manifest["layout"]
-                for trigger, enabled in table["triggers"] if enabled == "O"
+                for trigger, enabled in table["triggers"]
+                if enabled == "O" and trigger != _TRACE_PARENT_TRIGGER
             ]
             with self.conn.cursor() as cur:
                 self._set_copy_format(cur)
+                self._require_unfiltered_reads(cur)
                 # Replay stored rows exactly: source epochs must not regenerate,
                 # and deleting imported nodes must not enqueue new GC work.
                 for table, trigger in triggers:
