@@ -143,8 +143,7 @@ def test_agfs_sql_vector_checks_only_projected_strings(tmp_path, payload, monkey
     from service.migration.rebuild import Rebuilder
     from tests.unit.service.migration.test_engine import Indexes
 
-    monkeypatch.setattr('service.migration.bundle.vector_backup',
-                        lambda _: SimpleNamespace(check_sql_compatibility=lambda: None))
+    monkeypatch.setattr('service.migration.bundle.check_vector_recovery', lambda _: None)
     row, archived = node(), archive()
     value = 'before\x00after'
     if payload in {'text', 'archived', 'disabled'}:

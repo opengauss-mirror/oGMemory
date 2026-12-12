@@ -9,6 +9,7 @@ from service.migration.local_backup import LocalTreeBackup
 from service.migration.package import PackageError
 from service.migration.resources import agfs_business_roots, sql_business_tables, vector_backup
 from service.migration.tree_backup import AGFSTreeBackup, native_recovery_scope
+from service.migration.vector_backup import check_vector_recovery
 
 
 def configuration_binding(cfg, asset_root):
@@ -112,10 +113,9 @@ def check_sql_recovery(cfg, indexes, lifetime):
             component.check_compatibility()
         except PackageError as exc:
             raise PackageError(f"{name}: {exc}") from exc
-    vector = indexes.vector
-    if getattr(vector, 'migration_backup_format', None) == 'sql-table':
+    if indexes.vector is not None:
         try:
-            vector_backup(vector).check_sql_compatibility()
+            check_vector_recovery(indexes.vector)
         except PackageError as exc:
             raise PackageError(f"vectors: {exc}") from exc
 

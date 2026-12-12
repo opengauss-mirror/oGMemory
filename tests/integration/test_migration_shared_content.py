@@ -143,44 +143,33 @@ def shared_migration_target(tmp_path, backend, monkeypatch):
         yield target, archive, selection, configs[1].sql_connection_string
 
 
-@pytest.mark.parametrize('backend', ['sql', 'agfs'])
-def test_sql_recovery_rejects_schema_drift_in_preview_and_import(tmp_path, backend, monkeypatch):
-    import psycopg2
+@pytest.mark.parametrize(('backend', 'component'), [
+    pytest.param('sql', 'content', id='sql-content'),
+    pytest.param('agfs', 'shared_sql', id='agfs-shared'),
+    pytest.param('agfs', 'vectors', id='agfs-sql-vector'),
+])
+def test_sql_recovery_rejects_schema_drift_in_preview_and_import(tmp_path, backend, component, monkeypatch):
+    import re
 
-    from service.migration.package import PackageError
-
-    with shared_migration_target(tmp_path, backend, monkeypatch) as (migration, package_path, choice, dsn):
-        with closing(psycopg2.connect(dsn)) as conn, conn, conn.cursor() as cur:
-            cur.execute("CREATE FUNCTION unexpected_migration_trigger() RETURNS trigger "
-                        "AS $$ BEGIN RETURN NEW; END; $$ LANGUAGE plpgsql")
-            cur.execute("CREATE TRIGGER unexpected_migration_trigger BEFORE INSERT ON context_nodes "
-                        "FOR EACH ROW EXECUTE PROCEDURE unexpected_migration_trigger()")
-        # There was a successful preview before the schema change.
-        with pytest.raises(PackageError, match=r'context_nodes\.unexpected_migration_trigger'):
-            migration.preview(package_path)
-        with pytest.raises(PackageError, match=r'context_nodes\.unexpected_migration_trigger'):
-            migration.merge(package_path, task=str(uuid4()), shared_selection=choice)
-        assert migration.gate.status() is None
-        assert _vector_count(migration.service) == 0
-
-
-def test_sql_vector_recovery_rejects_schema_drift_in_preview_and_import(tmp_path, monkeypatch):
     import psycopg2
     from psycopg2 import sql
 
     from service.migration.package import PackageError
 
-    monkeypatch.setenv('MIGRATION_TEST_VECTOR_BACKEND', 'opengauss')
-    with shared_migration_target(tmp_path, 'agfs', monkeypatch) as (migration, archive, selection, dsn):
+    if component == 'vectors':
+        monkeypatch.setenv('MIGRATION_TEST_VECTOR_BACKEND', 'opengauss')
+    with shared_migration_target(tmp_path, backend, monkeypatch) as (migration, archive, selection, dsn):
+        table = migration.cfg.opengauss_table_name if component == 'vectors' else 'context_nodes'
         with closing(psycopg2.connect(dsn)) as conn, conn, conn.cursor() as cur:
-            cur.execute("CREATE FUNCTION unexpected_vector_trigger() RETURNS trigger "
+            cur.execute("CREATE FUNCTION unexpected_migration_trigger() RETURNS trigger "
                         "AS $$ BEGIN RETURN NEW; END; $$ LANGUAGE plpgsql")
-            cur.execute(sql.SQL("CREATE TRIGGER unexpected_vector_trigger BEFORE INSERT ON {} "
-                                "FOR EACH ROW EXECUTE PROCEDURE unexpected_vector_trigger()")
-                        .format(sql.Identifier(migration.cfg.opengauss_table_name)))
-        with pytest.raises(PackageError, match=r'vectors: .*unexpected_vector_trigger'):
+            cur.execute(sql.SQL("CREATE TRIGGER unexpected_migration_trigger BEFORE INSERT ON {} "
+                                "FOR EACH ROW EXECUTE PROCEDURE unexpected_migration_trigger()")
+                        .format(sql.Identifier(table)))
+        error = re.escape(table) + r'\.unexpected_migration_trigger'
+        with pytest.raises(PackageError, match=rf'{component}: .*{error}'):
             migration.preview(archive)
-        with pytest.raises(PackageError, match='unexpected_vector_trigger'):
+        with pytest.raises(PackageError, match=error):
             migration.merge(archive, task=str(uuid4()), shared_selection=selection)
         assert migration.gate.status() is None
         assert _vector_count(migration.service) == 0

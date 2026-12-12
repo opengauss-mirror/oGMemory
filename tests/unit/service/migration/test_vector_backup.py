@@ -1,9 +1,20 @@
 from dataclasses import replace
+from types import SimpleNamespace
 
 import pytest
 
 from service.migration.package import PackageError
-from service.migration.vector_backup import VectorBackup
+from service.migration.vector_backup import VectorBackup, check_vector_recovery
+
+
+@pytest.mark.parametrize("backup_format", ["records", "chroma-records"])
+def test_non_sql_preflight_does_not_open_vector_recovery_resources(backup_format):
+    def unexpected():
+        pytest.fail("non-SQL preflight must not resolve backup resources")
+
+    index = SimpleNamespace(migration_backup_format=backup_format, migration_identity=unexpected,
+                            recovery_table=unexpected)
+    check_vector_recovery(index)
 
 
 @pytest.fixture

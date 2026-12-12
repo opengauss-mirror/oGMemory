@@ -42,23 +42,31 @@ def _equivalent(stored, record):
                     for a, b in zip(before, after, strict=True)))
 
 
+def _backup_adapter(index, recovery_write_scope):
+    strategy = getattr(index, "migration_backup_format", None)
+    if strategy == "sql-table":
+        return _SQLVectorBackup(index, recovery_write_scope)
+    if strategy == "chroma-records":
+        return _ChromaBackup(index)
+    if strategy == "records":
+        return _RecordBackup(index)
+    return None
+
+
+def check_vector_recovery(index):
+    adapter = _backup_adapter(index, nullcontext)
+    check = getattr(adapter, "check_compatibility", None)
+    if check is not None:
+        check()
+
+
 class VectorBackup:
     """Select the backup implementation once for the maintained vector target."""
 
     def __init__(self, index: VectorRecoveryIndex, *, sql_recovery_write_scope=nullcontext):
-        strategy = getattr(index, "migration_backup_format", None)
-        if strategy == "sql-table":
-            self._adapter = _SQLVectorBackup(index, sql_recovery_write_scope)
-        elif strategy == "chroma-records":
-            self._adapter = _ChromaBackup(index)
-        elif strategy == "records":
-            self._adapter = _RecordBackup(index)
-        else:
+        self._adapter = _backup_adapter(index, sql_recovery_write_scope)
+        if self._adapter is None:
             raise PackageError("vector provider has no supported migration backup format")
-
-    def check_sql_compatibility(self):
-        if isinstance(self._adapter, _SQLVectorBackup):
-            self._adapter.check_compatibility()
 
     def capture(self, path):
         return self._adapter.capture(path)
