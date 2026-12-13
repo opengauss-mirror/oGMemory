@@ -131,7 +131,9 @@ def _kill_recover_and_retry(cfg, package, tmp_path, original_archives, original_
             return process
 
         def vectors():
-            return {r.id: r for r in observer._get_shared_vector_index().iter_records()}
+            index = observer._get_shared_vector_index()
+            scan = getattr(index, 'iter_recovery_records', index.iter_records)
+            return {record.id: record for record in scan()}
         original_vectors = vectors()
         assert original_vectors
         worker = start('import', task, artifact, None, preview, sender)

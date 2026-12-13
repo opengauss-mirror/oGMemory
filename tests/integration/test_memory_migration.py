@@ -854,6 +854,7 @@ def test_completed_write_receipts_are_excluded(tmp_path, backend):
 def test_rebuilt_vectors_are_accepted_by_graph_and_activation(tmp_path):
     from core.models import IndexRecord, RequestContext, RetrievedBlock
     from index.activation_projection import ACTIVATION_VERSION, activation_hit_is_compatible
+    from providers.token_tracker import request_usage_scope
     from retrieval.graph_supplement import GraphSupplement
 
     source, target = new_config("sql", "model-source"), new_config("sql", "model-target")
@@ -895,7 +896,8 @@ def test_rebuilt_vectors_are_accepted_by_graph_and_activation(tmp_path):
             },
         )
         graph = GraphSupplement(None, None, index, embedder, profile)
-        graph_vectors = len(graph._vectors(node["uri"], block, ctx))
+        with request_usage_scope(ctx):
+            graph_vectors = len(graph._vectors(node["uri"], block, ctx))
         activation = index.get_record(IndexRecord.generate_id(node["uri"], 3), account_id=ctx.account_id)
         hits = index.search_by_vector(
             embedder.embed_texts([activation.text])[0],
@@ -966,6 +968,7 @@ def test_business_writes_migrate_to_graph_candidate_selection(tmp_path):
     from fs.sql_adapter.pool import SharedConnectionPool
     from fs.sql_adapter.sql_context_fs import SQLContextFS
     from providers.relation_store.sql_relation_store import SQLRelationStore
+    from providers.token_tracker import request_usage_scope
     from retrieval.context_reader import ContextReader
     from retrieval.graph_supplement import GraphSupplement
     from service.api import MemoryWriteAPI
@@ -1025,7 +1028,8 @@ def test_business_writes_migrate_to_graph_candidate_selection(tmp_path):
         graph = GraphService(None, relation_reader=SQLRelationStore(pool=pool))
         consumer = GraphSupplement(graph, reader, index, embedder, profile)
         anchor = reader.read_authorized(uris[1], ctx)
-        selected = consumer.select("Use the editor for development.", [anchor], [anchor], ctx)
+        with request_usage_scope(ctx):
+            selected = consumer.select("Use the editor for development.", [anchor], [anchor], ctx)
         candidate = next(item for item in selected["selected"] if item["uri"] == uris[0])
         assert candidate["incoming"]
         assert candidate["visited_endpoint_similarity"] == pytest.approx(1.0)
@@ -1050,7 +1054,8 @@ def test_business_writes_migrate_to_graph_candidate_selection(tmp_path):
             def formatter(items, allocation):
                 return normal_service._format_working_set(items, allocation, query=query)
 
-            delivered = consumer.deliver(baseline, query, stats, ctx, budget, formatter)
+            with request_usage_scope(ctx):
+                delivered = consumer.deliver(baseline, query, stats, ctx, budget, formatter)
             assert [item["uri"] for item in delivered] == [uris[1], uris[0]]
             assert formatter(delivered, budget).startswith(formatter(baseline, budget))
             assert "Use the editor for development." in formatter(delivered, budget)
@@ -1992,7 +1997,9 @@ def _run_crash_recovery_job(cfg, kind, job_id, artifact, original_task, prefligh
             def after_batch(**fields):
                 progress(**fields)
                 if fields.get('index_records') == 1:
-                    checkpoint.send([r.id for r in indexes.vector.iter_records()])
+                    vector = indexes.vector
+                    scan = getattr(vector, 'iter_recovery_records', vector.iter_records)
+                    checkpoint.send([r.id for r in scan()])
                     if fault == 'delayed_refresh':
                         raise RuntimeError('injected index failure after first batch')
                     threading.Event().wait()
