@@ -13,6 +13,7 @@ import pytest
 from providers.unified_config import KnowledgeBaseConfig, OgMemConfig
 from service.migration.storage import storage
 from tests.migration_support import MigrationHarness as MigrationService
+from tests.migration_support import iter_vector_records_for_recovery
 
 pytestmark = [
     pytest.mark.integration,
@@ -1997,9 +1998,7 @@ def _run_crash_recovery_job(cfg, kind, job_id, artifact, original_task, prefligh
             def after_batch(**fields):
                 progress(**fields)
                 if fields.get('index_records') == 1:
-                    vector = indexes.vector
-                    scan = getattr(vector, 'iter_recovery_records', vector.iter_records)
-                    checkpoint.send([r.id for r in scan()])
+                    checkpoint.send([r.id for r in iter_vector_records_for_recovery(indexes.vector)])
                     if fault == 'delayed_refresh':
                         raise RuntimeError('injected index failure after first batch')
                     threading.Event().wait()
