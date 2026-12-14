@@ -31,6 +31,7 @@ def new_config(backend, label):
 def test_sql_export_reads_all_datasets_from_one_transaction(tmp_path, monkeypatch):
     import psycopg2
 
+    from fs.sql_adapter.pool import PoolAdapterMixin
     from service.migration.executor import ExecutorStore
     from service.migration.snapshot import SourceSnapshot
     from service.migration.storage import SQLStorage
@@ -52,7 +53,7 @@ def test_sql_export_reads_all_datasets_from_one_transaction(tmp_path, monkeypatc
 
             with closing(psycopg2.connect(cfg.sql_connection_string)) as writer, writer, writer.cursor() as cur:
                 account = data['archives'][0]['account_id']
-                cur.execute("SELECT set_config('app.account_id', %s, true)", (account,))
+                PoolAdapterMixin.bind_tenant(writer, account)
                 cur.execute("UPDATE session_archives SET overview=%s", ('changed between datasets',))
                 assert cur.rowcount == 1
                 cur.execute("UPDATE relation_edges SET reason=%s", ('changed between datasets',))

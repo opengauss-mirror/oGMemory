@@ -16,6 +16,12 @@ from service.migration.executor import ExecutorStore as MaintenanceStore
 from service.migration.recovery import RecoveryImport
 
 
+def iter_vector_records_for_recovery(index):
+    """Scan the same vector scope when comparing recovery checkpoints."""
+    scan = getattr(index, "iter_recovery_records", index.iter_records)
+    return scan()
+
+
 class MemoryBackup:
     """In-memory byte transport fixture backup, never used for real backends."""
     def __init__(self, client):

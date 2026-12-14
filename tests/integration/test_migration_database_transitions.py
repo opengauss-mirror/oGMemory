@@ -102,6 +102,7 @@ def _kill_recover_and_retry(cfg, package, tmp_path, original_archives, original_
     from server.service_factory import close_service, create_service
     from service.migration.instance import InstanceMigration
     from service.migration.jobs import InstanceJobs
+    from tests.migration_support import iter_vector_records_for_recovery
 
     cfg.role_control_enabled, cfg.root_api_key = True, uuid4().hex
     cfg.migration_workspace = str(tmp_path / 'control')
@@ -131,7 +132,8 @@ def _kill_recover_and_retry(cfg, package, tmp_path, original_archives, original_
             return process
 
         def vectors():
-            return {r.id: r for r in observer._get_shared_vector_index().iter_records()}
+            index = observer._get_shared_vector_index()
+            return {record.id: record for record in iter_vector_records_for_recovery(index)}
         original_vectors = vectors()
         assert original_vectors
         worker = start('import', task, artifact, None, preview, sender)
