@@ -13,6 +13,7 @@ import logging
 import os
 import re as _re
 import threading
+from collections import Counter
 from collections.abc import Mapping
 from concurrent.futures import Future, ThreadPoolExecutor, wait
 from contextlib import ExitStack, contextmanager, nullcontext
@@ -586,6 +587,9 @@ def _seed_hit_to_working_set_item(hit: SeedHit) -> dict:
 
 def _retrieved_block_to_seed_hit(hit) -> SeedHit:
     metadata = {"source": "prefetch"}
+    source_metadata = getattr(hit, "metadata", None) or {}
+    if source_metadata.get("scene_expanded"):
+        metadata["scene_expanded"] = True
     if unit_key := memory_unit_key(getattr(hit, "metadata", None)):
         metadata["unit_key"] = unit_key
     return SeedHit(
@@ -3095,6 +3099,8 @@ class MemoryService:
             read_api = self.get_read_api()
             agfs_retrieval = self._agfs_retrieval_enabled
             query_vector = None if agfs_retrieval else read_api.prepare_query_vector(query)
+            if self._cfg.retrieval_decision_rerank_enabled:
+                stats["decision_query_vector_available"] = bool(query_vector)
             graph_kwargs = dict(include_debug=True,collect_graph_supplement=True) if self._graph_enabled() else {}
             summary_search = partial(
                 read_api.search_memory, query=query, ctx=ctx, top_k=1,
@@ -3200,7 +3206,15 @@ class MemoryService:
                 logger.debug("L0 summary search failed: %s", exc)
         except Exception as exc:
             logger.warning("Working set search failed: %s", exc)
-            return [], [], {}
+            return (
+                [],
+                [],
+                {
+                    "decision_query_vector_available": stats.get(
+                        "decision_query_vector_available", False
+                    )
+                },
+            )
         finally:
             if summary is not None:
                 wait((summary,))
@@ -4132,8 +4146,20 @@ class MemoryService:
             self._decision_client = self._bind_model_usage(JevDecisionClient(config))
         return self._decision_client
 
-    def _rerank_decision_evidence(self, query, working_set):
+    def _rerank_decision_evidence(self, query, working_set, *, query_vector_available=False):
         if not self._cfg.retrieval_decision_rerank_enabled:
+            return working_set, None
+        config = self._cfg.decision
+        if (
+            config is not None
+            and config.supports_retrieval_capacity()
+            and (
+                self._graph_enabled()
+                or self._agfs_retrieval_enabled
+                or (self._cfg.retrieval_hybrid_enabled and self._cfg.retrieval_semantic_weight <= 0)
+                or not query_vector_available
+            )
+        ):
             return working_set, None
         client = self.get_decision_client()
         if client is None:
@@ -5934,6 +5960,7 @@ class MemoryService:
         except Exception as exc:
             logger.warning("assemble pending injection merge failed: %s", exc)
 
+        query_vector_available = search_stats.pop("decision_query_vector_available", False)
         delivery_stats = {}
         if any(item.get("category") != "code" for item in working_set):
             graph_items = [item for item in working_set
@@ -5953,7 +5980,11 @@ class MemoryService:
                     graph_items, lambda uri, read_ctx, **kwargs: self.get_read_api().read_memory(uri, read_ctx, **kwargs), ctx)
                 working_set.extend(graph_items)
             search_stats["evidence_delivery"] = delivery_stats
-            working_set, decision_stats = self._rerank_decision_evidence(query, working_set)
+            working_set, decision_stats = self._rerank_decision_evidence(
+                query,
+                working_set,
+                query_vector_available=query_vector_available,
+            )
             if decision_stats is not None:
                 search_stats["decision_rerank"] = decision_stats
 
@@ -6287,9 +6318,24 @@ class MemoryService:
 
             response = self._to_response(result)
             if topic_buffer is not None and injection_snapshot is not None:
+                consumed_uris = delivery_stats.get("delivered_uris", []) if working_set_msg else []
+                consumed_units = (
+                    delivery_stats.get("delivered_units", []) if working_set_msg else []
+                )
+                if (
+                    self._cfg.retrieval_decision_rerank_enabled
+                    and self._cfg.decision is not None
+                    and self._cfg.decision.supports_retrieval_capacity()
+                ):
+                    # Unit rendering also records its URI; only excess occurrences
+                    # represent whole-node delivery. Keep public delivery stats intact.
+                    whole_counts = Counter(consumed_uris)
+                    whole_counts.subtract(unit["uri"] for unit in consumed_units)
+                    consumed_uris = [uri for uri, count in whole_counts.items() if count > 0]
                 topic_buffer.consume_injection(
-                    injection_snapshot, delivery_stats.get("delivered_uris", []) if working_set_msg else [],
-                    delivered_units=delivery_stats.get("delivered_units", []) if working_set_msg else [],
+                    injection_snapshot,
+                    consumed_uris,
+                    delivered_units=consumed_units,
                 )
             return response
         except Exception as exc:

@@ -95,16 +95,22 @@ def hydrate_evidence(items, read_memory, ctx, limits=LIMITS, *, read_many=None):
             entry["reason"] = "graph_snapshot_changed"
             continue
         hydrated_item = {**item, "uri": uri}
-        for key, field in (("abstract", "abstract"), ("overview", "overview"),
-                           ("content", "content_excerpt"), ("category", "category")):
+        for key in ("abstract", "overview", "content", "category", "context_type"):
+            field = "content_excerpt" if key == "content" else key
             value = getattr(block, field, None)
-            if isinstance(value, str):
+            if isinstance(value, str) and (key != "context_type" or value):
                 hydrated_item[key] = value
         metadata = getattr(block, "metadata", None)
         hydrated_item["metadata"] = {
-            **(item.get("metadata") or {}),
+            **{
+                key: value
+                for key, value in (item.get("metadata") or {}).items()
+                if key not in {"when", "who"}
+            },
             **(metadata if isinstance(metadata, dict) else {}),
         }
+        if (item.get("metadata") or {}).get("scene_expanded"):
+            hydrated_item["metadata"]["scene_expanded"] = True
         content = hydrated_item.get("content", "")
         length = _size(content)
         entry.update(content_chars=len(content), content_bytes=length)

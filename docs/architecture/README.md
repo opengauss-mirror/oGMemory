@@ -326,7 +326,7 @@ flowchart LR
 2. **Seed Recall (`SeedRetriever`)**: Runs vector similarity search—or fuses vector and inverted-index matches (`opengauss_native` BM25 / `sqlite_fts`) via weighted RRF (`rrf_k=60`) when `retrieval.hybrid_enabled: true`. In `vector_free` mode, queries AGFS SQLite FTS5 or literal scan directly.
 3. **Hierarchical Expansion (`HierarchicalSearcher`)**: Uses L0 abstracts and L1 directory overviews as focused signposts to traverse down to L2 evidence with score propagation (`α·child + (1-α)·parent`). Set `retrieval.expand_hierarchy: false` to bypass expansion and search L2 directly.
 4. **Hotness & Valid-Fact Ranking**: Combines recency/access hotness (7-day half-life, `hotness_alpha=0.2`), Dreaming `recall_eligible()` temporal validity, and `current_fact_ranking` lexical scoring over hydrated current bodies.
-5. **Optional Enrichment & Reranking**: Applies Scene retrieval augmentation, zero-LLM 1-hop/2-hop SemanticContextGraph expansion, and optional JEV decision reranking (`retrieval.decision_rerank_enabled: true`, reordering only ACL-hydrated ordinary memories without altering admission or budgets).
+5. **Optional Enrichment & Reranking**: Applies Scene retrieval augmentation, zero-LLM 1-hop/2-hop SemanticContextGraph expansion, and optional JEV decision reranking (`retrieval.decision_rerank_enabled: true`, generic models reorder only; fixed-capacity JEV 1.14 models batch ACL-hydrated ordinary memories and summaries, then retain probabilities >= 0.35 with a top-three floor; native admission and budgets remain unchanged).
 
 ### 5.3 4-Tier `TokenBudget` & KV-Cache Slot Ordering
 
