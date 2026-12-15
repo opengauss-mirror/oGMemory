@@ -6,13 +6,16 @@ from contextlib import nullcontext
 from core.agfs_layout import LEXICAL_OUTBOX_DIR, SHARED_CONTENT_DIRECTORY
 from service.migration.package import PackageError
 
+FEEDBACK_TABLES = frozenset({
+    'feedback_clock', 'feedback_log', 'feedback_dependencies', 'feedback_utility_history', 'feedback_revocations',
+})
 SQL_BUSINESS_TABLES = frozenset({
     'context_nodes', 'relation_edges', 'session_archives', 'outbox_events',
     'edge_projection_jobs', 'dream_recalls', 'extraction_work_accounts',
     'code_workspace_sync_roots', 'trace_events', 'trace_sessions', 'trace_session_events',
     'skill_candidates', 'skill_candidate_evidence', 'skill_example_evidence',
     'skill_work_accounts', 'tool_result_artifacts',
-    'feedback_clock', 'feedback_log', 'feedback_dependencies', 'feedback_utility_history', 'feedback_revocations',
+    *FEEDBACK_TABLES,
     'spaces', 'space_members', 'space_source_bindings', 'space_rules',
     'space_rule_revisions', 'space_rule_runtime', 'space_items',
     'space_item_sources', 'space_read_acl', 'space_jobs', 'space_requests',

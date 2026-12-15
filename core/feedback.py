@@ -16,7 +16,7 @@ from retrieval.identity import canonical_uri
 # Provisional P0 parameters. Changing any of these requires a new projection version.
 ALGORITHM_VERSION = "feedback-beta-v2"
 _TIER_WEIGHT = {"verifier": 1.0, "user": 0.8, "tool": 0.5, "judge": 0.25}
-_REWARD = {"success": 1, "useful": 1, "failure": 0, "incorrect": 0, "irrelevant": 0}
+_REWARD = {"success": 1, "failure": 0}
 
 
 def feedback_owners(ctx: RequestContext) -> frozenset[str]:
@@ -385,6 +385,7 @@ def task_evidence(row, run, binding):
         not run
         or not binding
         or row["subject_type"] != "task"
+        or row.get("verdict") not in _REWARD
         or row.get("run_id") != run["run_id"]
         or row["subject_id"] != run["run_id"]
         or not row.get("observed_at")
@@ -533,7 +534,6 @@ def contributions(ctx, manifests, events, *, run=None, binding=None, receipts=()
             if e.get("scope_id", scope) == scope
             and e.get("phase") == "first"
             and task_evidence(e, run, binding)
-            and e["verdict"] in ("success", "failure")
         ]
     )
     if not outcome:

@@ -43,25 +43,23 @@ def db():
         pool.close_all()
 
 
-def test_sql_revoke_child_never_revives_parent(db):
+@pytest.mark.parametrize("operation", ["session", "source"])
+def test_sql_revoke_child_never_revives_parent(db, operation):
     store, ctx = db
     trace = f"ctx://{ctx.account_id}/traces/s1/turns/t1"
-    record = dict(ASSESSMENT, source_ref=trace)
-    store.save_assessment(ctx, record)
-    store.save_assessment(
-        ctx,
-        dict(
-            record,
-            assessment_id="a2",
-            event_id="e2",
-            supersedes_id="a1",
-            verdict="failure",
-            source_ref=trace + "-later",
-        ),
-    )
-    store.revoke_source(ctx, trace + "-later")
+    parent = dict(ASSESSMENT, source_ref=trace)
+    store.save_assessment(ctx, parent)
+    child = dict(parent, assessment_id="a2", event_id="e2", supersedes_id="a1")
+    if operation == "session":
+        later = replace(ctx, session_id="s2")
+        store.save_assessment(later, dict(child, verdict="retracted", source_ref=""))
+        assert not store.outcomes(ctx, trace)
+        store.delete_session(later, later.session_id)
+    else:
+        store.save_assessment(ctx, dict(child, verdict="failure", source_ref=trace + "-later"))
+        store.revoke_source(ctx, trace + "-later")
+        assert not store.outcomes(ctx, trace + "-later")
     assert not store.outcomes(ctx, trace)
-    assert not store.outcomes(ctx, trace + "-later")
 
 
 def test_sql_revoked_source_and_erased_session_deny_queued_tool_replay(db):
@@ -148,33 +146,14 @@ def test_sql_disabled_observation_can_still_erase_session(db):
     from fs.sql_adapter.feedback_store import SQLFeedbackStore
 
     store, ctx = db
-    store.save_manifest(ctx, dict(MANIFEST, items=[]))
     cleanup = SQLFeedbackStore(store._shared_pool, ensure=False)
+    cleanup.delete_session(ctx, ctx.session_id)
+    cleanup.delete_user(ctx)
+    assert store.watermark(ctx) == 0
+    store.save_manifest(ctx, dict(MANIFEST, items=[]))
     cleanup.delete_session(ctx, ctx.session_id)
     with pytest.raises(AccessDeniedError):
         store.get_manifest(ctx, "r1")
-
-
-def test_erasing_a_correction_session_does_not_restore_an_older_outcome(db):
-    store, ctx = db
-    trace = f"ctx://{ctx.account_id}/traces/s1/turns/first"
-    parent = dict(ASSESSMENT, source_ref=trace)
-    store.save_assessment(ctx, parent)
-    later = replace(ctx, session_id="s2")
-    store.save_assessment(
-        later,
-        dict(
-            parent,
-            source_ref="",
-            assessment_id="a2",
-            event_id="e2",
-            verdict="retracted",
-            supersedes_id="a1",
-        ),
-    )
-    assert not store.outcomes(ctx, trace)
-    store.delete_session(later, later.session_id)
-    assert not store.outcomes(ctx, trace)
 
 
 def register(store, ctx):
@@ -249,18 +228,22 @@ def revision(event_id, parent, exposure="not_injected"):
     )
 
 
-def test_sql_correction_invalidates_current_preserves_frozen_watermark_and_retracts_one_group(db):
-    store, ctx = db
+def confirm_two(store, ctx, **changes):
     register(store, ctx)
-    first = manifest(ctx)
-    store.save_manifest(
-        ctx,
-        dict(first, items=first["items"] + [dict(first["items"][0], item_id="i2", unit_key="pdf")]),
-    )
+    m = manifest(ctx)
+    first = m["items"][0]
+    second = dict(first, item_id="i2", **changes)
+    store.save_manifest(ctx, dict(m, items=[first, second]))
     store.save_binding(ctx, dict(CHAIN, calls=[dict(CALL, items=[["r1", "i1"], ["r1", "i2"]])]))
     for receipt in [RECEIPT, dict(RECEIPT, item_id="i2", event_id="e2")]:
         store.save_receipt(ctx, receipt, client_id="host")
     store.save_assessment(ctx, RESULT)
+    return first
+
+
+def test_sql_correction_invalidates_current_preserves_frozen_watermark_and_retracts_one_group(db):
+    store, ctx = db
+    confirm_two(store, ctx, unit_key="pdf")
     before = store.rebuild(ctx, as_of=LATER, gamma=0.5)
     assert len(before) == 2
     water = before[0]["input_watermark"]
@@ -445,8 +428,18 @@ def test_sql_strict_context_does_not_delegate_to_another_user_or_agent(db):
     with tenant_scope(DBTenantScope.from_context(ctx)):
         assert store.get_manifest(ctx, "r1")["owner_space"] == ctx.user_space_name()
         for other in (replace(ctx, user_id="bob"), replace(ctx, agent_id="reader")):
-            with pytest.raises((AccessDeniedError, PermissionError)):
+            with pytest.raises(AccessDeniedError):
                 store.get_manifest(other, "r1")
+    for op in (store.outcomes, store.revoke_source):
+        with pytest.raises(AccessDeniedError):
+            op(ctx, "ctx://foreign/traces/s1/turns/t1")
+    foreign = replace(ctx, account_id="foreign")
+    for mode in ("strict", "tenant_admin", "system_worker"):
+        with tenant_scope(replace(DBTenantScope.from_context(ctx), scope_mode=mode)):
+            with pytest.raises(AccessDeniedError):
+                store.utilities(foreign)
+            with pytest.raises(AccessDeniedError):
+                register(store, foreign)
     narrow = replace(ctx, visible_owner_spaces=(ctx.user_space_name(),))
     with tenant_scope(DBTenantScope.from_context(narrow)):
         assert store.utilities(narrow) == []
@@ -506,18 +499,27 @@ def test_sql_cannot_attach_items_after_submission(db, child_first):
     assert store.watermark(ctx) == before
 
 
-def test_sql_revoke_source_under_narrower_authority_cannot_restore_old_view(db):
+@pytest.mark.parametrize("operation", ["session", "source"])
+def test_sql_revoke_under_narrower_authority_cannot_restore_old_view(db, operation):
     store, ctx = db
     prepare(store, ctx)
+    store.save_receipt(replace(ctx, session_id="s2"), RECEIPT, client_id="host")
     store.save_assessment(ctx, RESULT)
-    store.save_receipt(ctx, RECEIPT, client_id="host")
+    # Leave a materialized snapshot newer than either input.
+    store.save_assessment(
+        ctx, dict(RESULT, assessment_id="f", event_id="f", phase="final", source_ref="end")
+    )
     assert store.rebuild(ctx, as_of=AT)
     narrowed = replace(ctx, visible_owner_spaces=("user:alice",))
-    store.revoke_source(narrowed, "result")
+    if operation == "session":
+        store.delete_session(narrowed, "s2")
+        assert store.outcomes(ctx, "result") == {"first": "success"}
+    else:
+        store.revoke_source(narrowed, "result")
+        with pytest.raises(AccessDeniedError):
+            store.save_assessment(ctx, RESULT)
     assert not store.utilities(ctx, as_of=AT)
     assert not store.rebuild(ctx, as_of=AT)
-    with pytest.raises(AccessDeniedError):
-        store.save_assessment(ctx, RESULT)
 
 
 def test_sql_ready_zero_is_distinct_from_pending_and_states_do_not_mix(db):
@@ -568,13 +570,15 @@ def test_sql_phase_without_a_verified_target_is_not_success(db):
     store, ctx = db
     store.save_assessment(ctx, RESULT)
     assert store.outcomes(ctx, "result") == {"first": "unknown"}
-    register(store, ctx)
-    store.save_binding(ctx, CHAIN)
+    store.register_run(ctx, dict(RUN, deadline=LATER))
+    store.save_binding(ctx, dict(CHAIN, terminal_ref="done"))
     assert store.outcomes(ctx, "result") == {"first": "success"}
-    opinion = dict(RESULT, source_tier="user", source_ref="opinion")
-    for phase in ("first", "final"):
-        store.save_assessment(ctx, dict(opinion, assessment_id=phase, event_id=phase, phase=phase))
-    assert store.outcomes(ctx, "opinion") == {"first": "unknown", "final": "unknown"}
+    for ref, patch in (("opinion", dict(source_tier="user")), ("label", dict(verdict="useful"))):
+        row = dict(RESULT, source_ref=ref, **patch)
+        for phase in ("first", "final"):
+            key = ref + phase
+            store.save_assessment(ctx, dict(row, assessment_id=key, event_id=key, phase=phase))
+        assert store.outcomes(ctx, ref) == {"first": "unknown", "final": "unknown"}
 
 
 def test_sql_late_confirmed_replacement_does_not_change_frozen_history(db):
@@ -592,16 +596,29 @@ def test_sql_late_confirmed_replacement_does_not_change_frozen_history(db):
 
 def test_sql_source_erasure_drops_only_linked_generation_and_all_its_copies(db):
     store, ctx = db
-    register(store, ctx)
-    m = manifest(ctx)
-    first = m["items"][0]
-    second = dict(first, item_id="i2", uri=first["uri"] + "-other")
-    store.save_manifest(ctx, dict(m, items=[first, second]))
-    store.save_binding(ctx, dict(CHAIN, calls=[dict(CALL, items=[["r1", "i1"], ["r1", "i2"]])]))
-    store.save_receipt(ctx, RECEIPT, client_id="host")
-    store.save_receipt(ctx, dict(RECEIPT, event_id="other", item_id="i2"), client_id="host")
-    store.save_assessment(ctx, RESULT)
-    assert len(store.rebuild(ctx, as_of=AT)) == 2
+    first = confirm_two(
+        store, ctx, uri=f"ctx://{ctx.account_id}/agents/writer/memories/tools/other"
+    )
+    before = store.rebuild(ctx, as_of=AT)
+    assert len(before) == 2
+    item = dict(
+        RESULT,
+        subject_type="item",
+        subject_id="i1",
+        retrieval_id="r1",
+        item_id="i1",
+        verdict="useful",
+    )
+    store.save_assessment(ctx, dict(item, assessment_id="i", event_id="i", source_ref="opinion"))
+    store.save_assessment(
+        ctx, dict(item, assessment_id="j", event_id="j", source_ref="edit", supersedes_id="i")
+    )
+    store.revoke_source(ctx, "edit")
+    assert store.outcomes(ctx, "result") == {"first": "success"}
+    assert store.utilities(ctx, as_of=AT, watermark=before[0]["input_watermark"]) == before
+    with store._cursor(ctx, write=False) as cur:
+        rows = store._records(cur, ctx, "run1")
+        assert [r["assessment_id"] for k, r in rows if k == "assessment"] == ["a1"]
     store.revoke_source(ctx, first["uri"] + "/content.md")
     assert len(store.utilities(ctx, as_of=AT)) == 1
     assert len(store.rebuild(ctx, as_of=AT)) == 1
