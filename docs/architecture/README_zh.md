@@ -331,7 +331,7 @@ flowchart LR
 2. **混合与无向量召回（`SeedRetriever`）**：`default` 模式下支持纯向量检索，或在 `retrieval.hybrid_enabled: true` 时并行查询向量库与倒排索引（`opengauss_native` BM25 / `sqlite_fts`）并按加权 RRF（`rrf_k=60`）融合；`vector_free` 模式直接走 AGFS + SQLite FTS5 或字面扫描。
 3. **L0/L1 → L2 分层展开（`HierarchicalSearcher`）**：利用聚焦的 L0 摘要与 L1 概述作为目录路标递归展开子节点，通过分数传播公式将强匹配父主题的信号传递给其下 L2 正文，解决长文档向量信号被稀释的召回盲区。配置 `retrieval.expand_hierarchy: false` 可关闭展开直查 L2。
 4. **热度与有效事实过滤**：结合 `hotness_score`（默认半衰期 7 天、`hotness_alpha=0.2`）、Dreaming `recall_eligible()` 时效判定及 `current_fact_ranking` 排序，优先返回当前有效、高信噪比证据。
-5. **可选增强与重排**：按部署配置依次叠加场景记忆补充、语义关系图一/二跳邻居（零检索期 LLM）及 JEV 决策重排（`retrieval.decision_rerank_enabled: true`，仅重排已水合普通记忆候选，不改变准入与预算）。
+5. **可选增强与重排**：按部署配置依次叠加场景记忆补充、语义关系图一/二跳邻居（零检索期 LLM）及 JEV 决策重排（`retrieval.decision_rerank_enabled: true`，通用模型仅排序；固定容量 JEV 1.14 模型对授权水合普通记忆及摘要分批评分，保留概率 >= 0.35 并保底前三条，沿用原生准入与预算）。
 
 ### 5.3 四级优先级 Token 预算与 KV-Cache 友好排布
 
