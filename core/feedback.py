@@ -7,6 +7,7 @@ from collections import defaultdict
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from hashlib import sha256
+from typing import NamedTuple
 
 from core.evidence import digest as digest
 from core.models import RequestContext
@@ -18,9 +19,12 @@ _TIER_WEIGHT = {"verifier": 1.0, "user": 0.8, "tool": 0.5, "judge": 0.25}
 _REWARD = {"success": 1, "useful": 1, "failure": 0, "incorrect": 0, "irrelevant": 0}
 
 
+def feedback_owners(ctx: RequestContext) -> frozenset[str]:
+    return frozenset(ctx.visible_owner_spaces or (ctx.user_space_name(), ctx.agent_space_name()))
+
+
 def feedback_scope(ctx: RequestContext) -> str:
-    owners = ctx.visible_owner_spaces or (ctx.user_space_name(), ctx.agent_space_name())
-    return digest(ctx.account_id, ctx.user_id, ctx.agent_id, sorted(set(owners)))
+    return digest(ctx.account_id, ctx.user_id, ctx.agent_id, sorted(feedback_owners(ctx)))
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -33,11 +37,10 @@ class _Scoped:
 
 def access_scope(ctx):
     # Compare equivalent grants without pooling arbitrary private spaces.
-    owners = ctx.visible_owner_spaces or (ctx.user_space_name(), ctx.agent_space_name())
     return digest(
         ctx.account_id,
         ctx.agent_id,
-        sorted({("self" if o == ctx.user_space_name() else o) for o in owners}),
+        sorted({("self" if o == ctx.user_space_name() else o) for o in feedback_owners(ctx)}),
     )
 
 
@@ -272,10 +275,20 @@ def _full(item):
     )
 
 
-def receipt_key(row):
-    return tuple(
-        row[name] for name in ("run_id", "attempt_id", "model_call_id", "retrieval_id", "item_id")
-    )
+class CallItemKey(NamedTuple):
+    run_id: str
+    attempt_id: str
+    model_call_id: str
+    retrieval_id: str
+    item_id: str
+
+    @classmethod
+    def from_receipt(cls, receipt):
+        return cls(*(receipt[name] for name in cls._fields))
+
+    @classmethod
+    def from_call(cls, run_id, call, pair):
+        return cls(run_id, call["attempt_id"], call["model_call_id"], *pair)
 
 
 def chain_heads(records, id_field):
@@ -366,6 +379,39 @@ def first_calls(run, binding):
     return binding["calls"]
 
 
+def task_evidence(row, run, binding):
+    """Verify attribution and evidence before applying outcome or learning policy."""
+    if (
+        not run
+        or not binding
+        or row["subject_type"] != "task"
+        or row.get("run_id") != run["run_id"]
+        or row["subject_id"] != run["run_id"]
+        or not row.get("observed_at")
+        or not row.get("source_ref")
+    ):
+        return False
+    target = row.get("target_receipt_id")
+    matched = bool(target) and target == binding.get("target_receipt_id")
+    if row.get("phase") == "first":
+        if not matched or not first_calls(run, binding):
+            return False
+    elif row.get("phase") == "final":
+        if (
+            not binding.get("terminal_ref")
+            or not run.get("deadline")
+            or timestamp(row["observed_at"]) > timestamp(run["deadline"])
+        ):
+            return False
+    else:
+        return False
+    if row["source_tier"] == "verifier":
+        return bool(row.get("verifier_version"))
+    if row["source_tier"] == "tool":
+        return matched and row["verdict"] == "failure" and row.get("reason") == "target_rejected"
+    return True
+
+
 _SIGNATURE = ("task_signature", "signature_method", "signature_version", "signature_input_ref")
 
 
@@ -402,14 +448,12 @@ def delivered_unit(ctx, item):
 
 def exposure_groups(ctx, manifests, run, binding, receipts):
     calls = first_calls(run, binding)
-    if not calls or (
-        ctx.visible_owner_spaces and ctx.agent_space_name() not in ctx.visible_owner_spaces
-    ):
+    if not calls or ctx.agent_space_name() not in feedback_owners(ctx):
         return []
     heads = {}
     for _, r in chain_heads(receipts, "event_id"):
         if r.get("receipt_channel", "regular") == "regular" and r["run_id"] == run["run_id"]:
-            heads.setdefault(receipt_key(r), r)
+            heads.setdefault(CallItemKey.from_receipt(r), r)
     groups = defaultdict(list)
     for m in manifests:
         if (
@@ -452,7 +496,7 @@ def exposure_groups(ctx, manifests, run, binding, receipts):
             for call in calls:
                 if manifest["completed_seq"] >= call["submitted_seq"]:
                     continue
-                key = (run["run_id"], call["attempt_id"], call["model_call_id"], *pair)
+                key = CallItemKey.from_call(run["run_id"], call, pair)
                 group["call_items"].append(list(key))
                 if pair not in call["items"]:
                     group["unbound"] += 1
@@ -487,18 +531,8 @@ def contributions(ctx, manifests, events, *, run=None, binding=None, receipts=()
             e
             for e in active_assessments(events)
             if e.get("scope_id", scope) == scope
-            and e["subject_type"] == "task"
             and e.get("phase") == "first"
-            and e.get("run_id") == e["subject_id"] == run["run_id"]
-            and e.get("target_receipt_id")
-            and e["target_receipt_id"] == binding.get("target_receipt_id")
-            and e.get("observed_at")
-            and e.get("source_ref")
-            and (e["source_tier"] != "verifier" or e.get("verifier_version"))
-            and (
-                e["source_tier"] != "tool"
-                or (e["verdict"] == "failure" and e.get("reason") == "target_rejected")
-            )
+            and task_evidence(e, run, binding)
             and e["verdict"] in ("success", "failure")
         ]
     )

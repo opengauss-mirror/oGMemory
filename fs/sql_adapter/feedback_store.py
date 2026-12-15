@@ -12,6 +12,7 @@ from datetime import UTC, datetime
 from core.errors import AccessDeniedError
 from core.feedback import (
     Assessment,
+    CallItemKey,
     DeliveryItem,
     FirstAttempt,
     RetrievalManifest,
@@ -24,10 +25,10 @@ from core.feedback import (
     delivered_unit,
     digest,
     exposure_groups,
+    feedback_owners,
     feedback_scope,
-    first_calls,
     project,
-    receipt_key,
+    task_evidence,
     timestamp,
     validate_fragment,
     winner,
@@ -57,9 +58,10 @@ def _bind(ctx, data):
         active
         and active.scope_mode == "strict"
         and (
-            active.user_id != ctx.user_id
+            active.account_id != ctx.account_id
+            or active.user_id != ctx.user_id
             or (active.agent_id and active.agent_id != ctx.agent_id)
-            or not set(ctx.visible_owner_spaces).issubset(active.owner_spaces)
+            or not feedback_owners(ctx).issubset(active.owner_spaces)
         )
     ):
         raise AccessDeniedError("feedback", ctx.account_id, "unrelated database scope")
@@ -90,8 +92,7 @@ def scoped_observation(ctx, row):
     kind = {"users": "user", "agents": "agent", "spaces": "space"}.get(parts[0])
     if kind and len(parts) > 1:
         owner = f"{kind}:{parts[1]}"
-        allowed = ctx.visible_owner_spaces or (ctx.user_space_name(), ctx.agent_space_name())
-        if owner not in allowed:
+        if owner not in feedback_owners(ctx):
             raise AccessDeniedError("feedback", ctx.account_id, "unrelated owner")
     elif parts[0] == "resources":
         owner = f"resource:{ctx.account_id}"
@@ -245,7 +246,7 @@ def _check_revision(rows, row, kind):
     parent = row.get("supersedes_id")
     current = row[identifier]
     if kind == "receipt":
-        subject = receipt_key
+        subject = CallItemKey.from_receipt
     else:
         keys = (
             ("run_id", "client_id")
@@ -276,37 +277,39 @@ def _check_revision(rows, row, kind):
     index = {r[identifier]: r for r in rows}
     if parent and parent not in index and kind == "assessment":
         raise AccessDeniedError("feedback", row["account_id"], "unavailable parent")
+
+    def validate_edge(old, new):
+        if subject(old) != subject(new):
+            raise ValueError("Revision subject changed")
+        if kind == "binding":
+            # Only a reservation without submission evidence can still be completed.
+            submitted = {(c["attempt_id"], c["model_call_id"]): c for c in new["calls"]}
+            for call in old["calls"]:
+                key = call["attempt_id"], call["model_call_id"]
+                if call.get("submission_ref") and submitted.get(key) != call:
+                    raise ValueError("A submitted request cannot be replaced")
+
     for child in rows:
-        if child.get("supersedes_id") == current and subject(child) != subject(row):
-            raise ValueError("Unrelated pending revision")
+        if child.get("supersedes_id") == current:
+            validate_edge(row, child)
+    if parent in index:
+        validate_edge(index[parent], row)
     while parent:
         if current == parent:
             raise ValueError("Revision cycle")
         if parent not in index:
             break
-        if kind == "binding":
-            old = {
-                (c["attempt_id"], c["model_call_id"]): c
-                for c in index[parent]["calls"]
-                if c.get("submission_ref")
-            }
-            new = {(c["attempt_id"], c["model_call_id"]): c for c in row["calls"]}
-            for key, call in old.items():
-                if key not in new or any(call[k] != new[key].get(k) for k in call if k != "items"):
-                    raise ValueError("A submitted request cannot be replaced")
-        if subject(row) != subject(index[parent]):
-            raise ValueError("Revision subject changed")
         parent = index[parent]["supersedes_id"]
     return True
 
 
 def _call_matches(binding, receipt):
-    pair = [receipt["retrieval_id"], receipt["item_id"]]
+    key = CallItemKey.from_receipt(receipt)
     return any(
-        (c["attempt_id"], c["model_call_id"]) == (receipt["attempt_id"], receipt["model_call_id"])
-        and pair in c["items"]
-        and c.get("submission_ref")
-        for c in binding["calls"]
+        key == CallItemKey.from_call(binding["run_id"], call, pair)
+        for call in binding["calls"]
+        if call.get("submission_ref")
+        for pair in call["items"]
     )
 
 
@@ -694,30 +697,10 @@ class SQLFeedbackStore(PoolAdapterMixin):
                 if rows:
                     accepted = []
                     for row in rows:
+                        if row["source_tier"] not in ("verifier", "tool"):
+                            continue
                         data = _inputs(self._records(cur, ctx, row["run_id"]))
-                        run, binding = data["run"], data["binding"]
-                        if not run or not binding:
-                            continue
-                        if phase == "first":
-                            if (
-                                not first_calls(run, binding)
-                                or row["target_receipt_id"] != binding["target_receipt_id"]
-                            ):
-                                continue
-                        elif (
-                            not binding.get("terminal_ref")
-                            or not run.get("deadline")
-                            or timestamp(row["observed_at"]) > timestamp(run["deadline"])
-                        ):
-                            continue
-                        if row["source_tier"] == "verifier" and row["verifier_version"]:
-                            accepted.append(row)
-                        elif (
-                            row["source_tier"] == "tool"
-                            and row["verdict"] == "failure"
-                            and row["reason"] == "target_rejected"
-                            and row["target_receipt_id"] == binding["target_receipt_id"]
-                        ):
+                        if task_evidence(row, data["run"], data["binding"]):
                             accepted.append(row)
                     best = winner(accepted)
                     results[phase] = (
@@ -759,7 +742,7 @@ class SQLFeedbackStore(PoolAdapterMixin):
 
     @staticmethod
     def _utilities(cur, ctx, *, as_of=None, watermark=None, **options):
-        if ctx.visible_owner_spaces and ctx.agent_space_name() not in ctx.visible_owner_spaces:
+        if ctx.agent_space_name() not in feedback_owners(ctx):
             return []
         current = _watermark(cur, ctx.account_id)
         if watermark is None:
