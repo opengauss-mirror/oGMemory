@@ -634,6 +634,9 @@ def test_sql_worker_rebuilds_before_publishing_shared_unit(db):
         )
     denied = worker.process_event(event)
     assert not denied.success and denied.error_message == "Feedback agent access denied"
+    worker._config.base_delay_ms = 0
+    stats = worker.run_once(outbox, [ctx.account_id], pending_events=[(event.uri, event)])
+    assert stats["processed"] == 1 and outbox.get_event(ctx.account_id, job).retry_count == 0
     assert store.utilities(peer, as_of=AT, minimum=1) is None
     contribute("carol", "third", "import")
     for viewer, expected in ((ctx, ["export", "import"]), (peer, ["import"])):
@@ -662,6 +665,7 @@ def test_sql_worker_rebuilds_before_publishing_shared_unit(db):
     with patch.object(service._tenant_admin, "list_visible_agent_ids", revoke_after_lookup):
         stale = worker.process_event(event)
     assert not stale.success and stale.error_message == "Feedback authorization changed"
+    assert stale.deferred
     assert [r["task_signature"] for r in store.utilities(peer, as_of=AT, minimum=1)] == ["import"]
     set_owner(ctx.user_id)
     stats = worker.run_once(outbox, [ctx.account_id], pending_events=[(event.uri, event)])
@@ -721,20 +725,22 @@ def test_sql_terminal_rejection_does_not_require_first_request_mapping(
         ctx, dict(rejection, phase="final", target_receipt_id=target, assessment_id="f", event_id="f")
     )
     assert store.outcomes(ctx, "result")["final"] == "unknown"  # A retry may still be underway.
-    end = store.save_task_end(
-        ctx,
-        dict(
-            run_id=RUN["run_id"],
-            client_id=RUN["client_id"],
-            terminal_ref="done",
-            ended_at=LATER,
-            execution_complete=True,
-            target_receipt_ids=receipts,
-            last_result_ref="result",
-        ),
+    end = dict(
+        run_id=RUN["run_id"],
+        client_id=RUN["client_id"],
+        terminal_ref="done",
+        ended_at=LATER,
+        execution_complete=True,
+        target_receipt_ids=receipts,
+        last_result_ref="result",
     )
+    if terminal_ref and expected == "failure":
+        for invalid in (dict(execution_complete=False), dict(target_receipt_ids=[])):
+            with pytest.raises(ValueError, match="Incomplete task end"):
+                store.save_task_end(ctx, end | invalid)
+    end = store.save_task_end(ctx, end)
     assert store.outcomes(ctx, "result") == {"first": "unknown", "final": expected}
-    if not terminal_ref:
+    if expected == "failure":
         retry = dict(
             end,
             terminal_ref="later",
@@ -743,6 +749,9 @@ def test_sql_terminal_rejection_does_not_require_first_request_mapping(
         )
         store.save_task_end(ctx, retry)
         assert store.outcomes(ctx, "result")["final"] == "unknown"
+        if terminal_ref:
+            store.revoke_source(ctx, "later")
+            assert store.outcomes(ctx, "result")["final"] == "failure"
     store.revoke_source(ctx, "done")
     assert store.outcomes(ctx, "result") == {"first": "unknown", "final": "unknown"}
 

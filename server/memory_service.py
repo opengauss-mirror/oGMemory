@@ -3791,7 +3791,7 @@ class MemoryService:
         return store.read_archive_by_id(archive_id, ctx)
 
     def _process_utility_rebuild(self, event):
-        from core.feedback import feedback_owners, feedback_scope
+        from core.feedback import FeedbackAuthorizationPending, feedback_owners, feedback_scope
         from fs.sql_adapter.feedback_store import SQLFeedbackStore
 
         # The queue identifies the owner, never the role or the current grants.
@@ -3811,13 +3811,13 @@ class MemoryService:
                 )
                 row = cur.fetchone()
                 if not row:
-                    raise PermissionError("Inactive feedback owner")
+                    raise FeedbackAuthorizationPending("Inactive feedback owner")
                 authz_rev = row[0]
             visible = self.get_tenant_admin_service().list_visible_agent_ids(account, user, self._cfg)
             allowed = {ctx.user_space_name(), *(f"agent:{v}" for v in visible)}
             original = replace(ctx, visible_owner_spaces=tuple(owner.get("visible_owner_spaces", ())))
             if agent not in visible or not feedback_owners(original).issubset(allowed):
-                raise PermissionError("Feedback agent access denied")
+                raise FeedbackAuthorizationPending("Feedback agent access denied")
             # Older revocation jobs only named the user. The store checks the exact scope hash.
             scope = event.payload.get("scope_id")
             if not scope or scope == feedback_scope(original):

@@ -255,9 +255,14 @@ class OutboxWorker:
                                         deferred=not error.terminal, moved_to_dlq=error.terminal)
                 return WorkerResult(event_id=event.event_id, success=True, records_upserted=0)
             elif event_type == "REBUILD_UTILITY":
+                from core.feedback import FeedbackAuthorizationPending
+
                 if self._utility_rebuild_handler is None:
                     raise RuntimeError("utility rebuild handler is unavailable")
-                self._utility_rebuild_handler(event)
+                try:
+                    self._utility_rebuild_handler(event)
+                except FeedbackAuthorizationPending as error:
+                    return WorkerResult(event_id=event.event_id, success=False, error_message=str(error), deferred=True)
                 return WorkerResult(event_id=event.event_id, success=True)
             elif event_type == "EXTRACT_AGENT_MEMORY":
                 if self._agent_memory_handler is None:

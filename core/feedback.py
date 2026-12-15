@@ -19,6 +19,10 @@ _TIER_WEIGHT = {"verifier": 1.0, "user": 0.8, "tool": 0.5, "judge": 0.25}
 _REWARD = {"success": 1, "failure": 0}
 
 
+class FeedbackAuthorizationPending(PermissionError):
+    """A utility rebuild must wait for current grants to cover its original scope."""
+
+
 def feedback_owners(ctx: RequestContext) -> frozenset[str]:
     return frozenset(ctx.visible_owner_spaces or (ctx.user_space_name(), ctx.agent_space_name()))
 
@@ -414,29 +418,31 @@ def is_task_result(row):
     return row["source_tier"] == "user"
 
 
-def valid_task_end(run, binding, task_end):
-    """Check a complete host record independently of the current binding's terminal reference."""
-    terminal = task_end.get("terminal_ref")
-    if (
-        not run
-        or not run.get("deadline")
-        or not _same_task(run, task_end)
-        or not isinstance(terminal, str)
-        or not terminal.strip()
-        or run.get("terminal_ref", "") not in ("", terminal)
-        or task_end.get("execution_complete") is not True
-        or not task_end.get("last_result_ref")
-        or not task_end.get("ended_at")
-    ):
-        return False
+def complete_task_end(task_end):
+    """Check the host record without requiring the first attempt to have arrived."""
     targets = task_end.get("target_receipt_ids")
     return (
-        timestamp(task_end["ended_at"]) <= timestamp(run["deadline"])
+        task_end.get("execution_complete") is True
+        and all(
+            isinstance(task_end.get(k), str) and task_end[k].strip()
+            for k in ("terminal_ref", "last_result_ref", "ended_at")
+        )
         and isinstance(targets, list)
         and bool(targets)
         and all(isinstance(t, str) and t.strip() for t in targets)
         and len(set(targets)) == len(targets)
-        and (not binding.get("target_receipt_id") or targets[0] == binding["target_receipt_id"])
+    )
+
+
+def valid_task_end(run, binding, task_end):
+    """Include conflicting histories even when the run pins a terminal reference."""
+    if not run or not run.get("deadline") or not _same_task(run, task_end):
+        return False
+    first = binding.get("target_receipt_id")
+    return (
+        complete_task_end(task_end)
+        and timestamp(task_end["ended_at"]) <= timestamp(run["deadline"])
+        and (not first or task_end["target_receipt_ids"][0] == first)
     )
 
 

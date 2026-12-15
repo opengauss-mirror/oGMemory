@@ -14,6 +14,7 @@ from core.feedback import (
     Assessment,
     CallItemKey,
     DeliveryItem,
+    FeedbackAuthorizationPending,
     FirstAttempt,
     RetrievalManifest,
     TaskBinding,
@@ -22,6 +23,7 @@ from core.feedback import (
     access_scope,
     active_assessments,
     chain_heads,
+    complete_task_end,
     contributions,
     digest,
     exposure_groups,
@@ -528,6 +530,8 @@ class SQLFeedbackStore(PoolAdapterMixin):
 
     def save_task_end(self, ctx, record):
         row = asdict(TaskEnd(**_bind(ctx, record)))
+        if not complete_task_end(row):
+            raise ValueError("Incomplete task end record")
         timestamp(row["ended_at"])
         identity = (row["run_id"], row["terminal_ref"])
         return self._append(ctx, "task_end", row, identity, producer=row["client_id"])
@@ -838,7 +842,7 @@ class SQLFeedbackStore(PoolAdapterMixin):
                     (ctx.account_id, expected_authz_rev),
                 )
                 if not cur.fetchone():
-                    raise PermissionError("Feedback authorization changed")
+                    raise FeedbackAuthorizationPending("Feedback authorization changed")
             cur.execute(
                 "SELECT payload FROM outbox_events WHERE account_id=%s AND event_id=%s "
                 "AND event_type='REBUILD_UTILITY'",
