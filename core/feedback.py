@@ -2,17 +2,19 @@
 
 from __future__ import annotations
 
+import re
 from collections import defaultdict
-from dataclasses import asdict, dataclass, field
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
+from hashlib import sha256
 
 from core.evidence import digest as digest
 from core.models import RequestContext
+from retrieval.identity import canonical_uri
 
 # Provisional P0 parameters. Changing any of these requires a new projection version.
-ALGORITHM_VERSION = "feedback-beta-v1"
+ALGORITHM_VERSION = "feedback-beta-v2"
 _TIER_WEIGHT = {"verifier": 1.0, "user": 0.8, "tool": 0.5, "judge": 0.25}
-_EXPOSURE_WEIGHT = {"delivered": 0.5, "confirmed": 1.0}
 _REWARD = {"success": 1, "useful": 1, "failure": 0, "incorrect": 0, "irrelevant": 0}
 
 
@@ -29,6 +31,74 @@ class _Scoped:
     scope_id: str
 
 
+def access_scope(ctx):
+    # Compare equivalent grants without pooling arbitrary private spaces.
+    owners = ctx.visible_owner_spaces or (ctx.user_space_name(), ctx.agent_space_name())
+    return digest(
+        ctx.account_id,
+        ctx.agent_id,
+        sorted({("self" if o == ctx.user_space_name() else o) for o in owners}),
+    )
+
+
+@dataclass(frozen=True, kw_only=True)
+class TaskBinding(_Scoped):
+    run_id: str
+    client_id: str
+    initial_attempt_id: str
+    task_signature: str
+    signature_method: str
+    signature_version: str
+    signature_input_ref: str
+    tool_version: str
+    environment_version: str
+    model_version: str
+    policy_version: str
+    learning_state: str
+    regular_policy_version: str
+    registered_seq: int = 0
+    deadline: str = ""
+    terminal_ref: str = ""
+    shadow_discount: float = 0.5
+    discount_version: str = "preset-v1"
+
+
+@dataclass(frozen=True, kw_only=True)
+class FirstAttempt(_Scoped):
+    run_id: str
+    client_id: str
+    event_id: str
+    calls: list[dict]
+    decision_call_id: str
+    tool_call_id: str
+    dispatch_id: str
+    dispatch_seq: int
+    target_receipt_id: str
+    target_seq: int
+    business_attempt: int
+    complete: bool
+    subgoal_id: str = ""
+    retry_of: str = ""
+    terminal_ref: str = ""
+    supersedes_id: str = ""
+
+
+@dataclass(frozen=True, kw_only=True)
+class UsageReceipt(_Scoped):
+    event_id: str
+    run_id: str
+    attempt_id: str
+    model_call_id: str
+    retrieval_id: str
+    item_id: str
+    exposure: str
+    receipt_channel: str = "regular"
+    step_seq: int | None = None
+    fragment_hash: str | None = None
+    ranges: list[list[int]] | None = None
+    supersedes_id: str = ""
+
+
 @dataclass(frozen=True, kw_only=True)
 class RetrievalManifest(_Scoped):
     retrieval_id: str
@@ -36,6 +106,18 @@ class RetrievalManifest(_Scoped):
     run_id: str = ""
     attempt_id: str = ""
     task_signature: str = ""
+    client_id: str = ""
+    signature_method: str = ""
+    signature_version: str = ""
+    signature_input_ref: str = ""
+    registered_seq: int = 0
+    completed_seq: int = 0
+    completed_at: str = ""
+    delivery_ref: str = ""
+    release_view: str = ""
+    index_generation: str = ""
+    statistics_version: str = ""
+    replay: dict = field(default_factory=dict)
     channel: str = ""
     query_hash: str = ""
     request_ids: list[str] = field(default_factory=list)
@@ -61,6 +143,13 @@ class DeliveryItem(_Scoped):
     node_created_at: str = ""
     content_hash: str = ""
     previous_content_hash: str = ""
+    content_generation: str = ""
+    previous_generation: str = ""
+    change_type: str = ""
+    inherited_at: str = ""
+    inherit_watermark: int = 0
+    body_chars: int = 0
+    budget_chars: int = 0
     fragment_hash: str = ""
     ranges: list[list[int]] = field(default_factory=list)
     rank: int = 0
@@ -85,6 +174,8 @@ class Assessment(_Scoped):
     retrieval_id: str = ""
     item_id: str = ""
     phase: str = ""
+    target_receipt_id: str = ""
+    producer_id: str = ""
     reason: str = ""
     source_ref: str = ""
     verifier_version: str = ""
@@ -101,154 +192,372 @@ class UtilityRecord(_Scoped):
     failures: float
     distinct_users: int
     sortable: bool
-    input_watermark: str
+    input_watermark: int
     algorithm_version: str = ALGORITHM_VERSION
     q: float = 0.5
     inherited_weight: float = 0.0
     previous_unit_id: str = ""
     effective_samples: float = 0.0
-    confirmed_fraction: float = 0.0
+    prior_source: str = "fixed"
+    parent_q: float = 0.5
+    prior_strength: float = 5.0
+    alpha: float = 0.0
+    beta: float = 0.0
+    as_of: str = ""
+    gamma: float = 0.99
+    learning_state: str = ""
+    signature_method: str = ""
+    signature_version: str = ""
+
+
+def timestamp(value):
+    stamp = datetime.fromisoformat(value)
+    if stamp.tzinfo is None:
+        raise ValueError("Feedback time must include timezone")
+    return stamp.astimezone(UTC)
+
+
+def validate_fragment(item, receipt, *, body=None):
+    """Check actual submitted code points. Never put the supplied text in the log."""
+    state = receipt["exposure"]
+    if state in ("unknown", "not_injected"):
+        if "ranges" in receipt or "fragment_hash" in receipt:
+            raise ValueError("Unobserved text must omit fragment fields")
+        return
+    n = item.get("body_chars", 0)
+    ranges = receipt.get("ranges")
+    if (
+        state not in ("partial", "confirmed")
+        or type(n) is not int
+        or n <= 0
+        or not isinstance(ranges, list)
+        or not ranges
+    ):
+        raise ValueError("Invalid exposure or missing ranges")
+    end = total = 0
+    for pair in ranges:
+        if (
+            not isinstance(pair, list)
+            or len(pair) != 2
+            or any(type(p) is not int for p in pair)
+            or not end <= pair[0] < pair[1] <= n
+        ):
+            raise ValueError("Invalid code point range")
+        end = pair[1]
+        total += end - pair[0]
+    actual = receipt.get("fragment_hash")
+    original = item.get("fragment_hash")
+    if not isinstance(original, str) or not re.fullmatch("sha256:[0-9a-f]{64}", original):
+        raise ValueError("Invalid original digest")
+    if state == "confirmed":
+        if ranges != [[0, n]] or original != actual or not _full(item):
+            raise ValueError("Full returned body required")
+    else:
+        if not isinstance(body, str) or len(body) != n or total >= n:
+            raise ValueError("Partial evidence requires the original text and a strict subset")
+        submitted = "".join(body[a:b] for a, b in ranges)
+        if (
+            original != "sha256:" + sha256(body.encode()).hexdigest()
+            or actual != "sha256:" + sha256(submitted.encode()).hexdigest()
+        ):
+            raise ValueError("Fragment digest mismatch")
+
+
+def _full(item):
+    return (
+        all(item.get(k) is True for k in ("selected", "rendered", "returned"))
+        and item.get("render_type") == "full_content"
+        and item.get("body_chars", 0) > 0
+        and item.get("ranges") == [[0, item["body_chars"]]]
+    )
+
+
+def receipt_key(row):
+    return tuple(
+        row[name] for name in ("run_id", "attempt_id", "model_call_id", "retrieval_id", "item_id")
+    )
+
+
+def chain_heads(records, id_field):
+    """Follow only connected revisions. A missing parent cannot make its child effective."""
+    children = {r["supersedes_id"]: r for r in records if r.get("supersedes_id")}
+    for root in records:
+        if root.get("supersedes_id"):
+            continue
+        head = root
+        while head[id_field] in children:
+            head = children[head[id_field]]
+        yield root, head
 
 
 def active_assessments(events):
-    superseded = {e.get("supersedes_id") for e in events}
-    return [e for e in events if e["assessment_id"] not in superseded and e["verdict"] != "retracted"]
+    return [
+        dict(head, observed_at=root.get("observed_at", ""))
+        for root, head in chain_heads(events, "assessment_id")
+        if head["verdict"] != "retracted"
+    ]
 
 
-def priority(event):
-    return (_TIER_WEIGHT[event["source_tier"]], _time(event), event["assessment_id"])
+def winner(events):
+    """Resolve a single target. Contradictory peers are not a last-write-wins register."""
+    eligible = [
+        e
+        for e in events
+        if e["verdict"] in _REWARD
+        and e["source_tier"] in _TIER_WEIGHT
+        and e["source_tier"] != "judge"
+    ]  # No trained judge calibration in P0.
+    if not eligible:
+        return None
+    grade = max(_TIER_WEIGHT[e["source_tier"]] for e in eligible)
+    best = [e for e in eligible if _TIER_WEIGHT[e["source_tier"]] == grade]
+    if len({_REWARD[e["verdict"]] for e in best}) != 1:
+        return None
+    return min(best, key=lambda e: (timestamp(e["observed_at"]), e["assessment_id"]))
 
 
-def contributions(ctx: RequestContext, manifests: list[dict], events: list[dict]) -> list[dict]:
-    """Resolve only original deliveries. A later read of the node cannot change attribution."""
-    by_run = defaultdict(list)
-    for manifest in manifests:
-        if (manifest.get("run_id") and manifest.get("task_signature")
-                and manifest.get("attempt_id") in ("1", "attempt-1")):
-            by_run[manifest["run_id"]].append(manifest)
-    winners = {}
-    for event in sorted(active_assessments(events), key=priority):
-        reward = _REWARD.get(event["verdict"])
-        task = event["subject_type"] == "task"
-        if reward is None or (task and event.get("phase") != "first"):
+def first_calls(run, binding):
+    """Only a closed causal prefix ending at the first received target is evidence."""
+    if (
+        not run
+        or not binding
+        or binding.get("complete") is not True
+        or any(
+            type(binding.get(k)) is not int
+            for k in ("business_attempt", "dispatch_seq", "target_seq")
+        )
+        or binding.get("business_attempt") != 1
+        or binding.get("retry_of")
+        or any(not run.get(k) or run[k] != binding.get(k) for k in ("client_id", "run_id"))
+        or not all(
+            binding.get(k) for k in ("tool_call_id", "dispatch_id", "target_receipt_id", "calls")
+        )
+    ):
+        return []
+    previous = ""
+    last = 0
+    seen = set()
+    for i, call in enumerate(binding["calls"], 1):
+        key = call.get("model_call_id")
+        if (
+            not key
+            or key in seen
+            or any(
+                type(call.get(k)) is not int for k in ("sequence", "reserved_seq", "submitted_seq")
+            )
+            or call.get("attempt_id") != run["initial_attempt_id"]
+            or call.get("sequence") != i
+            or call.get("previous_call_id") != previous
+            or not call.get("submission_ref")
+            or not call.get("submitted_at")
+            or not last < call.get("reserved_seq", 0) < call.get("submitted_seq", 0)
+        ):
+            return []
+        seen.add(key)
+        previous = key
+        last = call["submitted_seq"]
+    if binding["tool_call_id"] not in binding["calls"][-1].get("tool_call_ids", []):
+        return []
+    if (
+        previous != binding.get("decision_call_id")
+        or not last < binding["dispatch_seq"] < binding["target_seq"]
+    ):
+        return []
+    return binding["calls"]
+
+
+_SIGNATURE = ("task_signature", "signature_method", "signature_version", "signature_input_ref")
+
+
+def delivered_unit(ctx, item):
+    if (
+        not _full(item)
+        or not re.fullmatch("sha256:[0-9a-f]{64}", item.get("fragment_hash", ""))
+        or item.get("category") not in ("experience", "tool")
+        or item.get("agent_memory_version") != 1
+        or item.get("owner_space") != ctx.agent_space_name()
+        or not item.get("uri", "").startswith(f"ctx://{ctx.account_id}/agents/{ctx.agent_id}/")
+        or not all(
+            item.get(k)
+            for k in (
+                "unit_key",
+                "unit_revision",
+                "content_generation",
+                "content_hash",
+                "node_created_at",
+                "fragment_hash",
+            )
+        )
+    ):
+        return None
+    identity = digest(
+        ctx.account_id,
+        item["owner_space"],
+        canonical_uri(item["uri"]),
+        item["node_created_at"],
+        item["unit_key"],
+    )
+    return identity, digest(identity, item["content_generation"], item["content_hash"])
+
+
+def exposure_groups(ctx, manifests, run, binding, receipts):
+    calls = first_calls(run, binding)
+    if not calls or (
+        ctx.visible_owner_spaces and ctx.agent_space_name() not in ctx.visible_owner_spaces
+    ):
+        return []
+    heads = {}
+    for _, r in chain_heads(receipts, "event_id"):
+        if r.get("receipt_channel", "regular") == "regular" and r["run_id"] == run["run_id"]:
+            heads.setdefault(receipt_key(r), r)
+    groups = defaultdict(list)
+    for m in manifests:
+        if (
+            m.get("scope_id", feedback_scope(ctx)) != feedback_scope(ctx)
+            or any(not m.get(k) or m[k] != run.get(k) for k in (*_SIGNATURE, "client_id", "run_id"))
+            or m.get("attempt_id") != run["initial_attempt_id"]
+            or not m.get("delivery_ref")
+            or not m.get("completed_at")
+            or not 0 < run.get("registered_seq", 0) < m.get("registered_seq", 0)
+            or type(m.get("completed_seq")) is not int
+            or not 0 < m.get("completed_seq", 0) < calls[-1]["submitted_seq"]
+        ):
             continue
-        if not task and (not event.get("retrieval_id") or not event.get("item_id")):
+        for item in m["items"]:
+            unit = delivered_unit(ctx, item)
+            if unit:
+                groups[unit].append((m, item))
+
+    result = []
+    for (identity, unit), copies in groups.items():
+        ordered = sorted(
+            copies,
+            key=lambda x: (timestamp(x[0]["completed_at"]), x[0]["retrieval_id"], x[1]["item_id"]),
+        )
+        first, first_item = ordered[0]
+        group = dict(
+            unit_id=unit,
+            identity=identity,
+            first_item=[first["retrieval_id"], first_item["item_id"]],
+            first_at=first["completed_at"],
+            confirmed_item=None,
+            shadow_exposure=0.0,
+            discount_version=run.get("discount_version", "preset-v1"),
+            call_items=[],
+            unbound=0,
+        )
+        unknown = False
+        for manifest, item in ordered:
+            pair = [manifest["retrieval_id"], item["item_id"]]
+            for call in calls:
+                if manifest["completed_seq"] >= call["submitted_seq"]:
+                    continue
+                key = (run["run_id"], call["attempt_id"], call["model_call_id"], *pair)
+                group["call_items"].append(list(key))
+                if pair not in call["items"]:
+                    group["unbound"] += 1
+                    unknown = True
+                    continue
+                receipt = heads.get(key)
+                if not receipt or receipt["exposure"] == "unknown":
+                    unknown = True
+                elif receipt["exposure"] == "confirmed" and not group["confirmed_item"]:
+                    validate_fragment(item, receipt)
+                    group.update(
+                        confirmed_item=pair,
+                        submitted_at=call["submitted_at"],
+                        registered_seq=manifest["registered_seq"],
+                        confirmation_id=receipt["event_id"],
+                    )
+        if group["confirmed_item"]:
+            group["shadow_exposure"] = 1.0
+        elif unknown:
+            group["shadow_exposure"] = run.get("shadow_discount", 0.5)
+        result.append(group)
+    return result
+
+
+def contributions(ctx, manifests, events, *, run=None, binding=None, receipts=()):
+    """One confirmed unit generation per run, independent of delivery multiplicity."""
+    if not run or not binding:
+        return []
+    scope = feedback_scope(ctx)
+    outcome = winner(
+        [
+            e
+            for e in active_assessments(events)
+            if e.get("scope_id", scope) == scope
+            and e["subject_type"] == "task"
+            and e.get("phase") == "first"
+            and e.get("run_id") == e["subject_id"] == run["run_id"]
+            and e.get("target_receipt_id")
+            and e["target_receipt_id"] == binding.get("target_receipt_id")
+            and e.get("observed_at")
+            and e.get("source_ref")
+            and (e["source_tier"] != "verifier" or e.get("verifier_version"))
+            and (
+                e["source_tier"] != "tool"
+                or (e["verdict"] == "failure" and e.get("reason") == "target_rejected")
+            )
+            and e["verdict"] in ("success", "failure")
+        ]
+    )
+    if not outcome:
+        return []
+    samples = []
+    for group in exposure_groups(ctx, manifests, run, binding, receipts):
+        if not group["confirmed_item"]:
             continue
-        for manifest in by_run[event["run_id"]]:
-            if event.get("retrieval_id") and event["retrieval_id"] != manifest["retrieval_id"]:
-                continue
-            for item in manifest["items"]:
-                if event.get("item_id") and event["item_id"] != item["item_id"]:
-                    continue
-                exposure = _EXPOSURE_WEIGHT.get(item.get("exposure"))
-                if (not exposure or not item.get("returned")
-                        or item.get("category") not in {"tool", "experience"}
-                        or item.get("agent_memory_version") != 1
-                        or item.get("owner_space") != ctx.agent_space_name()
-                        or not item.get("uri", "").startswith(f"ctx://{ctx.account_id}/agents/{ctx.agent_id}/")
-                        or not all(item.get(k) for k in ("node_created_at", "unit_key", "unit_revision", "content_hash"))):
-                    continue
-                identity = (ctx.account_id, item["owner_space"], item["uri"], item["node_created_at"], item["unit_key"])
-                unit_id = digest(*identity, item["content_hash"])
-                previous = item.get("previous_content_hash")
-                scope_id = manifest.get("scope_id") or feedback_scope(ctx)
-                run = digest(scope_id, event["run_id"])
-                key = (run, unit_id)
-                if key in winners and winners[key]["assessment_id"] == event["assessment_id"] and winners[key]["confirmed"]:
-                    continue
-                winners[key] = dict(
-                    account_id=ctx.account_id, agent_id=ctx.agent_id, owner_space=ctx.user_space_name(),
-                    user_tag=digest(ctx.account_id, ctx.user_id), scope_id=scope_id, run=run,
-                    unit_id=unit_id, previous=digest(*identity, previous) if previous else "",
-                    task_signature=manifest["task_signature"], assessment_id=event["assessment_id"],
-                    observed_at=event.get("observed_at") or event["received_at"],
-                    weight=_TIER_WEIGHT[event["source_tier"]] * exposure, reward=reward,
-                    confirmed=item["exposure"] == "confirmed",
-                )
-    return list(winners.values())
+        rid, iid = group["confirmed_item"]
+        item = next(
+            i
+            for m in manifests
+            if m["retrieval_id"] == rid
+            for i in m["items"]
+            if i["item_id"] == iid
+        )
+        previous = ""
+        if item.get("previous_generation") and item.get("previous_content_hash"):
+            previous = digest(
+                group["identity"], item["previous_generation"], item["previous_content_hash"]
+            )
+        samples.append(
+            dict(
+                account_id=ctx.account_id,
+                agent_id=ctx.agent_id,
+                scope_id=scope,
+                access_id=access_scope(ctx),
+                user_tag=digest(ctx.account_id, ctx.user_id),
+                run=digest(scope, run["run_id"]),
+                unit_id=group["unit_id"],
+                identity=group["identity"],
+                previous=previous,
+                registered_seq=group["registered_seq"],
+                submitted_at=group["submitted_at"],
+                change_type=item.get("change_type", ""),
+                inherited_at=item.get("inherited_at", ""),
+                inherit_watermark=item.get("inherit_watermark", 0),
+                observed_at=outcome["observed_at"],
+                weight=_TIER_WEIGHT[outcome["source_tier"]],
+                source_tier=outcome["source_tier"],
+                reward=_REWARD[outcome["verdict"]],
+                **{
+                    k: run[k]
+                    for k in (
+                        "task_signature",
+                        "signature_version",
+                        "signature_method",
+                        "learning_state",
+                        "tool_version",
+                        "environment_version",
+                    )
+                },
+            )
+        )
+    return samples
 
 
-def _time(sample):
-    stamp = datetime.fromisoformat(sample.get("observed_at") or sample["received_at"])
-    return stamp.astimezone(UTC) if stamp.tzinfo else stamp.replace(tzinfo=UTC)
+def project(samples, **options):
+    from core.feedback_utility import project as calculate
 
-
-def _counts(samples):
-    end = _time(samples[-1])
-    s = f = 0.0
-    for sample in samples:
-        weight = sample["weight"] * 0.99 ** ((end - _time(sample)).total_seconds() / 86400)
-        s += weight * sample["reward"]
-        f += weight * (1 - sample["reward"])
-    return s, f
-
-
-def project(samples: list[dict]) -> list[dict]:
-    """Recompute user and Agent buckets. Anonymous inputs only enter aggregate counts."""
-    buckets = defaultdict(list)
-    baselines = defaultdict(dict)
-    for sample in sorted(samples, key=lambda s: (_time(s), s["assessment_id"], s["unit_id"], s["scope_id"])):
-        task = sample["task_signature"]
-        account, agent = sample["account_id"], sample["agent_id"]
-        baselines[account, task][sample["run"]] = sample
-        unit = sample["unit_id"]
-        buckets[account, agent, "", task, unit].append(sample)
-        if sample.get("owner_space"):
-            buckets[account, agent, sample["scope_id"], task, unit].append(sample)
-    rates = {}
-    for key, runs in baselines.items():
-        s, f = _counts(sorted(runs.values(), key=_time))
-        rates[key] = (s + 1) / (s + f + 2)
-    rows = []
-    for key, group in sorted(buckets.items()):
-        account, agent, scope, task, unit = key
-        s, f = _counts(group)
-        num_users = len({sample["user_tag"] for sample in group})
-        rows.append(asdict(UtilityRecord(
-            account_id=account, agent_id=agent, scope_id=scope or digest(account, agent),
-            owner_space=group[0]["owner_space"] if scope else f"agent:{agent}",
-            unit_id=unit, task_signature=task, successes=s, failures=f, distinct_users=num_users,
-            sortable=bool(scope) or num_users >= 5, previous_unit_id=group[0]["previous"],
-            q=rates[account, task], effective_samples=s + f,
-            confirmed_fraction=sum(sample["confirmed"] for sample in group) / len(group),
-            input_watermark=digest([(sample["assessment_id"], sample["scope_id"]) for sample in group]),
-        )))
-    _posterior([r for r in rows if r["owner_space"].startswith("agent:")])
-    rebase_users(rows)
-    return rows
-
-
-def _posterior(rows):
-    """Only an explicit, same-scope predecessor grants a generation prior."""
-    pending = {(r["scope_id"], r["task_signature"], r["unit_id"]): r for r in rows}
-    done = {}
-    while pending:
-        before = len(pending)
-        for key, row in list(pending.items()):
-            previous = (*key[:-1], row["previous_unit_id"])
-            if previous in pending:
-                continue
-            prior = done.get(previous)
-            inherited = min(2.0, prior["effective_samples"]) if prior else 0.0
-            row["inherited_weight"] = inherited
-            mass = 5 * row["q"] + (inherited * prior["q"] if prior else 0)
-            row["q"] = (row["successes"] + mass) / (row["effective_samples"] + 5 + inherited)
-            done[key] = pending.pop(key)
-        if len(pending) == before:
-            # A revert to a previous hash can introduce a cycle. Never infer lineage.
-            for row in pending.values():
-                row["previous_unit_id"] = ""
-
-
-def rebase_users(rows):
-    """Private counts survive peer erasure. Always read the current Agent prior."""
-    parents = {}
-    private = []
-    for row in rows:
-        if row["owner_space"].startswith("agent:"):
-            parents[row["account_id"], row["agent_id"], row["task_signature"], row["unit_id"]] = row["q"]
-        else:
-            private.append(row)
-    for row in private:
-        row["q"] = parents[row["account_id"], row["agent_id"], row["task_signature"], row["unit_id"]]
-    _posterior(private)
+    return calculate(samples, **options)

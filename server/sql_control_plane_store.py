@@ -718,7 +718,7 @@ class SQLControlPlaneStore(PoolAdapterMixin):
                             )
                         else:
                             self._delete_user_row(cur, account_id, identity)
-                        if self.sql_dialect.table_exists(cur, "feedback_assessments"):
+                        if self.sql_dialect.table_exists(cur, "feedback_log"):
                             from fs.sql_adapter.feedback_store import SQLFeedbackStore
 
                             self.bind_tenant(conn, account_id)

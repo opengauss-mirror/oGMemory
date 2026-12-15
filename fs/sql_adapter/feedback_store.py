@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 import logging
-from collections import defaultdict
 from contextlib import contextmanager
 from dataclasses import asdict
 from datetime import UTC, datetime
@@ -12,31 +13,63 @@ from core.errors import AccessDeniedError
 from core.feedback import (
     Assessment,
     DeliveryItem,
+    FirstAttempt,
     RetrievalManifest,
+    TaskBinding,
+    UsageReceipt,
+    access_scope,
     active_assessments,
+    chain_heads,
     contributions,
+    delivered_unit,
     digest,
+    exposure_groups,
     feedback_scope,
-    priority,
+    first_calls,
     project,
-    rebase_users,
+    receipt_key,
+    timestamp,
+    validate_fragment,
+    winner,
 )
 from core.models import OutboxEvent, RequestContext
+from core.tenant_scope import current_tenant_scope
 from fs.sql_adapter.driver import decode_json_value
 from fs.sql_adapter.pool import PoolAdapterMixin
 from fs.sql_adapter.schema import ensure_schema
+from retrieval.identity import canonical_uri
 
 logger = logging.getLogger(__name__)
 
 
 def _scope(ctx):
-    return dict(account_id=ctx.account_id, owner_space=ctx.user_space_name(),
-                agent_id=ctx.agent_id, scope_id=feedback_scope(ctx))
+    return dict(
+        account_id=ctx.account_id,
+        owner_space=ctx.user_space_name(),
+        agent_id=ctx.agent_id,
+        scope_id=feedback_scope(ctx),
+    )
 
 
 def _bind(ctx, data):
+    active = current_tenant_scope()
+    if (
+        active
+        and active.scope_mode == "strict"
+        and (
+            active.user_id != ctx.user_id
+            or (active.agent_id and active.agent_id != ctx.agent_id)
+            or not set(ctx.visible_owner_spaces).issubset(active.owner_spaces)
+        )
+    ):
+        raise AccessDeniedError("feedback", ctx.account_id, "unrelated database scope")
     scope = _scope(ctx)
-    if not ctx.user_id or not ctx.agent_id or any(data.get(k, v) != v for k, v in scope.items()):
+    if (
+        not ctx.account_id
+        or not ctx.user_id
+        or not ctx.agent_id
+        or any(data.get(k, v) != v for k, v in scope.items())
+    ):
         raise AccessDeniedError("feedback", ctx.account_id, "unrelated scope")
     return data | scope
 
@@ -44,19 +77,28 @@ def _bind(ctx, data):
 def scoped_observation(ctx, row):
     uri = row.get("uri", "")
     prefix = f"ctx://{ctx.account_id}/"
+    if (
+        not isinstance(uri, str)
+        or any(x in ("", ".", "..") for x in uri[len(prefix) :].rstrip("/").split("/"))
+        or "\\" in uri
+        or "\x00" in uri
+    ):
+        raise AccessDeniedError("feedback", ctx.account_id, "invalid URI")
     if not uri.startswith(prefix) or row.get("account_id", ctx.account_id) != ctx.account_id:
         raise AccessDeniedError("feedback", ctx.account_id, "unrelated observation")
-    parts = uri[len(prefix):].split("/")
+    parts = uri[len(prefix) :].split("/")
     kind = {"users": "user", "agents": "agent", "spaces": "space"}.get(parts[0])
     if kind and len(parts) > 1:
         owner = f"{kind}:{parts[1]}"
         allowed = ctx.visible_owner_spaces or (ctx.user_space_name(), ctx.agent_space_name())
-        if owner not in allowed or row.get("owner_space", owner) != owner:
+        if owner not in allowed:
             raise AccessDeniedError("feedback", ctx.account_id, "unrelated owner")
     elif parts[0] == "resources":
         owner = f"resource:{ctx.account_id}"
     else:
-        owner = ctx.user_space_name()
+        raise AccessDeniedError("feedback", ctx.account_id, "unknown observation namespace")
+    if row.get("owner_space", owner) != owner:
+        raise AccessDeniedError("feedback", ctx.account_id, "unrelated owner")
     return dict(row, account_id=ctx.account_id, owner_space=owner)
 
 
@@ -66,9 +108,17 @@ def _lock(cur, account_id, dialect):
     dialect.acquire_xact_lock(cur, key)
 
 
-def _manifest(row):
-    payload, candidates, items = map(decode_json_value, row)
-    return dict(payload, candidates=candidates, items=items)
+def feedback_event(ctx, kind, key):
+    """Stable Outbox envelope shared with the trace/utility worker."""
+    value = json.dumps(("feedback-v1", feedback_scope(ctx), kind, key), separators=(",", ":"))
+    identity = hashlib.sha256(value.encode()).hexdigest()[:32]
+    return OutboxEvent(
+        event_id=identity,
+        event_type=kind,
+        status="PENDING",
+        uri=f"ctx://{ctx.account_id}/users/{ctx.user_id}/memories/feedback/{identity}",
+        payload={"context": asdict(ctx), "key": key},
+    )
 
 
 def _enqueue(cur, dialect, account_id, event):
@@ -79,34 +129,231 @@ def _enqueue(cur, dialect, account_id, event):
     cur.execute(
         "INSERT INTO outbox_events (event_id,event_type,uri,account_id,payload,status,retry_count) "
         "VALUES (%s,%s,%s,%s,%s,%s,0)",
-        (event.event_id, event.event_type, event.uri, account_id,
-         dialect.driver.adapt_json(event.payload), event.status),
+        (
+            event.event_id,
+            event.event_type,
+            event.uri,
+            account_id,
+            dialect.driver.adapt_json(event.payload),
+            event.status,
+        ),
     )
     dialect.notify_outbox(cur, "ogmem_outbox", account_id)
 
 
 def _erase_events(cur, dialect, account, user, *, session=None, source=None, agent=None):
-    sql = ("DELETE FROM outbox_events WHERE account_id=%s "
-           "AND event_type IN ('ASSESS_TRACE','REBUILD_UTILITY') "
-           f"AND {dialect.json_extract_text('payload', 'context', 'user_id')}=%s")
+    sql = (
+        "DELETE FROM outbox_events WHERE account_id=%s "
+        "AND event_type IN ('ASSESS_TRACE','REBUILD_UTILITY') "
+        f"AND {dialect.json_extract_text('payload', 'context', 'user_id')}=%s"
+    )
     args = [account, user]
     for key, value in (("session_id", session), ("agent_id", agent)):
         if value is not None:
             sql += f" AND {dialect.json_extract_text('payload', 'context', key)}=%s"
             args.append(value)
     if source is not None:
-        sql += f" AND event_type='ASSESS_TRACE' AND {dialect.json_extract_text('payload', 'key')}=%s"
+        sql += (
+            f" AND event_type='ASSESS_TRACE' AND {dialect.json_extract_text('payload', 'key')}=%s"
+        )
         args.append(source)
     cur.execute(sql, tuple(args))
 
 
-def _ordered(rows):
-    return sorted(rows, key=lambda r: (r["scope_id"], r["unit_id"], r["task_signature"]))
+def _references(data):
+    """Find references even inside a replay batch which cannot safely be split."""
+    if isinstance(data, dict):
+        for key, value in data.items():
+            if key.endswith("_ref") and isinstance(value, str) and value:
+                yield value
+            else:
+                yield from _references(value)
+    elif isinstance(data, list):
+        for entry in data:
+            yield from _references(entry)
+    elif isinstance(data, str) and data.startswith("ctx://"):
+        yield data
+
+
+def _source_keys(data):
+    return {
+        digest(canonical_uri(key))
+        for ref in _references(data)
+        for key in (ref, ref.partition("#")[0])
+    }
+
+
+def _entry_key(kind, identity, producer):
+    if kind in ("receipt", "binding"):
+        return digest(kind, producer, identity)
+    return digest(kind, identity)
+
+
+def _dependencies(cur, ctx, seq, kind, row, producer):
+    keys = _source_keys(row)
+    if row.get("supersedes_id"):
+        keys.add(_entry_key(kind, row["supersedes_id"], producer))
+    for key in keys:
+        cur.execute(
+            "INSERT INTO feedback_dependencies (account_id,owner_space,agent_id,scope_id,ref_key,seq) "
+            "VALUES (%s,%s,%s,%s,%s,%s)",
+            (*_scope(ctx).values(), key, seq),
+        )
+
+
+def _prepare_manifest(ctx, data):
+    record = asdict(RetrievalManifest(**_bind(ctx, data)))
+    record["session_id"] = ctx.session_id
+    candidates = []
+    items = []
+    for name, rows in (("candidates", candidates), ("items", items)):
+        for original in record[name]:
+            if (
+                original.get("reason") in {"access_denied", "denied", "permission_unknown"}
+                or original.get("authorized", True) is not True
+            ):
+                record["denied_count"] += 1
+                continue
+            if any(original.get(k, record[k]) != record[k] for k in ("scope_id", "agent_id")):
+                raise AccessDeniedError("feedback", ctx.account_id, "unrelated item scope")
+            item = scoped_observation(ctx, original)
+            if name == "items":
+                item = asdict(
+                    DeliveryItem(**dict(item, agent_id=ctx.agent_id, scope_id=record["scope_id"]))
+                )
+                if item["inherited_at"]:
+                    timestamp(item["inherited_at"])
+                if type(item["inherit_watermark"]) is not int or item["inherit_watermark"] < 0:
+                    raise ValueError("Invalid inheritance watermark")
+            rows.append(item)
+    ids = [item["item_id"] for item in items]
+    if not record["retrieval_id"] or not all(ids) or len(ids) != len(set(ids)):
+        raise ValueError("Invalid retrieval or item identity")
+    if record["denied_count"]:
+        record.update(replay={}, failures=[], partial=True)
+        candidates = []
+    if type(record["completed_seq"]) is not int or record["completed_seq"] < 0:
+        raise ValueError("Invalid delivery sequence")
+    if record["completed_at"]:
+        timestamp(record["completed_at"])
+    return dict(record, candidates=candidates, items=items)
+
+
+def _check_revision(rows, row, kind):
+    """Validate a new edge against both its predecessor and pending children."""
+    identifier = "assessment_id" if kind == "assessment" else "event_id"
+    parent = row.get("supersedes_id")
+    current = row[identifier]
+    if kind == "receipt":
+        subject = receipt_key
+    else:
+        keys = (
+            ("run_id", "client_id")
+            if kind == "binding"
+            else (
+                "subject_type",
+                "subject_id",
+                "source_tier",
+                "producer_id",
+                "run_id",
+                "phase",
+                "retrieval_id",
+                "item_id",
+                "target_receipt_id",
+            )
+        )
+
+        def subject(e):
+            return tuple(e[k] for k in keys)
+
+    if not parent and kind != "assessment":
+        if any(not r["supersedes_id"] and subject(r) == subject(row) for r in rows):
+            if kind == "receipt":
+                return False  # A second ordinary report cannot replace the chain head.
+            raise ValueError("Binding update requires the current parent")
+    if parent and any(r["supersedes_id"] == parent for r in rows):
+        raise ValueError("Parent has already been superseded")
+    index = {r[identifier]: r for r in rows}
+    if parent and parent not in index and kind == "assessment":
+        raise AccessDeniedError("feedback", row["account_id"], "unavailable parent")
+    for child in rows:
+        if child.get("supersedes_id") == current and subject(child) != subject(row):
+            raise ValueError("Unrelated pending revision")
+    while parent:
+        if current == parent:
+            raise ValueError("Revision cycle")
+        if parent not in index:
+            break
+        if kind == "binding":
+            old = {
+                (c["attempt_id"], c["model_call_id"]): c
+                for c in index[parent]["calls"]
+                if c.get("submission_ref")
+            }
+            new = {(c["attempt_id"], c["model_call_id"]): c for c in row["calls"]}
+            for key, call in old.items():
+                if key not in new or any(call[k] != new[key].get(k) for k in call if k != "items"):
+                    raise ValueError("A submitted request cannot be replaced")
+        if subject(row) != subject(index[parent]):
+            raise ValueError("Revision subject changed")
+        parent = index[parent]["supersedes_id"]
+    return True
+
+
+def _call_matches(binding, receipt):
+    pair = [receipt["retrieval_id"], receipt["item_id"]]
+    return any(
+        (c["attempt_id"], c["model_call_id"]) == (receipt["attempt_id"], receipt["model_call_id"])
+        and pair in c["items"]
+        and c.get("submission_ref")
+        for c in binding["calls"]
+    )
+
+
+def _inputs(records):
+    events = {}
+    for kind, row in records:
+        if not row.get("ignored"):
+            events.setdefault(kind, []).append(row)
+    bindings = chain_heads(events.get("binding", []), "event_id")
+    return dict(
+        manifests=events.get("manifest", []),
+        events=events.get("assessment", []),
+        receipts=events.get("receipt", []),
+        run=next(iter(events.get("run", [])), None),
+        binding=next((head for _, head in bindings), None),
+    )
+
+
+def _watermark(cur, account, *, advance=False):
+    cur.execute("SELECT watermark FROM feedback_clock WHERE account_id=%s", (account,))
+    row = cur.fetchone()
+    seq = row[0] if row else 0
+    if not advance:
+        return seq
+    if row:
+        cur.execute(
+            "UPDATE feedback_clock SET watermark=%s WHERE account_id=%s", (seq + 1, account)
+        )
+    else:
+        cur.execute("INSERT INTO feedback_clock (account_id,watermark) VALUES (%s,1)", (account,))
+    return seq + 1
 
 
 class SQLFeedbackStore(PoolAdapterMixin):
-    migration_read_methods = frozenset({"get_manifest", "outcomes", "utilities"})
-    migration_runtime_writes = frozenset({"save_manifest", "save_assessment", "rebuild"})
+    migration_read_methods = frozenset(
+        {"get_manifest", "outcomes", "utilities", "exposures", "watermark"}
+    )
+    migration_runtime_writes = frozenset(
+        {
+            "save_manifest",
+            "save_assessment",
+            "register_run",
+            "save_binding",
+            "save_receipt",
+            "rebuild",
+        }
+    )
 
     def __init__(self, pool, *, ensure=True):
         self._init_pool(pool, None, 0)
@@ -116,235 +363,615 @@ class SQLFeedbackStore(PoolAdapterMixin):
 
     @contextmanager
     def _cursor(self, ctx, *, write=True, if_present=False):
+        _bind(ctx, {})
         with self._connection_transaction(write=write) as conn:
             self.bind_tenant(conn, ctx.account_id)
             with conn.cursor() as cur:
-                if if_present and not self.sql_dialect.table_exists(cur, "feedback_manifests"):
+                if if_present and not self.sql_dialect.table_exists(cur, "feedback_log"):
                     yield None
                     return
                 if write:
                     _lock(cur, ctx.account_id, self.sql_dialect)
                 yield cur
 
-    def save_manifest(self, ctx, manifest: dict, *, event: OutboxEvent | None = None):
-        record = asdict(RetrievalManifest(**_bind(ctx, manifest)))
-        record["session_id"] = ctx.session_id
-        items = [
-            asdict(DeliveryItem(**dict(scoped_observation(ctx, item), agent_id=ctx.agent_id,
-                                       scope_id=record["scope_id"])))
-            for item in record.pop("items")
-        ]
-        candidates = [scoped_observation(ctx, c) for c in record.pop("candidates")]
-        ids = [item.get("item_id") for item in items]
-        if not record.get("retrieval_id") or not all(ids) or len(ids) != len(set(ids)):
-            raise ValueError("Invalid retrieval or item identity")
-        adapt = self.sql_driver.adapt_json
-        run = record.get("run_id", "")
-        with self._cursor(ctx) as cur:
-            cur.execute("INSERT INTO feedback_manifests "
-                        "(account_id,owner_space,agent_id,scope_id,session_id,run_id,retrieval_id,candidates,items,payload) "
-                        "VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)",
-                        (*_scope(ctx).values(), ctx.session_id, run, record["retrieval_id"],
-                         adapt(candidates), adapt(items), adapt(record)))
-            if event and run:
-                cur.execute("SELECT 1 FROM feedback_assessments WHERE account_id=%s AND scope_id=%s "
-                            "AND run_id=%s LIMIT 1", (ctx.account_id, record["scope_id"], run))
-                if cur.fetchone():
-                    _enqueue(cur, self.sql_dialect, ctx.account_id, event)
+    @staticmethod
+    def _records(cur, ctx, run_id, watermark=None):
+        sql = "SELECT kind,payload FROM feedback_log WHERE account_id=%s AND scope_id=%s AND run_id=%s"
+        args = [ctx.account_id, feedback_scope(ctx), run_id]
+        if watermark is not None:
+            sql += " AND seq<=%s"
+            args.append(watermark)
+        cur.execute(sql + " ORDER BY seq", tuple(args))
+        return [(kind, decode_json_value(payload)) for kind, payload in cur.fetchall()]
 
-    def get_manifest(self, ctx, retrieval_id: str) -> dict:
+    def watermark(self, ctx):
         with self._cursor(ctx, write=False) as cur:
-            cur.execute("SELECT payload,candidates,items FROM feedback_manifests "
-                        "WHERE account_id=%s AND scope_id=%s AND retrieval_id=%s",
-                        (ctx.account_id, feedback_scope(ctx), retrieval_id))
-            row = cur.fetchone()
-            if not row:
-                raise AccessDeniedError("feedback", ctx.account_id, "unavailable retrieval")
-            return _manifest(row)
+            return _watermark(cur, ctx.account_id)
 
-    def save_assessment(self, ctx, assessment: dict, *, event: OutboxEvent | None = None,
-                        origin_event_id: str = "") -> dict:
+    def register_run(self, ctx, run):
+        row = asdict(TaskBinding(**_bind(ctx, run)))
+        if row["deadline"]:
+            timestamp(row["deadline"])
+        if (
+            not all(
+                row[k]
+                for k in (
+                    "run_id",
+                    "client_id",
+                    "task_signature",
+                    "signature_version",
+                    "signature_method",
+                    "signature_input_ref",
+                    "initial_attempt_id",
+                    "learning_state",
+                    "regular_policy_version",
+                    "discount_version",
+                )
+            )
+            or not 0 < row["shadow_discount"] < 1
+        ):
+            raise ValueError("Incomplete frozen task binding")
+        return self._append(ctx, "run", row, row["run_id"])
+
+    def save_manifest(self, ctx, manifest, *, event=None):
+        row = _prepare_manifest(ctx, manifest)
+        return self._append(ctx, "manifest", row, row["retrieval_id"], event=event)
+
+    def save_binding(self, ctx, binding, *, event=None):
+        row = asdict(FirstAttempt(**_bind(ctx, binding)))
+        seen = set()
+        for call in row["calls"]:
+            if (
+                not isinstance(call, dict)
+                or not call.get("model_call_id")
+                or not call.get("attempt_id")
+                or not isinstance(call.get("items"), list)
+                or not all(
+                    isinstance(pair, list)
+                    and len(pair) == 2
+                    and all(isinstance(v, str) and v for v in pair)
+                    for pair in call["items"]
+                )
+            ):
+                raise ValueError("Invalid submission evidence")
+            key = call["attempt_id"], call["model_call_id"]
+            if key in seen or len(set(map(tuple, call["items"]))) != len(call["items"]):
+                raise ValueError("Duplicate call or delivery identity")
+            seen.add(key)
+            if call.get("submitted_at"):
+                timestamp(call["submitted_at"])
+        return self._append(
+            ctx, "binding", row, row["event_id"], producer=row["client_id"], event=event
+        )
+
+    def save_receipt(self, ctx, receipt, *, client_id, body=None, event=None):
+        if receipt.get("receipt_channel", "regular") != "regular":
+            raise ValueError("Audit receipts are disabled")
+        row = asdict(UsageReceipt(**_bind(ctx, receipt)))
+        for name in ("ranges", "fragment_hash"):
+            if name not in receipt:
+                del row[name]
+        return self._append(
+            ctx, "receipt", row, row["event_id"], producer=client_id, body=body, event=event
+        )
+
+    def save_assessment(self, ctx, assessment, *, event=None, origin_event_id=""):
         row = asdict(Assessment(**_bind(ctx, assessment)))
-        key = digest(row["source_tier"], row["event_id"])
-        account, scope = ctx.account_id, row["scope_id"]
+        if row["observed_at"]:
+            timestamp(row["observed_at"])
+        if (
+            not row["event_id"]
+            or row["source_tier"] not in {"verifier", "user", "tool", "judge"}
+            or row["subject_type"] not in {"task", "step", "item", "revision"}
+        ):
+            raise ValueError("Invalid assessment")
+        if row["subject_type"] == "task" and row["run_id"] != row["subject_id"]:
+            raise AccessDeniedError("feedback", ctx.account_id, "unrelated task")
+        return self._append(
+            ctx,
+            "assessment",
+            row,
+            row["assessment_id"],
+            producer=row["producer_id"] or row["source_tier"],
+            event=event,
+            origin=origin_event_id,
+        )
+
+    def get_manifest(self, ctx, retrieval_id):
+        with self._cursor(ctx, write=False) as cur:
+            return self._manifest(cur, ctx, retrieval_id)
+
+    @staticmethod
+    def _manifest(cur, ctx, retrieval_id):
+        cur.execute(
+            "SELECT payload FROM feedback_log WHERE account_id=%s AND scope_id=%s AND entry_key=%s",
+            (ctx.account_id, feedback_scope(ctx), digest("manifest", retrieval_id)),
+        )
+        match = cur.fetchone()
+        if not match:
+            raise AccessDeniedError("feedback", ctx.account_id, "unavailable retrieval")
+        return decode_json_value(match[0])
+
+    def _validate(self, cur, ctx, kind, row, producer, body):
+        records = self._records(cur, ctx, row["run_id"])
+        if kind == "run" and any(k == "manifest" for k, _ in records):
+            raise ValueError("Task signature must be frozen before recall")
+        if kind in ("receipt", "binding"):
+            data = _inputs(records)
+            run = data["run"]
+            if not run or run["client_id"] != producer:
+                raise AccessDeniedError("feedback", ctx.account_id, "unregistered producer")
+            if (
+                kind == "receipt"
+                and data["binding"]
+                and data["binding"]["complete"]
+                and not _call_matches(data["binding"], row)
+            ):
+                raise AccessDeniedError("feedback", ctx.account_id, "no submitted call binding")
+        if kind == "receipt" or (kind == "assessment" and (row["retrieval_id"] or row["item_id"])):
+            m = self._manifest(cur, ctx, row["retrieval_id"])
+            item = next(
+                (i for i in m["items"] if i["item_id"] == row["item_id"] and i["returned"]), None
+            )
+            if m["run_id"] != row["run_id"] or ((row["item_id"] or kind == "receipt") and not item):
+                raise AccessDeniedError("feedback", ctx.account_id, "unrelated delivery")
+            if kind == "receipt":
+                validate_fragment(item, row, body=body)
+        if kind in ("assessment", "receipt", "binding"):
+            # Look up cross-run edges as well as this run. An out-of-order
+            # child must not reserve an unrelated producer's parent.
+            identity = row["assessment_id"] if kind == "assessment" else row["event_id"]
+            parent = _entry_key(kind, row["supersedes_id"], producer)
+            current = _entry_key(kind, identity, producer)
+            cur.execute(
+                "SELECT payload FROM feedback_log WHERE account_id=%s AND scope_id=%s AND kind=%s "
+                "AND run_id<>%s AND (entry_key=%s OR seq IN (SELECT seq FROM feedback_dependencies "
+                "WHERE account_id=%s AND scope_id=%s AND ref_key=%s))",
+                (
+                    ctx.account_id,
+                    feedback_scope(ctx),
+                    kind,
+                    row["run_id"],
+                    parent,
+                    ctx.account_id,
+                    feedback_scope(ctx),
+                    current,
+                ),
+            )
+            if cur.fetchone():
+                raise ValueError("Cross-run revision")
+            rows = [r for k, r in records if k == kind]
+            if row["supersedes_id"] and any(
+                r.get("ignored") and r["event_id"] == row["supersedes_id"] for r in rows
+            ):
+                raise ValueError("An ignored event is not a chain head")
+            if not _check_revision([r for r in rows if not r.get("ignored")], row, kind):
+                row["ignored"] = True
+
+    def _append(self, ctx, kind, row, identity, *, producer="", event=None, origin="", body=None):
+        if event and "context" in event.payload:
+            origin_ctx = RequestContext(**event.payload["context"])
+            if origin_ctx != ctx and (
+                origin_ctx.session_id != ctx.session_id
+                or feedback_scope(origin_ctx) != feedback_scope(ctx)
+            ):
+                raise AccessDeniedError("feedback", ctx.account_id, "unrelated notification")
+        if not identity:
+            raise ValueError("Missing feedback identity")
+        entry = _entry_key(kind, identity, producer)
+        key = digest(producer, row["event_id"]) if "event_id" in row else entry
+        account, scope = ctx.account_id, feedback_scope(ctx)
+        if "registered_seq" in row:
+            row["registered_seq"] = 0
+        if "received_at" in row:
+            row["received_at"] = ""
         with self._cursor(ctx) as cur:
-            # An in-flight worker must never re-create data after its source or session was erased.
-            if origin_event_id:
-                cur.execute("SELECT 1 FROM outbox_events WHERE account_id=%s AND event_id=%s "
-                            "AND event_type='ASSESS_TRACE'", (account, origin_event_id))
-                if not cur.fetchone():
+            if origin:
+                cur.execute(
+                    "SELECT payload FROM outbox_events WHERE account_id=%s AND event_id=%s "
+                    "AND event_type='ASSESS_TRACE'",
+                    (account, origin),
+                )
+                match = cur.fetchone()
+                if not match:
                     return {}
-            source = row["source_ref"]
-            if source:
-                if source.startswith("ctx://") and not source.startswith(f"ctx://{account}/"):
+                payload = decode_json_value(match[0])
+                if (
+                    feedback_scope(RequestContext(**payload["context"])) != scope
+                    or row["source_ref"].partition("#")[0] != payload["key"]
+                ):
+                    raise AccessDeniedError("feedback", account, "unrelated trace")
+            prefix = f"ctx://{account}/"
+            for ref in _references(row):
+                if not ref.startswith("ctx://"):
+                    continue
+                if not ref.startswith(prefix):
                     raise AccessDeniedError("feedback", account, "unrelated source")
-                cur.execute("SELECT 1 FROM feedback_revocations WHERE account_id=%s AND scope_id=%s "
-                            "AND source_hash IN (%s,%s)", (account, scope, digest(source), digest(source.partition("#")[0])))
-                if cur.fetchone():
-                    if row["source_tier"] == "tool":
-                        return {}
-                    raise AccessDeniedError("feedback", account, "revoked source")
-            cur.execute("SELECT payload FROM feedback_assessments WHERE account_id=%s AND scope_id=%s "
-                        "AND (event_key=%s OR assessment_id=%s)", (account, scope, key, row["assessment_id"]))
+                if ref[len(prefix) :].startswith(("users/", "agents/", "spaces/", "resources/")):
+                    scoped_observation(ctx, {"uri": ref.partition("#")[0]})
+            cur.execute(
+                "SELECT source_hash FROM feedback_revocations WHERE account_id=%s AND owner_space=%s AND agent_id=%s",
+                (account, ctx.user_space_name(), ctx.agent_id),
+            )
+            if _source_keys(row).intersection(r[0] for r in cur.fetchall()):
+                if row.get("source_tier") == "tool":
+                    return {}
+                raise AccessDeniedError("feedback", account, "revoked source")
+            cur.execute(
+                "SELECT payload,entry_key,event_key FROM feedback_log WHERE account_id=%s AND scope_id=%s "
+                "AND (event_key=%s OR entry_key=%s)",
+                (account, scope, key, entry),
+            )
             existing = cur.fetchone()
             if existing:
                 saved = decode_json_value(existing[0])
-                if dict(saved, received_at="") != dict(row, received_at=""):
+                compare = {
+                    k: (row[k] if k in ("received_at", "registered_seq") else saved.get(k))
+                    for k in row
+                }
+                if (
+                    existing[1:] != (entry, key)
+                    or compare != row
+                    or set(saved) - {"ignored"} != set(row)
+                ):
                     logger.warning("feedback_idempotency_conflict scope=%s event=%s", scope, key)
                     raise ValueError("Conflicting feedback event")
                 return saved
-            if row["retrieval_id"]:
-                cur.execute("SELECT run_id,items FROM feedback_manifests WHERE account_id=%s "
-                            "AND scope_id=%s AND retrieval_id=%s", (account, scope, row["retrieval_id"]))
-                match = cur.fetchone()
-                if (not match or match[0] != row["run_id"] or
-                        (row["item_id"] and not any(i.get("returned") and i["item_id"] == row["item_id"]
-                                                    for i in decode_json_value(match[1])))):
-                    raise AccessDeniedError("feedback", account, "unrelated retrieval")
-            parent = row["supersedes_id"]
-            if parent:
-                cur.execute("SELECT payload FROM feedback_assessments WHERE account_id=%s AND scope_id=%s "
-                            "AND (assessment_id=%s OR supersedes_id=%s)", (account, scope, parent, parent))
-                found = [decode_json_value(r[0]) for r in cur.fetchall()]
-                if not found:
-                    raise AccessDeniedError("feedback", account, "unavailable parent")
-                identity = ("subject_type", "subject_id", "source_tier", "run_id", "phase", "retrieval_id", "item_id")
-                if len(found) != 1 or any(found[0][k] != row[k] for k in identity):
-                    raise ValueError("Feedback revisions must reference the current same-subject event")
-            row["received_at"] = datetime.now(UTC).isoformat()
-            cur.execute("INSERT INTO feedback_assessments "
-                        "(account_id,owner_space,agent_id,scope_id,session_id,run_id,assessment_id,"
-                        "event_key,supersedes_id,source_ref,payload) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)",
-                        (*_scope(ctx).values(), ctx.session_id, row["run_id"], row["assessment_id"], key,
-                         parent, row["source_ref"], self.sql_driver.adapt_json(row)))
-            _enqueue(cur, self.sql_dialect, account, event)
+            self._validate(cur, ctx, kind, row, producer, body)
+            seq = _watermark(cur, account, advance=True)
+            if "registered_seq" in row:
+                row["registered_seq"] = seq
+            if kind == "assessment":
+                row["received_at"] = datetime.now(UTC).isoformat()
+            cur.execute(
+                "INSERT INTO feedback_log "
+                "(account_id,owner_space,agent_id,scope_id,session_id,run_id,kind,entry_key,event_key,seq,payload) "
+                "VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)",
+                (
+                    *_scope(ctx).values(),
+                    ctx.session_id,
+                    row["run_id"],
+                    kind,
+                    entry,
+                    key,
+                    seq,
+                    self.sql_driver.adapt_json(row),
+                ),
+            )
+            _dependencies(cur, ctx, seq, kind, row, producer)
+            if kind != "run" and not row.get("ignored"):
+                self._schedule(cur, ctx, row, kind, seq, key, event)
             return row
 
-    @staticmethod
-    def _events(cur, account, scope):
-        cur.execute("SELECT payload,session_id FROM feedback_assessments WHERE account_id=%s AND scope_id=%s",
-                    (account, scope))
-        return [dict(decode_json_value(row), session_id=session) for row, session in cur.fetchall()]
+    def _schedule(self, cur, ctx, row, kind, seq, key, event):
+        run = row["run_id"]
+        if kind == "manifest":
+            cur.execute(
+                "SELECT 1 FROM feedback_log WHERE account_id=%s AND scope_id=%s "
+                "AND run_id=%s AND kind IN ('assessment','receipt','binding') LIMIT 1",
+                (ctx.account_id, feedback_scope(ctx), run),
+            )
+            if not cur.fetchone():
+                return
+        if kind == "assessment" and row["subject_type"] != "task":
+            _enqueue(cur, self.sql_dialect, ctx.account_id, event)
+            return
+        if run:
+            registration = next((r for k, r in self._records(cur, ctx, run) if k == "run"), {})
+            state = registration.get("learning_state", "online")
+            cur.execute(
+                "INSERT INTO feedback_utility_history "
+                "(account_id,agent_id,access_id,scope_id,run_key,seq) VALUES (%s,%s,%s,%s,%s,%s)",
+                (
+                    ctx.account_id,
+                    ctx.agent_id,
+                    digest(access_scope(ctx), state),
+                    feedback_scope(ctx),
+                    digest(feedback_scope(ctx), run),
+                    seq,
+                ),
+            )
+            event = event or feedback_event(ctx, "REBUILD_UTILITY", key)
+        _enqueue(cur, self.sql_dialect, ctx.account_id, event)
 
-    @staticmethod
-    def _erase_chains(cur, account, scope, events, revoked):
-        # Removing either side of a revision must not reactivate an older outcome.
-        linked = defaultdict(list)
-        for event in events:
-            parent, child = event["supersedes_id"], event["assessment_id"]
-            if parent:
-                linked[parent].append(child)
-                linked[child].append(parent)
-        pending = list(revoked)
-        while pending:
-            identity = pending.pop()
-            for related in linked[identity]:
-                if related not in revoked:
-                    revoked.add(related)
-                    pending.append(related)
-            cur.execute("DELETE FROM feedback_assessments WHERE account_id=%s AND scope_id=%s "
-                        "AND assessment_id=%s", (account, scope, identity))
-
-    def outcomes(self, ctx, trace_uri) -> dict:
+    def outcomes(self, ctx, trace_uri):
         with self._cursor(ctx, write=False) as cur:
-            events = active_assessments(self._events(cur, ctx.account_id, feedback_scope(ctx)))
-            return {e["phase"]: e["verdict"] for e in sorted(events, key=priority)
-                    if e["subject_type"] == "task" and e["source_ref"] == trace_uri}
+            cur.execute(
+                "SELECT payload FROM feedback_log WHERE account_id=%s AND scope_id=%s AND kind='assessment'",
+                (ctx.account_id, feedback_scope(ctx)),
+            )
+            events = active_assessments([decode_json_value(r[0]) for r in cur.fetchall()])
+            results = {}
+            for phase in ("first", "final"):
+                rows = [
+                    e
+                    for e in events
+                    if e["subject_type"] == "task"
+                    and e["source_ref"] == trace_uri
+                    and e["phase"] == phase
+                    and e["observed_at"]
+                ]
+                if rows:
+                    accepted = []
+                    for row in rows:
+                        data = _inputs(self._records(cur, ctx, row["run_id"]))
+                        run, binding = data["run"], data["binding"]
+                        if not run or not binding:
+                            continue
+                        if phase == "first":
+                            if (
+                                not first_calls(run, binding)
+                                or row["target_receipt_id"] != binding["target_receipt_id"]
+                            ):
+                                continue
+                        elif (
+                            not binding.get("terminal_ref")
+                            or not run.get("deadline")
+                            or timestamp(row["observed_at"]) > timestamp(run["deadline"])
+                        ):
+                            continue
+                        if row["source_tier"] == "verifier" and row["verifier_version"]:
+                            accepted.append(row)
+                        elif (
+                            row["source_tier"] == "tool"
+                            and row["verdict"] == "failure"
+                            and row["reason"] == "target_rejected"
+                            and row["target_receipt_id"] == binding["target_receipt_id"]
+                        ):
+                            accepted.append(row)
+                    best = winner(accepted)
+                    results[phase] = (
+                        best["verdict"]
+                        if best and len({e["verdict"] for e in accepted}) == 1
+                        else "unknown"
+                    )
+            return results
 
-    def _rebuild(self, cur, ctx, scope):
-        account, agent = ctx.account_id, ctx.agent_id
-        events = self._events(cur, account, scope)
-        cur.execute("SELECT payload,candidates,items FROM feedback_manifests "
-                    "WHERE account_id=%s AND scope_id=%s ORDER BY retrieval_id", (account, scope))
-        manifests = [_manifest(r) for r in cur.fetchall()]
-        cur.execute("DELETE FROM feedback_contributions WHERE account_id=%s AND scope_id=%s",
-                    (account, scope))
-        samples = contributions(ctx, manifests, events)
-        for sample in samples:
-            anonymous = sample.copy()
-            del anonymous["owner_space"]
-            cur.execute("INSERT INTO feedback_contributions "
-                        "(account_id,owner_space,agent_id,scope_id,assessment_id,unit_id,payload) "
-                        "VALUES (%s,%s,%s,%s,%s,%s,%s)",
-                        (account, ctx.agent_space_name(), agent, scope, sample["assessment_id"],
-                         sample["unit_id"], self.sql_driver.adapt_json(anonymous)))
-        cur.execute("DELETE FROM feedback_utilities WHERE account_id=%s AND scope_id=%s",
-                    (account, scope))
-        for row in project(samples):
-            if row["scope_id"] != scope:
-                continue
-            # Private counts remain independent of the revocable Agent prior.
-            del row["q"], row["inherited_weight"]
-            cur.execute("INSERT INTO feedback_utilities "
-                        "(account_id,owner_space,agent_id,scope_id,unit_id,task_signature,payload) "
-                        "VALUES (%s,%s,%s,%s,%s,%s,%s)",
-                        (account, ctx.user_space_name(), agent, scope, row["unit_id"],
-                         row["task_signature"], self.sql_driver.adapt_json(row)))
+    def exposures(self, ctx, run_id, *, watermark=None):
+        with self._cursor(ctx, write=False) as cur:
+            data = _inputs(self._records(cur, ctx, run_id, watermark))
+            data.pop("events")
+            return exposure_groups(ctx, **data)
 
-    def rebuild(self, ctx) -> list[dict]:
-        if ctx.visible_owner_spaces and ctx.agent_space_name() not in ctx.visible_owner_spaces:
-            return []
+    def rebuild(self, ctx, **options):
+        """Serialize with append and erasure; stale jobs can only fill immutable pending versions."""
         with self._cursor(ctx) as cur:
-            self._rebuild(cur, ctx, feedback_scope(ctx))
-            return self._utilities(cur, ctx)
+            cur.execute(
+                "SELECT h.seq,l.run_id FROM feedback_utility_history h JOIN feedback_log l "
+                "ON l.account_id=h.account_id AND l.seq=h.seq AND l.scope_id=h.scope_id "
+                "WHERE h.account_id=%s AND h.scope_id=%s AND h.payload IS NULL ORDER BY h.seq",
+                (ctx.account_id, feedback_scope(ctx)),
+            )
+            for seq, run_id in cur.fetchall():
+                data = _inputs(self._records(cur, ctx, run_id, seq))
+                samples = contributions(ctx, **data)
+                cur.execute(
+                    "UPDATE feedback_utility_history SET payload=%s WHERE account_id=%s "
+                    "AND scope_id=%s AND seq=%s AND payload IS NULL",
+                    (self.sql_driver.adapt_json(samples), ctx.account_id, feedback_scope(ctx), seq),
+                )
+            return self._utilities(cur, ctx, **options)
 
-    def utilities(self, ctx) -> list[dict]:
-        if ctx.visible_owner_spaces and ctx.agent_space_name() not in ctx.visible_owner_spaces:
-            return []
+    def utilities(self, ctx, **options):
+        """Return None on projection lag, never confuse it with a ready empty sample."""
         with self._cursor(ctx, write=False) as cur:
-            return self._utilities(cur, ctx)
+            return self._utilities(cur, ctx, **options)
 
     @staticmethod
-    def _utilities(cur, ctx):
-        # A single statement observes one consistent snapshot even during concurrent erasure.
-        # Aggregate only anonymous contributions, never another user's private utility rows.
-        cur.execute("SELECT 0,payload FROM feedback_contributions WHERE account_id=%s AND agent_id=%s "
-                    "UNION ALL SELECT 1,payload FROM feedback_utilities WHERE account_id=%s AND scope_id=%s",
-                    (ctx.account_id, ctx.agent_id, ctx.account_id, feedback_scope(ctx)))
-        anonymous, private = [], []
-        for user_row, payload in cur.fetchall():
-            (private if user_row else anonymous).append(decode_json_value(payload))
-        rows = project(anonymous) + private
-        rebase_users(rows)
-        return _ordered(rows)
+    def _utilities(cur, ctx, *, as_of=None, watermark=None, **options):
+        if ctx.visible_owner_spaces and ctx.agent_space_name() not in ctx.visible_owner_spaces:
+            return []
+        current = _watermark(cur, ctx.account_id)
+        if watermark is None:
+            watermark = current
+        if not 0 <= watermark <= current:
+            raise ValueError("Invalid feedback watermark")
+        access = digest(access_scope(ctx), options.get("learning_state", "online"))
+        cur.execute(
+            "SELECT payload FROM feedback_utility_history WHERE account_id=%s AND access_id=%s "
+            "AND seq IN (SELECT MAX(seq) FROM feedback_utility_history WHERE account_id=%s "
+            "AND access_id=%s AND seq<=%s GROUP BY run_key)",
+            (ctx.account_id, access, ctx.account_id, access, watermark),
+        )
+        samples = []
+        for (payload,) in cur.fetchall():
+            if payload is None:
+                return None  # Do not publish an older estimate under the new watermark.
+            samples.extend(decode_json_value(payload))
+        return project(
+            samples,
+            ctx=ctx,
+            as_of=as_of or datetime.now(UTC).isoformat(),
+            watermark=watermark,
+            **options,
+        )
 
-    def revoke_source(self, ctx, source_ref: str):
+    def revoke_source(self, ctx, source_ref):
         if not source_ref:
             raise ValueError("Missing source reference")
-        scope = feedback_scope(ctx)
+        account, scope = ctx.account_id, feedback_scope(ctx)
+        source_hash = digest(canonical_uri(source_ref))
         with self._cursor(ctx) as cur:
-            _erase_events(cur, self.sql_dialect, ctx.account_id, ctx.user_id, source=source_ref,
-                          agent=ctx.agent_id)
-            cur.execute("SELECT 1 FROM feedback_revocations WHERE account_id=%s AND scope_id=%s AND source_hash=%s",
-                        (ctx.account_id, scope, digest(source_ref)))
-            if not cur.fetchone():
-                cur.execute("INSERT INTO feedback_revocations "
-                            "(account_id,owner_space,agent_id,scope_id,session_id,source_hash) "
-                            "VALUES (%s,%s,%s,%s,%s,%s)",
-                            (*_scope(ctx).values(), ctx.session_id, digest(source_ref)))
-            events = self._events(cur, ctx.account_id, scope)
-            revoked = {e["assessment_id"] for e in events
-                       if e["source_ref"] == source_ref or e["source_ref"].startswith(source_ref + "#")}
-            self._erase_chains(cur, ctx.account_id, scope, events, revoked)
-            self._rebuild(cur, ctx, scope)
+            cur.execute(
+                "SELECT 1 FROM feedback_revocations WHERE account_id=%s AND scope_id=%s AND source_hash=%s",
+                (account, scope, source_hash),
+            )
+            if cur.fetchone():
+                return
+            cur.execute(
+                "INSERT INTO feedback_revocations "
+                "(account_id,owner_space,agent_id,scope_id,session_id,source_hash) VALUES (%s,%s,%s,%s,%s,%s)",
+                (*_scope(ctx).values(), ctx.session_id, source_hash),
+            )
+            _erase_events(
+                cur, self.sql_dialect, account, ctx.user_id, source=source_ref, agent=ctx.agent_id
+            )
+            cur.execute(
+                "SELECT DISTINCT l.scope_id,l.run_id FROM feedback_log l JOIN feedback_dependencies d "
+                "ON l.account_id=d.account_id AND l.seq=d.seq WHERE l.account_id=%s AND l.owner_space=%s "
+                "AND l.agent_id=%s AND d.ref_key=%s",
+                (account, ctx.user_space_name(), ctx.agent_id, source_hash),
+            )
+            for view, run in cur.fetchall():
+                if run:
+                    self._redact_run(cur, ctx, view, run, source_hash)
+                else:
+                    self._erase_unbound(cur, account, view, source_hash=source_hash)
+            cur.execute(
+                "DELETE FROM feedback_dependencies WHERE account_id=%s AND owner_space=%s AND agent_id=%s AND ref_key=%s",
+                (account, ctx.user_space_name(), ctx.agent_id, source_hash),
+            )
+            _watermark(cur, account, advance=True)
 
-    def delete_session(self, ctx, session_id: str):
+    @staticmethod
+    def _erase_unbound(cur, account, scope, *, session=None, source_hash=None):
+        """Without a run, erase independent retrievals and assessment chains separately."""
+        cur.execute(
+            "SELECT seq,session_id,kind,payload FROM feedback_log "
+            "WHERE account_id=%s AND scope_id=%s AND run_id='' ORDER BY seq",
+            (account, scope),
+        )
+        roots = {}
+        erased = set()
+        entries = []
+        for seq, session_id, kind, payload in cur.fetchall():
+            row = decode_json_value(payload)
+            retrieval = row.get("retrieval_id")
+            if kind == "assessment":
+                # Assessment parents must already be registered at insertion.
+                key = roots.get(row["supersedes_id"], (kind, row["assessment_id"]))
+                roots[row["assessment_id"]] = key
+            else:
+                key = (kind, retrieval)
+            if (session is not None and session_id == session) or (
+                source_hash and source_hash in _source_keys(row)
+            ):
+                erased.add(key)
+            entries.append((seq, key, retrieval))
+        for seq, key, retrieval in entries:
+            if key in erased or ("manifest", retrieval) in erased:
+                SQLFeedbackStore._erase_entry(cur, account, scope, seq)
+
+    @staticmethod
+    def _erase_entry(cur, account, scope, seq):
+        cur.execute(
+            "DELETE FROM feedback_dependencies WHERE account_id=%s AND scope_id=%s AND seq=%s",
+            (account, scope, seq),
+        )
+        cur.execute(
+            "DELETE FROM feedback_log WHERE account_id=%s AND scope_id=%s AND seq=%s",
+            (account, scope, seq),
+        )
+
+    def _redact_run(self, cur, ctx, scope, run, source_hash):
+        """Remove linked delivery copies and mappings, including frozen versions.
+
+        A dependency on shared task evidence invalidates the whole run. Independent
+        units in a mixed delivery keep their own receipt and assessment evidence.
+        """
+        account = ctx.account_id
+        cur.execute(
+            "SELECT seq,kind,payload FROM feedback_log WHERE account_id=%s AND scope_id=%s AND run_id=%s",
+            (account, scope, run),
+        )
+        records = [(seq, kind, decode_json_value(payload)) for seq, kind, payload in cur.fetchall()]
+        removed = set()
+        units = set()
+        for _, kind, row in records:
+            if kind != "manifest":
+                if source_hash in _source_keys(row):
+                    self._erase_run(cur, account, scope, run)
+                    return
+                continue
+            for item in row["items"]:
+                if source_hash in _source_keys(item):
+                    removed.add((row["retrieval_id"], item["item_id"]))
+                    unit = delivered_unit(ctx, item)
+                    if unit:
+                        units.add(unit[1])
+        if not removed:
+            self._erase_run(cur, account, scope, run)
+            return
+        for seq, kind, row in records:
+            delete = False
+            if kind == "manifest":
+                row["items"] = [
+                    i for i in row["items"] if (row["retrieval_id"], i["item_id"]) not in removed
+                ]
+                row.update(replay={}, candidates=[], failures=[], partial=True)
+                delete = not row["items"]
+            elif kind == "binding":
+                for call in row["calls"]:
+                    call["items"] = [pair for pair in call["items"] if tuple(pair) not in removed]
+            elif kind in ("receipt", "assessment"):
+                delete = (row["retrieval_id"], row["item_id"]) in removed
+                if not delete:
+                    continue
+            else:
+                continue
+            if delete:
+                self._erase_entry(cur, account, scope, seq)
+            else:
+                cur.execute(
+                    "UPDATE feedback_log SET payload=%s WHERE account_id=%s AND scope_id=%s AND seq=%s",
+                    (self.sql_driver.adapt_json(row), account, scope, seq),
+                )
+        args = (account, scope, digest(scope, run))
+        cur.execute(
+            "SELECT seq,payload FROM feedback_utility_history WHERE account_id=%s AND scope_id=%s AND run_key=%s",
+            args,
+        )
+        for seq, payload in cur.fetchall():
+            if payload is None:
+                cur.execute(
+                    "SELECT 1 FROM feedback_log WHERE account_id=%s AND scope_id=%s AND seq=%s",
+                    (account, scope, seq),
+                )
+                if not cur.fetchone():
+                    cur.execute(
+                        "DELETE FROM feedback_utility_history WHERE account_id=%s AND scope_id=%s AND seq=%s",
+                        (account, scope, seq),
+                    )
+                continue
+            values = [s for s in decode_json_value(payload) if s["unit_id"] not in units]
+            cur.execute(
+                "UPDATE feedback_utility_history SET payload=%s WHERE account_id=%s AND scope_id=%s AND seq=%s",
+                (self.sql_driver.adapt_json(values), account, scope, seq),
+            )
+
+    @staticmethod
+    def _erase_run(cur, account, scope, run):
+        # An erased component cannot be replayed from a mixed snapshot or a historical contribution.
+        cur.execute(
+            "DELETE FROM feedback_utility_history WHERE account_id=%s AND scope_id=%s AND run_key=%s",
+            (account, scope, digest(scope, run)),
+        )
+        cur.execute(
+            "DELETE FROM feedback_dependencies WHERE account_id=%s AND scope_id=%s AND seq IN "
+            "(SELECT seq FROM feedback_log WHERE account_id=%s AND scope_id=%s AND run_id=%s)",
+            (account, scope, account, scope, run),
+        )
+        cur.execute(
+            "DELETE FROM feedback_log WHERE account_id=%s AND scope_id=%s AND run_id=%s",
+            (account, scope, run),
+        )
+
+    def delete_session(self, ctx, session_id):
         with self._cursor(ctx, if_present=True) as cur:
             if cur is None:
                 return
             _erase_events(cur, self.sql_dialect, ctx.account_id, ctx.user_id, session=session_id)
-            args = (ctx.account_id, ctx.user_space_name(), session_id)
-            where = " WHERE account_id=%s AND owner_space=%s AND session_id=%s"
-            cur.execute("SELECT agent_id,scope_id FROM feedback_assessments" + where +
-                        " UNION SELECT agent_id,scope_id FROM feedback_manifests" + where, args + args)
-            affected = cur.fetchall()
-            cur.execute("DELETE FROM feedback_revocations" + where, args)
-            cur.execute("DELETE FROM feedback_manifests" + where, args)
-            for agent, scope in affected:
-                events = self._events(cur, ctx.account_id, scope)
-                revoked = {e["assessment_id"] for e in events if e["session_id"] == session_id}
-                self._erase_chains(cur, ctx.account_id, scope, events, revoked)
-                self._rebuild(cur, RequestContext(ctx.account_id, ctx.user_id, agent, session_id, ""), scope)
+            cur.execute(
+                "SELECT DISTINCT scope_id,run_id FROM feedback_log WHERE account_id=%s AND owner_space=%s "
+                "AND session_id=%s",
+                (ctx.account_id, ctx.user_space_name(), session_id),
+            )
+            for scope, run in cur.fetchall():
+                if run:
+                    self._erase_run(cur, ctx.account_id, scope, run)
+                else:
+                    self._erase_unbound(cur, ctx.account_id, scope, session=session_id)
+            _watermark(cur, ctx.account_id, advance=True)
 
     def delete_user(self, ctx):
         with self._cursor(ctx) as cur:
@@ -355,13 +982,14 @@ class SQLFeedbackStore(PoolAdapterMixin):
         _lock(cur, account_id, dialect)
         _erase_events(cur, dialect, account_id, user_id)
         args = (account_id, f"user:{user_id}")
-        where = " WHERE account_id=%s AND owner_space=%s"
-        cur.execute("SELECT DISTINCT scope_id FROM feedback_assessments" + where, args)
-        affected = cur.fetchall()
-        cur.execute("DELETE FROM feedback_assessments" + where, args)
-        cur.execute("DELETE FROM feedback_manifests" + where, args)
-        cur.execute("DELETE FROM feedback_revocations" + where, args)
-        cur.execute("DELETE FROM feedback_utilities" + where, args)
-        for (scope,) in affected:
-            cur.execute("DELETE FROM feedback_contributions WHERE account_id=%s AND scope_id=%s",
-                        (account_id, scope))
+        cur.execute(
+            "DELETE FROM feedback_utility_history WHERE account_id=%s AND scope_id IN "
+            "(SELECT scope_id FROM feedback_log WHERE account_id=%s AND owner_space=%s)",
+            (account_id, *args),
+        )
+        cur.execute(
+            "DELETE FROM feedback_dependencies WHERE account_id=%s AND owner_space=%s", args
+        )
+        cur.execute("DELETE FROM feedback_log WHERE account_id=%s AND owner_space=%s", args)
+        cur.execute("DELETE FROM feedback_revocations WHERE account_id=%s AND owner_space=%s", args)
+        _watermark(cur, account_id, advance=True)

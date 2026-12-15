@@ -12,6 +12,7 @@ SQL_BUSINESS_TABLES = frozenset({
     'code_workspace_sync_roots', 'trace_events', 'trace_sessions', 'trace_session_events',
     'skill_candidates', 'skill_candidate_evidence', 'skill_example_evidence',
     'skill_work_accounts', 'tool_result_artifacts',
+    'feedback_clock', 'feedback_log', 'feedback_dependencies', 'feedback_utility_history', 'feedback_revocations',
     'spaces', 'space_members', 'space_source_bindings', 'space_rules',
     'space_rule_revisions', 'space_rule_runtime', 'space_items',
     'space_item_sources', 'space_read_acl', 'space_jobs', 'space_requests',
