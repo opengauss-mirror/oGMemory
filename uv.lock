@@ -865,6 +865,7 @@ dependencies = [
     { name = "psycopg2-binary" },
     { name = "pyagfs" },
     { name = "pydantic" },
+    { name = "pymysql" },
     { name = "python-dotenv" },
     { name = "pyyaml" },
     { name = "rank-bm25" },
@@ -942,7 +943,7 @@ requires-dist = [
     { name = "apscheduler", specifier = ">=3.10.0" },
     { name = "chromadb", marker = "extra == 'chroma'", specifier = ">=0.4.0" },
     { name = "chromadb", marker = "extra == 'chroma-migration'", specifier = ">=1.5.2" },
-    { name = "context-engine", extras = ["opengauss", "chroma", "milvus", "sentence-transformers", "cv", "asr"], marker = "extra == 'all'" },
+    { name = "context-engine", extras = ["opengauss", "mysql", "chroma", "milvus", "sentence-transformers", "cv", "asr"], marker = "extra == 'all'" },
     { name = "deepagents", marker = "extra == 'deepagents'", specifier = ">=0.7.23,<0.8" },
     { name = "fastapi", marker = "extra == 'dev'", specifier = ">=0.110" },
     { name = "faster-whisper", marker = "extra == 'asr'", specifier = ">=1.0.0" },
@@ -968,6 +969,7 @@ requires-dist = [
     { name = "pyannote-audio", marker = "extra == 'asr'", specifier = ">=3.1.0" },
     { name = "pydantic", specifier = ">=2.0" },
     { name = "pymilvus", marker = "extra == 'milvus'", specifier = ">=2.6.17,<2.7" },
+    { name = "pymysql", specifier = ">=1.1.0" },
     { name = "pytest", marker = "extra == 'dev'", specifier = ">=8.0" },
     { name = "pytest-asyncio", marker = "extra == 'dev'", specifier = ">=0.24" },
     { name = "pytest-cov", marker = "extra == 'dev'", specifier = ">=5.0" },
@@ -986,7 +988,7 @@ requires-dist = [
     { name = "tzdata", marker = "extra == 'bot'", specifier = ">=2024.1" },
     { name = "uvicorn", marker = "extra == 'dev'", specifier = ">=0.27" },
 ]
-provides-extras = ["bot", "dev", "deterministic", "opengauss", "m3-budget", "chroma", "chroma-migration", "milvus", "deepagents", "sentence-transformers", "cv", "asr", "e2e", "all"]
+provides-extras = ["bot", "dev", "deterministic", "opengauss", "mysql", "m3-budget", "chroma", "chroma-migration", "milvus", "deepagents", "sentence-transformers", "cv", "asr", "e2e", "all"]
 
 [[package]]
 name = "contourpy"
@@ -4911,6 +4913,15 @@ dependencies = [
 sdist = { url = "https://files.pythonhosted.org/packages/61/22/7dad24082f7efa4bf5ff29f0d9241cec6a8c8ebeb08ad126ca7ca4793da7/pymilvus-2.6.17.tar.gz", hash = "sha256:d9f849ef177f242febc4c02ece88feea46a1a9a1d0c67688b600e7cce3b76f43", size = 306908, upload-time = "2026-07-17T06:23:32.592Z" }
 wheels = [
     { url = "https://files.pythonhosted.org/packages/42/a6/9e2824138ffe1b2932c24f836638dabff5c6fbb5a9afcc1ba5ac5cdc39d8/pymilvus-2.6.17-py3-none-any.whl", hash = "sha256:583c680bea60b5944762ae81dd577169efe3b895b579d78e60bab05c087c4f89", size = 342148, upload-time = "2026-07-17T06:23:31.188Z" },
+]
+
+[[package]]
+name = "pymysql"
+version = "1.2.4"
+source = { registry = "https://pypi.org/simple" }
+sdist = { url = "https://files.pythonhosted.org/packages/c8/69/808dc3d9bcc7d2841cdc2909b978c64eb1c450b7cd7b42d5907f7de7567d/pymysql-1.2.4.tar.gz", hash = "sha256:491558165b8e11f3644c5f9cfb30cc9c9111ffd54e53d3aa91b9a0a20be2294f", size = 51598, upload-time = "2026-11-09T09:37:09.356Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/a3/60/acffa1e7261fdc68fadf6f196b66058e03dcb3df239f2c0acbfd11165845/pymysql-1.2.4-py3-none-any.whl", hash = "sha256:e169bed906168fffd0088925f45b3df024c2775c6fd128da0df773d47c458840", size = 46892, upload-time = "2026-11-09T09:37:07.987Z" },
 ]
 
 [[package]]
