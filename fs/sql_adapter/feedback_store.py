@@ -789,24 +789,30 @@ class SQLFeedbackStore(PoolAdapterMixin):
         results = {}
         for records in runs.values():
             data = _inputs(records)
-            terminal = (data["binding"] or {}).get("terminal_ref")
-            ends = [r for k, r in records if k == "task_end"]
+            binding = data["binding"] or {}
+            terminal = binding.get("terminal_ref")
+            receipt = binding.get("terminal_receipt_id") or binding.get("target_receipt_id")
+            ends = [
+                r
+                for k, r in records
+                if k == "task_end" and terminal and valid_task_end(data["run"], binding, r)
+            ]
             task_end = next((r for r in ends if r["terminal_ref"] == terminal), None)
-            # A binding cannot resolve conflicting execution histories for the same run.
-            if terminal and task_end and any(
-                valid_task_end(data["run"], data["binding"], other)
-                and (
-                    other["target_receipt_ids"] != task_end["target_receipt_ids"]
-                    or other["last_result_ref"] != task_end["last_result_ref"]
-                )
-                for other in ends
-                if other is not task_end
-            ):
-                task_end = None
+            # A verifier can stand alone, but cannot override a conflicting execution history.
+            conflicting_end = any(
+                end["target_receipt_ids"][-1] != receipt
+                or end["target_receipt_ids"] != ends[0]["target_receipt_ids"]
+                or end["last_result_ref"] != ends[0]["last_result_ref"]
+                for end in ends
+            )
             events = active_assessments(data["events"])
             for phase in ("first", "final"):
                 rows = [e for e in events if e["subject_type"] == "task" and e["phase"] == phase]
                 if not any(e["source_ref"] == trace_uri for e in rows):
+                    continue
+                verdicts = results.setdefault(phase, set())
+                if phase == "final" and conflicting_end:
+                    verdicts.add("unknown")
                     continue
                 accepted = [
                     e
@@ -815,7 +821,6 @@ class SQLFeedbackStore(PoolAdapterMixin):
                     and task_evidence(e, data["run"], data["binding"], task_end=task_end)
                 ]
                 # A diagnostic-only source cannot borrow another source's verdict.
-                verdicts = results.setdefault(phase, set())
                 if any(e["source_ref"] == trace_uri for e in accepted):
                     verdicts.update(e["verdict"] for e in accepted)
                 else:

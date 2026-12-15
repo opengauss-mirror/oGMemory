@@ -637,6 +637,11 @@ def test_sql_worker_rebuilds_before_publishing_shared_unit(db):
     worker._config.base_delay_ms = 0
     stats = worker.run_once(outbox, [ctx.account_id], pending_events=[(event.uri, event)])
     assert stats["processed"] == 1 and outbox.get_event(ctx.account_id, job).retry_count == 0
+    with patch.object(service, "_get_context_fs"), patch.object(
+        service, "_get_outbox_store", return_value=outbox
+    ):
+        assert service._code_workspace_index_visible(ctx)
+        assert outbox.get_event_status(event.uri, job) == "PENDING"
     assert store.utilities(peer, as_of=AT, minimum=1) is None
     contribute("carol", "third", "import")
     for viewer, expected in ((ctx, ["export", "import"]), (peer, ["import"])):
@@ -767,6 +772,18 @@ def test_sql_conflicting_first_results_and_final_success_are_distinct(db, comple
     final = dict(RESULT, assessment_id="final", event_id="final", phase="final")
     store.save_assessment(ctx, dict(final, target_receipt_id="retry"))
     assert store.outcomes(ctx, "result") == {"first": first, "final": "success"}
+    end = dict(
+        run_id=RUN["run_id"], client_id=RUN["client_id"], ended_at=LATER, execution_complete=True
+    )
+    for ref, result, receipts in (
+        ("done", "result", ["target", "retry"]),
+        ("later", "later-result", ["target", "retry", "again"]),
+    ):
+        store.save_task_end(
+            ctx, dict(end, terminal_ref=ref, last_result_ref=result, target_receipt_ids=receipts)
+        )
+    assert store.outcomes(ctx, "result") == {"first": first, "final": "unknown"}
+    store.revoke_source(ctx, "later")
     other = dict(RESULT, assessment_id="again", event_id="again", source_ref="other")
     store.save_assessment(ctx, other)
     assert store.outcomes(ctx, "result") == {"first": "unknown", "final": "success"}

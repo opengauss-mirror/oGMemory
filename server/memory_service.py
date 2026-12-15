@@ -4978,7 +4978,7 @@ class MemoryService:
         )
 
     def _code_workspace_index_visible(self, ctx: RequestContext) -> bool:
-        """Fail closed unless the Outbox can prove this account has no unfinished work."""
+        """Fail closed unless the Outbox can prove this account's code index is ready."""
 
         try:
             context_fs = self._get_context_fs()
@@ -4988,11 +4988,11 @@ class MemoryService:
             count_unfinished = getattr(outbox_store, "count_unfinished", None)
             if not callable(count_unfinished):
                 return False
-            if (_HAS_SQL and isinstance(outbox_store, SQLOutboxStore)
-                    and not self._graph_enabled()):
-                # Paused graph work remains visible to task/status APIs, but
-                # is not an outstanding ordinary/code indexing requirement.
-                state = count_unfinished(ctx.account_id, exclude_event_types=["PROJECT_GRAPH"])
+            if _HAS_SQL and isinstance(outbox_store, SQLOutboxStore):
+                excluded = ["REBUILD_UTILITY"]
+                if not self._graph_enabled():
+                    excluded.append("PROJECT_GRAPH")
+                state = count_unfinished(ctx.account_id, exclude_event_types=excluded)
             else:
                 state = count_unfinished(ctx.account_id)
             if not isinstance(state, Mapping):
