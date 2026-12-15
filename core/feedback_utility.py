@@ -7,7 +7,7 @@ from math import fsum, isfinite
 from core.feedback import UtilityRecord, access_scope, digest, feedback_scope, timestamp
 
 
-def _families(sample):
+def family_key(sample):
     return (sample["task_signature"], sample["signature_method"], sample["signature_version"])
 
 
@@ -164,7 +164,7 @@ def project(
             or s["weight"] <= 0
         ):
             continue
-        family = _families(s)
+        family = family_key(s)
         families[family][s["run"], s["unit_id"]] = s
         if s["user_tag"] == me:
             candidates[family, s["unit_id"]] = s
@@ -176,7 +176,7 @@ def project(
                 if len(users[s["unit_id"]]) >= minimum:
                     candidates.setdefault((family, s["unit_id"]), s)
     for s in targets:
-        candidates[_families(s), s["unit_id"]] = s
+        candidates[family_key(s), s["unit_id"]] = s
     results = []
     for (family, unit), target in sorted(candidates.items()):
         group = list(families[family].values())

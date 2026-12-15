@@ -89,6 +89,19 @@ class FirstAttempt(_Scoped):
 
 
 @dataclass(frozen=True, kw_only=True)
+class TaskEnd(_Scoped):
+    """Host execution record with all target receipts in order through task termination."""
+
+    run_id: str
+    client_id: str
+    terminal_ref: str
+    ended_at: str
+    execution_complete: bool
+    target_receipt_ids: list[str]
+    last_result_ref: str
+
+
+@dataclass(frozen=True, kw_only=True)
 class UsageReceipt(_Scoped):
     event_id: str
     run_id: str
@@ -401,7 +414,45 @@ def is_task_result(row):
     return row["source_tier"] == "user"
 
 
-def task_evidence(row, run, binding):
+def valid_task_end(run, binding, task_end):
+    """Check a complete host record independently of the current binding's terminal reference."""
+    terminal = task_end.get("terminal_ref")
+    if (
+        not run
+        or not run.get("deadline")
+        or not _same_task(run, task_end)
+        or not isinstance(terminal, str)
+        or not terminal.strip()
+        or run.get("terminal_ref", "") not in ("", terminal)
+        or task_end.get("execution_complete") is not True
+        or not task_end.get("last_result_ref")
+        or not task_end.get("ended_at")
+    ):
+        return False
+    targets = task_end.get("target_receipt_ids")
+    return (
+        timestamp(task_end["ended_at"]) <= timestamp(run["deadline"])
+        and isinstance(targets, list)
+        and bool(targets)
+        and all(isinstance(t, str) and t.strip() for t in targets)
+        and len(set(targets)) == len(targets)
+        and (not binding.get("target_receipt_id") or targets[0] == binding["target_receipt_id"])
+    )
+
+
+def _terminal_rejection(row, run, binding, task_end):
+    """The host must confirm that the rejected action was the last one before task end."""
+    return (
+        task_end
+        and valid_task_end(run, binding, task_end)
+        and task_end["terminal_ref"] == binding["terminal_ref"]
+        and task_end["last_result_ref"] == row["source_ref"]
+        and timestamp(row["observed_at"]) <= timestamp(task_end["ended_at"])
+        and task_end["target_receipt_ids"][-1] == row["target_receipt_id"]
+    )
+
+
+def task_evidence(row, run, binding, *, task_end=None):
     """Verify attribution and evidence before applying outcome or learning policy."""
     if (
         not run
@@ -426,11 +477,12 @@ def task_evidence(row, run, binding):
         ):
             return False
         receipt = binding.get("terminal_receipt_id", "")
+        if row["source_tier"] == "tool" and not _terminal_rejection(row, run, binding, task_end):
+            return False
     elif phase != "first":
         return False
 
-    # An explicit terminal receipt can independently bind a verifier result
-    # or a target rejection to the recorded end of the task.
+    # An explicit terminal receipt is independent of the first request mapping.
     if receipt == "" or row["source_tier"] not in ("verifier", "tool"):
         if not first_calls(run, binding):
             return False

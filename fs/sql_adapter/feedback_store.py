@@ -17,6 +17,7 @@ from core.feedback import (
     FirstAttempt,
     RetrievalManifest,
     TaskBinding,
+    TaskEnd,
     UsageReceipt,
     access_scope,
     active_assessments,
@@ -31,8 +32,10 @@ from core.feedback import (
     project,
     task_evidence,
     timestamp,
+    valid_task_end,
     validate_fragment,
 )
+from core.feedback_utility import family_key
 from core.models import OutboxEvent, RequestContext
 from core.tenant_scope import current_tenant_scope
 from fs.sql_adapter.driver import decode_json_value
@@ -342,11 +345,6 @@ def _inputs(records):
     )
 
 
-def _family_key(row):
-    # Priors and inheritance only share evidence within this projection family.
-    return digest(row["task_signature"], row["signature_method"], row["signature_version"])
-
-
 def _redaction_targets(records, touched, source_hash):
     """Expand direct hits to revision chains, dependent items and frozen call mappings."""
     roots, chains = {}, {}
@@ -430,6 +428,7 @@ class SQLFeedbackStore(PoolAdapterMixin):
             "save_assessment",
             "register_run",
             "save_binding",
+            "save_task_end",
             "save_receipt",
             "rebuild",
             "rebuild_from_event",
@@ -527,6 +526,12 @@ class SQLFeedbackStore(PoolAdapterMixin):
             ctx, "binding", row, row["event_id"], producer=row["client_id"], event=event
         )
 
+    def save_task_end(self, ctx, record):
+        row = asdict(TaskEnd(**_bind(ctx, record)))
+        timestamp(row["ended_at"])
+        identity = (row["run_id"], row["terminal_ref"])
+        return self._append(ctx, "task_end", row, identity, producer=row["client_id"])
+
     def save_receipt(self, ctx, receipt, *, client_id, body=None, event=None):
         if receipt.get("receipt_channel", "regular") != "regular":
             raise ValueError("Audit receipts are disabled")
@@ -580,7 +585,7 @@ class SQLFeedbackStore(PoolAdapterMixin):
         if kind == "run" and any(k == "manifest" for k, _ in records):
             raise ValueError("Task signature must be frozen before recall")
         run = None
-        if kind in ("receipt", "binding"):
+        if kind in ("receipt", "binding", "task_end"):
             data = _inputs(records)
             run = data["run"]
             if not run or run["client_id"] != producer:
@@ -728,7 +733,7 @@ class SQLFeedbackStore(PoolAdapterMixin):
                 ),
             )
             _dependencies(cur, ctx, seq, kind, row, producer)
-            if kind != "run" and not row.get("ignored"):
+            if kind not in ("run", "task_end") and not row.get("ignored"):
                 self._schedule(cur, ctx, row, kind, seq, key, event)
             return row
 
@@ -768,7 +773,7 @@ class SQLFeedbackStore(PoolAdapterMixin):
             scope = (ctx.account_id, feedback_scope(ctx))
             cur.execute(
                 "SELECT run_id,kind,payload FROM feedback_log WHERE account_id=%s AND scope_id=%s "
-                "AND kind IN ('run','binding','assessment') AND run_id IN ("
+                "AND kind IN ('run','binding','assessment','task_end') AND run_id IN ("
                 "SELECT run_id FROM feedback_log WHERE account_id=%s AND scope_id=%s "
                 f"AND kind='assessment' AND {source}=%s) ORDER BY seq",
                 (*scope, *scope, trace_uri),
@@ -780,6 +785,20 @@ class SQLFeedbackStore(PoolAdapterMixin):
         results = {}
         for records in runs.values():
             data = _inputs(records)
+            terminal = (data["binding"] or {}).get("terminal_ref")
+            ends = [r for k, r in records if k == "task_end"]
+            task_end = next((r for r in ends if r["terminal_ref"] == terminal), None)
+            # A binding cannot resolve conflicting execution histories for the same run.
+            if terminal and task_end and any(
+                valid_task_end(data["run"], data["binding"], other)
+                and (
+                    other["target_receipt_ids"] != task_end["target_receipt_ids"]
+                    or other["last_result_ref"] != task_end["last_result_ref"]
+                )
+                for other in ends
+                if other is not task_end
+            ):
+                task_end = None
             events = active_assessments(data["events"])
             for phase in ("first", "final"):
                 rows = [e for e in events if e["subject_type"] == "task" and e["phase"] == phase]
@@ -789,7 +808,7 @@ class SQLFeedbackStore(PoolAdapterMixin):
                     e
                     for e in rows
                     if e["source_tier"] in ("verifier", "tool")
-                    and task_evidence(e, data["run"], data["binding"])
+                    and task_evidence(e, data["run"], data["binding"], task_end=task_end)
                 ]
                 # A diagnostic-only source cannot borrow another source's verdict.
                 verdicts = results.setdefault(phase, set())
@@ -856,12 +875,14 @@ class SQLFeedbackStore(PoolAdapterMixin):
 
     def _rebuild_pending(self, cur, ctx, through=None):
         scope = feedback_scope(ctx)
+        completed = self.sql_dialect.json_is_array_sql("h.payload")
         pending = self.sql_dialect.json_extract_text("h.payload", "pending")
         cur.execute(
             "SELECT h.seq,l.run_id,h.payload FROM feedback_utility_history h JOIN feedback_log l "
             "ON l.account_id=h.account_id AND l.seq=h.seq AND l.scope_id=h.scope_id "
             "WHERE h.account_id=%s AND h.scope_id=%s "
-            f"AND (h.payload IS NULL OR ({pending}) IS NOT NULL) ORDER BY h.seq",
+            f"AND (h.payload IS NULL OR CASE WHEN {completed} THEN NULL ELSE {pending} END IS NOT NULL) "
+            "ORDER BY h.seq",
             (ctx.account_id, scope),
         )
         for seq, run, payload in cur.fetchall():
@@ -897,7 +918,7 @@ class SQLFeedbackStore(PoolAdapterMixin):
             (ctx.account_id, access, ctx.account_id, access, watermark),
         )
         samples = []
-        pending = False
+        replayed = False
         blocked = set()
         for seq, scope, payload in cur.fetchall():
             if payload is None:
@@ -906,7 +927,6 @@ class SQLFeedbackStore(PoolAdapterMixin):
             if isinstance(values, dict):
                 # Never mix a partial run with complete samples, even for a parent
                 # prior. Only the original view may replay the remaining evidence.
-                pending = True
                 family = values.get("family")
                 values = None
                 if scope == feedback_scope(ctx):
@@ -918,6 +938,7 @@ class SQLFeedbackStore(PoolAdapterMixin):
                     if match:
                         records = self._records(cur, ctx, match[0], seq)
                         values = contributions(ctx, **_inputs(records))
+                        replayed = True
                 if values is None:  # A completed replay with no contributions is authoritative.
                     if not family:
                         return None
@@ -925,7 +946,7 @@ class SQLFeedbackStore(PoolAdapterMixin):
                     continue
             samples.extend(values)
         # Under READ COMMITTED a revocation can land between history and replay.
-        if pending and _watermark(cur, ctx.account_id) != current:
+        if replayed and _watermark(cur, ctx.account_id) != current:
             return None
         estimates = project(
             samples,
@@ -935,8 +956,8 @@ class SQLFeedbackStore(PoolAdapterMixin):
             **options,
         )
         if blocked:
-            estimates = [row for row in estimates if _family_key(row) not in blocked]
-        return None if pending and not estimates else estimates
+            estimates = [row for row in estimates if digest(*family_key(row)) not in blocked]
+        return None if blocked and not estimates else estimates
 
     def revoke_source(self, ctx, source_ref):
         if not source_ref:
@@ -1057,7 +1078,7 @@ class SQLFeedbackStore(PoolAdapterMixin):
         account = ctx.account_id
         deferred = feedback_scope(ctx) != scope
         registration = next((row for kind, row in records.values() if kind == "run"), {})
-        family = _family_key(registration) if registration else None
+        family = digest(*family_key(registration)) if registration else None
         cur.execute(
             "SELECT seq,payload FROM feedback_utility_history WHERE account_id=%s AND scope_id=%s "
             "AND run_key=%s AND seq>=%s",

@@ -558,16 +558,16 @@ def test_sql_narrow_revocation_rebuilds_each_snapshot_from_remaining_evidence(db
     (job,) = outbox_ids(store, ctx) - before
     with pytest.raises(AccessDeniedError):
         store.rebuild_from_event(narrowed, job)
-    assert store.utilities(ctx, as_of=AT, watermark=early) is None
+    assert store.utilities(ctx, as_of=AT, watermark=early) == []
     recovered = store.utilities(ctx, as_of=AT)
     assert recovered[0]["successes"] == 1
     store.rebuild_from_event(ctx, job)
     assert store.utilities(ctx, as_of=AT, watermark=early) == []
     assert store.utilities(ctx, as_of=AT) == recovered
     store.revoke_source(narrowed, "result")
-    assert not store.utilities(ctx, as_of=AT)
+    assert store.utilities(ctx, as_of=AT) == []
     store.rebuild_from_event(ctx, job)
-    assert store.utilities(ctx, as_of=AT) is None
+    assert store.utilities(replace(ctx, user_id="bob"), as_of=AT) is None
     assert store.rebuild(ctx, as_of=AT) == []
     with pytest.raises(AccessDeniedError):
         store.save_assessment(ctx, RESULT)
@@ -700,17 +700,49 @@ def test_sql_final_requires_closed_binding_and_matching_receipt(db, patch, targe
     assert store.outcomes(ctx, "result") == {"final": "unknown"}
 
 
-@pytest.mark.parametrize("target,expected", [("terminal", "failure"), ("target", "unknown")])
-def test_sql_terminal_rejection_does_not_require_first_request_mapping(db, target, expected):
+@pytest.mark.parametrize(
+    "terminal_ref,target,receipts,expected",
+    [
+        ("done", "terminal", ["target", "terminal"], "failure"),
+        ("done", "target", ["target"], "unknown"),
+        ("done", "terminal", ["target", "terminal", "retry"], "unknown"),
+        ("", "terminal", ["target", "terminal"], "failure"),
+    ],
+)
+def test_sql_terminal_rejection_does_not_require_first_request_mapping(
+    db, terminal_ref, target, receipts, expected
+):
     store, ctx = db
-    store.register_run(ctx, dict(RUN, deadline=LATER, terminal_ref="done"))
+    store.register_run(ctx, dict(RUN, deadline=LATER, terminal_ref=terminal_ref))
     store.save_binding(ctx, dict(CHAIN, calls=[], terminal_ref="done", terminal_receipt_id="terminal"))
     rejection = dict(RESULT, source_tier="tool", verdict="failure", reason="target_rejected")
     store.save_assessment(ctx, rejection)
     store.save_assessment(
         ctx, dict(rejection, phase="final", target_receipt_id=target, assessment_id="f", event_id="f")
     )
+    assert store.outcomes(ctx, "result")["final"] == "unknown"  # A retry may still be underway.
+    end = store.save_task_end(
+        ctx,
+        dict(
+            run_id=RUN["run_id"],
+            client_id=RUN["client_id"],
+            terminal_ref="done",
+            ended_at=LATER,
+            execution_complete=True,
+            target_receipt_ids=receipts,
+            last_result_ref="result",
+        ),
+    )
     assert store.outcomes(ctx, "result") == {"first": "unknown", "final": expected}
+    if not terminal_ref:
+        retry = dict(
+            end,
+            terminal_ref="later",
+            last_result_ref="retry-result",
+            target_receipt_ids=[*receipts, "retry"],
+        )
+        store.save_task_end(ctx, retry)
+        assert store.outcomes(ctx, "result")["final"] == "unknown"
     store.revoke_source(ctx, "done")
     assert store.outcomes(ctx, "result") == {"first": "unknown", "final": "unknown"}
 
