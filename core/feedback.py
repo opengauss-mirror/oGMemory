@@ -331,6 +331,10 @@ def winner(events):
     return min(best, key=lambda e: (timestamp(e["observed_at"]), e["assessment_id"]))
 
 
+def _same_task(run, binding):
+    return all(run.get(k) and run[k] == binding.get(k) for k in ("client_id", "run_id"))
+
+
 def first_calls(run, binding):
     """Only a closed causal prefix ending at the first received target is evidence."""
     if (
@@ -343,7 +347,7 @@ def first_calls(run, binding):
         )
         or binding.get("business_attempt") != 1
         or binding.get("retry_of")
-        or any(not run.get(k) or run[k] != binding.get(k) for k in ("client_id", "run_id"))
+        or not _same_task(run, binding)
         or not all(
             binding.get(k) for k in ("tool_call_id", "dispatch_id", "target_receipt_id", "calls")
         )
@@ -405,11 +409,13 @@ def task_evidence(row, run, binding):
         or row.get("run_id") != run["run_id"]
         or row["subject_id"] != run["run_id"]
         or not row.get("observed_at")
-        or not first_calls(run, binding)
+        or not binding
+        or not _same_task(run, binding)
     ):
         return False
-    target = binding["target_receipt_id"]
-    if row.get("phase") == "final":
+    phase = row.get("phase")
+    receipt = ""
+    if phase == "final":
         terminal = binding.get("terminal_ref")
         if (
             not isinstance(terminal, str)
@@ -420,11 +426,19 @@ def task_evidence(row, run, binding):
         ):
             return False
         receipt = binding.get("terminal_receipt_id", "")
-        if receipt != "":
-            target = receipt
-    elif row.get("phase") != "first":
+    elif phase != "first":
         return False
-    return isinstance(target, str) and bool(target.strip()) and row["target_receipt_id"] == target
+
+    # Only an independent verifier with an explicit terminal receipt can
+    # establish the final outcome without a complete first dispatch.
+    if receipt == "" or row["source_tier"] != "verifier":
+        if not first_calls(run, binding):
+            return False
+        if receipt == "":
+            receipt = binding["target_receipt_id"]
+    return (
+        isinstance(receipt, str) and bool(receipt.strip()) and row["target_receipt_id"] == receipt
+    )
 
 
 _SIGNATURE = ("task_signature", "signature_method", "signature_version", "signature_input_ref")

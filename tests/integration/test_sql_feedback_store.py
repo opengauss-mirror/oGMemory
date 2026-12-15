@@ -176,9 +176,9 @@ def outbox_ids(store, ctx):
         return {r[0] for r in cur.fetchall()}
 
 
-def prepare(store, ctx):
+def prepare(store, ctx, **changes):
     register(store, ctx)
-    store.save_manifest(ctx, manifest(ctx))
+    store.save_manifest(ctx, manifest(ctx, **changes))
     store.save_binding(ctx, CHAIN)
 
 
@@ -516,18 +516,24 @@ def test_sql_narrow_revocation_rebuilds_each_snapshot_from_remaining_evidence(db
     narrowed = replace(ctx, visible_owner_spaces=("user:alice",))
     store.revoke_source(narrowed, "label")
     assert store.utilities(ctx, as_of=AT)[0]["successes"] == 1
+    before = outbox_ids(store, ctx)
     if operation == "session":
         store.delete_session(narrowed, "s2")
     else:
         store.revoke_source(narrowed, "first")
     assert store.exposures(ctx, "run1")[0]["confirmed_item"] == ["r2", "i1"]
     assert store.outcomes(ctx, "result") == {"first": "success"}
-    assert not store.rebuild(narrowed, as_of=AT)
+    (job,) = outbox_ids(store, ctx) - before
+    with pytest.raises(AccessDeniedError):
+        store.rebuild_from_event(narrowed, job)
     assert store.utilities(ctx, as_of=AT) is None
-    assert store.rebuild(ctx, as_of=AT, watermark=early) == []
+    store.rebuild_from_event(ctx, job)
+    assert store.utilities(ctx, as_of=AT, watermark=early) == []
     assert store.utilities(ctx, as_of=AT)[0]["successes"] == 1
     store.revoke_source(narrowed, "result")
     assert not store.utilities(ctx, as_of=AT)
+    store.rebuild_from_event(ctx, job)
+    assert store.utilities(ctx, as_of=AT) is None
     assert store.rebuild(ctx, as_of=AT) == []
     with pytest.raises(AccessDeniedError):
         store.save_assessment(ctx, RESULT)
@@ -562,17 +568,21 @@ def test_sql_final_requires_closed_binding_and_matching_receipt(db, patch, targe
     assert store.outcomes(ctx, "result") == {"final": "unknown"}
 
 
-def test_sql_conflicting_first_results_and_final_success_are_distinct(db):
+@pytest.mark.parametrize("complete,first", [(False, "unknown"), (True, "failure")])
+def test_sql_conflicting_first_results_and_final_success_are_distinct(db, complete, first):
     store, ctx = db
     store.register_run(ctx, dict(RUN, deadline=LATER))
     store.save_manifest(ctx, manifest(ctx))
-    store.save_binding(ctx, dict(CHAIN, terminal_ref="completed", terminal_receipt_id="retry"))
+    chain = dict(CHAIN, complete=complete, terminal_ref="done", terminal_receipt_id="retry")
+    store.save_binding(ctx, chain)
     store.save_assessment(ctx, dict(RESULT, verdict="failure"))
     final = dict(RESULT, assessment_id="final", event_id="final", phase="final")
     store.save_assessment(ctx, dict(final, target_receipt_id="retry"))
-    assert store.outcomes(ctx, "result") == {"first": "failure", "final": "success"}
-    store.save_assessment(ctx, dict(RESULT, assessment_id="again", event_id="again"))
+    assert store.outcomes(ctx, "result") == {"first": first, "final": "success"}
+    other = dict(RESULT, assessment_id="again", event_id="again", source_ref="other")
+    store.save_assessment(ctx, other)
     assert store.outcomes(ctx, "result") == {"first": "unknown", "final": "success"}
+    assert store.outcomes(ctx, "other") == {"first": "unknown"}
     store.save_receipt(ctx, RECEIPT, client_id="host")
     assert not store.rebuild(ctx, as_of=AT)
 
@@ -627,7 +637,8 @@ def test_sql_late_confirmed_replacement_does_not_change_frozen_history(db):
     assert store.exposures(ctx, "run1")[0]["shadow_exposure"] == 0.5
 
 
-def test_sql_source_erasure_drops_only_linked_generation_and_all_its_copies(db):
+@pytest.mark.parametrize("narrow", [False, True])
+def test_sql_source_erasure_drops_only_linked_generation_and_all_its_copies(db, narrow):
     store, ctx = db
     first = confirm_two(
         store, ctx, uri=f"ctx://{ctx.account_id}/agents/writer/memories/tools/other"
@@ -652,9 +663,10 @@ def test_sql_source_erasure_drops_only_linked_generation_and_all_its_copies(db):
     with store._cursor(ctx, write=False) as cur:
         rows = store._records(cur, ctx, "run1")
         assert [r["assessment_id"] for k, r in rows if k == "assessment"] == ["a1"]
-    store.revoke_source(ctx, first["uri"] + "/content.md")
-    assert len(store.utilities(ctx, as_of=AT)) == 1
-    assert len(store.rebuild(ctx, as_of=AT)) == 1
+    caller = replace(ctx, visible_owner_spaces=("user:alice",)) if narrow else ctx
+    store.revoke_source(caller, first["uri"] + "/content.md")
+    remaining = store.utilities(ctx, as_of=AT)
+    assert len(remaining) == 1 and store.rebuild(ctx, as_of=AT) == remaining
     assert [r["item_id"] for r in store.get_manifest(ctx, "r1")["items"]] == ["i2"]
     with pytest.raises(AccessDeniedError):
         store.save_receipt(ctx, RECEIPT, client_id="host")
@@ -742,6 +754,19 @@ def test_sql_receipt_does_not_accept_wrong_client_on_exact_retry(db):
     store.save_receipt(ctx, RECEIPT, client_id="host")
     with pytest.raises(AccessDeniedError):
         store.save_receipt(ctx, RECEIPT, client_id="other")
+
+
+def test_sql_candidate_only_erasure_preserves_confirmed_delivery(db):
+    store, ctx = db
+    uri = f"ctx://{ctx.account_id}/users/alice/memories/unused"
+    prepare(store, ctx, candidates=[dict(uri=uri)], replay={"via": uri})
+    store.save_receipt(ctx, RECEIPT, client_id="host")
+    store.save_assessment(ctx, RESULT)
+    assert store.rebuild(ctx, as_of=AT)
+    store.revoke_source(ctx, uri)
+    saved = store.get_manifest(ctx, "r1")
+    assert saved["partial"] and not saved["candidates"] and not saved["replay"]
+    assert store.utilities(ctx, as_of=AT)[0]["successes"] == 1
 
 
 def test_sql_revocation_blocks_indirect_replay_reference(db):
