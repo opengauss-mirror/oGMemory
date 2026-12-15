@@ -22,11 +22,11 @@ from core.feedback import (
     active_assessments,
     chain_heads,
     contributions,
-    delivered_unit,
     digest,
     exposure_groups,
     feedback_owners,
     feedback_scope,
+    is_task_result,
     project,
     task_evidence,
     timestamp,
@@ -346,6 +346,13 @@ def _redaction_targets(records, touched, source_hash):
             roots[row["assessment_id"]] = chains[seq] = root
         elif kind == "receipt" and not row.get("ignored"):
             chains[seq] = CallItemKey.from_receipt(row)
+        elif kind in ("run", "binding") and seq in touched:
+            # Terminal evidence can be withdrawn independently of the first dispatch.
+            without_terminal = dict(row, terminal_ref=None if kind == "run" else "")
+            without_terminal.pop("terminal_receipt_id", None)
+            if not source_hash or source_hash in _source_keys(without_terminal):
+                return None  # Session or shared task evidence was erased.
+            updates[seq] = without_terminal
         elif kind == "manifest" and seq in touched:
             rid = row["retrieval_id"]
             items = row["items"]
@@ -374,7 +381,7 @@ def _redaction_targets(records, touched, source_hash):
                 ]
                 calls.append(dict(call, items=items))
             if calls != row["calls"]:
-                updates[seq] = dict(row, calls=calls)
+                updates[seq] = dict(updates.get(seq, row), calls=calls)
     return erased, updates
 
 
@@ -472,6 +479,8 @@ class SQLFeedbackStore(PoolAdapterMixin):
 
     def save_binding(self, ctx, binding, *, event=None):
         row = asdict(FirstAttempt(**_bind(ctx, binding)))
+        if row["terminal_receipt_id"] == "":
+            del row["terminal_receipt_id"]  # Preserve idempotency with existing bindings.
         seen = set()
         for call in row["calls"]:
             if (
@@ -879,12 +888,13 @@ class SQLFeedbackStore(PoolAdapterMixin):
             if (session is not None and session_id == session) or (
                 source_hash and source_hash in _source_keys(row)
             ):
-                if kind in ("run", "binding"):
-                    self._erase_run(cur, account, scope, run)
-                    return
                 touched.add(seq)
 
-        erased, updates = _redaction_targets(records, touched, source_hash)
+        targets = _redaction_targets(records, touched, source_hash)
+        if targets is None:
+            self._erase_run(cur, account, scope, run)
+            return
+        erased, updates = targets
         for seq in erased:
             self._erase_entry(cur, account, scope, seq)
         for seq, row in updates.items():
@@ -903,51 +913,36 @@ class SQLFeedbackStore(PoolAdapterMixin):
 
     def _redact_history(self, cur, ctx, scope, run, records, erased, updates):
         """Re-evaluate affected snapshots at their own watermarks, without reviving parents."""
-        changed, first, receipts = set(), set(), set()
-        for seq in erased | updates.keys():
+        changed = []
+        for seq in erased:
             kind, row = records[seq]
-            if kind == "assessment" and row["subject_type"] == "task" and row["phase"] == "first":
-                first.add(seq)
-            elif kind == "receipt" and not row.get("ignored"):
-                receipts.add((row["retrieval_id"], row["item_id"]))
-            elif kind != "manifest":
-                continue
-            changed.add(seq)
+            # Erasing a delivery also erases its receipts. A correction removes the
+            # entire chain, including any previously effective evidence.
+            if kind == "receipt" and not row.get("ignored") and row["exposure"] == "confirmed":
+                changed.append(seq)
+            elif kind == "assessment" and row["phase"] == "first" and is_task_result(row):
+                changed.append(seq)
         if not changed:
             return
 
         account = ctx.account_id
-        same_scope = feedback_scope(ctx) == scope
-        if not same_scope:
-            # Only retract old samples under a changed grant. Every contribution
-            # from an erased delivery has also lost its matching receipt.
-            units = {
-                unit[1]
-                for kind, row in records.values()
-                if kind == "manifest"
-                for item in row["items"]
-                if (row["retrieval_id"], item["item_id"]) in receipts
-                and (unit := delivered_unit(ctx, item))
-            }
+        where = "WHERE account_id=%s AND scope_id=%s AND run_key=%s AND seq>=%s"
+        args = (account, scope, digest(scope, run), min(changed))
+        if feedback_scope(ctx) != scope:
+            # Only the original scope may select replacement evidence. NULL marks
+            # these versions pending for rebuild(), never a ready empty estimate.
+            cur.execute("UPDATE feedback_utility_history SET payload=NULL " + where, args)
+            return
         cur.execute(
-            "SELECT seq,payload FROM feedback_utility_history WHERE account_id=%s "
-            "AND scope_id=%s AND run_key=%s AND seq>=%s",
-            (account, scope, digest(scope, run), min(changed)),
+            "SELECT seq FROM feedback_utility_history " + where + " AND payload IS NOT NULL", args
         )
-        for seq, payload in cur.fetchall():
-            if payload is None:
-                continue
-            if same_scope:
-                inputs = _inputs(
-                    (kind, updates.get(n, row))
-                    for n, (kind, row) in records.items()
-                    if n <= seq and n not in erased
-                )
-                values = contributions(ctx, **inputs)
-            elif first and seq >= min(first):
-                values = []
-            else:
-                values = [s for s in decode_json_value(payload) if s["unit_id"] not in units]
+        for (seq,) in cur.fetchall():
+            inputs = _inputs(
+                (kind, updates.get(n, row))
+                for n, (kind, row) in records.items()
+                if n <= seq and n not in erased
+            )
+            values = contributions(ctx, **inputs)
             cur.execute(
                 "UPDATE feedback_utility_history SET payload=%s WHERE account_id=%s AND scope_id=%s AND seq=%s",
                 (self.sql_driver.adapt_json(values), account, scope, seq),

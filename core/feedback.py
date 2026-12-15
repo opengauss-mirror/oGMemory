@@ -61,7 +61,7 @@ class TaskBinding(_Scoped):
     regular_policy_version: str
     registered_seq: int = 0
     deadline: str = ""
-    terminal_ref: str = ""
+    terminal_ref: str | None = ""  # Empty if not pinned, None if the pinned source was erased.
     shadow_discount: float = 0.5
     discount_version: str = "preset-v1"
 
@@ -83,6 +83,8 @@ class FirstAttempt(_Scoped):
     subgoal_id: str = ""
     retry_of: str = ""
     terminal_ref: str = ""
+    # A later attempt can close the task without replacing the first target receipt.
+    terminal_receipt_id: str = ""
     supersedes_id: str = ""
 
 
@@ -379,38 +381,50 @@ def first_calls(run, binding):
     return binding["calls"]
 
 
-def task_evidence(row, run, binding):
-    """Verify attribution and evidence before applying outcome or learning policy."""
+def is_task_result(row):
+    """Check the assessment itself, independent of binding arrival and revision time."""
     if (
-        not run
-        or not binding
-        or row["subject_type"] != "task"
+        row["subject_type"] != "task"
         or row.get("verdict") not in _REWARD
-        or row.get("run_id") != run["run_id"]
-        or row["subject_id"] != run["run_id"]
-        or not row.get("observed_at")
         or not row.get("source_ref")
+        or not row.get("target_receipt_id")
     ):
-        return False
-    target = row.get("target_receipt_id")
-    matched = bool(target) and target == binding.get("target_receipt_id")
-    if row.get("phase") == "first":
-        if not matched or not first_calls(run, binding):
-            return False
-    elif row.get("phase") == "final":
-        if (
-            not binding.get("terminal_ref")
-            or not run.get("deadline")
-            or timestamp(row["observed_at"]) > timestamp(run["deadline"])
-        ):
-            return False
-    else:
         return False
     if row["source_tier"] == "verifier":
         return bool(row.get("verifier_version"))
     if row["source_tier"] == "tool":
-        return matched and row["verdict"] == "failure" and row.get("reason") == "target_rejected"
-    return True
+        return row["verdict"] == "failure" and row.get("reason") == "target_rejected"
+    return row["source_tier"] == "user"
+
+
+def task_evidence(row, run, binding):
+    """Verify attribution and evidence before applying outcome or learning policy."""
+    if (
+        not run
+        or not is_task_result(row)
+        or row.get("run_id") != run["run_id"]
+        or row["subject_id"] != run["run_id"]
+        or not row.get("observed_at")
+        or not first_calls(run, binding)
+    ):
+        return False
+    target = binding["target_receipt_id"]
+    if row.get("phase") == "final":
+        terminal = binding.get("terminal_ref")
+        if (
+            not isinstance(terminal, str)
+            or not terminal.strip()
+            or run.get("terminal_ref", "") not in ("", terminal)
+            or not run.get("deadline")
+            or timestamp(row["observed_at"]) > timestamp(run["deadline"])
+        ):
+            return False
+        receipt = binding.get("terminal_receipt_id", "")
+        if receipt != "":
+            target = receipt
+    elif row.get("phase") != "first":
+        return False
+    return isinstance(target, str) and bool(target.strip()) and row["target_receipt_id"] == target
 
 
 _SIGNATURE = ("task_signature", "signature_method", "signature_version", "signature_input_ref")

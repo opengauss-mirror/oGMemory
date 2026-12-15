@@ -500,26 +500,37 @@ def test_sql_cannot_attach_items_after_submission(db, child_first):
 
 
 @pytest.mark.parametrize("operation", ["session", "source"])
-def test_sql_revoke_under_narrower_authority_cannot_restore_old_view(db, operation):
+def test_sql_narrow_revocation_rebuilds_each_snapshot_from_remaining_evidence(db, operation):
     store, ctx = db
-    prepare(store, ctx)
+    register(store, ctx)
+    store.save_manifest(ctx, manifest(ctx, delivery_ref="first"))
+    store.save_manifest(ctx, manifest(ctx, retrieval_id="r2"))
+    store.save_binding(ctx, dict(CHAIN, calls=[dict(CALL, items=[["r1", "i1"], ["r2", "i1"]])]))
     store.save_receipt(replace(ctx, session_id="s2"), RECEIPT, client_id="host")
     store.save_assessment(ctx, RESULT)
-    # Leave a materialized snapshot newer than either input.
-    store.save_assessment(
-        ctx, dict(RESULT, assessment_id="f", event_id="f", phase="final", source_ref="end")
-    )
-    assert store.rebuild(ctx, as_of=AT)
+    early = store.watermark(ctx)
+    label = dict(RESULT, assessment_id="l", event_id="l", verdict="useful", source_ref="label")
+    store.save_assessment(ctx, label)
+    store.save_receipt(ctx, dict(RECEIPT, retrieval_id="r2", event_id="copy"), client_id="host")
+    assert store.rebuild(ctx, as_of=AT)[0]["successes"] == 1
     narrowed = replace(ctx, visible_owner_spaces=("user:alice",))
+    store.revoke_source(narrowed, "label")
+    assert store.utilities(ctx, as_of=AT)[0]["successes"] == 1
     if operation == "session":
         store.delete_session(narrowed, "s2")
-        assert store.outcomes(ctx, "result") == {"first": "success"}
     else:
-        store.revoke_source(narrowed, "result")
-        with pytest.raises(AccessDeniedError):
-            store.save_assessment(ctx, RESULT)
+        store.revoke_source(narrowed, "first")
+    assert store.exposures(ctx, "run1")[0]["confirmed_item"] == ["r2", "i1"]
+    assert store.outcomes(ctx, "result") == {"first": "success"}
+    assert not store.rebuild(narrowed, as_of=AT)
+    assert store.utilities(ctx, as_of=AT) is None
+    assert store.rebuild(ctx, as_of=AT, watermark=early) == []
+    assert store.utilities(ctx, as_of=AT)[0]["successes"] == 1
+    store.revoke_source(narrowed, "result")
     assert not store.utilities(ctx, as_of=AT)
-    assert not store.rebuild(ctx, as_of=AT)
+    assert store.rebuild(ctx, as_of=AT) == []
+    with pytest.raises(AccessDeniedError):
+        store.save_assessment(ctx, RESULT)
 
 
 def test_sql_ready_zero_is_distinct_from_pending_and_states_do_not_mix(db):
@@ -533,16 +544,34 @@ def test_sql_ready_zero_is_distinct_from_pending_and_states_do_not_mix(db):
     assert store.rebuild(ctx, as_of=AT) == []
 
 
+@pytest.mark.parametrize(
+    "patch,target",
+    [
+        (dict(complete=False), "target"),
+        ({}, ""),
+        ({}, "other"),
+        (dict(terminal_receipt_id="retry"), "target"),
+        (dict(terminal_ref="other"), "target"),
+    ],
+)
+def test_sql_final_requires_closed_binding_and_matching_receipt(db, patch, target):
+    store, ctx = db
+    store.register_run(ctx, dict(RUN, deadline=LATER, terminal_ref="done"))
+    store.save_binding(ctx, dict(CHAIN, terminal_ref="done") | patch)
+    store.save_assessment(ctx, dict(RESULT, phase="final", target_receipt_id=target))
+    assert store.outcomes(ctx, "result") == {"final": "unknown"}
+
+
 def test_sql_conflicting_first_results_and_final_success_are_distinct(db):
     store, ctx = db
     store.register_run(ctx, dict(RUN, deadline=LATER))
     store.save_manifest(ctx, manifest(ctx))
-    store.save_binding(ctx, dict(CHAIN, terminal_ref="completed"))
-    store.save_assessment(ctx, RESULT)
-    store.save_assessment(
-        ctx, dict(RESULT, assessment_id="again", event_id="again", verdict="failure")
-    )
-    store.save_assessment(ctx, dict(RESULT, assessment_id="final", event_id="final", phase="final"))
+    store.save_binding(ctx, dict(CHAIN, terminal_ref="completed", terminal_receipt_id="retry"))
+    store.save_assessment(ctx, dict(RESULT, verdict="failure"))
+    final = dict(RESULT, assessment_id="final", event_id="final", phase="final")
+    store.save_assessment(ctx, dict(final, target_receipt_id="retry"))
+    assert store.outcomes(ctx, "result") == {"first": "failure", "final": "success"}
+    store.save_assessment(ctx, dict(RESULT, assessment_id="again", event_id="again"))
     assert store.outcomes(ctx, "result") == {"first": "unknown", "final": "success"}
     store.save_receipt(ctx, RECEIPT, client_id="host")
     assert not store.rebuild(ctx, as_of=AT)
@@ -579,6 +608,10 @@ def test_sql_phase_without_a_verified_target_is_not_success(db):
             key = ref + phase
             store.save_assessment(ctx, dict(row, assessment_id=key, event_id=key, phase=phase))
         assert store.outcomes(ctx, ref) == {"first": "unknown", "final": "unknown"}
+    store.save_assessment(ctx, dict(RESULT, assessment_id="f", event_id="f", phase="final"))
+    assert store.outcomes(ctx, "result") == {"first": "success", "final": "success"}
+    store.revoke_source(ctx, "done")
+    assert store.outcomes(ctx, "result") == {"first": "success", "final": "unknown"}
 
 
 def test_sql_late_confirmed_replacement_does_not_change_frozen_history(db):
