@@ -429,9 +429,9 @@ def task_evidence(row, run, binding):
     elif phase != "first":
         return False
 
-    # Only an independent verifier with an explicit terminal receipt can
-    # establish the final outcome without a complete first dispatch.
-    if receipt == "" or row["source_tier"] != "verifier":
+    # An explicit terminal receipt can independently bind a verifier result
+    # or a target rejection to the recorded end of the task.
+    if receipt == "" or row["source_tier"] not in ("verifier", "tool"):
         if not first_calls(run, binding):
             return False
         if receipt == "":

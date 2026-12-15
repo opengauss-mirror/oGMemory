@@ -150,6 +150,7 @@ class OutboxWorker:
         self._evaluate_billing_quota = evaluate_billing_quota
         self._bm25_index = bm25_index if embedder is not None else None
         self._agent_memory_handler = agent_memory_handler
+        self._utility_rebuild_handler: Callable[[OutboxEvent], None] | None = None
         self._dreaming = dreaming
         self._memory_projection_handler = (
             memory_projection_handler if embedder is not None else None
@@ -253,6 +254,11 @@ class OutboxWorker:
                     return WorkerResult(event_id=event.event_id, success=False, error_message=str(error),
                                         deferred=not error.terminal, moved_to_dlq=error.terminal)
                 return WorkerResult(event_id=event.event_id, success=True, records_upserted=0)
+            elif event_type == "REBUILD_UTILITY":
+                if self._utility_rebuild_handler is None:
+                    raise RuntimeError("utility rebuild handler is unavailable")
+                self._utility_rebuild_handler(event)
+                return WorkerResult(event_id=event.event_id, success=True)
             elif event_type == "EXTRACT_AGENT_MEMORY":
                 if self._agent_memory_handler is None:
                     raise RuntimeError("agent memory handler is unavailable")
@@ -1474,6 +1480,8 @@ class OutboxWorker:
             excluded.append("DREAM_MEMORY")
         if self._edge_projection_store is None:
             excluded.append("PROJECT_GRAPH")
+        if self._utility_rebuild_handler is None:
+            excluded.append("REBUILD_UTILITY")
         return excluded
 
     def sweep_dreaming(self, account_ids):

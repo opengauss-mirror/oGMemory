@@ -22,11 +22,11 @@ from core.feedback import (
     active_assessments,
     chain_heads,
     contributions,
-    delivered_unit,
     digest,
     exposure_groups,
     feedback_owners,
     feedback_scope,
+    first_calls,
     is_task_result,
     project,
     task_evidence,
@@ -249,7 +249,7 @@ def _prepare_manifest(ctx, data):
     return dict(record, candidates=candidates, items=items)
 
 
-def _check_revision(rows, row, kind):
+def _check_revision(rows, row, kind, run):
     """Validate a new edge against both its predecessor and pending children."""
     identifier = "assessment_id" if kind == "assessment" else "event_id"
     parent = row.get("supersedes_id")
@@ -297,6 +297,11 @@ def _check_revision(rows, row, kind):
                 key = call["attempt_id"], call["model_call_id"]
                 if call.get("submission_ref") and submitted.get(key) != call:
                     raise ValueError("A submitted request cannot be replaced")
+            if first_calls(run, old):
+                # A later attempt may supply terminal evidence only.
+                mutable = {"event_id", "supersedes_id", "terminal_ref", "terminal_receipt_id"}
+                if not first_calls(run, new) or any(old[k] != new[k] for k in old.keys() - mutable):
+                    raise ValueError("A closed first attempt cannot be replaced")
 
     for child in rows:
         if child.get("supersedes_id") == current:
@@ -335,6 +340,11 @@ def _inputs(records):
         run=next(iter(events.get("run", [])), None),
         binding=next((head for _, head in bindings), None),
     )
+
+
+def _family_key(row):
+    # Priors and inheritance only share evidence within this projection family.
+    return digest(row["task_signature"], row["signature_method"], row["signature_version"])
 
 
 def _redaction_targets(records, touched, source_hash):
@@ -569,6 +579,7 @@ class SQLFeedbackStore(PoolAdapterMixin):
         records = self._records(cur, ctx, row["run_id"])
         if kind == "run" and any(k == "manifest" for k, _ in records):
             raise ValueError("Task signature must be frozen before recall")
+        run = None
         if kind in ("receipt", "binding"):
             data = _inputs(records)
             run = data["run"]
@@ -618,7 +629,7 @@ class SQLFeedbackStore(PoolAdapterMixin):
                 r.get("ignored") and r["event_id"] == row["supersedes_id"] for r in rows
             ):
                 raise ValueError("An ignored event is not a chain head")
-            if not _check_revision([r for r in rows if not r.get("ignored")], row, kind):
+            if not _check_revision([r for r in rows if not r.get("ignored")], row, kind, run):
                 row["ignored"] = True
 
     def _append(self, ctx, kind, row, identity, *, producer="", event=None, origin="", body=None):
@@ -677,6 +688,8 @@ class SQLFeedbackStore(PoolAdapterMixin):
             existing = cur.fetchone()
             if existing:
                 saved = decode_json_value(existing[0])
+                if kind == "run":
+                    saved.pop("visible_owner_spaces", None)
                 compare = {
                     k: (row[k] if k in ("received_at", "registered_seq") else saved.get(k))
                     for k in row
@@ -695,6 +708,10 @@ class SQLFeedbackStore(PoolAdapterMixin):
                 row["registered_seq"] = seq
             if kind == "assessment":
                 row["received_at"] = datetime.now(UTC).isoformat()
+            # Keep the original view for revocations after the initiating session is gone.
+            payload = row
+            if kind == "run":
+                payload = dict(row, visible_owner_spaces=sorted(feedback_owners(ctx)))
             cur.execute(
                 "INSERT INTO feedback_log "
                 "(account_id,owner_space,agent_id,scope_id,session_id,run_id,kind,entry_key,event_key,seq,payload) "
@@ -707,7 +724,7 @@ class SQLFeedbackStore(PoolAdapterMixin):
                     entry,
                     key,
                     seq,
-                    self.sql_driver.adapt_json(row),
+                    self.sql_driver.adapt_json(payload),
                 ),
             )
             _dependencies(cur, ctx, seq, kind, row, producer)
@@ -791,9 +808,18 @@ class SQLFeedbackStore(PoolAdapterMixin):
             data.pop("events")
             return exposure_groups(ctx, **data)
 
-    def rebuild_from_event(self, ctx, event_id):
+    def rebuild_from_event(self, ctx, event_id, *, expected_authz_rev=None):
         """Use the worker's freshly authorized context, never a grant copied from the queue."""
         with self._cursor(ctx) as cur:
+            if expected_authz_rev is not None:
+                # Identity changes increment authz_rev in the same transaction as the grants.
+                cur.execute(
+                    "SELECT 1 FROM cp_accounts WHERE account_id=%s AND status='active' "
+                    "AND authz_rev=%s FOR UPDATE",
+                    (ctx.account_id, expected_authz_rev),
+                )
+                if not cur.fetchone():
+                    raise PermissionError("Feedback authorization changed")
             cur.execute(
                 "SELECT payload FROM outbox_events WHERE account_id=%s AND event_id=%s "
                 "AND event_type='REBUILD_UTILITY'",
@@ -835,7 +861,7 @@ class SQLFeedbackStore(PoolAdapterMixin):
             "SELECT h.seq,l.run_id,h.payload FROM feedback_utility_history h JOIN feedback_log l "
             "ON l.account_id=h.account_id AND l.seq=h.seq AND l.scope_id=h.scope_id "
             "WHERE h.account_id=%s AND h.scope_id=%s "
-            f"AND (h.payload IS NULL OR {pending} IS NOT NULL) ORDER BY h.seq",
+            f"AND (h.payload IS NULL OR ({pending}) IS NOT NULL) ORDER BY h.seq",
             (ctx.account_id, scope),
         )
         for seq, run, payload in cur.fetchall():
@@ -855,8 +881,7 @@ class SQLFeedbackStore(PoolAdapterMixin):
         with self._cursor(ctx, write=False) as cur:
             return self._utilities(cur, ctx, **options)
 
-    @staticmethod
-    def _utilities(cur, ctx, *, as_of=None, watermark=None, **options):
+    def _utilities(self, cur, ctx, *, as_of=None, watermark=None, **options):
         if ctx.agent_space_name() not in feedback_owners(ctx):
             return []
         current = _watermark(cur, ctx.account_id)
@@ -866,22 +891,41 @@ class SQLFeedbackStore(PoolAdapterMixin):
             raise ValueError("Invalid feedback watermark")
         access = digest(access_scope(ctx), options.get("learning_state", "online"))
         cur.execute(
-            "SELECT payload FROM feedback_utility_history WHERE account_id=%s AND access_id=%s "
+            "SELECT seq,scope_id,payload FROM feedback_utility_history WHERE account_id=%s AND access_id=%s "
             "AND seq IN (SELECT MAX(seq) FROM feedback_utility_history WHERE account_id=%s "
             "AND access_id=%s AND seq<=%s GROUP BY run_key)",
             (ctx.account_id, access, ctx.account_id, access, watermark),
         )
         samples = []
         pending = False
-        for (payload,) in cur.fetchall():
+        blocked = set()
+        for seq, scope, payload in cur.fetchall():
             if payload is None:
                 return None  # Do not publish an older estimate under the new watermark.
             values = decode_json_value(payload)
             if isinstance(values, dict):
+                # Never mix a partial run with complete samples, even for a parent
+                # prior. Only the original view may replay the remaining evidence.
                 pending = True
-                values = values["retained"]
+                family = values.get("family")
+                values = None
+                if scope == feedback_scope(ctx):
+                    cur.execute(
+                        "SELECT run_id FROM feedback_log WHERE account_id=%s AND scope_id=%s AND seq=%s",
+                        (ctx.account_id, scope, seq),
+                    )
+                    match = cur.fetchone()
+                    if match:
+                        records = self._records(cur, ctx, match[0], seq)
+                        values = contributions(ctx, **_inputs(records))
+                if values is None:  # A completed replay with no contributions is authoritative.
+                    if not family:
+                        return None
+                    blocked.add(family)
+                    continue
             samples.extend(values)
-        if pending and not samples:
+        # Under READ COMMITTED a revocation can land between history and replay.
+        if pending and _watermark(cur, ctx.account_id) != current:
             return None
         estimates = project(
             samples,
@@ -890,6 +934,8 @@ class SQLFeedbackStore(PoolAdapterMixin):
             watermark=watermark,
             **options,
         )
+        if blocked:
+            estimates = [row for row in estimates if _family_key(row) not in blocked]
         return None if pending and not estimates else estimates
 
     def revoke_source(self, ctx, source_ref):
@@ -926,9 +972,10 @@ class SQLFeedbackStore(PoolAdapterMixin):
         pending = {}
         for scope, run, agent in affected:
             owner = replace(ctx, agent_id=agent)
-            if self._redact_run(cur, owner, scope, run, watermark, **reason):
-                pending[scope] = agent
-        for scope, agent in pending.items():
+            spaces = self._redact_run(cur, owner, scope, run, watermark, **reason)
+            if spaces or (spaces is not None and scope not in pending):
+                pending[scope] = agent, spaces
+        for scope, (agent, spaces) in pending.items():
             # One notification per affected view and input change, without carrying
             # the deleted session or delegating the original view's permissions.
             owner = RequestContext(
@@ -937,7 +984,7 @@ class SQLFeedbackStore(PoolAdapterMixin):
                 agent,
                 "",
                 "",
-                visible_owner_spaces=(ctx.user_space_name(),),
+                visible_owner_spaces=spaces,
             )
             event = feedback_event(owner, "REBUILD_UTILITY", digest("revoke", scope, watermark))
             _enqueue(cur, self.sql_dialect, ctx.account_id, event, scope, watermark)
@@ -997,51 +1044,29 @@ class SQLFeedbackStore(PoolAdapterMixin):
 
     def _redact_history(self, cur, ctx, scope, run, watermark, records, erased, updates):
         """Recheck each snapshot at its own cutoff. Never read a wider grant to replace evidence."""
-        first, receipts = [], {}
-        for seq in sorted(erased):
+        affected = []
+        for seq in erased:
             kind, row = records[seq]
             if kind == "receipt" and not row.get("ignored") and row["exposure"] == "confirmed":
-                receipts.setdefault((row["retrieval_id"], row["item_id"]), seq)
+                affected.append(seq)
             elif kind == "assessment" and row["phase"] == "first" and is_task_result(row):
-                first.append(seq)
-        if not first and not receipts:
-            return False
+                affected.append(seq)
+        if not affected:
+            return
 
         account = ctx.account_id
         deferred = feedback_scope(ctx) != scope
-        if deferred:
-            # A receipt only affects the sample selected from that delivery.
-            lost = {}
-            for kind, row in records.values():
-                if kind != "manifest":
-                    continue
-                for item in row["items"]:
-                    at = receipts.get((row["retrieval_id"], item["item_id"]))
-                    if at and (unit := delivered_unit(ctx, item)):
-                        key = (row["registered_seq"], unit[1])
-                        lost[key] = min(at, lost.get(key, at))
-
+        registration = next((row for kind, row in records.values() if kind == "run"), {})
+        family = _family_key(registration) if registration else None
         cur.execute(
             "SELECT seq,payload FROM feedback_utility_history WHERE account_id=%s AND scope_id=%s "
             "AND run_key=%s AND seq>=%s",
-            (account, scope, digest(scope, run), min(first + list(receipts.values()))),
+            (account, scope, digest(scope, run), min(affected)),
         )
         versions = cur.fetchall()
         for seq, payload in versions:
             if deferred:
-                samples = decode_json_value(payload) if payload is not None else []
-                if isinstance(samples, dict):
-                    samples = samples["retained"]
-                retained = (
-                    []
-                    if first and first[0] <= seq
-                    else [
-                        s
-                        for s in samples
-                        if lost.get((s["registered_seq"], s["unit_id"]), seq + 1) > seq
-                    ]
-                )
-                values = dict(pending=watermark, retained=retained)
+                values = dict(pending=watermark, family=family)
             elif payload is None:
                 continue
             else:
@@ -1055,7 +1080,8 @@ class SQLFeedbackStore(PoolAdapterMixin):
                 "UPDATE feedback_utility_history SET payload=%s WHERE account_id=%s AND scope_id=%s AND seq=%s",
                 (self.sql_driver.adapt_json(values), account, scope, seq),
             )
-        return deferred and bool(versions)
+        if deferred and versions:
+            return tuple(registration.get("visible_owner_spaces", ()))
 
     @staticmethod
     def _erase_run(cur, account, scope, run):

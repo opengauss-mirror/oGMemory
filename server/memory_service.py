@@ -3790,13 +3790,49 @@ class MemoryService:
             ctx = replace(ctx, agent_id="")
         return store.read_archive_by_id(archive_id, ctx)
 
+    def _process_utility_rebuild(self, event):
+        from core.feedback import feedback_owners, feedback_scope
+        from fs.sql_adapter.feedback_store import SQLFeedbackStore
+
+        # The queue identifies the owner, never the role or the current grants.
+        owner = event.payload["context"]
+        account, user, agent = owner["account_id"], owner["user_id"], owner["agent_id"]
+        if not event.uri.startswith(f"ctx://{account}/users/{user}/"):
+            raise PermissionError("Unrelated feedback event owner")
+        store = SQLFeedbackStore(self._get_shared_sql_pool(), ensure=False)
+        ctx = RequestContext(account, user, agent, "", event.event_id)
+        authz_rev = None
+        if self._cfg.role_control_enabled:
+            with store._cursor(ctx, write=False) as cur:
+                cur.execute(
+                    "SELECT a.authz_rev FROM cp_users u JOIN cp_accounts a ON a.account_id=u.account_id "
+                    "WHERE u.account_id=%s AND u.user_id=%s AND u.status='active' AND a.status='active'",
+                    (account, user),
+                )
+                row = cur.fetchone()
+                if not row:
+                    raise PermissionError("Inactive feedback owner")
+                authz_rev = row[0]
+            visible = self.get_tenant_admin_service().list_visible_agent_ids(account, user, self._cfg)
+            allowed = {ctx.user_space_name(), *(f"agent:{v}" for v in visible)}
+            original = replace(ctx, visible_owner_spaces=tuple(owner.get("visible_owner_spaces", ())))
+            if agent not in visible or not feedback_owners(original).issubset(allowed):
+                raise PermissionError("Feedback agent access denied")
+            # Older revocation jobs only named the user. The store checks the exact scope hash.
+            scope = event.payload.get("scope_id")
+            if not scope or scope == feedback_scope(original):
+                ctx = original
+            elif scope != feedback_scope(ctx):
+                ctx = replace(ctx, visible_owner_spaces=tuple(allowed))
+        store.rebuild_from_event(ctx, event.event_id, expected_authz_rev=authz_rev)
+
     def _create_outbox_worker(self, fs):
         from commit.dreaming import Dreaming
         from index.outbox_worker import OutboxWorker
 
         agfs_retrieval = self._agfs_retrieval_enabled
         directory_summary_enabled = bool(getattr(self._cfg, "directory_summary_enabled", False))
-        return OutboxWorker(
+        worker = OutboxWorker(
             vector_index=(self._get_shared_projection_index()
                           if not agfs_retrieval or self._cfg.retrieval_uses_lexical_projection else None),
             embedder=None if agfs_retrieval else self._get_shared_embedder(),
@@ -3824,6 +3860,9 @@ class MemoryService:
                 else None
             ),
         )
+        if self._use_sql_metadata:
+            worker._utility_rebuild_handler = self._process_utility_rebuild
+        return worker
 
     @_serialize_lazy_initialization("_outbox_thread")
     def _start_outbox_worker(self):

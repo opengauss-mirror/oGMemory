@@ -499,6 +499,38 @@ def test_sql_cannot_attach_items_after_submission(db, child_first):
     assert store.watermark(ctx) == before
 
 
+def test_sql_closed_first_attempt_survives_terminal_update(db):
+    store, ctx = db
+    prepare(store, ctx)
+    store.save_receipt(ctx, RECEIPT, client_id="host")
+    store.save_assessment(ctx, RESULT)
+    before = store.rebuild(ctx, as_of=AT)
+    assert before[0]["successes"] == 1
+    child = dict(CHAIN, event_id="later", supersedes_id="bind")
+    for change in (
+        dict(dispatch_id="retry"),
+        dict(target_receipt_id="other"),
+        dict(complete=False),
+        dict(dispatch_seq=7, target_seq=8),
+        dict(decision_call_id="other"),
+    ):
+        with pytest.raises(ValueError, match="closed first attempt"):
+            store.save_binding(ctx, child | change)
+    assert store.watermark(ctx) == before[0]["input_watermark"]
+    assert store.utilities(ctx, as_of=AT) == before
+    store.save_binding(ctx, dict(child, terminal_ref="done", terminal_receipt_id="retry"))
+    assert store.outcomes(ctx, "result") == {"first": "success"}
+    assert store.rebuild(ctx, as_of=AT)[0]["successes"] == 1
+
+
+def test_sql_pending_child_cannot_replace_closed_dispatch(db):
+    store, ctx = db
+    register(store, ctx)
+    store.save_binding(ctx, dict(CHAIN, event_id="later", supersedes_id="bind", dispatch_id="other"))
+    with pytest.raises(ValueError, match="closed first attempt"):
+        store.save_binding(ctx, CHAIN)
+
+
 @pytest.mark.parametrize("operation", ["session", "source"])
 def test_sql_narrow_revocation_rebuilds_each_snapshot_from_remaining_evidence(db, operation):
     store, ctx = db
@@ -526,10 +558,12 @@ def test_sql_narrow_revocation_rebuilds_each_snapshot_from_remaining_evidence(db
     (job,) = outbox_ids(store, ctx) - before
     with pytest.raises(AccessDeniedError):
         store.rebuild_from_event(narrowed, job)
-    assert store.utilities(ctx, as_of=AT) is None
+    assert store.utilities(ctx, as_of=AT, watermark=early) is None
+    recovered = store.utilities(ctx, as_of=AT)
+    assert recovered[0]["successes"] == 1
     store.rebuild_from_event(ctx, job)
     assert store.utilities(ctx, as_of=AT, watermark=early) == []
-    assert store.utilities(ctx, as_of=AT)[0]["successes"] == 1
+    assert store.utilities(ctx, as_of=AT) == recovered
     store.revoke_source(narrowed, "result")
     assert not store.utilities(ctx, as_of=AT)
     store.rebuild_from_event(ctx, job)
@@ -537,6 +571,104 @@ def test_sql_narrow_revocation_rebuilds_each_snapshot_from_remaining_evidence(db
     assert store.rebuild(ctx, as_of=AT) == []
     with pytest.raises(AccessDeniedError):
         store.save_assessment(ctx, RESULT)
+
+
+def test_sql_worker_rebuilds_before_publishing_shared_unit(db):
+    from types import SimpleNamespace
+    from unittest.mock import patch
+
+    from commit.sql_outbox_store import SQLOutboxStore
+    from server.memory_service import MemoryService
+    from server.sql_control_plane_store import SQLControlPlaneStore
+    from server.tenant_admin import TenantAdminService
+
+    store, base = db
+
+    def contribute(user, run, signature):
+        spaces = (f"user:{user}", base.agent_space_name(), "agent:reader")
+        owner = replace(base, user_id=user, visible_owner_spaces=spaces)
+        store.register_run(owner, dict(RUN, run_id=run, task_signature=signature))
+        store.save_manifest(owner, manifest(owner, run_id=run, task_signature=signature))
+        store.save_binding(owner, dict(CHAIN, run_id=run))
+        store.save_receipt(
+            replace(owner, session_id="receipt"), dict(RECEIPT, run_id=run), client_id="host"
+        )
+        store.save_assessment(owner, dict(RESULT, run_id=run, subject_id=run))
+        store.rebuild(owner, as_of=AT)
+        return owner
+
+    ctx = contribute("alice", "first", "export")
+    peer = contribute("bob", "second", "export")
+    assert store.utilities(peer, as_of=AT, minimum=1)[0]["prior_source"] == "agent"
+    before = outbox_ids(store, ctx)
+    store.delete_session(replace(ctx, visible_owner_spaces=("user:alice",)), "receipt")
+    (job,) = outbox_ids(store, ctx) - before
+    assert store.utilities(peer, as_of=AT, minimum=1) is None
+    (remaining,) = store.utilities(ctx, as_of=AT, minimum=1)
+    assert remaining["successes"] == 0 and remaining["prior_source"] == "agent"
+    current = remaining["input_watermark"]
+    with patch("fs.sql_adapter.feedback_store._watermark", side_effect=(current, current + 1)):
+        assert store.utilities(ctx, as_of=AT, minimum=1) is None
+
+    service = MemoryService.__new__(MemoryService)
+    service._sql_pool = store._shared_pool
+    control = SQLControlPlaneStore(pool=service._sql_pool, initialize_schema=False)
+    service._tenant_admin = TenantAdminService(None, control, None)
+    service._cfg = SimpleNamespace(
+        storage_backend="sql",
+        sql_connection_string=store._shared_pool.connection_string,
+        retrieval_mode="vector_free",
+        retrieval_uses_lexical_projection=False,
+        scene_enabled=False,
+        role_control_enabled=True,
+        agent_shared_mode="off",
+    )
+    worker = service._create_outbox_worker(None)
+    outbox = SQLOutboxStore(pool=store._shared_pool)
+    event = outbox.get_event(ctx.account_id, job)
+    with store._cursor(ctx) as cur:
+        cur.execute("INSERT INTO cp_accounts(account_id) VALUES (%s)", (ctx.account_id,))
+        cur.execute(
+            f"INSERT INTO cp_users(account_id,user_id,{control._col('key')}) VALUES (%s,%s,'test')",
+            (ctx.account_id, ctx.user_id),
+        )
+    denied = worker.process_event(event)
+    assert not denied.success and denied.error_message == "Feedback agent access denied"
+    assert store.utilities(peer, as_of=AT, minimum=1) is None
+    contribute("carol", "third", "import")
+    for viewer, expected in ((ctx, ["export", "import"]), (peer, ["import"])):
+        rows = store.utilities(viewer, as_of=AT, minimum=1)
+        assert sorted(r["task_signature"] for r in rows) == expected
+        assert all(r["prior_source"] == "agent" for r in rows)
+    with store._cursor(ctx) as cur:
+        for agent in (ctx.agent_id, "reader", "new"):
+            cur.execute(
+                "INSERT INTO cp_agents(account_id,agent_id,owner_user_id) VALUES (%s,%s,%s)",
+                (ctx.account_id, agent, ctx.user_id),
+            )
+    list_visible = service._tenant_admin.list_visible_agent_ids
+
+    def set_owner(owner):
+        path = control.agents_path(ctx.account_id)
+        data = control.read_json(path, {})
+        data["agents"][ctx.agent_id]["owner_user_id"] = owner
+        control.write_json(path, data)
+
+    def revoke_after_lookup(account, user, cfg):
+        visible = list_visible(account, user, cfg)
+        set_owner("")
+        return visible
+
+    with patch.object(service._tenant_admin, "list_visible_agent_ids", revoke_after_lookup):
+        stale = worker.process_event(event)
+    assert not stale.success and stale.error_message == "Feedback authorization changed"
+    assert [r["task_signature"] for r in store.utilities(peer, as_of=AT, minimum=1)] == ["import"]
+    set_owner(ctx.user_id)
+    stats = worker.run_once(outbox, [ctx.account_id], pending_events=[(event.uri, event)])
+    assert stats["succeeded"] == 1 and outbox.get_event_status(event.uri, job) == "DONE"
+    rows = store.utilities(peer, as_of=AT, minimum=1)
+    (row,) = [r for r in rows if r["task_signature"] == "export"]
+    assert row["successes"] == 1 and row["prior_source"] == "fixed"
 
 
 def test_sql_ready_zero_is_distinct_from_pending_and_states_do_not_mix(db):
@@ -566,6 +698,21 @@ def test_sql_final_requires_closed_binding_and_matching_receipt(db, patch, targe
     store.save_binding(ctx, dict(CHAIN, terminal_ref="done") | patch)
     store.save_assessment(ctx, dict(RESULT, phase="final", target_receipt_id=target))
     assert store.outcomes(ctx, "result") == {"final": "unknown"}
+
+
+@pytest.mark.parametrize("target,expected", [("terminal", "failure"), ("target", "unknown")])
+def test_sql_terminal_rejection_does_not_require_first_request_mapping(db, target, expected):
+    store, ctx = db
+    store.register_run(ctx, dict(RUN, deadline=LATER, terminal_ref="done"))
+    store.save_binding(ctx, dict(CHAIN, calls=[], terminal_ref="done", terminal_receipt_id="terminal"))
+    rejection = dict(RESULT, source_tier="tool", verdict="failure", reason="target_rejected")
+    store.save_assessment(ctx, rejection)
+    store.save_assessment(
+        ctx, dict(rejection, phase="final", target_receipt_id=target, assessment_id="f", event_id="f")
+    )
+    assert store.outcomes(ctx, "result") == {"first": "unknown", "final": expected}
+    store.revoke_source(ctx, "done")
+    assert store.outcomes(ctx, "result") == {"first": "unknown", "final": "unknown"}
 
 
 @pytest.mark.parametrize("complete,first", [(False, "unknown"), (True, "failure")])
