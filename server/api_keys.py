@@ -21,6 +21,31 @@ class APIKeyManager:
             for account_id, meta in sorted(accounts.items())
         ]
 
+    def get_account(self, account_id: str) -> dict | None:
+        lookup = getattr(self._store, "get_account", None)
+        if lookup is not None:
+            return lookup(account_id)
+        return next((row for row in self.get_accounts() if row["account_id"] == account_id), None)
+
+    def set_account_status(self, account_id: str, status: str) -> dict:
+        if status not in {"active", "suspended", "deleting"}:
+            raise ValueError("invalid account status")
+        update = getattr(self._store, "set_account_status", None)
+        if update is not None:
+            return update(account_id, status)
+        with self.identity_mutation():
+            path = self._store.global_accounts_path()
+            payload = self._store.read_json(path, {"accounts": {}})
+            account = payload["accounts"].get(account_id)
+            if account is None:
+                raise FileNotFoundError("account not found")
+            if account.get("status", "active") == "deleting" and status != "deleting":
+                raise ValueError("account deletion is in progress")
+            if account.get("status", "active") != status:
+                account.update(status=status, authz_rev=account.get("authz_rev", 1) + 1)
+                self._store.write_json(path, payload)
+            return {"account_id": account_id, **account}
+
     def create_account(self, account_id: str, admin_user_id: str) -> str:
         create = getattr(self._store, "create_account_with_admin", None)
         if create is not None:

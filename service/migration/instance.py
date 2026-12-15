@@ -5,8 +5,8 @@ from pathlib import Path
 
 from fs.agfs_adapter.client import confirmed_rejection
 from fs.sql_adapter.pool import sql_write_settled
-from providers.vector_index.factory import canonical_vector_name
 from providers.unified_config import DEFAULT_MIGRATION_SNAPSHOT_TIMEOUT_SECONDS
+from providers.vector_index.factory import canonical_vector_name
 from service.migration.bundle import backup_components, configuration_binding
 from service.migration.confirmation import PreflightConfirmation
 from service.migration.description import validate_instance_features
@@ -56,11 +56,14 @@ class InstanceMigration:
         @contextmanager
         def indexes():
             from types import SimpleNamespace
+            lexical = None
+            if getattr(self.cfg, "retrieval_uses_lexical_projection", False):
+                lexical = self.service._get_shared_projection_index().lexical_index
             if getattr(self.cfg, "agfs_retrieval_enabled", False):
-                yield SimpleNamespace(vector=None, embedder=None)
+                yield SimpleNamespace(vector=None, embedder=None, lexical=lexical)
                 return
             yield SimpleNamespace(vector=self.service._get_shared_vector_index(),
-                                  embedder=self.service._get_shared_embedder())
+                                  embedder=self.service._get_shared_embedder(), lexical=lexical)
         with self.service._admission.scope(write=True), self.gate.receipt_lookup() as applied:
             return MigrationService(self.cfg, asset_root=self.asset_root).preview(source, indexes=indexes, applied=applied)
 

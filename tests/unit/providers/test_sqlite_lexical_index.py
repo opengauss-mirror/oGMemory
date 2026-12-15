@@ -207,3 +207,29 @@ def test_migration_verification_rejects_documents_outside_canonical_scopes(tmp_p
             rebuilder.verify(inv)
     finally:
         rebuilder.close()
+
+
+def test_tenant_purge_clears_configured_sqlite_projection(tmp_path):
+    from providers.unified_config import OgMemConfig
+    from server.memory_service import MemoryService
+
+    path = str(tmp_path / "index.db")
+    reader = SQLiteLexicalIndex(path)
+    service = MemoryService(OgMemConfig(
+        provider="mock", vector_db_type="memory", storage_backend="sql",
+        sql_dialect="opengauss", sql_connection_string="dbname=test",
+        retrieval_lexical_provider="sqlite_fts", retrieval_lexical_options={"path": path},
+    ))
+    try:
+        for account in ("academy", "other"):
+            assert reader.replace_scopes(
+                rebuild_id=reader.begin_rebuild(), account_id=account, owner_spaces=["user:alice"],
+                records=[_record(account, "alpine", account=account)],
+            )
+        assert service._purge_tenant_indexes("academy")["lexical"] == 1
+        assert reader.health()["records"] == 1
+        assert reader.ready_scopes("academy", ["user:alice"]) == set()
+        assert [hit.id for hit in reader.search("alpine", 5, {"account_id": "other"})] == ["other"]
+    finally:
+        reader.close()
+        service.shutdown()

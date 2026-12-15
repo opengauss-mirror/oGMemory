@@ -298,23 +298,46 @@ class AGFSFileStore:
                 raise
             return []
 
-    def delete_file_objects(self, account_id, file_id):
-        """Remove revisions published before their storage key was saved."""
+    def _file_revisions(self, account_id, file_id):
         if not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", file_id):
             raise ValueError("文件标识无效")
         prefix = f"files/{file_id}"
         for row in self._entries(self._path(account_id, prefix)):
             digest = row["name"]
             if row["isDir"] and re.fullmatch(r"[a-f0-9]{64}", digest):
-                self.delete(account_id, f"{prefix}/{digest}/content")
+                yield f"{prefix}/{digest}/content"
 
-    def delete(self, account_id, storage_key):
-        directory = str(PurePosixPath(self._path(account_id, storage_key)).parent)
-        entries = self._entries(directory)
-        if not entries:
-            return
+    def delete_file_objects(self, account_id, file_id):
+        """Remove revisions published before their storage key was saved."""
+        for key in self._file_revisions(account_id, file_id):
+            self.delete(account_id, key)
+
+    def delete_account_objects(self, account_id):
+        """Delete every published revision before its tenant's SQL references."""
+        file_ids = [
+            row["name"] for row in self._entries(self._path(account_id, "files"))
+            if row["isDir"] and re.fullmatch(r"[A-Za-z0-9_-]{1,64}", row["name"])
+        ]
+        for file_id in file_ids:
+            for key in self._file_revisions(account_id, file_id):
+                self._check_backup(self._entries(self._revision_path(account_id, key)))
+        for file_id in file_ids:
+            self.delete_file_objects(account_id, file_id)
+        return {"files": len(file_ids)}
+
+    def _revision_path(self, account_id, storage_key):
+        return str(PurePosixPath(self._path(account_id, storage_key)).parent)
+
+    @staticmethod
+    def _check_backup(entries):
         if any(row["name"] == "backup.json" for row in entries):
             raise ValueError("文件仍受备份标记保护")
+
+    def delete(self, account_id, storage_key):
+        entries = self._entries(self._revision_path(account_id, storage_key))
+        if not entries:
+            return
+        self._check_backup(entries)
         for key in (
             storage_key,
             str(PurePosixPath(storage_key).with_name("parsed.json")),

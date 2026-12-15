@@ -39,7 +39,7 @@ from tests.integration.test_mcp_streamable_http_protocol import (
 @pytest.fixture
 def tenant_data():
     dsn = _required_sql_dsn()
-    pool = SharedConnectionPool(connection_string=dsn, pool_size=2)
+    pool = SharedConnectionPool(connection_string=dsn, pool_size=2, dialect="auto")
     fs = SQLContextFS(pool=pool)
     store = SQLControlPlaneStore(pool=pool)
     keys = APIKeyManager(store)
@@ -80,7 +80,7 @@ def _env(dsn):
     env.update({
         "VECTOR_DB_TYPE": "memory", "CONTEXTENGINE_PROVIDER": "mock",
         "INDEX_WORKERS": "0",
-        "STORAGE_BACKEND": "sql", "SQL_CONNECTION_STRING": dsn,
+        "STORAGE_BACKEND": "sql", "SQL_CONNECTION_STRING": dsn, "SQL_DIALECT": "auto",
         "OGMEM_MCP_ENABLED": "true", "OGMEM_MCP_DEFAULT_TOOLSET": "all",
         "OGMEM_MCP_ENABLE_WRITE_TOOLS": "true", "OGMEM_MCP_ENABLE_DELETE_TOOLS": "true",
         "OG_ROLE_CONTROL_ENABLED": "true", "OG_ROOT_API_KEY": "account-test-root",

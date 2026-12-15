@@ -266,6 +266,7 @@ class OGMemoryMiddleware(AgentMiddleware):
         auto_recall: bool = True,
         auto_capture: bool = True,
         force_extract: bool = False,
+        wait: bool = True,
         fail_open: bool = True,
         client: httpx.Client | None = None,
         async_client: httpx.AsyncClient | None = None,
@@ -279,6 +280,8 @@ class OGMemoryMiddleware(AgentMiddleware):
             _validate_identity(name, value)
         if timeout <= 0 or token_budget <= 0:
             raise ValueError("timeout and token_budget must be positive")
+        if not isinstance(wait, bool):
+            raise ValueError("wait must be a boolean")
         _validate_api_key(api_key)
         self.endpoint = endpoint.rstrip("/")
         self.identity = {"accountId": account_id, "userId": user_id, "agentId": agent_id}
@@ -290,6 +293,7 @@ class OGMemoryMiddleware(AgentMiddleware):
         self.auto_recall = auto_recall
         self.auto_capture = auto_capture
         self.force_extract = force_extract
+        self.wait = wait
         self.fail_open = fail_open
         self.client = client
         self.async_client = async_client
@@ -557,12 +561,17 @@ class OGMemoryMiddleware(AgentMiddleware):
         """Prepare completed ordinary messages independently of optional trace."""
         generated = self._generated(state)
         if not self._turn_complete(state, generated):
+            logger.warning(
+                "oGMemory incomplete turn, skipping capture (generated=%d, observed=%d)",
+                len(generated),
+                len(state.get("ogmemory_trace", [])),
+            )
             return None
         messages = [*state["ogmemory_input"], *_serialize(generated)]
         return {**identity, "messages": messages,
                 "clientRequestId": state.get("ogmemory_request_id") or _hashed_request_id(
                     [state["ogmemory_input"], messages]),
-                "forceExtract": self.force_extract}
+                "forceExtract": self.force_extract, "wait": self.wait}
 
     def _trace_fields(self, state: OGMemoryState) -> dict[str, Any] | None:
         """Only upload a trace when every call has an observed, linked result."""

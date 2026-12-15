@@ -22,6 +22,7 @@ from mcp import ClientSession
 from mcp.client.streamable_http import streamable_http_client
 
 from core.models import ContextNode, RequestContext
+from core.tenant_scope import DBTenantScope
 from fs.sql_adapter.pool import PoolAdapterMixin, SharedConnectionPool
 from fs.sql_adapter.sql_context_fs import SQLContextFS
 from fs.sql_adapter.sql_trace_store import SQLTraceEventStore
@@ -176,7 +177,7 @@ async def _run_streamable_http_protocol_check() -> None:
 
 async def _run_streamable_http_all_tools_check() -> None:
     port = _free_port()
-    proc = _start_http_server(port, default_toolset="all")
+    proc = _start_http_server(port, default_toolset="all", sql_dsn=_required_sql_dsn())
     try:
         _wait_for_port(port, proc)
         headers = {
@@ -344,7 +345,7 @@ async def _run_streamable_http_all_tools_call_check() -> None:
                     assert _tool_json(delete_skill_result)["action"] == "delete"
 
                     account_id = headers["X-Account-ID"]
-                    pool = SharedConnectionPool(connection_string=sql_dsn, pool_size=1)
+                    pool = SharedConnectionPool(connection_string=sql_dsn, pool_size=1, dialect="auto")
                     try:
                         fs = SQLContextFS(pool=pool)
                         ctx = RequestContext(account_id=account_id, user_id="root", agent_id="main",
@@ -463,7 +464,7 @@ def _start_http_server(
         }
     )
     if sql_dsn:
-        env.update({"STORAGE_BACKEND": "sql", "SQL_CONNECTION_STRING": sql_dsn})
+        env.update({"STORAGE_BACKEND": "sql", "SQL_CONNECTION_STRING": sql_dsn, "SQL_DIALECT": "auto"})
     log_file = tempfile.NamedTemporaryFile(
         prefix="ogmemory-mcp-http-", suffix=".log", delete=False, mode="w", encoding="utf-8",
     )
@@ -582,14 +583,14 @@ def _assert_no_trace_provenance(*payloads: dict[str, Any]) -> None:
 
 
 def _seed_reviewed_skill(dsn: str, *, account_id: str, agent_id: str) -> None:
-    SQLTraceEventStore(connection_string=dsn, pool_size=1)
+    SQLTraceEventStore(connection_string=dsn, pool_size=1, dialect="auto")
     candidate_id = f"protocol-candidate-{account_id}"
     uri = f"ctx://{account_id}/agents/{agent_id}/skills/protocol-review"
     content = "---\nname: protocol-review\ndescription: Review protocol behavior.\n---\n# Protocol review\n"
     conn = psycopg2.connect(dsn)
     try:
         with conn.cursor() as cur:
-            PoolAdapterMixin.bind_tenant(conn, account_id, dialect="postgresql")
+            PoolAdapterMixin.bind_scope(conn, DBTenantScope(account_id, scope_mode="system_worker"))
             cur.execute(
                 "DELETE FROM trace_sessions WHERE account_id = %s AND turn_id = %s",
                 (account_id, "protocol-candidate-turn"),

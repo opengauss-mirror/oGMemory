@@ -1066,3 +1066,82 @@ def test_a_changed_source_cannot_create_an_invalid_new_lifecycle_checkpoint(ctx)
         service._dispose_journal(manager, buffer, ctx, original_source)
     assert not nodes(fs, "state") and not buffer.pending_extraction_ids()
     writer._pipeline.extract.assert_not_called()
+
+
+def test_fast_compaction_archives_original_and_extracts_budgeted_parts(ctx):
+    from types import SimpleNamespace
+
+    from service.api import MemoryWriteAPI
+    from tests.unit.extraction.test_fast import _summary
+
+    fs = MemoryFS()
+    service, _, manager = real_archives(fs, ctx)
+    service._cfg.extraction_mode = "fast"
+    service._cfg.after_turn_threshold = 1_000_000
+    llm = SimpleNamespace(complete_with_tools=Mock(return_value=[_summary("Joanna documented the launch.")]))
+    service._write_api = MemoryWriteAPI(fs, llm, extraction_mode="fast", directory_summary_enabled=False)
+    source = "Joanna documented the launch.\n" * 2600
+    fs.write_node = Mock(wraps=fs.write_node)
+
+    def summarize(*args, **kwargs):
+        from session.session_state import SessionState
+        state = SessionState().load_payload(ctx.session_id, fs, ctx)
+        assert state["buffer_messages"][0]["content"] == source
+        assert state["runtime_extensions"]["memory_extraction_recovery"]["batch"]["snapshot"][0]["content"] == source
+        return [_summary("Joanna documented the launch.")]
+
+    llm.complete_with_tools.side_effect = summarize
+    seed(manager, ctx, source)
+    request = {"sessionId": ctx.session_id, "_ctx": ctx}
+    prepared = service.prepare_compaction(request)
+    assert prepared.get("prepareToken"), prepared
+    result = service.compact({**request, "prepared": True, "prepareToken": prepared["prepareToken"]})
+    assert result["compacted"] is True
+    archived, = nodes(fs, "history")
+    message, = json.loads(archived.content)
+    assert message["content"] == source
+    sources = [json.loads(call.args[0].content) for call in fs.write_node.call_args_list
+               if call.args[0].category == "stage_result"]
+    source_snapshot, = [entry["snapshot"] for entry in sources if "snapshot" in entry]
+    assert source_snapshot[0]["content"] == source
+    assert llm.complete_with_tools.call_count > 1
+    assert len(nodes(fs, "session_summary")) == llm.complete_with_tools.call_count
+
+
+@pytest.mark.parametrize("lines", [1, 1500])
+@pytest.mark.parametrize("header", [
+    "Travel:\nTrip notes.\nFood:\n", "[Nora]: Trip notes.\n{user}:\n",
+    "[{user}]: Here are my notes.\nPacking List:\n",
+])
+def test_fast_compaction_preserves_user_preference(ctx, lines, header):
+    from types import SimpleNamespace
+
+    from service.api import MemoryWriteAPI
+    from tests.unit.extraction.test_fast import _summary
+
+    quote = "I prefer green tea."
+    source = header.format(user=ctx.user_id) + "The meeting was recorded.\n" * lines + quote
+    fs = MemoryFS()
+    service, _, manager = real_archives(fs, ctx)
+    service._cfg.extraction_mode = "fast"
+    service._cfg.after_turn_threshold = 1_000_000
+
+    def respond(prompt, **kwargs):
+        calls = [_summary("Trip notes recorded.")]
+        current = prompt.split("Current source:\n", 1)[1]
+        if quote in current:
+            calls.append({"tool": "extract_preference", "input": {
+                "routing_key": "tea", "abstract": quote, "overview": "- " + quote,
+                "content": "# Tea\n- " + quote, "evidence_quote": quote, "confidence": .96,
+            }})
+        return calls
+
+    model = SimpleNamespace(complete_with_tools=Mock(side_effect=respond))
+    service._write_api = MemoryWriteAPI(fs, model, extraction_mode="fast", directory_summary_enabled=False)
+    seed(manager, ctx, source)
+    request = {"sessionId": ctx.session_id, "_ctx": ctx}
+    prepared = service.prepare_compaction(request)
+    assert service.compact({**request, "prepared": True, "prepareToken": prepared["prepareToken"]})["compacted"]
+    preference, = nodes(fs, "preference")
+    assert quote in preference.content
+    assert (model.complete_with_tools.call_count > 1) == (lines > 1)

@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import threading
 import time
+from contextlib import nullcontext
 from datetime import UTC, datetime, timedelta
 
 from core.operation_deadline import operation_deadline
+from fs.sql_adapter.tenant_fence import AccountFenceBusyError
 from memorybot.gateway import OutcomeUnknownError, WorkPendingError
 from memorybot.knowledge_sources import read_template_source
 from memorybot.models import BotError, jsonable, new_id
@@ -66,7 +68,7 @@ class Execution:
             self.store.append_event(tx, self.task["task_id"], kind, payload)
 
     def step(self, kind, value, function, *, atomic=False, operation_id=None):
-        self.current()
+        ctx = self.current()
         # Each attempt rebuilds the same step sequence to reuse saved checkpoints.
         self.number += 1
         step_key = {"task_id": self.task["task_id"], "step_no": self.number}
@@ -166,22 +168,24 @@ class Execution:
                     self.store.step_progress(tx, completed, "succeeded", self.task["attempt"])
             else:
                 # Release the task lock during external calls, then recheck the lease.
-                with operation_deadline(self.remaining()):
-                    output = function(step["input"], step["operation_id"], awaiting_confirmation)
-                with self.store.execution(*self.identity) as tx:
-                    completed = tx.update(
-                        "bot_step",
-                        step_key,
-                        {
-                            "state": "succeeded",
-                            "output": jsonable(output),
-                            "external_receipt": (
-                                jsonable(output) if kind == "memory_submit" else None
-                            ),
-                        },
-                    )
-                    self.record_time(tx, started)
-                    self.store.step_progress(tx, completed, "succeeded", self.task["attempt"])
+                scope = self.store.file_publication(ctx) if kind == "file_publish" else nullcontext()
+                with scope:
+                    with operation_deadline(self.remaining()):
+                        output = function(step["input"], step["operation_id"], awaiting_confirmation)
+                    with self.store.execution(*self.identity) as tx:
+                        completed = tx.update(
+                            "bot_step",
+                            step_key,
+                            {
+                                "state": "succeeded",
+                                "output": jsonable(output),
+                                "external_receipt": (
+                                    jsonable(output) if kind == "memory_submit" else None
+                                ),
+                            },
+                        )
+                        self.record_time(tx, started)
+                        self.store.step_progress(tx, completed, "succeeded", self.task["attempt"])
             return jsonable(output)
         except OutcomeUnknownError:
             with self.store.execution(*self.identity) as tx:
@@ -189,7 +193,7 @@ class Execution:
                 self.record_time(tx, started)
                 self.store.step_progress(tx, updated, "waiting_confirmation", self.task["attempt"])
             raise
-        except WorkPendingError:
+        except (WorkPendingError, AccountFenceBusyError):
             with self.store.execution(*self.identity) as tx:
                 updated = tx.update("bot_step", step_key, {"state": "pending"})
                 self.record_time(tx, started)

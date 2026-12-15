@@ -130,6 +130,99 @@ def shared_deployment(tmp_path, backend, authority, monkeypatch, *, second_space
         admin.close()
 
 
+@contextmanager
+def shared_migration_target(tmp_path, backend, monkeypatch):
+    from service.migration.instance import InstanceMigration
+
+    with shared_deployment(tmp_path, backend, 'same', monkeypatch) as (services, configs, *_):
+        archive = tmp_path / 'shared.tar.gz'
+        InstanceMigration(services[0]).export(archive, task=str(uuid4()))
+        target = InstanceMigration(services[1])
+        selection = target.preview(archive)['shared_spaces']
+        assert selection['action'] == 'import'
+        yield target, archive, selection, configs[1].sql_connection_string
+
+
+@pytest.mark.parametrize(('backend', 'component'), [
+    pytest.param('sql', 'content', id='sql-content'),
+    pytest.param('agfs', 'shared_sql', id='agfs-shared'),
+    pytest.param('agfs', 'vectors', id='agfs-sql-vector'),
+])
+def test_sql_recovery_rejects_schema_drift_in_preview_and_import(tmp_path, backend, component, monkeypatch):
+    import re
+
+    import psycopg2
+    from psycopg2 import sql
+
+    from service.migration.package import PackageError
+
+    if component == 'vectors':
+        monkeypatch.setenv('MIGRATION_TEST_VECTOR_BACKEND', 'opengauss')
+    with shared_migration_target(tmp_path, backend, monkeypatch) as (migration, archive, selection, dsn):
+        table = migration.cfg.opengauss_table_name if component == 'vectors' else 'context_nodes'
+        with closing(psycopg2.connect(dsn)) as conn, conn, conn.cursor() as cur:
+            cur.execute("CREATE FUNCTION unexpected_migration_trigger() RETURNS trigger "
+                        "AS $$ BEGIN RETURN NEW; END; $$ LANGUAGE plpgsql")
+            cur.execute(sql.SQL("CREATE TRIGGER unexpected_migration_trigger BEFORE INSERT ON {} "
+                                "FOR EACH ROW EXECUTE PROCEDURE unexpected_migration_trigger()")
+                        .format(sql.Identifier(table)))
+        error = re.escape(table) + r'\.unexpected_migration_trigger'
+        with pytest.raises(PackageError, match=rf'{component}: .*{error}'):
+            migration.preview(archive)
+        with pytest.raises(PackageError, match=error):
+            migration.merge(archive, task=str(uuid4()), shared_selection=selection)
+        assert migration.gate.status() is None
+        assert _vector_count(migration.service) == 0
+
+
+@pytest.mark.parametrize('backend', ['sql', 'agfs'])
+def test_failed_import_restores_sql_account_directories(tmp_path, backend, monkeypatch):
+    import psycopg2
+    from psycopg2 import sql
+
+    from service.migration.rebuild import Rebuilder
+
+    with shared_migration_target(tmp_path, backend, monkeypatch) as (migration, package_path, choice, dsn):
+        directories = ('billing_storage_accounts', 'outbox_known_accounts', 'code_workspace_sync_accounts')
+
+        def read_directories():
+            with closing(psycopg2.connect(dsn)) as conn, conn.cursor() as cur:
+                rows = {}
+                for name in directories:
+                    cur.execute(sql.SQL("SELECT account_id FROM {} ORDER BY account_id").format(sql.Identifier(name)))
+                    rows[name] = [row[0] for row in cur.fetchall()]
+                return rows
+
+        with closing(psycopg2.connect(dsn)) as conn, conn, conn.cursor() as cur:
+            for name in directories:
+                cur.execute(sql.SQL("INSERT INTO {} (account_id) VALUES ('original')").format(sql.Identifier(name)))
+        original_directories = read_directories()
+
+        def reject_verification(self, inv):
+            # Exercise all three real triggers during the failed mutation.
+            with closing(psycopg2.connect(dsn)) as conn, conn, conn.cursor() as cur:
+                cur.execute("SELECT set_config('app.account_id','during-import',true), "
+                            "set_config('app.scope_mode','system_worker',true), "
+                            "set_config('app.owner_spaces','{}',true)")
+                cur.execute("INSERT INTO context_nodes (uri,account_id,owner_space,category,context_type) VALUES "
+                            "('ctx://during-import/users/alice/memories/preferences/test',"
+                            "'during-import','user:alice','preference','MEMORY')")
+                cur.execute("INSERT INTO outbox_events (event_id,event_type,uri,account_id,status) "
+                            "VALUES ('rollback-registry-test','UPSERT_CONTEXT','test','during-import','DONE')")
+                cur.execute("INSERT INTO code_workspace_sync_roots (account_id,root_id) "
+                            "VALUES ('during-import','rollback-registry-test')")
+            assert all('during-import' in rows for rows in read_directories().values())
+            raise RuntimeError('injected failure after SQL account registration')
+
+        task = str(uuid4())
+        monkeypatch.setattr(Rebuilder, 'verify', reject_verification)
+        with pytest.raises(RuntimeError, match='injected failure'):
+            migration.merge(package_path, task=task, shared_selection=choice)
+        assert migration.gate.outcome(task)['phase'] == 'restored'
+        assert migration.gate.status() is None
+        assert read_directories() == original_directories
+
+
 @pytest.mark.parametrize('backend', ['sql', 'agfs'])
 @pytest.mark.parametrize('authority', ['same', 'admin_changed', 'agent_owner_changed'])
 @pytest.mark.parametrize('workflow', ['adapter', 'online', 'dependency'])

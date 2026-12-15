@@ -15,7 +15,7 @@ from tests.integration.test_mcp_streamable_http_protocol import _required_sql_ds
 @pytest.fixture
 def pattern_store():
     service = MemoryService(config=OgMemConfig(
-        storage_backend="sql", sql_connection_string=_required_sql_dsn(),
+        storage_backend="sql", sql_connection_string=_required_sql_dsn(), sql_dialect="auto",
         index_workers=0, provider="mock",
     ))
     ctx = RequestContext("pattern-owner-" + uuid4().hex[:12], "alice", "bot",

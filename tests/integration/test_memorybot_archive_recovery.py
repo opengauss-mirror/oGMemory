@@ -151,7 +151,10 @@ def test_committed_forget_recovers_after_source_removal(
     forget = service.store.get(ctx.account_id, "bot_forget", {"task_id": task_id})
     assert forget["state"] == "effective"
     assert forget["source_refs"] == frozen["source_refs"]
-    records = [service.gateway.index.get_record(record_id) for record_id in record_ids]
+    records = [
+        service.gateway.index.get_record(record_id, account_id=ctx.account_id)
+        for record_id in record_ids
+    ]
     if replacement:
         assert all(record.text == new_text for record in records)
     else:
@@ -251,7 +254,7 @@ def test_forget_finishes_after_retired_agent_units_are_cleaned(agfs_runtime, cat
     retired = original_ids - {record.id for record in expected}
     assert retired
     for record in expected:
-        assert index.get_record(record.id).text == record.text
+        assert index.get_record(record.id, account_id=ctx.account_id).text == record.text
     with service.store.transaction(ctx.account_id, ctx.user_id) as tx:
         tx.update(
             "bot_task",
@@ -274,7 +277,9 @@ def test_forget_finishes_after_retired_agent_units_are_cleaned(agfs_runtime, cat
                     "memory_status": response.json["data"]["memory_status"],
                 },
                 "archive_failures": failed["failed"],
-                "retired_vectors": {key: index.get_record(key).text for key in retired},
+                "retired_vectors": {
+                    key: index.get_record(key, account_id=ctx.account_id).text for key in retired
+                },
             },
             ensure_ascii=False,
         )
@@ -298,9 +303,9 @@ def test_forget_finishes_after_retired_agent_units_are_cleaned(agfs_runtime, cat
     active.worker.run_once()
     finished = active.client.get(f"/api/v1/bot/tasks/{task_id}", headers=active.auth)
     assert finished.json["data"]["state"] == "succeeded"
-    assert [index.get_record(key) for key in retired] == [None] * len(retired)
+    assert [index.get_record(key, account_id=ctx.account_id) for key in retired] == [None] * len(retired)
     for record in expected:
-        assert index.get_record(record.id).text == record.text
+        assert index.get_record(record.id, account_id=ctx.account_id).text == record.text
     print(
         json.dumps(
             {
@@ -308,9 +313,10 @@ def test_forget_finishes_after_retired_agent_units_are_cleaned(agfs_runtime, cat
                 "path": f"/api/v1/bot/tasks/{task_id}",
                 "status": finished.status_code,
                 "state": finished.json["data"]["state"],
-                "retired_vectors": [index.get_record(key) for key in retired],
+                "retired_vectors": [index.get_record(key, account_id=ctx.account_id) for key in retired],
                 "replacement_vectors": {
-                    record.id: index.get_record(record.id).text for record in expected
+                    record.id: index.get_record(record.id, account_id=ctx.account_id).text
+                    for record in expected
                 },
             },
             ensure_ascii=False,

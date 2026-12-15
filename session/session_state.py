@@ -7,12 +7,14 @@ Task state and commitments are tracked per session and used by the
 assembly pipeline to provide relevant context.
 """
 
+import hashlib
 import json
 import logging
 from dataclasses import asdict, dataclass, field, is_dataclass
 from datetime import datetime, timezone
 from typing import Any
 
+from core.errors import NodeNotFoundError
 from core.models import ContextNode, RequestContext
 
 
@@ -21,6 +23,56 @@ logger = logging.getLogger("ogmem.session")
 
 def state_owner_spaces(user_id: str, session_id: str) -> tuple[str, str]:
     return f"user:{user_id}", f"session:{session_id}"
+
+
+def fast_source_uri(state_uri, digest):
+    if not isinstance(digest, str) or len(digest) != 64 or any(c not in "0123456789abcdef" for c in digest):
+        raise ValueError("invalid Fast checkpoint source digest")
+    return f"{state_uri.rsplit('/', 1)[0]}/stage_results/{digest}"
+
+
+def pack_fast_source(payload):
+    extensions = payload.get("runtime_extensions", {})
+    extension = extensions.get("memory_extraction_recovery", {})
+    batch = extension.get("batch") if isinstance(extension, dict) else None
+    if not isinstance(batch, dict) or not batch.get("fast_source_ranges"):
+        return None
+    batch = dict(batch)
+    payload["runtime_extensions"] = {**extensions, "memory_extraction_recovery": {**extension, "batch": batch}}
+    source = {key: batch.pop(key) for key in ("snapshot", "messages", "request_messages", "chunks") if key in batch}
+    source["raw_slots"] = {key: slot for key, slot in batch["slots"].items() if key.startswith("raw:")}
+    batch["slots"] = {key: slot for key, slot in batch["slots"].items() if key not in source["raw_slots"]}
+    source["buffer_messages"] = payload.pop("buffer_messages")
+    return source
+
+
+def read_state_payload(node, fs, ctx):
+    for attempt in range(3):
+        payload = json.loads(node.content or "{}")
+        if not isinstance(payload, dict) or "fast_source_digest" not in payload:
+            return node, payload
+        digest = payload["fast_source_digest"]
+        try:
+            source_node = fs.read_node(fast_source_uri(node.uri, digest), ctx)
+            break
+        except NodeNotFoundError:
+            latest = fs.read_node(node.uri, ctx)
+            if (attempt == 2 or latest.content == node.content or latest.owner_space != node.owner_space
+                    or latest.category != node.category or any(latest.metadata.get(k) != node.metadata.get(k)
+                                                              for k in ("owner_user_id", "owner_agent_id"))):
+                raise
+            node = latest
+    owner = {"session_id": ctx.session_id, "owner_user_id": ctx.user_id, "owner_agent_id": ctx.agent_id}
+    if (source_node.category != "stage_result" or source_node.owner_space != node.owner_space
+            or any(source_node.metadata.get(key) != value for key, value in owner.items())
+            or hashlib.sha256(source_node.content.encode()).hexdigest() != digest):
+        raise ValueError("Fast checkpoint source changed")
+    source = json.loads(source_node.content)
+    batch = payload["runtime_extensions"]["memory_extraction_recovery"]["batch"]
+    payload["buffer_messages"] = source.pop("buffer_messages")
+    batch["slots"].update(source.pop("raw_slots"))
+    batch.update(source)
+    return node, payload
 
 
 @dataclass
@@ -398,7 +450,7 @@ class SessionState:
                 if hasattr(fs, "exists") and not fs.exists(uri, ctx):
                     continue
                 node = fs.read_node(uri, ctx)
-                payload = json.loads(node.content or "{}")
+                _, payload = read_state_payload(node, fs, ctx)
                 if not isinstance(payload, dict):
                     return "error", None
                 if self._has_malformed_commitments(payload):

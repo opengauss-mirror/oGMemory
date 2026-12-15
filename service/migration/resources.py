@@ -15,6 +15,7 @@ SQL_BUSINESS_TABLES = frozenset({
     'spaces', 'space_members', 'space_source_bindings', 'space_rules',
     'space_rule_revisions', 'space_rule_runtime', 'space_items',
     'space_item_sources', 'space_read_acl', 'space_jobs', 'space_requests',
+    'billing_storage_accounts', 'code_workspace_sync_accounts', 'outbox_known_accounts',
 })
 AGFS_ACCOUNT_ROOTS = frozenset({'users', 'agents', 'sessions', 'resources',
                                 '.outbox', '.outbox-done', LEXICAL_OUTBOX_DIR, '.trace', SHARED_CONTENT_DIRECTORY})

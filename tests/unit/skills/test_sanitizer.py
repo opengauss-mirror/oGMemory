@@ -1147,3 +1147,87 @@ def test_publication_does_not_include_sentence_punctuation_in_tool_names():
 )
 def test_publication_does_not_treat_files_or_ordinary_prose_as_tools(content):
     assert validate_skill_markdown(content, set()) == content
+
+
+@pytest.mark.parametrize(
+    "instruction",
+    [
+        "In the exact order root then archive, run adapter_test_path using Node's TAP reporter.",
+        "Use `adapter_test_path` relative to the fixture plugin directory.",
+        "Execute matrix_script_path and preserve the SDK order.",
+    ],
+)
+def test_publication_treats_declared_input_paths_as_parameters(instruction):
+    content = (
+        "## Inputs\n"
+        "- `adapter_test_path` (`relative path`; required). Constraints: Relative to the plugin directory.\n"
+        "- `matrix_script_path` (`relative path`; required).\n\n"
+        f"## Procedure\n1. {instruction}\n"
+    )
+    assert validate_skill_markdown(content, {"bash"}) == content
+
+
+@pytest.mark.parametrize(
+    "instruction",
+    [
+        "Run tool adapter_test_path.",
+        "Use the tool adapter_test_path.",
+        "tool_name: adapter_test_path",
+        "Invoke adapter_test_path tool.",
+        "Call adapter_test_path().",
+        "Run unknown_tool.",
+        "Use bash.",
+        "Execution gate: begin by invoking an observed execution tool (adapter_test_path) to work.",
+    ],
+)
+def test_input_contract_does_not_authorize_unobserved_tools(instruction):
+    content = (
+        "## Inputs\n"
+        "- `adapter_test_path` (`relative path`; required).\n"
+        "- `bash` (`string`; required).\n\n"
+        f"## Procedure\n1. {instruction}\n"
+    )
+    with pytest.raises(UnsafeTraceError, match="unobserved tool"):
+        validate_skill_markdown(content, set())
+
+
+def test_parameter_exception_requires_an_input_contract():
+    content = "## Procedure\n- `adapter_test_path` (`relative path`; required).\n1. Run adapter_test_path."
+    with pytest.raises(UnsafeTraceError, match="unobserved tool"):
+        validate_skill_markdown(content, {"bash"})
+
+
+def test_publication_allows_nodes_current_executable_path_value():
+    content = (
+        "Run tool bash. Then run process.execPath with "
+        "['--test', '--test-reporter=tap', 'tests/*.test.mjs']."
+    )
+    assert validate_skill_markdown(content, {"bash"}) == content
+
+
+@pytest.mark.parametrize(
+    "instruction",
+    [
+        "Run tool process.execPath.",
+        "Call process.execPath().",
+        "Invoke process.execPath tool.",
+    ],
+)
+def test_node_runtime_value_does_not_authorize_an_agent_tool(instruction):
+    with pytest.raises(UnsafeTraceError, match="unobserved tool"):
+        validate_skill_markdown(instruction, {"bash"})
+
+
+@pytest.mark.parametrize("name", ["adapter_test_path", "process.execPath"])
+@pytest.mark.parametrize("verb", ["Call", "Invoke"])
+@pytest.mark.parametrize("quoted", [False, True])
+def test_call_and_invoke_do_not_exempt_input_or_runtime_names(name, verb, quoted):
+    inputs = (
+        "## Inputs\n- `adapter_test_path` (`relative path`; required).\n\n"
+        if name == "adapter_test_path" else ""
+    )
+    reference = f"`{name}`" if quoted else name
+    content = inputs + f"## Procedure\n1. {verb} {reference}.\n"
+    with pytest.raises(UnsafeTraceError, match="unobserved tool"):
+        validate_skill_markdown(content, {"bash"})
+    assert validate_skill_markdown(content, {name}) == content

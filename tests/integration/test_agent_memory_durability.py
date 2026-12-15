@@ -116,7 +116,7 @@ def test_concurrent_experience_key_reextracts_and_finishes(agfs_server_info, mon
         patch.setattr(ContextWriter, "write_candidate", write)
         first = worker.process_event(event)
     saved = next(job for _, job in outbox.list_pending(ctx.account_id) if job.event_id == event.event_id)
-    assert saved.payload.get("reextract") is True, first
+    assert saved.payload.get("reextract_indices") == [1], first
     assert saved.payload["committed_count"] == 1
     _process(saved, store, fs, outbox, RenamedExperienceLLM())
     assert saved.payload["committed_count"] == 2

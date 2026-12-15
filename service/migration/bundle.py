@@ -9,6 +9,7 @@ from service.migration.local_backup import LocalTreeBackup
 from service.migration.package import PackageError
 from service.migration.resources import agfs_business_roots, sql_business_tables, vector_backup
 from service.migration.tree_backup import AGFSTreeBackup, native_recovery_scope
+from service.migration.vector_backup import check_vector_recovery
 
 
 def configuration_binding(cfg, asset_root):
@@ -81,35 +82,63 @@ def _sql_backup(connection_string, tables, lifetime, *, sequences=(), recovery_w
     return SQLBackup(conn, schema, names, sequences=sequences, recovery_write_scope=recovery_write_scope)
 
 
+def _sql_components(cfg, indexes, lifetime, recovery_scope):
+    result = {}
+    if cfg.storage_backend == 'sql':
+        key = 'content'
+    elif getattr(cfg, 'shared_spaces_enabled', False):
+        key = 'shared_sql'
+    else:
+        key = None
+    if key is not None:
+        result[key] = _sql_backup(cfg.sql_connection_string, sql_business_tables, lifetime,
+                                  recovery_write_scope=partial(recovery_scope, key))
+
+    lexical = getattr(indexes, 'lexical', None)
+    if lexical is not None:
+        from core.lexical import RecoverableSQLLexicalIndex
+
+        if not isinstance(lexical, RecoverableSQLLexicalIndex) or not callable(lexical.migration_sql_resources):
+            raise PackageError('lexical backend does not expose a recoverable storage scope')
+        resources = lexical.migration_sql_resources()
+        result['lexical'] = _sql_backup(resources.connection_string, resources.tables, lifetime,
+                                        sequences=resources.sequences,
+                                        recovery_write_scope=partial(recovery_scope, 'lexical'))
+    return result
+
+
+def check_sql_recovery(cfg, indexes, lifetime):
+    for name, component in _sql_components(cfg, indexes, lifetime, nullcontext).items():
+        try:
+            component.check_compatibility()
+        except PackageError as exc:
+            raise PackageError(f"{name}: {exc}") from exc
+    if indexes.vector is not None:
+        try:
+            check_vector_recovery(indexes.vector)
+        except PackageError as exc:
+            raise PackageError(f"vectors: {exc}") from exc
+
+
 def backup_components(cfg, incoming, adapter, indexes, lifetime, *, asset_root=None,
                       recovery_write_scope=nullcontext, sql_recovery_write_scope=nullcontext, agfs_roots=None):
     """Call only after all processes have acknowledged the maintenance drain."""
+    sql_components = _sql_components(cfg, indexes, lifetime, sql_recovery_write_scope)
+    lexical = sql_components.pop('lexical', None)
     result = {}
-    if cfg.storage_backend == 'sql':
-        result['content'] = _sql_backup(cfg.sql_connection_string, sql_business_tables, lifetime,
-                                        recovery_write_scope=partial(sql_recovery_write_scope, 'content'))
-    else:
+    if cfg.storage_backend != 'sql':
         roots = agfs_business_roots(adapter, incoming) if agfs_roots is None else agfs_roots
         def identity():
             if cfg.agfs_transport == 'native':
                 return native_recovery_scope(adapter.prefix)
             return {"endpoint": endpoint_locator(cfg.agfs_base_url), "prefix": adapter.prefix}
         result['content'] = AGFSTreeBackup(adapter.client, roots, identity, recovery_write_scope=recovery_write_scope)
-    if cfg.storage_backend == 'agfs' and cfg.shared_spaces_enabled:
-        result['shared_sql'] = _sql_backup(cfg.sql_connection_string, sql_business_tables, lifetime,
-                                           recovery_write_scope=partial(sql_recovery_write_scope, 'shared_sql'))
+    result.update(sql_components)
     if indexes.vector is not None:
         result['vectors'] = vector_backup(
             indexes.vector, sql_recovery_write_scope=partial(sql_recovery_write_scope, 'vectors'))
-    if indexes.lexical is not None:
-        from core.lexical import RecoverableSQLLexicalIndex
-        lexical = indexes.lexical
-        if not isinstance(lexical, RecoverableSQLLexicalIndex) or not callable(lexical.migration_sql_resources):
-            raise PackageError('lexical backend does not expose a recoverable storage scope')
-        resources = lexical.migration_sql_resources()
-        result['lexical'] = _sql_backup(resources.connection_string, resources.tables, lifetime,
-                                        sequences=resources.sequences,
-                                        recovery_write_scope=partial(sql_recovery_write_scope, 'lexical'))
+    if lexical is not None:
+        result['lexical'] = lexical
     if asset_root:
         result['attachments'] = LocalTreeBackup(asset_root)
     return result

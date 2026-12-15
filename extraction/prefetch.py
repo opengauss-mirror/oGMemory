@@ -32,6 +32,16 @@ _OUTPUT_CHARS = 16_000  # Leave room for tool schemas, JSON fallback and generat
 _WRAPPER_CHARS = 128
 
 
+def render_fast_context(messages):
+    return "\n\nExisting memory context:\n" + "\n".join(messages) if messages else ""
+
+
+class ProfileBudgetError(ExtractionBudgetError):
+    def __init__(self, messages):
+        super().__init__("fast extraction cannot fit the complete profile snapshot")
+        self.required = render_fast_context(messages)
+
+
 def _available_prefetch_chars(prompt_chars: int) -> int:
     return max(0, min(_PREFETCH_CHARS, _CONTEXT_CHARS - prompt_chars - _OUTPUT_CHARS - _WRAPPER_CHARS))
 
@@ -188,6 +198,7 @@ class MemoryPrefetcher:
         *,
         prompt_chars: int | None = None,
         context_fits=None,
+        profile_context_fits=None,
     ) -> PrefetchResult:
         """Prefetch memories for multiple categories.
 
@@ -233,6 +244,8 @@ class MemoryPrefetcher:
                 logger.error(f"Prefetch failed for {cat}: {e}")
         if budget is not None:
             budget.apply()
+        if profile_context_fits and (profile := results.get("profile")) and profile.read_nodes:
+            context_fits = profile_context_fits
         if context_fits is not None and not context_fits(
                 [message for result in results.values() for message in result.messages]):
             admitted = {}
@@ -244,7 +257,7 @@ class MemoryPrefetcher:
                     context = expanded
                     admitted[category] = result
                 elif category == "profile":
-                    raise ExtractionBudgetError("fast extraction cannot fit the complete profile snapshot")
+                    raise ProfileBudgetError(result.messages)
             results = admitted
         for cat in categories:
             if (result := results.get(cat)) is not None:

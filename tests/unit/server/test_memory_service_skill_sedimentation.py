@@ -2,6 +2,8 @@ from __future__ import annotations
 
 from unittest.mock import Mock
 
+import pytest
+
 from core.models import RequestContext
 from providers.unified_config import OgMemConfig
 from server.memory_service import MemoryService
@@ -143,8 +145,9 @@ def test_stop_timeout_retains_worker_references_and_blocks_duplicate_start(monke
     assert service._skill_sedimentation_thread is None
 
 
-def test_account_discovery_requests_only_a_bounded_actionable_page(monkeypatch):
-    service = MemoryService(config=_sql_config(skill_account_workers=3))
+@pytest.mark.parametrize("role_control", [False, True])
+def test_account_discovery_requests_only_a_bounded_actionable_page(monkeypatch, role_control):
+    service = MemoryService(config=_sql_config(skill_account_workers=3, role_control_enabled=role_control))
     captured = {}
 
     class _Store:
@@ -153,12 +156,20 @@ def test_account_discovery_requests_only_a_bounded_actionable_page(monkeypatch):
             return ["oldest", "next"]
 
     monkeypatch.setattr(service, "_get_trace_event_store", lambda: _Store())
+    monkeypatch.setenv("OGMEM_TENANT_SCOPE", "all")
+    monkeypatch.setattr(service, "get_key_manager", lambda: Mock(get_accounts=lambda: [
+        {"account_id": "paused", "status": "suspended"},
+    ]))
 
     assert service._skill_account_ids() == ["oldest", "next"]
-    assert captured == {"limit": 6}
+    expected = {"account_ids": None, "limit": 6}
+    if role_control:
+        expected["excluded_account_ids"] = ("paused",)
+    assert captured == expected
 
 
 def test_health_exposes_worker_liveness_error_and_scheduler_backlog(monkeypatch):
+    monkeypatch.setenv("OGMEM_TENANT_SCOPE", "deny:blocked")
     monkeypatch.setattr(MemoryService, "_start_skill_sedimentation_worker", lambda self: None)
     service = MemoryService(config=_sql_config(
         skill_sedimentation_enabled=True, provider="mock", vector_db_type="memory",
@@ -172,7 +183,8 @@ def test_health_exposes_worker_liveness_error_and_scheduler_backlog(monkeypatch)
     monkeypatch.setattr(service, "_get_shared_sql_pool", Mock(return_value=mock_pool))
 
     class _Store:
-        def count_skill_work_accounts(self):
+        def count_skill_work_accounts(self, *, excluded_account_ids):
+            assert excluded_account_ids == ("blocked",)
             return 7
 
     monkeypatch.setattr(service, "_get_trace_event_store", lambda: _Store())

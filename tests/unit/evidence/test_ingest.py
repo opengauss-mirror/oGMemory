@@ -113,6 +113,7 @@ def test_accepted_batch_recovers_after_engine_switch_without_nlp(monkeypatch, ro
     client.api_base = "http://test-agfs"
     fs = AGFSContextFS(client, mount_prefix="/local")
     service, _, manager = configured_service(fs)
+    service._extraction_retry.wake = Mock()
     save = manager.save_session_state
     failed = []
 

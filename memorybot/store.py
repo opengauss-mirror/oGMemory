@@ -9,7 +9,7 @@ import re
 import time
 import uuid
 from collections.abc import Callable, Iterator
-from contextlib import contextmanager
+from contextlib import ExitStack, closing, contextmanager, nullcontext
 from datetime import UTC, datetime, timedelta
 from functools import partial
 from pathlib import Path
@@ -17,11 +17,18 @@ from typing import Any, cast
 
 import psycopg2
 from psycopg2 import sql
+from psycopg2.errors import DeadlockDetected, LockNotAvailable, SerializationFailure
 from psycopg2.extras import Json, RealDictCursor
 
 from core.errors import OperationDeadlineExceededError
 from core.operation_deadline import check_deadline, remaining_seconds
-from fs.sql_adapter.pool import SharedConnectionPool
+from core.tenant_selection import TenantSelection
+from fs.sql_adapter.pool import PoolAdapterMixin, SharedConnectionPool, validate_runtime_role
+from fs.sql_adapter.tenant_fence import (
+    AccountFenceBusyError,
+    InactiveAccountError,
+    account_fence_scope,
+)
 from memorybot.models import (
     TERMINAL,
     UPLOAD_OPERATION,
@@ -34,7 +41,11 @@ from memorybot.models import (
 )
 from memorybot.scheduling import as_utc, due_run, next_run
 
+_SKIP_CANDIDATE_ERRORS = (
+    AccountFenceBusyError, InactiveAccountError, LockNotAvailable, SerializationFailure, DeadlockDetected,
+)
 GC_OPERATION = "maintenance:file_gc"
+_PENDING_TASK_STATES = ("queued", "running", "retry_wait", "waiting_confirmation")
 SCHEMA_PATH = Path(__file__).with_name("schema.sql")
 TABLES = frozenset(
     re.findall(r"CREATE TABLE IF NOT EXISTS (bot_\w+)", SCHEMA_PATH.read_text(encoding="utf-8"))
@@ -422,17 +433,25 @@ class BotStore:
         initialize: bool = True,
         dialect: str = "postgresql",
         pool_size: int = 10,
+        schema_connection_string: str | None = None,
+        enforce_db_isolation: bool = False,
+        schema_grant_roles: tuple[str, ...] = (),
     ):
         if pool is None and not connection_string:
             raise ValueError("connection_string is required when pool is omitted")
         self.pool = pool or SharedConnectionPool(
-            cast(str, connection_string), pool_size=pool_size, dialect=dialect
+            cast(str, connection_string), pool_size=pool_size, dialect=dialect,
+            schema_connection_string=schema_connection_string,
+            enforce_db_isolation=enforce_db_isolation,
+            schema_grant_roles=schema_grant_roles,
         )
         if self.pool.sql_dialect.name == "mysql":
             raise NotImplementedError(
                 "memoryBot BotStore currently requires PostgreSQL or openGauss"
             )
         self._owns_pool = pool is None
+        self._tenant_selection = TenantSelection.from_environment()
+        self._has_account_table = False
         self.recover_memory_write = None
         if initialize:
             self.initialize()
@@ -442,7 +461,7 @@ class BotStore:
         version = "memorybot-schema:" + hashlib.sha256(schema.encode()).hexdigest()
         for attempt in range(20):
             try:
-                with self.transaction(None) as tx:
+                with self.pool.schema_connection() as conn, self._transaction_on(conn, None) as tx:
                     tx.advisory_lock("memorybot.admission")
                     tx.advisory_lock("memorybot.schema.v1")
                     tx.cursor.execute(
@@ -498,18 +517,41 @@ class BotStore:
     def _transaction_on(self, conn, account_id, user_id=None) -> Iterator[UnitOfWork]:
         tx = UnitOfWork(self, conn, account_id, user_id)
         try:
-            tx.cursor.execute("SET LOCAL app.account_id = %s", (account_id or "",))
+            fence = nullcontext()
+            if account_id is None:
+                tx.cursor.execute("SET LOCAL app.account_id = ''")
+            else:
+                # Keep pool slots available for a publisher finishing under its existing fence.
+                PoolAdapterMixin.bind_tenant(conn, account_id, wait_for_fence=False)
+                fence = account_fence_scope(conn, account_id)
             tx.cursor.execute(
                 "SET LOCAL app.bot_worker = %s", ("on" if account_id is None else "off",)
             )
-            yield tx
-            tx._check_file_references()
+            with fence:
+                yield tx
+                tx._check_file_references()
             conn.commit()
         except BaseException:
             conn.rollback()
             raise
         finally:
             tx.cursor.close()
+
+    def file_publication(self, ctx):
+        return self.account_publication(ctx.account_id, ctx=ctx)
+
+    @contextmanager
+    def account_publication(self, account_id, *, ctx=None):
+        """Hold the account fence through file I/O without using a pooled connection."""
+        with closing(psycopg2.connect(self.pool.connection_string, connect_timeout=5)) as conn, conn:
+            if self.pool.enforce_db_isolation:
+                validate_runtime_role(conn, self.pool.dialect)
+            if ctx is None:
+                PoolAdapterMixin.bind_tenant(conn, account_id, wait_for_fence=False)
+            else:
+                PoolAdapterMixin.bind_context(conn, ctx, wait_for_fence=False)
+            with account_fence_scope(conn, account_id):
+                yield
 
     @contextmanager
     def serialized_transactions(self, account_id: str, identity: str):
@@ -655,8 +697,8 @@ class BotStore:
         tx.cursor.execute("SET LOCAL app.bot_worker = 'on'")
         tx.cursor.execute(
             "SELECT count(*) AS total, count(CASE WHEN account_id=%s AND user_id=%s THEN 1 END) AS owned "
-            "FROM bot_task WHERE state IN ('queued','running','retry_wait','waiting_confirmation')",
-            (tx.account_id, user_id),
+            "FROM bot_task WHERE state IN %s",
+            (tx.account_id, user_id, _PENDING_TASK_STATES),
         )
         counts = dict(tx.cursor.fetchone())
         tx.cursor.execute(
@@ -772,6 +814,39 @@ class BotStore:
             )
             return [dict(row) for row in tx.cursor.fetchall()]
 
+    def _worker_tenant_filter(self, tx, column):
+        scope, params = self._tenant_selection.predicate(column)
+        if not self._has_account_table:
+            with tx.connection.cursor() as cursor:
+                self._has_account_table = self.pool.sql_dialect.table_exists(cursor, "cp_accounts")
+        if self._has_account_table:
+            scope += (
+                f" AND NOT EXISTS (SELECT 1 FROM cp_accounts tenant WHERE tenant.account_id={column}"
+                " AND tenant.status <> 'active')"
+            )
+        return scope, params
+
+    def _worker_candidates(self, table, fields, where, params, order, page_size):
+        if page_size == 0:
+            return
+        columns = ",".join(order)
+        placeholders = ",".join("%s" for _ in order)
+        after = ()
+        while True:
+            with self.transaction(None) as tx:
+                tenant_filter, tenant_params = self._worker_tenant_filter(tx, f"{table}.account_id")
+                cursor_filter = f" AND ({columns})>({placeholders})" if after else ""
+                tx.cursor.execute(
+                    f"SELECT {fields} FROM {table} WHERE {where}{tenant_filter}{cursor_filter} "
+                    f"ORDER BY {columns} LIMIT %s",
+                    (*params, *tenant_params, *after, page_size),
+                )
+                page = [dict(row) for row in tx.cursor.fetchall()]
+            yield from page
+            if len(page) < page_size:
+                return
+            after = tuple(page[-1][key] for key in order)
+
     def claim(
         self,
         owner_id: str,
@@ -782,35 +857,31 @@ class BotStore:
         cluster_limit: int = 16,
         tenant_limit: int = 8,
     ) -> dict | None:
-        with self.transaction(None) as tx:
-            clauses = [
-                "((state='queued' AND (next_attempt_at IS NULL OR next_attempt_at<=clock_timestamp())) OR "
-                "(state='retry_wait' AND next_attempt_at<=clock_timestamp()) OR (state='running' AND lease_until<=clock_timestamp()))"
-            ]
-            params: builtins.list[Any] = []
-            if account_id is not None:
-                clauses.append("account_id=%s")
-                params.append(account_id)
-            if kinds is not None:
-                clauses.append("kind=ANY(%s)")
-                params.append(kinds)
-            clauses.append(
-                "(SELECT count(*) FROM bot_task active WHERE active.account_id=bot_task.account_id AND active.state='running' AND active.lease_until>clock_timestamp()) < %s"
-            )
-            params.append(tenant_limit)
-            clauses.append(
-                "(kind<>'chat' OR NOT EXISTS (SELECT 1 FROM bot_task earlier WHERE earlier.account_id=bot_task.account_id AND earlier.session_id=bot_task.session_id AND earlier.kind='chat' AND earlier.seq<bot_task.seq AND earlier.state NOT IN ('succeeded','cancelled','failed')))"
-            )
-            clauses.append(
-                "(kind<>'memory_write' OR NOT EXISTS (SELECT 1 FROM bot_task earlier WHERE earlier.account_id=bot_task.account_id AND earlier.user_id=bot_task.user_id AND earlier.kind='memory_write' AND (earlier.created_at,earlier.task_id)<(bot_task.created_at,bot_task.task_id) AND earlier.state NOT IN ('succeeded','cancelled','failed')))"
-            )
-            tx.cursor.execute(
-                sql.SQL(
-                    "SELECT account_id,task_id,kind,session_id FROM bot_task WHERE {} ORDER BY created_at,task_id LIMIT 128"
-                ).format(sql.SQL(" AND ").join(sql.SQL(clause) for clause in clauses)),
-                params,
-            )
-            candidates = [dict(row) for row in tx.cursor.fetchall()]
+        clauses = [
+            "((state='queued' AND (next_attempt_at IS NULL OR next_attempt_at<=clock_timestamp())) OR "
+            "(state='retry_wait' AND next_attempt_at<=clock_timestamp()) OR (state='running' AND lease_until<=clock_timestamp()))"
+        ]
+        params: builtins.list[Any] = []
+        if account_id is not None:
+            clauses.append("account_id=%s")
+            params.append(account_id)
+        if kinds is not None:
+            clauses.append("kind=ANY(%s)")
+            params.append(kinds)
+        clauses.append(
+            "(SELECT count(*) FROM bot_task active WHERE active.account_id=bot_task.account_id AND active.state='running' AND active.lease_until>clock_timestamp()) < %s"
+        )
+        params.append(tenant_limit)
+        clauses.append(
+            "(kind<>'chat' OR NOT EXISTS (SELECT 1 FROM bot_task earlier WHERE earlier.account_id=bot_task.account_id AND earlier.session_id=bot_task.session_id AND earlier.kind='chat' AND earlier.seq<bot_task.seq AND earlier.state NOT IN ('succeeded','cancelled','failed')))"
+        )
+        clauses.append(
+            "(kind<>'memory_write' OR NOT EXISTS (SELECT 1 FROM bot_task earlier WHERE earlier.account_id=bot_task.account_id AND earlier.user_id=bot_task.user_id AND earlier.kind='memory_write' AND (earlier.created_at,earlier.task_id)<(bot_task.created_at,bot_task.task_id) AND earlier.state NOT IN ('succeeded','cancelled','failed')))"
+        )
+        candidates = self._worker_candidates(
+            "bot_task", "account_id,task_id,kind,session_id,created_at",
+            " AND ".join(clauses), params, ("created_at", "task_id", "account_id"), 128,
+        )
         for candidate in candidates:
             try:
                 with self.transaction(candidate["account_id"]) as tx:
@@ -879,10 +950,8 @@ class BotStore:
                         {"state": "running", "confirmation": None},
                     )
                     return cast(dict, tx.get("bot_task", {"task_id": task["task_id"]}))
-            except psycopg2.Error as error:
-                if error.pgcode in {"55P03", "40001", "40P01"}:
-                    continue
-                raise
+            except _SKIP_CANDIDATE_ERRORS:
+                continue
         return None
 
     @staticmethod
@@ -915,8 +984,12 @@ class BotStore:
         self, account_id: str, task_id: str, owner_id: str, attempt: int
     ) -> Iterator[UnitOfWork]:
         """Lock and verify the current execution generation before committing work."""
-        with self.transaction(account_id) as tx:
-            # Fenced writes acquire locks in admission, schedule, session, then task order.
+        with ExitStack() as stack:
+            try:
+                tx = stack.enter_context(self.transaction(account_id))
+            except (AccountFenceBusyError, InactiveAccountError) as exc:
+                raise LeaseLost("tenant is unavailable for execution") from exc
+            # Lock order is account, admission, schedule, session, then task.
             tx.advisory_lock("memorybot.admission")
             identity = tx.get("bot_task", {"task_id": task_id})
             if identity and identity.get("schedule_id"):
@@ -1209,14 +1282,19 @@ class BotStore:
     ) -> builtins.list[dict]:
         """Atomically create one coalesced task per due, idle schedule."""
         with self.transaction(None) as tx:
-            now = as_utc(now) if now is not None else tx.now()
+            now = tx.now() if now is None else as_utc(now)
             tx.cursor.execute(
-                "SELECT account_id,schedule_id FROM bot_schedule WHERE state='active' AND next_run_at<=%s "
-                "AND NOT EXISTS (SELECT 1 FROM bot_task active WHERE active.account_id=bot_schedule.account_id AND active.schedule_id=bot_schedule.schedule_id "
-                "AND active.state NOT IN ('succeeded','failed','cancelled')) ORDER BY next_run_at,schedule_id LIMIT %s",
-                (now, limit),
+                "SELECT count(*) AS total FROM bot_task WHERE state IN %s", (_PENDING_TASK_STATES,),
             )
-            candidates = [dict(row) for row in tx.cursor.fetchall()]
+            if tx.cursor.fetchone()["total"] >= max_pending:
+                return []
+        candidates = self._worker_candidates(
+            "bot_schedule", "account_id,schedule_id,next_run_at",
+            "state='active' AND next_run_at<=%s AND NOT EXISTS (SELECT 1 FROM bot_task active "
+            "WHERE active.account_id=bot_schedule.account_id AND active.schedule_id=bot_schedule.schedule_id "
+            "AND active.state NOT IN ('succeeded','failed','cancelled'))",
+            (now,), ("next_run_at", "schedule_id", "account_id"), limit,
+        )
         created = []
         for candidate in candidates:
             try:
@@ -1233,7 +1311,9 @@ class BotStore:
                         continue
                     tx.user_id = schedule["user_id"]
                     counts = self.pending_counts(tx, schedule["user_id"])
-                    if counts["total"] >= max_pending or counts["owned"] >= max_user_pending:
+                    if counts["total"] >= max_pending:
+                        break
+                    if counts["owned"] >= max_user_pending:
                         continue
                     tx.cursor.execute(
                         "SELECT task_id FROM bot_task WHERE account_id=%s AND schedule_id=%s AND state NOT IN ('succeeded','failed','cancelled') LIMIT 1",
@@ -1276,11 +1356,11 @@ class BotStore:
                             "state": "active" if next_run_at else "completed",
                         },
                     )
-                    created.append(task)
-            except psycopg2.Error as error:
-                if error.pgcode in {"55P03", "40001", "40P01"}:
-                    continue
-                raise
+                created.append(task)
+                if len(created) >= limit or counts["total"] + 1 >= max_pending:
+                    break
+            except _SKIP_CANDIDATE_ERRORS:
+                continue
         return created
 
     def update_schedule_baseline(self, tx: UnitOfWork, task: dict, baseline: dict) -> None:

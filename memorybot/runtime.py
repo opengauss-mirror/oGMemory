@@ -6,6 +6,7 @@ import logging
 import threading
 from datetime import timedelta
 
+from fs.sql_adapter.tenant_fence import AccountFenceBusyError
 from memorybot.config import BotConfig
 from memorybot.conversation import ChatRun
 from memorybot.execution import Execution, _CancelledError
@@ -96,73 +97,76 @@ class BotWorker:
         renewal_thread = threading.Thread(target=renew, daemon=True, name="memorybot-lease")
         renewal_thread.start()
         try:
-            execution.run(TASK_HANDLERS)
-        except LeaseLost:
-            logger.info("memoryBot lease transferred task=%s", task["task_id"])
-        except _CancelledError:
-            self.store.finish(
-                *execution.identity,
-                result=execution.partial,
-                state="cancelled",
-                mutate=execution.cancel_related,
-            )
-        except OutcomeUnknownError as exc:
-            self.store.wait_confirmation(
-                *execution.identity,
-                error={
-                    "code": "OUTCOME_UNKNOWN",
-                    "message": str(exc)[:1024],
-                    "details": {
-                        "operation_id": execution.operation_id,
-                        "reason": str(exc)[:512],
-                        "actions": ["recheck", "cancel"],
-                    },
-                },
-            )
-        except WorkPendingError:
-            # Let other tasks run while a dependency finishes.
-            with self.store.execution(*execution.identity) as tx:
-                tx.update(
-                    "bot_task",
-                    {"task_id": task["task_id"]},
-                    {
-                        "state": "retry_wait",
-                        "owner_id": None,
-                        "lease_until": None,
-                        "next_attempt_at": tx.now() + timedelta(seconds=2),
-                    },
-                )
-                self.store.append_event(
-                    tx,
-                    task["task_id"],
-                    "task.updated",
-                    {"state": "retry_wait", "confirmation": None},
-                )
-        except Exception as exc:
-            error = (
-                exc.payload()
-                if isinstance(exc, BotError)
-                else {
-                    "code": (
-                        "PERMISSION_DENIED" if isinstance(exc, PermissionError) else "TASK_ERROR"
-                    ),
-                    "message": str(exc)[:1024],
-                    "details": {"operation_id": execution.operation_id},
-                }
-            )
-            if (
-                isinstance(exc, (BotError, ValueError, PermissionError))
-                or task.get("retry_count", 0) >= 3
-            ):
+            try:
+                execution.run(TASK_HANDLERS)
+            except LeaseLost:
+                raise
+            except _CancelledError:
                 self.store.finish(
                     *execution.identity,
                     result=execution.partial,
-                    state="failed",
-                    error=error,
-                    mutate=execution.fail_related,
+                    state="cancelled",
+                    mutate=execution.cancel_related,
                 )
-            else:
-                self.store.retry(*execution.identity, error=error)
+            except OutcomeUnknownError as exc:
+                self.store.wait_confirmation(
+                    *execution.identity,
+                    error={
+                        "code": "OUTCOME_UNKNOWN",
+                        "message": str(exc)[:1024],
+                        "details": {
+                            "operation_id": execution.operation_id,
+                            "reason": str(exc)[:512],
+                            "actions": ["recheck", "cancel"],
+                        },
+                    },
+                )
+            except (WorkPendingError, AccountFenceBusyError):
+                # Yield the worker slot while the dependency or account fence is busy.
+                with self.store.execution(*execution.identity) as tx:
+                    tx.update(
+                        "bot_task",
+                        {"task_id": task["task_id"]},
+                        {
+                            "state": "retry_wait",
+                            "owner_id": None,
+                            "lease_until": None,
+                            "next_attempt_at": tx.now() + timedelta(seconds=2),
+                        },
+                    )
+                    self.store.append_event(
+                        tx,
+                        task["task_id"],
+                        "task.updated",
+                        {"state": "retry_wait", "confirmation": None},
+                    )
+            except Exception as exc:
+                error = (
+                    exc.payload()
+                    if isinstance(exc, BotError)
+                    else {
+                        "code": (
+                            "PERMISSION_DENIED" if isinstance(exc, PermissionError) else "TASK_ERROR"
+                        ),
+                        "message": str(exc)[:1024],
+                        "details": {"operation_id": execution.operation_id},
+                    }
+                )
+                if (
+                    isinstance(exc, (BotError, ValueError, PermissionError))
+                    or task.get("retry_count", 0) >= 3
+                ):
+                    self.store.finish(
+                        *execution.identity,
+                        result=execution.partial,
+                        state="failed",
+                        error=error,
+                        mutate=execution.fail_related,
+                    )
+                else:
+                    self.store.retry(*execution.identity, error=error)
+        except LeaseLost:
+            logger.info("memoryBot lease transferred task=%s", task["task_id"])
         finally:
             renewal_stop.set()
             renewal_thread.join(timeout=1)

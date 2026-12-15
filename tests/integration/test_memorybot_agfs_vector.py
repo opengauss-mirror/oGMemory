@@ -231,7 +231,9 @@ def test_memorybot_agfs_vector(runtime, tmp_path, shared_spaces, correction_stop
                 node = fs.read_node(uri, ctx)
                 for record in build_index_records(node):
                     assert (
-                        memory._get_shared_vector_index().get_record(record.id).text == record.text
+                        memory._get_shared_vector_index().get_record(
+                            record.id, account_id=ctx.account_id
+                        ).text == record.text
                     )
                 return
         corrected_task = execute(active, corrected.json["data"]["task"])
@@ -241,7 +243,7 @@ def test_memorybot_agfs_vector(runtime, tmp_path, shared_spaces, correction_stop
         assert node.content == "青禾项目改为周四发布。"
         index = memory._get_shared_vector_index()
         for record in build_index_records(node):
-            assert index.get_record(record.id).text == record.text
+            assert index.get_record(record.id, account_id=ctx.account_id).text == record.text
         with service.store.transaction(ctx.account_id, ctx.user_id) as tx:
             assert service.gateway.has_task_reference(tx, corrected_task)
             assert service.gateway.has_file_reference(
@@ -271,7 +273,7 @@ def test_memorybot_agfs_vector(runtime, tmp_path, shared_spaces, correction_stop
         assert forget_task["memory_status"] == "searchable"
         assert fs.archived_node_version(uri, ctx) == prior_version + 2
         for record in build_index_records(node):
-            assert index.get_record(record.id) is None
+            assert index.get_record(record.id, account_id=ctx.account_id) is None
 
         if not shared_spaces:
             accepted = submit(
@@ -317,7 +319,7 @@ def test_memorybot_agfs_vector(runtime, tmp_path, shared_spaces, correction_stop
             memory.drain_outbox_sync(ctx.account_id)
             assert fs.archived_node_version(agent_uri, agent_ctx) == 2
             for record in build_index_records(agent_node):
-                assert index.get_record(record.id) is None
+                assert index.get_record(record.id, account_id=ctx.account_id) is None
     finally:
         if service is not None:
             service.store.close()

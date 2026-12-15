@@ -5,6 +5,8 @@ from unittest.mock import Mock
 
 import pytest
 
+from commit.write_receipts import WriteDeadlineExceededError
+from core.errors import WriteRejectedBeforePersistenceError
 from core.dreaming_evidence import EVIDENCE_KEY, verified_assertions
 from core.models import ContextNode, RequestContext
 from core.uri_resolver import URIResolver
@@ -14,6 +16,302 @@ from extraction.schemas.registry import SchemaRegistry
 from service.api import MemoryWriteAPI
 from tests.unit.commit.test_memory_identity import MemoryFS
 from tests.unit.extraction.test_tool_result_stub_extraction import _stub
+
+
+def test_budgeted_fast_parts_restore_the_same_slices_and_source_ids():
+    ctx = RequestContext("account", "reader", "agent", "session", "trace")
+    model = SimpleNamespace(complete_with_tools=Mock(return_value=[_summary("Joanna documented the launch.")]))
+    extractor = FastExtractor(model)
+    api = MemoryWriteAPI.__new__(MemoryWriteAPI)
+    api._fast_extraction = True
+    api._fast_extractor = extractor
+    batch = {}
+    checkpoint = SimpleNamespace(slot="chunk:3", record=None, journal=SimpleNamespace(
+        batch=batch, mutate=lambda update: update(batch)))
+    quote = "I prefer written launch reports."
+    filler = "The meeting was recorded. " * 1200
+    fields = "".join(f"Field{i}: launch\n" for i in range(650))
+    opening = "".join(f"Header{i}: notes\n" for i in range(650))
+    text = opening + "Reader: " + "Discussion continued. " * 24 + "\nJoanna: Report\nMinutes from the meeting.\n" + fields + filler + quote + " " + filler
+    messages = [{"role": "user", "content": text, "id": "report"},
+                {"role": "user", "content": "Joanna filed the report.", "id": "update"}]
+    parts = list(api.fast_source_parts(messages, checkpoint, None, "", ""))
+    assert len(parts) > 2
+    extractor.source_ranges = Mock(wraps=extractor.source_ranges)
+    assert list(api.fast_source_parts(messages, checkpoint, None, "", "")) == parts
+    assert extractor.source_ranges.call_count == 0
+    fragments = [m for _, part, _ in parts for m in part if m["id"] == "report"]
+    assert "".join(m["content"] for m in fragments) == text
+    quoted, = [m for m in fragments if quote in m["content"]]
+    assert "Joanna:" in quoted["_fast_context"]
+    summaries = [extractor.extract(part, ctx, archive_id="archive", source_part=source_part)[0]
+                 for _, part, source_part in parts]
+    assert len({s.routing_key for s in summaries}) == len(parts)
+    assert model.complete_with_tools.call_count == len(parts)
+    assert list(api.fast_source_parts(messages[1:], SimpleNamespace(
+        slot="chunk:4", record=None, journal=checkpoint.journal), None, "", "")) == [("chunk:4", messages[1:], None)]
+
+
+@pytest.mark.parametrize(("budget", "offset", "quote"), [
+    (70, 38, "Nora now works as a teacher"),
+    (55, 6, "Nora now works as a teacher"),
+    (70, 20, "Nora now works as a teacher in a local school"),
+    (70, 2, "Nora now works as a teacher in a local school near the riverbed"),
+])
+def test_fast_prioritizes_source_over_tool_stats(budget, offset, quote):
+    from extraction.occurrence_qualification import remaining_prompt_chars
+
+    message = {"role": "user", "id": "report", "content": "x" * offset + quote + "z" * (512 - offset - len(quote))}
+    model = Mock(return_value=[_summary("Meeting recorded.")])
+    extractor = FastExtractor(SimpleNamespace(complete_with_tools=model))
+    schema = {"tools": list(extractor._fast_tools.values())}
+    _, fixed = extractor._source_prompt([{**message, "content": ""}], None, "", "T")
+    stats = "T" * (remaining_prompt_chars(fixed, schema) - budget + 1)
+    ctx = RequestContext("account", "reader", "agent", "session", "trace")
+    api = MemoryWriteAPI(MemoryFS(), extractor._llm, extraction_mode="fast")
+    api.commit_session([message], ctx, tool_stats_text=stats + '\\' * 16000)
+    model.assert_called_once()
+    request = model.call_args.kwargs
+    assert quote in request["prompt"]
+    assert remaining_prompt_chars(request["prompt"], {"tools": request["tools"]}) >= 0
+
+
+def test_split_fast_reply_retains_assistant_question_as_reference():
+    question = "Do you prefer written launch reports?"
+    messages = [{"role": "assistant", "content": "x" * 20000 + question},
+                {"role": "user", "content": "Yes, always."}]
+    model = Mock(return_value=[_summary("User confirmed the preference.")])
+    extractor = FastExtractor(SimpleNamespace(complete_with_tools=model))
+    ranges = extractor.source_ranges(messages, None, "", "")
+    ctx = RequestContext("account", "reader", "agent", "session", "trace")
+    for batch, part in extractor.source_parts(messages, ranges):
+        extractor.extract(batch, ctx, source_part=part)
+    reference, source = model.call_args.kwargs["prompt"].split("Current source:")
+    assert question in reference
+    assert "Yes, always." in source
+
+
+def test_direct_fast_receipt_write_volume_scales_with_parts(monkeypatch):
+    fs = MemoryFS()
+    ctx = RequestContext("account", "reader", "agent", "session", "trace")
+    model = Mock(return_value=[_summary("Meeting recorded.")])
+    api = MemoryWriteAPI(fs, SimpleNamespace(complete_with_tools=model), extraction_mode="fast")
+    write = fs.write_node
+    sizes = []
+
+    def measured_write(node, ctx):
+        if node.category == "stage_result":
+            sizes.append(len(node.content.encode()))
+        return write(node, ctx)
+
+    monkeypatch.setattr(fs, "write_node", measured_write)
+    measurements = []
+    for count in (4500, 9000):
+        sizes.clear()
+        result = api.commit_session([{"role": "user", "id": "long", "content": "Meeting recorded. " * count}], ctx)
+        measurements.append((result["writes_completed"], sum(sizes)))
+    (parts, size), (more_parts, more_bytes) = measurements
+    assert more_parts == 2 * parts
+    assert more_bytes <= 2.5 * size
+
+
+@pytest.mark.parametrize(("extra", "calls"), [(0, 1), (4000, 2)])
+def test_direct_fast_split_reserves_current_profile(extra, calls):
+    from extraction.occurrence_qualification import remaining_prompt_chars
+
+    ctx = RequestContext("account", "reader", "agent", "session", "trace")
+    fs = MemoryFS()
+    uri = URIResolver(SchemaRegistry()).resolve("profile", {}, ctx)
+    profile = "I prefer written reports. " * 80
+    fs.write_node(ContextNode(uri, "MEMORY", "profile", 0, ctx.user_space_name(),
+                              "Profile", "- Profile", profile, {}), ctx)
+    model = Mock(return_value=[_summary("Meeting recorded.")])
+    api = MemoryWriteAPI(fs, SimpleNamespace(complete_with_tools=model), extraction_mode="fast")
+    extractor = api._fast_extractor
+    messages = [{"role": "user", "id": "minutes", "content": ""}]
+    _, prompt = extractor._source_prompt(messages, None, "", "")
+    room = remaining_prompt_chars(prompt, {"tools": list(extractor._fast_tools.values())})
+    quote = "Nora now works as a teacher in a local school near the riverbed"
+    pad = "x" * ((room - 500 + extra) // 2)
+    messages[0]["content"] = pad + quote + pad
+    result = api.commit_session(messages, ctx)
+    assert result["writes_completed"] == model.call_count == calls
+    assert all(profile in call.kwargs["prompt"] for call in model.call_args_list)
+    assert any(quote in call.kwargs["prompt"] for call in model.call_args_list)
+
+
+@pytest.mark.parametrize("first_summary", ["Meeting recorded.", ""])
+def test_fast_preserves_full_source_and_profile_with_a_tight_request_budget(first_summary):
+    from datetime import datetime
+    from extraction.occurrence_qualification import remaining_prompt_chars
+
+    ctx = RequestContext("account", "reader", "agent", "session", "trace")
+    fs = MemoryFS()
+    model = Mock(side_effect=[[_summary(first_summary)], [_summary("Reports confirmed.")]])
+    api = MemoryWriteAPI(fs, SimpleNamespace(complete_with_tools=model), extraction_mode="fast")
+    extractor = api._fast_extractor
+    uri = URIResolver(SchemaRegistry()).resolve("profile", {}, ctx)
+    node = ContextNode(uri, "MEMORY", "profile", 0, ctx.user_space_name(), "Profile", "- Profile", "P", {})
+    fs.write_node(node, ctx)
+    message = {"role": "user", "id": "minutes", "content": ""}
+    when = datetime(2026, 12, 10, 12)
+    _, prompt = extractor._source_prompt([message], when, "", "")
+    schema = {"tools": extractor._tools_for_profile(extractor._request_tools, True)}
+    room = remaining_prompt_chars(prompt + extractor.profile_context(ctx), schema)
+    node.content = "P" * (room - 70 + 1)
+    fs.write_node(node, ctx)
+    quote = "Nora now works as a teacher in a local school near the riverbed"
+    message["content"] = "xx" + quote + "z" * 9
+    result = api.commit_session([message], ctx, session_time=when)
+    assert result["writes_completed"] == 1
+    stored, = [n for n in fs.nodes.values() if n.category == "session_summary"]
+    assert (first_summary or "Reports confirmed.") in stored.content
+    assert model.call_count == 2
+    offered = [{tool["name"] for tool in call.kwargs["tools"]} for call in model.call_args_list]
+    assert offered[0] & offered[1] == {"summarize_session"}
+    assert offered[0] | offered[1] == {tool["name"] for tool in schema["tools"]}
+    for call in model.call_args_list:
+        assert quote in call.kwargs["prompt"]
+        assert node.content in call.kwargs["prompt"]
+        assert remaining_prompt_chars(call.kwargs["prompt"], {"tools": call.kwargs["tools"]}) >= 0
+
+
+def test_profile_budget_keeps_a_recalled_entity_in_the_model_request():
+    from datetime import datetime
+    from extraction.occurrence_qualification import remaining_prompt_chars
+
+    ctx = RequestContext("account", "reader", "agent", "session", "trace")
+    fs = MemoryFS()
+    resolver = URIResolver(SchemaRegistry())
+    profile_uri = resolver.resolve("profile", {}, ctx)
+    team_uri = resolver.resolve("entity", {"routing_key": "team"}, ctx)
+    profile = ContextNode(profile_uri, "MEMORY", "profile", 0, ctx.user_space_name(), "Profile", "- Profile", "P", {})
+    team = ContextNode(team_uri, "MEMORY", "entity", 0, ctx.user_space_name(), "Team", "Team", "Team formed.",
+                       {"object_name": "Team", "routing_key": "team"})
+    fs.write_node(profile, ctx)
+    fs.write_node(team, ctx)
+    index = Mock()
+    hit = SimpleNamespace(uri=team_uri, score=.99, abstract="Team")
+    index.search_by_vector.side_effect = lambda **kw: [hit] if kw["filters"]["category"] == "entity" else []
+    embedder = SimpleNamespace(embed_texts=lambda texts: [[1.] for _ in texts])
+    fact = "Team hired a designer."
+    model = Mock(return_value=[_summary(fact)])
+    api = MemoryWriteAPI(fs, SimpleNamespace(complete_with_tools=model), extraction_mode="fast",
+                         vector_index=index, embedder=embedder)
+    extractor = api._fast_extractor
+    when = datetime(2026, 12, 10, 12)
+    messages = [{"role": "user", "id": "report", "content": fact}]
+    _, prompt = extractor._source_prompt(messages, when, "", "")
+    tools = extractor._tools_for_profile(extractor._request_tools, True)
+    room = remaining_prompt_chars(prompt + extractor.profile_context(ctx), {"tools": tools})
+    profile.content = "P" * (room - 100 + 1)
+    fs.write_node(profile, ctx)
+    api.commit_session(messages, ctx, session_time=when)
+    assert any(team_uri in call.kwargs["prompt"] and team.content in call.kwargs["prompt"]
+               and any(t["name"] == "append_memory" for t in call.kwargs["tools"])
+               for call in model.call_args_list)
+
+
+@pytest.mark.parametrize("quote", ["Nora now works\nas a teacher", "Nora earned her Ph.D. in chemistry"])
+def test_fast_preserves_quotes_across_sentence_cuts(quote):
+    ctx = RequestContext("account", "reader", "agent", "session", "trace")
+    model = Mock(return_value=[_summary("Meeting recorded.")])
+    api = MemoryWriteAPI(MemoryFS(), SimpleNamespace(complete_with_tools=model), extraction_mode="fast")
+    message = {"role": "user", "id": "report", "content": "x" * 18000 + quote + "z" * 18000}
+    api.commit_session([message], ctx)
+    assert model.call_count > 1
+    assert any(quote in call.kwargs["prompt"].split("Current source:")[1] for call in model.call_args_list)
+
+
+def test_direct_fast_parts_append_to_the_latest_entity_version():
+    ctx = RequestContext("account", "reader", "agent", "session", "trace")
+    fs = MemoryFS()
+    uri = URIResolver(SchemaRegistry()).resolve("entity", {"routing_key": "team"}, ctx)
+    fs.write_node(ContextNode(uri, "MEMORY", "entity", 0, ctx.user_space_name(),
+                              "Team", "Team", "# Team\n\n## Facts\n- Team formed.",
+                              {"object_name": "Team", "routing_key": "team"}), ctx)
+    facts = ("Team hired a designer.", "Team shipped the release.")
+
+    def respond(prompt, **kwargs):
+        source = prompt.split("Current source:\n", 1)[1].split("Existing memory context:", 1)[0]
+        calls = [_summary("Meeting recorded.")]
+        for fact in facts:
+            if fact in source:
+                calls.append({"tool": "append_memory", "input": {
+                    "target_uri": uri, "expected_version": fs.read_node(uri, ctx).metadata["version"],
+                    "text": "- " + fact, "abstract": fact, "overview": "- " + fact,
+                    "evidence_quote": fact, "confidence": .98,
+                }})
+        return calls
+
+    def prefetch(*args):
+        node = fs.read_node(uri, ctx)
+        return PrefetchResult(read_nodes={uri: node}, read_versions={uri: node.metadata["version"]}, messages=[])
+
+    model = SimpleNamespace(complete_with_tools=Mock(side_effect=respond))
+    api = MemoryWriteAPI(fs, model, extraction_mode="fast")
+    api._fast_extractor._prefetch = prefetch
+    messages = [{"role": "user", "id": str(i), "content": fact + " Meeting recorded." * 1200}
+                for i, fact in enumerate(facts)]
+    result = api.commit_session(messages, ctx)
+    stored = fs.read_node(uri, ctx)
+    assert stored.metadata["version"] == 3
+    assert all(fact in stored.content for fact in facts)
+    assert sum(plan["target_uri"] == uri for plan in result["plans"]) == 2
+
+
+@pytest.mark.parametrize('rejection', [WriteRejectedBeforePersistenceError, WriteDeadlineExceededError])
+def test_direct_fast_commit_resumes_after_model_failure(monkeypatch, rejection):
+    from service.fast_resume import FastCommitInterrupted
+
+    ctx = RequestContext("account", "reader", "agent", "session", "trace")
+    messages = [{"role": "user", "id": "minutes", "content": "Meeting recorded. " * 4500}]
+    fs = MemoryFS()
+    model = SimpleNamespace(complete_with_tools=Mock(side_effect=[
+        [_summary("Meeting recorded.")], RuntimeError("model unavailable"),
+    ]))
+    api = MemoryWriteAPI(fs, model, extraction_mode="fast")
+    with pytest.raises(FastCommitInterrupted) as failure:
+        api.commit_session(messages, ctx)
+    progress = failure.value.progress
+    assert progress["completed_parts"] == progress["result"]["writes_completed"] == 1
+    assert progress["retryable"]
+
+    model.complete_with_tools.reset_mock(side_effect=True)
+    model.complete_with_tools.return_value = [_summary("Meeting recorded.")]
+    restarted = MemoryWriteAPI(fs, model, extraction_mode="fast")
+    with monkeypatch.context() as patch:
+        patch.setattr(restarted._session_writer, "write_candidate",
+                      Mock(side_effect=rejection("storage busy")))
+        with pytest.raises(FastCommitInterrupted) as rejected:
+            restarted.commit_session(messages, ctx, resume_id=progress["resume_id"])
+    assert rejected.value.progress["completed_parts"] == 1
+    assert rejected.value.progress["retryable"]
+    result = restarted.commit_session(messages, ctx, resume_id=progress["resume_id"])
+    assert result["writes_completed"] == progress["total_parts"]
+    assert model.complete_with_tools.call_count == progress["total_parts"] - 1
+    assert restarted.get_fast_commit_status(progress["resume_id"], ctx)["result"] == result
+
+
+@pytest.mark.parametrize("role", ["user", "tool", "toolResult", "tool_result"])
+def test_hard_cut_completes_entity_update_quote(role):
+    quote = "Nora now works as a teacher"
+    filler = "meeting recorded " * 1800
+    messages = [{"role": role, "content": filler + quote + filler, "id": "report"}]
+    extractor = FastExtractor(Mock())
+    stats = "Tool usage: lookup called once."
+    bounds = extractor.source_ranges(messages, None, "", stats)
+    visible = []
+    for part, _ in extractor.source_parts(messages, bounds):
+        current, prompt = extractor._source_prompt(part, None, "", stats)
+        if quote in current:
+            assert stats in prompt
+            visible.append(part[0])
+    fragment, = visible
+    node = SimpleNamespace(category="entity", metadata={"object_name": "Nora"})
+    reads = PrefetchResult(read_nodes={"nora": node})
+    extractor._verify_update({"target_uri": "nora", "evidence_quote": quote}, reads,
+                             [fragment["content"]], fragment["_fast_overlap"])
 
 
 def test_fast_extracts_card_and_summary_and_applies_read_bound_edit_in_one_call():

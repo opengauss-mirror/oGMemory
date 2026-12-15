@@ -9,6 +9,7 @@ import yaml
 
 from core.knowledge_base import KnowledgeBase, KnowledgeBaseGrant
 from core.resource_models import ResourceChunk
+from core.tenant_scope import DBTenantScope, tenant_scope
 from memorybot.models import Scope
 from memorybot.templates import TemplateRegistry
 from providers.resource_store.ragflow import RagFlowDocumentRef
@@ -75,10 +76,12 @@ def knowledge(identity_http, runtime, monkeypatch):
                             "external/ragflow", uuid4().hex, owner_user_generation=ctx.user_generation)
     shared = KnowledgeBase(ctx.account_id, uuid4(), "交接资料", "shared", None,
                            "external/ragflow", uuid4().hex)
-    store.catalog.add(private, {})
-    store.catalog.add(shared, {ctx.user_id: KnowledgeBaseGrant("read", ctx.user_generation)})
+    scope = DBTenantScope(ctx.account_id, scope_mode="system_worker")
+    with tenant_scope(scope):
+        store.catalog.add(private, {})
+        store.catalog.add(shared, {ctx.user_id: KnowledgeBaseGrant("read", ctx.user_generation)})
     yield http, service, headers, identity, source, ctx, private, shared, store
-    with store._transaction() as cursor:
+    with tenant_scope(scope), store._transaction() as cursor:
         cursor.execute("DELETE FROM document_resource_bindings WHERE account_id=%s", (ctx.account_id,))
         cursor.execute("DELETE FROM knowledge_bases WHERE account_id=%s", (ctx.account_id,))
 
@@ -194,8 +197,9 @@ def test_followup_relabels_history_citations_when_new_library_documents_rank_fir
     with source.runtime.open_documents(ctx, private.id, write=True) as documents:
         supplement = documents.ingest("latency.md", "text/markdown", "P99超过240毫秒持续4分钟时暂停扩量，由周然复核。".encode())
     with source.runtime._adapter() as adapter:
-        search_dataset = adapter.search_dataset
-        monkeypatch.setattr(adapter, "search_dataset", lambda *args, **kwargs: list(reversed(search_dataset(*args, **kwargs))))
+        search = adapter.search
+        monkeypatch.setattr(adapter, "search", lambda *args, **kwargs: sorted(
+            search(*args, **kwargs), key=lambda hit: hit.uri != supplement.uri))
     submitted = http.post(f"/api/v1/bot/sessions/{session_id}/tasks",
         headers={**headers, "Idempotency-Key": "followup-new-document"}, json={"text": "新加入的P99门禁是什么？"})
     assert submitted.status_code == 202, submitted.json

@@ -12,8 +12,28 @@ class DecisionConfig:
     provider: str = "jev"
     api_key: str = field(default="", repr=False)
     timeout_seconds: float = 30.0
+    max_request_bytes: int = 131072
+
+    @property
+    def endpoint(self):
+        base = self.base_url.rstrip("/")
+        if base.endswith("/v1/systemone"):
+            return base
+        return base + ("/systemone" if base.endswith("/v1") else "/v1/systemone")
+
+    def supports_retrieval_capacity(self) -> bool:
+        return self.model in {"jev-1.14.0", "typesafe-ai/jev-1.14.0"}
+
+    def validate_retrieval_capacity(self):
+        if not self.supports_retrieval_capacity():
+            raise ValueError(
+                "decision.model requires jev-1.14.0 or typesafe-ai/jev-1.14.0 "
+                "for retrieval capacity validation"
+            )
 
     def __post_init__(self):
+        if type(self.max_request_bytes) is not int or self.max_request_bytes <= 0:
+            raise ValueError("decision.max_request_bytes must be a positive integer")
         if self.provider != "jev":
             raise ValueError("decision.provider must be jev")
         if not isinstance(self.base_url, str):
