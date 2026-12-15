@@ -6,10 +6,11 @@ import logging
 from dataclasses import replace
 from datetime import UTC, datetime
 from functools import partial
+from typing import Callable
 
 from core.dreaming_access import ACCESS_KEY
 from core.errors import AccessDeniedError, NodeBrokenError, NodeNotFoundError, ValidationError
-from core.interfaces import ContextFS
+from core.interfaces import BatchNodeReader, BatchVisibilityReader, ContextFS
 from core.models import RequestContext, RetrievedBlock
 from core.uri_parser import strip_l2_suffix
 from retrieval.identity import canonical_uri
@@ -105,11 +106,19 @@ def project_active_memory(node, fs, ctx: RequestContext, *, unit_key: str | None
 def memory_result_metadata(node):
     metadata = dict(node.metadata or {})
     metadata.pop(ACCESS_KEY, None)
+    metadata.pop("_relations", None)
     review = metadata.get("dreaming_review")
     if review:
         metadata["dreaming_review"] = {key: value for key, value in review.items()
                                        if key not in {"facts", "units"}}
     return metadata
+
+
+def _defines_batch_at_least_as_specifically(cls, batch_name, scalar_name):
+    def owner_index(name):
+        return next(i for i, base in enumerate(cls.__mro__) if name in base.__dict__)
+
+    return owner_index(batch_name) <= owner_index(scalar_name)
 
 
 class ContextReader:
@@ -128,6 +137,34 @@ class ContextReader:
     @property
     def uses_dreaming(self) -> bool:
         return getattr(self._fs, "dreaming_enabled", False) is True
+
+    @property
+    def supports_batch_visibility(self) -> bool:
+        return (self._storage_backend == "sql" and not self.uses_dreaming
+                and _defines_batch_at_least_as_specifically(type(self), "visible_uris", "is_visible")
+                and isinstance(self._fs, BatchVisibilityReader))
+
+    @property
+    def supports_batch_read(self) -> bool:
+        return (self._storage_backend == "sql" and not self.uses_dreaming
+                and _defines_batch_at_least_as_specifically(type(self), "read_authorized_many", "read_authorized")
+                and isinstance(self._fs, BatchNodeReader))
+
+    def visible_uris(self, uris: list[str], ctx: RequestContext) -> set[str]:
+        """Return the original hit URIs, including every visible unit of a node."""
+        checked = {}
+        for uri in dict.fromkeys(uris):
+            key = canonical_uri(uri)
+            try:
+                self._check_acl(key, ctx)
+            except _READ_ERRORS:
+                continue
+            checked[uri] = key
+        if not checked:
+            return set()
+        assert isinstance(self._fs, BatchVisibilityReader)
+        active = self._fs.active_uris(list(dict.fromkeys(checked.values())), ctx)
+        return {uri for uri, key in checked.items() if key in active}
 
     def is_visible(self, uri: str, ctx: RequestContext) -> bool:
         """Validate an index hit against the current node status and access scope."""
@@ -170,33 +207,42 @@ class ContextReader:
 
         return self._project(uri, node, unit_key, ctx)
 
+    def _batch_nodes(self, requests, ctx, *, errors=None, propagate=()):
+        """Collect ordinary read errors per key. Graph reads skip denied keys and propagate store errors."""
+        checked = {}
+        for key in dict.fromkeys(requests):
+            uri, _ = key
+            try:
+                self._check_acl(uri, ctx)
+                checked[key] = strip_l2_suffix(uri)
+            except propagate:
+                raise
+            except Exception as exc:
+                if errors is not None:
+                    errors[key] = exc
+                elif not isinstance(exc, _READ_ERRORS):
+                    raise
+        if not checked:
+            return checked, {}
+        try:
+            return checked, self._fs.read_nodes(list(dict.fromkeys(checked.values())), ctx)
+        except propagate:
+            raise
+        except Exception as exc:
+            if errors is None:
+                raise
+            logger.warning("[ContextReader] read_nodes failed: %s", exc)
+            return checked, None
+
     def read_many(
         self, requests: list[tuple[str, str | None]], ctx: RequestContext,
         *, propagate: tuple[type[Exception], ...] = (),
     ) -> dict[tuple[str, str | None], RetrievedBlock | Exception]:
         """Keep failures per key unless the caller requests immediate propagation."""
-        results = {}
-        read_nodes = getattr(self._fs, "read_nodes", None)
-        if callable(read_nodes):
-            read_uris = {}
-            for uri, unit_key in requests:
-                key = (uri, unit_key)
-                try:
-                    self._check_acl(uri, ctx)
-                    read_uris[key] = uri.removesuffix("/content.md")
-                except propagate:
-                    raise
-                except Exception as exc:
-                    results[key] = exc
-            if not read_uris:
-                return results
-            try:
-                nodes = read_nodes(list(dict.fromkeys(read_uris.values())), ctx)
-            except propagate:
-                raise
-            except Exception as exc:
-                logger.warning("[ContextReader] read_nodes failed: %s", exc)
-            else:
+        results: dict[tuple[str, str | None], RetrievedBlock | Exception] = {}
+        if callable(getattr(self._fs, "read_nodes", None)):
+            read_uris, nodes = self._batch_nodes(requests, ctx, errors=results, propagate=propagate)
+            if nodes is not None:
                 for (uri, unit_key), read_uri in read_uris.items():
                     try:
                         node = nodes[read_uri]
@@ -216,7 +262,7 @@ class ContextReader:
                         results[uri, unit_key] = exc
                 return results
 
-        read = self.read
+        read: Callable[..., RetrievedBlock] = self.read
         if self.uses_dreaming:
             read = self.read_authorized
         elif propagate:
@@ -249,6 +295,20 @@ class ContextReader:
             owner_space=node.owner_space, abstract=node.abstract, overview=node.overview,
             content_excerpt=node.content, metadata=memory_result_metadata(node),
             has_overview=bool(node.overview), has_content=bool(node.content))
+
+    def read_authorized_many(self, uris: list[str], ctx: RequestContext) -> dict[str, RetrievedBlock]:
+        """Hydrate graph references in one snapshot with strict lifecycle checks."""
+        checked, nodes = self._batch_nodes([(uri, None) for uri in uris], ctx)
+        blocks = {}
+        for (uri, _), key in checked.items():
+            node = nodes.get(key)
+            if isinstance(node, Exception):
+                continue
+            try:
+                blocks[uri] = self._project(uri, node, None, ctx, strict=True)
+            except Exception as exc:
+                logger.debug("Graph hydration rejected a node (%s)", type(exc).__name__)
+        return blocks
 
     def read_authorized(self, uri: str, ctx: RequestContext, *, unit_key: str | None = None) -> RetrievedBlock:
         """Strict graph hydration: failed/unauthorized reads never yield evidence.

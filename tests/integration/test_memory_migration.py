@@ -2412,7 +2412,7 @@ def test_graph_reader_resolves_both_bound_events_after_agfs_merge(tmp_path):
         fs = AGFSContextFS(adapter.client, adapter.prefix, dreaming_enabled=True)
         relations = AGFSRelationStore(adapter.client, adapter.prefix, fs=fs)
         ctx = RequestContext("acme", "alice", "main", "", "test", Role.ROOT)
-        visible = relations.get_edges(topic["uri"], ctx)
+        visible = relations.get_one_hop(topic["uri"], ctx)
         assert len(visible) == 2
         assert {fs.read_node(e.to_uri, ctx).content for e in visible} == {event["content"], "Another meeting"}
 

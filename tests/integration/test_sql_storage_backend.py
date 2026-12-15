@@ -292,9 +292,18 @@ def test_sql_memory_uri_write_read_delete(
 
 
 def test_sql_relation_store_roundtrip(sql_dsn, sql_ctx, cleanup_sql_account):
+    fs = SQLContextFS(connection_string=sql_dsn, dialect=_TEST_SQL_DIALECT)
     store = SQLRelationStore(connection_string=sql_dsn, dialect=_TEST_SQL_DIALECT)
     source_uri = f"ctx://{sql_ctx.account_id}/users/{sql_ctx.user_id}/memories/profile"
     target_uri = f"ctx://{sql_ctx.account_id}/users/{sql_ctx.user_id}/memories/entities/coffee"
+    fs.write_node(
+        ContextNode(
+            uri=target_uri, context_type="MEMORY", category="entity", level=0,
+            owner_space=f"user:{sql_ctx.user_id}", abstract="Coffee", overview="",
+            content="Coffee preference", metadata={},
+        ),
+        sql_ctx,
+    )
 
     store.upsert_edges(
         [
