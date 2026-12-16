@@ -268,6 +268,26 @@ class TestArchiveBuilderBuild:
         created_at = datetime.fromisoformat(node.metadata["created_at"])
         assert before <= created_at <= after
 
+    def test_merge_preserves_creation_times(self, builder, preference_candidate, ctx):
+        plan = WritePlan("merge", "ctx://test-account/users/user-001/memories/preferences/coding_style", {
+            "created_at": "2025-01-01T00:00:00Z",
+            "_storage_created_at": "2025-02-01T00:00:00Z",
+        })
+
+        node = builder.build(preference_candidate, plan, ctx)
+
+        assert node.metadata["created_at"] == "2025-01-01T00:00:00Z"
+        assert node.metadata["_storage_created_at"] == "2025-02-01T00:00:00Z"
+
+    def test_profile_merge_preserves_creation_times(self, builder, profile_candidate, ctx):
+        times = {"created_at": "2025-01-01T00:00:00Z", "_storage_created_at": "2025-02-01T00:00:00Z"}
+        plan = WritePlan("merge", "ctx://test-account/users/user-001/memories/profile", {
+            "existing_metadata": times, "updated_at": "2025-03-01T00:00:00Z",
+        })
+        node = builder.build(profile_candidate, plan, ctx)
+        assert times.items() <= node.metadata.items()
+        assert node.metadata["updated_at"] == "2025-03-01T00:00:00Z"
+
     def test_build_merge_action_uses_merged_fields(self, builder, profile_candidate, ctx):
         """build() should use merged_fields for merge action with skill_merge."""
         plan = WritePlan(

@@ -2278,7 +2278,7 @@ class AGFSContextFS:
             node,
             expected_version,
             created_at=existing_meta.get("created_at"),
-            storage_created_at=node_created_at(existing_meta) if self.dreaming_enabled else "",
+            existing_meta=existing_meta,
         )
         encoded = json.dumps(meta, ensure_ascii=False, indent=2).encode("utf-8")
         meta_path = node_path + self.FILE_META
@@ -2469,14 +2469,8 @@ class AGFSContextFS:
 
             expected_created_at = (node_created_at(node.metadata) if update_metadata is not None
                                    else node.metadata.get("_expected_created_at"))
-            metadata = None
-            if update_metadata is not None or expected_created_at or self.dreaming_enabled:
-                try:
-                    metadata = json.loads(self._read_file(final_node_path + self.FILE_META))
-                except NodeNotFoundError:
-                    metadata = {}
-            actual_version = (metadata.get("version", 0) if metadata is not None
-                              else self._read_node_version(final_node_path))
+            metadata = self._read_existing_meta(final_node_path)
+            actual_version = metadata.get("version", 0)
             if (actual_version != expected_version
                     or (expected_created_at and node_created_at(metadata) != expected_created_at)):
                 rejection = ConcurrentModificationError(node.uri, expected_version, actual_version)
@@ -2491,13 +2485,14 @@ class AGFSContextFS:
                     if metadata and ACCESS_KEY in metadata:
                         preserved[ACCESS_KEY] = metadata[ACCESS_KEY]
                     node = replace(node, metadata=preserved)
-                if metadata is not None and metadata.get("status") != NodeStatus.ACTIVE.value:
+                if (expected_created_at or self.dreaming_enabled) and metadata.get("status") != NodeStatus.ACTIVE.value:
                     raise ConcurrentModificationError(node.uri, expected_version, actual_version)
                 self._write_node_files(
                     final_node_path,
                     node,
                     expected_version,
                     meta_path=temporary_meta_path,
+                    existing_meta=metadata,
                 )
             else:
                 if metadata.get("status") != NodeStatus.ACTIVE.value:
@@ -2598,12 +2593,14 @@ class AGFSContextFS:
             return None
         return renewed_at if renewed_at.tzinfo is not None else None
 
-    def _read_node_version(self, node_path: str) -> int:
+    def _read_existing_meta(self, node_path: str) -> dict:
         try:
-            metadata = json.loads(self._read_file(node_path + self.FILE_META))
+            return json.loads(self._read_file(node_path + self.FILE_META))
         except NodeNotFoundError:
-            return 0
-        return metadata.get("version", 0)
+            return {}
+
+    def _read_node_version(self, node_path: str) -> int:
+        return self._read_existing_meta(node_path).get("version", 0)
 
     def _recover_update_lock(
         self,
@@ -2712,6 +2709,7 @@ class AGFSContextFS:
         expected_version: int | None,
         *,
         meta_path: str | None = None,
+        existing_meta: dict | None = None,
         mutation_lease: _ResourceMutationLease | None = None,
     ) -> None:
         """Write a complete node into an already-created directory."""
@@ -2744,12 +2742,12 @@ class AGFSContextFS:
         )
         layout = self._session_state_layout(node, relations_json)
         reuse_static = False
-        stored_meta = {}
+        stored_meta = existing_meta
         is_session_state = _SESSION_STATE_PATTERN.fullmatch(node.uri)
-        if is_session_state or (self.dreaming_enabled and expected_version != 0):
+        if existing_meta is None and (is_session_state or (self.dreaming_enabled and expected_version != 0)):
             try:
-                stored_meta = json.loads(self._read_file(node_path + self.FILE_META))
-            except (NodeNotFoundError, json.JSONDecodeError):
+                stored_meta = self._read_existing_meta(node_path)
+            except json.JSONDecodeError:
                 stored_meta = {}
         if is_session_state:
             reuse_static = (layout is not None and mutation_lease is not None
@@ -2774,10 +2772,9 @@ class AGFSContextFS:
 
         # Step ④: Write status=ACTIVE metadata. Versioned updates pass a
         # temporary path and publish it with one atomic file rename.
-        storage_created_at = (
-            node_created_at(stored_meta) if self.dreaming_enabled and isinstance(stored_meta, dict) else ""
+        meta = self._build_node_metadata(
+            node, expected_version, existing_meta=stored_meta if isinstance(stored_meta, dict) else None,
         )
-        meta = self._build_node_metadata(node, expected_version, storage_created_at=storage_created_at)
         if layout is not None:
             meta["session_state_layout"] = layout
         meta_json = json.dumps(meta, ensure_ascii=False, indent=2)
@@ -2806,7 +2803,7 @@ class AGFSContextFS:
         *,
         created_at: object = None,
         version: object = None,
-        storage_created_at: str = "",
+        existing_meta: dict | None = None,
     ) -> dict:
         """Build the committed metadata document for a node write."""
 
@@ -2833,7 +2830,10 @@ class AGFSContextFS:
             "version": new_version,
         }
         if self.dreaming_enabled:
-            meta["_storage_created_at"] = storage_created_at or now
+            meta["_storage_created_at"] = node_created_at(existing_meta or {}) or now
+        elif existing_meta and existing_meta.get("status") == NodeStatus.ACTIVE.value:
+            if existing_meta.get("_storage_created_at"):
+                meta["_storage_created_at"] = existing_meta["_storage_created_at"]
 
         # Add any additional metadata (excluding internal _relations)
         extra_meta = {

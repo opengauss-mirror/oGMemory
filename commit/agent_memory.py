@@ -4,6 +4,7 @@ import re
 from copy import deepcopy
 from hashlib import sha256
 
+from commit.merge_policies import apply_creation_fields, existing_creation_fields
 from core.interfaces import ContextFS, MergePolicy
 from core.models import CandidateMemory, RequestContext, WritePlan
 
@@ -294,6 +295,7 @@ class AgentMemoryPolicy(MergePolicy):
         unit_reviews = reviewed_agent_units(merged, candidate.routing_key, candidate.value_review, old_reviews)
         return WritePlan(action='merge' if existing or archived_version is not None else 'create', target_uri=target,
             merged_fields={'agent_memory_fields': full, 'agent_memory_context': state,
+                           **existing_creation_fields(metadata),
                            'agent_memory_unit_reviews': unit_reviews,
                            'expected_version': version,
                            'provenance_ids': _unique([*previous, *candidate.provenance_ids])},
@@ -321,6 +323,7 @@ class AgentMemoryArchiveBuilder:
         if units and self._before_summary is not None:
             self._before_summary()
         abstract, overview = summarize_agent_memory(candidate.category, fields, self.llm) if units else ("", "")
+        now = datetime.now(UTC).isoformat()
         metadata = {
             "routing_key": candidate.routing_key, "agent_id": ctx.agent_id,
             "agent_memory_version": 1, "agent_memory_content_version": 3,
@@ -331,8 +334,9 @@ class AgentMemoryArchiveBuilder:
             "provenance_ids": plan.merged_fields["provenance_ids"],
             "derived_from": sorted({g["uri"] for g in grounding}),
             "_expected_version": plan.merged_fields["expected_version"],
-            "updated_at": datetime.now(UTC).isoformat(),
+            "updated_at": now,
         }
+        apply_creation_fields(metadata, plan.merged_fields, default_created_at=now)
         return ContextNode(
             plan.target_uri, "MEMORY", candidate.category, 4, ctx.agent_space_name(),
             abstract, overview, render_agent_memory(candidate.category, fields, grounding=grounding), metadata,
