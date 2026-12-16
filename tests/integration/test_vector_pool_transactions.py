@@ -63,7 +63,7 @@ def test_vector_read_returns_idle_connection_and_releases_table_lock(vector_pool
 def test_vector_query_recovers_on_same_pool_after_statement_error(vector_pool):
     pool, index, _, _, _ = vector_pool
     with pytest.raises(psycopg2.Error):
-        index.search_by_vector([1, 0], {"account_id": "acct"}, 2)
+        index.search_by_vector([1, 0], {"account_id": "acct", "owner_space": "user:alice"}, 2)
     assert pool._pool[0].info.transaction_status == TRANSACTION_STATUS_IDLE
     assert index.count({"account_id": "acct"}) == 1
 
@@ -75,6 +75,7 @@ def test_session_owned_vector_read_preserves_pending_write_until_commit(vector_p
     guard = SQLSessionGuard(raw, pool.connection_string, ctx, "test", dialect=pool.dialect)
     token = _ACTIVE.set(guard)
     try:
+        index.bind_context(raw, ctx)
         with raw.cursor() as cursor:
             cursor.execute("UPDATE vectors SET text = 'pending evidence' WHERE id = 'item'")
         assert index.count({"account_id": "acct"}) == 1
@@ -163,7 +164,7 @@ def test_cold_service_connectivity_recovery(vector_pool, method):
 def test_legacy_vector_backfill_completes_with_canonical_schema(vector_pool, schema_kind):
     from fs.sql_adapter import SQLContextFS
 
-    pool, index, _, _, uri = vector_pool
+    pool, index, control, namespace, uri = vector_pool
     SQLContextFS(pool=pool)
     node_id = str(uuid4())
     conn = pool.get_connection()
@@ -184,13 +185,24 @@ def test_legacy_vector_backfill_completes_with_canonical_schema(vector_pool, sch
                 cur.execute("INSERT INTO ogmem_vector_migrations (table_name, migration) "
                             "VALUES ('vectors', 'legacy_columns_v1')")
             else:
-                cur.execute("UPDATE vectors SET account_id=NULL, owner_space=NULL, node_uri=NULL")
+                cur.execute("CREATE TABLE legacy_vectors AS "
+                            "SELECT id, uri, level, text, embedding, filters, metadata FROM vectors")
         conn.commit()
     finally:
         pool.return_connection(conn)
-    assert index.migrate_legacy_rows() is True
+    table_name = "vectors" if schema_kind == "legacy_node_id_after_v1" else "legacy_vectors"
+    if schema_kind != "legacy_node_id_after_v1":
+        index = OpenGaussVectorIndex(pool=pool, dimension=3, table_name=table_name)
+    tbl = sql.Identifier(namespace, table_name)
+    with control.cursor() as cur:
+        cur.execute(sql.SQL("ALTER TABLE {} DISABLE ROW LEVEL SECURITY").format(tbl))
+    try:
+        assert index.migrate_legacy_rows() is True
+    finally:
+        with control.cursor() as cur:
+            cur.execute(sql.SQL("ALTER TABLE {} ENABLE ROW LEVEL SECURITY").format(tbl))
     assert index.count({"account_id": "acct", "owner_space": "user:alice"}) == 1
-    hit, = index.search_by_vector([1, 0, 0], {"account_id": "acct"}, 1)
+    hit, = index.search_by_vector([1, 0, 0], {"account_id": "acct", "owner_space": "user:alice"}, 1)
     assert hit.uri == uri
     if schema_kind != "current":
         assert hit.metadata["node_id"] == node_id

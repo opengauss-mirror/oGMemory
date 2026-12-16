@@ -1914,6 +1914,7 @@ def test_graph_rebuild_only_retains_unconfirmed_commits(tmp_path, monkeypatch, f
     migration = InstanceMigration(service, timeout=2)
     task = "graph-failure"
     try:
+        assert migration.preview(package)["counts"]["new"] == sum(map(len, rows.values()))
         with monkeypatch.context() as fault:
             if failure == "embedding":
                 def fail_projection(*args):

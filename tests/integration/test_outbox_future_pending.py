@@ -3,12 +3,14 @@
 import os
 import threading
 import time
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from uuid import uuid4
 
 from psycopg2.extensions import TRANSACTION_STATUS_IDLE
 
 from core.models import OutboxEvent, RelationEdge
+from core.tenant_selection import TenantSelection
 from providers.unified_config import OgMemConfig
 from server.memory_service import MemoryService
 from tests.integration.test_semantic_context_graph import _graph_sql
@@ -41,7 +43,8 @@ def test_future_pending_delay_follows_selected_accounts_and_returns_idle_connect
     _graph_sql(fs, ctx, "UPDATE outbox_events SET status='DONE' WHERE account_id=%s", (ctx.account_id,))
     assert outbox.future_pending_delay([ctx.account_id]) is None
     assert outbox.future_pending_delay([]) is None
-    _graph_sql(fs, ctx, "UPDATE outbox_events SET status='DONE' WHERE account_id=%s", (other_account,))
+    _graph_sql(fs, replace(ctx, account_id=other_account),
+               "UPDATE outbox_events SET status='DONE' WHERE account_id=%s", (other_account,))
 
 
 def test_one_second_graph_defer_finishes_in_native_legacy_loop(graph_db, monkeypatch, record_property):
@@ -56,6 +59,7 @@ def test_one_second_graph_defer_finishes_in_native_legacy_loop(graph_db, monkeyp
     assert relations.get_traversal_neighbors(source.uri, ctx, embedding_profile=profile)
 
     outbox.supports_batch_claim = False
+    outbox._tenant_selection = TenantSelection("allow", (ctx.account_id,))
     service = MemoryService(config=OgMemConfig(
         provider="mock", vector_db_type="memory", storage_backend="sql",
         sql_dialect=outbox.sql_dialect.name, sql_connection_string=os.environ["GRAPH_TEST_DSN"],
