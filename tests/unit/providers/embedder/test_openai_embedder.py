@@ -607,3 +607,89 @@ class TestEmbedDeadlineBudget:
         assert _time.monotonic() - started < 1.0
         # Only the first attempt ran; the retry never started (no budget).
         assert deadline_client.embeddings.create.call_count == 1
+
+
+@pytest.mark.parametrize(
+    "network,ledger,multimodal,limited",
+    [
+        (False, True, False, False),
+        (True, False, False, False),
+        (True, True, False, False),
+        (False, True, True, False),
+        (True, True, True, False),
+        (False, True, False, True),
+    ],
+)
+def test_embedding_usage_timeout_contract(
+    fake_client, monkeypatch, caplog, network, ledger, multimodal, limited
+):
+    from providers.token_tracker import UsagePersistenceError, usage_scope
+
+    secret = "SYNTHETIC_PROVIDER_PRIVATE_PAYLOAD"
+    provider_error, cause = ValueError(secret), TimeoutError("ledger slot")
+    send = fake_client.embeddings.create
+    send.side_effect = provider_error if network else None
+    send.return_value = _embedding_response([[0.1]])
+    if multimodal:
+        send = Mock(side_effect=provider_error if network else None)
+        send.return_value.json.return_value = {"data": {"embedding": [0.1]}}
+        client = Mock(post=send)
+        client.__enter__ = Mock(return_value=client)
+        client.__exit__ = Mock(return_value=False)
+        monkeypatch.setattr(openai_embedder_module.httpx, "Client", Mock(return_value=client))
+    fake_client.with_options.return_value = fake_client
+    embedder = openai_embedder_module.OpenAIEmbedder(
+        api_key="test", dimension=1, multimodal=multimodal, batch_size=1
+    )
+    store = Mock(record=Mock(side_effect=cause if ledger else None))
+    embedder.token_tracker.set_usage_store(store)
+    expected = TimeoutError if limited else UsagePersistenceError if ledger else ValueError
+    with (
+        usage_scope("a", "user:u"),
+        caplog.at_level(logging.ERROR),
+        pytest.raises(expected) as caught,
+    ):
+        embedder.embed_texts(["first", "later"], **({"timeout_seconds": 10} if limited else {}))
+    if ledger and not limited:
+        assert type(caught.value) is UsagePersistenceError and caught.value.__cause__ is cause
+    else:
+        assert caught.value is (cause if limited else provider_error)
+    assert send.call_count == store.record.call_count == 1
+    event = store.record.call_args.args[0]
+    assert event["allocations"][("a", "user:u")].get("failed_calls", 0) == int(network)
+    assert secret not in caplog.text
+    if ledger and not limited:
+        records = [
+            r
+            for r in caplog.records
+            if r.name == "providers.token_tracker" and r.levelno == logging.ERROR
+        ]
+        assert records
+        assert event["id"] in records[-1].getMessage()
+        assert type(cause).__name__ in records[-1].getMessage()
+        assert records[-1].exc_info is None
+    assert ("deadline" in store.record.call_args.kwargs) == limited
+
+
+@pytest.mark.parametrize("texts", [["a"], ["a", "b"], ["a", "b", "new"]])
+def test_cached_embedding_usage_timeout_stops_misses(fake_client, texts):
+    from providers.token_tracker import UsagePersistenceError, usage_scope
+
+    fake_client.embeddings.create.side_effect = lambda **kw: _embedding_response(
+        [[0.1] for _ in kw["input"]]
+    )
+    embedder = openai_embedder_module.CachedOpenAIEmbedder(api_key="test", dimension=1)
+    with usage_scope("a", "user:u"):
+        assert embedder.embed_texts(["a", "b"]) == [[0.1], [0.1]]
+        fake_client.embeddings.create.reset_mock()
+        cause = TimeoutError("ledger slot")
+        store = Mock(record=Mock(side_effect=cause), record_many=Mock(side_effect=cause))
+        embedder.token_tracker.set_usage_store(store)
+        with pytest.raises(UsagePersistenceError) as caught:
+            embedder.embed_texts(texts)
+    assert caught.value.__cause__ is cause
+    assert store.record.call_count == int(len(texts) == 1)
+    assert store.record_many.call_count == int(len(texts) > 1)
+    if len(texts) > 1:
+        assert len(store.record_many.call_args.args[0]) == 2
+    fake_client.embeddings.create.assert_not_called()

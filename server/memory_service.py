@@ -6101,6 +6101,8 @@ class MemoryService:
             working_set_msg = self._format_working_set(
                 working_set, working_budget, query=query, delivery_stats=delivery_stats,
             )
+        except (OperationDeadlineExceededError, UsagePersistenceError):
+            raise
         except Exception as exc:
             logger.warning("assemble working_set_msg build failed: %s", exc)
         if message_context and len(working_set_msg) + len(message_context) + 2 <= available_tokens * 4:

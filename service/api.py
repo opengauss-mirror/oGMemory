@@ -29,6 +29,7 @@ from core.interfaces import LLM, CandidateExtractor, ContextFS
 from core.logging_config import get_logger
 from core.model_stage import stage_digest
 from core.models import CandidateMemory, RequestContext, WritePlan
+from providers.token_tracker import UsagePersistenceError
 from core.operation_deadline import check_deadline, remaining_seconds
 from service.fast_resume import FastCommitInterrupted, FastCommitReceipt, FastPartRejected, accumulate_commit_writes
 from extraction.prefetch import ProfileBudgetError
@@ -1486,6 +1487,8 @@ class ReadAPI:
             return items
         try:
             return supplement.deliver(items,query,stats,ctx,budget,formatter)
+        except (OperationDeadlineExceededError, UsagePersistenceError):
+            raise
         except Exception as exc:
             logger.warning("Graph delivery failed; preserving baseline: %s",exc)
             stats["graph_supplement_delivery"] = dict(error=type(exc).__name__,added_uris=[],

@@ -6,6 +6,8 @@ import math
 import re
 from dataclasses import dataclass, replace
 
+from core.errors import OperationDeadlineExceededError
+from providers.token_tracker import UsagePersistenceError
 from retrieval.identity import canonical_uri, memory_identity, memory_unit_key
 
 
@@ -305,6 +307,8 @@ def select_evidence(items, query, max_chars, *, embedder_factory=None, limits=LI
                 semantic_scores[index, block.start] = (similarity + 1.0) * 0.45 + overlap * 0.1
             scores = semantic_scores
             stats["ranking"] = "semantic"
+        except (OperationDeadlineExceededError, UsagePersistenceError):
+            raise
         except Exception as exc:
             stats.update(ranking="lexical", embedding_error=type(exc).__name__)
     else:

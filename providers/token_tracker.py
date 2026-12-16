@@ -23,12 +23,30 @@ from __future__ import annotations
 
 import contextvars
 import logging
+import sys
 import threading
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, timedelta
 from typing import Any
 from uuid import uuid4
+
+from core.errors import OperationDeadlineExceededError
+
+
+def _suppress_provider_context(error, outer):
+    seen = set()
+    while error is not None and error is not outer and id(error) not in seen:
+        seen.add(id(error))
+        if error.__cause__ is not None:
+            error = error.__cause__
+        elif error.__suppress_context__:
+            break
+        elif error.__context__ is outer:
+            error.__suppress_context__ = True
+            break
+        else:
+            error = error.__context__
 
 
 @dataclass
@@ -1012,15 +1030,27 @@ class TokenTracker(UsageTracker):
             return
         record = self._usage_store.record if len(events) == 1 else self._usage_store.record_many
         payload = events[0] if len(events) == 1 else events
+        outer = sys.exception()
+        failed = any(
+            a.get("failed_calls", 0) > 0 for e in events for a in e["allocations"].values()
+        )
         try:
             if deadline is None:
                 record(payload)
             else:
                 record(payload, deadline=deadline)
-        except TimeoutError:
-            raise
         except Exception as exc:
-            logging.getLogger(__name__).exception('Model usage persistence failed: event_id=%s', events[0]['id'])
+            if outer is not None and failed:
+                _suppress_provider_context(exc, outer)
+            if isinstance(exc, (OperationDeadlineExceededError, UsagePersistenceError)):
+                raise
+            if deadline is not None and isinstance(exc, TimeoutError):
+                raise
+            logging.getLogger(__name__).error(
+                "Model usage persistence failed: event_id=%s error_type=%s",
+                events[0]["id"],
+                type(exc).__name__,
+            )
             raise UsagePersistenceError('Model usage persistence failed') from exc
 
     def record_failure(self, kind, *, deadline=None):
