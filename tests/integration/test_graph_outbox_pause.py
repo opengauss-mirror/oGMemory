@@ -15,7 +15,7 @@ def test_disabled_graph_preserves_jobs_and_unblocks_indexing_then_resumes(graph_
     source, target, _ = nodes
     store.upsert_edges([RelationEdge(source.uri, target.uri, "related", 1., "evidence")], ctx)
     source_record_id = IndexRecord.generate_id(source.uri + "/content.md", 2)
-    index.delete([source_record_id])
+    index.delete([source_record_id], account_id=ctx.account_id)
     # A graph wakeup precedes the normal update for exactly the same URI.
     ordinary = outbox.register_write(source, ctx)
     _graph_sql(fs, ctx,
@@ -27,9 +27,9 @@ def test_disabled_graph_preserves_jobs_and_unblocks_indexing_then_resumes(graph_
     assert len(before) == 1
     disabled = OutboxWorker(index, enabled._embedder, fs=fs, directory_summary_enabled=False)
     for _ in range(disabled._config.max_retry + 2):
-        disabled.run_once(outbox, [], worker_id="graph-off")
+        disabled.run_once(outbox, [ctx.account_id], worker_id="graph-off")
     assert outbox.get_event(ctx.account_id, ordinary.event_id).status == "DONE"
-    assert index.get_record(source_record_id) is not None
+    assert index.get_record(source_record_id, account_id=ctx.account_id) is not None
     assert _graph_sql(fs, ctx,
         "SELECT event_id,status,retry_count,payload FROM outbox_events "
         "WHERE account_id=%s AND event_type='PROJECT_GRAPH'", (ctx.account_id,)) == before
@@ -57,16 +57,16 @@ def test_disabled_graph_preserves_jobs_and_unblocks_indexing_then_resumes(graph_
     changed.metadata["_expected_version"] = changed.metadata["version"]
     fs.write_node(changed, ctx)
     target_write = outbox.register_write(changed, ctx)
-    disabled.run_once(outbox, [], worker_id="graph-off")
+    disabled.run_once(outbox, [ctx.account_id], worker_id="graph-off")
     assert outbox.get_event(ctx.account_id, target_write.event_id).status == "DONE"
-    assert index.get_record(IndexRecord.generate_id(target.uri + "/content.md", 2)).text == changed.content
+    assert index.get_record(IndexRecord.generate_id(target.uri + "/content.md", 2), account_id=ctx.account_id).text == changed.content
     # Simulate expiry of a prior enabled worker's processing lease; the off
     # worker never changes that claim or spends its remaining retry budget.
     _graph_sql(fs, ctx,
         "UPDATE outbox_events SET locked_at=NOW()-INTERVAL '6 minutes' "
         "WHERE account_id=%s AND event_type='PROJECT_GRAPH'", (ctx.account_id,))
     for _ in range(4):
-        enabled.run_once(outbox, [], worker_id="graph-on-again")
+        enabled.run_once(outbox, [ctx.account_id], worker_id="graph-on-again")
     assert _graph_sql(fs, ctx,
         "SELECT count(*) FROM outbox_events WHERE account_id=%s AND event_type='PROJECT_GRAPH' "
         "AND status <> 'DONE'",

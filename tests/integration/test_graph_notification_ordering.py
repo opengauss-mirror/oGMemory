@@ -54,6 +54,7 @@ def test_node_versions_complete_during_graph_wait_then_graph_resumes(sql_runtime
 
     conn = store._get_connection()
     try:
+        store.bind_tenant(conn, ctx.account_id)
         with conn.cursor() as cur:
             cur.execute("UPDATE outbox_events SET next_retry_at=NOW() "
                         "WHERE account_id=%s AND event_id=%s",

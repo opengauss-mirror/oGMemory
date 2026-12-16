@@ -60,6 +60,7 @@ def _assert_provider_parity(index, account_id: str, expected_chunk_key: str) -> 
         context_type="RESOURCE",
         categories=[],
         account_id=account_id,
+        owner_space=f"resource:{account_id}",
         resource_type="code",
         top_k=4,
     )
@@ -68,6 +69,7 @@ def _assert_provider_parity(index, account_id: str, expected_chunk_key: str) -> 
             [1.0, 0.0, 0.0],
             {
                 "account_id": account_id,
+                "owner_space": query.owner_space,
                 "context_type": "RESOURCE",
                 "resource_type": "code",
             },
@@ -131,5 +133,5 @@ def test_opengauss_code_prefilter_parity():
         index.upsert(records)
         _assert_provider_parity(index, account_id, chunk_key)
     finally:
-        index.delete([record.id for record in records])
+        index.delete([record.id for record in records], account_id=account_id)
         index.close()
