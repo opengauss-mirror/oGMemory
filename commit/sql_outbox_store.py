@@ -177,7 +177,13 @@ class SQLOutboxStore(PoolAdapterMixin):
         sql, params = predicate("candidate.account_id", list(selection.accounts))
         return f"AND {sql}", params
 
-    def _no_unfinished_predecessor(self, paused_projections: list[str] | None = None) -> tuple[str, tuple]:
+    def _no_unfinished_predecessor(
+        self, paused_projections: list[str] | None = None, *, ready_only: bool = True,
+    ) -> tuple[str, tuple]:
+        # Inspection includes consecutive due revisions up to the first claim or delayed retry.
+        held = "" if ready_only else (
+            f"AND (earlier.status = 'PROCESSING' OR earlier.next_retry_at > {self.sql_dialect.now_sql()})"
+        )
         if paused_projections is None:
             excl_clause, excl_params = "", ()
         else:
@@ -190,6 +196,7 @@ class SQLOutboxStore(PoolAdapterMixin):
                   AND earlier.uri = candidate.uri
                   AND earlier.seq < candidate.seq
                   AND earlier.status IN ('PENDING', 'PROCESSING')
+                  {held}
                   {excl_clause}
                   AND (earlier.event_type NOT IN ('PROJECT_GRAPH', 'DREAM_MEMORY')
                        OR candidate.event_type = earlier.event_type)
@@ -515,8 +522,10 @@ class SQLOutboxStore(PoolAdapterMixin):
     ) -> list[tuple[str, OutboxEvent]]:
         if not self.worker_accepts_account(account_id):
             return []
-        return self.list_pending(account_id, max_seq=max_seq, exclude_event_types=exclude_event_types,
-                                 exclude_event_ids=exclude_event_ids, limit=self._per_tenant_cap)
+        return self.list_pending(
+            account_id, ready_only=True, max_seq=max_seq, exclude_event_types=exclude_event_types,
+            exclude_event_ids=exclude_event_ids, limit=self._per_tenant_cap,
+        )
 
     def worker_accepts_account(self, account_id: str) -> bool:
         return self._tenant_selection.includes(account_id)
@@ -545,14 +554,14 @@ class SQLOutboxStore(PoolAdapterMixin):
     def list_pending(
         self, account_id: str, *, max_seq: int | None = None,
         exclude_event_types: list[str] | None = None, exclude_event_ids: list[str] | None = None,
-        limit: int | None = None,
+        limit: int | None = None, ready_only: bool = False,
     ) -> list[tuple[str, OutboxEvent]]:
-        """Discover due events and claims whose five-minute lease elapsed."""
+        """List due events and expired claims. Workers select ready lane heads before limiting."""
         d = self.sql_dialect
         now_sql = d.now_sql()
         excluded = exclude_event_types or []
         paused = [t for t in _INDEPENDENT_MAINTENANCE_LANES if t in excluded] if excluded else None
-        pred_sql, pred_params = self._no_unfinished_predecessor(paused)
+        pred_sql, pred_params = self._no_unfinished_predecessor(paused, ready_only=ready_only)
         seq_sql = " AND candidate.seq <= %s" if max_seq is not None else ""
         params: tuple = (account_id, max_seq) if max_seq is not None else (account_id,)
         excl_sql, excl_params = self._not_in("candidate.event_type", excluded) if excluded else ("1=1", ())
@@ -597,12 +606,17 @@ class SQLOutboxStore(PoolAdapterMixin):
         """Find the next retry. None scans all accounts and includes overdue retries."""
         if account_ids == []:
             return None
-        if self.sql_dialect.capabilities.supports_rls and not self.supports_batch_claim and account_ids and len(account_ids) > 1:
-            delays = (self.future_pending_delay([account], exclude_event_types=exclude_event_types)
-                      for account in dict.fromkeys(account_ids))
-            return min((delay for delay in delays if delay is not None), default=None)
-        d = self.sql_dialect
         excluded = exclude_event_types or []
+        with self._borrowed_connection() as conn:
+            if (self.sql_dialect.capabilities.supports_rls and not self.supports_batch_claim
+                    and account_ids and len(account_ids) > 1):
+                delays = (self._pending_delay(conn, [account], excluded) for account in dict.fromkeys(account_ids))
+                return min((delay for delay in delays if delay is not None), default=None)
+            return self._pending_delay(conn, account_ids, excluded)
+
+    def _pending_delay(self, conn, account_ids, excluded):
+        """Bind each tenant in its own transaction on the borrowed connection."""
+        d = self.sql_dialect
         excl_sql, excl_params = self._not_in("candidate.event_type", excluded)
         params: tuple = excl_params
         if account_ids is None:
@@ -616,8 +630,7 @@ class SQLOutboxStore(PoolAdapterMixin):
             params += acct_params
         tenant_filter, tenant_params = self._worker_account_filter()
         params += tenant_params
-        conn = self._get_connection()
-        try:
+        with sql_transaction_outcome(conn):
             self._bind_queue(conn, account_ids[0] if account_ids and len(account_ids) == 1 else None)
             with conn.cursor() as cur:
                 cur.execute(
@@ -634,13 +647,7 @@ class SQLOutboxStore(PoolAdapterMixin):
                     params,
                 )
                 row = cur.fetchone()
-            conn.commit()
-            return float(row[0]) if row and row[0] is not None else None
-        except Exception:
-            conn.rollback()
-            raise
-        finally:
-            self._return_connection(conn)
+        return float(row[0]) if row and row[0] is not None else None
 
     def list_pending_events(self, references) -> list[tuple[str, OutboxEvent]]:
         """Load requested events and their unfinished per-URI predecessors."""
