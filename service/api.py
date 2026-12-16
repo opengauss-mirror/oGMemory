@@ -1480,12 +1480,12 @@ class ReadAPI:
             raise CoreValidationError("query", "query must not be empty")
         return self._pipeline.seed_retriever.embed_query(text)
 
-    def append_graph_supplement(self, items, query, stats, ctx, budget, formatter):
+    def append_graph_supplement(self, items, query, stats, ctx, budget, formatter, *, observe=False):
         supplement = getattr(self._pipeline,"_graph_supplement",None)
         if not (self._cfg.enable_graph_expansion and self._cfg.graph_supplement_enabled and supplement):
             return items
         try:
-            return supplement.deliver(items,query,stats,ctx,budget,formatter)
+            return supplement.deliver(items, query, stats, ctx, budget, formatter, observe=observe)
         except Exception as exc:
             logger.warning("Graph delivery failed; preserving baseline: %s",exc)
             stats["graph_supplement_delivery"] = dict(error=type(exc).__name__,added_uris=[],

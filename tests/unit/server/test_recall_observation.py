@@ -5,7 +5,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from benchmarks.trace_feedback.latency import workload
+from benchmarks.trace_feedback.scenario import recall_scenario
 from core.models import RetrievedBlock
 from server.mcp_tools import query_memory, read_memory
 
@@ -24,7 +24,8 @@ class Manifests:
 
 @pytest.fixture
 def recall():
-    return workload("ac", Manifests())
+    return recall_scenario("ac", Manifests(), revision=7, query="export report", content="Private instructions",
+                           scores={"first": .93, "second": .92, "third": .91, "last": .1})
 
 
 def test_compose_preserves_score_gap_and_binds_final_read_without_storing_text(recall):
@@ -96,6 +97,22 @@ def test_compose_rechecks_returned_text_and_hides_denied_candidates(recall):
     item, = manifest["items"]
     assert item["rendered"] and not item["returned"] and item["exposure"] == "unknown"
     assert not result["items"]
+
+
+def test_graph_supplement_has_returned_feedback_item(recall):
+    from service.api import ReadAPI
+    from tests.unit.retrieval.test_graph_third_review import CTX, components, pipeline
+
+    service, params, store, _, _ = recall
+    _, reader, graph, lane, embedder, (a, b, c) = components()
+    pipe = pipeline(reader, graph, lane, embedder, a)
+    service._cfg.graph_backend = "sql"
+    service.get_read_api = lambda: ReadAPI(pipe, read_service=reader, config=pipe.cfg)
+    result = service.compose(dict(params, _ctx=CTX, query="fact"))
+    items = store.records[result["retrieval_id"]]["items"]
+    assert f"{c}\nOriginal canonical body" in result["retrievedEvidence"]
+    assert [i["uri"] for i in items] == [a, b, c]
+    assert items[-1]["returned"] and items[-1]["item_id"] == result["items"][-1]["item_id"]
 
 
 def test_injection_failure_discards_all_mapped_items(recall, monkeypatch):
@@ -170,7 +187,8 @@ def test_mcp_contract_has_opt_in_arguments_and_preserves_old_payloads(recall):
     tools = {tool.name: tool.input_schema for tool in anyio.run(server.list_tools)}
     for name in ("ogm_query_memory", "ogm_read_memory"):
         schema = tools[name]
-        fields = {"run_id", "attempt_id", "tool_names", "include_feedback_ids"}
+        fields = {"run_id", "attempt_id", "include_feedback_ids"}
+        assert "tool_names" not in schema["properties"]
         if name == "ogm_read_memory":
             fields.update({"source_retrieval_id", "source_item_id"})
         assert fields <= schema["properties"].keys()

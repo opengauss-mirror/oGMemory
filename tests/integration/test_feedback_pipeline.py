@@ -15,6 +15,9 @@ from tests.feedback_samples import AT, CALL, CHAIN, RECEIPT, RESULT, RUN
 from tests.integration.test_sql_feedback_store import prepare
 
 
+pytestmark = pytest.mark.integration
+
+
 @pytest.fixture
 def runtime():
     dsn = os.getenv("OGMEM_TEST_SQL_DSN")
@@ -104,12 +107,30 @@ def test_sealed_tool_failure_replay_is_idempotent(runtime):
     store.revoke_source(ctx, result["uri"])
     assert not store.outcomes(ctx, result["uri"])
 
-def test_compose_to_frozen_unit_and_retraction(runtime):
-    from benchmarks.trace_feedback.latency import workload
+
+def test_compose_saves_only_after_checkpoint_under_session_lock(runtime, monkeypatch):
+    from fs.sql_adapter.session_mutation import active_session_guard
 
     service, ctx = runtime
     store = service._get_feedback_store()
-    host, params, _, node, _ = workload(ctx.account_id, store)
+    params = {"_ctx": ctx, "sessionId": ctx.session_id, "include_feedback_ids": True}
+    calls = []
+    monkeypatch.setattr(service.get_session_manager(), "save_session_state", lambda *_: checkpoint)
+    monkeypatch.setattr(store, "save_manifest", lambda *a, **kw: calls.append(active_session_guard()))
+    checkpoint = False
+    assert service.compose(params)["status"] == "needs_confirmation" and not calls
+    checkpoint = True
+    assert service.compose(params)["retrieval_id"] and len(calls) == 1 and calls[0] is not None
+
+
+def test_compose_to_frozen_unit_and_retraction(runtime):
+    from benchmarks.trace_feedback.scenario import recall_scenario
+
+    service, ctx = runtime
+    store = service._get_feedback_store()
+    host, params, _, node, _ = recall_scenario(
+        ctx.account_id, store, scores={"first": .9}, revision=7, query="export", content="Export instructions",
+    )
     ctx = params["_ctx"]
     with service.feedback_run(ctx, RUN, lambda: 2):
         try:

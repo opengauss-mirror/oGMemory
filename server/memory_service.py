@@ -104,7 +104,7 @@ from server.auth import (
 from server.control_plane_store import ControlPlaneStore
 from server.internal_tool_usage import InternalToolUsageStore, InternalToolUsageTracker
 from server.mcp_security import CODE_EVIDENCE_UNTRUSTED_NOTICE
-from server.recall_observation import RecallObservation, finalize_compose
+from server.recall_observation import RecallObservation
 from server.tenant_admin import TenantAdminService
 from service.code_file_edit import CodeFileEditService
 from service.code_resource_lifecycle import CodeResourceLifecycleService
@@ -253,6 +253,10 @@ def _guard_session_mutation(function):
                             and result.get("ok", True)
                             and not self.get_session_manager().save_session_state(ctx.session_id, ctx)):
                         raise RecoveryNeedsConfirmationError("session source checkpoint was not acknowledged")
+                if function.__name__ == "compose":
+                    observation = result.pop("_recall_observation", None)
+                    if observation is not None:
+                        observation.save(result)
                 acknowledged = result
             if guard is not None and guard.post_commit_drain:
                 drain = self.drain_outbox_sync(account_id=ctx.account_id)
@@ -5774,7 +5778,6 @@ class MemoryService:
                 retry_pending=not all_succeeded,
             )
 
-    @finalize_compose
     @_attribute_request_usage
     @_guard_session_mutation
     def compose(self, params: dict) -> dict:
@@ -5798,7 +5801,11 @@ class MemoryService:
         if result.get("ok") is not False:
             _service_billing_record(self, meter_key=MeterKey.OP_MEMORY_SEARCH, stage="compose", ctx=ctx, input_units=1)
             if observation:
-                result["_recall_observation"] = observation
+                if self._use_sql:
+                    # The session guard confirms the checkpoint before issuing references.
+                    result["_recall_observation"] = observation
+                else:
+                    observation.save(result)
         return result
 
     def _compose_impl(self, params: dict, *, quota: QuotaDecision | None = None, observation=None) -> dict:
@@ -6144,7 +6151,8 @@ class MemoryService:
         if self._graph_enabled():
             working_set = self.get_read_api().append_graph_supplement(
                 working_set,query,search_stats,ctx,budget_allocation,
-                lambda items, allocation: self._format_working_set(items, allocation, query=query))
+                lambda items, allocation: self._format_working_set(items, allocation, query=query),
+                **({"observe": True} if observation else {}))
         if observation and "graph_supplement_delivery" in search_stats:
             graph = search_stats["graph_supplement_delivery"]
             if "unavailable_or_unauthorized" in graph.get("rejected_additions", ()):

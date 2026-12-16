@@ -1148,7 +1148,6 @@ def query_memory(
     resolved_identity: Any | None = None,
     run_id: str | None = None,
     attempt_id: str | None = None,
-    tool_names: list[str] | None = None,
     include_feedback_ids: bool = False,
     request_context: Any | None = None,
 ) -> dict[str, Any]:
@@ -1164,7 +1163,7 @@ def query_memory(
     unknown = sorted(t for t in requested_types if t not in MEMORY_TYPES)
     if unknown:
         raise ValueError(f"Unknown memory types: {', '.join(unknown)}")
-    feedback_params = dict(run_id=run_id, attempt_id=attempt_id, tool_names=tool_names,
+    feedback_params = dict(run_id=run_id, attempt_id=attempt_id,
                            include_feedback_ids=include_feedback_ids)
     _validate_request_size(
         service,
@@ -1497,7 +1496,6 @@ def read_memory(
     resolved_identity: Any | None = None,
     run_id: str | None = None,
     attempt_id: str | None = None,
-    tool_names: list[str] | None = None,
     include_feedback_ids: bool = False,
     source_retrieval_id: str | None = None,
     source_item_id: str | None = None,
@@ -1569,7 +1567,7 @@ def read_memory(
             raise_not_found_or_not_visible(exc)
             raise
 
-    feedback_params = dict(run_id=run_id, attempt_id=attempt_id, tool_names=tool_names,
+    feedback_params = dict(run_id=run_id, attempt_id=attempt_id,
                            include_feedback_ids=include_feedback_ids,
                            source_retrieval_id=source_retrieval_id, source_item_id=source_item_id)
     _validate_request_size(

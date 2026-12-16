@@ -7,13 +7,13 @@ import json
 import logging
 from collections import Counter
 from datetime import UTC, datetime
-from functools import wraps
 from threading import Lock
 from uuid import uuid4
 
 from core.dreaming_evidence import node_created_at
 from core.errors import AccessDeniedError
 from core.feedback import digest, feedback_scope
+from retrieval.evidence_selector import RenderedFragment
 from retrieval.identity import canonical_uri, memory_identity, memory_unit_key
 from server.feedback import current_host
 
@@ -80,18 +80,6 @@ def _delivery(source, ctx, rank, body, ranges, kind, **flags):
     return item
 
 
-def finalize_compose(compose):
-    """The session guard may replace a mapped response with a checkpoint error."""
-    @wraps(compose)
-    def wrapped(service, params=None):
-        result = compose(service, params)
-        observation = result.pop("_recall_observation", None)
-        if observation and result.get("ok") is not False:
-            observation.save(result)
-        return result
-    return wrapped
-
-
 class RecallObservation:
     """Hold pre-cutoff branches and transient rendered text until the final response."""
 
@@ -105,7 +93,7 @@ class RecallObservation:
         self.service, self.ctx, self.channel = service, ctx, channel
         self.query, self.params = query, params
         self.branches = []
-        self.fragments = []
+        self.fragments: list[RenderedFragment] = []
         self.prefetched = {}
         self.failures = []
         self.sources = []
@@ -213,18 +201,18 @@ class RecallObservation:
         manifest["budget_chars"] = budget
         evidence = response.get("retrievedEvidence", "")
         cursor = 0
-        for item, body, rendered, ranges, allowance in self.fragments:
-            source = item["_feedback_source"]
-            kind = ("overview" if item.get("_evidence_diagnostic", {}).get("source_field") == "overview"
+        for fragment in self.fragments:
+            source, body, ranges = fragment.source, fragment.body, fragment.ranges
+            kind = ("overview" if fragment.overview
                     else "full_content" if body and body == source.content_excerpt and ranges == [[0, len(body)]]
                     else "passages" if ranges else "overview" if body else "title")
-            offset = working_text.find(rendered, cursor)
+            offset = working_text.find(fragment.rendered, cursor)
             included = offset >= 0
             if included:
-                cursor = offset + len(rendered)
+                cursor = offset + len(fragment.rendered)
             row = _delivery(source, self.ctx, len(manifest["items"]) + 1, body, ranges, kind,
                             rendered=included, returned=included and evidence == working_text)
-            row["budget_chars"] = allowance
+            row["budget_chars"] = fragment.budget_chars
             key = memory_identity(source.uri, source.metadata)
             if key in self.prefetched:
                 row["source_retrieval_id"] = self.prefetched[key]

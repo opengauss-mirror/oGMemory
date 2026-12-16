@@ -240,7 +240,7 @@ class GraphSupplement:
         audit["expanded_nodes"] = sorted(expanded)
         return audit
 
-    def deliver(self, items, query, stats, ctx, budget, formatter):
+    def deliver(self, items, query, stats, ctx, budget, formatter, *, observe=False):
         audit = (stats.get("graph_expansion") or {}).get("two_hop_supplement")
         if audit is None:
             return items
@@ -310,6 +310,8 @@ class GraphSupplement:
                 continue
             if baseline and not text.startswith(baseline):
                 raise AssertionError("Graph supplement changed the native evidence prefix")
+            if observe:
+                item["_feedback_source"] = block
             delivered.append(item)
             seen.add(uri)
             marker["added_uris"].append(uri)

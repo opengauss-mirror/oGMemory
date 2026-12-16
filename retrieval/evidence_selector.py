@@ -6,7 +6,18 @@ import math
 import re
 from dataclasses import dataclass, replace
 
+from core.models import RetrievedBlock
 from retrieval.identity import canonical_uri, memory_identity, memory_unit_key
+
+
+@dataclass(frozen=True, kw_only=True)
+class RenderedFragment:
+    source: RetrievedBlock
+    body: str
+    rendered: str
+    ranges: list[list[int]]
+    budget_chars: int
+    overview: bool
 
 
 @dataclass(frozen=True)
@@ -363,7 +374,11 @@ def select_evidence(items, query, max_chars, *, embedder_factory=None, limits=LI
         if content:
             entry["reason"] = "full_content" if ranges == [[0, len(content)]] else "selected_passages" if ranges else "output_budget"
         if fragments is not None and "_feedback_source" in item:
-            fragments.append((item, body, rendered, sorted(ranges), allowance))
+            fragments.append(RenderedFragment(
+                source=item["_feedback_source"], body=body, rendered=rendered,
+                ranges=entry["selected_ranges"], budget_chars=allowance,
+                overview=item.get("category") == "skill" and bool(item.get("overview")),
+            ))
         entries.append(rendered)
         if body or not (content or item.get("overview")):
             stats["delivered_uris"].append(canonical_uri(item.get("uri", "")))

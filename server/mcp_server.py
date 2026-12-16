@@ -490,7 +490,6 @@ def create_mcp_server(
         ] = None,
         run_id: Annotated[str | None, Field(max_length=128, description="Host task ID shared across related calls.")] = None,
         attempt_id: Annotated[str | None, Field(max_length=128)] = None,
-        tool_names: Annotated[list[str] | None, Field(max_length=128)] = None,
         include_feedback_ids: StrictBool = False,
         ctx: Context | None = None,
     ) -> dict[str, Any]:
@@ -516,7 +515,6 @@ def create_mcp_server(
             agent_id=agent_id,
             **({"run_id": run_id} if run_id else {}),
             **({"attempt_id": attempt_id} if attempt_id else {}),
-            **({"tool_names": tool_names} if tool_names else {}),
             **({"include_feedback_ids": include_feedback_ids} if include_feedback_ids else {}),
             **_auth_kwargs_from_context(ctx),
         )
@@ -783,7 +781,6 @@ def create_mcp_server(
         ] = None,
         run_id: Annotated[str | None, Field(max_length=128, description="Host task ID shared across related calls.")] = None,
         attempt_id: Annotated[str | None, Field(max_length=128)] = None,
-        tool_names: Annotated[list[str] | None, Field(max_length=128)] = None,
         include_feedback_ids: StrictBool = False,
         source_retrieval_id: Annotated[str | None, Field(max_length=128)] = None,
         source_item_id: Annotated[str | None, Field(max_length=128)] = None,
@@ -818,7 +815,6 @@ def create_mcp_server(
             agent_id=agent_id,
             **({"run_id": run_id} if run_id else {}),
             **({"attempt_id": attempt_id} if attempt_id else {}),
-            **({"tool_names": tool_names} if tool_names else {}),
             **({"include_feedback_ids": include_feedback_ids} if include_feedback_ids else {}),
             **({"source_retrieval_id": source_retrieval_id} if source_retrieval_id else {}),
             **({"source_item_id": source_item_id} if source_item_id else {}),
