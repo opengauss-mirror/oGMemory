@@ -30,7 +30,7 @@ from billing.models import MeterKey, QuotaDecision, QuotaExceededError
 from core.dreaming_evidence import matches_node_version
 from core.errors import NodeNotFoundError, WriteRejectedBeforePersistenceError
 from core.interfaces import LLM, ContextFS, Embedder, VectorIndex
-from core.models import IndexRecord, OutboxEvent, RequestContext
+from core.models import ContextNode, IndexRecord, OutboxEvent, RequestContext
 from core.projection_ownership import projection_owner
 from fs.sql_adapter.tenant_fence import AccountFenceBusyError, InactiveAccountError
 from index.index_record_builder import _extract_account_id
@@ -471,6 +471,31 @@ class OutboxWorker:
                     and "/memories/" in event.uri
                     and event.event_type in {"UPSERT_CONTEXT", "ARCHIVE_CONTEXT", "DELETE_CONTEXT"})
 
+    def _sync_creation_time(self, event, records, node=None):
+        if event.event_type != "UPSERT_CONTEXT":
+            return records
+        if node is None and not any(
+            r.filters.get("context_type") == "SKILL" or r.metadata.get("context_type") == "SKILL"
+            or r.metadata.get("node_type") == "directory"
+            for r in records
+        ):
+            return records
+        if node is None and self._fs is not None:
+            try:
+                node = self._fs.read_node(event.uri, self._build_request_context(event))
+            except NodeNotFoundError:
+                return records
+        if isinstance(node, ContextNode) and (
+            node.context_type == "SKILL" or node.metadata.get("node_type") == "directory"
+        ):
+            from index.index_record_builder import creation_metadata
+
+            if creation := creation_metadata(node):
+                for record in records:
+                    record.metadata.update(creation)
+                event.payload["records"] = [asdict(r) for r in records]
+        return records
+
     def _current_projection_records(self, event: OutboxEvent, records: list[IndexRecord]) -> list[IndexRecord]:
         lexical_only = self._projection is not None and not self._projection.has_embeddings
         visibility_event = event.payload.get("dreaming_visibility") is True
@@ -478,7 +503,7 @@ class OutboxWorker:
                 self._fs is not None and _MEMORY_OWNER_PATTERN.match(event.uri)
                 and "/memories/" in event.uri
                 and event.event_type in {"UPSERT_CONTEXT", "ARCHIVE_CONTEXT"})):
-            return records
+            return self._sync_creation_time(event, records)
         if self._fs is None:
             raise RuntimeError("memory projection requires canonical node storage")
         from index.index_record_builder import build_agfs_lexical_records, build_index_records
@@ -502,7 +527,7 @@ class OutboxWorker:
             current = build_agfs_lexical_records(node)
         elif (node.context_type != "MEMORY" or node.metadata.get("node_type") == "directory"
                 and not node.metadata.get("evidence_source_refs")):
-            return records
+            return self._sync_creation_time(event, records, node)
         else:
             current = build_index_records(node)
         event.payload["records"] = [asdict(record) for record in current]

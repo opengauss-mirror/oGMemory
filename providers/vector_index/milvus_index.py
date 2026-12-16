@@ -18,6 +18,7 @@ from typing import Any
 from core.errors import before_persistent_write
 from core.interfaces import VECTOR_MIGRATION_READ_METHODS, VECTOR_MIGRATION_RUNTIME_WRITES, VectorIndex
 from core.memory_names import memory_directory
+from core.lexical import missing_vector_digest, vector_hit_metadata
 from core.models import SHARED_VECTOR_FILTER_FIELDS, IndexRecord, SeedHit
 from core.projection_ownership import check_projection_owner
 from core.tenant_scope import current_tenant_scope
@@ -553,6 +554,19 @@ class MilvusVectorIndex(VectorIndex):
             excluded.update(m["id"] for key, m in zip(keys, matches) if heads.get(key) != m["id"])
             omit = "id not in " + json.dumps(sorted(excluded))
             expression = f"({scope}) and ({omit})" if scope else omit
+        legacy = {}
+        for match in current:
+            row = match["entity"]
+            if missing_vector_digest(row.get("metadata", {}), int(row["level"])):
+                legacy[match["id"]] = row
+        missing_ids = list(legacy)
+        for i in range(0, len(missing_ids), 32):
+            batch = missing_ids[i : i + 32]
+            ids_expr = f"id in {json.dumps(batch)}"
+            expr = f"({scope}) and {ids_expr}" if scope else ids_expr
+            for entity in self._key_rows(expr, _TEXT_FIELDS):
+                row = legacy[entity["id"]]
+                row["metadata"] = vector_hit_metadata(row.get("metadata", {}), int(row["level"]), self._text(entity))
         hits = []
         for match in current:
             row = match["entity"]

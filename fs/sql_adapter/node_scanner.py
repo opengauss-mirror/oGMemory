@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 from collections.abc import Callable, Iterable, Iterator, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -12,6 +11,7 @@ from core.enums import EventType
 from core.models import ContextNode
 from fs.sql_adapter.dialect import SQLDialect, resolve_sql_dialect
 from fs.sql_adapter.pool import PoolAdapterMixin
+from fs.sql_adapter.sql_context_fs import committed_node_metadata
 from fs.sql_adapter.tenant_fence import account_fence_scope
 
 
@@ -127,7 +127,7 @@ class SQLCanonicalNodeScanner:
                     cur.execute(
                         f"""
                         SELECT uri, context_type, category, level, owner_space,
-                               abstract, overview, content, metadata
+                               abstract, overview, content, metadata, created_at, version
                         FROM context_nodes
                         WHERE account_id=%s AND status='ACTIVE'
                           AND {scope_sql} AND uri>%s
@@ -149,9 +149,6 @@ class SQLCanonicalNodeScanner:
                 return
             nodes = []
             for row in rows:
-                metadata = row[8]
-                if isinstance(metadata, str):
-                    metadata = json.loads(metadata)
                 nodes.append(ContextNode(
                     uri=str(row[0]),
                     context_type=str(row[1]),
@@ -161,7 +158,7 @@ class SQLCanonicalNodeScanner:
                     abstract=str(row[5] or ""),
                     overview=str(row[6] or ""),
                     content=str(row[7] or ""),
-                    metadata=dict(metadata or {}),
+                    metadata=committed_node_metadata(row[8], row[9], row[10]),
                 ))
             yield from self._hydrate_nodes(nodes) if self._hydrate_nodes is not None else nodes
             last_uri = str(rows[-1][0])

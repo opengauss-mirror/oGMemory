@@ -11,6 +11,31 @@ from service.migration.storage import SQLStorage
 from tests.unit.service.migration.test_engine import Files, archive, node, service
 
 
+def test_projection_creation_time_follows_target_storage():
+    from service.migration.rebuild import records_for_node
+
+    source = node()
+    source["metadata"]["_storage_created_at"] = stored = source["updated_at"]
+    for sql_storage, expected in [(False, stored), (True, source["created_at"])]:
+        records = records_for_node(source, sql_storage=sql_storage)
+        assert {r.metadata["node_created_at"] for r in records} == {expected}
+
+
+def test_shared_agfs_projections_use_sql_creation_time():
+    from service.migration.rebuild import Rebuilder, lexical_records
+
+    target = service(Files())
+    target.cfg.shared_spaces_enabled = True
+    target.cfg.agfs_retrieval_enabled = True
+    source = node()
+    source["metadata"]["_storage_created_at"] = source["updated_at"]
+    inv = MagicMock()
+    inv.records.return_value = [source]
+    assert target._sql_storage
+    for records in (lexical_records(target.cfg, inv), Rebuilder._records(target, inv)):
+        assert {r.metadata["node_created_at"] for r in records} == {source["created_at"]}
+
+
 def sql_target():
     target = service(Files())
     target.cfg.storage_backend = 'sql'
@@ -169,6 +194,7 @@ def test_agfs_sql_vector_checks_only_projected_strings(tmp_path, payload, monkey
         _records = Rebuilder._records
 
         def __init__(self, cfg):
+            self.cfg = cfg
             super().__init__(cfg)
             self.vector = OpenGaussVectorIndex.__new__(OpenGaussVectorIndex)
             self.vector.migration_record_count = lambda: 0

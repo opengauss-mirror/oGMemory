@@ -7,7 +7,7 @@ import re
 import time
 from typing import Any
 
-from core.lexical import LexicalHit, LexicalRecord
+from core.lexical import LexicalHit, LexicalRecord, lexical_document_metadata
 from core.memory_names import AGFS_SEARCH_DIRECTORY_PATTERN
 from core.operation_deadline import check_deadline, remaining_seconds
 from providers.tenant_index import bind_index_scope, index_scope
@@ -109,10 +109,9 @@ class DatabaseNativeLexicalIndex(SQLNativeProjectionStore):
     ) -> PreparedSQLLexicalRecord:
         if not record.account_id or not record.owner_space:
             raise ValueError("lexical records require account_id and owner_space")
-        metadata = dict(record.metadata or {})
-        metadata.update({"uri": record.uri, "level": record.level})
         source = record.text or ""
         content = source[: self._max_document_chars]
+        metadata = lexical_document_metadata(record, content)
         if len(source) > len(content):
             with self._limit_metrics_lock:
                 self._document_truncations += 1

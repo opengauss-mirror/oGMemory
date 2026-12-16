@@ -1,8 +1,7 @@
-"""IndexRecordBuilder: Expand ContextNode into L0 and optional L2 records.
+"""IndexRecordBuilder: Expand ContextNode into layered index records.
 
 Indexable ContextNodes produce an L0 abstract record and, when content is
-present, an L2 content record. This builder does not emit L1 records;
-DirectoryEventHandler emits L0/L1 records for directory summaries.
+present, an L2 content record. Directories and typed Agent nodes also emit L1 for a populated overview.
 CRITICAL: All IndexRecords MUST contain account_id + owner_space in filters.
 This is the LAST layer of tenant isolation at the vector level.
 
@@ -13,6 +12,7 @@ import re
 from dataclasses import replace
 from typing import Final
 
+from core.lexical import agfs_l0_text, lexical_text_digest, normalize_creation_time, scoring_digest_field, vector_hit_metadata
 from core.models import ContextNode, IndexRecord
 from core.resource_identity import code_index_metadata
 
@@ -76,15 +76,20 @@ def _is_evidence_derived(node: ContextNode) -> bool:
     return bool(node.metadata.get("evidence_source_refs") or node.metadata.get("evidence_directory_invalidated"))
 
 
+def creation_metadata(node: ContextNode) -> dict[str, str | int]:
+    created = node.metadata.get("_storage_created_at") or node.metadata.get("created_at")
+    return {"node_created_at": normalize_creation_time(created)} if created else {}
+
+
 def build_index_records(node: ContextNode) -> list[IndexRecord]:
-    """Expand ContextNode into an L0 record and optional L2 record.
+    """Expand ContextNode into L0 and optional L1/L2 records.
 
     For nodes with indexing enabled:
     - Level 0: abstract (L0) - always emitted for first-pass recall
+    - Level 1: overview (L1) - emitted for directories and typed Agent nodes when present
     - Level 2: content (L2) - emitted when content is present for deep reading
 
-    Typed Agent nodes emit L0, L1 and complete L2 units. DirectoryEventHandler
-    owns L1 overview records for directory summaries. Nodes with
+    Typed Agent nodes emit L0, L1 and complete L2 units. Nodes with
     ``metadata["indexing_disabled"] is True`` produce no records.
 
     CRITICAL: All records include account_id + owner_space in filters
@@ -112,7 +117,7 @@ def build_index_records(node: ContextNode) -> list[IndexRecord]:
     if isinstance(resource_type, str):
         base_filters["resource_type"] = resource_type
 
-    # Build metadata shared by emitted L0/L2 records
+    # Build metadata shared by emitted records
     base_metadata: dict[str, str | int | float | bool] = {
         "abstract": node.abstract,
         "category": node.category,
@@ -132,6 +137,7 @@ def build_index_records(node: ContextNode) -> list[IndexRecord]:
         # Graph node freshness applies only to memory/skill records.
         expected = node.metadata.get("_expected_version", node.metadata.get("expected_version"))
         base_metadata["canonical_revision"] = int(expected) + 1 if expected is not None else node.metadata.get("version", 1)
+        base_metadata.update(creation_metadata(node))
 
     if node.metadata.get("agent_memory_version") == 1:
         from extraction.agent_memory import memory_units, node_memory_fields, render_agent_memory
@@ -144,28 +150,30 @@ def build_index_records(node: ContextNode) -> list[IndexRecord]:
         )
         records = [
             IndexRecord(IndexRecord.generate_id(node.uri, level), node.uri, level, text,
-                        dict(base_filters), {**base_metadata, "level": label})
+                        dict(base_filters), {**base_metadata, "level": label, scoring_digest_field(level): lexical_text_digest(text)})
             for level, label, text in ((0, "abstract", node.abstract), (1, "overview", node.overview))
             if units and text
         ]
-        records.extend(
-            IndexRecord(
-                IndexRecord.generate_id(node.uri + "#agent-unit=" + item["key"], 2),
-                node.uri + "/content.md", 2,
-                render_agent_memory(
-                    node.category,
-                    {**fields, "units": [item]} if node.category == "tool" else item,
-                    grounding=item.get("grounding"),
-                ),
-                dict(base_filters),
-                {**base_metadata, "level": "content", "parent_uri": node.uri,
-                 "abstract": item["title"], "has_overview": False,
-                 "unit_key": item["key"], "agent_memory_unit_key": item["key"],
-                 "grounding": item.get("grounding", []),
-                 "unit_revision": node.metadata["agent_memory"]["units"][item["key"]]["revision"]},
+        for item in units:
+            unit_text = render_agent_memory(
+                node.category,
+                {**fields, "units": [item]} if node.category == "tool" else item,
+                grounding=item.get("grounding"),
             )
-            for item in units
-        )
+            records.append(
+                IndexRecord(
+                    IndexRecord.generate_id(node.uri + "#agent-unit=" + item["key"], 2),
+                    node.uri + "/content.md", 2,
+                    unit_text,
+                    dict(base_filters),
+                    {**base_metadata, "level": "content", "parent_uri": node.uri,
+                     "abstract": item["title"], "has_overview": False,
+                     "unit_key": item["key"], "agent_memory_unit_key": item["key"],
+                     "grounding": item.get("grounding", []),
+                     scoring_digest_field(2): lexical_text_digest(unit_text),
+                     "unit_revision": node.metadata["agent_memory"]["units"][item["key"]]["revision"]},
+                )
+            )
         _validate_filters(records)
         return records
 
@@ -184,7 +192,12 @@ def build_index_records(node: ContextNode) -> list[IndexRecord]:
         level=0,
         text=node.abstract,
         filters=dict(base_filters),
-        metadata={"level": "abstract", "record_kind": "node_abstract", **base_metadata},
+        metadata={
+            **base_metadata,
+            "level": "abstract",
+            "record_kind": "node_abstract",
+            scoring_digest_field(0): lexical_text_digest(node.abstract or ""),
+        },
     ))
 
     # Level 2: Content (L2) - full content for deep reading
@@ -195,6 +208,7 @@ def build_index_records(node: ContextNode) -> list[IndexRecord]:
         l2_metadata = {
             **base_metadata,
             "parent_uri": node.uri,
+            scoring_digest_field(2): lexical_text_digest(node.content),
         }
         records.append(IndexRecord(
             id=IndexRecord.generate_id(l2_uri, 2),
@@ -220,14 +234,23 @@ def build_index_records(node: ContextNode) -> list[IndexRecord]:
 def build_agfs_lexical_records(node: ContextNode) -> list[IndexRecord]:
     """Project a leaf overview alongside its abstract for AGFS lexical recall."""
     records = build_index_records(node)
-    if (records and node.overview and node.metadata.get("node_type") != "directory"
+    if node.context_type == "RESOURCE":
+        metadata = creation_metadata(node)
+        if node.metadata.get("version") is not None and not code_index_metadata(node.metadata):
+            metadata["canonical_revision"] = node.metadata["version"]
+        for record in records:
+            record.metadata.update(metadata)
+    if (records and node.metadata.get("node_type") != "directory"
             and node.metadata.get("agent_memory_version") != 1):
-        records[0] = replace(records[0], text=f"{node.abstract}\n{node.overview}")
+        if node.overview:
+            records[0] = replace(records[0], text=agfs_l0_text(node.abstract, node.overview))
+        records[0].metadata[scoring_digest_field(1)] = lexical_text_digest(node.overview or "")
     return records
 
 
 def build_directory_index_records(node: ContextNode, account_id: str) -> list[IndexRecord]:
     records = []
+    creation = creation_metadata(node)
     evidence_derived = _is_evidence_derived(node)
     for level, text in ((0, node.abstract), (1, node.overview)):
         if level == 1 and not text:
@@ -236,6 +259,7 @@ def build_directory_index_records(node: ContextNode, account_id: str) -> list[In
             node.uri, level, text, account_id, node.owner_space, node.category, node.context_type,
         )
         record.metadata.update(
+            creation,
             node_type="directory", parent_uri=node.parent_uri,
             child_count=node.metadata.get("child_count", 0),
         )
@@ -314,11 +338,11 @@ def build_single_record(
             "category": category,
             "context_type": context_type,
         },
-        metadata={
+        metadata=vector_hit_metadata({
             "level": str(level),
             "category": category,
             "context_type": context_type,
-        },
+        }, level, text or ""),
     )
 
 
