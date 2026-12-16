@@ -19,7 +19,7 @@ from core.models import ContextNode, RequestContext
 from fs.sql_adapter import SharedConnectionPool, SQLContextFS
 from scene.adapters import CanonicalSceneAdapter
 from scene.config import SceneConfigCache
-from scene.jobs import SceneJobStatus, current_scene_job, job_to_dict
+from scene.jobs import InMemorySceneJobStore, SceneJobStatus, current_scene_job, job_to_dict
 from scene.models import SceneCluster, SceneMember, SceneRecord
 from scene.sql_store import SQLSceneConfigProvider, SQLSceneJobStore, SQLSceneRepository
 from tests.unit.scene.test_adapters import Embedder, IndexedVectors
@@ -126,6 +126,31 @@ def test_parallel_scene_publication_has_one_revision_winner(scene_sql):
         outcomes = list(workers.map(lambda _: repository.compare_and_swap(initial, target), range(2)))
     assert sorted(outcomes) == [False, True]
     assert repository.load_snapshot(ctx.account_id, "user:alice").revision == 1
+
+
+def test_summary_keeps_one_snapshot_while_a_job_finishes(scene_sql, monkeypatch):
+    _, _, _, jobs, _, ctx = scene_sql
+    owner = "user:alice"
+    jobs.enqueue(ctx.account_id, owner, ["release"], force=True)
+    running = jobs.claim("publisher")
+    summarize = InMemorySceneJobStore.summary
+
+    def finish_during_read(queue, account_id, owner_space):
+        with ThreadPoolExecutor(max_workers=1) as worker:
+            worker.submit(jobs.mark_succeeded, running).result(timeout=2)
+        return summarize(queue, account_id, owner_space)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(InMemorySceneJobStore, "summary", finish_during_read)
+        during = jobs.summary(ctx.account_id, owner)
+    assert during["active_job"] == job_to_dict(running)
+    assert during["recent_jobs"] == [during["active_job"]]
+
+    after = jobs.summary(ctx.account_id, owner)
+    assert after["active_job"] is None
+    assert after["last_job"]["job_id"] == running.job_id
+    assert after["last_job"]["status"] == "SUCCEEDED"
+    assert after["recent_jobs"] == [after["last_job"]]
 
 
 def test_durable_queue_drains_every_window_and_deduplicates_notices(scene_sql):
