@@ -729,3 +729,211 @@ def test_unit_delivery_preserves_unread_whole_topic(compose_case, mode, model, e
     followup = case.svc.compose(case.params)
     assert "Unread whole topic" in followup["retrievedEvidence"]
     assert topic.get_pending_injection() is None
+
+
+@pytest.mark.parametrize("network,ledger", [(False, True), (True, False), (True, True)])
+def test_rerank_usage_timeout_contract(network, ledger):
+    from providers.token_tracker import UsagePersistenceError, usage_scope
+
+    original = [{"content": str(i) + "x" * 8191} for i in range(7)]
+    obj, requests = capacity_client([0.8] * 7)
+    if network:
+
+        def send(payload):
+            requests.append(payload)
+            raise TimeoutError("network")
+
+        obj = JevDecisionClient(obj.config, transport=send)
+    cause = TimeoutError("ledger slot")
+    store = Mock(record=Mock(side_effect=cause if ledger else None))
+    obj.token_tracker.set_usage_store(store)
+    with usage_scope("a", "user:u"):
+        if ledger:
+            with pytest.raises(UsagePersistenceError) as caught:
+                rerank_evidence("q", original, obj)
+            assert caught.value.__cause__ is cause
+        else:
+            ranked, stats = rerank_evidence("q", original, obj)
+            assert ranked is original and stats["fallback"]
+    assert len(requests) == store.record.call_count == 1
+    event = store.record.call_args.args[0]
+    assert event["allocations"][("a", "user:u")].get("failed_calls", 0) == int(network)
+
+
+@pytest.mark.parametrize("failure", ["rerank", "ledger", "deadline", "network"])
+def test_compose_native_trim_timeout_contract(compose_case, failure):
+    from providers.embedder.openai_embedder import OpenAIEmbedder
+    from providers.token_tracker import UsagePersistenceError
+
+    case = compose_case(enabled=failure == "rerank", scores=[0.8] * 4)
+    case.blocks[0].content_excerpt = "Find details long paragraph. " * 500
+    case.prefetch([case.blocks[3]])
+    case.params["tokenBudget"] = 55180
+    topic = case.svc.get_session_manager().get_topic_buffer("session")
+    cause = TimeoutError("ledger slot")
+    store = Mock(record=Mock(side_effect=cause))
+    sdk = Mock()
+    sdk.embeddings.create.side_effect = lambda **kw: SimpleNamespace(
+        data=[SimpleNamespace(embedding=[1.0]) for _ in kw["input"]]
+    )
+    deadline = OperationDeadlineExceededError("expired")
+    if failure in {"rerank", "deadline", "network"}:
+        embedder = Mock(
+            embed_texts=Mock(
+                side_effect=deadline if failure == "deadline" else TimeoutError("network")
+            )
+        )
+    else:
+        embedder = OpenAIEmbedder(api_key="test", dimension=1)
+        embedder._client = sdk
+        embedder.token_tracker.set_usage_store(store)
+    case.svc._get_shared_embedder = Mock(return_value=embedder)
+    if failure == "rerank":
+        case.svc._decision_client.token_tracker.set_usage_store(store)
+    if failure == "network":
+        result = case.svc.compose(case.params)
+        assert result["stats"]["evidence_delivery"]["ranking"] == "lexical"
+        assert "Find details" in result["retrievedEvidence"]
+    else:
+        expected = (
+            OperationDeadlineExceededError if failure == "deadline" else UsagePersistenceError
+        )
+        with pytest.raises(expected) as caught:
+            case.svc.compose(case.params)
+        if failure == "deadline":
+            assert caught.value is deadline
+        else:
+            assert caught.value.__cause__ is cause
+        assert [h.uri for h in topic.get_pending_injection()] == [case.blocks[3].uri]
+        assert not topic.was_injected(case.blocks[3].uri)
+    if failure == "rerank":
+        assert len(case.requests) == 1
+        sdk.embeddings.create.assert_not_called()
+        case.svc._get_shared_embedder.assert_not_called()
+    elif failure == "ledger":
+        sdk.embeddings.create.assert_called_once()
+    else:
+        embedder.embed_texts.assert_called_once()
+
+
+@pytest.mark.parametrize("path", ["/api/v1/compose", "/api/v1/call/compose"])
+def test_compose_http_failure_accounting_privacy(compose_case, monkeypatch, caplog, path):
+    import logging
+
+    import server.app as app_module
+    from providers.embedder.openai_embedder import OpenAIEmbedder
+
+    case = compose_case(enabled=False)
+    case.blocks[0].content_excerpt = "Find details long paragraph. " * 500
+    case.params["tokenBudget"] = 55180
+    secret = "SYNTHETIC_PROVIDER_PRIVATE_PAYLOAD"
+    sdk = Mock()
+    sdk.embeddings.create.side_effect = ValueError(secret)
+    cause = TimeoutError("ledger slot")
+    store = Mock(record=Mock(side_effect=cause))
+    embedder = OpenAIEmbedder(api_key="test", dimension=1)
+    embedder._client = sdk
+    embedder.token_tracker.set_usage_store(store)
+    case.svc._get_shared_embedder = Mock(return_value=embedder)
+    monkeypatch.setattr(app_module, "_service", case.svc)
+    monkeypatch.setattr(
+        app_module, "_build_authenticated_context", lambda *a, **kw: case.params["_ctx"]
+    )
+    with caplog.at_level(logging.ERROR):
+        response = app_module.app.test_client().post(
+            path, json={k: v for k, v in case.params.items() if k != "_ctx"}
+        )
+    assert response.status_code == 500
+    assert response.get_json() == {"error": "Model usage persistence failed"}
+    assert secret not in response.get_data(as_text=True)
+    assert sdk.embeddings.create.call_count == store.record.call_count == 1
+    event = store.record.call_args.args[0]
+    assert any(a.get("failed_calls") == 1 for a in event["allocations"].values())
+    http = [r for r in caplog.records if r.name == "ogmem.http" and r.levelno == logging.ERROR]
+    assert http
+    assert secret not in "".join(logging.Formatter().format(r) for r in http)
+    records = [
+        r
+        for r in caplog.records
+        if r.name == "providers.token_tracker" and r.levelno == logging.ERROR
+    ]
+    assert records and event["id"] in records[-1].getMessage()
+    assert "TimeoutError" in records[-1].getMessage() and records[-1].exc_info is None
+
+
+@pytest.mark.parametrize("failure", ["ledger", "deadline"])
+def test_compose_graph_baseline_fatal_errors(compose_case, failure):
+    import traceback
+
+    from core.models import RetrievalConfig
+    from providers.embedder.openai_embedder import OpenAIEmbedder
+    from providers.token_tracker import UsagePersistenceError
+    from retrieval.graph_supplement import (
+        PROTOCOL,
+        REFERENCE_METHOD,
+        GraphSupplement,
+        binding,
+        digest,
+    )
+    from service.api import ReadAPI
+
+    case = compose_case(enabled=False, mode="graph")
+    case.blocks[0].content_excerpt = "Find details long paragraph. " * 500
+    case.prefetch([case.blocks[3]])
+    case.params["tokenBudget"] = 55180
+    topic = case.svc.get_session_manager().get_topic_buffer("session")
+    cause = TimeoutError("ledger slot")
+    store = Mock(record=Mock(side_effect=[cause, None]))
+    sdk = Mock()
+    sdk.embeddings.create.side_effect = lambda **kw: SimpleNamespace(
+        data=[SimpleNamespace(embedding=[1.0]) for _ in kw["input"]]
+    )
+    deadline = OperationDeadlineExceededError("expired")
+    if failure == "ledger":
+        embedder = OpenAIEmbedder(api_key="test", dimension=1)
+        embedder._client = sdk
+        embedder.token_tracker.set_usage_store(store)
+    else:
+        embedder = Mock(embed_texts=Mock(side_effect=deadline))
+    case.svc._get_shared_embedder = Mock(return_value=embedder)
+    profile = dict(
+        profile_id="test",
+        model="test-embedding",
+        dimension=1,
+        representation_version="relation-target-v2",
+    )
+    supplement = GraphSupplement(None, None, None, embedder, profile)
+    pipeline = SimpleNamespace(_graph_supplement=supplement)
+    api = ReadAPI(
+        pipeline,
+        config=RetrievalConfig(enable_graph_expansion=True, graph_supplement_enabled=True),
+    )
+    case.api.append_graph_supplement.side_effect = api.append_graph_supplement
+    audit = dict(
+        protocol=PROTOCOL,
+        reference_method=REFERENCE_METHOD,
+        embedding_profile=profile,
+        query_sha256=digest(case.params["query"]),
+        scope=binding(case.params["_ctx"]),
+        selected=[],
+    )
+    case.api.search_memory.side_effect = lambda **kw: SearchMemoryResult(
+        hits=[] if kw.get("categories") == ["session_summary"] else case.blocks[:3],
+        trace=SimpleNamespace(graph_expansion={"two_hop_supplement": audit}),
+    )
+    formatted = case.svc._format_working_set = Mock(wraps=case.svc._format_working_set)
+    expected = UsagePersistenceError if failure == "ledger" else OperationDeadlineExceededError
+    with pytest.raises(expected) as caught:
+        case.svc.compose(case.params)
+    frames = {frame.name for frame in traceback.extract_tb(caught.value.__traceback__)}
+    assert {"append_graph_supplement", "deliver"} <= frames
+    if failure == "ledger":
+        assert caught.value.__cause__ is cause
+        assert (
+            formatted.call_count == sdk.embeddings.create.call_count == store.record.call_count == 1
+        )
+    else:
+        assert caught.value is deadline
+        assert formatted.call_count == embedder.embed_texts.call_count == 1
+    assert [h.uri for h in topic.get_pending_injection()] == [case.blocks[3].uri]
+    assert not topic.was_injected(case.blocks[3].uri)
