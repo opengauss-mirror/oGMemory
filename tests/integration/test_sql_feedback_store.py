@@ -761,8 +761,11 @@ def test_sql_terminal_rejection_does_not_require_first_request_mapping(
     assert store.outcomes(ctx, "result") == {"first": "unknown", "final": "unknown"}
 
 
+@pytest.mark.parametrize("retry_first", ["target", "other"])
 @pytest.mark.parametrize("complete,first", [(False, "unknown"), (True, "failure")])
-def test_sql_conflicting_first_results_and_final_success_are_distinct(db, complete, first):
+def test_sql_conflicting_first_results_and_final_success_are_distinct(
+    db, complete, first, retry_first
+):
     store, ctx = db
     store.register_run(ctx, dict(RUN, deadline=LATER))
     store.save_manifest(ctx, manifest(ctx))
@@ -777,7 +780,7 @@ def test_sql_conflicting_first_results_and_final_success_are_distinct(db, comple
     )
     for ref, result, receipts in (
         ("done", "result", ["target", "retry"]),
-        ("later", "later-result", ["target", "retry", "again"]),
+        ("later", "later-result", [retry_first, "retry", "again"]),
     ):
         store.save_task_end(
             ctx, dict(end, terminal_ref=ref, last_result_ref=result, target_receipt_ids=receipts)

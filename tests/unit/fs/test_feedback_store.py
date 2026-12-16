@@ -112,6 +112,28 @@ def test_order_and_signature_are_frozen_not_inferred_from_attempt_or_tool_execut
         assert not samples(events=[RESULT | change])
 
 
+def test_terminal_history_checks_legacy_receipts_and_conflicting_results():
+    from core.feedback import resolve_task_end
+
+    run = dict(RUN, deadline=LATER)
+    binding = dict(CHAIN, terminal_ref="done")
+    end = dict(
+        run_id=run["run_id"],
+        client_id=run["client_id"],
+        terminal_ref="done",
+        ended_at=AT,
+        execution_complete=True,
+        target_receipt_ids=["target"],
+        last_result_ref="result",
+    )
+    assert resolve_task_end(run, binding, [end]) == (end, False)
+    assert resolve_task_end(run, dict(binding, complete=False), [end]) == (None, True)
+    retry = dict(end, target_receipt_ids=["target", "retry"])
+    assert resolve_task_end(run, binding, [retry]) == (None, True)
+    other = dict(end, terminal_ref="other", last_result_ref="conflict")
+    assert resolve_task_end(run, binding, [end, other]) == (None, True)
+
+
 def test_same_tier_conflict_and_revision_use_original_reward_time():
     lower = dict(RESULT, assessment_id="u", verdict="failure", source_tier="user")
     other = dict(RESULT, assessment_id="a2", verdict="failure", observed_at=LATER)

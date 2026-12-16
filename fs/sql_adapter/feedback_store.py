@@ -32,9 +32,9 @@ from core.feedback import (
     first_calls,
     is_task_result,
     project,
+    resolve_task_end,
     task_evidence,
     timestamp,
-    valid_task_end,
     validate_fragment,
 )
 from core.feedback_utility import family_key
@@ -789,21 +789,8 @@ class SQLFeedbackStore(PoolAdapterMixin):
         results = {}
         for records in runs.values():
             data = _inputs(records)
-            binding = data["binding"] or {}
-            terminal = binding.get("terminal_ref")
-            receipt = binding.get("terminal_receipt_id") or binding.get("target_receipt_id")
-            ends = [
-                r
-                for k, r in records
-                if k == "task_end" and terminal and valid_task_end(data["run"], binding, r)
-            ]
-            task_end = next((r for r in ends if r["terminal_ref"] == terminal), None)
-            # A verifier can stand alone, but cannot override a conflicting execution history.
-            conflicting_end = any(
-                end["target_receipt_ids"][-1] != receipt
-                or end["target_receipt_ids"] != ends[0]["target_receipt_ids"]
-                or end["last_result_ref"] != ends[0]["last_result_ref"]
-                for end in ends
+            task_end, conflicting_end = resolve_task_end(
+                data["run"], data["binding"], (r for k, r in records if k == "task_end")
             )
             events = active_assessments(data["events"])
             for phase in ("first", "final"):

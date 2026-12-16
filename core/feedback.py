@@ -434,28 +434,40 @@ def complete_task_end(task_end):
     )
 
 
-def valid_task_end(run, binding, task_end):
-    """Include conflicting histories even when the run pins a terminal reference."""
-    if not run or not run.get("deadline") or not _same_task(run, task_end):
-        return False
-    first = binding.get("target_receipt_id")
-    return (
-        complete_task_end(task_end)
-        and timestamp(task_end["ended_at"]) <= timestamp(run["deadline"])
-        and (not first or task_end["target_receipt_ids"][0] == first)
-    )
+def _terminal_receipt(run, binding):
+    """Only legacy bindings without an explicit receipt may use a verified first dispatch."""
+    receipt = binding.get("terminal_receipt_id", "")
+    if receipt == "" and first_calls(run, binding):
+        receipt = binding["target_receipt_id"]
+    return receipt if isinstance(receipt, str) and receipt.strip() else None
 
 
-def _terminal_rejection(row, run, binding, task_end):
-    """The host must confirm that the rejected action was the last one before task end."""
-    return (
-        task_end
-        and valid_task_end(run, binding, task_end)
-        and task_end["terminal_ref"] == binding["terminal_ref"]
-        and task_end["last_result_ref"] == row["source_ref"]
-        and timestamp(row["observed_at"]) <= timestamp(task_end["ended_at"])
-        and task_end["target_receipt_ids"][-1] == row["target_receipt_id"]
-    )
+def resolve_task_end(run, binding, task_ends):
+    """Return the matching host record and whether execution evidence conflicts."""
+    if not run or not binding or not run.get("deadline") or not _same_task(run, binding):
+        return None, False
+    deadline = timestamp(run["deadline"])
+    selected = history = None
+    for end in task_ends:
+        if (
+            not _same_task(run, end)
+            or not complete_task_end(end)
+            or timestamp(end["ended_at"]) > deadline
+        ):
+            continue
+        # Compare all complete histories before applying the binding's reference or first receipt.
+        current = (end["target_receipt_ids"], end["last_result_ref"])
+        if history is not None and current != history:
+            return None, True
+        history = current
+        if end["terminal_ref"] == binding.get("terminal_ref"):
+            selected = end
+    if history is not None:
+        targets, _ = history
+        first = binding.get("target_receipt_id")
+        if (first and targets[0] != first) or targets[-1] != _terminal_receipt(run, binding):
+            return None, True
+    return selected, False
 
 
 def task_evidence(row, run, binding, *, task_end=None):
@@ -471,32 +483,38 @@ def task_evidence(row, run, binding, *, task_end=None):
     ):
         return False
     phase = row.get("phase")
-    receipt = ""
-    if phase == "final":
-        terminal = binding.get("terminal_ref")
-        if (
-            not isinstance(terminal, str)
-            or not terminal.strip()
-            or run.get("terminal_ref", "") not in ("", terminal)
-            or not run.get("deadline")
-            or timestamp(row["observed_at"]) > timestamp(run["deadline"])
-        ):
-            return False
-        receipt = binding.get("terminal_receipt_id", "")
-        if row["source_tier"] == "tool" and not _terminal_rejection(row, run, binding, task_end):
-            return False
-    elif phase != "first":
-        return False
-
-    # An explicit terminal receipt is independent of the first request mapping.
-    if receipt == "" or row["source_tier"] not in ("verifier", "tool"):
+    if phase == "first":
         if not first_calls(run, binding):
             return False
-        if receipt == "":
-            receipt = binding["target_receipt_id"]
-    return (
-        isinstance(receipt, str) and bool(receipt.strip()) and row["target_receipt_id"] == receipt
-    )
+        receipt = binding["target_receipt_id"]
+        return (
+            isinstance(receipt, str)
+            and bool(receipt.strip())
+            and row["target_receipt_id"] == receipt
+        )
+
+    terminal = binding.get("terminal_ref")
+    if (
+        phase != "final"
+        or not isinstance(terminal, str)
+        or not terminal.strip()
+        or run.get("terminal_ref", "") not in ("", terminal)
+        or not run.get("deadline")
+        or timestamp(row["observed_at"]) > timestamp(run["deadline"])
+        or row["target_receipt_id"] != _terminal_receipt(run, binding)
+    ):
+        return False
+    if task_end is not None:
+        task_end, conflict = resolve_task_end(run, binding, (task_end,))
+        if conflict:
+            return False
+    if row["source_tier"] == "tool":
+        return (
+            task_end is not None
+            and task_end["last_result_ref"] == row["source_ref"]
+            and timestamp(row["observed_at"]) <= timestamp(task_end["ended_at"])
+        )
+    return row["source_tier"] == "verifier" or bool(first_calls(run, binding))
 
 
 _SIGNATURE = ("task_signature", "signature_method", "signature_version", "signature_input_ref")
