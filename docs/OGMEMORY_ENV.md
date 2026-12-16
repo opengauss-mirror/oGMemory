@@ -434,6 +434,11 @@ retrieval:
 | `skills.sedimentation.{turn_score,publish_score,semantic_update,semantic_hold}_threshold` | `OGMEM_SKILL_*_THRESHOLD` | `0.85` / `0.90` / `0.92` / `0.80` | 轮次评分、发布门槛与语义合并/挂起阈值 |
 | `skills.sedimentation.{scan_interval,lease,retry_base,retry_cap}_seconds` / `max_attempts` / `batch_size` / `account_workers` | `OGMEM_SKILL_*` | `60` / `300` / `30` / `3600` / `5` / `20` / `2` | 后台 Worker 扫描周期、租约（启用时 ≥180s）、退避与并发度 |
 | `skills.sedimentation.{reviewer_provider,reviewer_model,sync_target}` | `OGMEM_SKILL_*` | 无 | 可选独立评审模型及本地 Agent Skills 同步目录（如 `~/.agents/skills`） |
+| `memory_evolution.feedback_observation_enabled` | `OGMEM_FEEDBACK_OBSERVATION_ENABLED` | `false` | SQL 反馈观测和评价写入 |
+| `memory_evolution.utility_reranking_enabled` | `OGMEM_UTILITY_RERANKING_ENABLED` | `false` | 经验效用重排（预留） |
+| `memory_evolution.step_hints_enabled` | `OGMEM_STEP_HINTS_ENABLED` | `false` | 步骤提示（预留） |
+| `memory_evolution.memory_confidence_enabled` | `OGMEM_MEMORY_CONFIDENCE_ENABLED` | `false` | 正确性置信度（预留） |
+| `memory_evolution.content_revision_enabled` | `OGMEM_CONTENT_REVISION_ENABLED` | `false` | 内容修订（预留） |
 | `agent_memory.enabled` | `OGMEM_AGENT_MEMORY_ENABLED` | `false` | 从已完成 Trace 中沉淀 Agent 专属工具（Tools）与经验（Experiences）记忆 |
 
 ### 场景记忆与语义关系图（`scene` / `graph`）

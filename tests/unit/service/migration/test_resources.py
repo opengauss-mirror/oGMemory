@@ -6,7 +6,7 @@ import pytest
 
 from service.migration.package import PackageError
 from service.migration.resources import agfs_business_roots, sql_business_tables, vector_backup
-from service.migration.storage import AGFSStorage
+from service.migration.storage import AGFSStorage, SQLStorage
 from tests.unit.service.migration.test_engine import Files, config
 from tests.unit.service.migration.test_vector_backup import record
 
@@ -35,6 +35,20 @@ def test_sql_scope_excludes_credentials_audit_and_other_app_tables():
     assert 'trace_events' in tables
     assert not any(name.startswith('cp_') for name in tables)
     assert 'another_application' not in tables
+
+
+@pytest.mark.parametrize("empty", [False, True])
+def test_logical_migration_rejects_feedback_data(empty):
+    from service.migration.resources import FEEDBACK_TABLES
+
+    adapter = SQLStorage.__new__(SQLStorage)
+    adapter.cfg, adapter.conn = SimpleNamespace(scene_enabled=False), MagicMock()
+    cursor = adapter.conn.cursor.return_value.__enter__.return_value
+    cursor.fetchone.return_value = (1,)
+    for table in FEEDBACK_TABLES:
+        cursor.__iter__.return_value = [(table,)]
+        with pytest.raises(PackageError, match=f"unsupported business data: {table}"):
+            adapter.check(empty=empty)
 
 
 def test_recreated_chroma_collection_is_rejected_before_restore(tmp_path):

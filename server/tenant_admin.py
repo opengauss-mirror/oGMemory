@@ -6,6 +6,7 @@ import re
 from datetime import UTC, datetime
 from itertools import islice
 
+from core.agent_visibility import agent_readers, shared_agent_ids
 from core.models import RequestContext, Role
 from server.api_keys import APIKeyManager
 from server.audit import AuditService
@@ -355,17 +356,16 @@ class TenantAdminService:
 
     def list_visible_agent_ids(self, account_id: str, user_id: str, cfg) -> list[str]:
         payload = self._store.read_json(self._store.agents_path(account_id), {"agents": {}})
-        visible: list[str] = []
-        agents = payload.get("agents", {})
-        shared = set(cfg.agent_shared_list) if cfg.role_control_enabled and cfg.agent_shared_mode == "user" else set()
-        for agent_id, meta in sorted(agents.items()):
-            if (user_id and meta.get("owner_user_id") == user_id) or agent_id in shared:
-                visible.append(agent_id)
-        return visible
+        users = frozenset({user_id})
+        shared = shared_agent_ids(cfg)
+        return [
+            agent_id for agent_id, meta in sorted(payload.get("agents", {}).items())
+            if agent_readers(users, agent_id, meta.get("owner_user_id"), shared)
+        ]
 
     @staticmethod
     def is_agent_shared(cfg, agent_id: str) -> bool:
-        return cfg.role_control_enabled and cfg.agent_shared_mode == "user" and agent_id in set(cfg.agent_shared_list)
+        return agent_id in shared_agent_ids(cfg)
 
     def _require_root(self, ctx: RequestContext) -> None:
         if self._normalize_role(ctx.role) != Role.ROOT:

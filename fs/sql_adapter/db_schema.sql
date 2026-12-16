@@ -1224,3 +1224,103 @@ DROP POLICY IF EXISTS tenant_isolation ON code_workspace_sync_roots;
 CREATE POLICY tenant_isolation ON code_workspace_sync_roots
     USING (account_id = current_setting('app.account_id', true))
     WITH CHECK (account_id = current_setting('app.account_id', true));
+
+-- Feedback journal and point-in-time, de-identified per-run projection inputs.
+CREATE TABLE IF NOT EXISTS feedback_clock (
+    account_id VARCHAR(128) NOT NULL,
+    watermark BIGINT NOT NULL,
+    PRIMARY KEY (account_id)
+);
+ALTER TABLE feedback_clock ENABLE ROW LEVEL SECURITY;
+ALTER TABLE feedback_clock FORCE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS tenant_isolation ON feedback_clock;
+CREATE POLICY tenant_isolation ON feedback_clock
+    USING (account_id = current_setting('app.account_id', true))
+    WITH CHECK (account_id = current_setting('app.account_id', true));
+
+CREATE TABLE IF NOT EXISTS feedback_log (
+    account_id VARCHAR(128) NOT NULL,
+    owner_space VARCHAR(191) NOT NULL,
+    agent_id VARCHAR(128) NOT NULL,
+    scope_id VARCHAR(64) NOT NULL,
+    session_id VARCHAR(128) NOT NULL,
+    run_id VARCHAR(191) NOT NULL,
+    kind VARCHAR(16) NOT NULL,
+    entry_key VARCHAR(64) NOT NULL,
+    event_key VARCHAR(64) NOT NULL,
+    seq BIGINT NOT NULL,
+    payload JSONB NOT NULL,
+    UNIQUE (account_id, scope_id, entry_key),
+    UNIQUE (account_id, scope_id, event_key),
+    PRIMARY KEY (account_id, seq)
+);
+CREATE INDEX IF NOT EXISTS idx_feedback_log ON feedback_log (account_id, scope_id, run_id, seq);
+ALTER TABLE feedback_log ENABLE ROW LEVEL SECURITY;
+ALTER TABLE feedback_log FORCE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS tenant_isolation ON feedback_log;
+CREATE POLICY tenant_isolation ON feedback_log
+    USING (account_id = current_setting('app.account_id', true) AND (
+        current_setting('app.scope_mode', true) IN ('tenant_admin', 'system_worker')
+        OR owner_space = 'user:' || current_setting('app.user_id', true)))
+    WITH CHECK (account_id = current_setting('app.account_id', true) AND (
+        current_setting('app.scope_mode', true) IN ('tenant_admin', 'system_worker')
+        OR owner_space = 'user:' || current_setting('app.user_id', true)));
+
+CREATE TABLE IF NOT EXISTS feedback_utility_history (
+    account_id VARCHAR(128) NOT NULL,
+    agent_id VARCHAR(128) NOT NULL,
+    access_id VARCHAR(64) NOT NULL,
+    scope_id VARCHAR(64) NOT NULL,
+    run_key VARCHAR(64) NOT NULL,
+    seq BIGINT NOT NULL,
+    payload JSONB,
+    PRIMARY KEY (account_id, seq)
+);
+CREATE INDEX IF NOT EXISTS idx_feedback_utility_history ON feedback_utility_history (account_id, access_id, run_key, seq);
+ALTER TABLE feedback_utility_history ENABLE ROW LEVEL SECURITY;
+ALTER TABLE feedback_utility_history FORCE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS tenant_isolation ON feedback_utility_history;
+CREATE POLICY tenant_isolation ON feedback_utility_history
+    USING (account_id = current_setting('app.account_id', true))
+    WITH CHECK (account_id = current_setting('app.account_id', true));
+
+CREATE TABLE IF NOT EXISTS feedback_dependencies (
+    account_id VARCHAR(128) NOT NULL,
+    owner_space VARCHAR(191) NOT NULL,
+    agent_id VARCHAR(128) NOT NULL,
+    scope_id VARCHAR(64) NOT NULL,
+    ref_key VARCHAR(64) NOT NULL,
+    seq BIGINT NOT NULL,
+    PRIMARY KEY (account_id, ref_key, seq)
+);
+CREATE INDEX IF NOT EXISTS idx_feedback_dependencies ON feedback_dependencies (account_id, scope_id, seq);
+ALTER TABLE feedback_dependencies ENABLE ROW LEVEL SECURITY;
+ALTER TABLE feedback_dependencies FORCE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS tenant_isolation ON feedback_dependencies;
+CREATE POLICY tenant_isolation ON feedback_dependencies
+    USING (account_id = current_setting('app.account_id', true) AND (
+        current_setting('app.scope_mode', true) IN ('tenant_admin', 'system_worker')
+        OR owner_space = 'user:' || current_setting('app.user_id', true)))
+    WITH CHECK (account_id = current_setting('app.account_id', true) AND (
+        current_setting('app.scope_mode', true) IN ('tenant_admin', 'system_worker')
+        OR owner_space = 'user:' || current_setting('app.user_id', true)));
+
+CREATE TABLE IF NOT EXISTS feedback_revocations (
+    account_id VARCHAR(128) NOT NULL,
+    owner_space VARCHAR(191) NOT NULL,
+    agent_id VARCHAR(128) NOT NULL,
+    scope_id VARCHAR(64) NOT NULL,
+    session_id VARCHAR(128) NOT NULL,
+    source_hash VARCHAR(64) NOT NULL,
+    PRIMARY KEY (account_id, scope_id, source_hash)
+);
+ALTER TABLE feedback_revocations ENABLE ROW LEVEL SECURITY;
+ALTER TABLE feedback_revocations FORCE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS tenant_isolation ON feedback_revocations;
+CREATE POLICY tenant_isolation ON feedback_revocations
+    USING (account_id = current_setting('app.account_id', true) AND (
+        current_setting('app.scope_mode', true) IN ('tenant_admin', 'system_worker')
+        OR owner_space = 'user:' || current_setting('app.user_id', true)))
+    WITH CHECK (account_id = current_setting('app.account_id', true) AND (
+        current_setting('app.scope_mode', true) IN ('tenant_admin', 'system_worker')
+        OR owner_space = 'user:' || current_setting('app.user_id', true)));

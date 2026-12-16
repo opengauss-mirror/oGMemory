@@ -718,6 +718,13 @@ class SQLControlPlaneStore(PoolAdapterMixin):
                             )
                         else:
                             self._delete_user_row(cur, account_id, identity)
+                        if self.sql_dialect.table_exists(cur, "feedback_log"):
+                            from fs.sql_adapter.feedback_store import SQLFeedbackStore
+
+                            self.bind_tenant(conn, account_id)
+                            SQLFeedbackStore.delete_user_in_transaction(
+                                cur, account_id, identity, self.sql_dialect,
+                            )
                         continue
                     where = f"{id_column}=%s"
                     values = [identity]

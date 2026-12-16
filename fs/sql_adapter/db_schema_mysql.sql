@@ -836,3 +836,61 @@ SELECT account_id FROM (
     UNION SELECT account_id FROM session_archives UNION SELECT account_id FROM trace_events
     UNION SELECT account_id FROM trace_sessions UNION SELECT account_id FROM trace_session_events
 ) AS storage_accounts WHERE account_id <> '';
+
+-- Feedback journal and point-in-time, de-identified per-run projection inputs.
+CREATE TABLE IF NOT EXISTS feedback_clock (
+    account_id VARCHAR(128) NOT NULL,
+    watermark BIGINT NOT NULL,
+    PRIMARY KEY (account_id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_bin;
+
+CREATE TABLE IF NOT EXISTS feedback_log (
+    account_id VARCHAR(128) NOT NULL,
+    owner_space VARCHAR(191) NOT NULL,
+    agent_id VARCHAR(128) NOT NULL,
+    scope_id VARCHAR(64) NOT NULL,
+    session_id VARCHAR(128) NOT NULL,
+    run_id VARCHAR(191) NOT NULL,
+    kind VARCHAR(16) NOT NULL,
+    entry_key VARCHAR(64) NOT NULL,
+    event_key VARCHAR(64) NOT NULL,
+    seq BIGINT NOT NULL,
+    payload JSON NOT NULL,
+    UNIQUE (account_id, scope_id, entry_key),
+    UNIQUE (account_id, scope_id, event_key),
+    PRIMARY KEY (account_id, seq),
+    INDEX idx_feedback_log (account_id, scope_id, run_id, seq)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_bin;
+
+CREATE TABLE IF NOT EXISTS feedback_utility_history (
+    account_id VARCHAR(128) NOT NULL,
+    agent_id VARCHAR(128) NOT NULL,
+    access_id VARCHAR(64) NOT NULL,
+    scope_id VARCHAR(64) NOT NULL,
+    run_key VARCHAR(64) NOT NULL,
+    seq BIGINT NOT NULL,
+    payload JSON,
+    PRIMARY KEY (account_id, seq),
+    INDEX idx_feedback_utility_history (account_id, access_id, run_key, seq)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_bin;
+
+CREATE TABLE IF NOT EXISTS feedback_dependencies (
+    account_id VARCHAR(128) NOT NULL,
+    owner_space VARCHAR(191) NOT NULL,
+    agent_id VARCHAR(128) NOT NULL,
+    scope_id VARCHAR(64) NOT NULL,
+    ref_key VARCHAR(64) NOT NULL,
+    seq BIGINT NOT NULL,
+    PRIMARY KEY (account_id, ref_key, seq),
+    INDEX idx_feedback_dependencies (account_id, scope_id, seq)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_bin;
+
+CREATE TABLE IF NOT EXISTS feedback_revocations (
+    account_id VARCHAR(128) NOT NULL,
+    owner_space VARCHAR(191) NOT NULL,
+    agent_id VARCHAR(128) NOT NULL,
+    scope_id VARCHAR(64) NOT NULL,
+    session_id VARCHAR(128) NOT NULL,
+    source_hash VARCHAR(64) NOT NULL,
+    PRIMARY KEY (account_id, scope_id, source_hash)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_bin;

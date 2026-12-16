@@ -738,6 +738,11 @@ class OgMemConfig:
     sql_pool_size: int = 5
     trace_max_turn_events: int = 128
     agent_memory_enabled: bool = False
+    feedback_observation_enabled: bool = False
+    utility_reranking_enabled: bool = False
+    step_hints_enabled: bool = False
+    memory_confidence_enabled: bool = False
+    content_revision_enabled: bool = False
     # Opt-in ContextNode semantic graph; not the multimodal graph store.
     graph_backend: str = "none"  # none | sql
     enable_graph_expansion: bool = True
@@ -2362,6 +2367,21 @@ class OgMemConfig:
             ),
             graph_supplement_enabled=_resolve_bool(graph.get("supplement_enabled"), "GRAPH_SUPPLEMENT_ENABLED", True),
             # Agent skill sedimentation
+            feedback_observation_enabled=_resolve_bool(
+                (raw.get("memory_evolution") or {}).get("feedback_observation_enabled"), "OGMEM_FEEDBACK_OBSERVATION_ENABLED", False,
+            ),
+            utility_reranking_enabled=_resolve_bool(
+                (raw.get("memory_evolution") or {}).get("utility_reranking_enabled"), "OGMEM_UTILITY_RERANKING_ENABLED", False,
+            ),
+            step_hints_enabled=_resolve_bool(
+                (raw.get("memory_evolution") or {}).get("step_hints_enabled"), "OGMEM_STEP_HINTS_ENABLED", False,
+            ),
+            memory_confidence_enabled=_resolve_bool(
+                (raw.get("memory_evolution") or {}).get("memory_confidence_enabled"), "OGMEM_MEMORY_CONFIDENCE_ENABLED", False,
+            ),
+            content_revision_enabled=_resolve_bool(
+                (raw.get("memory_evolution") or {}).get("content_revision_enabled"), "OGMEM_CONTENT_REVISION_ENABLED", False,
+            ),
             agent_memory_enabled=_resolve_bool(
                 (raw.get("agent_memory") or {}).get("enabled"), "OGMEM_AGENT_MEMORY_ENABLED", False,
             ),

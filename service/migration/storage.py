@@ -26,6 +26,7 @@ from service.migration.records import (
     runtime_node,
     write_operation_path,
 )
+from service.migration.resources import FEEDBACK_TABLES
 
 
 class MigrationStorage(Protocol):
@@ -162,6 +163,7 @@ class SQLStorage:
             cur.execute("SELECT tablename FROM pg_tables WHERE schemaname=current_schema()")
             tables = {r[0] for r in cur}
             unsupported = {
+                *FEEDBACK_TABLES,
                 "graph_nodes",
                 "graph_edges",
                 "scene_scopes",
