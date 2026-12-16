@@ -23,6 +23,7 @@ from core.models import (
 from retrieval.candidate_pool import candidate_top_k
 from retrieval.identity import memory_identity
 from retrieval.owner_scope import allowed_owner_space_filter, visible_agent_ids
+from retrieval.trace import search_phase
 
 logger = logging.getLogger(__name__)
 
@@ -124,7 +125,9 @@ class SeedRetriever:
                             raise RetrievalConfigError(
                                 "hybrid retrieval requires a lexical backfill coordinator"
                             )
-                        if self.lexical_backfill.ensure_ready(ctx, owner_spaces):
+                        with search_phase("lexical_ready"):
+                            ready = self.lexical_backfill.ensure_ready(ctx, owner_spaces)
+                        if ready:
                             bm25_results = self._bm25_search(typed_query, ctx)
                         elif self._allow_lexical_warming:
                             lexical_warming = True
@@ -221,6 +224,7 @@ class SeedRetriever:
             return [f"ctx://{account}/agents/{agent_id}/skills/" for agent_id in agent_ids]
         return []
 
+    @search_phase("vector")
     def _global_vector_search(
         self,
         query_vector: list[float],
@@ -273,6 +277,7 @@ class SeedRetriever:
             filters["memory_directory"] = typed_query.memory_directories
         return filters
 
+    @search_phase("bm25")
     def _bm25_search(
         self,
         typed_query: TypedQuery,

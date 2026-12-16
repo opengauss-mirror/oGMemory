@@ -88,7 +88,7 @@ from retrieval.context_reader import ContextReader
 from retrieval.evidence_selector import canonical_uri, hydrate_evidence, select_evidence
 from retrieval.hierarchical_searcher import HierarchicalSearcher
 from retrieval.identity import memory_identity, memory_unit_key
-from retrieval.pipeline import RetrievalPipeline
+from retrieval.pipeline import RetrievalPipeline, submit_joined_read
 from retrieval.query_planner import QueryPlanner, sanitize_query
 from retrieval.result_ranker import ResultRanker
 from retrieval.seed_retriever import SeedRetriever
@@ -3092,7 +3092,7 @@ class MemoryService:
         items = []
         summary_items = []
         stats: dict = {}
-        summary = None
+        summary_futures = []
         try:
             from fs.sql_adapter.session_mutation import active_session_guard
 
@@ -3108,7 +3108,10 @@ class MemoryService:
                 mode="QUICK", query_vector=query_vector,
             )
             if not agfs_retrieval and active_session_guard() is None:
-                summary = _COMPOSE_SEARCH_POOL.submit(copy_context().run, summary_search)
+                bind = getattr(getattr(self, "_admission", None), "bind_joined_read", None)
+                if bind is not None:
+                    summary_search = bind(summary_search)
+                submit_joined_read(_COMPOSE_SEARCH_POOL, summary_futures, summary_search)
 
             # Structured nodes and summaries keep independent result quotas.
             if self._cfg.skill_sedimentation_enabled:
@@ -3181,7 +3184,7 @@ class MemoryService:
 
             # Historical session summary with source provenance.
             try:
-                summary_result = summary.result() if summary is not None else summary_search()
+                summary_result = summary_futures[0].result() if summary_futures else summary_search()
                 if agfs_retrieval and summary_result is not None and summary_result.partial:
                     stats["retrieval"] = {"mode": "vector_free", "status": "partial"}
                 if summary_result and summary_result.hits:
@@ -3216,8 +3219,8 @@ class MemoryService:
                 },
             )
         finally:
-            if summary is not None:
-                wait((summary,))
+            if summary_futures:
+                wait(summary_futures)
         return items, summary_items, stats
 
     def _search_without_generated_skills(
@@ -4693,6 +4696,7 @@ class MemoryService:
                     graph_supplement=GraphSupplement(graph,context_reader,vector_index,embedder,profile))
 
             pipeline = RetrievalPipeline(
+                bind_joined_read=getattr(getattr(self, "_admission", None), "bind_joined_read", None),
                 planner=QueryPlanner(cfg),
                 seed_retriever=SeedRetriever(
                     vector_index,

@@ -7,12 +7,14 @@ import sqlite3
 import threading
 import time
 from collections import OrderedDict
+from contextlib import nullcontext
 from dataclasses import dataclass, field
 from itertools import chain
 
 from core.errors import OperationDeadlineExceededError
 from core.memory_names import memory_directory
 from core.operation_deadline import check_deadline, remaining_seconds
+from retrieval.trace import search_phase
 
 logger = logging.getLogger(__name__)
 
@@ -146,11 +148,12 @@ class AGFSFullTextIndex:
                 expression = " OR ".join('"' + term.replace('"', '""') + '"' for term in sorted(values))
                 score = f"bm25({table})" if self._bm25 else f"{table}.rowid"
                 order = "score, nodes.uri" if self._bm25 else f"{table}.rowid"
-                for uri, value in db.execute(
-                    f"SELECT nodes.uri, {score} AS score FROM {table} JOIN nodes ON nodes.id = {table}.rowid "
-                    f"WHERE {table} MATCH ? AND {scope} ORDER BY {order} LIMIT ?", (expression, *params, limit),
-                ):
-                    scores[uri] = min(value, scores.get(uri, value))
+                with search_phase("bm25") if self._bm25 else nullcontext():
+                    for uri, value in db.execute(
+                        f"SELECT nodes.uri, {score} AS score FROM {table} JOIN nodes ON nodes.id = {table}.rowid "
+                        f"WHERE {table} MATCH ? AND {scope} ORDER BY {order} LIMIT ?", (expression, *params, limit),
+                    ):
+                        scores[uri] = min(value, scores.get(uri, value))
             return sorted(scores, key=lambda uri: (scores[uri], uri)), truncated
         finally:
             db.set_progress_handler(None, 0)
