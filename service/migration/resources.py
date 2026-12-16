@@ -7,6 +7,7 @@ from core.agfs_layout import LEXICAL_OUTBOX_DIR, SHARED_CONTENT_DIRECTORY
 from service.migration.package import PackageError
 
 FEEDBACK_TABLES = frozenset({
+    'feedback_sessions',
     'feedback_clock', 'feedback_log', 'feedback_dependencies', 'feedback_utility_history', 'feedback_revocations',
 })
 SQL_BUSINESS_TABLES = frozenset({

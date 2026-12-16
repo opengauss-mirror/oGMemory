@@ -83,14 +83,28 @@ def _delivery(source, ctx, rank, body, ranges, kind, **flags):
 class RecallObservation:
     """Hold pre-cutoff branches and transient rendered text until the final response."""
 
+    @staticmethod
+    def _missing(channel, exc):
+        with _missing_lock:
+            missing_manifests[channel] += 1
+        logger.warning("feedback_manifest_missing channel=%s error=%s", channel, type(exc).__name__)
+
     @classmethod
     def start(cls, service, ctx, channel, query, params):
-        if getattr(getattr(service, "_cfg", None), "feedback_observation_enabled", False) is True:
-            return cls(service, ctx, channel, query, params)
-        return None
+        if getattr(getattr(service, "_cfg", None), "feedback_observation_enabled", False) is not True:
+            return None
+        try:
+            store = service._get_feedback_store()
+            if store is None:
+                raise RuntimeError("feedback store unavailable")
+            return cls(store, ctx, channel, query, params)
+        except Exception as exc:
+            cls._missing(channel, exc)
+            return None
 
-    def __init__(self, service, ctx, channel, query, params):
-        self.service, self.ctx, self.channel = service, ctx, channel
+    def __init__(self, store, ctx, channel, query, params):
+        self.store, self.ctx, self.channel = store, ctx, channel
+        self.generation = store.begin_observation(ctx)
         self.query, self.params = query, params
         self.branches = []
         self.fragments: list[RenderedFragment] = []
@@ -146,9 +160,13 @@ class RecallObservation:
     def search(self, result, name, limit):
         self.branches.append((name, limit, result, list(getattr(result, "hits", []) or [])))
 
+    @property
+    def prefetch_scope(self):
+        return digest(feedback_scope(self.ctx), self.generation)
+
     def link_prefetch(self, hit, identity):
         ref = (hit.metadata or {}).get("_prefetch_reference")
-        if isinstance(ref, (list, tuple)) and len(ref) == 2 and ref[0] == feedback_scope(self.ctx):
+        if isinstance(ref, (list, tuple)) and len(ref) == 2 and ref[0] == self.prefetch_scope:
             self.prefetched[identity] = ref[1]
 
     def failure(self, exc):
@@ -242,7 +260,7 @@ class RecallObservation:
             item["budget_chars"] = budget
             manifest["items"].append(item)
 
-    def _read(self, manifest, response, node, budget, store):
+    def _read(self, manifest, response, node, budget):
         manifest["replay"]["before_clip"] = [len(getattr(node, k) or "") for k in ("abstract", "overview", "content")]
         body = response.get("content", "")
         kind = ("full_content" if body and body == node.content else "passages" if body
@@ -252,7 +270,10 @@ class RecallObservation:
         item["budget_chars"] = budget
         source_id, item_id = self.params.get("source_retrieval_id"), self.params.get("source_item_id")
         if source_id and item_id:
-            origin = store.get_manifest(self.ctx, source_id)
+            try:
+                origin = self.store.get_manifest(self.ctx, source_id)
+            except AccessDeniedError:
+                origin = None
             if (origin and origin.get("channel") == "mcp_search"
                     and origin.get("run_id") == manifest["run_id"]
                     and origin.get("session_id") == manifest["session_id"]
@@ -265,9 +286,6 @@ class RecallObservation:
     def save(self, response, *, budget=0, public_hits=(), node=None):
         """Issue references only after durable save. Observation errors cannot affect recall."""
         try:
-            store = self.service._get_feedback_store()
-            if store is None:
-                raise RuntimeError("feedback store unavailable")
             manifest = self._manifest()
             for field in ("run_id", "attempt_id"):
                 value = manifest[field]
@@ -279,12 +297,12 @@ class RecallObservation:
             elif self.channel == "mcp_search" and response is not None:
                 self._search(manifest, response, public_hits, budget)
             elif self.channel == "mcp_read" and response is not None:
-                self._read(manifest, response, node, budget, store)
+                self._read(manifest, response, node, budget)
             manifest["empty"] = not any(i["returned"] for i in manifest["items"])
             if response is not None:
                 # A transport cannot confirm a response it cannot encode.
                 json.dumps(response, ensure_ascii=False, allow_nan=False).encode("utf-8")
-            host = current_host(store, self.ctx, manifest["run_id"])
+            host = current_host(self.store, self.ctx, manifest["run_id"])
             if host and not manifest["denied_count"]:
                 run, next_sequence, snapshot = host
                 manifest.update({k: snapshot[k] for k in ("release_view", "index_generation", "statistics_version")
@@ -297,7 +315,7 @@ class RecallObservation:
                 if response is not None and self.channel != "prefetch":
                     manifest.update(completed_seq=next_sequence(), completed_at=datetime.now(UTC).isoformat(),
                                     delivery_ref=manifest["retrieval_id"])
-            store.save_manifest(self.ctx, manifest)
+            self.store.save_manifest(self.ctx, manifest, generation=self.generation)
             if response is not None and (self.params.get("include_feedback_ids") is True
                                          or self.params.get("includeFeedbackIds") is True):
                 response["retrieval_id"] = manifest["retrieval_id"]
@@ -312,7 +330,5 @@ class RecallObservation:
                     response["item_id"] = manifest["items"][0]["item_id"]
             return manifest["retrieval_id"]
         except Exception as exc:
-            with _missing_lock:
-                missing_manifests[self.channel] += 1
-            logger.warning("feedback_manifest_missing channel=%s error=%s", self.channel, type(exc).__name__)
+            self._missing(self.channel, exc)
             return None

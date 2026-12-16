@@ -1238,6 +1238,25 @@ CREATE POLICY tenant_isolation ON feedback_clock
     USING (account_id = current_setting('app.account_id', true))
     WITH CHECK (account_id = current_setting('app.account_id', true));
 
+-- Removing the active generation invalidates in-flight observations, including on session ID reuse.
+CREATE TABLE IF NOT EXISTS feedback_sessions (
+    account_id VARCHAR(128) NOT NULL,
+    owner_space VARCHAR(191) NOT NULL,
+    session_id VARCHAR(128) NOT NULL,
+    generation VARCHAR(32) NOT NULL,
+    PRIMARY KEY (account_id, owner_space, session_id)
+);
+ALTER TABLE feedback_sessions ENABLE ROW LEVEL SECURITY;
+ALTER TABLE feedback_sessions FORCE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS tenant_isolation ON feedback_sessions;
+CREATE POLICY tenant_isolation ON feedback_sessions
+    USING (account_id = current_setting('app.account_id', true) AND (
+        current_setting('app.scope_mode', true) IN ('tenant_admin', 'system_worker')
+        OR owner_space = 'user:' || current_setting('app.user_id', true)))
+    WITH CHECK (account_id = current_setting('app.account_id', true) AND (
+        current_setting('app.scope_mode', true) IN ('tenant_admin', 'system_worker')
+        OR owner_space = 'user:' || current_setting('app.user_id', true)));
+
 CREATE TABLE IF NOT EXISTS feedback_log (
     account_id VARCHAR(128) NOT NULL,
     owner_space VARCHAR(191) NOT NULL,

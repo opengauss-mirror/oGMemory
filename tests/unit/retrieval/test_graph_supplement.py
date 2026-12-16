@@ -7,7 +7,7 @@ from unittest.mock import Mock
 import pytest
 
 from core.errors import NodeNotFoundError
-from core.models import IndexRecord, RequestContext, RetrievedBlock, RetrievalConfig
+from core.models import IndexRecord, RetrievedBlock, RetrievalConfig
 from core.models import SeedResult, TypedQuery
 from retrieval.graph_supplement import GraphSupplement
 from retrieval.pipeline import RetrievalPipeline
@@ -16,11 +16,8 @@ from providers.vector_index.in_memory_index import InMemoryVectorIndex
 from server.memory_service import MemoryService
 from service.api import ReadAPI
 from service.graph_service import GraphService
+from tests.unit.retrieval.graph_scenario import CTX, PROFILE, ROOT
 
-PROFILE = dict(profile_id="test", model="test-embedding", dimension=2,
-               representation_version="relation-target-v2")
-CTX = RequestContext("acct", "user", "agent", "session", "trace")
-ROOT = "ctx://acct/users/user/memories/entities/"
 FORMAT = MemoryService._format_working_set
 
 

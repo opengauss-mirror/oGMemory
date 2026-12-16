@@ -8,6 +8,7 @@ import logging
 from contextlib import contextmanager
 from dataclasses import asdict, replace
 from datetime import UTC, datetime
+from uuid import uuid4
 
 from core.agent_visibility import agent_readers, shared_agent_ids
 from core.errors import AccessDeniedError
@@ -427,6 +428,7 @@ class SQLFeedbackStore(PoolAdapterMixin):
     )
     migration_runtime_writes = frozenset(
         {
+            "begin_observation",
             "save_manifest",
             "save_assessment",
             "register_run",
@@ -497,9 +499,32 @@ class SQLFeedbackStore(PoolAdapterMixin):
             raise ValueError("Incomplete frozen task binding")
         return self._append(ctx, "run", row, row["run_id"])
 
-    def save_manifest(self, ctx, manifest, *, event=None):
+    @staticmethod
+    def _session_generation(cur, ctx):
+        cur.execute(
+            "SELECT generation FROM feedback_sessions "
+            "WHERE account_id=%s AND owner_space=%s AND session_id=%s FOR UPDATE",
+            (ctx.account_id, ctx.user_space_name(), ctx.session_id),
+        )
+        row = cur.fetchone()
+        return row[0] if row else None
+
+    def begin_observation(self, ctx):
+        """Capture the session generation before retrieval, without locking across the search."""
+        with self._cursor(ctx) as cur:
+            generation = self._session_generation(cur, ctx)
+            if generation is None:
+                generation = uuid4().hex
+                cur.execute(
+                    "INSERT INTO feedback_sessions (account_id,owner_space,session_id,generation) "
+                    "VALUES (%s,%s,%s,%s)",
+                    (ctx.account_id, ctx.user_space_name(), ctx.session_id, generation),
+                )
+            return generation
+
+    def save_manifest(self, ctx, manifest, *, event=None, generation=None):
         row = _prepare_manifest(ctx, manifest)
-        return self._append(ctx, "manifest", row, row["retrieval_id"], event=event)
+        return self._append(ctx, "manifest", row, row["retrieval_id"], event=event, generation=generation)
 
     def save_binding(self, ctx, binding, *, event=None):
         row = asdict(FirstAttempt(**_bind(ctx, binding)))
@@ -643,7 +668,7 @@ class SQLFeedbackStore(PoolAdapterMixin):
             if not _check_revision([r for r in rows if not r.get("ignored")], row, kind, run):
                 row["ignored"] = True
 
-    def _append(self, ctx, kind, row, identity, *, producer="", event=None, origin="", body=None):
+    def _append(self, ctx, kind, row, identity, *, producer="", event=None, origin="", body=None, generation=None):
         if event and "context" in event.payload:
             origin_ctx = RequestContext(**event.payload["context"])
             if origin_ctx != ctx and (
@@ -661,6 +686,9 @@ class SQLFeedbackStore(PoolAdapterMixin):
         if "received_at" in row:
             row["received_at"] = ""
         with self._cursor(ctx) as cur:
+            # The account lock also serializes session erasure. Never recreate a generation here.
+            if generation is not None and generation != self._session_generation(cur, ctx):
+                raise AccessDeniedError("feedback", account, "expired observation")
             if origin:
                 cur.execute(
                     "SELECT payload FROM outbox_events WHERE account_id=%s AND event_id=%s "
@@ -1154,6 +1182,11 @@ class SQLFeedbackStore(PoolAdapterMixin):
         with self._cursor(ctx, if_present=True) as cur:
             if cur is None:
                 return
+            if self.sql_dialect.table_exists(cur, "feedback_sessions"):
+                cur.execute(
+                    "DELETE FROM feedback_sessions WHERE account_id=%s AND owner_space=%s AND session_id=%s",
+                    (ctx.account_id, ctx.user_space_name(), session_id),
+                )
             _erase_events(cur, self.sql_dialect, ctx.account_id, ctx.user_id, session=session_id)
             cur.execute(
                 "SELECT DISTINCT scope_id,run_id,agent_id FROM feedback_log WHERE account_id=%s AND owner_space=%s "
@@ -1173,6 +1206,8 @@ class SQLFeedbackStore(PoolAdapterMixin):
         _lock(cur, account_id, dialect)
         _erase_events(cur, dialect, account_id, user_id)
         args = (account_id, f"user:{user_id}")
+        if dialect.table_exists(cur, "feedback_sessions"):
+            cur.execute("DELETE FROM feedback_sessions WHERE account_id=%s AND owner_space=%s", args)
         cur.execute(
             "DELETE FROM feedback_utility_history WHERE account_id=%s AND scope_id IN "
             "(SELECT scope_id FROM feedback_log WHERE account_id=%s AND owner_space=%s)",

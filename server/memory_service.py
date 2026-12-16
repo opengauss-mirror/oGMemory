@@ -206,29 +206,27 @@ def _after_turn_deadline(function):
 def _guard_session_mutation(function):
     """Acquire ownership before reading or changing the cached session source."""
     @wraps(function)
-    def guarded(self, params):
+    def guarded(self, params, *args):
         params = params or {}
         if not params.get("sessionId") and params.get("session_id"):
             params = {**params, "sessionId": params["session_id"]}
         if function.__name__ in ("after_turn", "ingest") and not params.get("messages") and not params.get("message"):
-            return function(self, params)
-        if function.__name__ == "compose" and _code_memory_only_requested(params):
-            return function(self, params)
+            return function(self, params, *args)
         if function.__name__ == "govern_first_view_tool_result" and self._tool_result_governance is None:
-            return function(self, params)
+            return function(self, params, *args)
         if function.__name__ == "dispose" and not (params.get("sessionId") or params.get("session_id")):
-            return function(self, params)
+            return function(self, params, *args)
         from service.api import MemoryWriteAPI
         fs = self._write_api._fs if isinstance(self._write_api, MemoryWriteAPI) else None
         if not self._use_sql and self._write_api is None:
             manager = self.get_session_manager()
             fs = manager._get_context_fs() if callable(manager._get_context_fs) else self._get_context_fs()
             if fs is None:
-                return function(self, params)
+                return function(self, params, *args)
             manager._get_context_fs = lambda: fs
         if (not self._use_sql and not callable(getattr(type(fs), "session_mutation_lock", None))
                 and not callable(getattr(type(fs), "session_recovery_lock", None))):
-            return function(self, params)
+            return function(self, params, *args)
         from fs.sql_adapter.session_mutation import SessionMutationLostError
         ctx = params.get("_ctx") or self.build_context(params)
         acknowledged = None
@@ -243,7 +241,7 @@ def _guard_session_mutation(function):
                         guard.wait_for_identity_lock = True
                 if guard is not None and function.__name__ == "commit_session_buffer":
                     params = {**params, "wait": True}
-                result = function(self, {**params, "_ctx": ctx})
+                result = function(self, {**params, "_ctx": ctx}, *args)
                 # A durable receipt may already acknowledge the request.
                 if result.get("accepted") is True:
                     acknowledged = result
@@ -253,10 +251,6 @@ def _guard_session_mutation(function):
                             and result.get("ok", True)
                             and not self.get_session_manager().save_session_state(ctx.session_id, ctx)):
                         raise RecoveryNeedsConfirmationError("session source checkpoint was not acknowledged")
-                if function.__name__ == "compose":
-                    observation = result.pop("_recall_observation", None)
-                    if observation is not None:
-                        observation.save(result)
                 acknowledged = result
             if guard is not None and guard.post_commit_drain:
                 drain = self.drain_outbox_sync(account_id=ctx.account_id)
@@ -5319,6 +5313,9 @@ class MemoryService:
                 return {"ok": True, "prefetched": 0, "reason": "empty_query"}
             _service_billing_check_quota(self, ctx, MeterKey.OP_MEMORY_SEARCH)
 
+            # Keep any late search result on the original buffer if cleanup detaches it.
+            topic_buffer = self.get_session_manager().get_topic_buffer(session_id)
+            observation = RecallObservation.start(self, ctx, "prefetch", query, params)
             top_k = _positive_int(
                 params.get("prefetchTopK", getattr(self._cfg, "prefetch_top_k", 5)),
                 5,
@@ -5345,16 +5342,12 @@ class MemoryService:
                 for hit in ordinary_hits[:top_k]
                 if getattr(hit, "uri", "")
             ]
-            topic_buffer = self.get_session_manager().get_topic_buffer(session_id)
-            observation = RecallObservation.start(self, ctx, "prefetch", query, params)
             response = {"ok": True, "prefetched": len(hits)}
             if observation:
                 observation.search(result, "prefetch", top_k)
                 retrieval_id = observation.save(response)
                 if retrieval_id:
-                    from core.feedback import feedback_scope
-
-                    reference = (feedback_scope(ctx), retrieval_id)
+                    reference = (observation.prefetch_scope, retrieval_id)
                     for hit in hits:
                         hit.metadata["_prefetch_reference"] = reference
             topic_buffer.set_pending_injection(hits)
@@ -5779,19 +5772,25 @@ class MemoryService:
             )
 
     @_attribute_request_usage
-    @_guard_session_mutation
     def compose(self, params: dict) -> dict:
-        """Guard compose-only Artifact writes against concurrent session cleanup."""
+        """Keep optional feedback I/O outside the connection owning the session checkpoint."""
+        params = params or {}
         if _code_memory_only_requested(params):
             return self._compose_impl(params)
         ctx = params.get("_ctx") or self.build_context(params)
+        observation = RecallObservation.start(self, ctx, "compose", "", params)
+        result = self._guarded_compose({**params, "_ctx": ctx}, observation)
+        if observation and result.get("ok") is not False:
+            observation.save(result)
+        return result
+
+    @_guard_session_mutation
+    def _guarded_compose(self, params, observation):
+        ctx = params["_ctx"]
         quota = _service_billing_check_quota(self, ctx, MeterKey.OP_MEMORY_SEARCH)
         compose_impl = self._compose_impl if quota is None else partial(self._compose_impl, quota=quota)
-        observation = RecallObservation.start(self, ctx, "compose", "", params)
         if observation:
             compose_impl = partial(compose_impl, observation=observation)
-        if params.get("_ctx") is None:
-            params = {**params, "_ctx": ctx}
         with ExitStack() as stack:
             if self._tool_result_externalizer is not None:
                 session_id = params.get("sessionId") or ctx.session_id
@@ -5800,12 +5799,6 @@ class MemoryService:
             result = _run_with_usage_scope(ctx, compose_impl, params, stage="compose")
         if result.get("ok") is not False:
             _service_billing_record(self, meter_key=MeterKey.OP_MEMORY_SEARCH, stage="compose", ctx=ctx, input_units=1)
-            if observation:
-                if self._use_sql:
-                    # The session guard confirms the checkpoint before issuing references.
-                    result["_recall_observation"] = observation
-                else:
-                    observation.save(result)
         return result
 
     def _compose_impl(self, params: dict, *, quota: QuotaDecision | None = None, observation=None) -> dict:
@@ -6770,7 +6763,8 @@ class MemoryService:
                     self._get_outbox_store(self._get_context_fs()).register_once(event, bound)
                     self._start_outbox_worker()
                 except Exception as exc:
-                    logger.warning("Trace feedback enqueue failed (%s)", type(exc).__name__)
+                    # The sealed turn and ASSESS_TRACE key are stable across finalization retries.
+                    raise RuntimeError("trace feedback enqueue failed") from exc
             if self._cfg.agent_memory_enabled and ctx.agent_id and finalized.get("uri"):
                 from server.agent_memory import trace_memory_event
 

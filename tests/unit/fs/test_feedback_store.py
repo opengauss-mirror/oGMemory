@@ -348,6 +348,7 @@ def test_opengauss_feedback_tables_keep_tenant_write_guards():
     ddl = OpenGaussDialect().prepare_schema(_SCHEMA_SQL)
     tables = {name for name in SQL_BUSINESS_TABLES if name.startswith("feedback_")}
     assert tables == {
+        "feedback_sessions",
         "feedback_clock",
         "feedback_log",
         "feedback_dependencies",

@@ -844,6 +844,15 @@ CREATE TABLE IF NOT EXISTS feedback_clock (
     PRIMARY KEY (account_id)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_bin;
 
+-- Removing the active generation invalidates in-flight observations, including on session ID reuse.
+CREATE TABLE IF NOT EXISTS feedback_sessions (
+    account_id VARCHAR(128) NOT NULL,
+    owner_space VARCHAR(191) NOT NULL,
+    session_id VARCHAR(128) NOT NULL,
+    generation VARCHAR(32) NOT NULL,
+    PRIMARY KEY (account_id, owner_space, session_id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_bin;
+
 CREATE TABLE IF NOT EXISTS feedback_log (
     account_id VARCHAR(128) NOT NULL,
     owner_space VARCHAR(191) NOT NULL,

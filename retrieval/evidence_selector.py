@@ -247,7 +247,7 @@ def select_evidence(items, query, max_chars, *, embedder_factory=None, limits=LI
     for index, item in enumerate(items):
         if item.get("category") == "skill" and item.get("overview"):
             items[index] = {**item, "content": item["overview"]}
-            item.get("_evidence_diagnostic", {}).update(source_field="overview")
+            items[index].setdefault("_evidence_diagnostic", {})["source_field"] = "overview"
     full_chars = sum(
         len(_heading(item)) + (1 + len(item.get("content") or item.get("overview") or "")
                               if item.get("content") or item.get("overview") else 0)
@@ -381,7 +381,7 @@ def select_evidence(items, query, max_chars, *, embedder_factory=None, limits=LI
             fragments.append(RenderedFragment(
                 source=item["_feedback_source"], body=body, rendered=rendered,
                 ranges=entry["selected_ranges"], budget_chars=allowance,
-                overview=item.get("category") == "skill" and bool(item.get("overview")),
+                overview=entry.get("source_field") == "overview",
             ))
         entries.append(rendered)
         if body or not (content or item.get("overview")):

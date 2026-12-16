@@ -1,6 +1,7 @@
 """Exercise the actual SQL queue, trace finalizer, HTTP feedback and account erasure."""
 
 import os
+from unittest.mock import patch
 from uuid import uuid4
 
 import pytest
@@ -87,9 +88,12 @@ def test_sealed_tool_failure_replay_is_idempotent(runtime):
                                           "hookType": event["event_type"], "eventId": str(index)})
         assert saved["ok"], saved
     store = service._get_feedback_store()
+    params = {"_ctx": ctx, "sessionId": ctx.session_id, "stopEventIndex": saved["event_index"]}
+    with patch("commit.sql_outbox_store.SQLOutboxStore.register_once", side_effect=OSError):
+        failed = service.finalize_session_trace(params)
+        assert not failed["ok"] and failed["retryable"]
     for _ in range(2):
-        result = service.finalize_session_trace({"_ctx": ctx, "sessionId": ctx.session_id,
-                                                 "stopEventIndex": saved["event_index"]})
+        result = service.finalize_session_trace(params)
         assert result["ok"], result
         drain(service, ctx)
     with store._cursor(ctx, write=False) as cur:
@@ -108,19 +112,26 @@ def test_sealed_tool_failure_replay_is_idempotent(runtime):
     assert not store.outcomes(ctx, result["uri"])
 
 
-def test_compose_saves_only_after_checkpoint_under_session_lock(runtime, monkeypatch):
-    from fs.sql_adapter.session_mutation import active_session_guard
-
+def test_compose_checkpoint_and_feedback_connection_fail_independently(runtime, monkeypatch):
     service, ctx = runtime
     store = service._get_feedback_store()
     params = {"_ctx": ctx, "sessionId": ctx.session_id, "include_feedback_ids": True}
-    calls = []
-    monkeypatch.setattr(service.get_session_manager(), "save_session_state", lambda *_: checkpoint)
-    monkeypatch.setattr(store, "save_manifest", lambda *a, **kw: calls.append(active_session_guard()))
-    checkpoint = False
-    assert service.compose(params)["status"] == "needs_confirmation" and not calls
-    checkpoint = True
-    assert service.compose(params)["retrieval_id"] and len(calls) == 1 and calls[0] is not None
+    with patch.object(service.get_session_manager(), "save_session_state", return_value=False):
+        assert service.compose(params)["status"] == "needs_confirmation" and not store.watermark(ctx)
+    monkeypatch.setattr(store, "_validate", lambda cur, *_: cur.connection.close())
+    result = service.compose(params)
+    assert "retrievedEvidence" in result and "retrieval_id" not in result and not store.watermark(ctx)
+
+
+def test_deleted_session_rejects_inflight_observation_even_after_reuse(runtime):
+    from server.recall_observation import RecallObservation
+
+    service, ctx = runtime
+    store = service._get_feedback_store()
+    old = RecallObservation.start(service, ctx, "prefetch", "old", {})
+    store.delete_session(ctx, ctx.session_id)
+    assert RecallObservation.start(service, ctx, "prefetch", "new", {}).save({})
+    assert old.save({}) is None and store.watermark(ctx) == 1
 
 
 def test_compose_to_frozen_unit_and_retraction(runtime):

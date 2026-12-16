@@ -6,6 +6,7 @@ from types import SimpleNamespace
 import pytest
 
 from benchmarks.trace_feedback.scenario import recall_scenario
+from core.errors import AccessDeniedError
 from core.models import RetrievedBlock
 from server.mcp_tools import query_memory, read_memory
 
@@ -14,12 +15,17 @@ class Manifests:
     def __init__(self):
         self.records = {}
 
-    def save_manifest(self, ctx, manifest, *, event=None):
+    def begin_observation(self, ctx):
+        return ctx.session_id
+
+    def save_manifest(self, ctx, manifest, *, generation, event=None):
         self.event = event
         self.records[manifest["retrieval_id"]] = json.loads(json.dumps(manifest))
 
     def get_manifest(self, ctx, retrieval_id):
-        return self.records.get(retrieval_id)
+        if retrieval_id not in self.records:
+            raise AccessDeniedError("feedback", ctx.account_id, "unavailable retrieval")
+        return self.records[retrieval_id]
 
 
 @pytest.fixture
@@ -101,16 +107,18 @@ def test_compose_rechecks_returned_text_and_hides_denied_candidates(recall):
 
 def test_graph_supplement_has_returned_feedback_item(recall):
     from service.api import ReadAPI
-    from tests.unit.retrieval.test_graph_third_review import CTX, components, pipeline
+    from tests.unit.retrieval.graph_scenario import CTX, ROOT, components, pipeline
 
     service, params, store, _, _ = recall
-    _, reader, graph, lane, embedder, (a, b, c) = components()
+    path = (ROOT + "seed", ROOT + "bridge", ROOT + "supplement")
+    fs, reader, graph, lane, embedder, (a, b, c) = components(uris=path)
+    fs.nodes[c].content = "Supplemental fact"
     pipe = pipeline(reader, graph, lane, embedder, a)
     service._cfg.graph_backend = "sql"
     service.get_read_api = lambda: ReadAPI(pipe, read_service=reader, config=pipe.cfg)
     result = service.compose(dict(params, _ctx=CTX, query="fact"))
     items = store.records[result["retrieval_id"]]["items"]
-    assert f"{c}\nOriginal canonical body" in result["retrievedEvidence"]
+    assert f"{c}\nSupplemental fact" in result["retrievedEvidence"]
     assert [i["uri"] for i in items] == [a, b, c]
     assert items[-1]["returned"] and items[-1]["item_id"] == result["items"][-1]["item_id"]
 
@@ -147,6 +155,9 @@ def test_mcp_search_read_link_and_exposure_after_character_budget(recall):
     assert partial["exposure"] == "partial" and partial["ranges"] == [[0, 8]]
     other = read_memory(service, **source, **{**options, "run_id": "other"})
     assert "source_item_id" not in store.records[other["retrieval_id"]]["items"][0]
+    del store.records[result["retrieval_id"]]
+    unlinked = read_memory(service, **source, **options)
+    assert "source_retrieval_id" not in store.records[unlinked["retrieval_id"]]["items"][0]
 
 
 def test_grounding_only_keeps_generation_but_correction_tracks_predecessor(recall):
