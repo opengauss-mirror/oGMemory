@@ -437,8 +437,9 @@ class SQLFeedbackStore(PoolAdapterMixin):
         }
     )
 
-    def __init__(self, pool, *, ensure=True):
+    def __init__(self, pool, *, ensure=True, cfg=None):
         self._init_pool(pool, None, 0)
+        self._cfg = cfg
         if ensure:
             with self._schema_connection() as conn:
                 ensure_schema(conn, self.sql_dialect)
@@ -789,7 +790,7 @@ class SQLFeedbackStore(PoolAdapterMixin):
         results = {}
         for records in runs.values():
             data = _inputs(records)
-            task_end, conflicting_end = resolve_task_end(
+            task_end = resolve_task_end(
                 data["run"], data["binding"], (r for k, r in records if k == "task_end")
             )
             events = active_assessments(data["events"])
@@ -798,9 +799,6 @@ class SQLFeedbackStore(PoolAdapterMixin):
                 if not any(e["source_ref"] == trace_uri for e in rows):
                     continue
                 verdicts = results.setdefault(phase, set())
-                if phase == "final" and conflicting_end:
-                    verdicts.add("unknown")
-                    continue
                 accepted = [
                     e
                     for e in rows
@@ -898,6 +896,39 @@ class SQLFeedbackStore(PoolAdapterMixin):
         with self._cursor(ctx, write=False) as cur:
             return self._utilities(cur, ctx, **options)
 
+    def _authorized_samples(self, cur, ctx, samples):
+        if not samples:
+            return samples
+        cfg = self._cfg
+        if cfg is None:
+            from providers.unified_config import get_config
+
+            cfg = get_config()
+        if not cfg.role_control_enabled:
+            return samples
+        # Read current memberships and ownership in one snapshot, even for an old watermark.
+        cur.execute(
+            "SELECT a.status,u.user_id,NULL FROM cp_accounts a LEFT JOIN cp_users u "
+            "ON u.account_id=a.account_id AND u.status='active' WHERE a.account_id=%s "
+            "UNION ALL SELECT NULL,owner_user_id,agent_id FROM cp_agents "
+            "WHERE account_id=%s AND status='active'",
+            (ctx.account_id, ctx.account_id),
+        )
+        grants = cur.fetchall()
+        users = {user for status, user, _ in grants if status == "active" and user}
+        owners = {f"agent:{agent}": owner for _, owner, agent in grants if agent}
+        # access_scope normalizes only the user's own space. All other grants must still hold.
+        required = feedback_owners(ctx) - {ctx.user_space_name()}
+        if not required.issubset(owners):
+            return []
+        shared = set()
+        if cfg.agent_shared_mode == "user":
+            shared = {f"agent:{agent}" for agent in cfg.agent_shared_list}
+        for space in required - shared:
+            users.intersection_update({owners[space]})
+        tags = {digest(ctx.account_id, user) for user in users}
+        return [sample for sample in samples if sample["user_tag"] in tags]
+
     def _utilities(self, cur, ctx, *, as_of=None, watermark=None, **options):
         if ctx.agent_space_name() not in feedback_owners(ctx):
             return []
@@ -945,7 +976,7 @@ class SQLFeedbackStore(PoolAdapterMixin):
         if replayed and _watermark(cur, ctx.account_id) != current:
             return None
         estimates = project(
-            samples,
+            self._authorized_samples(cur, ctx, samples),
             ctx=ctx,
             as_of=as_of or datetime.now(UTC).isoformat(),
             watermark=watermark,

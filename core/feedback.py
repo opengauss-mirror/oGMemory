@@ -442,10 +442,15 @@ def _terminal_receipt(run, binding):
     return receipt if isinstance(receipt, str) and receipt.strip() else None
 
 
-def resolve_task_end(run, binding, task_ends):
-    """Return the matching host record and whether execution evidence conflicts."""
+class TaskEndResolution(NamedTuple):
+    record: dict | None = None
+    conflict: bool = False
+
+
+def resolve_task_end(run, binding, task_ends) -> TaskEndResolution:
+    """Distinguish a missing match from contradictory execution histories."""
     if not run or not binding or not run.get("deadline") or not _same_task(run, binding):
-        return None, False
+        return TaskEndResolution()
     deadline = timestamp(run["deadline"])
     selected = history = None
     for end in task_ends:
@@ -458,7 +463,7 @@ def resolve_task_end(run, binding, task_ends):
         # Compare all complete histories before applying the binding's reference or first receipt.
         current = (end["target_receipt_ids"], end["last_result_ref"])
         if history is not None and current != history:
-            return None, True
+            return TaskEndResolution(conflict=True)
         history = current
         if end["terminal_ref"] == binding.get("terminal_ref"):
             selected = end
@@ -466,11 +471,11 @@ def resolve_task_end(run, binding, task_ends):
         targets, _ = history
         first = binding.get("target_receipt_id")
         if (first and targets[0] != first) or targets[-1] != _terminal_receipt(run, binding):
-            return None, True
-    return selected, False
+            return TaskEndResolution(conflict=True)
+    return TaskEndResolution(record=selected)
 
 
-def task_evidence(row, run, binding, *, task_end=None):
+def task_evidence(row, run, binding, *, task_end: TaskEndResolution = TaskEndResolution()):
     """Verify attribution and evidence before applying outcome or learning policy."""
     if (
         not run
@@ -496,6 +501,7 @@ def task_evidence(row, run, binding, *, task_end=None):
     terminal = binding.get("terminal_ref")
     if (
         phase != "final"
+        or task_end.conflict
         or not isinstance(terminal, str)
         or not terminal.strip()
         or run.get("terminal_ref", "") not in ("", terminal)
@@ -504,15 +510,12 @@ def task_evidence(row, run, binding, *, task_end=None):
         or row["target_receipt_id"] != _terminal_receipt(run, binding)
     ):
         return False
-    if task_end is not None:
-        task_end, conflict = resolve_task_end(run, binding, (task_end,))
-        if conflict:
-            return False
     if row["source_tier"] == "tool":
+        record = task_end.record
         return (
-            task_end is not None
-            and task_end["last_result_ref"] == row["source_ref"]
-            and timestamp(row["observed_at"]) <= timestamp(task_end["ended_at"])
+            record is not None
+            and record["last_result_ref"] == row["source_ref"]
+            and timestamp(row["observed_at"]) <= timestamp(record["ended_at"])
         )
     return row["source_tier"] == "verifier" or bool(first_calls(run, binding))
 

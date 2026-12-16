@@ -573,7 +573,7 @@ def test_sql_narrow_revocation_rebuilds_each_snapshot_from_remaining_evidence(db
         store.save_assessment(ctx, RESULT)
 
 
-def test_sql_worker_rebuilds_before_publishing_shared_unit(db):
+def test_sql_worker_rebuilds_before_publishing_shared_unit(db, monkeypatch):
     from types import SimpleNamespace
     from unittest.mock import patch
 
@@ -621,17 +621,21 @@ def test_sql_worker_rebuilds_before_publishing_shared_unit(db):
         retrieval_uses_lexical_projection=False,
         scene_enabled=False,
         role_control_enabled=True,
-        agent_shared_mode="off",
+        agent_shared_mode="user",
+        agent_shared_list=[ctx.agent_id, "reader"],
     )
+    monkeypatch.setattr("providers.unified_config.get_config", lambda: service._cfg)
+    assert store.utilities(ctx, as_of=AT, minimum=1) == []
     worker = service._create_outbox_worker(None)
     outbox = SQLOutboxStore(pool=store._shared_pool)
     event = outbox.get_event(ctx.account_id, job)
     with store._cursor(ctx) as cur:
         cur.execute("INSERT INTO cp_accounts(account_id) VALUES (%s)", (ctx.account_id,))
-        cur.execute(
-            f"INSERT INTO cp_users(account_id,user_id,{control._col('key')}) VALUES (%s,%s,'test')",
-            (ctx.account_id, ctx.user_id),
-        )
+        for user in (ctx.user_id, peer.user_id, "carol"):
+            cur.execute(
+                f"INSERT INTO cp_users(account_id,user_id,{control._col('key')}) VALUES (%s,%s,'test')",
+                (ctx.account_id, user),
+            )
     denied = worker.process_event(event)
     assert not denied.success and denied.error_message == "Feedback agent access denied"
     worker._config.base_delay_ms = 0
@@ -643,17 +647,21 @@ def test_sql_worker_rebuilds_before_publishing_shared_unit(db):
         assert service._code_workspace_index_visible(ctx)
         assert outbox.get_event_status(event.uri, job) == "PENDING"
     assert store.utilities(peer, as_of=AT, minimum=1) is None
-    contribute("carol", "third", "import")
-    for viewer, expected in ((ctx, ["export", "import"]), (peer, ["import"])):
-        rows = store.utilities(viewer, as_of=AT, minimum=1)
-        assert sorted(r["task_signature"] for r in rows) == expected
-        assert all(r["prior_source"] == "agent" for r in rows)
     with store._cursor(ctx) as cur:
         for agent in (ctx.agent_id, "reader", "new"):
             cur.execute(
                 "INSERT INTO cp_agents(account_id,agent_id,owner_user_id) VALUES (%s,%s,%s)",
                 (ctx.account_id, agent, ctx.user_id),
             )
+    contribute("carol", "third", "import")
+    for viewer, expected in ((ctx, ["export", "import"]), (peer, ["import"])):
+        rows = store.utilities(viewer, as_of=AT, minimum=1)
+        assert sorted(r["task_signature"] for r in rows) == expected
+        assert all(r["prior_source"] == "agent" for r in rows)
+    with patch.object(service._cfg, "role_control_enabled", False):
+        assert len(store.utilities(ctx, as_of=AT, minimum=1)) == 2
+    with patch.object(service._cfg, "agent_shared_list", [ctx.agent_id]):
+        assert store.utilities(ctx, as_of=AT, minimum=1) == []
     list_visible = service._tenant_admin.list_visible_agent_ids
 
     def set_owner(owner):
@@ -667,13 +675,16 @@ def test_sql_worker_rebuilds_before_publishing_shared_unit(db):
         set_owner("")
         return visible
 
-    with patch.object(service._tenant_admin, "list_visible_agent_ids", revoke_after_lookup):
+    with patch.object(service._cfg, "agent_shared_mode", "off"), patch.object(
+        service._tenant_admin, "list_visible_agent_ids", revoke_after_lookup
+    ):
         stale = worker.process_event(event)
     assert not stale.success and stale.error_message == "Feedback authorization changed"
     assert stale.deferred
     assert [r["task_signature"] for r in store.utilities(peer, as_of=AT, minimum=1)] == ["import"]
     set_owner(ctx.user_id)
-    stats = worker.run_once(outbox, [ctx.account_id], pending_events=[(event.uri, event)])
+    with patch.object(service._cfg, "agent_shared_mode", "off"):
+        stats = worker.run_once(outbox, [ctx.account_id], pending_events=[(event.uri, event)])
     assert stats["succeeded"] == 1 and outbox.get_event_status(event.uri, job) == "DONE"
     rows = store.utilities(peer, as_of=AT, minimum=1)
     (row,) = [r for r in rows if r["task_signature"] == "export"]
