@@ -91,11 +91,11 @@ def test_global_id_collision_cannot_transfer_owner_or_content(index):
     vi, conn = index
     record = IndexRecord(
         id="legacy-global-id", uri="m3://old", level=2, text="private a",
-        filters={"account_id": "a"}, metadata={"_embedding": [1.0, 0.0]},
+        filters={"account_id": "a", "owner_space": "user:alice"}, metadata={"_embedding": [1.0, 0.0]},
     )
     vi.upsert([record])
     vi.upsert([replace(
-        record, filters={"account_id": "b"}, text="overwrite attempt",
+        record, filters={"account_id": "b", "owner_space": "user:alice"}, text="overwrite attempt",
         metadata={"_embedding": [0.0, 1.0]},
     )])
     with conn.cursor() as cur:
@@ -115,8 +115,8 @@ def test_explicit_migration_backfills_once_without_cross_account_node_links(inde
         cur.execute("""INSERT INTO context_nodes VALUES
             ('node-a', 'ctx://a', 'a'), ('node-b', 'ctx://b', 'b')""")
         cur.execute("""INSERT INTO test_vectors (id, uri, filters) VALUES
-            ('legacy-a', 'ctx://a/content.md', '{"account_id":"a","owner_space":"u"}'),
-            ('foreign-link', 'ctx://b', '{"account_id":"a"}')""")
+            ('legacy-a', 'ctx://a/content.md', '{"account_id":"a","owner_space":"user:alice"}'),
+            ('foreign-link', 'ctx://b', '{"account_id":"a","owner_space":"user:alice"}')""")
     conn.commit()
     assert vi.migrate_legacy_rows() is True
     with conn.cursor() as cur:

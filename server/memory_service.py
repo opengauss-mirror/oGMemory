@@ -6209,6 +6209,8 @@ class MemoryService:
                 observation.replay["selection"] = {k: delivery_stats[k] for k in (
                     "ranking", "embedding_error", "embedding_input_bytes", "passage_count",
                     "output_budget_chars", "output_chars") if k in delivery_stats}
+        except (OperationDeadlineExceededError, UsagePersistenceError):
+            raise
         except Exception as exc:
             if observation:
                 observation.replay["working_set"] = "failed"

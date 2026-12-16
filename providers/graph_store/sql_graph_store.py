@@ -207,53 +207,42 @@ class SQLGraphStore(PoolAdapterMixin, GraphStore):
                  supporting_node_ids, topic, tags, parent_memory_id,
                  pagerank, account_id, created_at, updated_at, owner_space)
             VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s::uuid[], %s, %s::text[], %s, %s, %s, %s, %s, %s)
-            ON CONFLICT (node_id) DO NOTHING
             """
-        if self.sql_dialect.name == "opengauss":
-            columns = (
-                ("node_id", "uuid"), ("node_type", "varchar"), ("status", "varchar"),
-                ("raw_type", "varchar"), ("content", "text"), ("summary", "text"),
-                ("properties", "jsonb"), ("metadata", "jsonb"), ("extracted_content", "jsonb"),
-                ("source_raw_id", "uuid"), ("extractor_type", "varchar"), ("extraction_schema", "varchar"),
-                ("extraction_status", "varchar"), ("confidence", "float8"),
-                ("supporting_node_ids", "uuid[]"), ("topic", "varchar"), ("tags", "text[]"),
-                ("parent_memory_id", "uuid"), ("pagerank", "float8"), ("account_id", "varchar"),
-                ("created_at", "timestamptz"), ("updated_at", "timestamptz"), ("owner_space", "varchar"),
+        try:
+            cur.execute(
+                statement,
+                (
+                    payload["node_id"],
+                    payload["node_type"],
+                    payload["status"],
+                    payload.get("raw_type"),
+                    payload.get("content"),
+                    payload.get("summary"),
+                    Json(payload.get("properties", {})),
+                    Json(payload.get("metadata", {})),
+                    Json(payload.get("extracted_content", {})),
+                    payload.get("source_raw_id"),
+                    payload.get("extractor_type"),
+                    payload.get("extraction_schema"),
+                    payload.get("extraction_status") or "pending",
+                    payload.get("confidence") or 0.0,
+                    payload.get("supporting_node_ids", []),
+                    payload.get("topic"),
+                    payload.get("tags", []),
+                    payload.get("parent_memory_id"),
+                    payload["pagerank"],
+                    payload["account_id"],
+                    payload["created_at"],
+                    payload["updated_at"],
+                    owner_space,
+                ),
             )
-            source = ", ".join(f"%s::{kind} AS {name}" for name, kind in columns)
-            names = ", ".join(name for name, _kind in columns)
-            values = ", ".join("source." + name for name, _kind in columns)
-            statement = (f"MERGE INTO graph_nodes target USING (SELECT {source}) source "
-                         "ON (target.node_id=source.node_id) "
-                         f"WHEN NOT MATCHED THEN INSERT ({names}) VALUES ({values})")
-        cur.execute(
-            statement,
-            (
-                payload["node_id"],
-                payload["node_type"],
-                payload["status"],
-                payload.get("raw_type"),
-                payload.get("content"),
-                payload.get("summary"),
-                Json(payload.get("properties", {})),
-                Json(payload.get("metadata", {})),
-                Json(payload.get("extracted_content", {})),
-                payload.get("source_raw_id"),
-                payload.get("extractor_type"),
-                payload.get("extraction_schema"),
-                payload.get("extraction_status") or "pending",
-                payload.get("confidence") or 0.0,
-                payload.get("supporting_node_ids", []),
-                payload.get("topic"),
-                payload.get("tags", []),
-                payload.get("parent_memory_id"),
-                payload["pagerank"],
-                payload["account_id"],
-                payload["created_at"],
-                payload["updated_at"],
-                owner_space,
-            ),
-        )
+        except Exception as exc:
+            if self.sql_driver.is_unique_violation(exc):
+                raise FileExistsError("Graph node already exists") from exc
+            raise
+        if isinstance(cur.rowcount, int) and cur.rowcount <= 0:
+            raise FileExistsError("Graph node already exists")
 
     def get_node(self, node_id: str, ctx: RequestContext) -> GraphNode | None:
         """Get a node by ID.
