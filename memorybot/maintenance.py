@@ -12,6 +12,8 @@ from psycopg2.errors import QueryCanceled
 
 from core.errors import OperationDeadlineExceededError
 from core.operation_deadline import check_deadline, operation_deadline
+from fs.sql_adapter.pool import PoolAdapterMixin
+from fs.sql_adapter.tenant_fence import AccountFenceBusyError, InactiveAccountError
 from memorybot.config import BotConfig
 from memorybot.scheduling import as_utc
 from memorybot.store import (
@@ -80,7 +82,7 @@ class BotMaintenance:
         self.interval_seconds, self.batch_size = interval_seconds, batch_size
         self.next_check = 0.0
         self.request_cursor = self.file_cursor = self.gc_cursor = None
-        self.task_cursor = self.object_cursor = None
+        self.task_cursor = self.object_cursor = self.event_cursor = None
         self.container_cursors = {}
 
     @staticmethod
@@ -238,6 +240,7 @@ class BotMaintenance:
         )
         for table, key, counter, condition, dependencies in definitions:
             self._bind(tx, None)
+            tenant_filter, tenant_params = self.store._worker_tenant_filter(tx, f"{table}.account_id")
             cursor = self.container_cursors.get(table)
             after = (
                 sql.SQL(" AND (updated_at,account_id,{})>(%s,%s,%s)").format(sql.Identifier(key))
@@ -246,9 +249,9 @@ class BotMaintenance:
             )
             tx.cursor.execute(
                 sql.SQL(
-                    "SELECT * FROM {} WHERE updated_at<%s AND {} {} ORDER BY updated_at,account_id,{} LIMIT %s"
-                ).format(sql.Identifier(table), sql.SQL(condition), after, sql.Identifier(key)),
-                [cutoff, *(cursor or ()), self.batch_size],
+                    "SELECT * FROM {} WHERE updated_at<%s AND {}{}{} ORDER BY updated_at,account_id,{} LIMIT %s"
+                ).format(sql.Identifier(table), sql.SQL(condition), sql.SQL(tenant_filter), after, sql.Identifier(key)),
+                [cutoff, *tenant_params, *(cursor or ()), self.batch_size],
             )
             rows = [dict(item) for item in tx.cursor.fetchall()]
             self.container_cursors[table] = (
@@ -258,7 +261,8 @@ class BotMaintenance:
             )
             for row in rows:
                 check_deadline()
-                self._bind(tx, row["account_id"])
+                if not self._bind(tx, row["account_id"]):
+                    continue
                 row = tx.get(table, {key: row[key]}, for_update=True)
                 if any(tx.get(child, {field: row[key]}) for child, field in dependencies):
                     continue
@@ -279,7 +283,8 @@ class BotMaintenance:
     def _orphan(self, tx, item, now):
         if item.get("backup_protected") or as_utc(item["modified_at"]) >= now - timedelta(hours=24):
             return
-        self._bind(tx, item["account_id"])
+        if not self._bind(tx, item["account_id"]):
+            return
         if tx.get("bot_file", {"file_id": item["file_id"]}) or tx.get(
             "bot_file", {"storage_key": item["storage_key"]}
         ):
@@ -306,11 +311,23 @@ class BotMaintenance:
                     return
         self._queue_gc(tx, file, now)
 
-    @staticmethod
-    def _bind(tx, account_id, user_id=None):
+    def _bind(self, tx, account_id, user_id=None):
+        if account_id is None:
+            tx.cursor.execute("SET LOCAL app.account_id = ''")
+        else:
+            if not self.store._tenant_selection.includes(account_id):
+                return False
+            tx.cursor.execute("SAVEPOINT bot_maintenance_account")
+            try:
+                PoolAdapterMixin.bind_tenant(tx.connection, account_id, wait_for_fence=False)
+            except (AccountFenceBusyError, InactiveAccountError):
+                tx.cursor.execute("ROLLBACK TO SAVEPOINT bot_maintenance_account")
+                tx.cursor.execute("RELEASE SAVEPOINT bot_maintenance_account")
+                return False
+            tx.cursor.execute("RELEASE SAVEPOINT bot_maintenance_account")
         tx.account_id, tx.user_id = account_id, user_id
-        tx.cursor.execute("SET LOCAL app.account_id = %s", (account_id or "",))
         tx.cursor.execute("SET LOCAL app.bot_worker = %s", ("on" if account_id is None else "off",))
+        return True
 
     def _request_live(self, tx, request):
         for table, key, value in _object_references(request["response_body"]):
@@ -384,19 +401,27 @@ class BotMaintenance:
         return result
 
     def _expire_events(self, tx, now, counts):
+        tenant_filter, tenant_params = self.store._worker_tenant_filter(tx, "bot_event.account_id")
+        order = ("created_at", "account_id", "task_id", "event_seq")
+        after = " AND (created_at,account_id,task_id,event_seq)>(%s,%s,%s,%s)" if self.event_cursor else ""
         tx.cursor.execute(
-            "SELECT account_id,task_id,event_seq FROM bot_event WHERE created_at<%s ORDER BY created_at LIMIT %s",
-            (now - timedelta(days=self.config.event_retention_days), self.batch_size),
+            f"SELECT account_id,task_id,event_seq,created_at FROM bot_event WHERE created_at<%s{tenant_filter}{after} "
+            f"ORDER BY {','.join(order)} LIMIT %s",
+            (now - timedelta(days=self.config.event_retention_days), *tenant_params,
+             *(self.event_cursor or ()), self.batch_size),
         )
         events = [dict(row) for row in tx.cursor.fetchall()]
+        self.event_cursor = tuple(events[-1][field] for field in order) if len(events) == self.batch_size else None
         for row in events:
             check_deadline()
-            self._bind(tx, row["account_id"])
+            if not self._bind(tx, row["account_id"]):
+                continue
             counts["events"] += tx.delete(
                 "bot_event", {"task_id": row["task_id"], "event_seq": row["event_seq"]}
             )
 
     def _expire_requests(self, tx, now, counts):
+        tenant_filter, tenant_params = self.store._worker_tenant_filter(tx, "bot_request.account_id")
         request_clause = (
             " AND (expires_at,account_id,user_id,operation,request_id)>(%s,%s,%s,%s,%s)"
             if self.request_cursor
@@ -405,8 +430,8 @@ class BotMaintenance:
         tx.cursor.execute(
             sql.SQL(
                 "SELECT * FROM bot_request WHERE expires_at<%s {} ORDER BY expires_at,account_id,user_id,operation,request_id LIMIT %s"
-            ).format(sql.SQL(request_clause)),
-            [now, *(self.request_cursor or ()), self.batch_size],
+            ).format(sql.SQL(tenant_filter + request_clause)),
+            [now, *tenant_params, *(self.request_cursor or ()), self.batch_size],
         )
         requests = [dict(row) for row in tx.cursor.fetchall()]
         self.request_cursor = (
@@ -419,7 +444,8 @@ class BotMaintenance:
         )
         for request in requests:
             check_deadline()
-            self._bind(tx, request["account_id"], request["user_id"])
+            if not self._bind(tx, request["account_id"], request["user_id"]):
+                continue
             if request["operation"] == UPLOAD_OPERATION:
                 file = {
                     **request["response_body"]["file"],
@@ -456,6 +482,7 @@ class BotMaintenance:
             )
 
     def _retire_tasks(self, tx, now, counts):
+        tenant_filter, tenant_params = self.store._worker_tenant_filter(tx, "bot_task.account_id")
         cutoff = now - timedelta(days=self.config.retention_days)
         task_clause = (
             " AND (updated_at,account_id,task_id)>(%s,%s,%s)" if self.task_cursor else ""
@@ -464,8 +491,8 @@ class BotMaintenance:
             sql.SQL(
                 "SELECT account_id,task_id,updated_at FROM bot_task WHERE state IN ('succeeded','failed','cancelled') "
                 "AND updated_at<%s AND finished_at<%s {} ORDER BY updated_at,account_id,task_id LIMIT %s"
-            ).format(sql.SQL(task_clause)),
-            [cutoff, cutoff, *(self.task_cursor or ()), self.batch_size],
+            ).format(sql.SQL(tenant_filter + task_clause)),
+            [cutoff, cutoff, *tenant_params, *(self.task_cursor or ()), self.batch_size],
         )
         old_tasks = [dict(row) for row in tx.cursor.fetchall()]
         self.task_cursor = (
@@ -475,10 +502,12 @@ class BotMaintenance:
         )
         for task in old_tasks:
             check_deadline()
-            self._bind(tx, task["account_id"])
+            if not self._bind(tx, task["account_id"]):
+                continue
             self._retire_task(tx, task["task_id"], cutoff, now, counts)
 
     def _retire_files(self, tx, now, counts):
+        tenant_filter, tenant_params = self.store._worker_tenant_filter(tx, "bot_file.account_id")
         cutoff = now - timedelta(days=self.config.retention_days)
         file_clause = (
             " AND (updated_at,account_id,file_id)>(%s,%s,%s)" if self.file_cursor else ""
@@ -486,8 +515,8 @@ class BotMaintenance:
         tx.cursor.execute(
             sql.SQL(
                 "SELECT account_id,user_id,file_id,updated_at FROM bot_file WHERE updated_at<%s {} ORDER BY updated_at,account_id,file_id LIMIT %s"
-            ).format(sql.SQL(file_clause)),
-            [cutoff, *(self.file_cursor or ()), self.batch_size],
+            ).format(sql.SQL(tenant_filter + file_clause)),
+            [cutoff, *tenant_params, *(self.file_cursor or ()), self.batch_size],
         )
         candidates = [dict(row) for row in tx.cursor.fetchall()]
         self.file_cursor = (
@@ -497,7 +526,8 @@ class BotMaintenance:
         )
         for candidate in candidates:
             check_deadline()
-            self._bind(tx, candidate["account_id"])
+            if not self._bind(tx, candidate["account_id"]):
+                continue
             file = self.store.delete_file_metadata(
                 tx,
                 candidate["file_id"],
@@ -516,6 +546,7 @@ class BotMaintenance:
             self._orphan(tx, item, now)
 
     def _pending_gc(self, tx, _now, _counts):
+        tenant_filter, tenant_params = self.store._worker_tenant_filter(tx, "bot_request.account_id")
         gc_clause = (
             " AND (created_at,account_id,user_id,request_id)>(%s,%s,%s,%s)"
             if self.gc_cursor
@@ -524,8 +555,8 @@ class BotMaintenance:
         tx.cursor.execute(
             sql.SQL(
                 "SELECT * FROM bot_request WHERE operation=%s AND response_body->>'state'='pending' {} ORDER BY created_at,account_id,user_id,request_id LIMIT %s"
-            ).format(sql.SQL(gc_clause)),
-            [GC_OPERATION, *(self.gc_cursor or ()), self.batch_size],
+            ).format(sql.SQL(tenant_filter + gc_clause)),
+            [GC_OPERATION, *tenant_params, *(self.gc_cursor or ()), self.batch_size],
         )
         pending = [dict(row) for row in tx.cursor.fetchall()]
         self.gc_cursor = (
@@ -542,14 +573,19 @@ class BotMaintenance:
         for request in pending:
             file = _gc_file(request["response_body"]["file"])
             try:
-                if file.get("all_revisions") or not file.get("storage_key"):
-                    self.files.delete_file_objects(request["account_id"], file["file_id"])
-                else:
-                    self.files.delete(request["account_id"], file["storage_key"])
                 with self.store.transaction(request["account_id"], request["user_id"]) as tx:
+                    key = {"operation": GC_OPERATION, "request_id": request["request_id"]}
+                    current = tx.get("bot_request", key, True)
+                    if not current or current["response_body"].get("state") != "pending":
+                        continue
+                    file = _gc_file(current["response_body"]["file"])
+                    if file.get("all_revisions") or not file.get("storage_key"):
+                        self.files.delete_file_objects(tx.account_id, file["file_id"])
+                    else:
+                        self.files.delete(tx.account_id, file["storage_key"])
                     tx.update(
                         "bot_request",
-                        {"operation": GC_OPERATION, "request_id": request["request_id"]},
+                        key,
                         {
                             "response_body": {
                                 "file": file,
@@ -559,5 +595,7 @@ class BotMaintenance:
                         },
                     )
                 counts["objects"] += 1
+            except (AccountFenceBusyError, InactiveAccountError):
+                continue
             except Exception:
                 logger.exception("memoryBot file reclamation pending file=%s", file["file_id"])

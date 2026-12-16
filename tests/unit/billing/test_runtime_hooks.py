@@ -85,7 +85,7 @@ def test_authenticated_http_context_reports_quota_warning_and_records_usage(monk
         monkeypatch, tmp_path, billing, account_id="acct-http", admin_api_keys=["acct-http:runtime-admin"],
     )
     session_context = {"messages": [{"role": "user", "content": "Stored context"}]}
-    monkeypatch.setattr(service, "get_session_manager", lambda: SimpleNamespace(
+    monkeypatch.setattr(service, "get_session_manager", lambda ctx=None: SimpleNamespace(
         get_context=lambda session_id, budget, ctx: session_context,
     ))
 

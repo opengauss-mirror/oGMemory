@@ -321,7 +321,7 @@ def test_processing_lock_uses_dedicated_session_advisory_lock(
     mock_pg.connect.return_value = lock_conn
 
     with store.processing_lock("ctx://acme/users/alice/memories/profile"):
-        assert lock_cursor.execute.call_count == 2
+        assert lock_cursor.execute.call_count == 4
 
     assert lock_conn is not pooled_conn
     mock_pg.connect.assert_called_once_with(
@@ -329,9 +329,11 @@ def test_processing_lock_uses_dedicated_session_advisory_lock(
         connect_timeout=5,
     )
     lock_conn.set_session.assert_called_once_with(autocommit=True)
-    assert lock_cursor.execute.call_count == 3
+    assert lock_cursor.execute.call_count == 5
+    assert lock_cursor.execute.call_args_list[2].args[0] == "SELECT pg_try_advisory_lock_shared(%s)"
+    assert "SELECT status = ''active''" in lock_cursor.execute.call_args_list[3].args[0]
     lock_sql, lock_params = lock_cursor.execute.call_args_list[1].args
-    unlock_sql, unlock_params = lock_cursor.execute.call_args_list[2].args
+    unlock_sql, unlock_params = lock_cursor.execute.call_args_list[4].args
     assert lock_sql == "SELECT pg_try_advisory_lock(%s)"
     assert unlock_sql == "SELECT pg_advisory_unlock(%s)"
     assert lock_params == unlock_params

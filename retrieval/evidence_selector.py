@@ -95,16 +95,22 @@ def hydrate_evidence(items, read_memory, ctx, limits=LIMITS, *, read_many=None, 
             entry["reason"] = "graph_snapshot_changed"
             continue
         hydrated_item = {**item, "uri": uri}
-        for key, field in (("abstract", "abstract"), ("overview", "overview"),
-                           ("content", "content_excerpt"), ("category", "category")):
+        for key in ("abstract", "overview", "content", "category", "context_type"):
+            field = "content_excerpt" if key == "content" else key
             value = getattr(block, field, None)
-            if isinstance(value, str):
+            if isinstance(value, str) and (key != "context_type" or value):
                 hydrated_item[key] = value
         metadata = getattr(block, "metadata", None)
         hydrated_item["metadata"] = {
-            **(item.get("metadata") or {}),
+            **{
+                key: value
+                for key, value in (item.get("metadata") or {}).items()
+                if key not in {"when", "who"}
+            },
             **(metadata if isinstance(metadata, dict) else {}),
         }
+        if (item.get("metadata") or {}).get("scene_expanded"):
+            hydrated_item["metadata"]["scene_expanded"] = True
         content = hydrated_item.get("content", "")
         length = _size(content)
         entry.update(content_chars=len(content), content_bytes=length)
@@ -204,7 +210,7 @@ def _render_passage(content, block, start, end):
     return f"{prefix}[chars {start}:{end}]\n{content[start:end]}"
 
 
-def select_evidence(items, query, max_chars, *, embedder_factory=None, limits=LIMITS, fragments=None):
+def select_evidence(items, query, max_chars, *, embedder_factory=None, limits=LIMITS, fragments=None, replay=None):
     """Select complete source spans within Compose's character budget."""
     entries, stats = [], {"embedding_text_count": 0, "embedding_input_bytes": 0,
                           "delivered_uris": [], "delivered_units": []}
@@ -272,13 +278,14 @@ def select_evidence(items, query, max_chars, *, embedder_factory=None, limits=LI
         count = limits.max_blocks - len(focused)
         candidates = focused + [rest[index * len(rest) // count] for index in range(count)]
     scores = {(index, block.start): overlap for index, block, _, overlap in candidates}
+    semantic_candidates = []
     if candidates and query and embedder_factory:
         ranked = sorted(candidates, key=lambda candidate: -candidate[3])
         focused = ranked[:limits.max_embedding_blocks // 2]
         rest = [candidate for candidate in candidates if candidate not in focused]
         count = min(len(rest), limits.max_embedding_blocks - len(focused))
         ranked = focused + [rest[index * len(rest) // count] for index in range(count)]
-        semantic_candidates, used_bytes = [], _size(query)
+        used_bytes = _size(query)
         for candidate in ranked:
             text = _clip(candidate[2], limits.max_block_bytes)
             if len(semantic_candidates) >= limits.max_embedding_blocks:
@@ -305,6 +312,17 @@ def select_evidence(items, query, max_chars, *, embedder_factory=None, limits=LI
             stats.update(ranking="lexical", embedding_error=type(exc).__name__)
     else:
         stats["ranking"] = "lexical" if candidates else "full_content"
+    if replay is not None:
+        from core.evidence import digest
+
+        replay["semantic_enabled"] = embedder_factory is not None
+        replay["semantic_inputs"] = [
+            [index, block.start, block.end, digest(text)] for index, block, text, _ in semantic_candidates
+        ]
+        replay["passages"] = [
+            [index, block.start, block.end, overlap, scores[index, block.start]]
+            for index, block, _, overlap in candidates
+        ]
     stats["passage_count"] = len(candidates)
     for index, (item, header, content, blocks) in enumerate(plans):
         entry = item.get("_evidence_diagnostic", {})
@@ -345,7 +363,7 @@ def select_evidence(items, query, max_chars, *, embedder_factory=None, limits=LI
         if content:
             entry["reason"] = "full_content" if ranges == [[0, len(content)]] else "selected_passages" if ranges else "output_budget"
         if fragments is not None and "_feedback_source" in item:
-            fragments.append((item, body, rendered, sorted(ranges)))
+            fragments.append((item, body, rendered, sorted(ranges), allowance))
         entries.append(rendered)
         if body or not (content or item.get("overview")):
             stats["delivered_uris"].append(canonical_uri(item.get("uri", "")))

@@ -1,11 +1,15 @@
 import hashlib
 import os
 from concurrent.futures import ThreadPoolExecutor
-from threading import Barrier
+from contextlib import closing
+from threading import Barrier, Event
 
+import psycopg2
 import pytest
 
+from core.tenant_scope import account_fence_key
 from memorybot.backup import BotFileBackup, _AGFSBackupFiles
+from memorybot.files import AGFSFileStore
 from memorybot.store import BotStore, new_id
 
 pytestmark = pytest.mark.integration
@@ -86,6 +90,54 @@ def test_concurrent_backups_preserve_each_others_protection(database, share_pool
         store.close()
         if peer is not store:
             peer.close()
+
+
+def test_export_keeps_account_fenced_until_manifest_is_ready(database, monkeypatch):
+    url = os.environ.get("MEMORYBOT_TEST_AGFS_URL")
+    if not url:
+        pytest.skip("MEMORYBOT_TEST_AGFS_URL is not configured")
+    mount = os.getenv("MEMORYBOT_TEST_AGFS_MOUNT", "/local")
+    account, file_id = new_id("backup"), new_id("f")
+    files = AGFSFileStore(url, mount, timeout=5)
+    saved = files.publish(account, file_id, b"exported file", name="source.txt")
+    with closing(BotStore(**database, pool_size=1)) as store:
+        with store.transaction(account, "operator") as tx:
+            task = store.create_task(tx, {
+                "kind": "ingest", "request_id": "ingest", "input": {}, "accepted_authz": {},
+            })
+            tx.insert("bot_file", {
+                **saved, "file_id": file_id, "task_id": task["task_id"],
+                "purpose": "source", "source_kind": "upload", "state": "ready",
+            })
+        backup = BotFileBackup(store, files)
+        ready, release = Event(), Event()
+        protect = backup._protect_marker
+
+        def wait_to_protect(*args):
+            ready.set()
+            assert release.wait(5)
+            protect(*args)
+
+        monkeypatch.setattr(backup, "_protect_marker", wait_to_protect)
+        fence = account_fence_key(account)
+        with ThreadPoolExecutor(1) as worker, closing(psycopg2.connect(database["connection_string"])) as conn:
+            running = worker.submit(backup.export, account, "first")
+            try:
+                assert ready.wait(5)
+                with conn.cursor() as cur:
+                    cur.execute("SELECT pg_try_advisory_lock(%s)", (fence,))
+                    assert cur.fetchone() == (False,)
+            finally:
+                release.set()
+            manifest = running.result(5)
+            with conn.cursor() as cur:
+                cur.execute("SELECT pg_try_advisory_lock(%s)", (fence,))
+                assert cur.fetchone() == (True,)
+            with pytest.raises(ValueError, match="备份标记保护"):
+                files.delete_account_objects(account)
+        assert backup.verify(manifest)["object_count"] == 1
+        assert backup.release(manifest)["released"]
+        assert files.delete_account_objects(account) == {"files": 1}
 
 
 def test_artifact_checkpoint_precedes_file_metadata(database):

@@ -13,6 +13,7 @@ import logging
 import os
 import re as _re
 import threading
+from collections import Counter
 from collections.abc import Mapping
 from concurrent.futures import Future, ThreadPoolExecutor, wait
 from contextlib import ExitStack, contextmanager, nullcontext
@@ -41,6 +42,7 @@ from core.errors import (
     ValidationError,
     WriteCompletionUnconfirmedError,
 )
+from core.lexical import purge_lexical_account
 from core.models import (
     ArchiveRef,
     CandidateMemory,
@@ -102,7 +104,7 @@ from server.auth import (
 from server.control_plane_store import ControlPlaneStore
 from server.internal_tool_usage import InternalToolUsageStore, InternalToolUsageTracker
 from server.mcp_security import CODE_EVIDENCE_UNTRUSTED_NOTICE
-from server.recall_observation import RecallObservation
+from server.recall_observation import RecallObservation, finalize_compose
 from server.tenant_admin import TenantAdminService
 from service.code_file_edit import CodeFileEditService
 from service.code_resource_lifecycle import CodeResourceLifecycleService
@@ -123,7 +125,11 @@ from service.extraction_checkpoint import (
     request_message_id,
 )
 from service.extraction_receipts import read as read_extraction_receipt
-from service.extraction_recovery_discovery import AGENT_TURN_PENDING, AGENT_TURN_TASK
+from service.extraction_recovery_discovery import (
+    AGENT_TURN_PENDING,
+    AGENT_TURN_READY_AT,
+    AGENT_TURN_TASK,
+)
 from service.extraction_retry import (
     MAX_ATTEMPTS,
     ExtractionRetryWorker,
@@ -132,7 +138,6 @@ from service.extraction_retry import (
     source_only_reason,
     source_only_recovery,
 )
-from service.extraction_recovery_discovery import AGENT_TURN_PENDING, AGENT_TURN_READY_AT, AGENT_TURN_TASK
 from service.lifecycle_checkpoint import LifecycleBatchJournal, lifecycle_kind
 from service.tool_output import ToolOutputFilterService, ToolOutputRepository
 from session.models import ArchiveEntry, SessionMessage, SessionWindowState
@@ -583,6 +588,9 @@ def _seed_hit_to_working_set_item(hit: SeedHit) -> dict:
 
 def _retrieved_block_to_seed_hit(hit) -> SeedHit:
     metadata = {"source": "prefetch"}
+    source_metadata = getattr(hit, "metadata", None) or {}
+    if source_metadata.get("scene_expanded"):
+        metadata["scene_expanded"] = True
     if unit_key := memory_unit_key(getattr(hit, "metadata", None)):
         metadata["unit_key"] = unit_key
     return SeedHit(
@@ -861,6 +869,9 @@ class MemoryService:
         defer_start=False,
     ):
         cfg = config or get_config()
+        if cfg.sql_worker_connection_string and (cfg.storage_backend == "sql" or cfg.shared_spaces_enabled):
+            from fs.sql_adapter.resource_identity import validate_sql_role_targets
+            validate_sql_role_targets(cfg)
         _check_shared_agfs_storage(cfg)
         self._cfg = cfg
         self._provider_cfg = ProviderConfig.from_ogmem_config(cfg)
@@ -876,6 +887,9 @@ class MemoryService:
         self._decision_client = None
         self._session_mgr: SessionManager | None = None
         self._sql_pool = None  # Shared pool for all SQL stores
+        self._tenant_session_managers = {}
+        self._sql_worker_pool = None
+        self._tenant_purge_service = None
 
         # Shared embedding provider for the read API and outbox worker.
         self._embedder = None
@@ -998,6 +1012,7 @@ class MemoryService:
         outcome = gate.outcome(active['id']) if active['mode'] == 'import' else None
         if outcome and outcome['phase'] in {'succeeded', 'restored'}:
             self._session_mgr = None
+            self._tenant_session_managers.clear()
             self._extraction_retry = ExtractionRetryWorker(self)
             self._extraction_discovery = None
 
@@ -1019,6 +1034,8 @@ class MemoryService:
         if self._cfg.skill_sedimentation_enabled:
             self._start_skill_sedimentation_worker()
         self.start_extraction_recovery()
+        if self._tenant_purge_enabled() and self._cfg.billing_storage_backend != "agfs":
+            self.get_tenant_purge_service()
         workers = self._restart_migration_workers
         if 'code_sync' in workers:
             self._get_code_workspace_sync_service().start()
@@ -1244,6 +1261,7 @@ class MemoryService:
                     dialect=self._cfg.sql_dialect,
                     deadline=deadline,
                     enforce_db_isolation=self._cfg.tenancy_enforce_db_isolation,
+                    schema_grant_roles=self._sql_runtime_roles(),
                     **schema_options,
                 )
             return self._sql_pool
@@ -1408,11 +1426,43 @@ class MemoryService:
             metadata=metadata,
         )
 
-    def _get_outbox_store(self, fs):
+    def _sql_runtime_roles(self):
+        from contextlib import closing
+        from fs.sql_adapter.dialect import infer_sql_driver_for_dialect_or_dsn
+
+        if not self._cfg.sql_schema_connection_string:
+            return ()
+        driver = infer_sql_driver_for_dialect_or_dsn(self._cfg.sql_dialect, self._cfg.sql_connection_string)
+        if driver.name != "psycopg2":
+            return ()
+        roles = []
+        for dsn in dict.fromkeys(filter(None, (self._cfg.sql_connection_string, self._cfg.sql_worker_connection_string))):
+            with closing(driver.connect(dsn, connect_timeout=5)) as conn, conn.cursor() as cur:
+                cur.execute("SELECT current_user")
+                role, = cur.fetchone()
+                roles.append(role)
+        return tuple(dict.fromkeys(roles))
+
+    def _get_worker_sql_pool(self):
+        if not self._cfg.sql_worker_connection_string:
+            return self._get_shared_sql_pool()
+        with self._init_lock:
+            if self._sql_worker_pool is None:
+                from fs.sql_adapter.pool import SharedConnectionPool
+                self._sql_worker_pool = SharedConnectionPool(
+                    connection_string=self._cfg.sql_worker_connection_string,
+                    pool_size=self._cfg.sql_pool_size,
+                    dialect=self._cfg.sql_dialect,
+                    enforce_db_isolation=self._cfg.tenancy_enforce_db_isolation,
+                    schema_pool=self._get_shared_sql_pool(),
+                )
+            return self._sql_worker_pool
+
+    def _get_outbox_store(self, fs, *, worker=False):
         """Create the appropriate OutboxStore implementation based on config."""
         if self._use_sql_metadata:
             return SQLOutboxStore(
-                pool=self._get_shared_sql_pool(),
+                pool=self._get_worker_sql_pool() if worker else self._get_shared_sql_pool(),
                 fs=fs,
                 per_tenant_cap=self._cfg.outbox_per_tenant_cap,
             )
@@ -1424,6 +1474,11 @@ class MemoryService:
                 invalidate_lexical_scopes=invalidate,
             )
         return None
+
+    def _get_worker_outbox_store(self, fs):
+        if self._cfg.sql_worker_connection_string:
+            return self._get_outbox_store(fs, worker=True)
+        return self._get_outbox_store(fs)
 
     def _invalidate_lexical_scopes(self, scopes) -> None:
         self._get_shared_projection_index().lexical_index.mark_scopes_dirty(scopes)
@@ -1582,13 +1637,26 @@ class MemoryService:
         )
         self._skill_sedimentation_thread.start()
 
+    def _skill_account_scope(self):
+        from core.tenant_selection import TenantSelection
+
+        selection = TenantSelection.from_environment()
+        accounts = self.get_key_manager().get_accounts() if self._cfg.role_control_enabled else ()
+        inactive = {row["account_id"] for row in accounts if row.get("status", "active") != "active"}
+        if selection.mode == "allow":
+            return {"account_ids": [account for account in selection.accounts if account not in inactive]}
+        if selection.mode == "deny":
+            inactive.update(selection.accounts)
+        return {"excluded_account_ids": tuple(sorted(inactive))} if inactive else {}
+
     def _skill_account_ids(self) -> list[str]:
         try:
             trace_store = self._get_trace_event_store()
             if trace_store is None:
                 return []
             return trace_store.list_pending_skill_accounts(
-                limit=max(1, self._cfg.skill_account_workers * 2)
+                **({"account_ids": None} | self._skill_account_scope()),
+                limit=max(1, self._cfg.skill_account_workers * 2),
             )
         except Exception:
             logger.warning("Unable to discover accounts with pending skill work", exc_info=True)
@@ -2566,27 +2634,37 @@ class MemoryService:
                     "failed_nodes": failures, "graph": graph,
                     "reason": reason}
         from extraction.node_processing import NodeProcessingPartialError
+        from service.api import MemoryWriteAPI, accumulate_commit_writes
+
         failures = []
         non_fast_degraded = False
+
+        def semantic_chunks():
+            for index, chunk in enumerate(chunks):
+                slot = f"chunk:{index}"
+                if journal.fast_extraction and isinstance(write_api, MemoryWriteAPI):
+                    yield from write_api.fast_source_parts(chunk, journal.checkpoint(slot), session_time,
+                                                           batch["session_summary"], batch["tool_stats_text"])
+                else:
+                    yield slot, chunk, None
+
         with self._parallel_session_summary(messages, session_time, ctx, session_id, write_api,
                                             journal.checkpoint("summary"),
                                             publication_scope, candidate_future=summary_future) as before_write:
-            for index, chunk in enumerate(chunks):
+            for slot, chunk, source_part in semantic_chunks():
                 check_deadline()
                 try:
                     result = write_api.commit_session(
                         messages=chunk, ctx=ctx, confidence_threshold=.5, wait=True,
                         session_time=session_time, session_summary=batch["session_summary"],
                         tool_stats_text=batch["tool_stats_text"], archive_id=batch["archive_id"],
-                        candidate_checkpoint=journal.checkpoint(f"chunk:{index}"), before_write=before_write,
+                        candidate_checkpoint=journal.checkpoint(slot), before_write=before_write,
+                        **({"fast_source_part": source_part} if source_part is not None else {}),
                         **({"publication_scope": publication_scope} if publication_scope else {}))
                 except NodeProcessingPartialError as exc:
-                    failures.extend({"slot": f"chunk:{index}", **failure} for failure in exc.failures)
+                    failures.extend({"slot": slot, **failure} for failure in exc.failures)
                     continue
-                for key in ("candidates_extracted", "candidates_filtered", "writes_completed",
-                            "writes_skipped", "writes_failed"):
-                    aggregated[key] += result.get(key, 0)
-                aggregated["plans"].extend(result.get("plans", []))
+                accumulate_commit_writes(aggregated, result)
                 if journal.fast_extraction and result.get("degraded"):
                     aggregated.update(degraded=True, recovery_mode=result.get("recovery_mode", "partial"),
                                       reason=result.get("reason", "Fast extraction returned partial results"))
@@ -2596,10 +2674,10 @@ class MemoryService:
                         non_fast_degraded = True
                         aggregated.pop("fast_partial", None)
                     aggregated.setdefault("failed_nodes", []).extend(
-                        {"slot": f"chunk:{index}", **failure} for failure in result.get("failed_nodes", []))
+                        {"slot": slot, **failure} for failure in result.get("failed_nodes", []))
                 if journal.fast_extraction and result.get("deferred_items"):
                     aggregated.setdefault("deferred_items", []).extend(
-                        {"slot": f"chunk:{index}", **item} for item in result.get("deferred_items", []))
+                        {"slot": slot, **item} for item in result.get("deferred_items", []))
         if failures:
             raise NodeProcessingPartialError([], failures)
         return aggregated
@@ -2636,14 +2714,19 @@ class MemoryService:
     def _extraction_recovery_account_ids(self):
         accounts = [self._default_account_id]
         if self._cfg.role_control_enabled:
-            accounts.extend(item["account_id"] for item in self.get_key_manager().get_accounts()
-                            if item.get("account_id"))
+            registered = self.get_key_manager().get_accounts()
+            accounts = [item["account_id"] for item in registered
+                        if item.get("account_id") and item.get("status", "active") == "active"]
+            if self._cfg.root_api_key and all(item["account_id"] != self._default_account_id for item in registered):
+                accounts.append(self._default_account_id)
         else:
             fs = self._get_context_fs()
             enumerate_accounts = getattr(type(fs), "recovery_account_ids", None)
             if enumerate_accounts is not None:
                 accounts.extend(enumerate_accounts(fs))
-        return accounts
+        from core.tenant_selection import TenantSelection
+        selection = TenantSelection.from_environment()
+        return list(dict.fromkeys(account for account in accounts if selection.includes(account)))
 
     def _outbox_poll_accounts(self, store):
         accounts = self._extraction_recovery_account_ids()
@@ -2814,8 +2897,131 @@ class MemoryService:
                 self.get_key_manager(),
                 self.get_control_plane_store(),
                 self.get_audit_service(),
+                checkpoint_sessions=self._checkpoint_account_sessions,
+                discard_sessions=self._discard_account_sessions,
             )
+            if self._admission is not None:
+                self._tenant_admin.suspend_account = self._admission.wrap(
+                    self._tenant_admin.suspend_account, write=True)
         return self._tenant_admin
+
+    def _tenant_purge_enabled(self):
+        from fs.sql_adapter.dialect import infer_sql_driver_for_dialect_or_dsn
+
+        return bool(self._cfg.role_control_enabled and self._use_sql and
+                    infer_sql_driver_for_dialect_or_dsn(
+                        self._cfg.sql_dialect, self._cfg.sql_connection_string,
+                    ).name == "psycopg2")
+
+    @_serialize_lazy_initialization("_tenant_purge_service")
+    def get_tenant_purge_service(self):
+        if not self._tenant_purge_enabled():
+            raise ControlPlaneDisabledError("Tenant deletion requires authenticated openGauss or PostgreSQL storage")
+        if self._cfg.billing_storage_backend == "agfs":
+            raise ControlPlaneDisabledError("Tenant deletion requires SQL billing storage")
+        if self._tenant_purge_service is None:
+            from server.tenant_purge import TenantPurgeService
+            self._tenant_purge_service = TenantPurgeService(
+                self._get_worker_sql_pool(), self.get_key_manager(), self.get_audit_service(),
+                cleanup_external=self._purge_tenant_external,
+                cleanup_indexes=self._purge_tenant_indexes,
+                cleanup_cache=self._purge_tenant_cache,
+            )
+            if self._admission is not None:
+                for name in ("request", "run_once"):
+                    operation = self._admission.wrap(getattr(self._tenant_purge_service, name), write=True)
+                    setattr(self._tenant_purge_service, name, operation)
+            self._tenant_purge_service.start()
+        return self._tenant_purge_service
+
+    _SCENE_LEXICAL_TABLE = "scene_lexical_v1"
+
+    def _scene_lexical_config(self):
+        from copy import copy
+
+        lexical_config = copy(self._cfg)
+        lexical_config.retrieval_lexical_options = {
+            **self._cfg.retrieval_lexical_options,
+            "table_name": self._SCENE_LEXICAL_TABLE,
+        }
+        return lexical_config
+
+    def _purge_tenant_external(self, account_id):
+        from memorybot.config import BotConfig
+        from memorybot.tenant_cleanup import purge_account_files
+        pool = self._get_worker_sql_pool()
+        bot_files = purge_account_files(account_id, config=BotConfig.load(ogmem=self._cfg), pool=pool)
+        if self._cfg.knowledge_base.mode != "external":
+            from server.document_resource_store import SQLDocumentResourceStore
+            bindings = SQLDocumentResourceStore(pool)
+            backends = {base.backend for base, _ in bindings.catalog.list(account_id)}
+            backends.update(backend for backend, _ in bindings.list_unbound_namespaces(account_id))
+            if any(backend.startswith("external/") for backend in backends):
+                raise ControlPlaneDisabledError("External knowledge-base settings are required for tenant cleanup")
+            return {"bot_files": bot_files}
+        from server.document_resource_runtime import create_document_resource_runtime
+        runtime = create_document_resource_runtime(self._cfg, pool=pool)
+        return {**runtime.purge_account(account_id, pool=pool), "bot_files": bot_files}
+
+    def _purge_scene_lexical_index(self, account_id, lexical):
+        scene_index = getattr(self._scene_source, "candidate_index", None)
+        if scene_index is not None and getattr(scene_index, "initialized", True):
+            purge = getattr(scene_index, "delete_account_data", None)
+            if callable(purge):
+                return purge(account_id)
+        if not self._cfg.retrieval_uses_lexical_projection:
+            return None
+        if self._cfg.retrieval_lexical_options.get("table_name") == self._SCENE_LEXICAL_TABLE:
+            return None
+        from providers.lexical_index.sql_index import SQLNativeProjectionStore
+
+        if isinstance(lexical, SQLNativeProjectionStore):
+            deleted = lexical.delete_account_data(account_id, table_name=self._SCENE_LEXICAL_TABLE)
+            invalidate = getattr(scene_index, "invalidate_account", None)
+            if callable(invalidate):
+                invalidate(account_id)
+            return deleted
+        if not self._cfg.scene_enabled or self._cfg.retrieval_lexical_provider == "sqlite_fts":
+            return None
+        from providers.lexical_index.factory import create_lexical_index
+
+        created = self._guard_storage(create_lexical_index(self._scene_lexical_config()))
+        try:
+            return purge_lexical_account(created, account_id)
+        finally:
+            created.close()
+
+    def _purge_tenant_indexes(self, account_id):
+        result = {}
+        vector = self._get_shared_vector_index()
+        purge = getattr(vector, "purge_account_data", None) or getattr(vector, "delete_account_data", None)
+        if callable(purge):
+            result["vector"] = purge(account_id)
+        lexical = self._lexical_index
+        if lexical is None and self._cfg.retrieval_uses_lexical_projection:
+            self._get_shared_projection_index()
+            lexical = self._lexical_index
+        if lexical is not None:
+            result["lexical"] = purge_lexical_account(lexical, account_id)
+        scene_lexical = self._purge_scene_lexical_index(account_id, lexical)
+        if scene_lexical is not None:
+            result["scene_lexical"] = scene_lexical
+        return result
+
+    def _purge_tenant_cache(self, account_id):
+        from providers.embedder.openai_embedder import CachedOpenAIEmbedder
+        from providers.llm.openai_llm import CachedOpenAILLM
+        for provider in (self._embedder, self._llm):
+            if isinstance(provider, (CachedOpenAIEmbedder, CachedOpenAILLM)):
+                provider.clear_cache(account_id)
+        self._discard_account_sessions(account_id)
+        if self._code_retrieval_service is not None:
+            self._code_retrieval_service.invalidate(account_id)
+        scene_index = getattr(self._scene_source, "candidate_index", None)
+        invalidate = getattr(scene_index, "invalidate_account", None)
+        if callable(invalidate):
+            invalidate(account_id)
+        return {"account_id": account_id}
 
     def _read_profile(self, ctx: RequestContext) -> str:
         """Read user profile L2 content directly from storage.
@@ -2895,6 +3101,8 @@ class MemoryService:
             read_api = self.get_read_api()
             agfs_retrieval = self._agfs_retrieval_enabled
             query_vector = None if agfs_retrieval else read_api.prepare_query_vector(query)
+            if self._cfg.retrieval_decision_rerank_enabled:
+                stats["decision_query_vector_available"] = bool(query_vector)
             graph_kwargs = dict(include_debug=True,collect_graph_supplement=True) if self._graph_enabled() else {}
             summary_search = partial(
                 read_api.search_memory, query=query, ctx=ctx, top_k=1,
@@ -3012,7 +3220,15 @@ class MemoryService:
             if observation:
                 observation.failure(exc)
             logger.warning("Working set search failed: %s", exc)
-            return [], [], {}
+            return (
+                [],
+                [],
+                {
+                    "decision_query_vector_available": stats.get(
+                        "decision_query_vector_available", False
+                    )
+                },
+            )
         finally:
             if summary is not None:
                 wait((summary,))
@@ -3168,7 +3384,7 @@ class MemoryService:
 
     def _format_working_set(
         self, working_set: list[dict], budget: dict[str, int], *,
-        query: str = "", delivery_stats: dict | None = None, fragments=None,
+        query: str = "", delivery_stats: dict | None = None, observation=None,
     ) -> str:
         """Build DYNAMIC working set as user message content.
 
@@ -3182,6 +3398,7 @@ class MemoryService:
         """
         if not working_set:
             return ""
+        fragments = observation.fragments if observation else None
         ws_lines = [
             "## Retrieved Memories",
             "The following memories were retrieved from the user's long-term memory. "
@@ -3222,6 +3439,7 @@ class MemoryService:
             evidence, selection_stats = select_evidence(
                 ordinary_items, query, ordinary_budget,
                 embedder_factory=embedder_factory, fragments=fragments,
+                replay=observation.replay if observation else None,
             )
             if delivery_stats is not None:
                 delivery_stats.update(selection_stats)
@@ -3251,10 +3469,13 @@ class MemoryService:
         for item in graph_items:
             body_budget = sum(len(str(item.get(k) or "")) for k in
                               ("uri", "abstract", "overview", "content", "category")) + 4096
-            evidence, graph_stats = select_evidence([item], "", body_budget, fragments=fragments)
+            additions = [] if fragments is not None else None
+            evidence, graph_stats = select_evidence([item], "", body_budget, fragments=additions)
             addition = "\n\n" + evidence if evidence else ""
             if addition and len(ws_text) + len(addition) <= max_chars:
                 ws_text += addition
+                if fragments is not None:
+                    fragments.extend(additions)
                 if delivery_stats is not None:
                     delivery_stats.setdefault("delivered_uris", []).extend(graph_stats["delivered_uris"])
         return ws_text
@@ -3602,13 +3823,49 @@ class MemoryService:
             ctx = replace(ctx, agent_id="")
         return store.read_archive_by_id(archive_id, ctx)
 
+    def _process_utility_rebuild(self, event):
+        from core.feedback import FeedbackAuthorizationPending, feedback_owners, feedback_scope
+        from fs.sql_adapter.feedback_store import SQLFeedbackStore
+
+        # The queue identifies the owner, never the role or the current grants.
+        owner = event.payload["context"]
+        account, user, agent = owner["account_id"], owner["user_id"], owner["agent_id"]
+        if not event.uri.startswith(f"ctx://{account}/users/{user}/"):
+            raise PermissionError("Unrelated feedback event owner")
+        store = SQLFeedbackStore(self._get_shared_sql_pool(), ensure=False, cfg=self._cfg)
+        ctx = RequestContext(account, user, agent, "", event.event_id)
+        authz_rev = None
+        if self._cfg.role_control_enabled:
+            with store._cursor(ctx, write=False) as cur:
+                cur.execute(
+                    "SELECT a.authz_rev FROM cp_users u JOIN cp_accounts a ON a.account_id=u.account_id "
+                    "WHERE u.account_id=%s AND u.user_id=%s AND u.status='active' AND a.status='active'",
+                    (account, user),
+                )
+                row = cur.fetchone()
+                if not row:
+                    raise FeedbackAuthorizationPending("Inactive feedback owner")
+                authz_rev = row[0]
+            visible = self.get_tenant_admin_service().list_visible_agent_ids(account, user, self._cfg)
+            allowed = {ctx.user_space_name(), *(f"agent:{v}" for v in visible)}
+            original = replace(ctx, visible_owner_spaces=tuple(owner.get("visible_owner_spaces", ())))
+            if agent not in visible or not feedback_owners(original).issubset(allowed):
+                raise FeedbackAuthorizationPending("Feedback agent access denied")
+            # Older revocation jobs only named the user. The store checks the exact scope hash.
+            scope = event.payload.get("scope_id")
+            if not scope or scope == feedback_scope(original):
+                ctx = original
+            elif scope != feedback_scope(ctx):
+                ctx = replace(ctx, visible_owner_spaces=tuple(allowed))
+        store.rebuild_from_event(ctx, event.event_id, expected_authz_rev=authz_rev)
+
     def _create_outbox_worker(self, fs):
         from commit.dreaming import Dreaming
         from index.outbox_worker import OutboxWorker
 
         agfs_retrieval = self._agfs_retrieval_enabled
         directory_summary_enabled = bool(getattr(self._cfg, "directory_summary_enabled", False))
-        return OutboxWorker(
+        worker = OutboxWorker(
             vector_index=(self._get_shared_projection_index()
                           if not agfs_retrieval or self._cfg.retrieval_uses_lexical_projection else None),
             embedder=None if agfs_retrieval else self._get_shared_embedder(),
@@ -3638,6 +3895,9 @@ class MemoryService:
                 else None
             ),
         )
+        if self._use_sql_metadata:
+            worker._utility_rebuild_handler = self._process_utility_rebuild
+        return worker
 
     @_serialize_lazy_initialization("_outbox_thread")
     def _start_outbox_worker(self):
@@ -3654,7 +3914,7 @@ class MemoryService:
             fs = self._get_context_fs()
             if fs is None:
                 return
-            outbox_store = self._get_outbox_store(fs)
+            outbox_store = self._get_worker_outbox_store(fs)
             if outbox_store is None:
                 return
 
@@ -3778,7 +4038,7 @@ class MemoryService:
             fs = self._get_context_fs()
             if fs is None:
                 return {"processed": 0, "succeeded": 0, "failed": 0, "skipped": 0}
-            outbox_store = self._get_outbox_store(fs)
+            outbox_store = self._get_worker_outbox_store(fs)
             if outbox_store is None:
                 return {"processed": 0, "succeeded": 0, "failed": 0, "skipped": 0}
 
@@ -3821,6 +4081,10 @@ class MemoryService:
             return self._shutdown_resources(remaining)
 
     def _drain_service_resources(self, remaining) -> bool:
+        if self._tenant_purge_service is not None:
+            if not self._tenant_purge_service.close(timeout=remaining()):
+                return False
+            self._tenant_purge_service = None
         # Scene jobs can still use the outbox and provider clients while stopping.
         if self._scene_manager is not None and not self._scene_manager.stop(timeout=remaining()):
             return False
@@ -3858,12 +4122,38 @@ class MemoryService:
             return False
         return self._agfs_fts is None or self._agfs_fts.close(remaining())
 
-    def _checkpoint_sessions_for_maintenance(self):
-        if self._session_mgr is None:
+    def _discard_account_sessions(self, account_id):
+        with self._init_lock:
+            if account_id == self._default_account_id:
+                self._session_mgr = None
+            else:
+                self._tenant_session_managers.pop(account_id, None)
+
+    def _checkpoint_account_sessions(self, account_id):
+        from fs.sql_adapter.session_mutation import SessionMutationLostError
+        from fs.sql_adapter.tenant_fence import InactiveAccountError
+
+        manager = (self._session_mgr if account_id == self._default_account_id
+                   else self._tenant_session_managers.get(account_id))
+        if manager is None:
             return
-        fallback = RequestContext(self._default_account_id, self._default_user_id,
-                                  self._default_agent_id, '', 'migration', Role.ROOT)
-        self._session_mgr.checkpoint_for_maintenance(fallback, self._session_mutation_scope)
+        keys = self.get_key_manager() if self._cfg.role_control_enabled else None
+        account = keys.get_account(account_id) if keys is not None else None
+        try:
+            if account is None or account.get("status", "active") == "active":
+                fallback = RequestContext(account_id, self._default_user_id,
+                                          self._default_agent_id, '', 'migration', Role.ROOT)
+                manager.checkpoint_for_maintenance(fallback, self._session_mutation_scope)
+                return
+        except (InactiveAccountError, SessionMutationLostError):
+            account = keys.get_account(account_id) if keys is not None else None
+            if account is None or account.get("status", "active") == "active":
+                raise
+        self._discard_account_sessions(account_id)
+
+    def _checkpoint_sessions_for_maintenance(self):
+        for account_id in (self._default_account_id, *self._tenant_session_managers):
+            self._checkpoint_account_sessions(account_id)
 
     def _close_retrieval_resources(self, remaining, *, for_migration=False):
         has_projection = self._lexical_index is not None and self._projection_index is not None
@@ -3896,6 +4186,8 @@ class MemoryService:
         with self._init_lock:
             if self._sql_pool is not None:
                 self._sql_pool.close_all()
+            if self._sql_worker_pool is not None:
+                self._sql_worker_pool.close_all()
             self._outbox_listener = None
             self._outbox_thread = None
             self._outbox_stop.clear()
@@ -3914,8 +4206,20 @@ class MemoryService:
             self._decision_client = self._bind_model_usage(JevDecisionClient(config))
         return self._decision_client
 
-    def _rerank_decision_evidence(self, query, working_set):
+    def _rerank_decision_evidence(self, query, working_set, *, query_vector_available=False):
         if not self._cfg.retrieval_decision_rerank_enabled:
+            return working_set, None
+        config = self._cfg.decision
+        if (
+            config is not None
+            and config.supports_retrieval_capacity()
+            and (
+                self._graph_enabled()
+                or self._agfs_retrieval_enabled
+                or (self._cfg.retrieval_hybrid_enabled and self._cfg.retrieval_semantic_weight <= 0)
+                or not query_vector_available
+            )
+        ):
             return working_set, None
         client = self.get_decision_client()
         if client is None:
@@ -3983,15 +4287,10 @@ class MemoryService:
             config = SceneConfig().merged(self._cfg.scene_options)
             repository = self._guard_storage(SQLSceneRepository(pool))
             provider = self._guard_storage(SQLSceneConfigProvider(pool, default=config))
-            from copy import copy
-
             from providers.lexical_index.factory import create_lexical_index
             from scene.candidate_index import LazySceneIndex, SceneIndexRefresh
 
-            lexical_config = copy(self._cfg)
-            lexical_config.retrieval_lexical_options = {
-                **self._cfg.retrieval_lexical_options, "table_name": "scene_lexical_v1",
-            }
+            lexical_config = self._scene_lexical_config()
             def create_scene_index():
                 return self._guard_storage(create_lexical_index(lexical_config))
 
@@ -4290,19 +4589,25 @@ class MemoryService:
             "outbox_event_id": outbox_event_id,
         }
 
-    def _retrieve_message_evidence(self, query, ctx, *, top_k=15):
+    def _retrieve_message_evidence(self, query, ctx, *, top_k=15, diagnostics=None):
         if getattr(self._cfg, "evidence_enabled", False) is not True:
+            if diagnostics is not None:
+                diagnostics["retrieval"] = "disabled"
             return None
         from service.evidence_service import EvidenceService
 
         query = sanitize_query(query)
         if not query:
+            if diagnostics is not None:
+                diagnostics["retrieval"] = "empty_query"
             return None
         try:
             return EvidenceService(self._get_context_fs()).search(
                 query[:4000], ctx, top_k=min(50, top_k), use_memories=True, use_events=True, use_time=True,
             )
         except Exception as exc:
+            if diagnostics is not None:
+                diagnostics["retrieval"] = "failed"
             logger.warning("Message evidence retrieval failed (%s)", type(exc).__name__)
             return None
 
@@ -4726,7 +5031,7 @@ class MemoryService:
         )
 
     def _code_workspace_index_visible(self, ctx: RequestContext) -> bool:
-        """Fail closed unless the Outbox can prove this account has no unfinished work."""
+        """Fail closed unless the Outbox can prove this account's code index is ready."""
 
         try:
             context_fs = self._get_context_fs()
@@ -4736,11 +5041,11 @@ class MemoryService:
             count_unfinished = getattr(outbox_store, "count_unfinished", None)
             if not callable(count_unfinished):
                 return False
-            if (_HAS_SQL and isinstance(outbox_store, SQLOutboxStore)
-                    and not self._graph_enabled()):
-                # Paused graph work remains visible to task/status APIs, but
-                # is not an outstanding ordinary/code indexing requirement.
-                state = count_unfinished(ctx.account_id, exclude_event_types=["PROJECT_GRAPH"])
+            if _HAS_SQL and isinstance(outbox_store, SQLOutboxStore):
+                excluded = ["REBUILD_UTILITY"]
+                if not self._graph_enabled():
+                    excluded.append("PROJECT_GRAPH")
+                state = count_unfinished(ctx.account_id, exclude_event_types=excluded)
             else:
                 state = count_unfinished(ctx.account_id)
             if not isinstance(state, Mapping):
@@ -4872,49 +5177,68 @@ class MemoryService:
 
     # -- Lifecycle handlers ---------------------------------------------------
 
+    def get_session_manager(self, ctx: RequestContext | None = None) -> SessionManager:
+        if not self._cfg.role_control_enabled:
+            return self._get_default_session_manager()
+        from core.tenant_scope import current_tenant_scope
+        scope = current_tenant_scope()
+        account_id = ctx.account_id if ctx is not None else (scope.account_id if scope else self._default_account_id)
+        if account_id == self._default_account_id:
+            return self._get_default_session_manager()
+        with self._init_lock:
+            manager = self._tenant_session_managers.get(account_id)
+            if manager is None:
+                manager = self._create_session_manager()
+                self._tenant_session_managers[account_id] = manager
+            return manager
+
     @_serialize_lazy_initialization("_session_mgr")
-    def get_session_manager(self) -> SessionManager:
-        """Lazy-init SessionManager with current service dependencies."""
+    def _get_default_session_manager(self) -> SessionManager:
         if self._session_mgr is None:
-            # Ordinary SessionState bridge injection and durable runtime state
-            # are separate concerns. Tool-result externalization needs the
-            # ContextFS-backed runtime_extensions for its Strong Identity Turn
-            # Ledger and TTL state even when the ordinary bridge is disabled.
-            # With externalization disabled, the historical bridge-off path
-            # remains a strict no-op and does not initialize ContextFS.
-            from service.api import MemoryWriteAPI as _CheckpointWriteAPI
-            checkpoint_fs = (self._write_api._fs
-                             if isinstance(self._write_api, _CheckpointWriteAPI) else None)
-            durable_runtime_state_enabled = bool(
-                getattr(self._cfg, "session_state_bridge_enabled", True)
-                or self._tool_result_externalizer is not None
-                or checkpoint_fs is not None
-            )
-            session_state_context_fs = (
-                (lambda: checkpoint_fs) if checkpoint_fs is not None else self._get_context_fs
-                if durable_runtime_state_enabled
-                else None
-            )
-            self._session_mgr = SessionManager(
-                get_llm=self.get_llm,
-                fast_archive=self._fast_extraction_enabled(),
-                get_write_api=self.get_write_api,
-                get_agfs=self._get_context_fs,
-                get_archive_store=self._get_archive_store,
-                archive_store_required=self._use_sql_metadata,
-                get_context_fs=session_state_context_fs,
-                archive_max_count=self._cfg.archive_max_count,
-                archive_merge_threshold=self._cfg.archive_merge_threshold,
-                compression_quality_enabled=self._cfg.compression_quality_enabled,
-                compression_quality_persist_metadata=self._cfg.compression_quality_persist_metadata,
-                session_state_bridge_enabled=getattr(
-                    self._cfg,
-                    "session_state_bridge_enabled",
-                    True,
-                ),
-            )
-            logger.info("SessionManager ready")
+            self._session_mgr = self._create_session_manager()
         return self._session_mgr
+
+    def _create_session_manager(self) -> SessionManager:
+        """Lazy-init SessionManager with current service dependencies."""
+        # Ordinary SessionState bridge injection and durable runtime state
+        # are separate concerns. Tool-result externalization needs the
+        # ContextFS-backed runtime_extensions for its Strong Identity Turn
+        # Ledger and TTL state even when the ordinary bridge is disabled.
+        # With externalization disabled, the historical bridge-off path
+        # remains a strict no-op and does not initialize ContextFS.
+        from service.api import MemoryWriteAPI as _CheckpointWriteAPI
+        checkpoint_fs = (self._write_api._fs
+                         if isinstance(self._write_api, _CheckpointWriteAPI) else None)
+        durable_runtime_state_enabled = bool(
+            getattr(self._cfg, "session_state_bridge_enabled", True)
+            or self._tool_result_externalizer is not None
+            or checkpoint_fs is not None
+        )
+        session_state_context_fs = (
+            (lambda: checkpoint_fs) if checkpoint_fs is not None else self._get_context_fs
+            if durable_runtime_state_enabled
+            else None
+        )
+        manager = SessionManager(
+            get_llm=self.get_llm,
+            fast_archive=self._fast_extraction_enabled(),
+            get_write_api=self.get_write_api,
+            get_agfs=self._get_context_fs,
+            get_archive_store=self._get_archive_store,
+            archive_store_required=self._use_sql_metadata,
+            get_context_fs=session_state_context_fs,
+            archive_max_count=self._cfg.archive_max_count,
+            archive_merge_threshold=self._cfg.archive_merge_threshold,
+            compression_quality_enabled=self._cfg.compression_quality_enabled,
+            compression_quality_persist_metadata=self._cfg.compression_quality_persist_metadata,
+            session_state_bridge_enabled=getattr(
+                self._cfg,
+                "session_state_bridge_enabled",
+                True,
+            ),
+        )
+        logger.info("SessionManager ready")
+        return manager
 
     @_serialize_lazy_initialization("_archive_store")
     def _get_archive_store(self):
@@ -4966,7 +5290,7 @@ class MemoryService:
             logger.warning("_get_agfs_fs failed: %s", exc)
             return None
 
-    def _require_global_session_admin(self, params: dict | None) -> None:
+    def _require_global_session_admin(self, params: dict | None) -> RequestContext | None:
         ctx = (params or {}).get("_ctx")
         auth = self.get_auth_service()
         if not isinstance(ctx, RequestContext):
@@ -4974,6 +5298,7 @@ class MemoryService:
                 raise PermissionError("authenticated context required")
             return
         auth.require_role(ctx, Role.ROOT, Role.ADMIN)
+        return ctx
 
     @_attribute_request_usage
     def prefetch(self, params: dict) -> dict:
@@ -5050,19 +5375,19 @@ class MemoryService:
 
     def session_working_set(self, params: dict | None = None) -> dict:
         params = params or {}
-        self._require_global_session_admin(params)
+        ctx = self._require_global_session_admin(params)
         return {
             "ok": True,
-            "sessions": self.get_session_manager().list_session_working_set(),
+            "sessions": self.get_session_manager(ctx).list_session_working_set(),
         }
 
     def evict_idle_sessions(self, params: dict) -> dict:
-        self._require_global_session_admin(params)
+        ctx = self._require_global_session_admin(params)
         max_idle_seconds = _positive_int(params.get("maxIdleSeconds"), 0)
-        evicted = self.get_session_manager().evict_idle_sessions(
+        evicted = self.get_session_manager(ctx).evict_idle_sessions(
             max_idle_seconds=max_idle_seconds,
             now_iso=params.get("nowIso"),
-            ctx=params.get("_ctx"),
+            ctx=ctx,
         )
         return {"ok": True, "evicted": evicted}
 
@@ -5449,6 +5774,7 @@ class MemoryService:
                 retry_pending=not all_succeeded,
             )
 
+    @finalize_compose
     @_attribute_request_usage
     @_guard_session_mutation
     def compose(self, params: dict) -> dict:
@@ -5458,6 +5784,9 @@ class MemoryService:
         ctx = params.get("_ctx") or self.build_context(params)
         quota = _service_billing_check_quota(self, ctx, MeterKey.OP_MEMORY_SEARCH)
         compose_impl = self._compose_impl if quota is None else partial(self._compose_impl, quota=quota)
+        observation = RecallObservation.start(self, ctx, "compose", "", params)
+        if observation:
+            compose_impl = partial(compose_impl, observation=observation)
         if params.get("_ctx") is None:
             params = {**params, "_ctx": ctx}
         with ExitStack() as stack:
@@ -5468,9 +5797,11 @@ class MemoryService:
             result = _run_with_usage_scope(ctx, compose_impl, params, stage="compose")
         if result.get("ok") is not False:
             _service_billing_record(self, meter_key=MeterKey.OP_MEMORY_SEARCH, stage="compose", ctx=ctx, input_units=1)
+            if observation:
+                result["_recall_observation"] = observation
         return result
 
-    def _compose_impl(self, params: dict, *, quota: QuotaDecision | None = None) -> dict:
+    def _compose_impl(self, params: dict, *, quota: QuotaDecision | None = None, observation=None) -> dict:
         """Assemble memory context for the current turn.
 
         Pipeline with 3-layer architecture:
@@ -5577,6 +5908,9 @@ class MemoryService:
         raw = prompt.strip() if prompt else extract_query(messages)
         query = sanitize_query(raw)
 
+        if observation:
+            observation.query = query
+
         # Step 1: Budget
         token_budget_value = params.get("tokenBudget", 128_000)
         token_budget = TokenBudget(total=token_budget_value)
@@ -5595,11 +5929,7 @@ class MemoryService:
                 archive_count=0,
                 archive_included=False,
             )
-            response = self._to_response(result)
-            observation = RecallObservation.start(self, ctx, "compose", query, params)
-            if observation and ctx:
-                observation.save(response)
-            return response
+            return self._to_response(result)
 
         try:
             ctx = ctx or self.build_context(params)
@@ -5694,7 +6024,6 @@ class MemoryService:
         working_set = []
         summary_items = []
         search_stats: dict = {}
-        observation = RecallObservation.start(self, ctx, "compose", query, params)
         try:
             working_set, summary_items, search_stats = self._search_working_set(
                 query, ctx, **({"observation": observation} if observation else {}),
@@ -5727,6 +6056,7 @@ class MemoryService:
         except Exception as exc:
             logger.warning("assemble pending injection merge failed: %s", exc)
 
+        query_vector_available = search_stats.pop("decision_query_vector_available", False)
         delivery_stats = {}
         if any(item.get("category") != "code" for item in working_set):
             graph_items = [item for item in working_set
@@ -5742,16 +6072,26 @@ class MemoryService:
                 ctx, read_many=read_many, observe=bool(observation),
             )
             if observation:
-                observation.sources.extend(delivery_stats["sources"])
+                observation.hydrated("ordinary", ordinary_items, working_set.copy(), delivery_stats)
             if graph_items:
+                graph_input = graph_items
                 graph_items, graph_delivery = hydrate_evidence(
                     graph_items, lambda uri, read_ctx, **kwargs: self.get_read_api().read_memory(uri, read_ctx, **kwargs),
                     ctx, observe=bool(observation))
                 if observation:
-                    observation.sources.extend(graph_delivery["sources"])
+                    observation.hydrated("graph_neighbors", graph_input, graph_items, graph_delivery)
                 working_set.extend(graph_items)
             search_stats["evidence_delivery"] = delivery_stats
-            working_set, decision_stats = self._rerank_decision_evidence(query, working_set)
+            if observation:
+                observation.decision_input = working_set.copy()
+            working_set, decision_stats = self._rerank_decision_evidence(
+                query,
+                working_set,
+                query_vector_available=query_vector_available,
+            )
+            if observation:
+                observation.decision_output = working_set.copy()
+                observation.replay["decision"] = decision_stats or {"skipped": True}
             if decision_stats is not None:
                 search_stats["decision_rerank"] = decision_stats
 
@@ -5805,35 +6145,76 @@ class MemoryService:
             working_set = self.get_read_api().append_graph_supplement(
                 working_set,query,search_stats,ctx,budget_allocation,
                 lambda items, allocation: self._format_working_set(items, allocation, query=query))
+        if observation and "graph_supplement_delivery" in search_stats:
+            graph = search_stats["graph_supplement_delivery"]
+            if "unavailable_or_unauthorized" in graph.get("rejected_additions", ()):
+                observation.failure(PermissionError())
+            else:
+                observation.replay["graph_supplement"] = graph
+                selection = (search_stats.get("graph_expansion") or {}).get("two_hop_supplement") or {}
+                observation.replay["graph_selected"] = [
+                    {k: row[k] for k in ("uri", "revision", "body_sha256", "hop", "path") if k in row}
+                    for row in selection.get("selected", [])
+                ]
         working_set_msg = ""
         working_budget, message_context = budget_allocation, ""
         available_tokens = budget_allocation.get("working_set", 0)
+        if observation:
+            diagnostics = observation.replay["message"] = dict(
+                budget=budget_allocation.get("working_set"), has_working_set=bool(working_set),
+                retrieval="skipped", render="skipped", used_tokens=0, joined=False)
         if available_tokens > 0:
             try:
-                message_evidence = self._retrieve_message_evidence(query, ctx)
+                message_evidence = self._retrieve_message_evidence(
+                    query, ctx, **({"diagnostics": diagnostics} if observation else {}))
+                if observation and message_evidence is not None:
+                    diagnostics["retrieval"] = "found" if message_evidence.evidence else "empty"
                 if message_evidence is not None and message_evidence.evidence:
                     from retrieval.evidence.context import render_evidence_context
 
                     heading = "## Message Evidence\n"
                     tokens = max(1, available_tokens // 4) if working_set else available_tokens
                     max_chars = min(30000, tokens * 4) - len(heading) - 2
+                    if observation:
+                        diagnostics["max_chars"] = max_chars
                     if max_chars > 0:
                         context = render_evidence_context(message_evidence, max_chars=max_chars)
+                        if observation:
+                            diagnostics["render"] = "rendered" if context.text else "empty"
                         if context.text:
                             message_context = heading + context.text
                             used_tokens = (len(message_context) + 5) // 4
                             working_budget = {**budget_allocation, "working_set": available_tokens - used_tokens}
+                            if observation:
+                                diagnostics["used_tokens"] = used_tokens
             except Exception as exc:
+                if observation:
+                    diagnostics["render"] = "failed"
                 logger.warning("assemble message evidence formatting failed (%s)", type(exc).__name__)
         try:
             working_set_msg = self._format_working_set(
                 working_set, working_budget, query=query, delivery_stats=delivery_stats,
-                **({"fragments": observation.fragments} if observation else {}),
+                **({"observation": observation} if observation else {}),
             )
+            if observation:
+                observation.replay["working_set"] = "rendered" if working_set_msg else "empty"
+                observation.replay["selection"] = {k: delivery_stats[k] for k in (
+                    "ranking", "embedding_error", "embedding_input_bytes", "passage_count",
+                    "output_budget_chars", "output_chars") if k in delivery_stats}
         except Exception as exc:
+            if observation:
+                observation.replay["working_set"] = "failed"
+                observation.failure(exc)
             logger.warning("assemble working_set_msg build failed: %s", exc)
         if message_context and len(working_set_msg) + len(message_context) + 2 <= available_tokens * 4:
             working_set_msg = "\n\n".join(filter(None, (working_set_msg, message_context)))
+            if observation:
+                diagnostics["joined"] = True
+
+        if observation:
+            observation.working_text = working_set_msg
+            observation.budget = working_budget.get("working_set", 0) * 4
+            observation.replay["assembly"] = "fallback"
 
         # Step 4b: Get/compress session state → Layer 2 (updates every N turns)
         session_state_suffix = ""
@@ -6086,13 +6467,27 @@ class MemoryService:
 
             response = self._to_response(result)
             if topic_buffer is not None and injection_snapshot is not None:
+                consumed_uris = delivery_stats.get("delivered_uris", []) if working_set_msg else []
+                consumed_units = (
+                    delivery_stats.get("delivered_units", []) if working_set_msg else []
+                )
+                if (
+                    self._cfg.retrieval_decision_rerank_enabled
+                    and self._cfg.decision is not None
+                    and self._cfg.decision.supports_retrieval_capacity()
+                ):
+                    # Unit rendering also records its URI; only excess occurrences
+                    # represent whole-node delivery. Keep public delivery stats intact.
+                    whole_counts = Counter(consumed_uris)
+                    whole_counts.subtract(unit["uri"] for unit in consumed_units)
+                    consumed_uris = [uri for uri, count in whole_counts.items() if count > 0]
                 topic_buffer.consume_injection(
-                    injection_snapshot, delivery_stats.get("delivered_uris", []) if working_set_msg else [],
-                    delivered_units=delivery_stats.get("delivered_units", []) if working_set_msg else [],
+                    injection_snapshot,
+                    consumed_uris,
+                    delivered_units=consumed_units,
                 )
             if observation:
-                observation.save(response, working_text=working_set_msg,
-                                 budget=working_budget.get("working_set", 0) * 4)
+                observation.replay["assembly"] = "success"
             return response
         except Exception as exc:
             logger.warning("assemble final result construction failed: %s", exc, exc_info=True)
@@ -6107,11 +6502,9 @@ class MemoryService:
                 archive_count=0,
                 archive_included=False,
             )
-            response = self._to_response(result)
             if observation:
                 observation.failure(exc)
-                observation.save(response)
-            return response
+            return self._to_response(result)
 
     def _to_response(
         self,
@@ -6175,13 +6568,19 @@ class MemoryService:
         from fs.sql_adapter.feedback_store import SQLFeedbackStore
 
         if self._feedback_store is None:
-            self._feedback_store = SQLFeedbackStore(self._get_shared_sql_pool())
+            self._feedback_store = SQLFeedbackStore(self._get_shared_sql_pool(), cfg=self._cfg)
         return self._feedback_store
+
+    def feedback_run(self, ctx, registration, next_sequence, *, snapshot=None):
+        """Bind an authenticated host for this request outside the public transport payload."""
+        from server.feedback import controlled_run
+
+        return controlled_run(self._get_feedback_store(), ctx, registration, next_sequence, snapshot)
 
     def submit_feedback(self, params: dict) -> dict:
         from server.feedback import submit
 
-        return submit(self, params.get("_ctx"), params.get("assessment"))
+        return submit(self, params.get("_ctx"), params.get("assessment"), params.get("receipt"), params.get("body"))
 
     def _process_feedback(self, event):
         from server.feedback import process
@@ -6300,9 +6699,10 @@ class MemoryService:
 
         fs = self._get_context_fs()
         with request_usage_scope(RequestContext(**event.payload["context"])):
-            feedback = self._get_feedback_store() if self._cfg.feedback_observation_enabled else None
+            feedback = (self._get_feedback_store if getattr(self._cfg, "feedback_observation_enabled", False)
+                        and self._use_sql else None)
             process_trace_memory(
-                event, feedback_store=feedback, trace_store=self._get_trace_event_store(),
+                event, get_feedback_store=feedback, trace_store=self._get_trace_event_store(),
                 outbox=self._get_outbox_store(fs), fs=fs, llm=self.get_llm(),
                 require_model_quota=require_model_quota,
                 directory_summary_enabled=self._cfg.directory_summary_enabled,
@@ -6352,12 +6752,15 @@ class MemoryService:
             )
             if (getattr(self._cfg, "feedback_observation_enabled", False) and self._use_sql
                     and ctx.agent_id and finalized.get("uri")):
-                from server.feedback import feedback_event
+                from fs.sql_adapter.feedback_store import feedback_event
 
-                bound = replace(ctx, session_id=session_id)
-                event = feedback_event(bound, "ASSESS_TRACE", finalized["uri"])
-                self._get_outbox_store(self._get_context_fs()).register_once(event, bound)
-                self._start_outbox_worker()
+                try:
+                    bound = replace(ctx, session_id=session_id)
+                    event = feedback_event(bound, "ASSESS_TRACE", finalized["uri"])
+                    self._get_outbox_store(self._get_context_fs()).register_once(event, bound)
+                    self._start_outbox_worker()
+                except Exception as exc:
+                    logger.warning("Trace feedback enqueue failed (%s)", type(exc).__name__)
             if self._cfg.agent_memory_enabled and ctx.agent_id and finalized.get("uri"):
                 from server.agent_memory import trace_memory_event
 
@@ -6405,6 +6808,11 @@ class MemoryService:
 
     @contextmanager
     def _session_mutation_scope(self, ctx, *, refresh=True):
+        with request_usage_scope(ctx), self._session_mutation_lock(ctx, refresh=refresh) as guard:
+            yield guard
+
+    @contextmanager
+    def _session_mutation_lock(self, ctx, *, refresh):
         import time
 
         from fs.sql_adapter.session_mutation import active_session_guard
@@ -9917,7 +10325,7 @@ class MemoryService:
                 )
                 trace_store = self._get_trace_event_store()
                 worker_status["scheduler_backlog"] = (
-                    trace_store.count_skill_work_accounts() if trace_store else None
+                    trace_store.count_skill_work_accounts(**self._skill_account_scope()) if trace_store else None
                 )
                 info["skill_sedimentation"] = worker_status
                 if not worker_status["thread_alive"]:

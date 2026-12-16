@@ -55,10 +55,10 @@ def check_uri_access(
     if not owner_id:
         return True
 
-    # Session URIs are account-scoped, but state URIs require matching session_id
+    # Session state and its checkpoint artifacts share the session boundary.
     if owner_type == "sessions":
         category = components.get("category", "")
-        if category == "state":
+        if category in {"state", "stage_result"}:
             return owner_id == ctx.session_id
         return True
 

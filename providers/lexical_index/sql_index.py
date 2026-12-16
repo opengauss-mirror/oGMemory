@@ -676,58 +676,13 @@ class SQLNativeProjectionStore:
                 self._closed = True
             return ok
 
-    @staticmethod
-    def _parse_search_path(raw: str, current_user: str) -> list[str]:
-        schemas: list[str] = []
-        for part in str(raw or "").split(","):
-            token = part.strip()
-            if not token:
-                continue
-            if len(token) >= 2 and token[0] == '"' and token[-1] == '"':
-                name = token[1:-1].replace('""', '"')
-            else:
-                name = token.lower()
-            schemas.append(current_user if name == "$user" else name)
-        return schemas
+    def _connection_target(self, conn, *, grant_target_schema="", grant_roles=()):
+        from fs.sql_adapter.resource_identity import sql_database_target
 
-    def _connection_target(
-        self,
-        conn,
-        *,
-        grant_target_schema: str = "",
-        grant_roles: tuple[str, ...] = (),
-    ) -> tuple[str, str]:
         try:
-            with conn.cursor() as cur:
-                cur.execute(
-                    "SELECT current_database(), current_user, current_schema(), current_setting('search_path')"
-                )
-                row = cur.fetchone()
-                if not row:
-                    return ("", "")
-                database = str(row[0] or "")
-                user = str(row[1] or "")
-                current = str(row[2] or "")
-                if (
-                    grant_target_schema
-                    and current != grant_target_schema
-                    and grant_roles
-                    and user in grant_roles
-                ):
-                    candidates = self._parse_search_path(str(row[3] or ""), user)
-                    if grant_target_schema in candidates:
-                        cur.execute(
-                            "SELECT nspname, pg_catalog.has_schema_privilege(oid, 'USAGE') "
-                            "FROM pg_catalog.pg_namespace WHERE nspname = ANY(%s)",
-                            (candidates,),
-                        )
-                        accessible = {
-                            str(item[0]) for item in cur.fetchall()
-                            if item[1] or str(item[0]) == grant_target_schema
-                        }
-                        resolved = next((name for name in candidates if name in accessible), "")
-                        return (database, resolved)
-                return (database, current)
+            return sql_database_target(
+                conn, grant_target_schema=grant_target_schema, grant_roles=grant_roles,
+            )[:2]
         finally:
             self._rollback_preserving(conn)
 

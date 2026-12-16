@@ -16,6 +16,7 @@
 | [记忆写入与异步索引设计](memory-pipeline.md) | 实体/偏好卡片格式、两阶段节点处理、写回执、Outbox 异步投影与 `DirectorySummarizer` 摘要流 |
 | [Dreaming 后台整理与召回快照复用设计](dreaming.md) | 证据置信度与价值评分、等价/互补合并、时态压制与历史读取、冷热退役恢复与 `ContextReader` 批读复用 |
 | [存储抽象、缓存运行时与离线迁移设计](storage-and-cache.md) | `ContextFS` 双存储、AGFS 目录规范 v1（4 步原子写序与 `RepairJob`）、`cache_runtime`/CacheFS 与离线迁移协调/恢复 |
+| [数据库租户隔离](tenant-isolation.md) | 数据库角色与行级安全策略、租户索引、后台任务和账户生命周期 |
 | [检索、上下文编排与技能沉淀设计](context-and-skills.md) | L0/L1/L2 分层与原生 BM25 混合检索、8 槽位预算与两阶段压缩、工具结果外置化 v2、技能沉淀（Worked Examples IR）与 Agent 经验记忆 |
 | [记忆关系图与场景运行时设计](graph-and-scene.md) | SQL 语义关系图（`SemanticContextGraph`）、异构图（`MemoryGraph` + 增量 PageRank）与场景记忆运行时（`Scene Runtime`） |
 | [代码理解与知识库资源设计](knowledge-and-code.md) | 白名单代码工作区同步、四路融合检索（`full`/`candidate_local`）、精确编辑与知识库文档资源（`DocumentBackend`/RAGFlow/SQL CAS） |
@@ -330,7 +331,7 @@ flowchart LR
 2. **混合与无向量召回（`SeedRetriever`）**：`default` 模式下支持纯向量检索，或在 `retrieval.hybrid_enabled: true` 时并行查询向量库与倒排索引（`opengauss_native` BM25 / `sqlite_fts`）并按加权 RRF（`rrf_k=60`）融合；`vector_free` 模式直接走 AGFS + SQLite FTS5 或字面扫描。
 3. **L0/L1 → L2 分层展开（`HierarchicalSearcher`）**：利用聚焦的 L0 摘要与 L1 概述作为目录路标递归展开子节点，通过分数传播公式将强匹配父主题的信号传递给其下 L2 正文，解决长文档向量信号被稀释的召回盲区。配置 `retrieval.expand_hierarchy: false` 可关闭展开直查 L2。
 4. **热度与有效事实过滤**：结合 `hotness_score`（默认半衰期 7 天、`hotness_alpha=0.2`）、Dreaming `recall_eligible()` 时效判定及 `current_fact_ranking` 排序，优先返回当前有效、高信噪比证据。
-5. **可选增强与重排**：按部署配置依次叠加场景记忆补充、语义关系图一/二跳邻居（零检索期 LLM）及 JEV 决策重排（`retrieval.decision_rerank_enabled: true`，仅重排已水合普通记忆候选，不改变准入与预算）。
+5. **可选增强与重排**：按部署配置依次叠加场景记忆补充、语义关系图一/二跳邻居（零检索期 LLM）及 JEV 决策重排（`retrieval.decision_rerank_enabled: true`，通用模型仅排序；固定容量 JEV 1.14 模型对授权水合普通记忆及摘要分批评分，保留概率 >= 0.35 并保底前三条，沿用原生准入与预算）。
 
 ### 5.3 四级优先级 Token 预算与 KV-Cache 友好排布
 

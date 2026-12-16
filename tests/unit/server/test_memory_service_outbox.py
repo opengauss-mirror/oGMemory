@@ -25,7 +25,7 @@ def test_start_outbox_worker_uses_sql_notify_listener(monkeypatch):
     fake_outbox.supports_batch_claim = True
 
     monkeypatch.setattr(service, "_get_context_fs", lambda: fake_fs)
-    monkeypatch.setattr(service, "_get_outbox_store", lambda fs: fake_outbox)
+    monkeypatch.setattr(service, "_get_outbox_store", lambda fs, **kwargs: fake_outbox)
 
     fake_listener = Mock()
     fake_listener_cls = Mock(return_value=fake_listener)
@@ -84,6 +84,7 @@ def test_shared_sql_pool_receives_configured_dialect_and_isolation(monkeypatch):
         dialect="opengauss",
         deadline=None,
         enforce_db_isolation=True,
+        schema_grant_roles=(),
     )
 
 

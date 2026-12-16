@@ -496,20 +496,37 @@ class SQLSceneJobStore(_SQLStore):
         raise KeyError(job_id)
 
     def summary(self, account_id: str, owner_space: str) -> dict:
+        # At READ COMMITTED the queue and its jobs must come from one statement snapshot.
         with self._transaction(account_id) as cursor:
-            queue = self._load(cursor, account_id, owner_space)
-            result = queue.summary(account_id, owner_space)
-            last_job = queue._scope(account_id, owner_space).get("last_job")
-            if last_job:
-                cursor.execute("SELECT payload FROM scene_jobs WHERE account_id=%s AND job_id=%s",
-                               (account_id, last_job))
-                row = cursor.fetchone()
-                result["last_job"] = job_to_dict(job_from_dict(_json(row[0]))) if row else None
             cursor.execute(
-                "SELECT payload FROM scene_jobs WHERE account_id=%s AND owner_space=%s "
-                "ORDER BY updated_at DESC, job_id LIMIT 10", (account_id, owner_space))
-            result["recent_jobs"] = [job_to_dict(job_from_dict(_json(row[0]))) for row in cursor.fetchall()]
-            return result
+                """
+                WITH recent AS (
+                    SELECT payload, updated_at, job_id FROM scene_jobs
+                    WHERE account_id=%s AND owner_space=%s
+                    ORDER BY updated_at DESC, job_id LIMIT 10
+                )
+                SELECT s.queue, a.payload, p.payload,
+                       (SELECT json_agg(payload ORDER BY updated_at DESC, job_id) FROM recent)
+                FROM scene_scopes s
+                LEFT JOIN scene_jobs a ON a.account_id=s.account_id AND a.owner_space=s.owner_space
+                                      AND a.job_id=s.queue->>'active'
+                LEFT JOIN scene_jobs p ON p.account_id=s.account_id AND p.owner_space=s.owner_space
+                                      AND p.job_id=s.queue->>'last_job'
+                WHERE s.account_id=%s AND s.owner_space=%s
+                """,
+                (account_id, owner_space, account_id, owner_space))
+            row = cursor.fetchone()
+
+        queue = InMemorySceneJobStore()
+        if row:
+            queue._scope(account_id, owner_space).update(_json(row[0]))
+            for payload in row[1:3]:
+                if payload:
+                    job = job_from_dict(_json(payload))
+                    queue._jobs[job.job_id] = job
+        recent = _json(row[3]) if row and row[3] else []
+        return {**queue.summary(account_id, owner_space),
+                "recent_jobs": [job_to_dict(job_from_dict(item)) for item in recent]}
 
 
 class SQLSceneConfigProvider(_SQLStore):

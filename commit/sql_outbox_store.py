@@ -21,6 +21,10 @@ from core.tenant_selection import TenantSelection
 from fs.sql_adapter.dialect import infer_sql_driver_for_dialect_or_dsn
 from fs.sql_adapter.driver import decode_json_value, decode_utc_timestamp
 from fs.sql_adapter.pool import PoolAdapterMixin, sql_transaction_outcome, sql_write_settled
+from fs.sql_adapter.tenant_fence import (
+    AccountFenceBusyError, InactiveAccountError, account_fence_scope,
+    lock_active_account, try_session_account_fence,
+)
 
 try:
     import psycopg2
@@ -674,6 +678,9 @@ class SQLOutboxStore(PoolAdapterMixin):
                 )
                 rows = cur.fetchall()
             conn.commit()
+        except InactiveAccountError:
+            conn.rollback()
+            return []
         except Exception:
             conn.rollback()
             raise
@@ -1009,13 +1016,14 @@ class SQLOutboxStore(PoolAdapterMixin):
         else:
             conn = driver.connect(self._connection_string, connect_timeout=_PROCESSING_LOCK_CONNECT_TIMEOUT_SECONDS, autocommit=True)
         acquired = False
+        lifetime = ExitStack()
         lock_key = _uri_processing_lock_key(node_uri)
         try:
             deadline = time.monotonic() + timeout_seconds
             with conn.cursor() as cur:
                 if d.capabilities.supports_rls:
-                    cur.execute("SELECT set_config('app.account_id', %s, false)",
-                                (self._extract_account_id(node_uri),))
+                    account_id = self._extract_account_id(node_uri)
+                    cur.execute("SELECT set_config('app.account_id', %s, false)", (account_id,))
                 lock_key = _uri_processing_lock_key(node_uri, db_name=self._lock_database_name(cur))
                 while True:
                     acquired = d.try_session_lock(cur, lock_key)
@@ -1027,12 +1035,24 @@ class SQLOutboxStore(PoolAdapterMixin):
                         exc.write_not_started = True
                         raise exc
                     time.sleep(min(_PROCESSING_LOCK_POLL_SECONDS, remaining))
+                if d.capabilities.supports_rls:
+                    if not try_session_account_fence(conn, cur, account_id):
+                        exc = AccountFenceBusyError("Tenant lifecycle operation in progress")
+                        exc.write_not_started = True
+                        raise exc
+                    lifetime.enter_context(account_fence_scope(conn, account_id))
+                    try:
+                        lock_active_account(conn, cur, account_id, wait=False)
+                    except InactiveAccountError as exc:
+                        exc.write_not_started = True
+                        raise
             token = _PROCESSING_CONNECTIONS.set({**connections, (self._connection_string, node_uri): conn})
             try:
                 yield
             finally:
                 _PROCESSING_CONNECTIONS.reset(token)
         finally:
+            lifetime.close()
             if acquired and not driver.is_closed(conn):
                 try:
                     with conn.cursor() as cur:
@@ -1053,7 +1073,7 @@ class SQLOutboxStore(PoolAdapterMixin):
         with ExitStack() as stack:
             try:
                 stack.enter_context(self.processing_lock(event.uri, timeout_seconds=0))
-            except TimeoutError:
+            except (TimeoutError, AccountFenceBusyError, InactiveAccountError):
                 yield False
                 return
             if getattr(event, "_outbox_claim", None) is not None:

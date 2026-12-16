@@ -6,6 +6,7 @@ import re
 from datetime import UTC, datetime
 from itertools import islice
 
+from core.agent_visibility import agent_readers, shared_agent_ids
 from core.models import RequestContext, Role
 from server.api_keys import APIKeyManager
 from server.audit import AuditService
@@ -13,10 +14,13 @@ from server.control_plane_store import ControlPlaneStore
 
 
 class TenantAdminService:
-    def __init__(self, key_manager: APIKeyManager, store: ControlPlaneStore, audit: AuditService):
+    def __init__(self, key_manager: APIKeyManager, store: ControlPlaneStore, audit: AuditService,
+                 *, checkpoint_sessions=None, discard_sessions=None):
         self._key_manager = key_manager
         self._store = store
         self._audit = audit
+        self._checkpoint_sessions = checkpoint_sessions
+        self._discard_sessions = discard_sessions
 
     def list_accounts(self, ctx: RequestContext, *, limit=None, after="", q="") -> dict:
         self._require_root(ctx)
@@ -41,12 +45,33 @@ class TenantAdminService:
 
     def get_account(self, ctx: RequestContext, account_id: str) -> dict:
         self._require_account_admin(ctx, account_id)
+        account = self._key_manager.get_account(account_id)
+        if account is None:
+            raise FileNotFoundError("account not found")
         users = self._key_manager.get_users(account_id)
         return {
             "account_id": account_id,
             "user_count": len(users),
-            "status": "active",
+            "status": account.get("status", "active"),
+            "authz_rev": account.get("authz_rev", 1),
         }
+
+    def suspend_account(self, ctx: RequestContext, account_id: str) -> dict:
+        self._require_root(ctx)
+        self._validate_id(account_id, "account_id")
+        current = self._key_manager.get_account(account_id)
+        if self._checkpoint_sessions is not None and current and current.get("status", "active") == "active":
+            self._checkpoint_sessions(account_id)
+        account = self._key_manager.set_account_status(account_id, "suspended")
+        if self._discard_sessions is not None:
+            self._discard_sessions(account_id)
+        self._audit.record(
+            account_id, actor=ctx.user_id, target=f"account:{account_id}",
+            action="account_suspended", result="success", trace_id=ctx.trace_id,
+            details={"authz_rev": account.get("authz_rev", 1)},
+        )
+        return {"account_id": account_id, "status": "suspended",
+                "authz_rev": account.get("authz_rev", 1)}
 
     def require_active_account(
         self, ctx: RequestContext, account_id: str, *, admin_only: bool = True
@@ -55,12 +80,11 @@ class TenantAdminService:
             self._require_account_admin(ctx, account_id)
         elif self._normalize_role(ctx.role) != Role.ROOT and ctx.account_id != account_id:
             raise PermissionError("account access denied")
-        for account in self._key_manager.get_accounts():
-            if account["account_id"] == account_id:
-                if account.get("status", "active") != "active":
-                    raise PermissionError("account is inactive")
-                return
-        raise FileNotFoundError("account not found")
+        account = self._key_manager.get_account(account_id)
+        if account is None:
+            raise FileNotFoundError("account not found")
+        if account.get("status", "active") != "active":
+            raise PermissionError("account is inactive")
 
     def create_user(self, ctx: RequestContext, account_id: str, user_id: str, role: str = "user") -> dict:
         self._require_account_admin(ctx, account_id)
@@ -332,17 +356,16 @@ class TenantAdminService:
 
     def list_visible_agent_ids(self, account_id: str, user_id: str, cfg) -> list[str]:
         payload = self._store.read_json(self._store.agents_path(account_id), {"agents": {}})
-        visible: list[str] = []
-        agents = payload.get("agents", {})
-        shared = set(cfg.agent_shared_list) if cfg.role_control_enabled and cfg.agent_shared_mode == "user" else set()
-        for agent_id, meta in sorted(agents.items()):
-            if (user_id and meta.get("owner_user_id") == user_id) or agent_id in shared:
-                visible.append(agent_id)
-        return visible
+        users = frozenset({user_id})
+        shared = shared_agent_ids(cfg)
+        return [
+            agent_id for agent_id, meta in sorted(payload.get("agents", {}).items())
+            if agent_readers(users, agent_id, meta.get("owner_user_id"), shared)
+        ]
 
     @staticmethod
     def is_agent_shared(cfg, agent_id: str) -> bool:
-        return cfg.role_control_enabled and cfg.agent_shared_mode == "user" and agent_id in set(cfg.agent_shared_list)
+        return agent_id in shared_agent_ids(cfg)
 
     def _require_root(self, ctx: RequestContext) -> None:
         if self._normalize_role(ctx.role) != Role.ROOT:

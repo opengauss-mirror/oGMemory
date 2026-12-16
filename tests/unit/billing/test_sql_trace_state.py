@@ -61,7 +61,8 @@ def test_trace_pricing_reads_and_updates_projection_under_account_lock(dialect, 
     ledger = next(i for i, sql in enumerate(commands) if "idempotency_key = ANY(" in sql)
     write = next(i for i, sql in enumerate(commands) if "INTO billing_credit_events" in sql)
     hydrate, project = (i for i, sql in enumerate(commands) if sql.startswith("UPDATE billing_trace_totals"))
-    assert lock < hydrate < read < ledger < write < project
+    account_lock = commands.index("SELECT pg_advisory_xact_lock_shared(%s)")
+    assert account_lock < lock < hydrate < read < ledger < write < project
     assert pool.log[hydrate][1] == (50, 1000, account, scope, version)
     assert pool.log[ledger][1] == (account, [first.idempotency_key, event.idempotency_key])
     assert pool.log[project][1] == (50, 0, account, scope, version)

@@ -371,3 +371,30 @@ def test_target_operations_reject_overlapping_attachment_scope(instance, tmp_pat
         with pytest.raises(PackageError, match='attachment.*overlap'):
             operation(source)
     assert migration.gate.status() is None
+
+
+def test_preflight_checks_the_registered_lexical_sql_connection(instance, tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from core.lexical import LexicalSQLResources
+    from service.migration.package import PackageError
+
+    service, migration, _ = instance
+    source = package(tmp_path)
+    service._cfg.retrieval_lexical_provider = 'opengauss_native'
+    declared = LexicalSQLResources('lexical-connection', ('lexical_rows',), ('lexical_generation',))
+    lexical = SimpleNamespace(migration_sql_resources=lambda: declared)
+    monkeypatch.setattr(service, '_get_shared_projection_index', lambda: SimpleNamespace(lexical_index=lexical))
+
+    def check():
+        raise PackageError('SQL recovery requires a database administrator with RLS bypass')
+
+    def open_sql(connection, tables, lifetime, *, sequences, recovery_write_scope):
+        assert connection == declared.connection_string
+        assert tables == declared.tables and sequences == declared.sequences
+        return SimpleNamespace(check_compatibility=check)
+
+    monkeypatch.setattr('service.migration.bundle._sql_backup', open_sql)
+    with pytest.raises(PackageError, match='lexical: SQL recovery requires a database administrator'):
+        migration.preview(source)
+    assert migration.gate.status() is None

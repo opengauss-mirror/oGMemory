@@ -66,7 +66,8 @@ def test_sql_nul_rejected_before_any_write(tmp_path, field):
 
 @pytest.mark.parametrize('field', ['text', 'metadata_value', 'metadata_key', 'message',
                                    'archive_metadata', 'reason'])
-def test_sql_accepts_literal_escape(tmp_path, field):
+def test_sql_accepts_literal_escape(tmp_path, field, monkeypatch):
+    monkeypatch.setattr('service.migration.bundle.check_sql_recovery', lambda *args: None)
     path = package(tmp_path, field, r'a\u0000b')
     target, _ = sql_target()
     target.preview(path)
@@ -135,13 +136,14 @@ def test_relation_mirrors_once_per_source_across_commits():
 
 @pytest.mark.parametrize('payload', ['text', 'filters', 'metadata', 'model', 'archived',
                                    'disabled', 'unprojected', 'archive'])
-def test_agfs_sql_vector_checks_only_projected_strings(tmp_path, payload):
+def test_agfs_sql_vector_checks_only_projected_strings(tmp_path, payload, monkeypatch):
     from types import SimpleNamespace
 
     from providers.vector_index.opengauss_index import OpenGaussVectorIndex
     from service.migration.rebuild import Rebuilder
     from tests.unit.service.migration.test_engine import Indexes
 
+    monkeypatch.setattr('service.migration.bundle.check_vector_recovery', lambda _: None)
     row, archived = node(), archive()
     value = 'before\x00after'
     if payload in {'text', 'archived', 'disabled'}:
@@ -226,6 +228,7 @@ def test_sql_mutations_keep_only_unconfirmed_write_permits(tmp_path, operation, 
     with pytest.raises(type(failure)) as caught:
         if operation == "backup":
             scope = lambda: gate.mutation("task", component="sql-restore:content", settled=sql_write_settled)
+            cursor.fetchone.return_value = ("PostgreSQL 16.0",)
             backup = SQLBackup(conn, "public", ["context_nodes"], recovery_write_scope=scope)
             backup._restore_prevalidated(tmp_path, {"layout": [], "order": [], "sequences": []})
         elif operation == "restore":

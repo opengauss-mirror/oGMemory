@@ -11,7 +11,8 @@ import threading
 import uuid
 from contextlib import nullcontext
 from copy import copy, deepcopy
-from dataclasses import replace
+from dataclasses import asdict, replace
+from datetime import datetime
 from providers.llm_observation import correlate_extraction_calls
 
 from typing import Optional, Protocol
@@ -20,14 +21,17 @@ from commit import CandidatePipeline, ContextWriter, OutboxStore
 from commit.context_writer import ArchivePreparationRequired
 from commit.write_receipts import WriteDeadlineExceededError, WriteNotStartedError, receipt_plan
 from core.errors import (
-    ConcurrentModificationError, ExtractionIncompleteError, MemoryCardFormatError,
+    ConcurrentModificationError, ExtractionBudgetError, ExtractionIncompleteError, MemoryCardFormatError,
     OperationDeadlineExceededError, WriteRejectedBeforePersistenceError,
 )
 from core.evidence_query import MessageEvidenceResult
 from core.interfaces import LLM, CandidateExtractor, ContextFS
 from core.logging_config import get_logger
+from core.model_stage import stage_digest
 from core.models import CandidateMemory, RequestContext, WritePlan
 from core.operation_deadline import check_deadline, remaining_seconds
+from service.fast_resume import FastCommitInterrupted, FastCommitReceipt, FastPartRejected, accumulate_commit_writes
+from extraction.prefetch import ProfileBudgetError
 from extraction import Extractor
 from extraction.node_processing import NodeProcessor, NodeProcessingPartialError, serialized_topics, topic_directory_scope
 
@@ -184,6 +188,32 @@ internal_tool_usage_tracker: Optional tracker for oGMem internal tool calls
     def _session_writer(self):
         return self._fast_writer or self._writer
 
+    def fast_source_parts(self, messages, checkpoint, session_time, session_summary, tool_stats_text):
+        """Freeze oversized semantic slices independently of the original archive."""
+        if checkpoint.record is None and self._fast_extraction:
+            journal, slot = checkpoint.journal, checkpoint.slot
+            extractor = self._fast_extractor
+            ctx = getattr(journal, "ctx", None)
+
+            def range_tree(key, batch, part=None, bound=None):
+                stored = journal.batch.get("fast_source_ranges", {}).get(key)
+                if stored is None and key not in journal.batch.get("slots", {}):
+                    required = extractor.profile_context(ctx)
+                    if bound is None or required:
+                        stored = extractor.source_ranges(messages, session_time, session_summary, tool_stats_text,
+                                                         required=required, bound=bound, batch=batch)
+                        if stored:
+                            journal.mutate(lambda data: data.setdefault("fast_source_ranges", {}).update({key: stored}))
+                if stored:
+                    for index, (child, source) in enumerate(extractor.source_parts(messages, stored, parent=part)):
+                        yield from range_tree(f"{key}/{index}", child, source, stored[index])
+                else:
+                    yield key, batch, part
+
+            yield from range_tree(slot, messages)
+            return
+        yield checkpoint.slot, messages, None
+
     def _create_extractors(self) -> list[CandidateExtractor]:
         """Create default extractors for the pipeline.
 
@@ -193,7 +223,7 @@ internal_tool_usage_tracker: Optional tracker for oGMem internal tool calls
         if self._fast_extraction:
             from extraction.fast import FastExtractor
 
-            return [FastExtractor(
+            self._fast_extractor = FastExtractor(
                 self._llm,
                 schema_registry=self._schema_registry,
                 fs=self._fs,
@@ -202,7 +232,8 @@ internal_tool_usage_tracker: Optional tracker for oGMem internal tool calls
                 uri_resolver=self._writer._identity_resolver.uris,
                 activation_enabled=self._graph_enabled,
                 card_format_enabled=self._card_format_enabled,
-            )]
+            )
+            return [self._fast_extractor]
         try:
             from extraction.prompts import PromptManager
             pm = PromptManager()
@@ -266,6 +297,10 @@ internal_tool_usage_tracker: Optional tracker for oGMem internal tool calls
         before_write=None,
         *,
         publication_scope=None,
+        fast_source_part=None,
+        resume_id: str | None = None,
+        _on_fast_write_start=None,
+        _fast_pending=None,
     ) -> dict:
         """Commit a conversation session to memory.
 
@@ -284,6 +319,7 @@ internal_tool_usage_tracker: Optional tracker for oGMem internal tool calls
             session_summary: Optional summary of previously extracted content.
             tool_stats_text: Optional tool usage statistics text.
             archive_id: Optional archive_id for provenance tracking.
+            resume_id: Receipt from FastCommitInterrupted. Resubmit the same messages and extraction options.
 
         Returns:
             Dict with write results:
@@ -309,7 +345,9 @@ internal_tool_usage_tracker: Optional tracker for oGMem internal tool calls
             if archive_id is not None and archive_id != checkpoint_archive_id:
                 raise RecoveryNeedsConfirmationError("archive_id differs from the extraction checkpoint")
             archive_id = checkpoint_archive_id
-        if archive_id is None:
+        if resume_id is not None and (not self._fast_extraction or candidate_checkpoint is not None or fast_source_part is not None):
+            raise ValueError("resume_id requires a direct Fast commit")
+        if archive_id is None and resume_id is None:
             from session.session_manager import generate_archive_id
             archive_id = generate_archive_id()
 
@@ -321,6 +359,78 @@ internal_tool_usage_tracker: Optional tracker for oGMem internal tool calls
             result = _commit_result(archive_id, extracted, filtered, candidate_count, plans)
             result["evidence"] = diagnostics
             return self._complete_commit_result(result, wait)
+
+        def signature(requested_time):
+            return stage_digest([messages, confidence_threshold, str(requested_time), session_summary, tool_stats_text,
+                                 self._card_format_enabled, self._graph_enabled])
+
+        def commit_parts(receipt, effective_time):
+            bounds, combined = receipt.bounds, receipt.result
+            index = receipt.next_part
+            parts = self._fast_extractor.source_parts(messages, bounds[index:])
+            while index < len(bounds):
+                batch, part = next(parts)
+                publishing = False
+
+                def begin_write():
+                    nonlocal publishing
+                    check_deadline()
+                    if not publishing:
+                        receipt.save("publishing")
+                        check_deadline()
+                    publishing = True
+
+                try:
+                    result = self.commit_session(
+                        batch, ctx, confidence_threshold, session_time=effective_time,
+                        session_summary=session_summary, tool_stats_text=tool_stats_text,
+                        archive_id=combined["archive_id"], before_write=before_write, _on_fast_write_start=begin_write,
+                        publication_scope=publication_scope, fast_source_part=part,
+                        _fast_pending=receipt.pending)
+                except FastCommitInterrupted:
+                    raise
+                except Exception as exc:
+                    if isinstance(exc, ProfileBudgetError) and not publishing and receipt.pending is None:
+                        try:
+                            children = self._fast_extractor.source_ranges(
+                                messages, effective_time, session_summary, tool_stats_text, bound=bounds[index],
+                                batch=batch, required=exc.required)
+                        except ExtractionBudgetError as budget_error:
+                            raise FastCommitInterrupted(str(budget_error), receipt) from budget_error
+                        if children:
+                            receipt.refine(children)
+                            parts = self._fast_extractor.source_parts(messages, bounds[index:], parent=part)
+                            continue
+                    if isinstance(exc, FastPartRejected):
+                        receipt.pending = exc.pending
+                        publishing = False
+                    receipt.next_part = index
+                    receipt.save("publishing" if publishing else "ready")
+                    raise FastCommitInterrupted(str(exc), receipt) from exc
+                receipt.complete_part(result)
+                index = receipt.next_part
+            return self._complete_commit_result(combined, wait)
+
+        if resume_id is not None:
+            receipt = FastCommitReceipt(self._fs, ctx, resume_id)
+            with receipt.lock():
+                receipt.load()
+                if archive_id is not None and archive_id != receipt.result["archive_id"]:
+                    raise ValueError("archive_id differs from the interrupted commit")
+                legacy_time = receipt.session_time is None and receipt.signature == signature(None)
+                if not legacy_time and receipt.signature != signature(session_time):
+                    raise ValueError("Fast recovery messages or extraction options changed")
+                if receipt.cursor_recovered:
+                    receipt.save(receipt.state)
+                if receipt.state == "completed":
+                    return self._complete_commit_result(receipt.result, wait)
+                if receipt.state != "ready":
+                    raise FastCommitInterrupted("Fast write outcome requires confirmation", receipt)
+                effective_time = datetime.fromisoformat(receipt.session_time) if receipt.session_time else session_time
+                if effective_time is None:
+                    raise ValueError("supply the original session_time for this older Fast receipt")
+                receipt.session_time = effective_time.isoformat()
+                return commit_parts(receipt, effective_time)
 
         fast_diagnostics: dict = {}
 
@@ -334,6 +444,8 @@ internal_tool_usage_tracker: Optional tracker for oGMem internal tool calls
                     "confidence_threshold": confidence_threshold,
                     "diagnostics": fast_diagnostics,
                 }
+                if fast_source_part is not None:
+                    execution_options["extractor_options"]["source_part"] = fast_source_part
             return self._pipeline.extract(
                 messages, ctx, session_time=session_time,
                 session_summary=session_summary,
@@ -390,6 +502,13 @@ internal_tool_usage_tracker: Optional tracker for oGMem internal tool calls
             partial_filtered += filtered_count
             others_complete |= partial.record["others_complete"]
         accepted = candidate_checkpoint.load() if candidate_checkpoint is not None else None
+        completed_plans = []
+        if _fast_pending:
+            accepted = ([CandidateMemory(**c) for c in _fast_pending["candidates"]],
+                        _fast_pending["extracted"], _fast_pending["filtered"])
+            completed_plans = [WritePlan(**p) for p in _fast_pending["plans"]]
+            fast_failures = _fast_pending["failures"]
+            fast_deferred = _fast_pending["deferred"]
         if accepted is None:
             # Extraction must finish before the first accepted candidate is written.
             from extraction.tools import ExtractionRuntime
@@ -409,6 +528,23 @@ internal_tool_usage_tracker: Optional tracker for oGMem internal tool calls
 
                     try:
                         candidates = extract()
+                    except ExtractionBudgetError:
+                        if candidate_checkpoint is not None or fast_source_part is not None:
+                            raise
+                        effective_time = session_time or datetime.now()
+                        bounds = self._fast_extractor.source_ranges(
+                            messages, effective_time, session_summary, tool_stats_text,
+                            required=self._fast_extractor.profile_context(ctx))
+                        if not bounds:
+                            raise
+                        receipt = FastCommitReceipt(self._fs, ctx)
+                        receipt.bounds = bounds
+                        receipt.signature = signature(session_time)
+                        receipt.session_time = effective_time.isoformat()
+                        receipt.result = _commit_result(archive_id, 0, 0, 0, [])
+                        with receipt.lock():
+                            receipt.start()
+                            return commit_parts(receipt, effective_time)
                     except FastPartialError as exc:
                         candidates = self._pipeline._validate_candidates(
                             exc.candidates, ctx, allow_session_summary=True)
@@ -518,10 +654,10 @@ internal_tool_usage_tracker: Optional tracker for oGMem internal tool calls
                                                            **checkpoint_options)
         else:
             filtered, extracted_count, filtered_count = accepted
-            if self._fast_extraction:
+            if candidate_checkpoint is not None and self._fast_extraction:
                 fast_failures = list(candidate_checkpoint.record.get("node_failures", []))
                 fast_deferred = list(candidate_checkpoint.record.get("deferred_items", []))
-            if self._graph_enabled:
+            if candidate_checkpoint is not None and self._graph_enabled:
                 candidate_checkpoint.restore_relation_tracking()
             if before_write is not None:
                 before_write()
@@ -531,7 +667,7 @@ internal_tool_usage_tracker: Optional tracker for oGMem internal tool calls
 
         # Proposals are transient ingestion inputs, never persisted as node metadata.
         from extraction.relation_proposals import take
-        extraction_proposals = take(deduplicated)
+        extraction_proposals = _fast_pending["proposals"] if _fast_pending else take(deduplicated)
         # Step 4: Write candidates (ContextWriter handles outbox registration internally)
         graph_batch = nullcontext()
         if self._graph_enabled and publication_scope is None:
@@ -546,7 +682,19 @@ internal_tool_usage_tracker: Optional tracker for oGMem internal tool calls
                     publication_scope=publication_scope)
             elif self._fast_extraction:
                 with publish(), topic_scope():
-                    plans = self._write_fast_uncheckpointed_candidates(deduplicated, ctx)
+                    if _on_fast_write_start is not None:
+                        _on_fast_write_start()
+                    try:
+                        plans = self._write_fast_uncheckpointed_candidates(
+                            deduplicated, ctx, completed_plans if _on_fast_write_start else None)
+                    except FastPartRejected as exc:
+                        exc.pending = {"candidates": [asdict(c) for c in deduplicated],
+                                       "plans": [{"action": p.action, "target_uri": p.target_uri,
+                                                  "merged_fields": p.merged_fields} for p in exc.completed_plans],
+                                       "extracted": extracted_count, "filtered": filtered_count,
+                                       "failures": fast_failures, "deferred": fast_deferred,
+                                       "proposals": extraction_proposals}
+                        raise
             else:
                 with publish(), topic_scope():
                     plans = self._session_writer.write_candidates(deduplicated, ctx)
@@ -722,19 +870,19 @@ internal_tool_usage_tracker: Optional tracker for oGMem internal tool calls
             merged_fields={"status": "fast_partial_degraded", "fast_failure": cls._fast_failure(candidate, error)},
         )
 
-    def _write_fast_uncheckpointed_candidates(self, candidates, ctx):
+    def _write_fast_uncheckpointed_candidates(self, candidates, ctx, completed_plans=None):
         from core.errors import OperationDeadlineExceededError
 
-        plans = []
-        for candidate in candidates:
+        plans = list(completed_plans or ())
+        for candidate in candidates[len(plans):]:
             for attempt in range(3):
                 try:
                     plans.append(self._session_writer.write_candidate(candidate, ctx))
                     break
-                except OperationDeadlineExceededError:
-                    raise
                 except (ConcurrentModificationError, ValueError) as exc:
                     if not self._is_fast_target_conflict(candidate, exc):
+                        if completed_plans is not None:
+                            raise
                         logger.error(
                             "Failed to write candidate %s/%s: %s",
                             candidate.category, candidate.routing_key, exc,
@@ -753,6 +901,12 @@ internal_tool_usage_tracker: Optional tracker for oGMem internal tool calls
                     plans.append(self._fast_degraded_plan(candidate, exc))
                     break
                 except Exception as exc:
+                    if completed_plans is not None:
+                        if isinstance(exc, (WriteNotStartedError, WriteRejectedBeforePersistenceError)):
+                            raise FastPartRejected(str(exc), plans) from exc
+                        raise
+                    if isinstance(exc, OperationDeadlineExceededError):
+                        raise
                     logger.error(
                         "Failed to write candidate %s/%s: %s",
                         candidate.category, candidate.routing_key, exc,
@@ -1091,6 +1245,7 @@ internal_tool_usage_tracker: Optional tracker for oGMem internal tool calls
         session_time=None,
         session_summary: str = "",
         tool_stats_text: str = "",
+        *, resume_id: str | None = None,
     ) -> str:
         """Fire-and-forget version of commit_session.
 
@@ -1118,6 +1273,7 @@ internal_tool_usage_tracker: Optional tracker for oGMem internal tool calls
                     session_time=session_time,
                     session_summary=session_summary,
                     tool_stats_text=tool_stats_text,
+                    **({"resume_id": resume_id} if resume_id else {}),
                 )
                 with self._tasks_lock:
                     self._tasks[task_id] = {"status": "completed", "result": result}
@@ -1125,10 +1281,31 @@ internal_tool_usage_tracker: Optional tracker for oGMem internal tool calls
                 logger.error("commit_session_async failed for task %s: %s", task_id, exc, exc_info=True)
                 with self._tasks_lock:
                     self._tasks[task_id] = {"status": "failed", "error": str(exc)}
+                    if isinstance(exc, FastCommitInterrupted):
+                        self._tasks[task_id]["progress"] = exc.progress
 
         t = threading.Thread(target=_run, daemon=True, name=f"commit-{task_id[:8]}")
         t.start()
         return task_id
+
+    def list_fast_commit_ids(self, ctx: RequestContext) -> list[str]:
+        """Discover unfinished direct Fast submissions for this session after a restart."""
+        parent = f"ctx://{ctx.account_id}/sessions/{ctx.session_id}/stage_results"
+        after = None
+        ids = []
+        while page := self._fs.list_node_summaries_page(parent, ctx, limit=100, after_uri=after):
+            ids.extend(n.metadata["fast_resume_id"] for n in page
+                       if n.metadata.get("fast_resume_id") and n.metadata.get("fast_status") != "completed"
+                       and n.metadata.get("owner_user_id") == ctx.user_id
+                       and n.metadata.get("owner_agent_id") == ctx.agent_id)
+            after = page[-1].uri
+        return ids
+
+    def get_fast_commit_status(self, resume_id: str, ctx: RequestContext) -> dict:
+        """Read durable progress for an interrupted direct Fast commit."""
+        receipt = FastCommitReceipt(self._fs, ctx, resume_id)
+        receipt.load()
+        return receipt.status()
 
     def get_task_status(self, task_id: str) -> dict | None:
         """Check status of an async commit_session task."""

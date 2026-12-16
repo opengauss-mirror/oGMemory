@@ -205,6 +205,7 @@ storage:
   # Bot state uses this SQL connection with either canonical memory backend.
   connection_string: "host=127.0.0.1 port=15432 dbname=ogmemory user=gaussdb password=CHANGE_ME"  # [local]
   # schema_connection_string: ""  # STORAGE_SCHEMA_CONNECTION_STRING; schema owner for the same database
+  # worker_connection_string: ""  # STORAGE_WORKER_CONNECTION_STRING; ogmem_worker role
   # For MySQL, grant SELECT, INSERT, UPDATE, DELETE on the application database to the runtime account.
   pool_size: 5                   # [all]
   trace_max_turn_events: 128     # [all] first + newest events retained per finalized turn (2-1024)
@@ -225,6 +226,12 @@ agfs:
 index:
   interval: 15                   # [all] polling interval (seconds)
   workers: 1                     # [all]
+
+deployment:
+  mode: development              # development / production
+
+tenancy:
+  # enforce_db_isolation: true    # default follows deployment.mode
 
 # ---- Identity / Multi-tenant [all] ----
 identity:

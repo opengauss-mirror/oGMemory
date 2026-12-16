@@ -158,7 +158,7 @@ def run(out, dsn, count, warmup):
         with store._cursor(ctx, write=False) as cur:
             cur.execute("SELECT version()")
             summary["database"] = cur.fetchone()[0]
-            cur.execute("SELECT COUNT(*) FROM feedback_manifests WHERE account_id=%s", (ctx.account_id,))
+            cur.execute("SELECT COUNT(*) FROM feedback_log WHERE kind='manifest' AND account_id=%s", (ctx.account_id,))
             summary["stored"] = cur.fetchone()[0]
         if summary["stored"] != (count + warmup) * len(EXPECTED):
             raise ValueError("Manifest count does not match the observed requests")

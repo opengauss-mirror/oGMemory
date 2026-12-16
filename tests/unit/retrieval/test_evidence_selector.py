@@ -213,3 +213,26 @@ def test_evidence_limits_report_admitted_bytes_and_candidates():
     assert stats["admitted_content_bytes"] == 12
     assert stats["candidate_limit_skipped"] == 2
     assert stats["sources"][2]["reason"] == "total_byte_limit"
+
+
+@pytest.mark.parametrize(
+    "metadata", [{}, None, [], {"when": "", "who": " "}, {"when": "current", "who": "Alice"}]
+)
+@pytest.mark.parametrize("context_type,scene", [("SKILL", True), ("MEMORY", False), ("", True)])
+@pytest.mark.parametrize("stored_scene", [False, None])
+def test_hydration_authority_and_scene(metadata, context_type, scene, stored_scene):
+    from copy import deepcopy
+
+    source = {"when": "stale", "who": "old", "unit_key": "K", "scene_expanded": scene}
+    original = {"uri": "ctx://acct/resources/card", "metadata": source, "context_type": "RESOURCE"}
+    stored = dict(metadata, scene_expanded=stored_scene) if isinstance(metadata, dict) else metadata
+    before = deepcopy((original, stored))
+    block = SimpleNamespace(content_excerpt="Full text", metadata=stored, context_type=context_type)
+    hydrated, _ = hydrate_evidence([original], lambda *a, **kw: block, _ctx())
+    fields = stored if isinstance(stored, dict) else {}
+    expected = {"unit_key": "K", "scene_expanded": scene, **fields}
+    if scene:
+        expected["scene_expanded"] = True
+    assert hydrated[0]["metadata"] == expected
+    assert hydrated[0]["context_type"] == (context_type or "RESOURCE")
+    assert (original, stored) == before

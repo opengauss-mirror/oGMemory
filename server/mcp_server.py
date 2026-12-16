@@ -53,6 +53,7 @@ from server.mcp_security import (
     headers_from_mcp_context,
     identity_from_mcp_context,
 )
+from server.mcp_tools import _validate_request_size
 from server.mcp_tools import delete_memory as delete_memory_tool
 from server.mcp_tools import delete_skill as delete_skill_tool
 from server.mcp_tools import edit_file as edit_file_tool
@@ -1175,13 +1176,16 @@ def create_mcp_server(
 
         if getattr(cfg, "feedback_observation_enabled", False):
             @mcp.tool(name="ogm_submit_feedback")
-            def submit_feedback(session_id: str, assessment: dict[str, Any],
+            def submit_feedback(session_id: str, assessment: dict[str, Any] | None = None,
+                                receipt: dict[str, Any] | None = None, body: str | None = None,
                                 agent_id: str | None = None, ctx: Context | None = None) -> dict[str, Any]:
-                """Submit explicit user feedback about a task, tool step or returned memory item."""
-                request_ctx = build_mcp_context(
+                """Submit a user assessment or a regular injection receipt from a bound host."""
+                params = dict(session_id=session_id, agent_id=agent_id, assessment=assessment, receipt=receipt, body=body)
+                _validate_request_size(service, params)
+                params["_ctx"] = build_mcp_context(
                     service, {"session_id": session_id, "agent_id": agent_id}, **_auth_kwargs_from_context(ctx),
                 )
-                return service.submit_feedback({"_ctx": request_ctx, "assessment": assessment})
+                return service.submit_feedback(params)
 
         @mcp.tool(name="ogm_get_write_request_status")
         def get_write_request_status(session_id: str, client_request_id: str,

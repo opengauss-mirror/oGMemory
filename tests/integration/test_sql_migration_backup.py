@@ -415,3 +415,178 @@ def test_parent_backup_leaves_unselected_inheritance_child_alone(tmp_path):
             cur.execute(sql.SQL("DROP SCHEMA IF EXISTS {} CASCADE").format(sql.Identifier(schema)))
         conn.commit()
         conn.close()
+
+
+@pytest.mark.integration
+def test_sql_recovery_rejects_a_role_with_filtered_visibility(tmp_path):
+    from contextlib import closing
+
+    import psycopg2
+    from psycopg2 import sql
+
+    dsn = os.environ.get('MIGRATION_TEST_ADMIN_DSN')
+    if not dsn:
+        pytest.skip('MIGRATION_TEST_ADMIN_DSN is required')
+    schema = 'rls_' + uuid.uuid4().hex
+    role = schema + '_owner'
+    with closing(psycopg2.connect(dsn)) as conn, conn.cursor() as cur:
+        cur.execute("SELECT version()")
+        if 'opengauss' in cur.fetchone()[0].lower():
+            pytest.skip('This regression exercises PostgreSQL FORCE RLS and COPY')
+        try:
+            cur.execute(sql.SQL('CREATE ROLE {}').format(sql.Identifier(role)))
+            cur.execute(sql.SQL('CREATE SCHEMA {} AUTHORIZATION {}').format(sql.Identifier(schema), sql.Identifier(role)))
+            table = sql.Identifier(schema, 'tenant_rows')
+            cur.execute(sql.SQL('CREATE TABLE {} (account_id text PRIMARY KEY)').format(table))
+            cur.execute(sql.SQL("INSERT INTO {} VALUES ('alpha'), ('beta')").format(table))
+            cur.execute(sql.SQL('ALTER TABLE {} OWNER TO {}').format(table, sql.Identifier(role)))
+            cur.execute(sql.SQL('ALTER TABLE {} ENABLE ROW LEVEL SECURITY').format(table))
+            cur.execute(sql.SQL('ALTER TABLE {} FORCE ROW LEVEL SECURITY').format(table))
+            cur.execute(sql.SQL(
+                "CREATE POLICY tenant_only ON {} USING (account_id = current_setting('app.account_id', true))"
+            ).format(table))
+            conn.commit()
+            backup = SQLBackup(conn, schema, ['tenant_rows'])
+            destination = tmp_path / 'complete'
+            manifest = backup.capture(destination)
+            assert set((destination / 'table-0.csv').read_text().splitlines()) == {'alpha', 'beta'}
+            cur.execute(sql.SQL('SET ROLE {}').format(sql.Identifier(role)))
+            conn.commit()
+            cur.execute(sql.SQL('SELECT count(*) FROM {}').format(table))
+            assert cur.fetchone()[0] == 0
+            conn.rollback()
+            with pytest.raises(PackageError, match='cannot read all rows of tenant_rows'):
+                backup.check_compatibility()
+            with pytest.raises(PackageError, match='cannot read all rows of tenant_rows'):
+                backup.capture(tmp_path / 'incomplete')
+            with pytest.raises(PackageError, match='cannot read all rows of tenant_rows'):
+                backup.restore(destination, manifest)
+        finally:
+            conn.rollback()
+            cur.execute('RESET ROLE')
+            cur.execute(sql.SQL('DROP SCHEMA IF EXISTS {} CASCADE').format(sql.Identifier(schema)))
+            cur.execute(sql.SQL('DROP ROLE IF EXISTS {}').format(sql.Identifier(role)))
+            conn.commit()
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize('with_fk', [False, True])
+def test_sql_backup_rejects_trace_rows_that_the_enabled_parent_trigger_cannot_restore(tmp_path, with_fk):
+    from contextlib import closing
+
+    import psycopg2
+    from psycopg2 import sql
+
+    dsn = os.environ.get('MIGRATION_TEST_ADMIN_DSN')
+    if not dsn:
+        pytest.skip('MIGRATION_TEST_ADMIN_DSN is required')
+    schema = 'trace_backup_' + uuid.uuid4().hex
+    with closing(psycopg2.connect(dsn)) as conn, conn.cursor() as cur:
+        try:
+            cur.execute(sql.SQL('CREATE SCHEMA {}').format(sql.Identifier(schema)))
+            cur.execute(sql.SQL('SET search_path TO {}').format(sql.Identifier(schema)))
+            cur.execute("CREATE TABLE trace_sessions (uri text PRIMARY KEY, account_id text NOT NULL)")
+            parent_fk = " REFERENCES trace_sessions(uri)" if with_fk else ""
+            cur.execute(f"CREATE TABLE trace_session_events (evidence_uri text{parent_fk}, account_id text NOT NULL)")
+            # The older foreign key requires a parent URI but ignores account ownership.
+            cur.execute("INSERT INTO trace_sessions VALUES ('trace', 'original')")
+            cur.execute("INSERT INTO trace_session_events VALUES ('trace', 'other')")
+            cur.execute("""
+                CREATE FUNCTION require_visible_trace_parent() RETURNS trigger AS $$
+                BEGIN
+                    IF NOT EXISTS (SELECT 1 FROM trace_sessions WHERE uri=NEW.evidence_uri
+                                   AND account_id=NEW.account_id) THEN
+                        RAISE EXCEPTION 'Trace event requires a visible parent trace';
+                    END IF;
+                    RETURN NEW;
+                END
+                $$ LANGUAGE plpgsql
+            """)
+            cur.execute("CREATE TRIGGER require_visible_trace_parent BEFORE INSERT OR UPDATE ON trace_session_events "
+                        "FOR EACH ROW EXECUTE PROCEDURE require_visible_trace_parent()")
+            conn.commit()
+            backup = SQLBackup(conn, schema, ['trace_sessions', 'trace_session_events'])
+            with pytest.raises(PackageError, match='without a same-account parent'):
+                backup.check_compatibility()
+            with pytest.raises(PackageError, match='without a same-account parent'):
+                backup.capture(tmp_path / 'invalid')
+            cur.execute("UPDATE trace_session_events SET account_id='original'")
+            conn.commit()
+            backup.check_compatibility()
+            manifest = backup.capture(tmp_path / 'valid')
+            assert manifest['order'] == ['trace_sessions', 'trace_session_events']
+            backup.restore(tmp_path / 'valid', manifest)
+        finally:
+            conn.rollback()
+            cur.execute(sql.SQL('DROP SCHEMA IF EXISTS {} CASCADE').format(sql.Identifier(schema)))
+            conn.commit()
+
+
+@pytest.fixture
+def lexical_sequence_schema():
+    from contextlib import closing
+
+    import psycopg2
+    from psycopg2 import sql
+
+    dsn = os.environ.get("MIGRATION_TEST_ADMIN_DSN")
+    if not dsn:
+        pytest.skip("MIGRATION_TEST_ADMIN_DSN is required")
+    schema = 'seq_scope_' + uuid.uuid4().hex
+    with closing(psycopg2.connect(dsn)) as conn, conn.cursor() as cur:
+        try:
+            cur.execute(sql.SQL('CREATE SCHEMA {}').format(sql.Identifier(schema)))
+            cur.execute(sql.SQL('SET search_path TO {}').format(sql.Identifier(schema)))
+            cur.execute('CREATE TABLE documents (id int PRIMARY KEY)')
+            cur.execute('CREATE SEQUENCE lexical_generation')
+            conn.commit()
+            yield conn, schema
+        finally:
+            conn.rollback()
+            cur.execute('RESET ROLE')
+            cur.execute(sql.SQL('DROP SCHEMA IF EXISTS {} CASCADE').format(sql.Identifier(schema)))
+            conn.commit()
+
+
+def test_lexical_sequence_recovery_requires_read_and_restore_privileges(lexical_sequence_schema):
+    from psycopg2 import sql
+
+    conn, schema = lexical_sequence_schema
+    role = schema + '_reader'
+    with conn.cursor() as cur:
+        cur.execute("SELECT version()")
+        if 'opengauss' in cur.fetchone()[0].lower():
+            pytest.skip('PostgreSQL sequence ACLs')
+        try:
+            cur.execute(sql.SQL('CREATE ROLE {}').format(sql.Identifier(role)))
+            cur.execute(sql.SQL('GRANT USAGE ON SCHEMA {} TO {}').format(sql.Identifier(schema), sql.Identifier(role)))
+            cur.execute(sql.SQL('GRANT SELECT, INSERT, DELETE ON documents TO {}').format(sql.Identifier(role)))
+            cur.execute(sql.SQL('GRANT USAGE ON SEQUENCE lexical_generation TO {}').format(sql.Identifier(role)))
+            conn.commit()
+            backup = SQLBackup(conn, schema, ['documents'], sequences=('lexical_generation',))
+            for grant_select in (False, True):
+                if grant_select:
+                    cur.execute(sql.SQL('GRANT SELECT ON SEQUENCE lexical_generation TO {}').format(sql.Identifier(role)))
+                cur.execute(sql.SQL('SET ROLE {}').format(sql.Identifier(role)))
+                conn.commit()
+                with pytest.raises(PackageError, match='requires SELECT and UPDATE on sequence.*lexical_generation'):
+                    backup.check_compatibility()
+                cur.execute('RESET ROLE')
+                conn.commit()
+        finally:
+            conn.rollback()
+            cur.execute('RESET ROLE')
+            cur.execute(sql.SQL('DROP OWNED BY {}').format(sql.Identifier(role)))
+            cur.execute(sql.SQL('DROP ROLE IF EXISTS {}').format(sql.Identifier(role)))
+            conn.commit()
+
+
+def test_sql_recovery_preflight_rejects_missing_lexical_sequence(lexical_sequence_schema, tmp_path):
+    conn, schema = lexical_sequence_schema
+    backup = SQLBackup(conn, schema, ['documents'], sequences=('lexical_generation',))
+    backup.check_compatibility()
+    backup.capture(tmp_path / 'complete')
+    with conn, conn.cursor() as cur:
+        cur.execute('DROP SEQUENCE lexical_generation')
+    with pytest.raises(PackageError, match='cannot read sequence.*lexical_generation'):
+        backup.check_compatibility()

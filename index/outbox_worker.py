@@ -26,12 +26,13 @@ from datetime import UTC, datetime, timedelta
 from typing import Protocol, cast
 
 from billing.context import BillingContext, billing_scope
-from billing.models import MeterKey, QuotaDecision
+from billing.models import MeterKey, QuotaDecision, QuotaExceededError
 from core.dreaming_evidence import matches_node_version
 from core.errors import NodeNotFoundError, WriteRejectedBeforePersistenceError
 from core.interfaces import LLM, ContextFS, Embedder, VectorIndex
 from core.models import IndexRecord, OutboxEvent, RequestContext
 from core.projection_ownership import projection_owner
+from fs.sql_adapter.tenant_fence import AccountFenceBusyError, InactiveAccountError
 from index.index_record_builder import _extract_account_id
 from index.vector_projection import VectorProjection
 from providers.token_tracker import (
@@ -152,6 +153,7 @@ class OutboxWorker:
         self._bm25_index = bm25_index if embedder is not None else None
         self._agent_memory_handler = agent_memory_handler
         self._feedback_handler = feedback_handler
+        self._utility_rebuild_handler: Callable[[OutboxEvent], None] | None = None
         self._dreaming = dreaming
         self._memory_projection_handler = (
             memory_projection_handler if embedder is not None else None
@@ -255,11 +257,21 @@ class OutboxWorker:
                     return WorkerResult(event_id=event.event_id, success=False, error_message=str(error),
                                         deferred=not error.terminal, moved_to_dlq=error.terminal)
                 return WorkerResult(event_id=event.event_id, success=True, records_upserted=0)
-            elif event_type in {"ASSESS_TRACE", "REBUILD_UTILITY"}:
+            elif event_type == "ASSESS_TRACE":
                 if self._feedback_handler is None:
                     raise RuntimeError("feedback handler is unavailable")
                 self._feedback_handler(event)
                 return WorkerResult(event_id=event.event_id, success=True, records_upserted=0)
+            elif event_type == "REBUILD_UTILITY":
+                from core.feedback import FeedbackAuthorizationPending
+
+                if self._utility_rebuild_handler is None:
+                    raise RuntimeError("utility rebuild handler is unavailable")
+                try:
+                    self._utility_rebuild_handler(event)
+                except FeedbackAuthorizationPending as error:
+                    return WorkerResult(event_id=event.event_id, success=False, error_message=str(error), deferred=True)
+                return WorkerResult(event_id=event.event_id, success=True)
             elif event_type == "EXTRACT_AGENT_MEMORY":
                 if self._agent_memory_handler is None:
                     raise RuntimeError("agent memory handler is unavailable")
@@ -274,7 +286,7 @@ class OutboxWorker:
                             self._agent_memory_handler(event)
                         else:
                             self._agent_memory_handler(event, require_model_quota=require_model_quota)
-                except _AgentMemoryQuotaDeferredError as error:
+                except (_AgentMemoryQuotaDeferredError, QuotaExceededError) as error:
                     return WorkerResult(event_id=event.event_id, success=False, error_message=str(error), deferred=True)
                 return WorkerResult(event_id=event.event_id, success=True, records_upserted=0)
             elif event_type == "UPSERT_CONTEXT":
@@ -1255,6 +1267,9 @@ class OutboxWorker:
                 lock_stack.enter_context(
                     self._processing_lock(outbox_store, node_uri)
                 )
+            except (AccountFenceBusyError, InactiveAccountError):
+                stats["skipped"] += 1
+                continue
             except Exception as exc:
                 logger.error(
                     "Failed to acquire processing lock for event %s: %s",
@@ -1475,11 +1490,13 @@ class OutboxWorker:
         """Events this worker leaves for a handler that can process them."""
         excluded = ["EXTRACT_AGENT_MEMORY"] if self._agent_memory_handler is None else []
         if self._feedback_handler is None:
-            excluded.extend(("ASSESS_TRACE", "REBUILD_UTILITY"))
+            excluded.append("ASSESS_TRACE")
         if self._dreaming is None:
             excluded.append("DREAM_MEMORY")
         if self._edge_projection_store is None:
             excluded.append("PROJECT_GRAPH")
+        if self._utility_rebuild_handler is None:
+            excluded.append("REBUILD_UTILITY")
         return excluded
 
     def sweep_dreaming(self, account_ids):
@@ -1678,7 +1695,7 @@ class OutboxWorker:
                     acquired = event_stack.enter_context(
                         outbox_store.claim_processing_event(event, node_uri, worker_id)
                     )
-                except TimeoutError:
+                except (TimeoutError, AccountFenceBusyError, InactiveAccountError):
                     event_stack.close()
                     stats["skipped"] += 1
                     continue

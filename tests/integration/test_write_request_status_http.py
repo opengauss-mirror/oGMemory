@@ -1,5 +1,7 @@
 """HTTP status reads retain the identity of a durably completed write."""
 
+import os
+
 import pytest
 
 from commit.outbox_scope import capture_outbox_events
@@ -43,11 +45,13 @@ def test_completed_write_status_uses_http_identity_after_service_restart(monkeyp
     for uri, event in store.list_pending_events([tuple(reference) for reference in receipt["outbox_events"]]):
         store.mark_done(event, uri)
     cfg = OgMemConfig(account_id="bootstrap-account", user_id="bootstrap", agent_id="",
+                      agfs_base_url=os.environ.get("AGFS_BASE_URL", "http://localhost:1833"),
                       session_state_bridge_enabled=False, role_control_enabled=role_control,
                       root_api_key="status-test-root")
     service = MemoryService(config=cfg)
-    service._auth = AuthService(cfg, None)
+    service._auth = AuthService(cfg, service.get_key_manager())
     service._session_mgr = SessionManager(get_context_fs=lambda: fs, session_state_bridge_enabled=False)
+    service._tenant_session_managers[ctx.account_id] = service._session_mgr
     service._get_outbox_store = lambda _fs: store
     monkeypatch.setattr(app_module, "_get_service", lambda: service)
     headers, query = {}, {}

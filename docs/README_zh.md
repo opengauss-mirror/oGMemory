@@ -7,7 +7,7 @@
 ```mermaid
 flowchart LR
     START["1. 快速开始与配置<br/>Quickstart · YAML/环境变量"] --> GUIDE["2. 特性使用指南<br/>9 大专题操作手册 · 特性总览"]
-    START --> ARCH["3. 软件架构设计<br/>13 域总览 · 9 篇详细设计"]
+    START --> ARCH["3. 软件架构设计<br/>13 域总览 · 10 篇详细设计"]
     START --> DEPLOY["4. 部署与运维<br/>本地 · Compose · ARM64 · 运维"]
     DEPLOY --> INTEG["5. 外部集成<br/>Agent · 数据库与后端 · API/MCP"]
     INTEG --> TEST["6. 端到端测试与评测<br/>E2E 套件 · 记忆评测 · 基准报告"]
@@ -65,7 +65,7 @@ flowchart LR
 
 | 文档 | 说明 |
 | --- | --- |
-| [软件架构与设计文档总览](architecture/README_zh.md) · [English](architecture/README.md) | 13 域系统全景设计及子系统详细设计索引：[仓库目录结构](architecture/repository-layout.md)、[记忆写入与异步索引](architecture/memory-pipeline.md)、[Dreaming 设计](architecture/dreaming.md)、[存储与缓存/迁移](architecture/storage-and-cache.md)、[检索与技能沉淀](architecture/context-and-skills.md)、[关系图与场景运行时](architecture/graph-and-scene.md)、[代码理解与知识库](architecture/knowledge-and-code.md)、[多模态与 M3 流水线](architecture/multimodal-and-m3.md)、[团队空间与 memoryBot](architecture/workspaces-and-spaces.md)。 |
+| [软件架构与设计文档总览](architecture/README_zh.md) · [English](architecture/README.md) | 13 域系统全景设计及子系统详细设计索引：[仓库目录结构](architecture/repository-layout.md)、[记忆写入与异步索引](architecture/memory-pipeline.md)、[Dreaming 设计](architecture/dreaming.md)、[存储与缓存/迁移](architecture/storage-and-cache.md)、[数据库租户隔离](architecture/tenant-isolation.md)、[检索与技能沉淀](architecture/context-and-skills.md)、[关系图与场景运行时](architecture/graph-and-scene.md)、[代码理解与知识库](architecture/knowledge-and-code.md)、[多模态与 M3 流水线](architecture/multimodal-and-m3.md)、[团队空间与 memoryBot](architecture/workspaces-and-spaces.md)。 |
 
 ---
 

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 from concurrent.futures import ThreadPoolExecutor
 from functools import partial
 from typing import Any
@@ -22,6 +23,131 @@ from pydantic import Field
 
 from plugins.deepagents import OGMemoryMiddleware
 from plugins.deepagents.middleware import _serialize
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("asynchronous", [False, True])
+@pytest.mark.parametrize("options,expected", [({}, True), ({"wait": False}, False)])
+async def test_wait_is_sent_only_to_after_turn(asynchronous, options, expected):
+    server = MemoryServer()
+    memory = server.middleware(**options)
+    agent, _ = graph(memory)
+    try:
+        inputs = {"messages": [HumanMessage(content="hello")]}
+        if asynchronous:
+            await agent.ainvoke(inputs, config())
+            await memory.adispose("conversation-1")
+        else:
+            agent.invoke(inputs, config())
+            memory.dispose("conversation-1")
+        assert [path.rsplit("/", 1)[-1] for path, _, _ in server.calls] == ["compose", "after_turn", "dispose"]
+        assert server.calls[1][1]["wait"] is expected
+        assert "wait" not in server.calls[0][1] and "wait" not in server.calls[2][1]
+    finally:
+        memory.client.close()
+        await memory.async_client.aclose()
+
+
+@pytest.mark.parametrize("wait", [0, 1, "false", None])
+def test_wait_rejects_non_boolean_configuration(wait):
+    with pytest.raises(ValueError, match="^wait must be a boolean$"):
+        OGMemoryMiddleware(account_id="a", user_id="u", agent_id="g", wait=wait)
+
+
+def test_wait_environment_defaults_and_override(monkeypatch):
+    for key, value in [("ACCOUNT_ID", "a"), ("USER_ID", "u"), ("AGENT_ID", "g")]:
+        monkeypatch.setenv("OGMEM_" + key, value)
+    assert OGMemoryMiddleware.from_env().wait is True
+    assert OGMemoryMiddleware.from_env(wait=False).wait is False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("asynchronous", [False, True])
+@pytest.mark.parametrize("mode", ["incomplete", "disabled", "empty"])
+async def test_incomplete_warning_is_sanitized_and_normal_skips_are_quiet(
+    asynchronous, mode, monkeypatch, caplog
+):
+    from langgraph.types import Overwrite
+
+    import plugins.deepagents.middleware as module
+
+    monkeypatch.setattr(module, "get_config", lambda: config("session-sensitive"))
+    server = MemoryServer()
+    memory = server.middleware(auto_recall=False, auto_capture=mode != "disabled")
+    state = {"messages": [] if mode == "empty" else [HumanMessage(content="body-sensitive", id="user-sensitive")]}
+    try:
+        update = await memory.abefore_agent(state, None) if asynchronous else memory.before_agent(state, None)
+        state.update({k: v.value if isinstance(v, Overwrite) else v for k, v in update.items()})
+        request_id = state.get("ogmemory_request_id")
+        state["messages"].append(AIMessage(content="answer-sensitive", id="message-sensitive", tool_calls=[
+            {"id": "call-sensitive", "name": "tool-sensitive", "args": {"q": "argument-sensitive"}}]))
+        observed = await memory.aafter_model(state, None) if asynchronous else memory.after_model(state, None)
+        if observed:
+            state["ogmemory_trace"].extend(observed["ogmemory_trace"])
+        with caplog.at_level(logging.WARNING, logger=module.__name__):
+            result = await memory.aafter_agent(state, None) if asynchronous else memory.after_agent(state, None)
+        records = [r for r in caplog.records if r.name == module.__name__]
+        assert not server.calls
+        if mode == "incomplete":
+            assert result == {"ogmemory_context": ""}
+            assert len(records) == 1 and records[0].levelno == logging.WARNING
+            assert records[0].getMessage() == "oGMemory incomplete turn, skipping capture (generated=1, observed=2)"
+            assert records[0].args == (1, 2) and all(type(n) is int for n in records[0].args)
+        else:
+            assert records == []
+        secrets = ["body-sensitive", "answer-sensitive", "user-sensitive", "message-sensitive",
+                   "call-sensitive", "tool-sensitive", "argument-sensitive", "session-sensitive",
+                   "account", "alice", "deep-agent", "private-key"]
+        assert all(secret not in caplog.text for secret in secrets + ([request_id] if request_id else []))
+    finally:
+        memory.client.close()
+        await memory.async_client.aclose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("asynchronous", [False, True])
+@pytest.mark.parametrize("missing_id", [None, ""])
+async def test_outer_registration_observes_repaired_complete_trace(asynchronous, missing_id):
+    from langchain.agents.middleware import AgentMiddleware
+
+    repaired, executed = [], []
+
+    class Compatibility(AgentMiddleware):
+        def after_model(self, state, runtime):
+            message = state["messages"][-1]
+            if message.tool_calls:
+                repaired.append((message.id, message.tool_calls[0]["id"]))
+                calls = [{**call, "id": "repaired-call"} for call in message.tool_calls]
+                return {"messages": [message.model_copy(update={"tool_calls": calls})]}
+
+        async def aafter_model(self, state, runtime):
+            return self.after_model(state, runtime)
+
+    def lookup() -> str:
+        """Look up the result."""
+        executed.append(True)
+        return "found"
+
+    server = MemoryServer()
+    memory = server.middleware()
+    model = RecordingModel(responses=[AIMessage(content="looking", id="model-call", tool_calls=[
+        {"id": missing_id, "name": "lookup", "args": {}}]), AIMessage(content="done", id="final")])
+    agent = create_deep_agent(model=model, tools=[lookup], middleware=[memory, Compatibility()], checkpointer=InMemorySaver())
+    try:
+        inputs = {"messages": [HumanMessage(content="find", id="input")]}
+        result = await agent.ainvoke(inputs, config()) if asynchronous else agent.invoke(inputs, config())
+        assert repaired == [("model-call", missing_id)] and executed == [True]
+        assert result["messages"][-1].content == "done"
+        writes = [body for path, body, _ in server.calls if path.endswith("after_turn")]
+        assert len(writes) == 1
+        assert [m["content"] for m in writes[0]["messages"]] == ["find", "looking", "found", "done"]
+        trace = writes[0]["traceMessages"]
+        assert [m["role"] for m in trace] == ["user", "assistant", "tool", "assistant"]
+        assert trace[1]["id"] == "model-call"
+        assert trace[1]["tool_calls"][0]["id"] == trace[2]["tool_call_id"] == "repaired-call"
+    finally:
+        memory.client.close()
+        await memory.async_client.aclose()
 
 
 class RecordingModel(FakeMessagesListChatModel):
@@ -333,20 +459,20 @@ def test_concurrent_threads_do_not_share_turn_state():
 def test_multimodal_and_system_messages_are_filtered():
     assert _serialize(
         [
-            SystemMessage(content="system secret"),
-            HumanMessage(
+            SystemMessage(id=None, content="system secret"),
+            HumanMessage(id=None,
                 content=[
                     {"type": "text", "text": "remember"},
                     {"type": "image_url", "image_url": "secret"},
                 ]
             ),
-            AIMessage(
+            AIMessage(id=None,
                 content=[
                     {"type": "reasoning", "reasoning": "private"},
                     {"type": "text", "text": "answer"},
                 ]
             ),
-            ToolMessage(content="result", tool_call_id="call"),
+            ToolMessage(id=None, content="result", tool_call_id="call"),
         ]
     ) == [
         {"role": "user", "content": "remember"},
@@ -545,12 +671,12 @@ def test_trace_serializer_excludes_private_blocks_and_preserves_empty_errors():
     from plugins.deepagents.middleware import _serialize_trace
 
     trace = _serialize_trace([
-        SystemMessage(content="private system"),
-        HumanMessage(content=[{"type": "text", "text": "question"},
+        SystemMessage(id=None, content="private system"),
+        HumanMessage(id=None, content=[{"type": "text", "text": "question"},
                               {"type": "image_url", "image_url": "data:image/png;base64,secret"}]),
-        AIMessage(content=[{"type": "reasoning", "text": "private thought"}],
+        AIMessage(id=None, content=[{"type": "reasoning", "text": "private thought"}],
                   tool_calls=[{"id": "c", "name": "lookup", "args": {"q": "uv"}}]),
-        ToolMessage(content="", tool_call_id="c", name="lookup", status="error", artifact={"secret": True}),
+        ToolMessage(id=None, content="", tool_call_id="c", name="lookup", status="error", artifact={"secret": True}),
     ])
     assert trace[0] == {"role": "user", "content": "question"}
     assert trace[1]["tool_calls"][0]["function"]["name"] == "lookup"
@@ -750,8 +876,8 @@ def test_unconfirmed_trace_responses_fail_strict_without_retry(data):
 def test_raw_data_uri_text_is_not_uploaded_in_either_message_format():
     from plugins.deepagents.middleware import _serialize_trace
 
-    messages = [HumanMessage(content="data:audio/wav;base64,secret"),
-                ToolMessage(content="data:image/png;base64,secret", tool_call_id="c")]
+    messages = [HumanMessage(id=None, content="data:audio/wav;base64,secret"),
+                ToolMessage(id=None, content="data:image/png;base64,secret", tool_call_id="c")]
     assert _serialize(messages) == []
     assert _serialize_trace(messages) == [
         {"role": "tool", "content": "", "tool_call_id": "c", "is_error": False}]
@@ -809,7 +935,7 @@ def test_visible_json_configuration_is_not_mistaken_for_media_payload():
     from plugins.deepagents.middleware import _serialize_trace
 
     content = '{"type": "file", "path": "/workspace/report.txt"}'
-    messages = [HumanMessage(content=content)]
+    messages = [HumanMessage(id=None, content=content)]
     assert _serialize(messages) == [{"role": "user", "content": content}]
     assert _serialize_trace(messages) == [{"role": "user", "content": content}]
 
@@ -951,7 +1077,7 @@ async def test_tool_exception_is_not_swallowed_by_memory_fail_open(asynchronous)
 
 def test_non_string_content_block_types_are_ignored_without_reinterpreting_text():
     from plugins.deepagents.middleware import _serialize_trace
-    message = HumanMessage(content=[{"type": ["text"], "text": "hidden"},
+    message = HumanMessage(id=None, content=[{"type": ["text"], "text": "hidden"},
         {"type": {"category": "text"}, "text": "hidden"},
         {"type": "thinking", "text": "private"},
         {"type": "file", "path": "/private"},

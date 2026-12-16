@@ -6,6 +6,7 @@ import pytest
 from core.errors import AccessDeniedError
 from extraction.agent_memory import AgentMemoryExtractor, agent_source_body, project_trace
 from index.outbox_worker import OutboxWorker
+from tests.feedback_samples import RECEIPT
 from tests.unit.server.test_memory_service_trace import _context, _service
 
 CTX = _context()
@@ -18,26 +19,22 @@ def service_with_store():
     service = _service(feedback_observation_enabled=True)
     store = MagicMock()
     store.get_manifest.return_value = {"run_id": "run", "items": [{"item_id": "a"}]}
-    store.save_assessment.side_effect = lambda ctx, assessment, event, **kwargs: assessment
+    store.save_assessment.side_effect = lambda ctx, assessment, **kwargs: assessment
     service._get_feedback_store = lambda: store
     service._get_trace_event_store = MagicMock()
     return service, store
 
 
-def test_task_feedback_is_bound_to_server_identity_and_rebuilds_asynchronously():
+def test_server_assigns_user_tier_and_requires_a_bound_host_for_receipts():
     service, store = service_with_store()
     params = {"_ctx": CTX, "assessment": TASK}
     result = service.submit_feedback(params)
     assert result["assessment_id"] == service.submit_feedback(params)["assessment_id"]
     args, kwargs = store.save_assessment.call_args
     assert args[0] == CTX and args[1]["source_tier"] == "user"
-    event = kwargs["event"]
-    assert event.event_type == "REBUILD_UTILITY"
-    worker = OutboxWorker(None, None, feedback_handler=service._process_feedback)
-    assert worker.process_event(event).success
-    store.rebuild.assert_called_once_with(CTX)
-    assert "REBUILD_UTILITY" in OutboxWorker(None, None).excluded_event_types()
-    assert not worker.process_event(replace(event, uri="ctx://other/users/x")).success
+    assert "event" not in kwargs  # The store owns watermark-bound rebuilds.
+    with pytest.raises(AccessDeniedError):
+        service.submit_feedback({"_ctx": CTX, "receipt": RECEIPT})
 
 
 @pytest.mark.parametrize("extra", [
@@ -68,7 +65,10 @@ def test_trace_finalization_derives_tool_failures_without_inventing_task_outcome
     params = {"_ctx": CTX, "sessionId": "sess", "stopEventIndex": 4}
     assert service.finalize_session_trace(params)["ok"]
     event = outbox.register_once.call_args.args[0]
-    service._process_feedback(event)
+    worker = OutboxWorker(None, None, feedback_handler=service._process_feedback)
+    assert worker.process_event(event).success
+    assert not worker.process_event(replace(event, uri="ctx://other/users/x")).success
+    assert "REBUILD_UTILITY" in worker.excluded_event_types()
     store.save_assessment.assert_not_called()
     events.insert(1, {"event_type": "tool_failure", "tool_use_id": "call1",
                       "error": {"code": "INVALID_ARGUMENT", "message": "private data"}})
@@ -89,21 +89,17 @@ def test_outcome_context_is_not_citable_and_preserves_old_source_hash(status, ve
     events = [{"ordinal": 1, "event": {"event_type": "turn_end", "status": status,
                                         "assistant_message": "attempted export"}}]
     source = project_trace(events)["experience"][0]
-    assert source["status"] == status
+    assert "status" not in source
     assert agent_source_body(source) == '{"assistant_message": "attempted export"}'
     llm = MagicMock()
     llm.complete_with_tools.return_value = [{"tool": "maintain_agent_memory", "input": {"changes": []}}]
     extractor = AgentMemoryExtractor(MagicMock(), llm, outcomes={"first": verdict, "final": "success"})
     extractor.extract_candidates(TRACE, events, CTX)
     prompt = llm.complete_with_tools.call_args.args[0]
-    assert f'"first": "{verdict}"' in prompt and '"final": "success"' in prompt
-    assert "failure" in prompt and status in prompt
-
-def test_turn_status_alone_is_preserved_without_creating_evidence():
-    events = [{"ordinal": 3, "event": {"event_type": "turn_end", "status": "error"}}]
-    projection = project_trace(events)["experience"]
-    assert projection == [{"ordinal": 3, "event_type": "turn_end", "status": "error"}]
-    assert not agent_source_body(projection[0])
+    assert f'"first_attempt_outcome": "{verdict}"' in prompt and '"final_outcome": "success"' in prompt
+    assert f'"turn_end_status": [{{"ordinal": 1, "status": "{status}"}}]' in prompt
+    del events[0]["event"]["assistant_message"]
+    assert not project_trace(events)["experience"]
 
 
 def test_feedback_may_only_reference_a_returned_item():

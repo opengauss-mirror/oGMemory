@@ -133,7 +133,7 @@ def _read_archive_source(fs, archive_id, owner_space, ctx, source_uri):
             or metadata.get("archive_status") == "MERGED" or not isinstance(version, int)
             or not isinstance(messages, list)):
         return None
-    return uri, version, archive_user_messages(messages)
+    return uri, version, archive_user_messages(messages), {}
 
 
 def _witnesses(fs, node, key, fact, ctx, *, known=None, archives=None):
@@ -161,12 +161,15 @@ def _witnesses(fs, node, key, fact, ctx, *, known=None, archives=None):
         if cache_key not in archives:
             archives[cache_key] = _read_archive_source(fs, archive_id, node.owner_space, ctx, source_uri)
         source = archives[cache_key]
-        if source is not None and archive_proof_matches(source[2], proof, message_ids):
+        if source is None:
+            continue
+        uri, version, messages, revisions = source
+        if archive_proof_matches(messages, proof, message_ids, revisions=revisions):
             yield {
                 "uri": node.uri, "version": node.metadata["version"], "key": key,
                 "node_created_at": created_at,
-                "source_ref": proof["source_ref"], "source_uri": source[0],
-                "source_version": source[1], "occurrence": proof["occurrence_id"],
+                "source_ref": proof["source_ref"], "source_uri": uri,
+                "source_version": version, "occurrence": proof["occurrence_id"],
                 "weight": proof["weight"],
             }
 

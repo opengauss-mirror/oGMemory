@@ -313,7 +313,10 @@ class ResultRanker:
                         content_block = filled[block.uri, unit_key or None]
                         if isinstance(content_block, Exception):
                             raise content_block
+                    scene_expanded = block.metadata.get("scene_expanded")
                     block.metadata.update(content_block.metadata or {})
+                    if scene_expanded:
+                        block.metadata["scene_expanded"] = True
                     block.context_type = content_block.context_type
                     if dreaming:
                         block.abstract = content_block.abstract

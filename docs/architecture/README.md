@@ -16,6 +16,7 @@ This directory houses oGMemory's unified architecture overview and subsystem det
 | [Memory Write Pipeline & Async Indexing](memory-pipeline.md) | Entity/preference card validation, two-stage topic processing, write receipts, Outbox indexing, and `DirectorySummarizer` (ZH) |
 | [Dreaming Consolidation & Recall Snapshot Reuse](dreaming.md) | Evidence confidence/value scoring, semantic merge, temporal supersession, lifecycle aging, and `ContextReader` snapshot reuse (ZH) |
 | [Storage, CacheRuntime & Offline Migration](storage-and-cache.md) | `ContextFS`, AGFS Directory Spec v1 (4-step atomic write order & `RepairJob`), `cache_runtime`/CacheFS, and migration coordination/recovery (ZH) |
+| [Database Tenant Isolation](tenant-isolation.md) | Database roles, row-level security, tenant-scoped indexes, background jobs, and account lifecycle (ZH) |
 | [Retrieval, Context Assembly & Skill Sedimentation](context-and-skills.md) | L0/L1/L2 + BM25 hybrid retrieval, 8-slot budgeting, two-phase compaction, Tool-Result Externalization v2, and Skill/Agent Memory (ZH) |
 | [Relation Graphs & Scene Runtime](graph-and-scene.md) | SQL `SemanticContextGraph`, heterogeneous `MemoryGraph` + incremental PageRank, and `Scene Runtime` lease clustering & CAS (ZH) |
 | [Code Understanding & Knowledge Base Resources](knowledge-and-code.md) | Allowlisted workspace sync, 4-way fused code retrieval (`full`/`candidate_local`), exact editing, and `DocumentBackend`/RAGFlow CAS replacement (ZH) |
@@ -325,7 +326,7 @@ flowchart LR
 2. **Seed Recall (`SeedRetriever`)**: Runs vector similarity search—or fuses vector and inverted-index matches (`opengauss_native` BM25 / `sqlite_fts`) via weighted RRF (`rrf_k=60`) when `retrieval.hybrid_enabled: true`. In `vector_free` mode, queries AGFS SQLite FTS5 or literal scan directly.
 3. **Hierarchical Expansion (`HierarchicalSearcher`)**: Uses L0 abstracts and L1 directory overviews as focused signposts to traverse down to L2 evidence with score propagation (`α·child + (1-α)·parent`). Set `retrieval.expand_hierarchy: false` to bypass expansion and search L2 directly.
 4. **Hotness & Valid-Fact Ranking**: Combines recency/access hotness (7-day half-life, `hotness_alpha=0.2`), Dreaming `recall_eligible()` temporal validity, and `current_fact_ranking` lexical scoring over hydrated current bodies.
-5. **Optional Enrichment & Reranking**: Applies Scene retrieval augmentation, zero-LLM 1-hop/2-hop SemanticContextGraph expansion, and optional JEV decision reranking (`retrieval.decision_rerank_enabled: true`, reordering only ACL-hydrated ordinary memories without altering admission or budgets).
+5. **Optional Enrichment & Reranking**: Applies Scene retrieval augmentation, zero-LLM 1-hop/2-hop SemanticContextGraph expansion, and optional JEV decision reranking (`retrieval.decision_rerank_enabled: true`, generic models reorder only; fixed-capacity JEV 1.14 models batch ACL-hydrated ordinary memories and summaries, then retain probabilities >= 0.35 with a top-three floor; native admission and budgets remain unchanged).
 
 ### 5.3 4-Tier `TokenBudget` & KV-Cache Slot Ordering
 

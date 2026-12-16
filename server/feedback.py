@@ -2,42 +2,82 @@
 
 import json
 import re
-from dataclasses import asdict
+from contextlib import contextmanager
+from contextvars import ContextVar
 from datetime import datetime
 from hashlib import sha256
 
 from core.errors import AccessDeniedError
-from core.models import OutboxEvent, RequestContext
+from core.feedback import feedback_scope
+from core.models import RequestContext
 
 
 def _identity(*parts):
     return sha256(json.dumps(parts, separators=(",", ":")).encode()).hexdigest()[:32]
 
 
-def feedback_event(ctx, kind, key):
-    from core.feedback import feedback_scope
+_host = ContextVar("feedback_host", default=None)
 
-    identity = _identity("feedback-v1", feedback_scope(ctx), kind, key)
-    return OutboxEvent(
-        event_id=identity, event_type=kind, status="PENDING",
-        uri=f"ctx://{ctx.account_id}/users/{ctx.user_id}/memories/feedback/{identity}",
-        payload={"context": asdict(ctx), "key": key},
-    )
+
+@contextmanager
+def controlled_run(store, ctx, registration, next_sequence, snapshot):
+    """Trusted host only. Use the same sequencer for delivery, submission and dispatch."""
+    if store is None:
+        raise ValueError("Feedback observation requires an enabled SQL backend")
+    run = store.register_run(ctx, registration)
+    token = _host.set((store, run, next_sequence, dict(snapshot or {})))
+    try:
+        yield store
+    finally:
+        _host.reset(token)
+
+
+def current_host(store, ctx, run_id):
+    host = _host.get()
+    if host and host[0] is store and host[1]["scope_id"] == feedback_scope(ctx) and host[1]["run_id"] == run_id:
+        return host[1:]
+    return None
+
+
+_RECEIPT_IDS = {"event_id", "run_id", "attempt_id", "model_call_id", "retrieval_id", "item_id", "exposure"}
+_RECEIPT_FIELDS = _RECEIPT_IDS | {"receipt_channel", "fragment_hash", "ranges", "supersedes_id", "step_seq"}
+
+
+def _receipt(store, ctx, data, body):
+    if not isinstance(data, dict) or data.keys() - _RECEIPT_FIELDS or not _RECEIPT_IDS <= data.keys():
+        raise ValueError("Invalid receipt fields")
+    for key in data.keys() - {"ranges", "step_seq"}:
+        value = data[key]
+        if not isinstance(value, str) or not value or value != value.strip() or len(value) > 128 or "\x00" in value:
+            raise ValueError("Invalid receipt identifier")
+    if "step_seq" in data and (type(data["step_seq"]) is not int or data["step_seq"] <= 0):
+        raise ValueError("Invalid receipt step")
+    host = current_host(store, ctx, data["run_id"])
+    if not host:
+        raise AccessDeniedError("feedback", ctx.account_id, "unregistered feedback host")
+    if body is not None and (data["exposure"] != "partial" or not isinstance(body, str)):
+        raise ValueError("Only partial receipts accept a body")
+    saved = store.save_receipt(ctx, data, client_id=host[0]["client_id"], body=body)
+    return {"ok": True, "event_id": saved["event_id"], "ignored": saved.get("ignored", False)}
 
 
 _FIELDS = {"event_id", "subject_type", "subject_id", "run_id", "retrieval_id", "item_id",
-           "phase", "verdict", "reason", "source_ref", "observed_at", "supersedes_id"}
+           "phase", "target_receipt_id", "verdict", "reason", "source_ref", "observed_at", "supersedes_id"}
 _RESULTS = {"success", "failure", "unknown", "retracted"}
 _LABELS = {"useful", "irrelevant", "incorrect", "missing", "retracted"}
 
 
-def submit(service, ctx, data):
+def submit(service, ctx, data, receipt=None, body=None):
     if not isinstance(ctx, RequestContext) or not ctx.user_id or not ctx.agent_id:
         raise PermissionError("Feedback requires an authenticated user and agent")
     store = service._get_feedback_store()
     if store is None:
         raise ValueError("Feedback observation requires an enabled SQL backend")
-    if not isinstance(data, dict) or data.keys() - _FIELDS:
+    if receipt is not None and data is None:
+        result = _receipt(store, ctx, receipt, body)
+        service._start_outbox_worker()
+        return result
+    if receipt is not None or body is not None or not isinstance(data, dict) or data.keys() - _FIELDS:
         raise ValueError("Unsupported feedback fields")
     row = {key: data.get(key, "") for key in _FIELDS}
     for key, value in row.items():
@@ -79,12 +119,9 @@ def submit(service, ctx, data):
 
 
 def _save(store, ctx, row, tier, *, origin_event_id=""):
-    from core.feedback import feedback_scope
-
     identity = _identity(feedback_scope(ctx), tier, row["event_id"])
     assessment = dict(row, assessment_id=identity, source_tier=tier, verifier_version="")
-    event = feedback_event(ctx, "REBUILD_UTILITY", identity)
-    return store.save_assessment(ctx, assessment, event=event, origin_event_id=origin_event_id)
+    return store.save_assessment(ctx, assessment, origin_event_id=origin_event_id)
 
 
 def _failure_code(event):
@@ -110,15 +147,14 @@ def _failure_code(event):
 
 
 def process(service, event):
+    from fs.sql_adapter.feedback_store import feedback_event
+
     ctx = RequestContext(**event.payload["context"])
     key = event.payload["key"]
     expected = feedback_event(ctx, event.event_type, key)
-    if (event.uri, event.event_id) != (expected.uri, expected.event_id):
+    if event.event_type != "ASSESS_TRACE" or (event.uri, event.event_id) != (expected.uri, expected.event_id):
         raise AccessDeniedError("feedback", ctx.account_id, "invalid outbox binding")
     store = service._get_feedback_store()
-    if event.event_type == "REBUILD_UTILITY":
-        store.rebuild(ctx)
-        return
     traces = service._get_trace_event_store()
     if not key.startswith(f"ctx://{ctx.account_id}/traces/{ctx.session_id}/turns/"):
         raise AccessDeniedError("feedback", ctx.account_id, "invalid trace binding")

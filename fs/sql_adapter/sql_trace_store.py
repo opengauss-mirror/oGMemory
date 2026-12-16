@@ -2258,6 +2258,7 @@ class SQLTraceEventStore(PoolAdapterMixin):
         *,
         account_ids: list[str] | None = None,
         limit: int = 1000,
+        excluded_account_ids: tuple[str, ...] = (),
     ) -> list[str]:
         """Filter an authorized account set to tenants with actionable work.
 
@@ -2268,9 +2269,10 @@ class SQLTraceEventStore(PoolAdapterMixin):
         with before_persistent_write():
             if limit < 1 or limit > 10000:
                 raise ValueError("limit must be between 1 and 10000")
+            excluded = set(excluded_account_ids)
             unique_accounts = (
                 None if account_ids is None
-                else list(dict.fromkeys(str(item) for item in account_ids if item))
+                else list(dict.fromkeys(str(item) for item in account_ids if item and str(item) not in excluded))
             )
         if unique_accounts == []:
             return []
@@ -2280,13 +2282,16 @@ class SQLTraceEventStore(PoolAdapterMixin):
         with self._borrowed_connection() as conn:
             with sql_transaction_outcome(conn, write=False):
                 with conn.cursor() as cur:
-                    if unique_accounts is None:
+                    if unique_accounts is None and not excluded:
                         cur.execute(
                             "SELECT account_id FROM skill_work_accounts ORDER BY updated_at ASC LIMIT %s",
                             (limit,),
                         )
                     else:
-                        account_filter, params = d.in_clause("account_id", unique_accounts)
+                        account_filter, params = (
+                            d.not_in_clause("account_id", sorted(excluded)) if unique_accounts is None
+                            else d.in_clause("account_id", unique_accounts)
+                        )
                         cur.execute(
                             f"SELECT account_id FROM skill_work_accounts WHERE {account_filter} "
                             "ORDER BY updated_at ASC, account_id LIMIT %s",
@@ -2344,12 +2349,22 @@ class SQLTraceEventStore(PoolAdapterMixin):
                             )
         return pending
 
-    def count_skill_work_accounts(self) -> int:
-        """Return the durable scheduler backlog for health/operations reporting."""
+    def count_skill_work_accounts(self, *, account_ids=None, excluded_account_ids=()) -> int:
+        """Return the durable scheduler backlog for the selected tenants."""
+        query = "SELECT COUNT(*) FROM skill_work_accounts"
+        params = ()
+        if account_ids is not None:
+            clause, params = self.sql_dialect.in_clause(
+                "account_id", [account for account in account_ids if account not in excluded_account_ids],
+            )
+            query += f" WHERE {clause}"
+        elif excluded_account_ids:
+            clause, params = self.sql_dialect.not_in_clause("account_id", excluded_account_ids)
+            query += f" WHERE {clause}"
         conn = self._get_connection()
         try:
             with conn.cursor() as cur:
-                cur.execute("SELECT COUNT(*) FROM skill_work_accounts")
+                cur.execute(query, params)
                 count = int((cur.fetchone() or (0,))[0])
             conn.rollback()
         except Exception:

@@ -12,7 +12,9 @@ import uuid
 import pytest
 
 from core.lexical import LexicalRecord
+from core.tenant_scope import DBTenantScope, tenant_scope
 from providers.lexical_index.native_sql_index import OpenGaussLexicalIndex
+from providers.tenant_index import bind_index_scope
 
 psycopg2 = pytest.importorskip("psycopg2")
 pytestmark = pytest.mark.integration
@@ -52,6 +54,7 @@ def _drop_projection(dsn: str, prefix: str) -> None:
 
 def _explain(dsn: str, sql: str, params=()) -> str:
     with psycopg2.connect(dsn) as conn, conn.cursor() as cur:
+        bind_index_scope(conn, _OWNER_FILTERS, require_owner=True)
         cur.execute("SET enable_seqscan=off")
         cur.execute(f"EXPLAIN {sql}", params)
         return "\n".join(str(row[0]) for row in cur.fetchall())
@@ -93,8 +96,8 @@ def test_opengauss_native_bm25_path():
         plan = _explain(
             dsn,
             f"SELECT record_id FROM {native_prefix}_docs "
-            "ORDER BY content <&> %s DESC LIMIT 5",
-            ("coffee",),
+            "WHERE account_id = %s AND owner_space = %s ORDER BY content <&> %s DESC LIMIT 5",
+            (_OWNER_FILTERS["account_id"], _OWNER_FILTERS["owner_space"], "coffee"),
         )
         assert "Index Scan" in plan and "native_bm25" in plan
     finally:
@@ -149,13 +152,14 @@ def test_older_inflight_write_cannot_overwrite_published_rebuild():
 
         def publish_newer_rebuild():
             try:
-                rebuild_id = newer.begin_rebuild()
-                assert newer.replace_scopes(
-                    rebuild_id=rebuild_id,
-                    account_id="acct",
-                    owner_spaces=["user:u1"],
-                    records=[_record("same-id", "newer snapshot")],
-                )
+                with tenant_scope(DBTenantScope("acct", "system_worker")):
+                    rebuild_id = newer.begin_rebuild()
+                    assert newer.replace_scopes(
+                        rebuild_id=rebuild_id,
+                        account_id="acct",
+                        owner_spaces=["user:u1"],
+                        records=[_record("same-id", "newer snapshot")],
+                    )
                 rebuilt.set()
             except Exception as exc:
                 errors.append(exc)

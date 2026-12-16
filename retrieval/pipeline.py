@@ -219,9 +219,14 @@ class RetrievalPipeline:
                     current = self._context_reader.read_authorized(block.uri, ctx)
                 except (NodeNotFoundError, AccessDeniedError):
                     continue
-                retrieval_metadata = {key: value for key, value in block.metadata.items()
-                                      if key == "retrieval_origin" or key.startswith("graph_")}
-                if not graph_snapshot_matches(current, retrieval_metadata, ctx, self._context_reader.read_authorized):
+                retrieval_metadata = {
+                    key: value
+                    for key, value in block.metadata.items()
+                    if key in {"retrieval_origin", "scene_expanded"} or key.startswith("graph_")
+                }
+                if not graph_snapshot_matches(
+                    current, retrieval_metadata, ctx, self._context_reader.read_authorized
+                ):
                     continue
                 block.abstract, block.overview = current.abstract, current.overview
                 block.content_excerpt = current.content_excerpt

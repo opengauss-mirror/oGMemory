@@ -44,6 +44,7 @@ from billing.trace_state import (
     trace_event_hashes,
     update_trace_totals,
 )
+from core.tenant_scope import account_fence_key
 from fs.sql_adapter.dialect import require_psycopg2_dialect
 
 logger = logging.getLogger("ogmem.billing.sql_store")
@@ -221,6 +222,13 @@ class SQLBillingStore(_SQLBillingAdminMixin):
     def _bind_tenant(cur: Any, account_id: str) -> None:
         cur.execute("SELECT set_config('app.account_id', %s, true)", (account_id,))
 
+    def _bind_writable_account(self, cur: Any, account_id: str) -> bool:
+        self._bind_tenant(cur, account_id)
+        self._pool.sql_dialect.acquire_shared_xact_lock(cur, account_fence_key(account_id))
+        cur.execute("SELECT status FROM cp_accounts WHERE account_id=%s", (account_id,))
+        account = cur.fetchone()
+        return account is None or account[0] not in ("deleting", "deleted")
+
     @staticmethod
     def _accumulate_rollup_deltas(
         deltas: dict[_RollupKey, list[int]],
@@ -264,7 +272,8 @@ class SQLBillingStore(_SQLBillingAdminMixin):
         with self._connection(write=True) as conn:
             with conn.cursor() as cur:
                 for account_id, group in sorted(by_account.items()):
-                    self._bind_tenant(cur, account_id)
+                    if not self._bind_writable_account(cur, account_id):
+                        continue
                     lock_key = _advisory_lock_key("billing_rollup_account", account_id)
                     if any(ev.meter_key == MeterKey.OP_TRACE_INGEST for ev in group):
                         dialect.acquire_xact_lock(cur, lock_key)
@@ -280,7 +289,8 @@ class SQLBillingStore(_SQLBillingAdminMixin):
         if not trace_hashes:
             return 0
         with self._connection(write=True) as conn, conn.cursor() as cur:
-            self._bind_tenant(cur, account_id)
+            if not self._bind_writable_account(cur, account_id):
+                return 0
             dialect = self._pool.sql_dialect
             dialect.acquire_xact_lock(cur, _advisory_lock_key("billing_rollup_account", account_id))
             self._ensure_trace_projection(cur, account_id)
@@ -412,7 +422,8 @@ class SQLBillingStore(_SQLBillingAdminMixin):
         with self._connection(write=True) as conn:
             with conn.cursor() as cur:
                 for account_id, group in sorted(by_account.items()):
-                    self._bind_tenant(cur, account_id)
+                    if not self._bind_writable_account(cur, account_id):
+                        continue
                     dialect.acquire_shared_xact_lock(cur, _advisory_lock_key("billing_rollup_account", account_id))
                     deltas: dict[_RollupKey, list[int]] = {}
                     acct_inserted = 0
@@ -455,7 +466,8 @@ class SQLBillingStore(_SQLBillingAdminMixin):
         with self._connection(write=True) as conn:
             with conn.cursor() as cur:
                 for account_id, group in sorted(by_account.items()):
-                    self._bind_tenant(cur, account_id)
+                    if not self._bind_writable_account(cur, account_id):
+                        continue
                     dialect.acquire_shared_xact_lock(cur, _advisory_lock_key("billing_rollup_account", account_id))
                     deltas: dict[_RollupKey, list[int]] = {}
                     ordered = sorted(group, key=lambda s: (floor_hour(s.snapshot_hour), s.owner_space or "*", s.resource_type))

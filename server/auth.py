@@ -95,7 +95,8 @@ class AuthService:
         return bool(self._cfg.role_control_enabled)
 
     def resolve_identity(
-        self, headers: dict | None, *, include_user_generation: bool = False
+        self, headers: dict | None, *, include_user_generation: bool = False,
+        allow_inactive_account: bool = False,
     ) -> ResolvedIdentity | None:
         if not self.role_control_active():
             return None
@@ -105,9 +106,14 @@ class AuthService:
             raise AuthenticationError("Missing API Key")
 
         if matches_root_key(self._cfg, api_key):
+            target_account = headers.get("x-account-id") or self._cfg.account_id
+            account = self._key_manager.get_account(target_account)
+            if (not allow_inactive_account and account is not None
+                    and account.get("status", "active") != "active"):
+                raise AuthenticationError("Account is inactive")
             return ResolvedIdentity(
                 role=Role.ROOT,
-                account_id=headers.get("x-account-id") or self._cfg.account_id,
+                account_id=target_account,
                 user_id=headers.get("x-user-id") or "root",
             )
 
@@ -116,6 +122,7 @@ class AuthService:
             requested_account = headers.get("x-account-id") or admin_account
             if requested_account != admin_account:
                 raise AuthenticationError("Admin API Key account mismatch")
+            self._require_active_account(admin_account)
             return ResolvedIdentity(
                 role=Role.ADMIN,
                 account_id=admin_account,
@@ -130,6 +137,8 @@ class AuthService:
         if not resolved:
             raise AuthenticationError("Invalid API Key")
 
+        self._require_active_account(resolved["account_id"])
+
         role = Role.ADMIN if resolved["role"] == "admin" else Role.MEMBER
         return ResolvedIdentity(
             role=role,
@@ -138,6 +147,14 @@ class AuthService:
             registered_user=True,
             user_created_at=resolved.get("created_at") if include_user_generation else None,
         )
+
+    def resolve_control_plane_identity(self, headers: dict | None) -> ResolvedIdentity | None:
+        return self.resolve_identity(headers, allow_inactive_account=True)
+
+    def _require_active_account(self, account_id: str) -> None:
+        account = self._key_manager.get_account(account_id)
+        if account is None or account.get("status", "active") != "active":
+            raise AuthenticationError("Account is inactive")
 
     def build_request_context(
         self,

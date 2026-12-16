@@ -102,7 +102,6 @@ class MemoryGateway:
     @staticmethod
     def has_file_reference(tx, file):
         from psycopg2.extras import Json
-
         tx.cursor.execute(
             "SELECT 1 FROM context_nodes WHERE account_id=%s AND metadata->'bot_source_refs' @> %s::jsonb LIMIT 1",
             (file["account_id"], Json([{"file_id": file["file_id"]}])),
@@ -112,7 +111,6 @@ class MemoryGateway:
     @staticmethod
     def has_task_reference(tx, task):
         from psycopg2.extras import Json
-
         tx.cursor.execute(
             "SELECT 1 FROM context_nodes WHERE account_id=%s AND metadata->'bot_source_refs' @> %s::jsonb LIMIT 1",
             (task["account_id"], Json([{"task_id": task["task_id"]}])),
@@ -170,7 +168,7 @@ class MemoryGateway:
         )
         conn = get_connection()
         try:
-            PoolAdapterMixin.bind_tenant(conn, ctx.account_id)
+            PoolAdapterMixin.bind_context(conn, ctx)
             with conn.cursor() as cur:
                 cur.execute("SET LOCAL app.bot_worker = 'off'")
                 return self._source_refs(cur, ctx, value)
@@ -263,7 +261,7 @@ class MemoryGateway:
         profiles = [directory for directory in directories if directory.endswith("/profile")]
         conn = self.fs._get_connection()
         try:
-            self.fs.bind_tenant(conn, ctx.account_id)
+            self.fs.bind_context(conn, ctx)
             with conn.cursor() as cur:
                 cur.execute(
                     f"SELECT {columns} FROM context_nodes WHERE account_id=%s AND status='ACTIVE' "
@@ -712,6 +710,7 @@ class MemoryGateway:
         fs = self.fs
         uri = frozen["memory_uri"]
         authorize_write(ctx, uri, binding_id=task.get("accepted_authz", {}).get("binding_id"))
+        fs.bind_context(tx.connection, ctx)
         with tx.connection.cursor() as cur:
             cur.execute(
                 "SELECT version FROM context_nodes WHERE account_id=%s AND uri=%s FOR UPDATE",
@@ -817,6 +816,7 @@ class MemoryGateway:
             binding_id=task.get("accepted_authz", {}).get("binding_id"),
         )
         fs = self.service._get_context_fs()
+        fs.bind_context(tx.connection, ctx)
         receipts = []
         with tx.connection.cursor() as cur:
             for index, start in enumerate(range(0, max(1, len(text)), 12000)):
@@ -911,6 +911,7 @@ class MemoryGateway:
         ):
             raise ValueError("memoryBot 任务和canonical必须使用同一 SQL 连接配置")
         ctx = self.context(task)
+        self.fs.bind_context(tx.connection, ctx)
         with tx.connection.cursor() as cur:
             for receipt in receipts:
                 cur.execute(

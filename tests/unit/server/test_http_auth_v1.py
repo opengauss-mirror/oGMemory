@@ -563,6 +563,78 @@ def test_code_memory_routes_use_existing_error_mapping(
     assert response.status_code == status
 
 
+def test_root_trace_for_unregistered_tenant_reaches_skill_worker(monkeypatch, tmp_path):
+    from tests.unit.fs.test_agfs_trace_store import _store
+
+    service, _ = _make_service(tmp_path)
+    service._cfg.skill_sedimentation_enabled = True
+    trace_store = _store()
+    monkeypatch.setenv("OGMEM_TENANT_SCOPE", "all")
+    monkeypatch.setattr(service, "_get_trace_event_store", lambda: trace_store)
+    monkeypatch.setattr(app_module, "_service", service)
+    response = app_module.app.test_client().post(
+        "/api/v1/trace/events", headers={"X-API-Key": "root-key", "X-Account-ID": "unregistered"},
+        json={"request_id": "stop", "session_id": "s", "agent_id": "bot", "event": {"hook_type": "Stop"}},
+    )
+    assert response.status_code == 200
+    assert service._skill_account_ids() == ["unregistered"]
+
+
+def test_session_admin_routes_use_authenticated_tenant(monkeypatch, tmp_path):
+    from core.models import RequestContext
+    from core.tenant_scope import DBTenantScope, tenant_scope
+
+    service, _ = _make_service(tmp_path)
+    monkeypatch.setattr(app_module, "_service", service)
+    keys = service.get_key_manager()
+    monkeypatch.setattr(service, "_get_context_fs", lambda: None)
+    default_key = keys.create_account("acct-default", "alice")
+    other_key = keys.create_account("acct-other", "alice")
+    for account, session_id in (("acct-default", "session-a"), ("acct-other", "session-b")):
+        ctx = RequestContext(account, "alice", "", session_id, "test")
+        with tenant_scope(DBTenantScope.from_context(ctx)):
+            buffer = service.get_session_manager().get_or_create(session_id, ctx)
+            buffer.add("user", "tenant message")
+            buffer.extraction_watermark = len(buffer.messages)
+            buffer.window_state.last_accessed_at = "2026-05-20T01:00:00+00:00"
+    client = app_module.app.test_client()
+    for api_key, session_id in ((default_key, "session-a"), (other_key, "session-b")):
+        response = client.get("/api/v1/session_working_set", headers={"X-API-Key": api_key})
+        assert response.status_code == 200
+        assert [row["session_id"] for row in response.json["sessions"]] == [session_id]
+        for suffix, counter in (("", "message_count"), ("/context", "active_message_count")):
+            detail = client.get(f"/api/v1/sessions/{session_id}{suffix}", headers={"X-API-Key": api_key})
+            assert detail.status_code == 200 and detail.json[counter] == 1
+    evicted = client.post(
+        "/api/v1/evict_idle_sessions", headers={"X-API-Key": other_key},
+        json={"maxIdleSeconds": 1800, "nowIso": "2026-05-20T02:00:00+00:00"},
+    )
+    assert evicted.status_code == 200 and evicted.json["evicted"] == ["session-b"]
+    assert service.get_session_manager().has_session("session-a")
+
+
+def test_root_suspends_account_and_reads_lifecycle_state(monkeypatch, tmp_path):
+    service, _ = _make_service(tmp_path)
+    monkeypatch.setattr(app_module, "_service", service)
+    client = app_module.app.test_client()
+    service.get_key_manager().create_account("acct-default", "owner")
+    headers = {"X-API-Key": "root-key"}
+    account = "/api/v1/admin/accounts/acct-default"
+    before = client.get(account, headers=headers)
+    assert before.json["status"] == "active"
+    suspension = client.post(account + "/suspend", headers=headers)
+    assert suspension.status_code == 200
+    assert suspension.json["authz_rev"] == before.json["authz_rev"] + 1
+    after = client.get(account, headers=headers)
+    assert after.status_code == 200
+    assert after.json["status"] == "suspended"
+    assert client.get("/api/v1/admin/accounts", headers=headers).status_code == 200
+    created = client.post(
+        "/api/v1/admin/accounts", headers=headers, json={"account_id": "new-account", "admin_user_id": "owner"},
+    )
+    assert created.status_code == 201
+
+
 def test_session_working_set_route_requires_api_key_when_role_control_enabled(monkeypatch, tmp_path):
     service, _ = _make_service(tmp_path)
     monkeypatch.setattr(app_module, "_service", service)

@@ -1,4 +1,4 @@
-"""Only paused graph tasks are excluded from ordinary/code index readiness."""
+"""Paused graph tasks and utility rebuilds have distinct readiness rules."""
 from unittest.mock import Mock
 
 import pytest
@@ -17,7 +17,7 @@ def test_paused_graph_does_not_block_readiness_but_ordinary_work_does(
     service = MemoryService(config=OgMemConfig(provider="mock", vector_db_type="memory"))
     outbox = SQLOutboxStore.__new__(SQLOutboxStore)
     outbox.count_unfinished = Mock(side_effect=lambda account, **kwargs: {
-        "total": ordinary_pending + (0 if kwargs.get("exclude_event_types") else 1),
+        "total": ordinary_pending + int("PROJECT_GRAPH" not in kwargs.get("exclude_event_types", [])),
         "failed": ordinary_failed,
     })
     monkeypatch.setattr(service, "_get_context_fs", lambda: Mock())
@@ -26,8 +26,8 @@ def test_paused_graph_does_not_block_readiness_but_ordinary_work_does(
     ctx = RequestContext("account", "user", "agent", "session", "trace")
     assert service._code_workspace_index_visible(ctx) is (
         not graph and ordinary_pending == ordinary_failed == 0)
-    outbox.count_unfinished.assert_called_once_with(
-        "account", **({"exclude_event_types": ["PROJECT_GRAPH"]} if not graph else {}))
+    excluded = ["REBUILD_UTILITY"] if graph else ["REBUILD_UTILITY", "PROJECT_GRAPH"]
+    outbox.count_unfinished.assert_called_once_with("account", exclude_event_types=excluded)
 
 
 @pytest.mark.parametrize("graph,pending,failed,idle", [

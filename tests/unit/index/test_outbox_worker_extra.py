@@ -103,7 +103,7 @@ def test_run_once_uses_batch_claim_when_supported(monkeypatch):
 
     store.claim_batch.assert_called_once_with(
         worker_id="worker-2",
-        exclude_event_types=["EXTRACT_AGENT_MEMORY", "ASSESS_TRACE", "REBUILD_UTILITY", "DREAM_MEMORY", "PROJECT_GRAPH"],
+        exclude_event_types=["EXTRACT_AGENT_MEMORY", "ASSESS_TRACE", "DREAM_MEMORY", "PROJECT_GRAPH", "REBUILD_UTILITY"],
     )
     process_event.assert_called_once()
     store.mark_done.assert_called_once_with(event, event.uri)

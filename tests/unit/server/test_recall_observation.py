@@ -33,10 +33,12 @@ def test_compose_preserves_score_gap_and_binds_final_read_without_storing_text(r
     manifest = store.records[result["retrieval_id"]]
     assert manifest["request_ids"] == ["trace-main", "trace-summary"]
     assert (manifest["session_id"], manifest["run_id"], manifest["attempt_id"]) == ("session", "run", "attempt-1")
-    assert manifest["task_signature"]
-    assert store.event.event_type == "REBUILD_UTILITY"
+    assert not manifest["task_signature"] and store.event is None
     assert [row["score"] for row in manifest["candidates"]] == [0.93, 0.92, 0.91, 0.1]
     assert manifest["candidates"][-1]["reason"] == "score_gap"
+    read = manifest["replay"]["ordinary"][0]
+    assert read["reason"] == "ready" and read["unit_revision"] == 7
+    assert manifest["candidates"][0]["unit_revision"] == 2
     assert [item["unit_key"] for item in result["items"]] == ["first", "second", "third"]
     assert [item["item_id"] for item in result["items"]] == [i["item_id"] for i in manifest["items"]]
     assert len({item["item_id"] for item in result["items"]}) == 3
@@ -96,6 +98,18 @@ def test_compose_rechecks_returned_text_and_hides_denied_candidates(recall):
     assert not result["items"]
 
 
+def test_injection_failure_discards_all_mapped_items(recall, monkeypatch):
+    from unittest.mock import Mock
+
+    service, params, store, _, _ = recall
+    buffer = service.get_session_manager().get_topic_buffer("session")
+    monkeypatch.setattr(buffer, "consume_injection", Mock(side_effect=RuntimeError))
+    response = service.compose(params)
+    manifest = store.records[response["retrieval_id"]]
+    assert not response["items"] and manifest["replay"]["assembly"] == "fallback"
+    assert manifest["items"] and not any(i["returned"] for i in manifest["items"])
+
+
 def test_mcp_search_read_link_and_exposure_after_character_budget(recall):
     service, params, store, node, hits = recall
     ctx = params["_ctx"]
@@ -132,6 +146,7 @@ def test_grounding_only_keeps_generation_but_correction_tracks_predecessor(recal
     unit["grounding"].append({"locator": "https://example.org/support"})
     revisions["revision"] += 1
     extended = read()
+    assert initial["content_generation"] == extended["content_generation"]
     assert initial["content_hash"] == extended["content_hash"]
     assert initial["fragment_hash"] != extended["fragment_hash"]
     before = unit.copy()
@@ -142,6 +157,7 @@ def test_grounding_only_keeps_generation_but_correction_tracks_predecessor(recal
     changed = read()
     assert changed["content_hash"] != initial["content_hash"]
     assert changed["previous_content_hash"] == initial["content_hash"]
+    assert changed["previous_generation"] == initial["content_generation"] != changed["content_generation"]
 
 
 def test_mcp_contract_has_opt_in_arguments_and_preserves_old_payloads(recall):
@@ -234,7 +250,7 @@ def test_compose_partial_passages_and_unknown_generation_never_learn(recall):
     node.metadata.pop("created_at")
     result = service.compose(params)
     item, = store.records[result["retrieval_id"]]["items"]
-    assert item["render_type"] == "content" and item["exposure"] == "unknown"
+    assert item["render_type"] == "full_content" and item["exposure"] == "unknown"
     assert store.event is None
 
 
