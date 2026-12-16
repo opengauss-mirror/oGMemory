@@ -3799,7 +3799,7 @@ class MemoryService:
         account, user, agent = owner["account_id"], owner["user_id"], owner["agent_id"]
         if not event.uri.startswith(f"ctx://{account}/users/{user}/"):
             raise PermissionError("Unrelated feedback event owner")
-        store = SQLFeedbackStore(self._get_shared_sql_pool(), ensure=False)
+        store = SQLFeedbackStore(self._get_shared_sql_pool(), ensure=False, cfg=self._cfg)
         ctx = RequestContext(account, user, agent, "", event.event_id)
         authz_rev = None
         if self._cfg.role_control_enabled:

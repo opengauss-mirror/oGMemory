@@ -9,6 +9,7 @@ from contextlib import contextmanager
 from dataclasses import asdict, replace
 from datetime import UTC, datetime
 
+from core.agent_visibility import agent_readers, shared_agent_ids
 from core.errors import AccessDeniedError
 from core.feedback import (
     Assessment,
@@ -915,17 +916,18 @@ class SQLFeedbackStore(PoolAdapterMixin):
             (ctx.account_id, ctx.account_id),
         )
         grants = cur.fetchall()
-        users = {user for status, user, _ in grants if status == "active" and user}
-        owners = {f"agent:{agent}": owner for _, owner, agent in grants if agent}
+        users = frozenset(user for status, user, _ in grants if status == "active" and user)
+        agents = {f"agent:{agent}": (agent, owner) for _, owner, agent in grants if agent}
         # access_scope normalizes only the user's own space. All other grants must still hold.
         required = feedback_owners(ctx) - {ctx.user_space_name()}
-        if not required.issubset(owners):
-            return []
-        shared = set()
-        if cfg.agent_shared_mode == "user":
-            shared = {f"agent:{agent}" for agent in cfg.agent_shared_list}
-        for space in required - shared:
-            users.intersection_update({owners[space]})
+        shared = shared_agent_ids(cfg)
+        for space in required:
+            if space not in agents:
+                return []
+            agent, owner = agents[space]
+            users = agent_readers(users, agent, owner, shared)
+        if ctx.user_id not in users:
+            return []  # A stale request must not read other users' surviving contributions.
         tags = {digest(ctx.account_id, user) for user in users}
         return [sample for sample in samples if sample["user_tag"] in tags]
 

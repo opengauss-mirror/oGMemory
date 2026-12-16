@@ -4,12 +4,14 @@ import json
 import os
 from dataclasses import replace
 from hashlib import sha256
+from types import SimpleNamespace
 from uuid import uuid4
 
 import pytest
 
 from core.errors import AccessDeniedError
 from core.models import OutboxEvent
+from fs.sql_adapter.feedback_store import SQLFeedbackStore
 from tests.feedback_samples import (
     ASSESSMENT,
     AT,
@@ -30,7 +32,6 @@ pytestmark = pytest.mark.integration
 
 @pytest.fixture
 def db():
-    from fs.sql_adapter.feedback_store import SQLFeedbackStore
     from fs.sql_adapter.pool import SharedConnectionPool
 
     dsn = os.environ.get("OGMEM_TEST_SQL_DSN")
@@ -38,7 +39,8 @@ def db():
         pytest.skip("set OGMEM_TEST_SQL_DSN to a disposable SQL database")
     pool = SharedConnectionPool(dsn, dialect="auto")
     try:
-        yield SQLFeedbackStore(pool), replace(CTX, account_id="feedback-" + uuid4().hex)
+        store = SQLFeedbackStore(pool, cfg=SimpleNamespace(role_control_enabled=False))
+        yield store, replace(CTX, account_id="feedback-" + uuid4().hex)
     finally:
         pool.close_all()
 
@@ -143,10 +145,8 @@ def test_sql_rejects_item_that_was_rendered_but_not_returned(db):
 
 
 def test_sql_disabled_observation_can_still_erase_session(db):
-    from fs.sql_adapter.feedback_store import SQLFeedbackStore
-
     store, ctx = db
-    cleanup = SQLFeedbackStore(store._shared_pool, ensure=False)
+    cleanup = SQLFeedbackStore(store._shared_pool, ensure=False, cfg=store._cfg)
     cleanup.delete_session(ctx, ctx.session_id)
     cleanup.delete_user(ctx)
     assert store.watermark(ctx) == 0
@@ -573,8 +573,7 @@ def test_sql_narrow_revocation_rebuilds_each_snapshot_from_remaining_evidence(db
         store.save_assessment(ctx, RESULT)
 
 
-def test_sql_worker_rebuilds_before_publishing_shared_unit(db, monkeypatch):
-    from types import SimpleNamespace
+def test_sql_worker_rebuilds_before_publishing_shared_unit(db):
     from unittest.mock import patch
 
     from commit.sql_outbox_store import SQLOutboxStore
@@ -624,7 +623,7 @@ def test_sql_worker_rebuilds_before_publishing_shared_unit(db, monkeypatch):
         agent_shared_mode="user",
         agent_shared_list=[ctx.agent_id, "reader"],
     )
-    monkeypatch.setattr("providers.unified_config.get_config", lambda: service._cfg)
+    store = SQLFeedbackStore(service._sql_pool, ensure=False, cfg=service._cfg)
     assert store.utilities(ctx, as_of=AT, minimum=1) == []
     worker = service._create_outbox_worker(None)
     outbox = SQLOutboxStore(pool=store._shared_pool)
@@ -653,7 +652,7 @@ def test_sql_worker_rebuilds_before_publishing_shared_unit(db, monkeypatch):
                 "INSERT INTO cp_agents(account_id,agent_id,owner_user_id) VALUES (%s,%s,%s)",
                 (ctx.account_id, agent, ctx.user_id),
             )
-    contribute("carol", "third", "import")
+    carol = contribute("carol", "third", "import")
     for viewer, expected in ((ctx, ["export", "import"]), (peer, ["import"])):
         rows = store.utilities(viewer, as_of=AT, minimum=1)
         assert sorted(r["task_signature"] for r in rows) == expected
@@ -689,6 +688,10 @@ def test_sql_worker_rebuilds_before_publishing_shared_unit(db, monkeypatch):
     rows = store.utilities(peer, as_of=AT, minimum=1)
     (row,) = [r for r in rows if r["task_signature"] == "export"]
     assert row["successes"] == 1 and row["prior_source"] == "fixed"
+    set_owner("carol")
+    with patch.object(service._cfg, "agent_shared_list", ["reader"]):
+        assert store.utilities(peer, as_of=AT, minimum=1) == []
+        assert store.utilities(carol, as_of=AT, minimum=1)[0]["task_signature"] == "import"
 
 
 def test_sql_ready_zero_is_distinct_from_pending_and_states_do_not_mix(db):
