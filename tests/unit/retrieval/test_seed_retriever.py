@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import sys
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 
@@ -13,7 +15,7 @@ if str(_root) not in sys.path:
     sys.path.insert(0, str(_root))
 
 from core.lexical import LexicalHit
-from core.models import IndexRecord, RequestContext, RetrievalConfig, SeedHit, TypedQuery
+from core.models import IndexRecord, RequestContext, RetrievalConfig, SeedHit, SeedResult, TypedQuery
 from providers.embedder.mock_embedder import MockEmbedder
 from providers.vector_index.in_memory_index import InMemoryVectorIndex
 from retrieval.seed_retriever import SeedRetriever
@@ -916,3 +918,124 @@ class TestDegradeOnEmbedFailure:
 
         with pytest.raises(RetrievalConfigError, match="backfill coordinator"):
             pipeline._run_seed(tq, ctx, trace, mode="quick")
+
+
+def test_inaccessible_search_short_circuits(cfg, tq, ctx):
+    cfg.hybrid_enabled = True
+    backend = Mock()
+    retriever = SeedRetriever(backend, backend, cfg, backend, backend)
+    denied = replace(tq, owner_space="user_other")
+    assert retriever.search(denied, ctx) == SeedResult()
+    assert backend.mock_calls == []
+
+
+@pytest.fixture()
+def user_seeds(cfg, ctx):
+    from retrieval.pipeline import RetrievalPipeline
+    from retrieval.trace import RetrievalTrace
+
+    ctx = replace(ctx, visible_owner_spaces=("user_u1",))
+    cfg.owner_scope_filter_enabled = True
+    cfg.expand_hierarchy = False
+    embedder = Mock()
+    embedder.embed_texts.return_value = [[1.0]]
+    index = Mock()
+    pipeline = RetrievalPipeline(None, SeedRetriever(index, embedder, cfg), None, None, cfg)
+    return pipeline, ctx, RetrievalTrace(request_id=ctx.trace_id), embedder, index
+
+
+def test_parallel_seeds_all_inaccessible(user_seeds, tq):
+    pipeline, ctx, trace, embedder, _ = user_seeds
+    skill = replace(tq, context_type="SKILL", owner_space="agent_a1")
+    vectors = {}
+    results = pipeline._run_seeds(
+        [skill, replace(skill, text="another skill")], ctx, trace,
+        mode="thinking", query_vectors=vectors,
+    )
+    assert trace.stages[0].stage == "query_embedding"
+    embedder.embed_texts.assert_not_called()
+    assert vectors == {}
+    assert results == [SeedResult(), SeedResult()]
+
+
+def test_parallel_seeds_share_vector_across_accessible_queries(user_seeds, tq, monkeypatch):
+    pipeline, ctx, trace, embedder, index = user_seeds
+    retriever = pipeline.seed_retriever
+    prepare = Mock(wraps=retriever.prepare_search_filters)
+    monkeypatch.setattr(retriever, "prepare_search_filters", prepare)
+    skill = replace(tq, context_type="SKILL", owner_space="agent_a1")
+    hit = SeedHit("ctx://acct-1/users/u1/memories/profile", 0.9, level=2)
+    index.search_by_vector.return_value = [hit]
+    vectors = {}
+    queries = [skill, tq, replace(tq, categories=["profile"])]
+    denied, first, second = pipeline._run_seeds(
+        queries, ctx, trace, mode="thinking", query_vectors=vectors,
+    )
+    assert [call.args for call in prepare.call_args_list] == [(query, ctx) for query in queries]
+    assert trace.stages[0].stage == "query_embedding"
+    embedder.embed_texts.assert_called_once_with([tq.text])
+    assert vectors == {tq.text: [1.0]}
+    assert denied == SeedResult()
+    assert first.query_vector is second.query_vector is vectors[tq.text]
+    assert first.initial_candidates == second.initial_candidates == [hit]
+
+
+@pytest.fixture()
+def guarded_seeds(user_seeds, monkeypatch):
+    monkeypatch.setattr("fs.sql_adapter.session_mutation.active_session_guard", lambda: object())
+    pipeline, ctx, trace, embedder, index = user_seeds
+
+    def run(queries, hits):
+        index.search_by_vector.side_effect = [[hit] for hit in hits]
+        vectors = {}
+        results = pipeline._run_seeds(
+            queries, ctx, trace,
+            mode="quick", query_vectors=vectors,
+        )
+        text = queries[0].text
+        embedder.embed_texts.assert_called_once_with([text])
+        assert vectors == {text: [1.0]}
+        assert [call.kwargs["query_vector"] for call in index.search_by_vector.call_args_list] == [
+            [1.0] for _ in hits
+        ]
+        return results
+
+    return run
+
+
+def test_guarded_seeds_reuse_vector_across_inaccessible_skill(guarded_seeds, tq):
+    skill = replace(tq, context_type="SKILL", owner_space="agent_a1")
+    pattern = replace(tq, categories=["pattern"])
+    user_hit = SeedHit("ctx://acct-1/users/u1/memories/profile", 0.9, level=2)
+    pattern_hit = SeedHit("ctx://acct-1/users/u1/memories/pattern", 0.8, level=2)
+
+    first, _, last = guarded_seeds([tq, skill, pattern], [user_hit, pattern_hit])
+
+    assert first.initial_candidates == [user_hit]
+    assert last.initial_candidates == [pattern_hit]
+    assert last.query_vector == first.query_vector == [1.0]
+
+
+def test_guarded_seeds_embed_user_after_inaccessible_skill(guarded_seeds, tq):
+    skill = replace(tq, context_type="SKILL", owner_space="agent_a1")
+    user_hit = SeedHit("ctx://acct-1/users/u1/memories/profile", 0.9, level=2)
+
+    _, user = guarded_seeds([skill, tq], [user_hit])
+
+    assert user.query_vector == [1.0]
+    assert user.initial_candidates == [user_hit]
+
+
+def test_public_search_rejects_external_filters_and_prepared_checks_context(user_seeds, tq):
+    pipeline, ctx, _, _, index = user_seeds
+    retriever = pipeline.seed_retriever
+    skill = replace(tq, context_type="SKILL", owner_space="agent_a1")
+    with pytest.raises(TypeError):
+        retriever.search(skill, ctx, base_filters={})
+    other_ctx = replace(ctx, account_id="acct-2", user_id="u2")
+    other_prepared = retriever._prepare_seed_filters(tq, other_ctx)
+    with pytest.raises(ValueError, match="do not match query context"):
+        retriever._search_prepared(other_prepared, tq, ctx)
+    with pytest.raises(ValueError, match="do not match query context"):
+        retriever._search_prepared({}, skill, ctx)
+    index.search_by_vector.assert_not_called()
