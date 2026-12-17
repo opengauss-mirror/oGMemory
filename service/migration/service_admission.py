@@ -48,11 +48,41 @@ class ServiceAdmission(Admission):
         self._runtime_backend = ContextVar(f'migration-runtime-{id(self)}', default=False)
         self._lock = threading.RLock()
         self._closing = False
+        self._joined_read = ContextVar(f"joined-read-{id(self)}", default=None)
+
+    def _can_share_read(self, operation):
+        return (operation is not None and operation.active
+                and (self._owns_operation(operation)
+                     or self._joined_read.get() == (operation.token, self._owner())))
+
+    def bind_joined_read(self, target):
+        """Share a live permit with a worker joined by its caller."""
+        operation = self._operation.get()
+        if not self._can_share_read(operation):
+            return target
+
+        @contextmanager
+        def joined():
+            marker = self._joined_read.set((operation.token, self._owner()))
+            try:
+                yield
+            finally:
+                self._joined_read.reset(marker)
+
+        if inspect.iscoroutinefunction(target):
+            async def run_async(*args, **kwargs):
+                with joined():
+                    return await target(*args, **kwargs)
+            return run_async
+        return joined()(target)
 
     @contextmanager
     def scope(self, kind=OperationKind.READ, *, write=False, _shutdown=False):
         if write:
             kind = OperationKind.RUNTIME_WRITE
+        if kind is OperationKind.READ and self._can_share_read(self._operation.get()):
+            yield
+            return
         with self._lock:
             if self._closing and not _shutdown and self._operation.get() is None:
                 raise MaintenanceError("business process is stopping")

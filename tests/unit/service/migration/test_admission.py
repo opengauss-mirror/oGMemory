@@ -597,3 +597,153 @@ def test_sql_access_rejection_precedes_connection(admission, method, prior_unkno
             call(*args)
     with admission.store._transaction() as db:
         assert db.execute('SELECT count(*) FROM operations').fetchone()[0] == int(prior_unknown)
+
+
+def test_joined_reads_reuse_the_owner_permit(admission):
+    from concurrent.futures import ThreadPoolExecutor
+    from contextvars import copy_context
+
+    def token():
+        with admission.backend(write=False):
+            return admission._operation.get().token
+
+    async def graph():
+        return token()
+
+    with admission.scope(), ThreadPoolExecutor(1) as executor:
+        permit = admission._operation.get().token
+        assert token() == permit
+        worker = admission.bind_joined_read(token)
+        assert executor.submit(copy_context().run, worker).result() == permit
+        assert asyncio.run(admission.bind_joined_read(graph)()) == permit
+
+
+@pytest.mark.parametrize("running_loop", [False, True])
+def test_pipeline_workers_share_read_permit(admission, running_loop):
+    from threading import Barrier, get_ident
+    from types import SimpleNamespace
+    from unittest.mock import patch
+
+    from core.models import RequestContext, RetrievalConfig, SeedHit, SeedResult, TypedQuery
+    from retrieval.pipeline import RetrievalPipeline
+    from service.migration.maintenance import OperationKind
+
+    queries = [TypedQuery(text, "MEMORY", []) for text in ("first", "second")]
+    reads = {}
+    ready = Barrier(2)
+
+    def record(name):
+        with admission.backend(write=False):
+            reads[name] = (admission._operation.get().token, get_ident())
+
+    def seed(tq, ctx, **kwargs):
+        ready.wait(timeout=5)
+        record(tq.text)
+        return SeedResult(initial_candidates=[SeedHit(f"ctx://acct/{tq.text}", 1.0)])
+
+    async def graph(**kwargs):
+        record("graph")
+        return []
+
+    pipeline = RetrievalPipeline(
+        planner=SimpleNamespace(plan=lambda *a, **kw: queries),
+        seed_retriever=SimpleNamespace(embed_query=lambda text: [1.0], search=seed),
+        hierarchical_searcher=None,
+        assembly=SimpleNamespace(assemble=lambda *a, **kw: []),
+        config=RetrievalConfig(expand_hierarchy=False, enable_graph_expansion=True),
+        graph_retriever=SimpleNamespace(search=graph),
+        bind_joined_read=admission.bind_joined_read,
+    )
+
+    def search():
+        with admission.scope(OperationKind.READ):
+            token = admission._operation.get().token
+            pipeline.run("first", RequestContext("acct", "u1", "a1", "s1", "t1"))
+            assert reads.keys() == {"first", "second", "graph"}
+            assert {value[0] for value in reads.values()} == {token}
+            assert len({get_ident(), reads["first"][1], reads["second"][1]}) == 3
+            assert (reads["graph"][1] != get_ident()) == running_loop
+
+    async def search_in_loop():
+        search()
+
+    with patch.object(admission.store, "admit", wraps=admission.store.admit) as admit:
+        if running_loop:
+            asyncio.run(search_in_loop())
+        else:
+            search()
+        admit.assert_called_once()
+
+
+def test_working_set_summary_submission_fails_after_enqueue(admission, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    from core.models import RequestContext
+    from server import memory_service
+
+    queued = []
+
+    def submit(*args, **kwargs):
+        queued.append(workers.submit(*args, **kwargs))
+        raise RuntimeError("can't start new thread")
+
+    monkeypatch.setattr(memory_service, "_COMPOSE_SEARCH_POOL", SimpleNamespace(submit=submit))
+    service = memory_service.MemoryService.__new__(memory_service.MemoryService)
+    service._admission = admission
+    service._cfg = SimpleNamespace(retrieval_decision_rerank_enabled=False, skill_sedimentation_enabled=False)
+    api = SimpleNamespace(prepare_query_vector=lambda q: None, search_memory=Mock())
+    service.get_read_api = lambda: api
+    with ThreadPoolExecutor(1) as workers:
+        with admission.scope():
+            service._search_working_set("query", RequestContext("acct", "u1", "a1", "s1", "t1"))
+        assert queued[0].result(timeout=5) is None
+    api.search_memory.assert_not_called()
+
+
+def test_working_set_summary_and_nested_seeds_share_read_permit(admission):
+    from threading import get_ident
+    from types import SimpleNamespace
+    from unittest.mock import patch
+
+    from core.models import RequestContext, SeedResult, TypedQuery
+    from retrieval.pipeline import RetrievalPipeline
+    from server.memory_service import MemoryService
+
+    threads = {}
+
+    def seed(tq, ctx, **kwargs):
+        with admission.backend(write=False):
+            threads[tq.text] = get_ident()
+            return SeedResult(initial_candidates=[])
+
+    pipeline = RetrievalPipeline(
+        planner=SimpleNamespace(plan=lambda *a, **kw: [
+            TypedQuery(text, "MEMORY", ["session_summary"]) for text in ("first", "second")
+        ]),
+        seed_retriever=SimpleNamespace(embed_query=lambda text: [1.0], search=seed),
+        hierarchical_searcher=None,
+        assembly=SimpleNamespace(assemble=lambda *a, **kw: []),
+        bind_joined_read=admission.bind_joined_read,
+    )
+
+    def search_memory(query, ctx, categories=None, **kwargs):
+        with admission.backend(write=False):
+            if categories == ["session_summary"]:
+                threads["summary"] = get_ident()
+                return pipeline.run(query, ctx, categories=categories)
+            threads["main"] = get_ident()
+            return SimpleNamespace(hits=[])
+
+    service = MemoryService.__new__(MemoryService)
+    service._admission = admission
+    service._cfg = SimpleNamespace(retrieval_decision_rerank_enabled=False, skill_sedimentation_enabled=False)
+    service.get_read_api = lambda: SimpleNamespace(prepare_query_vector=lambda q: None, search_memory=search_memory)
+    with patch.object(admission.store, "admit", wraps=admission.store.admit) as admit:
+        with admission.scope():
+            service._search_working_set("query", RequestContext("acct", "u1", "a1", "s1", "t1"))
+        assert threads["main"] == get_ident()
+        assert threads["summary"] != threads["main"]
+        assert all(threads[name] != threads["summary"] for name in ("first", "second"))
+        admit.assert_called_once()

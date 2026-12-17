@@ -43,7 +43,7 @@ from retrieval.identity import canonical_uri, memory_unit_key
 from retrieval.owner_scope import canonical_owner_space, expand_owner_space_aliases
 from retrieval.query_planner import QueryPlanner, sanitize_query
 from retrieval.result_ranker import is_temporal_query
-from retrieval.trace import RetrievalTrace, StageTrace, TraceTimer
+from retrieval.trace import RetrievalTrace, StageTrace, TraceTimer, search_phase
 from service.evidence_lifecycle import ensure_sources_active
 
 logger = logging.getLogger(__name__)
@@ -230,10 +230,13 @@ class AGFSRetrieval:
         matches: dict[str, list[tuple[TypedQuery, _LiteralQuery, LexicalHit]]] = {}
         stage.metrics["lexical_backend"] = "opengauss"
         try:
-            if scopes and self._lexical_backfill is not None and not self._lexical_backfill.ensure_ready(ctx, scopes):
-                stage.warnings.append("agfs_lexical_warming")
-                stage.metrics["lexical"] = "warming"
-                return None
+            if scopes and self._lexical_backfill is not None:
+                with search_phase("lexical_ready"):
+                    lexical_ready = self._lexical_backfill.ensure_ready(ctx, scopes)
+                if not lexical_ready:
+                    stage.warnings.append("agfs_lexical_warming")
+                    stage.metrics["lexical"] = "warming"
+                    return None
             for typed, literal, spaces in scoped_plans:
                 if not spaces:
                     continue
@@ -247,7 +250,8 @@ class AGFSRetrieval:
                 if typed.memory_directories:
                     filters["memory_directory"] = typed.memory_directories
                 top_k = min(_MAX_NODES + 1, max(typed.top_k, self._config.lexical_top_k))
-                hits = index.search(typed.text, top_k, filters)
+                with search_phase("bm25"):
+                    hits = index.search(typed.text, top_k, filters)
                 prefixes = tuple(root + "/" for root in _roots(ctx, typed.context_type))
                 for hit in hits:
                     meta = hit.metadata
@@ -429,7 +433,8 @@ class AGFSRetrieval:
                         projection_changed = False
                         if dreaming:
                             try:
-                                current = project_active_memory(node, self._fs, ctx)
+                                with search_phase("projection"):
+                                    current = project_active_memory(node, self._fs, ctx)
                             except NodeNotFoundError:
                                 continue
                             projection_changed = current.content != node.content
@@ -440,8 +445,10 @@ class AGFSRetrieval:
                                 if not self._matches_scope(candidate, typed, directory):
                                     continue
                                 if hit is not None:
-                                    if projection_changed and literal.score(candidate) <= 0:
-                                        continue
+                                    if projection_changed:
+                                        with search_phase("projection"):
+                                            if literal.score(candidate) <= 0:
+                                                continue
                                     score = self._score_native_hit(candidate, literal, hit, stage)
                                 else:
                                     score = 1.0 if target == uri else literal.score(candidate)
@@ -461,32 +468,34 @@ class AGFSRetrieval:
         trace.add_stage(stage)
 
         if native is not None and projected_content:
-            matches = [(literal.score(node), uri, node, literal) for _, uri, node, literal in matches]
-        hits = []
-        identities = set()
-        reason = "openGauss BM25 match" if native is not None else "AGFS literal match"
-        index_order = ({uri: order for order, uri in enumerate(indexed or ())}
-                       if self._fts_bm25 and not projected_content else {})
-        for score, uri, node, literal in sorted(
-            matches,
-            key=lambda match: (index_order.get(match[1], len(index_order)), -match[0], match[1],
-                               memory_unit_key(match[2].metadata)),
-        ):
-            if score <= 0 or score < threshold:
-                continue
-            identity = (uri, memory_unit_key(node.metadata))
-            if identity in identities:
-                continue
-            identities.add(identity)
-            if len(hits) == limit:
-                break
-            hits.append(RetrievedBlock(
-                uri=uri, context_type=node.context_type, category=node.category,
-                owner_space=node.owner_space, score=score, abstract=node.abstract,
-                overview=node.overview, has_overview=bool(node.overview), has_content=bool(node.content),
-                content_excerpt=literal.excerpt(node.content) if len(hits) < fill_content_for_top_k else None,
-                match_reason=reason, metadata=memory_result_metadata(node),
-            ))
+            with search_phase("projection"):
+                matches = [(literal.score(node), uri, node, literal) for _, uri, node, literal in matches]
+        with search_phase("assembly"):
+            hits = []
+            identities = set()
+            reason = "openGauss BM25 match" if native is not None else "AGFS literal match"
+            index_order = ({uri: order for order, uri in enumerate(indexed or ())}
+                           if self._fts_bm25 and not projected_content else {})
+            for score, uri, node, literal in sorted(
+                matches,
+                key=lambda match: (index_order.get(match[1], len(index_order)), -match[0], match[1],
+                                   memory_unit_key(match[2].metadata)),
+            ):
+                if score <= 0 or score < threshold:
+                    continue
+                identity = (uri, memory_unit_key(node.metadata))
+                if identity in identities:
+                    continue
+                identities.add(identity)
+                if len(hits) == limit:
+                    break
+                hits.append(RetrievedBlock(
+                    uri=uri, context_type=node.context_type, category=node.category,
+                    owner_space=node.owner_space, score=score, abstract=node.abstract,
+                    overview=node.overview, has_overview=bool(node.overview), has_content=bool(node.content),
+                    content_excerpt=literal.excerpt(node.content) if len(hits) < fill_content_for_top_k else None,
+                    match_reason=reason, metadata=memory_result_metadata(node),
+                ))
         if self._access_tracker is not None:
             self._access_tracker.record_hits((hit.uri for hit in hits), ctx)
         trace.total_ms = (time.monotonic() - started) * 1_000
