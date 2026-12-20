@@ -83,6 +83,16 @@ ogmem migration \
 
 Default URL: `http://127.0.0.1:8091` (`/` or `/memory-viewer/migration`). Authentication requires `auth.root_api_key` or `OGMEM_MIGRATION_API_KEY`; **anonymous access is forbidden, account Admin keys cannot substitute**, and non-GET requests enforce same-origin validation.
 
+You can also use the official CLI. This example runs the source on port 8091 and the empty target on port 8092. Set `OGMEM_ROOT_API_KEY` to the corresponding service key for each command, or select a variable with `--api-key-env`.
+
+```bash
+ogmem migration --offline --base-url http://127.0.0.1:8091 --maintenance-confirmed export --output memories.tar.gz
+ogmem migration --offline --base-url http://127.0.0.1:8092 --maintenance-confirmed preflight memories.tar.gz
+ogmem migration --offline --base-url http://127.0.0.1:8092 import --preflight-id <PREFLIGHT_ID> --yes
+```
+
+Use the preflight JSON’s `id` for import. The offline service assigns task IDs. Look up a task with `ogmem migration --offline --base-url ... status <TASK_ID>`. Offline import requires an empty target. The `--request-id` option and `recover` command apply to the online service.
+
 The Import/Export page in the standard Memory Viewer accepts a ROOT key directly, including in a fresh session during maintenance. It supports online export, upload, preflight, import, job status and recovery. For browser downloads the server verifies a temporary copy in the migration jobs directory. Allow disk space for one archive per concurrent download. The page also links to the offline setup instructions. Migration mode intentionally never imports `MemoryService` and exposes only the migration UI and `/api/migration/*` endpoints.
 
 ---

@@ -247,3 +247,48 @@ def test_cli_shared_space_summary_preserves_success_json(kind, action, notice, c
     assert notice in output.err
     if reason:
         assert 'authorization on the target has changed' in output.err
+
+
+def test_offline_cli_round_trip_uses_standalone_api(tmp_path, monkeypatch, capsys):
+    from server.migration_server import create_app
+    from tests.unit.service.migration.test_server import Service, cfg
+
+    class ArchiveService(Service):
+        def export(self, destination, progress):
+            report = super().export(destination, progress)
+            data = destination.read_bytes()
+            return {**report, 'archive_bytes': len(data), 'archive_sha256': hashlib.sha256(data).hexdigest()}
+
+        def restore(self, source, progress):
+            assert source.read_bytes() == b'package'
+            return super().restore(source, progress)
+
+    monkeypatch.delenv('OGMEM_MIGRATION_API_KEY', raising=False)
+    monkeypatch.setenv('OGMEM_ROOT_API_KEY', 'test-secret')
+    app = create_app(cfg(), tmp_path / 'workspace', maintenance_confirmed=True, service=ArchiveService())
+    client_class = httpx.Client
+    transport = httpx.WSGITransport(app=app)
+    monkeypatch.setattr('httpx.Client', lambda **kwargs: client_class(transport=transport, **kwargs))
+
+    def command(*args):
+        assert run(arguments('--offline', '--base-url', 'http://test', *args)) == 0
+        output = capsys.readouterr()
+        job = json.loads(output.out)
+        assert job['status'] == 'succeeded'
+        assert f"task_id={job['id']}" in output.err
+        return job
+
+    archive = tmp_path / 'memory.tar.gz'
+    command('--maintenance-confirmed', 'export', '--output', str(archive))
+    preflight = command('--maintenance-confirmed', 'preflight', str(archive))
+    command('import', '--preflight-id', preflight['id'], '--yes')
+
+
+@pytest.mark.parametrize(('flags', 'action', 'message'), [
+    ([], ['export', '--output', 'out.gz'], '--maintenance-confirmed'),
+    (['--request-id', str(uuid.uuid4())], ['preflight', 'in.gz'], '--request-id'),
+    ([], ['recover', str(uuid.uuid4()), '--yes'], 'online migration service'),
+])
+def test_offline_rejects_unsupported_or_unconfirmed_requests_before_io(flags, action, message):
+    with pytest.raises(ValueError, match=message):
+        execute(arguments('--offline', *flags, *action), None)

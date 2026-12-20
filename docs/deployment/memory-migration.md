@@ -84,6 +84,16 @@ ogmem migration \
 
 默认访问地址为 `http://127.0.0.1:8091`（页面路径 `/` 或 `/memory-viewer/migration`）。登录必须使用配置中的 `auth.root_api_key` 或环境变量 `OGMEM_MIGRATION_API_KEY`，**不允许匿名访问，账户 Admin Key 不能替代**，且非 GET 请求执行同源校验。
 
+也可以使用官方 CLI。以下示例在同一台机器上用端口 8091 启动源端迁移服务，用 8092 启动空目标迁移服务。分别将对应服务的密钥设为 `OGMEM_ROOT_API_KEY`，或通过 `--api-key-env` 指定环境变量。
+
+```bash
+ogmem migration --offline --base-url http://127.0.0.1:8091 --maintenance-confirmed export --output memories.tar.gz
+ogmem migration --offline --base-url http://127.0.0.1:8092 --maintenance-confirmed preflight memories.tar.gz
+ogmem migration --offline --base-url http://127.0.0.1:8092 import --preflight-id <PREFLIGHT_ID> --yes
+```
+
+用预检 JSON 的 `id` 作为导入参数。离线任务 ID 由服务端分配，可用 `ogmem migration --offline --base-url ... status <任务ID>` 查询。离线模式仅支持空目标导入，`--request-id` 和 `recover` 适用于在线服务。
+
 普通 Memory Viewer 的“导入导出”页面可直接使用 ROOT 密钥连接，即使目标正在维护也可从新会话接管任务。页面支持在线导出、上传预检、导入、任务查询和中断恢复。浏览器下载时，服务会在迁移任务目录临时保存并校验一份归档；每个并发下载需预留一份归档大小的磁盘空间。离线流程的启动说明可从该页打开。离线迁移模式刻意不加载 `MemoryService`，只开放迁移管理页面和 `/api/migration/*` 接口。
 
 ---

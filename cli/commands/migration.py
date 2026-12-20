@@ -1,4 +1,4 @@
-"""Command-line client for the normal service's ROOT migration API."""
+"""Command-line client for the online and offline migration APIs."""
 import hashlib
 import json
 import os
@@ -11,6 +11,7 @@ from urllib.parse import urlsplit
 
 
 def add_arguments(parser):
+    parser.add_argument('--offline', action='store_true', help='Use the standalone offline migration service')
     parser.add_argument('--base-url', default=None, help='Service URL (or OGMEM_HTTP_BASE_URL)')
     parser.add_argument('--api-key-env', default='OGMEM_ROOT_API_KEY', help='Environment variable holding the ROOT key')
     parser.add_argument('--request-id', type=str, help='Stable UUID for a submission retry')
@@ -105,6 +106,11 @@ class MigrationClient:
                 raise TimeoutError(f'task {identity} is still running; use migration status {identity}')
             time.sleep(1)
 
+    def submit_offline(self, kind, **fields):
+        result = self.request('POST', 'jobs', json={'kind': kind, **fields, 'maintenance_confirmed': True})
+        print(f"task_id={result['job_id']}", file=sys.stderr, flush=True)
+        return result
+
     def submit(self, kind, identity, **fields):
         # Print before sending: a lost response must not hide the task identity.
         print(f'task_id={identity}', file=sys.stderr, flush=True)
@@ -138,6 +144,13 @@ class MigrationClient:
 
 def execute(args, api):
     action = args.migration_action
+    if args.offline:
+        if args.request_id:
+            raise ValueError('--request-id is only supported by the online migration service')
+        if action == 'recover':
+            raise ValueError('recover is only supported by the online migration service')
+        if action in {'export', 'preflight'} and not args.maintenance_confirmed:
+            raise ValueError('use --maintenance-confirmed to confirm business processes are stopped')
     if getattr(args, 'output', None) and Path(args.output).expanduser().exists():
         raise ValueError('output file already exists')
     if action == 'status':
@@ -149,7 +162,7 @@ def execute(args, api):
     else:
         if action in {'import', 'recover'} and not args.yes:
             raise ValueError('use --yes to confirm target maintenance and data changes')
-        identity = str(uuid.UUID(args.request_id)) if args.request_id else str(uuid.uuid4())
+        identity = str(uuid.UUID(args.request_id)) if args.request_id else None
         fields = {}
         if action == 'preflight':
             if args.request_id:
@@ -177,10 +190,14 @@ def execute(args, api):
             preview = api.job(args.preflight_id)
             if preview['kind'] != 'preflight' or preview['status'] != 'succeeded':
                 raise ValueError('a successful preflight is required')
-            fields.update(preflight_id=preview['id'], artifact_id=preview['artifact_id'], maintenance_confirmed=True)
+            artifact = preview['result'] if args.offline else preview
+            fields.update(preflight_id=preview['id'], artifact_id=artifact['artifact_id'], maintenance_confirmed=True)
         elif action == 'recover':
             fields['recover_task'] = str(uuid.UUID(args.job_id))
-        submitted = api.submit(action, identity, **fields)
+        if args.offline:
+            submitted = api.submit_offline(action, **fields)
+        else:
+            submitted = api.submit(action, identity or str(uuid.uuid4()), **fields)
         if args.no_wait:
             return submitted
         job = api.wait(submitted['job_id'], args.wait_timeout)
@@ -195,14 +212,16 @@ def run(args):
     try:
         if not 0 < args.wait_timeout < float('inf'):
             raise ValueError('--wait-timeout must be finite and positive')
-        base = args.base_url or os.environ.get('OGMEM_HTTP_BASE_URL') or os.environ.get('OGMEM_SERVER_URL') or 'http://127.0.0.1:8090'
+        default_url = 'http://127.0.0.1:8091' if args.offline else 'http://127.0.0.1:8090'
+        base = args.base_url or os.environ.get('OGMEM_HTTP_BASE_URL') or os.environ.get('OGMEM_SERVER_URL') or default_url
+        api_path = '/api/migration/' if args.offline else '/api/v1/migration/'
         url = urlsplit(base)
         if url.scheme not in {'http', 'https'} or not url.hostname or url.username or url.password or url.query or url.fragment:
             raise ValueError('use an HTTP(S) service URL without credentials, query or fragment')
         key = os.environ.get(args.api_key_env)
         if not key:
             raise ValueError(f'ROOT key environment variable {args.api_key_env} is not set')
-        with httpx.Client(base_url=base.rstrip('/') + '/api/v1/migration/',
+        with httpx.Client(base_url=base.rstrip('/') + api_path,
                           headers={'X-API-Key': key}, timeout=30, follow_redirects=False) as client:
             result = execute(args, MigrationClient(client))
         if args.migration_action == 'status' and not args.wait:
