@@ -6,7 +6,7 @@ import uuid
 import httpx
 import pytest
 
-from cli.commands.migration import MigrationClient, execute, run
+from cli.commands.migration import MigrationClient, OfflineMigrationClient, execute, run
 from cli.main import build_parser
 
 
@@ -16,7 +16,7 @@ def arguments(*args):
 
 def test_import_requires_confirmation_before_network():
     with pytest.raises(ValueError, match='--yes'):
-        execute(arguments('import', '--preflight-id', str(uuid.uuid4())), None)
+        execute(arguments('import', '--preflight-id', str(uuid.uuid4())), MigrationClient(None))
 
 
 def test_import_reuses_preflight_artifact_and_request_identity():
@@ -73,14 +73,16 @@ def test_download_publishes_only_verified_bytes(tmp_path, payload):
     assert not list(tmp_path.glob('.ogmem-download-*'))
 
 
-def test_lost_submission_reports_identity(capsys):
+@pytest.mark.parametrize('client_type', [MigrationClient, OfflineMigrationClient])
+def test_lost_submission_reports_only_a_known_identity(capsys, client_type):
     identity = str(uuid.uuid4())
     def fail(request):
         raise httpx.ReadTimeout('response lost')
     with httpx.Client(base_url='http://test/', transport=httpx.MockTransport(fail)) as client:
         with pytest.raises(httpx.ReadTimeout):
-            MigrationClient(client).submit('export', identity)
-    assert identity in capsys.readouterr().err
+            client_type(client).submit('export', identity if client_type is MigrationClient else None)
+    error = capsys.readouterr().err
+    assert error == (f'task_id={identity}\n' if client_type is MigrationClient else '')
 
 
 def test_wait_timeout_does_not_resubmit_or_cancel():
@@ -291,4 +293,4 @@ def test_offline_cli_round_trip_uses_standalone_api(tmp_path, monkeypatch, capsy
 ])
 def test_offline_rejects_unsupported_or_unconfirmed_requests_before_io(flags, action, message):
     with pytest.raises(ValueError, match=message):
-        execute(arguments('--offline', *flags, *action), None)
+        execute(arguments('--offline', *flags, *action), OfflineMigrationClient(None))

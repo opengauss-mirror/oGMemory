@@ -69,6 +69,17 @@ def _shared_space_summary(job):
 
 
 class MigrationClient:
+    default_url = 'http://127.0.0.1:8090'
+    api_path = '/api/v1/migration/'
+
+    def validate_options(self, args):
+        if args.migration_action in {'import', 'recover'} and not args.yes:
+            raise ValueError('use --yes to confirm target maintenance and data changes')
+
+    @staticmethod
+    def preflight_artifact_id(preview):
+        return preview['artifact_id']
+
     def __init__(self, client):
         self.client = client
 
@@ -106,12 +117,8 @@ class MigrationClient:
                 raise TimeoutError(f'task {identity} is still running; use migration status {identity}')
             time.sleep(1)
 
-    def submit_offline(self, kind, **fields):
-        result = self.request('POST', 'jobs', json={'kind': kind, **fields, 'maintenance_confirmed': True})
-        print(f"task_id={result['job_id']}", file=sys.stderr, flush=True)
-        return result
-
     def submit(self, kind, identity, **fields):
+        identity = identity or str(uuid.uuid4())
         # Print before sending: a lost response must not hide the task identity.
         print(f'task_id={identity}', file=sys.stderr, flush=True)
         return self.request('POST', 'jobs', json={'kind': kind, 'request_id': identity, **fields})
@@ -142,15 +149,32 @@ class MigrationClient:
             Path(temporary).unlink(missing_ok=True)
 
 
-def execute(args, api):
-    action = args.migration_action
-    if args.offline:
+class OfflineMigrationClient(MigrationClient):
+    default_url = 'http://127.0.0.1:8091'
+    api_path = '/api/migration/'
+
+    def validate_options(self, args):
         if args.request_id:
             raise ValueError('--request-id is only supported by the online migration service')
-        if action == 'recover':
+        if args.migration_action == 'recover':
             raise ValueError('recover is only supported by the online migration service')
-        if action in {'export', 'preflight'} and not args.maintenance_confirmed:
+        if args.migration_action in {'export', 'preflight'} and not args.maintenance_confirmed:
             raise ValueError('use --maintenance-confirmed to confirm business processes are stopped')
+        super().validate_options(args)
+
+    @staticmethod
+    def preflight_artifact_id(preview):
+        return preview['result']['artifact_id']
+
+    def submit(self, kind, identity, **fields):
+        result = self.request('POST', 'jobs', json={'kind': kind, **fields, 'maintenance_confirmed': True})
+        print(f"task_id={result['job_id']}", file=sys.stderr, flush=True)
+        return result
+
+
+def execute(args, api):
+    action = args.migration_action
+    api.validate_options(args)
     if getattr(args, 'output', None) and Path(args.output).expanduser().exists():
         raise ValueError('output file already exists')
     if action == 'status':
@@ -160,8 +184,6 @@ def execute(args, api):
             return api.request('GET', 'status')
         job = api.wait(args.job_id, args.wait_timeout) if args.wait else api.job(args.job_id)
     else:
-        if action in {'import', 'recover'} and not args.yes:
-            raise ValueError('use --yes to confirm target maintenance and data changes')
         identity = str(uuid.UUID(args.request_id)) if args.request_id else None
         fields = {}
         if action == 'preflight':
@@ -190,14 +212,10 @@ def execute(args, api):
             preview = api.job(args.preflight_id)
             if preview['kind'] != 'preflight' or preview['status'] != 'succeeded':
                 raise ValueError('a successful preflight is required')
-            artifact = preview['result'] if args.offline else preview
-            fields.update(preflight_id=preview['id'], artifact_id=artifact['artifact_id'], maintenance_confirmed=True)
+            fields.update(preflight_id=preview['id'], artifact_id=api.preflight_artifact_id(preview), maintenance_confirmed=True)
         elif action == 'recover':
             fields['recover_task'] = str(uuid.UUID(args.job_id))
-        if args.offline:
-            submitted = api.submit_offline(action, **fields)
-        else:
-            submitted = api.submit(action, identity or str(uuid.uuid4()), **fields)
+        submitted = api.submit(action, identity, **fields)
         if args.no_wait:
             return submitted
         job = api.wait(submitted['job_id'], args.wait_timeout)
@@ -212,18 +230,18 @@ def run(args):
     try:
         if not 0 < args.wait_timeout < float('inf'):
             raise ValueError('--wait-timeout must be finite and positive')
-        default_url = 'http://127.0.0.1:8091' if args.offline else 'http://127.0.0.1:8090'
-        base = args.base_url or os.environ.get('OGMEM_HTTP_BASE_URL') or os.environ.get('OGMEM_SERVER_URL') or default_url
-        api_path = '/api/migration/' if args.offline else '/api/v1/migration/'
+        migration_client = OfflineMigrationClient if args.offline else MigrationClient
+        base = (args.base_url or os.environ.get('OGMEM_HTTP_BASE_URL')
+                or os.environ.get('OGMEM_SERVER_URL') or migration_client.default_url)
         url = urlsplit(base)
         if url.scheme not in {'http', 'https'} or not url.hostname or url.username or url.password or url.query or url.fragment:
             raise ValueError('use an HTTP(S) service URL without credentials, query or fragment')
         key = os.environ.get(args.api_key_env)
         if not key:
             raise ValueError(f'ROOT key environment variable {args.api_key_env} is not set')
-        with httpx.Client(base_url=base.rstrip('/') + api_path,
+        with httpx.Client(base_url=base.rstrip('/') + migration_client.api_path,
                           headers={'X-API-Key': key}, timeout=30, follow_redirects=False) as client:
-            result = execute(args, MigrationClient(client))
+            result = execute(args, migration_client(client))
         if args.migration_action == 'status' and not args.wait:
             drain = drain_progress(result)
             if drain:
