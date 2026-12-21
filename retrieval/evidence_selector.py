@@ -216,6 +216,13 @@ def _render_passage(content, block, start, end):
     return f"{prefix}[chars {start}:{end}]\n{content[start:end]}"
 
 
+# Share the native evidence format with scored passage selection.
+HEADER_BREAK = "\n"
+EVIDENCE_BREAK = "\n\n"
+evidence_heading = _heading
+render_passage = _render_passage
+
+
 def select_evidence(items, query, max_chars, *, embedder_factory=None, limits=LIMITS):
     """Select complete source spans within Compose's character budget."""
     entries, stats = [], {"embedding_text_count": 0, "embedding_input_bytes": 0,
@@ -232,7 +239,7 @@ def select_evidence(items, query, max_chars, *, embedder_factory=None, limits=LI
     candidates = []
     admitted = []
     for item in items[:limits.max_candidates]:
-        if len(_heading(item)) + 1 <= max_chars:
+        if len(_heading(item)) + len(HEADER_BREAK) <= max_chars:
             admitted.append(item)
         else:
             item.get("_evidence_diagnostic", {}).update(reason="output_budget")
@@ -242,18 +249,18 @@ def select_evidence(items, query, max_chars, *, embedder_factory=None, limits=LI
             items[index] = {**item, "content": item["overview"]}
             item.get("_evidence_diagnostic", {}).update(source_field="overview")
     full_chars = sum(
-        len(_heading(item)) + (1 + len(item.get("content") or item.get("overview") or "")
+        len(_heading(item)) + (len(HEADER_BREAK) + len(item.get("content") or item.get("overview") or "")
                               if item.get("content") or item.get("overview") else 0)
         for item in items
-    ) + max(0, len(items) - 1) * 2
+    ) + max(0, len(items) - 1) * len(EVIDENCE_BREAK)
     all_fit = full_chars <= max_chars
     minimums = []
     for index, item in enumerate(items):
         header = _heading(item)
         content = item.get("content") or ""
-        separator_chars = 2 if index else 0
+        separator_chars = len(EVIDENCE_BREAK) if index else 0
         # Rendering spends at most each entry's share, so later shares can only grow.
-        allowance = max(0, max_chars // len(items) - len(header) - separator_chars - 1)
+        allowance = max(0, max_chars // len(items) - len(header) - separator_chars - len(HEADER_BREAK))
         block_limits = replace(
             limits, max_block_bytes=max(64, min(limits.max_block_bytes, allowance // 2)),
         )
@@ -263,7 +270,7 @@ def select_evidence(items, query, max_chars, *, embedder_factory=None, limits=LI
         if content:
             body_cost = min(len(content), min(
                 (len(_render_passage(content, b, b.start, b.end)) for b in blocks), default=len(content)))
-        minimums.append(len(header) + separator_chars + 1 + body_cost)
+        minimums.append(len(header) + separator_chars + len(HEADER_BREAK) + body_cost)
         for block in blocks:
             text = block.heading + "\n" + content[block.start:block.end]
             overlap = len(query_terms & _terms(text)) / max(1, len(query_terms))
@@ -273,7 +280,7 @@ def select_evidence(items, query, max_chars, *, embedder_factory=None, limits=LI
         item, header, content, _ = plans.pop()
         minimums.pop()
         body = content or item.get("overview") or ""
-        full_chars -= len(header) + (1 + len(body) if body else 0) + 2
+        full_chars -= len(header) + (len(HEADER_BREAK) + len(body) if body else 0) + len(EVIDENCE_BREAK)
         all_fit = full_chars <= max_chars
         item.get("_evidence_diagnostic", {}).update(reason="output_budget")
     candidates = [c for c in candidates if c[0] < len(plans)] if not all_fit else []
@@ -323,8 +330,8 @@ def select_evidence(items, query, max_chars, *, embedder_factory=None, limits=LI
     for index, (item, header, content, blocks) in enumerate(plans):
         entry = item.get("_evidence_diagnostic", {})
         allowance = remaining if all_fit else remaining // (len(plans) - index)
-        separator_chars = 2 if entries else 0
-        body_budget = allowance - len(header) - separator_chars - 1
+        separator_chars = len(EVIDENCE_BREAK) if entries else 0
+        body_budget = allowance - len(header) - separator_chars - len(HEADER_BREAK)
         if body_budget < 0:
             entry["reason"] = "output_budget"
             continue
@@ -341,18 +348,18 @@ def select_evidence(items, query, max_chars, *, embedder_factory=None, limits=LI
                 if any(start < old_end and end > old_start for old_start, old_end in ranges):
                     continue
                 passage = _render_passage(content, block, start, end)
-                if len(passage) + (2 if selected else 0) > body_budget:
+                if len(passage) + (len(EVIDENCE_BREAK) if selected else 0) > body_budget:
                     start, end = block.start, block.end
                     passage = _render_passage(content, block, start, end)
-                cost = len(passage) + (2 if selected else 0)
+                cost = len(passage) + (len(EVIDENCE_BREAK) if selected else 0)
                 if cost <= body_budget:
                     selected.append((start, passage))
                     ranges.append([start, end])
                     body_budget -= cost
-            body = "\n\n".join(text for _, text in sorted(selected))
+            body = EVIDENCE_BREAK.join(text for _, text in sorted(selected))
         else:
             body = (item.get("overview") or "")[:body_budget]
-        rendered = header + ("\n" + body if body else "")
+        rendered = header + (HEADER_BREAK + body if body else "")
         remaining -= len(rendered) + separator_chars
         entry.update(selected_ranges=sorted(ranges), delivered_bytes=_size(body),
                      delivered_chars=sum(end - start for start, end in ranges))
@@ -365,7 +372,7 @@ def select_evidence(items, query, max_chars, *, embedder_factory=None, limits=LI
             if unit_key:
                 stats["delivered_units"].append({"uri": canonical_uri(item.get("uri", "")),
                                                  "unit_key": unit_key})
-    text = "\n\n".join(entries)
+    text = EVIDENCE_BREAK.join(entries)
     stats.update(output_bytes=_size(text), output_chars=len(text),
                  output_budget_chars=max(0, max_chars), estimated_tokens=math.ceil(len(text) / 4))
     return text, stats
