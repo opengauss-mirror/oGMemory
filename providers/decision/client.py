@@ -260,7 +260,7 @@ def _open_once(request, timeout, *, watch=None):
     return build_opener(*handlers).open(request, timeout=timeout)
 
 
-def _is_probability(value):
+def is_probability(value):
     return type(value) in (int, float) and 0 <= value <= 1 and math.isfinite(value)
 
 
@@ -321,7 +321,7 @@ def _parse_choice(answer, criteria):
     probabilities = answer.get("probabilities")
     if not isinstance(probabilities, dict) or set(probabilities) != set(criteria):
         raise DecisionError("Decision response choice criteria do not match")
-    if not all(_is_probability(value) for value in probabilities.values()):
+    if not all(is_probability(value) for value in probabilities.values()):
         raise DecisionError("Invalid decision choice probability")
     total = math.fsum(probabilities.values())
     if not math.isclose(total, 1, abs_tol=0.02):
@@ -359,7 +359,7 @@ def _parse_response(raw, questions, kind):
             answers[name], choices[name] = _parse_choice(answer, question["criteria"])
         else:
             score = answer.get("noul")
-            if not _is_probability(score):
+            if not is_probability(score):
                 raise InvalidDecisionResponseError("Invalid decision relevance probability")
             answers[name] = float(score)
     return answers, choices
