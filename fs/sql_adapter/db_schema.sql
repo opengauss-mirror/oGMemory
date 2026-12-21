@@ -508,6 +508,7 @@ CREATE TABLE IF NOT EXISTS cp_accounts (
     status       VARCHAR(16)  NOT NULL DEFAULT 'active',
     authz_rev    BIGINT       NOT NULL DEFAULT 1
 );
+ALTER TABLE cp_accounts ADD COLUMN IF NOT EXISTS registry_rev BIGINT NOT NULL DEFAULT 0;
 ALTER TABLE cp_accounts ADD COLUMN IF NOT EXISTS authz_rev BIGINT NOT NULL DEFAULT 1;
 
 CREATE TABLE IF NOT EXISTS cp_users (
@@ -517,8 +518,10 @@ CREATE TABLE IF NOT EXISTS cp_users (
     key          VARCHAR(64)  NOT NULL,
     created_at   TIMESTAMPTZ  NOT NULL DEFAULT NOW(),
     status       VARCHAR(16)  NOT NULL DEFAULT 'active',
+    identity_gen VARCHAR(36) NOT NULL DEFAULT '',
     PRIMARY KEY (account_id, user_id)
 );
+ALTER TABLE cp_users ADD COLUMN IF NOT EXISTS identity_gen VARCHAR(36) NOT NULL DEFAULT '';
 CREATE INDEX IF NOT EXISTS idx_cp_users_key ON cp_users (key) WHERE status = 'active';
 
 CREATE TABLE IF NOT EXISTS cp_agents (
@@ -527,8 +530,10 @@ CREATE TABLE IF NOT EXISTS cp_agents (
     owner_user_id  VARCHAR(128) NOT NULL,
     created_at     TIMESTAMPTZ  NOT NULL DEFAULT NOW(),
     status         VARCHAR(16)  NOT NULL DEFAULT 'active',
+    identity_gen VARCHAR(36) NOT NULL DEFAULT '',
     PRIMARY KEY (account_id, agent_id)
 );
+ALTER TABLE cp_agents ADD COLUMN IF NOT EXISTS identity_gen VARCHAR(36) NOT NULL DEFAULT '';
 ALTER TABLE cp_agents ADD COLUMN IF NOT EXISTS status VARCHAR(16) NOT NULL DEFAULT 'active';
 ALTER TABLE cp_agents ADD COLUMN IF NOT EXISTS purpose VARCHAR(32) NOT NULL DEFAULT '';
 ALTER TABLE cp_agents ADD COLUMN IF NOT EXISTS provisioning_operation_id VARCHAR(64) NOT NULL DEFAULT '';
@@ -548,6 +553,8 @@ CREATE TABLE IF NOT EXISTS cp_audit_logs (
     trace_id    VARCHAR(36)  NOT NULL DEFAULT '',
     details     JSONB        NOT NULL DEFAULT '{}'
 );
+ALTER TABLE cp_audit_logs ADD COLUMN IF NOT EXISTS lifecycle_rev BIGINT NOT NULL DEFAULT 0;
+CREATE INDEX IF NOT EXISTS idx_cp_audit_account_lifecycle_rev ON cp_audit_logs (account_id, lifecycle_rev);
 CREATE INDEX IF NOT EXISTS idx_cp_audit_account ON cp_audit_logs (account_id);
 CREATE INDEX IF NOT EXISTS idx_cp_audit_account_action_result_ts ON cp_audit_logs (account_id, action, result, timestamp);
 -- END CONTROL PLANE

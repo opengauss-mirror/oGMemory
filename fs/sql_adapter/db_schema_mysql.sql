@@ -327,6 +327,7 @@ CREATE TABLE IF NOT EXISTS cp_accounts (
     status     VARCHAR(16)  NOT NULL DEFAULT 'active',
     authz_rev  BIGINT       NOT NULL DEFAULT 1
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_bin;
+ALTER TABLE cp_accounts ADD COLUMN registry_rev BIGINT NOT NULL DEFAULT 0;
 
 CREATE TABLE IF NOT EXISTS cp_users (
     account_id VARCHAR(128) NOT NULL,
@@ -335,9 +336,11 @@ CREATE TABLE IF NOT EXISTS cp_users (
     `key`      VARCHAR(64)  NOT NULL,
     created_at DATETIME(6)  NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
     status     VARCHAR(16)  NOT NULL DEFAULT 'active',
+    identity_gen VARCHAR(36) NOT NULL DEFAULT '',
     PRIMARY KEY (account_id, user_id),
     INDEX idx_cp_users_key (`key`, status)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_bin;
+ALTER TABLE cp_users ADD COLUMN identity_gen VARCHAR(36) NOT NULL DEFAULT '';
 
 CREATE TABLE IF NOT EXISTS cp_agents (
     account_id                VARCHAR(128) NOT NULL,
@@ -349,9 +352,11 @@ CREATE TABLE IF NOT EXISTS cp_agents (
     provisioning_operation_id VARCHAR(64)  NOT NULL DEFAULT '',
     display_name              VARCHAR(64)  NOT NULL DEFAULT '',
     description               VARCHAR(240) NOT NULL DEFAULT '',
+    identity_gen VARCHAR(36) NOT NULL DEFAULT '',
     PRIMARY KEY (account_id, agent_id),
     INDEX idx_cp_agents_owner_active (account_id, owner_user_id, agent_id, status)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_bin;
+ALTER TABLE cp_agents ADD COLUMN identity_gen VARCHAR(36) NOT NULL DEFAULT '';
 
 CREATE TABLE IF NOT EXISTS cp_audit_logs (
     log_id     VARCHAR(36)  NOT NULL PRIMARY KEY,
@@ -363,8 +368,11 @@ CREATE TABLE IF NOT EXISTS cp_audit_logs (
     result     VARCHAR(32)  NOT NULL DEFAULT '',
     trace_id   VARCHAR(36)  NOT NULL DEFAULT '',
     details    JSON         NOT NULL DEFAULT (JSON_OBJECT()),
+    lifecycle_rev BIGINT NOT NULL DEFAULT 0,
+    KEY idx_cp_audit_account_lifecycle_rev (account_id, lifecycle_rev),
     INDEX idx_cp_audit_account (account_id)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_bin;
+ALTER TABLE cp_audit_logs ADD COLUMN lifecycle_rev BIGINT NOT NULL DEFAULT 0;
 -- END CONTROL PLANE
 
 -- Protected workspace-sync registry
