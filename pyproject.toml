@@ -39,6 +39,7 @@ dependencies = [
     "python-dotenv>=1.0.0",
     "json-repair>=0.7.0",
     "jsonschema>=4.20.0",
+    "markdown-it-py>=4.0.0,<5",
     "rank-bm25>=0.2.2",
     "nltk>=3.9.4",
     "mcp[cli]>=2.0.0,<3",
