@@ -11,7 +11,8 @@ from typing import Any
 
 from fs.sql_adapter.dialect import MYSQL, DialectCapabilities, SQLDialect
 from fs.sql_adapter.driver import _close_quietly, decode_json_value
-from fs.sql_adapter.schema import apply_mysql_schema
+from fs.sql_adapter.pool import mark_connection_unusable
+from fs.sql_adapter.schema import ACTIVE_SESSION_SCHEMA_INIT_WAIT_SECONDS, apply_mysql_schema
 
 _MYSQL_SCHEMA_SQL, _MYSQL_PROBE_TIMEOUT_SECONDS, _MYSQL_DUP_ENTRY_ERRNO, _XACT_LOCK_SLOT_COUNT = (Path(__file__).parent / "db_schema_mysql.sql").read_text(encoding="utf-8"), 3.0, 1062, 4096
 _XACT_LOCKS_DDL = _MYSQL_SCHEMA_SQL.split("-- BEGIN TRANSACTION LOCKS", 1)[1].split("-- END TRANSACTION LOCKS", 1)[0]
@@ -44,6 +45,8 @@ def _execute_insert_ignore_dup(cursor: Any, sql: str, params: tuple[Any, ...]) -
         if _mysql_errno(exc) == _MYSQL_DUP_ENTRY_ERRNO:
             return False
         raise
+class SchemaLockTimeoutError(TimeoutError, RuntimeError):
+    """Timed out waiting for a MySQL named schema lock."""
 class MySQLDialect(SQLDialect):
     """Complete MySQL 8.0.17+ dialect implementation using PyMySQL."""
     name, driver_name, migration_admin_query, supports_batch_claim, lock_timeout_parameter = MYSQL, "pymysql", None, False, None
@@ -71,9 +74,21 @@ class MySQLDialect(SQLDialect):
                 raise
 
     def _run_locked_ddl(self, cursor: Any, lock_name: str, ddl: str, *, migrate_owner_space: bool = False) -> None:
+        from fs.sql_adapter.session_mutation import active_session_guard
         self._require_idle_for_ddl(conn := getattr(cursor, "connection", None))
-        if not (row := self._fetch_one(cursor, "SELECT GET_LOCK(%s, 30)", (lock_name,))) or row[0] != 1:
-            raise RuntimeError(f"Failed to acquire MySQL schema lock {lock_name!r}")
+        wait = max(1, int(ACTIVE_SESSION_SCHEMA_INIT_WAIT_SECONDS)) if active_session_guard() is not None else 30
+        try:
+            row = self._fetch_one(cursor, f"SELECT GET_LOCK(%s, {wait})", (lock_name,))
+            if not row or row[0] not in (0, 1):
+                raise RuntimeError(f"Failed to acquire MySQL schema lock {lock_name!r}")
+        except BaseException as exc:
+            mark_connection_unusable(exc, "get_lock")
+            if hasattr(conn, "__dict__"):
+                mark_connection_unusable(conn, "get_lock")
+            raise
+        if row[0] == 0:
+            raise SchemaLockTimeoutError(f"Timed out waiting for MySQL schema lock {lock_name!r}")
+        failure = None
         try:
             apply_mysql_schema(cursor, ddl)
             if migrate_owner_space:
@@ -82,9 +97,20 @@ class MySQLDialect(SQLDialect):
             cursor.execute(_SEED_XACT_LOCKS_SQL)
             if conn is not None and not self.driver.get_autocommit(conn) and callable(getattr(conn, "commit", None)):
                 conn.commit()
+        except BaseException as exc:
+            failure = exc
+            raise
         finally:
-            with suppress(Exception):
-                self._fetch_one(cursor, "SELECT RELEASE_LOCK(%s)", (lock_name,))
+            try:
+                released = self._fetch_one(cursor, "SELECT RELEASE_LOCK(%s)", (lock_name,))
+                if not released or released[0] != 1:
+                    raise RuntimeError(f"Failed to release MySQL schema lock {lock_name!r}")
+            except BaseException as cleanup:
+                mark_connection_unusable(failure if failure is not None else cleanup, "release_lock")
+                if hasattr(conn, "__dict__"):
+                    mark_connection_unusable(conn, "release_lock")
+                if failure is None:
+                    raise
     def apply_control_plane_schema(self, conn: Any, schema_sql: str) -> None:
         del schema_sql
         self._require_idle_for_ddl(conn)

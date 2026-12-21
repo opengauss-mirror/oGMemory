@@ -39,6 +39,9 @@ class _Connection:
     def cursor(self):
         return self.cursor_instance
 
+    def commit(self):
+        self.committed = True
+
     def get_transaction_status(self):
         return 0
 
@@ -48,7 +51,8 @@ def test_postgresql_schema_is_applied_through_dialect():
     schema_module._schema_ensured.clear()
     schema_module.ensure_schema(conn, "postgresql")
 
-    schema_sql = conn.cursor_instance.statements[-1][0]
+    assert conn.committed
+    schema_sql = "\n".join(sql for sql, _ in conn.cursor_instance.statements)
     assert "current_setting('app.account_id', true)" in schema_sql
     assert conn.autocommit is False
     schema_module._schema_ensured.clear()
@@ -79,7 +83,8 @@ def test_opengauss_schema_preserves_tenant_write_isolation():
     schema_module.ensure_schema(conn, "opengauss")
 
     assert any(statement[0] == "SHOW sql_compatibility" for statement in conn.cursor_instance.statements)
-    schema_sql = conn.cursor_instance.statements[-1][0]
+    assert conn.committed
+    schema_sql = "\n".join(sql for sql, _ in conn.cursor_instance.statements)
     assert "current_setting('app.account_id')" in schema_sql
     assert "current_setting('app.account_id', true)" not in schema_sql
     assert "WITH CHECK (account_id" not in schema_sql
@@ -379,6 +384,7 @@ def test_session_mutation_preserves_custom_unregistered_dialect_instance(monkeyp
         closed = 0
         autocommit = False
         def get_transaction_status(self): return 0
+        def commit(self): pass
         def cursor(self): return _Cursor()
         def rollback(self): pass
         def close(self): self.closed = 1

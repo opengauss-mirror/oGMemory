@@ -6,13 +6,20 @@ regardless of dialect or which store is instantiated first.
 """
 
 import logging
+import re
 import threading
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 
 from fs.sql_adapter.dialect import SQLDialect, resolve_sql_dialect
+from fs.sql_adapter.pool import (
+    mark_connection_unusable,
+    sql_connection_reusable,
+    sql_transaction_outcome,
+)
 
 logger = logging.getLogger(__name__)
+ACTIVE_SESSION_SCHEMA_INIT_WAIT_SECONDS = 1.0
 
 _SCHEMA_SQL = (Path(__file__).parent / "db_schema.sql").read_text(encoding="utf-8")
 _MYSQL_SCHEMA_SQL = (Path(__file__).parent / "db_schema_mysql.sql").read_text(encoding="utf-8")
@@ -21,6 +28,156 @@ _MYSQL_TRIGGER_ALREADY_EXISTS_ERRNO = 1359
 _MYSQL_COMPOUND_DDL_OBJECTS = frozenset({"TRIGGER", "PROCEDURE", "FUNCTION", "EVENT"})
 _MYSQL_END_MODIFIERS = frozenset({"IF", "LOOP", "WHILE", "REPEAT"})
 
+
+_PG_DOLLAR = re.compile(r"\$(?:[A-Za-z_\x80-\U0010ffff][A-Za-z0-9_\x80-\U0010ffff]*)?\$")
+_PG_WORD = re.compile(r"[A-Za-z_\x80-\U0010ffff][A-Za-z0-9_$\x80-\U0010ffff]*")
+_PG_LINE_END = re.compile(r"[\r\n]")
+_PG_STRING_PREFIX = ("'", "E'", "e'", "U&'", "u&'")
+_SQL_WHITESPACE = " \t\r\n\f\v"
+def postgres_literal_value(raw: str, mode: str, escape: str = "\\") -> str:
+    if raw.startswith("$"):
+        return raw[(width := raw.index("$", 1) + 1):-width]
+    value = raw[raw.index("'") + 1:-1]
+    if mode == "U&":
+        marker = re.escape(escape)
+        value = re.sub(rf"{marker}({marker}|[0-9a-fA-F]{{4}}|\+[0-9a-fA-F]{{6}})",
+                       lambda m: escape if m[1] == escape else chr(int(m[1], 16)), value.replace("''", "'"))
+    elif mode == "E":
+        def unescape(match):
+            if match[1]:
+                return bytes(int(b[1:], 16) if b.startswith("x") else int(b, 8) % 256 for b in match[1][1:].split("\\")).decode()
+            escape = match[2] or "'"
+            return chr(int(escape[1:], 16)) if len(escape) > 1 else {"n": "\n", "r": "\r", "t": "\t", "f": "\f", "b": "\b"}.get(escape, escape)
+
+        value = re.sub(r"''|((?:\\(?:[0-7]{1,3}|x[\da-fA-F]{1,2}))+)|\\(u[\da-fA-F]{4}|U[\da-fA-F]{8}|.)", unescape, value)
+    else:
+        return value.replace("''", "'")
+    return value.encode("utf-16-le", "surrogatepass").decode("utf-16-le")
+
+def postgres_schema_tokens(sql: str, standard_conforming_strings: bool):
+    """Yield start, end, token (None for comments, empty for literals), continuation and escape mode."""
+    i, n, string_end, mode = 0, len(sql), None, ""
+    while i < n:
+        if sql[i] in _SQL_WHITESPACE:
+            i += 1
+            continue
+        if sql.startswith(("--", "/*"), i):
+            comment = i
+            if sql[i] == "-":
+                i = end.start() if (end := _PG_LINE_END.search(sql, i + 2)) else n
+            else:
+                depth = 1
+                for mark in re.compile(r"/\*|\*/").finditer(sql, i + 2):
+                    depth += 1 if mark[0] == "/*" else -1
+                    if not depth:
+                        i = mark.end()
+                        break
+                else:
+                    raise ValueError("Unterminated SQL comment")
+            yield comment, i, None, False, ""
+            continue
+        continued = string_end is not None and sql[i] == "'" and bool(_PG_LINE_END.search(sql, string_end, i))
+        string_end, pos = None, i
+        if sql[i] == '"' or sql.startswith(_PG_STRING_PREFIX, i):
+            if not continued:
+                i += 2 if sql[i] in "Uu" else int(sql[i] in "Ee")
+                mode = sql[pos:i].upper() or ("E" if sql[i] == "'" and not standard_conforming_strings else "")
+            quote, i = sql[i], i + 1
+            token = quote if quote == '"' else ""
+            pattern = r"\\[\s\S]|''|[^'\\]" if mode == "E" else quote * 2 + "|[^" + quote + "]"
+            if not (literal := re.compile("(?:" + pattern + ")*+" + quote).match(sql, i)):
+                raise ValueError("Unterminated SQL quote")
+            i = literal.end()
+            string_end = i if token == "" else None
+        elif tag := _PG_DOLLAR.match(sql, i):
+            if (end := sql.find(tag.group(), tag.end())) < 0:
+                raise ValueError("Unterminated SQL dollar quote")
+            i, token = end + len(tag.group()), ""
+        elif word := _PG_WORD.match(sql, i):
+            token, i = word.group().upper(), word.end()
+        else:
+            token, i = sql[i], i + 1
+        yield pos, i, token, continued, mode if token == "" else ""
+def classify_block_token(before, prev, token, in_block):
+    if token == "BEGIN" and (not in_block or prev in (";", "BEGIN", "THEN", "ELSE", "LOOP", "DECLARE", "EXCEPTION", "DO")
+                             or (before, prev) == (">", ">")):
+        return "BEGIN"
+    return token if in_block and prev not in (".", "AS") and (token == "END" or token == "CASE" and prev != "END") else None
+class _RoutineSplitterState:
+    atomic = False
+    cases = 0
+    pending_case = False
+    phase, prefix, parens, blocks, previous, before, lang_sql, returns = "NORMAL", (), 0, 0, None, None, False, False
+    def feed(self, token, sql, i, end, mode):
+        if self.pending_case:
+            if token not in {",", ";", ")", "FROM", "WHERE", "GROUP", "HAVING", "WINDOW",
+                             "ORDER", "LIMIT", "OFFSET", "FOR",
+                             "FETCH", "UNION", "INTERSECT", "EXCEPT", "INTO", "END"}:
+                self.cases += 1
+            self.pending_case = False
+        before, prev = self.before, self.previous
+        self.before, self.previous = prev, token
+        if self.phase == "BODY":
+            self.phase = "DECL" if token else "HEADER"
+        elif self.phase == "ATOMIC":
+            self.atomic = token == "ATOMIC"
+            self.phase, self.blocks = ("BLOCK", 1) if self.atomic else ("HEADER", 0)
+        elif self.phase == "END":
+            self.blocks -= token not in ("IF", "LOOP")
+            self.phase = "BLOCK" if self.blocks else "HEADER"
+            if token in ("IF", "LOOP", "CASE"):
+                return
+        if token in ("(", ")"):
+            self.parens = max(0, self.parens + (1 if token == "(" else -1))
+        elif prev == "." or (self.phase == "NORMAL" and len(self.prefix) == 4):
+            return
+        elif self.phase == "NORMAL":
+            if token in ("FUNCTION", "PROCEDURE") and self.prefix in (("CREATE",), ("CREATE", "OR", "REPLACE")):
+                self.phase = "HEADER"
+            self.prefix += (token,)
+        elif self.phase == "HEADER":
+            self.returns |= (self.parens == 1 and token in ("OUT", "INOUT")) or (self.parens == 0 and token == "RETURNS")
+            if self.parens:
+                return
+            if prev == "LANGUAGE":
+                name = postgres_literal_value(sql[i:end], mode) if token == "" else sql[i+1:end-1] if token == '"' else token
+                self.lang_sql = name.lower() == "sql"
+            elif token == "RETURN" and (self.lang_sql or self.returns):
+                self.phase = "NORMAL"
+            else:
+                self.phase = {"AS": "BODY", "IS": "BODY", "BEGIN": "ATOMIC"}.get(token, "HEADER")
+        elif self.atomic and token == "ATOMIC" and prev == "BEGIN" and before in (";", "ATOMIC"):
+            self.blocks += 1
+        elif boundary := classify_block_token(before, prev, token, self.phase == "BLOCK"):
+            if self.atomic:
+                if boundary == "CASE":
+                    self.pending_case = prev not in ("", '"', "TRUE", "FALSE", "NULL", "]") and not prev.isdigit()
+                elif boundary == "END":
+                    if self.cases:
+                        self.cases -= 1
+                    elif prev == ";" or (before, prev) == ("BEGIN", "ATOMIC"):
+                        self.blocks -= 1
+                        self.phase = "BLOCK" if self.blocks else "HEADER"
+                return
+            self.phase = "END" if boundary == "END" else "BLOCK"
+            self.blocks += boundary != "END"
+
+def split_postgres_schema_statements(sql: str, standard_conforming_strings: bool = True):
+    """Split at top-level semicolons, preserving optimizer hints."""
+    start, parts, state = 0, [], _RoutineSplitterState()
+    for i, end, token, _, mode in postgres_schema_tokens(sql, standard_conforming_strings):
+        if token is None:
+            if not sql.startswith("/*+", i):
+                parts.extend((sql[start:i], "\n" if _PG_LINE_END.search(sql, i, end) else " "))
+                start = end
+            continue
+        state.feed(token, sql, i, end, mode)
+        if token == ";" and state.parens == 0 and state.phase not in ("DECL", "BLOCK"):
+            if statement := "".join((*parts, sql[start:i])).strip(_SQL_WHITESPACE):
+                yield statement + ";"
+            start, parts, state = end, [], _RoutineSplitterState()
+    if statement := "".join((*parts, sql[start:])).strip(_SQL_WHITESPACE):
+        yield statement
 
 def _tokenize_mysql_ddl(sql: str) -> list[tuple[str, str, int, int]]:
     """Tokenize MySQL DDL into (kind, text, start, end), skipping whitespace and comments."""
@@ -195,6 +352,41 @@ def _target_lock(target):
         return _schema_locks.setdefault(target, threading.Lock())
 
 
+@contextmanager
+def _acquire_target_lock(target, *, timeout: float | None = None):
+    lock = _target_lock(target)
+    if not hasattr(lock, "acquire"):
+        with lock:
+            yield
+        return
+    if not lock.acquire(timeout=-1 if timeout is None else timeout):
+        raise TimeoutError("Timed out waiting for schema initialization lock")
+    try:
+        yield
+    finally:
+        lock.release()
+
+
+@contextmanager
+def schema_autocommit(driver, conn, enabled):
+    if (previous := driver.get_autocommit(conn)) != enabled:
+        driver.set_autocommit(conn, enabled)
+    failure = None
+    try:
+        yield
+    except BaseException as exc:
+        failure = exc
+        raise
+    finally:
+        try:
+            if not driver.is_closed(conn) and driver.get_autocommit(conn) != previous:
+                driver.set_autocommit(conn, previous)
+        except Exception as restore_error:
+            mark_connection_unusable(failure if failure is not None else restore_error, "autocommit_restore")
+            if failure is None:
+                raise
+
+
 def ensure_control_plane_schema(conn, dialect: str | SQLDialect) -> None:
     adapter = resolve_sql_dialect(dialect)
     try:
@@ -205,6 +397,12 @@ def ensure_control_plane_schema(conn, dialect: str | SQLDialect) -> None:
         conn.rollback()
         adapter.apply_control_plane_schema(conn, _SCHEMA_SQL)
 
+def store_schema_error(exc, message):
+    if isinstance(exc, TimeoutError) or not sql_connection_reusable(exc):
+        raise exc
+    error = RuntimeError(message)
+    error.sql_rollback_confirmed = getattr(exc, "sql_rollback_confirmed", False)
+    return error
 
 def ensure_schema(conn, dialect: str | SQLDialect = "postgresql") -> None:
     """Apply the canonical schema (idempotent).
@@ -229,31 +427,30 @@ def ensure_schema(conn, dialect: str | SQLDialect = "postgresql") -> None:
             f"Schema initialization for {adapter.name} requires an idle connection "
             "(DDL causes an implicit commit)"
         )
-    was_autocommit = driver.get_autocommit(raw)
-    try:
-        if idle and not was_autocommit:
-            driver.set_autocommit(raw, True)
+    with schema_autocommit(driver, raw, True) if idle else nullcontext():
         target = _schema_target(conn, raw, adapter, in_transaction=not idle)
         # Caller transactions can already hold DDL locks awaited by an idle initializer.
         # Keep their subsequent DDL in database lock ordering alone.
-        with _target_lock(target) if idle else nullcontext():
+        timeout = ACTIVE_SESSION_SCHEMA_INIT_WAIT_SECONDS if guard is not None else None
+        with _acquire_target_lock(target, timeout=timeout) if idle else nullcontext():
             if target is not None and target in _schema_ensured:
                 return
             with conn.cursor() as cur:
                 adapter.validate_connection(cur)
-                # In a caller transaction the later commit owns the write. Idle
-                # initialization executes DDL in autocommit on this connection.
+
+                def apply():
+                    if idle and adapter.capabilities.supports_transactional_ddl:
+                        with schema_autocommit(driver, raw, False), sql_transaction_outcome(conn):
+                            adapter.apply_schema(cur, _SCHEMA_SQL)
+                    else:
+                        adapter.apply_schema(cur, _SCHEMA_SQL)
+
                 try:
-                    adapter.apply_schema(cur, _SCHEMA_SQL)
+                    apply()
                 except Exception as exc:
-                    if not driver.is_duplicate_ddl_error(exc) or not idle:
+                    if not idle or not sql_connection_reusable(exc) or not driver.is_duplicate_ddl_error(exc):
                         raise
-                    # A transactional initializer may have committed while this
-                    # autocommit DDL waited on its newly created catalog rows.
-                    adapter.apply_schema(cur, _SCHEMA_SQL)
+                    apply()
             if idle and target is not None:
                 _schema_ensured.add(target)
             logger.info("Schema ensured (dialect=%s)", adapter.name)
-    finally:
-        if idle and driver.get_autocommit(raw) != was_autocommit:
-            driver.set_autocommit(raw, was_autocommit)

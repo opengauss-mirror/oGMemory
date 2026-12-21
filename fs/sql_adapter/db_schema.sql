@@ -365,12 +365,20 @@ CREATE POLICY tenant_isolation ON context_nodes
     ));
 
 -- Preserve pre-upgrade extraction states and immutable stage results.
-DO $$ DECLARE tenant VARCHAR(128); BEGIN
+DO $$ DECLARE tenant VARCHAR(128); migrated BOOLEAN := FALSE;
+    prev_account TEXT; prev_scope_mode TEXT; prev_owner_spaces TEXT;
+BEGIN
     ALTER TABLE context_nodes NO FORCE ROW LEVEL SECURITY;
     FOR tenant IN
         SELECT DISTINCT account_id FROM context_nodes
         WHERE category IN ('state', 'stage_result') AND owner_space LIKE 'session:%'
     LOOP
+        IF NOT migrated THEN
+            BEGIN prev_account := current_setting('app.account_id', true); EXCEPTION WHEN undefined_object THEN NULL; END;
+            BEGIN prev_scope_mode := current_setting('app.scope_mode', true); EXCEPTION WHEN undefined_object THEN NULL; END;
+            BEGIN prev_owner_spaces := current_setting('app.owner_spaces', true); EXCEPTION WHEN undefined_object THEN NULL; END;
+            migrated := TRUE;
+        END IF;
         PERFORM set_config('app.account_id', tenant, true);
         PERFORM set_config('app.scope_mode', 'system_worker', true);
         PERFORM set_config('app.owner_spaces', '{}', true);
@@ -385,6 +393,11 @@ DO $$ DECLARE tenant VARCHAR(128); BEGIN
           AND length(metadata->>'owner_user_id') BETWEEN 1 AND 128
           AND length(metadata->>'owner_agent_id') > 0;
     END LOOP;
+    IF migrated THEN
+        PERFORM set_config('app.account_id', COALESCE(prev_account, ''), true);
+        PERFORM set_config('app.scope_mode', COALESCE(prev_scope_mode, ''), true);
+        PERFORM set_config('app.owner_spaces', COALESCE(prev_owner_spaces, ''), true);
+    END IF;
     ALTER TABLE context_nodes FORCE ROW LEVEL SECURITY;
 END $$;
 
@@ -755,10 +768,6 @@ ALTER TABLE trace_session_events FORCE ROW LEVEL SECURITY;
 DROP POLICY IF EXISTS tenant_isolation ON trace_session_events;
 CREATE POLICY tenant_isolation ON trace_session_events
     USING (account_id = current_setting('app.account_id', true)
-        AND EXISTS (SELECT 1 FROM trace_sessions parent
-                    WHERE parent.account_id = trace_session_events.account_id
-                      AND parent.uri = trace_session_events.evidence_uri))
-    WITH CHECK (account_id = current_setting('app.account_id', true)
         AND EXISTS (SELECT 1 FROM trace_sessions parent
                     WHERE parent.account_id = trace_session_events.account_id
                       AND parent.uri = trace_session_events.evidence_uri));
