@@ -193,15 +193,8 @@ class SQLBillingStore(_SQLBillingAdminMixin):
     def _ensure_schema(self) -> None:
         from fs.sql_adapter.schema import ensure_schema
 
-        conn = self._pool.get_connection()
-        try:
+        with self._pool.schema_connection() as conn:
             ensure_schema(conn, self._pool.sql_dialect)
-        finally:
-            try:
-                conn.rollback()
-            except Exception:
-                pass
-            self._pool.return_connection(conn)
 
     @contextmanager
     def _connection(self, *, write: bool = False):

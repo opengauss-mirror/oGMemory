@@ -210,8 +210,8 @@ class SQLTraceEventStore(PoolAdapterMixin):
             try:
                 ensure_schema(conn, self.sql_dialect)
             except Exception as exc:
-                conn.rollback()
-                raise RuntimeError(f"Failed to ensure trace schema: {exc}") from exc
+                from fs.sql_adapter.schema import store_schema_error
+                raise store_schema_error(exc, f"Failed to ensure trace schema: {exc}") from exc
 
     def insert(
         self,

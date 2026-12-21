@@ -582,7 +582,14 @@ class Psycopg2Driver(SQLDriver):
             set_session(isolation_level="READ COMMITTED")
     def adapt_json(self, value: Any) -> Any: return _Psycopg2Json(value) if _Psycopg2Json is not None else json.dumps(value, ensure_ascii=False)
     def is_driver_error(self, exc: BaseException) -> bool: return psycopg2 is not None and isinstance(exc, psycopg2.Error)
-    def is_connection_error(self, exc: BaseException) -> bool: return psycopg2 is not None and isinstance(exc, (psycopg2.InterfaceError, psycopg2.OperationalError))
+    def is_connection_error(self, exc: BaseException) -> bool:
+        diag = getattr(exc, "diag", None)
+        if any(getattr(diag, field, None) in ("FATAL", "PANIC") for field in ("severity_nonlocalized", "severity")):
+            return True
+        if psycopg2 is None or not isinstance(exc, (psycopg2.InterfaceError, psycopg2.OperationalError)):
+            return False
+        code = getattr(exc, "pgcode", None)
+        return code is None or code.startswith("08") or code in {"57P01", "57P02", "57P03", "57P04", "57P05"}
     def is_unique_violation(self, exc: BaseException) -> bool:
         return getattr(exc, "pgcode", None) == "23505" or (_Psycopg2UniqueViolation is not None and isinstance(exc, _Psycopg2UniqueViolation))
     def is_foreign_key_violation(self, exc: BaseException) -> bool:
