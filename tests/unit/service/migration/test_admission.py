@@ -34,6 +34,75 @@ def test_unknown_write_completion_keeps_gate_closed(admission):
         admission.store.wait_drained('import', .2)
 
 
+@pytest.fixture
+def sql_control_store(admission):
+    from unittest.mock import MagicMock, patch
+
+    from server.memory_service import MemoryService
+    from server.sql_control_plane_store import SQLControlPlaneStore
+
+    service = MagicMock(_control_store=None, _use_sql_metadata=True, _admission=admission)
+    with patch.object(SQLControlPlaneStore, '__init__', return_value=None):
+        store = MemoryService.get_control_plane_store(service)
+    conn = MagicMock()
+    store._get_connection = lambda: conn
+    store._discard_connection = store._return_connection = MagicMock()
+    store._insert_audit_log = MagicMock()
+    return store, conn
+
+
+@pytest.mark.parametrize('method, args, row', [
+    ('create_account_with_admin', ('acct', 'admin', 'key'), None),
+    ('set_account_status', ('acct', 'suspended'), ('active', 1)),
+])
+@pytest.mark.parametrize('rollback', [True, False])
+def test_account_audit_write_admission(admission, sql_control_store, method, args, row, rollback):
+    from psycopg2 import Error
+
+    store, conn = sql_control_store
+    conn.cursor.return_value.__enter__.return_value.fetchone.return_value = row
+    write = getattr(store, method)
+    if rollback:
+        store._insert_audit_log.side_effect = Error('audit insert failed')
+    else:
+        conn.commit.side_effect = TimeoutError('commit response lost')
+    with pytest.raises(Error if rollback else TimeoutError):
+        write(*args)
+    conn.rollback.assert_called_once()
+    admission.store.enter('import', mode='import')
+    if rollback:
+        admission.store.wait_drained('import', .2)
+    else:
+        with admission.store._transaction() as db:
+            assert db.execute('SELECT count(*) FROM operations WHERE writing=1 AND content=0').fetchone()[0] == 1
+        with pytest.raises(TimeoutError):
+            admission.store.wait_drained('import', .2)
+        with pytest.raises(MaintenanceError):
+            write(*args)
+    store._insert_audit_log.assert_called_once()
+
+
+def test_sql_audit_unknown_commit_blocks_drain_and_further_writes(admission, sql_control_store):
+    from functools import partial
+
+    from server.audit import AuditService
+
+    store, conn = sql_control_store
+    conn.commit.side_effect = TimeoutError('commit response lost')
+    record = partial(AuditService(store).record, 'acct', actor='admin', target='user',
+                     action='update', result='success', trace_id='t1')
+    with pytest.raises(TimeoutError, match='commit response lost'):
+        record()
+    with admission.store._transaction() as db:
+        assert db.execute('SELECT count(*) FROM operations WHERE writing=1 AND content=0').fetchone()[0] == 1
+    admission.store.enter('import', mode='import')
+    with pytest.raises(TimeoutError):
+        admission.store.wait_drained('import', .2)
+    with pytest.raises(MaintenanceError):
+        record()
+    store._insert_audit_log.assert_called_once()
+
+
 def test_native_rejection_preserves_prior_uncertain_write(admission):
     from fs.agfs_adapter.client import NativeAGFSHTTPError
 
