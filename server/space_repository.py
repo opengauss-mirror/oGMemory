@@ -779,7 +779,8 @@ ORDER BY i.item_id LIMIT %(limit)s
             item = redact_item(row, policy)
             item.pop('files', None)
             metadata = item.get('metadata', {})
-            for key in ('package_files', 'package_skill_md', 'skill_name'):
+            for key in ('package_files', 'package_skill_md', 'skill_name',
+                        'topic_identity', 'legacy_aliases', 'legacy_lookup_aliases'):
                 metadata.pop(key, None)
             result.append(item)
         return result
