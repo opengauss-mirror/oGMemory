@@ -1,5 +1,6 @@
 """Pack passage scoring inputs without calling the model."""
 from collections.abc import Iterable, Mapping
+from typing import NamedTuple
 
 from core.operation_deadline import check_deadline
 from providers.decision.client import encode_request
@@ -10,10 +11,19 @@ from retrieval.decision_documents import PassageDocument
 _BACKGROUND_BYTES = 8192
 
 
+class PassageBatch(NamedTuple):
+    state: dict
+    questions: dict
+
+    def references(self):
+        sources = set(self.state["new_documents"]) | {e["source"] for e in self.state["previous_selected"]}
+        return sources, {key: q["instructions"]["target_unit_id"] for key, q in self.questions.items()}
+
+
 def _background(documents, retained):
     entries = []
     for position, doc in enumerate(documents):
-        scores = retained.get(doc.source, {}) if doc.automatic_score is None else {0: doc.automatic_score}
+        scores = doc.effective_unit_scores(retained.get(doc.source, {}))
         for index in sorted(scores, key=lambda i: (-scores[i], i)):
             check_deadline()
             entry = doc.background(index)
@@ -42,7 +52,7 @@ def _pack(config, query, background, candidates):
         while True:
             state["previous_selected"] = [entry for _, _, entry in sorted(background)]
             if fits(config, state, questions):
-                best = end, (state, questions)
+                best = end, PassageBatch(state, questions)
                 break
             if best or not background:
                 return best

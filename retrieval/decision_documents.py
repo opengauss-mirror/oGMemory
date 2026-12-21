@@ -28,6 +28,9 @@ class PassageDocument:
     units: tuple[EvidencePassage, ...]
     automatic_score: float | None
 
+    def effective_unit_scores(self, retained_scores):
+        return retained_scores if self.automatic_score is None else {0: self.automatic_score}
+
     def numbered(self, start=0, stop=None):
         """Number a contiguous slice, restoring ancestor headings outside its context."""
         units = self.units[start:stop]
