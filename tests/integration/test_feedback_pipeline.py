@@ -12,8 +12,7 @@ from core.models import RequestContext
 from index.outbox_worker import OutboxWorker
 from providers.unified_config import OgMemConfig
 from server.memory_service import MemoryService
-from tests.feedback_samples import AT, CALL, CHAIN, RECEIPT, RESULT, RUN
-from tests.integration.test_sql_feedback_store import prepare
+from tests.feedback_samples import AT, CALL, CHAIN, RECEIPT, RESULT, RUN, prepare
 
 
 pytestmark = pytest.mark.integration
@@ -56,7 +55,8 @@ def test_http_receipt_rating_replay_and_admin_erasure(runtime, monkeypatch):
     keys.register_user(ctx.account_id, ctx.user_id)
     monkeypatch.setattr(http, "_get_service", lambda: service)
     store = service._get_feedback_store()
-    prepare(store, ctx)
+    delivery = prepare(store, ctx)
+    rid, iid = delivery["retrieval_id"], delivery["items"][0]["item_id"]
     client = http.app.test_client()
 
     def post(**fields):
@@ -67,8 +67,8 @@ def test_http_receipt_rating_replay_and_admin_erasure(runtime, monkeypatch):
     with service.feedback_run(ctx, RUN, lambda: 2):
         assert post(receipt=RECEIPT).status_code == 200
         assert post(receipt=dict(RECEIPT, client_id="host")).status_code == 400
-    row = dict(event_id="rating", subject_type="item", subject_id="i1", item_id="i1",
-               retrieval_id="r1", verdict="useful")
+    row = dict(event_id="rating", subject_type="item", subject_id=iid, item_id=iid,
+               retrieval_id=rid, verdict="useful")
     response = post(assessment=row)
     assert response.status_code == 200 and post(assessment=row).json == response.json
     assert post(assessment=dict(row, verdict="incorrect")).status_code == 400
@@ -77,7 +77,7 @@ def test_http_receipt_rating_replay_and_admin_erasure(runtime, monkeypatch):
     assert keys.delete_user(ctx.account_id, "alice", preserve_admin=True)
     assert store.utilities(ctx) == []
     with pytest.raises(AccessDeniedError):
-        store.get_manifest(ctx, "r1")
+        store.get_manifest(ctx, rid)
 
 
 def test_sealed_tool_failure_replay_is_idempotent(runtime):
@@ -121,6 +121,19 @@ def test_compose_checkpoint_and_feedback_connection_fail_independently(runtime, 
     monkeypatch.setattr(store, "_validate", lambda cur, *_: cur.connection.close())
     result = service.compose(params)
     assert "retrievedEvidence" in result and "retrieval_id" not in result and not store.watermark(ctx)
+
+
+def test_feedback_contention_skips_registration_and_save(runtime):
+    from concurrent.futures import ThreadPoolExecutor
+    from server.recall_observation import RecallObservation
+
+    service, ctx = runtime
+    store = service._get_feedback_store()
+    pending = RecallObservation.start(service, ctx, "prefetch", "", {})
+    with ThreadPoolExecutor(1) as pool, store._cursor(ctx):
+        assert pool.submit(RecallObservation.start, service, ctx, "prefetch", "", {}).result(2) is None
+        assert pool.submit(pending.save, {}).result(2) is None
+    assert not store.watermark(ctx)
 
 
 def test_deleted_session_rejects_inflight_observation_even_after_reuse(runtime):

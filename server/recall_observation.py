@@ -107,6 +107,7 @@ class RecallObservation:
         self.generation = store.begin_observation(ctx)
         self.query, self.params = query, params
         self.branches = []
+        self.search_exclusions = {}
         self.fragments: list[RenderedFragment] = []
         self.prefetched = {}
         self.failures = []
@@ -244,8 +245,8 @@ class RecallObservation:
             for _, hit in public_hits
         ]
         candidates = manifest["candidates"]
-        for index, candidate in enumerate(candidates):
-            candidate["reason"] = "top_k" if public_hits and index > public_hits[-1][0] else "type_filter"
+        for index, reason in self.search_exclusions.items():
+            candidates[index]["reason"] = reason
         for rank, (index, hit) in enumerate(public_hits, 1):
             if rank > len(response["hits"]):
                 candidates[index]["reason"] = "output_budget"

@@ -91,10 +91,11 @@ class SQLCanonicalNodeScanner:
                     SELECT 1 FROM outbox_events
                     WHERE account_id=%s
                       AND status IN ('PENDING','PROCESSING')
-                      AND event_type NOT IN (%s, %s)
+                      AND event_type NOT IN (%s, %s, %s, %s)
                     LIMIT 1
                     """,
-                    (account_id, EventType.EXTRACT_AGENT_MEMORY.value, "PROJECT_GRAPH"),
+                    (account_id, EventType.EXTRACT_AGENT_MEMORY.value, "PROJECT_GRAPH",
+                     EventType.ASSESS_TRACE.value, EventType.REBUILD_UTILITY.value),
                 )
                 pending = cur.fetchone()
             conn.rollback()

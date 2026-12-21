@@ -119,3 +119,22 @@ RECEIPT = dict(
     fragment_hash=HASH,
     ranges=[[0, 3]],
 )
+
+
+def register(store, ctx):
+    return store.register_run(ctx, {k: v for k, v in RUN.items() if k != "registered_seq"})
+
+
+def manifest(ctx, **changes):
+    item = dict(BODY, uri=f"ctx://{ctx.account_id}/agents/writer/memories/tools/export")
+    values = dict(DELIVERY, items=[item])
+    del values["registered_seq"]
+    return values | changes
+
+
+def prepare(store, ctx, **changes):
+    register(store, ctx)
+    delivery = manifest(ctx, **changes)
+    store.save_manifest(ctx, delivery)
+    store.save_binding(ctx, CHAIN)
+    return delivery

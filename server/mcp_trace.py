@@ -51,7 +51,7 @@ def message_events(messages: list[dict[str, Any]]) -> list[dict]:
         call_id = str(message.get("tool_call_id", ""))
         if role == "tool" and call_id and call_id in calls:
             events.append({
-                "event_type": "tool_failure" if message.get("is_error") else "tool_success",
+                "event_type": "tool_failure" if message.get("is_error") is True else "tool_success",
                 "tool_name": calls.pop(call_id), "tool_use_id": call_id,
                 "tool_response": content,
             })
@@ -72,7 +72,8 @@ def message_events(messages: list[dict[str, Any]]) -> list[dict]:
             elif role == "tool" and text:
                 call_id = str(message.get("tool_call_id", ""))
                 events.append({"event_type": "tool_message", "tool_name": message.get("name") or calls.get(call_id, "unknown_tool"),
-                               "tool_use_id": call_id, "content": text})
+                               "tool_use_id": call_id, "content": text,
+                               **({"is_error": True} if message.get("is_error") is True else {})})
             texts.clear()
             reasoning.clear()
 
@@ -94,7 +95,7 @@ def message_events(messages: list[dict[str, Any]]) -> list[dict]:
             elif kind == "tool_result":
                 flush_text()
                 call_id = str(block.get("tool_use_id", ""))
-                events.append({"event_type": "tool_failure" if block.get("is_error") else "tool_success",
+                events.append({"event_type": "tool_failure" if block.get("is_error") is True else "tool_success",
                                "tool_name": calls.get(call_id, "unknown_tool"), "tool_use_id": call_id,
                                "tool_response": block.get("content", "")})
         flush_text()

@@ -22,6 +22,7 @@ from extraction.agent_memory import (
     agent_memory_registry,
     agent_memory_quota_error,
 )
+from fs.trace_contract import iter_skill_trace_pages
 
 
 logger = logging.getLogger(__name__)
@@ -73,17 +74,9 @@ def process_trace_memory(event, *, trace_store, outbox, fs, llm,
         if require_model_quota is not None:
             require_model_quota()
         try:
-            events, cursor = [], 0
-            while True:
-                page = trace_store.read_skill_trace_event_page(
-                    account_id=ctx.account_id, evidence_uri=trace_uri,
-                    after_ordinal=cursor, limit=32,
-                )
+            events = []
+            for page in iter_skill_trace_pages(trace_store, account_id=ctx.account_id, evidence_uri=trace_uri, limit=32):
                 events.extend(page["events"])
-                if page["done"]:
-                    break
-                if page["next_ordinal"] <= cursor:
-                    raise ValueError("trace paging did not advance")
                 cursor = page["next_ordinal"]
             outcomes = None
             if get_feedback_store is not None:
@@ -172,7 +165,7 @@ def process_trace_memory(event, *, trace_store, outbox, fs, llm,
                     ),
                     extraction_failures=failures,
                     extraction_pending=bool(failures) or quota_error is not None,
-                    cursor=page["next_ordinal"],
+                    cursor=cursor,
                 )
         outbox.save_payload(event)
         if quota_error is not None:

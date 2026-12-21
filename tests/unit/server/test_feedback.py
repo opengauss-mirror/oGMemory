@@ -4,19 +4,22 @@ from unittest.mock import MagicMock
 import pytest
 
 from core.errors import AccessDeniedError
+from core.models import RequestContext
 from extraction.agent_memory import AgentMemoryExtractor, agent_source_body, project_trace
 from index.outbox_worker import OutboxWorker
+from providers.unified_config import OgMemConfig
+from server.memory_service import MemoryService
 from tests.feedback_samples import RECEIPT
-from tests.unit.server.test_memory_service_trace import _context, _service
 
-CTX = _context()
+CTX = RequestContext("acct", "alice", "agent", "sess", "request")
 TRACE = "ctx://acct/traces/sess/turns/turn1"
 TASK = dict(event_id="e1", subject_type="task", subject_id="run", run_id="run",
             phase="first", verdict="failure", retrieval_id="r1")
 
 
 def service_with_store():
-    service = _service(feedback_observation_enabled=True)
+    service = MemoryService(config=OgMemConfig(storage_backend="sql", sql_connection_string="postgresql://unused/test",
+                                             feedback_observation_enabled=True, index_workers=0))
     store = MagicMock()
     store.get_manifest.return_value = {"run_id": "run", "items": [{"item_id": "a"}]}
     store.save_assessment.side_effect = lambda ctx, assessment, **kwargs: assessment
@@ -59,8 +62,13 @@ def test_trace_finalization_derives_tool_failures_without_inventing_task_outcome
     traces.finalize_session.return_value = {"ok": True, "uri": TRACE}
     traces.dreaming_trace_is_visible.return_value = True
     events = [{"event_type": "tool_start"}, {"event_type": "turn_end", "status": "error"}]
-    def page(**kwargs):
-        return {"events": [{"ordinal": i, "event": e} for i, e in enumerate(events, 1)], "done": True}
+    events.append({"event_type": "tool_success", "tool_response": '{"error":{"code":"ENOENT"}}'})
+    events.append({"event_type": "tool_result", "is_error": False, "tool_response": {"error_code": "ENOENT"}})
+
+    def page(after_ordinal, **kwargs):
+        end = after_ordinal + 2
+        return {"events": [{"ordinal": i, "event": e} for i, e in enumerate(events, 1) if after_ordinal < i <= end],
+                "done": end >= len(events), "next_ordinal": end}
     traces.read_skill_trace_event_page.side_effect = page
     params = {"_ctx": CTX, "sessionId": "sess", "stopEventIndex": 4}
     assert service.finalize_session_trace(params)["ok"]

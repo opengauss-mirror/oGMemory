@@ -1265,13 +1265,19 @@ def query_memory(
         try:
             row = _hit_to_public(hit)
         except ValueError:
+            if observation:
+                observation.search_exclusions[index] = "mapping_failed"
             continue
         if requested_types and row["type"] not in requested_types:
+            if observation:
+                observation.search_exclusions[index] = "type_filter"
             continue
         hits.append(row)
         if observation:
             public_hits.append((index, hit))
         if len(hits) == top_k:
+            if observation:
+                observation.search_exclusions.update(dict.fromkeys(range(index + 1, len(result.hits)), "top_k"))
             break
 
     payload = {

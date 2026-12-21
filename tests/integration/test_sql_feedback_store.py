@@ -15,16 +15,17 @@ from fs.sql_adapter.feedback_store import SQLFeedbackStore
 from tests.feedback_samples import (
     ASSESSMENT,
     AT,
-    BODY,
     CALL,
     CHAIN,
     CTX,
-    DELIVERY,
     LATER,
     MANIFEST,
     RECEIPT,
     RESULT,
     RUN,
+    manifest,
+    prepare,
+    register,
 )
 
 pytestmark = pytest.mark.integration
@@ -156,17 +157,6 @@ def test_sql_disabled_observation_can_still_erase_session(db):
         store.get_manifest(ctx, "r1")
 
 
-def register(store, ctx):
-    return store.register_run(ctx, {k: v for k, v in RUN.items() if k != "registered_seq"})
-
-
-def manifest(ctx, **changes):
-    item = dict(BODY, uri=f"ctx://{ctx.account_id}/agents/writer/memories/tools/export")
-    values = dict(DELIVERY, items=[item])
-    del values["registered_seq"]
-    return values | changes
-
-
 def outbox_ids(store, ctx):
     with store._cursor(ctx, write=False) as cur:
         cur.execute(
@@ -174,12 +164,6 @@ def outbox_ids(store, ctx):
             (ctx.account_id,),
         )
         return {r[0] for r in cur.fetchall()}
-
-
-def prepare(store, ctx, **changes):
-    register(store, ctx)
-    store.save_manifest(ctx, manifest(ctx, **changes))
-    store.save_binding(ctx, CHAIN)
 
 
 @pytest.mark.parametrize("last", ["assessment", "receipt", "binding"])

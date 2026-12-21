@@ -216,13 +216,17 @@ def test_mcp_candidate_filters_and_truncation_are_explained(recall):
     service, params, store, node, hits = recall
     service._cfg.mcp_max_response_chars = 3
     hits.insert(0, RetrievedBlock("ctx://ac/users/user/memories/preferences/example", category="preference"))
-    result = query_memory(service, query=params["query"], types=["tool_evidence"], top_k=2,
-                          request_context=params["_ctx"], include_feedback_ids=True)
+    options = dict(query=params["query"], types=["tool_evidence"], top_k=2,
+                   request_context=params["_ctx"], include_feedback_ids=True)
+    result = query_memory(service, **options)
     manifest = store.records[result["retrieval_id"]]
     assert [c["reason"] for c in manifest["candidates"]] == [
         "type_filter", "truncated", "output_budget", "top_k", "top_k"]
     assert manifest["truncated"] and len(result["hits"]) == len(manifest["items"]) == 1
     assert result["hits"][0]["item_id"] == manifest["items"][0]["item_id"]
+    hits[:] = [hits[1], hits[0]]
+    result = query_memory(service, **options)
+    assert store.records[result["retrieval_id"]]["candidates"][-1]["reason"] == "type_filter"
 
 
 def test_failed_search_preserves_error_and_records_no_query_or_body(recall):

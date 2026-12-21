@@ -69,6 +69,7 @@ from core.write_contract import (
 
 # Chunking support
 from extraction.chunking import ConversationChunker
+from fs.trace_contract import iter_skill_trace_pages
 from fs.sql_adapter.session_mutation import SessionMutationBusyError
 from providers.config import ProviderConfig
 from providers.llm import get_openai_llm
@@ -3774,17 +3775,9 @@ class MemoryService:
             store = self._get_trace_event_store()
             if store is None or not store.dreaming_trace_is_visible(trace_uri, ctx):
                 return None
-            events, cursor = [], 0
-            while True:
-                page = store.read_skill_trace_event_page(
-                    account_id=ctx.account_id, evidence_uri=trace_uri, after_ordinal=cursor, limit=128,
-                )
+            events = []
+            for page in iter_skill_trace_pages(store, account_id=ctx.account_id, evidence_uri=trace_uri):
                 events.extend(page["events"])
-                if page["done"]:
-                    break
-                if page["next_ordinal"] <= cursor:
-                    raise ValueError("trace paging did not advance")
-                cursor = page["next_ordinal"]
             if not ordinal:
                 return events
             from extraction.agent_memory import agent_source_body, project_trace
@@ -5044,10 +5037,7 @@ class MemoryService:
             if not callable(count_unfinished):
                 return False
             if _HAS_SQL and isinstance(outbox_store, SQLOutboxStore):
-                excluded = ["REBUILD_UTILITY"]
-                if not self._graph_enabled():
-                    excluded.append("PROJECT_GRAPH")
-                state = count_unfinished(ctx.account_id, exclude_event_types=excluded)
+                state = count_unfinished(ctx.account_id, exclude_event_types=self._index_exclusions())
             else:
                 state = count_unfinished(ctx.account_id)
             if not isinstance(state, Mapping):
@@ -9643,12 +9633,19 @@ class MemoryService:
             timeout_seconds = 30.0
         return max(0.0, timeout_seconds)
 
+    def _index_exclusions(self):
+        # Feedback tasks never produce index entries, even when workers are enabled.
+        excluded = ["ASSESS_TRACE", "REBUILD_UTILITY"]
+        if not self._graph_enabled():
+            excluded.append("PROJECT_GRAPH")
+        return excluded
+
     def _wait_for_outbox_idle(self, ctx: RequestContext, timeout_seconds: float) -> dict:
         """Wait for active indexing work; paused graph jobs remain in task/status APIs."""
         import time as _time
 
         deadline = _time.monotonic() + timeout_seconds
-        last_counts = self._count_outbox_unfinished(ctx, exclude_paused_graph=True)
+        last_counts = self._count_outbox_unfinished(ctx, index_only=True)
         while True:
             # Idle does not mean successfully indexed. In particular, dead-lettered
             # events and an unavailable status store must never certify completion.
@@ -9661,17 +9658,16 @@ class MemoryService:
             if _time.monotonic() >= deadline:
                 return {"idle": False, "outbox": last_counts}
             _time.sleep(min(1.0, max(0.0, deadline - _time.monotonic())))
-            last_counts = self._count_outbox_unfinished(ctx, exclude_paused_graph=True)
+            last_counts = self._count_outbox_unfinished(ctx, index_only=True)
 
-    def _count_outbox_unfinished(self, ctx: RequestContext, *, exclude_paused_graph: bool = False) -> dict:
+    def _count_outbox_unfinished(self, ctx: RequestContext, *, index_only: bool = False) -> dict:
         try:
             fs = self._get_context_fs()
             outbox_store = self._get_outbox_store(fs) if fs is not None else None
             if outbox_store is not None and hasattr(outbox_store, "count_unfinished"):
-                if (exclude_paused_graph and _HAS_SQL and isinstance(outbox_store, SQLOutboxStore)
-                        and not self._graph_enabled()):
+                if index_only and _HAS_SQL and isinstance(outbox_store, SQLOutboxStore):
                     return outbox_store.count_unfinished(
-                        account_id=ctx.account_id, exclude_event_types=["PROJECT_GRAPH"])
+                        account_id=ctx.account_id, exclude_event_types=self._index_exclusions())
                 return outbox_store.count_unfinished(account_id=ctx.account_id)
             return {"pending": 0, "processing": 0, "total": 0, "supported": False}
         except Exception as exc:

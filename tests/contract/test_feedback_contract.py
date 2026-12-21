@@ -10,15 +10,16 @@ from providers.unified_config import OgMemConfig
 from server.mcp_server import create_mcp_server
 from server.memory_service import MemoryService
 from tests.feedback_samples import RECEIPT
-from tests.unit.server.test_http_auth_v1 import _make_service
+from tests.auth_scenario import authenticated_service
 
 
 def test_http_feedback_cross_account_denied_before_write(tmp_path, monkeypatch):
-    service, key = _make_service(tmp_path)
+    account = "feedback-account"
+    service, key = authenticated_service(tmp_path, account)
     monkeypatch.setattr(http, "_get_service", lambda: service)
     service._get_feedback_store = Mock()
     client = http.app.test_client()
-    headers = {"X-API-Key": key, "X-Account-ID": "acct-1"}
+    headers = {"X-API-Key": key, "X-Account-ID": account}
     payload = {"accountId": "acct-other", "sessionId": "s", "assessment": {
         "subject_type": "task", "subject_id": "r1", "phase": "first", "run_id": "r1",
         "event_id": "e1", "verdict": "success"}}

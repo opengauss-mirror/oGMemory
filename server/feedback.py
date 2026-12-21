@@ -10,6 +10,7 @@ from hashlib import sha256
 from core.errors import AccessDeniedError
 from core.feedback import feedback_scope
 from core.models import RequestContext
+from fs.trace_contract import iter_skill_trace_pages
 
 
 def _identity(*parts):
@@ -124,11 +125,36 @@ def _save(store, ctx, row, tier, *, origin_event_id=""):
     return store.save_assessment(ctx, assessment, origin_event_id=origin_event_id)
 
 
+def _is_error_code(code):
+    return bool(code) and str(code) not in {"0", "OK", "SUCCESS"}
+
+
+def _tool_failed(event):
+    kind = event.get("event_type")
+    if kind not in {"tool_result", "tool_message"}:
+        return kind == "tool_failure"
+    # Explicit host status takes precedence over arbitrary data returned by the tool.
+    if isinstance(event.get("is_error"), bool):
+        return event["is_error"]
+    if isinstance(event.get("success"), bool):
+        return not event["success"]
+    if _is_error_code(event.get("error_code")):
+        return True
+    response = event.get("tool_response")
+    if kind != "tool_result" or not isinstance(response, dict):
+        return False
+    if isinstance(response.get("isError"), bool):
+        return response["isError"]
+    if isinstance(response.get("success"), bool):
+        return not response["success"]
+    return _is_error_code(response.get("error_code"))
+
+
 def _failure_code(event):
-    if event.get("event_type") not in {"tool_failure", "tool_result", "tool_success", "tool_message"}:
+    if not _tool_failed(event):
         return None
-    failure = event["event_type"] == "tool_failure" or event.get("is_error") is True
-    for value in (event, event.get("error"), event.get("tool_response"), event.get("content")):
+    response = event.get("tool_response")
+    for value in (event, response, event.get("content")):
         if isinstance(value, str):
             try:
                 value = json.loads(value)
@@ -138,12 +164,9 @@ def _failure_code(event):
             continue
         error = value.get("error")
         code = value.get("error_code") or (error.get("code") if isinstance(error, dict) else None)
-        if code is None and value is event.get("error"):
-            code = value.get("code")
-        if code and str(code) not in {"0", "OK", "SUCCESS"}:
-            return str(code) if re.fullmatch(r"[A-Za-z0-9_.-]{1,64}", str(code)) else "tool_failure"
-        failure |= bool(error) or value.get("success") is False
-    return "tool_failure" if failure else None
+        if _is_error_code(code) and re.fullmatch(r"[A-Za-z0-9_.-]{1,64}", str(code)):
+            return str(code)
+    return "tool_failure"
 
 
 def process(service, event):
@@ -160,11 +183,7 @@ def process(service, event):
         raise AccessDeniedError("feedback", ctx.account_id, "invalid trace binding")
     if not traces.dreaming_trace_is_visible(key, ctx):
         return
-    cursor = 0
-    while True:
-        page = traces.read_skill_trace_event_page(
-            account_id=ctx.account_id, evidence_uri=key, after_ordinal=cursor, limit=128,
-        )
+    for page in iter_skill_trace_pages(traces, account_id=ctx.account_id, evidence_uri=key):
         for item in page["events"]:
             tool = item["event"]
             code = _failure_code(tool)
@@ -176,8 +195,3 @@ def process(service, event):
                        verdict="failure", reason=code, source_ref=ref, phase="",
                        run_id="", retrieval_id="", item_id="", observed_at="", supersedes_id="")
             _save(store, ctx, row, "tool", origin_event_id=event.event_id)
-        if page["done"]:
-            return
-        if page["next_ordinal"] <= cursor:
-            raise ValueError("Feedback trace paging did not advance")
-        cursor = page["next_ordinal"]

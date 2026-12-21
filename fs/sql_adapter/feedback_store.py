@@ -111,10 +111,13 @@ def scoped_observation(ctx, row):
     return dict(row, account_id=ctx.account_id, owner_space=owner)
 
 
-def _lock(cur, account_id, dialect):
+def _lock(cur, account_id, dialect, *, nowait=False):
     # Serialize projections and erasure with appends, including a late manifest racing a result.
     key = int.from_bytes(bytes.fromhex(digest("feedback", account_id))[:8], "big", signed=True)
-    dialect.acquire_xact_lock(cur, key)
+    if not nowait:
+        dialect.acquire_xact_lock(cur, key)
+    elif not dialect.try_xact_lock(cur, key):
+        raise TimeoutError("Feedback account busy")
 
 
 def feedback_event(ctx, kind, key):
@@ -448,7 +451,7 @@ class SQLFeedbackStore(PoolAdapterMixin):
                 ensure_schema(conn, self.sql_dialect)
 
     @contextmanager
-    def _cursor(self, ctx, *, write=True, if_present=False):
+    def _cursor(self, ctx, *, write=True, if_present=False, nowait=False):
         _bind(ctx, {})
         with self._connection_transaction(write=write) as conn:
             self.bind_tenant(conn, ctx.account_id)
@@ -457,7 +460,7 @@ class SQLFeedbackStore(PoolAdapterMixin):
                     yield None
                     return
                 if write:
-                    _lock(cur, ctx.account_id, self.sql_dialect)
+                    _lock(cur, ctx.account_id, self.sql_dialect, nowait=nowait)
                 yield cur
 
     @staticmethod
@@ -511,7 +514,7 @@ class SQLFeedbackStore(PoolAdapterMixin):
 
     def begin_observation(self, ctx):
         """Capture the session generation before retrieval, without locking across the search."""
-        with self._cursor(ctx) as cur:
+        with self._cursor(ctx, nowait=True) as cur:
             generation = self._session_generation(cur, ctx)
             if generation is None:
                 generation = uuid4().hex
@@ -685,7 +688,7 @@ class SQLFeedbackStore(PoolAdapterMixin):
             row["registered_seq"] = 0
         if "received_at" in row:
             row["received_at"] = ""
-        with self._cursor(ctx) as cur:
+        with self._cursor(ctx, nowait=generation is not None) as cur:
             # The account lock also serializes session erasure. Never recreate a generation here.
             if generation is not None and generation != self._session_generation(cur, ctx):
                 raise AccessDeniedError("feedback", account, "expired observation")

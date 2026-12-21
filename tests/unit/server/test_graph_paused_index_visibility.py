@@ -26,7 +26,7 @@ def test_paused_graph_does_not_block_readiness_but_ordinary_work_does(
     ctx = RequestContext("account", "user", "agent", "session", "trace")
     assert service._code_workspace_index_visible(ctx) is (
         not graph and ordinary_pending == ordinary_failed == 0)
-    excluded = ["REBUILD_UTILITY"] if graph else ["REBUILD_UTILITY", "PROJECT_GRAPH"]
+    excluded = ["ASSESS_TRACE", "REBUILD_UTILITY"] + ([] if graph else ["PROJECT_GRAPH"])
     outbox.count_unfinished.assert_called_once_with("account", exclude_event_types=excluded)
 
 
@@ -34,11 +34,12 @@ def test_paused_graph_does_not_block_readiness_but_ordinary_work_does(
     (False, 0, 0, True), (True, 0, 0, False),
     (False, 1, 0, False), (False, 0, 1, False),
 ])
-def test_wait_ignores_only_paused_graph_without_hiding_public_counts(monkeypatch, graph, pending, failed, idle):
+def test_wait_ignores_feedback_and_paused_graph_without_hiding_public_counts(monkeypatch, graph, pending, failed, idle):
     service = MemoryService(config=OgMemConfig(provider="mock", vector_db_type="memory"))
     outbox = SQLOutboxStore.__new__(SQLOutboxStore)
     outbox.count_unfinished = Mock(side_effect=lambda account_id, **kwargs: {
-        "total": pending + (0 if kwargs.get("exclude_event_types") else 1),
+        "total": pending + sum(t not in kwargs.get("exclude_event_types", [])
+                               for t in ("PROJECT_GRAPH", "ASSESS_TRACE")),
         "failed": failed,
     })
     monkeypatch.setattr(service, "_get_context_fs", lambda: Mock())
@@ -47,6 +48,6 @@ def test_wait_ignores_only_paused_graph_without_hiding_public_counts(monkeypatch
     ctx = RequestContext("account", "user", "agent", "session", "trace")
     assert service._wait_for_outbox_idle(ctx, timeout_seconds=0)["idle"] is idle
     outbox.count_unfinished.assert_called_once_with(
-        account_id="account", **({"exclude_event_types": ["PROJECT_GRAPH"]} if not graph else {}))
-    assert service._count_outbox_unfinished(ctx) == {"total": pending + 1, "failed": failed}
+        account_id="account", exclude_event_types=["ASSESS_TRACE", "REBUILD_UTILITY"] + ([] if graph else ["PROJECT_GRAPH"]))
+    assert service._count_outbox_unfinished(ctx) == {"total": pending + 2, "failed": failed}
     assert outbox.count_unfinished.call_args.kwargs == {"account_id": "account"}
