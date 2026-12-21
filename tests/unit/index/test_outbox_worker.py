@@ -1322,7 +1322,9 @@ class TestEnsureTableRaisesOnFailure:
         """_ensure_table must raise on DDL failure, not swallow it silently."""
         from psycopg2.extensions import TRANSACTION_STATUS_IDLE
 
-        from fs.sql_adapter.schema import _SCHEMA_SQL
+        from fs.sql_adapter.schema import _SCHEMA_SQL, split_postgres_schema_statements
+
+        schema_statements = set(split_postgres_schema_statements(_SCHEMA_SQL))
 
         with patch("commit.sql_outbox_store.psycopg2"), \
              patch("commit.sql_outbox_store.Json", lambda x: x), \
@@ -1336,7 +1338,7 @@ class TestEnsureTableRaisesOnFailure:
             mock_cursor.fetchone.return_value = None
 
             def execute(statement):
-                if statement == _SCHEMA_SQL:
+                if statement in schema_statements:
                     raise RuntimeError("DDL failed")
 
             mock_cursor.execute.side_effect = execute
@@ -1355,4 +1357,4 @@ class TestEnsureTableRaisesOnFailure:
                 store._ensure_table()
 
             mock_conn.rollback.assert_called_once()
-            assert any(call.args[0] == _SCHEMA_SQL for call in mock_cursor.execute.call_args_list)
+            assert any(call.args[0] in schema_statements for call in mock_cursor.execute.call_args_list)
