@@ -3,7 +3,7 @@ import json
 
 import pytest
 
-from server.space_privacy import redact_text
+from server.space_privacy import _merge_spans, redact_text
 from server.space_rules import validate_rule
 from service.space_lifecycle import generate_plans
 
@@ -112,3 +112,29 @@ def test_keep_applies_current_privacy_policy():
         dict(old, action='UPDATE', item_id='old', content='[已遮蔽]: inspect pool waits'),
         {'action': 'KEEP', 'item_id': 'clean'},
     ]
+
+
+def test_merge_empty_streams():
+    assert list(_merge_spans([])) == []
+
+
+@pytest.mark.parametrize('start,stop,expected', [
+    (7, 9, [(1, 5, 'base'), (7, 9, 'custom')]),
+    (5, 7, [(1, 5, 'base'), (5, 7, 'custom')]),
+    (1, 4, [(1, 5, 'base')]),
+    (1, 5, [(1, 5, 'custom')]),
+    (1, 7, [(1, 7, 'custom')]),
+    (2, 4, [(1, 5, 'base')]),
+    (3, 7, [(1, 7, '[已遮蔽]')]),
+])
+def test_merge_spans(start, stop, expected):
+    streams = [[(1, 5, 'base')], [(start, stop, 'custom')]]
+    assert list(_merge_spans(streams)) == expected
+
+
+def test_merge_chained_overlaps_across_streams():
+    streams = [
+        [(1, 5, 'phone'), (7, 12, 'phone')],
+        [(4, 8, 'custom'), (11, 15, 'custom')],
+    ]
+    assert list(_merge_spans(streams)) == [(1, 15, '[已遮蔽]')]

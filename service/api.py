@@ -35,6 +35,7 @@ from service.fast_resume import FastCommitInterrupted, FastCommitReceipt, FastPa
 from extraction.prefetch import ProfileBudgetError
 from extraction import Extractor
 from extraction.node_processing import NodeProcessor, NodeProcessingPartialError, serialized_topics, topic_directory_scope
+from retrieval.trace import collect_search_spans, search_phase, search_phase_metrics
 
 logger = get_logger(__name__)
 
@@ -1528,35 +1529,40 @@ class ReadAPI:
             if target_uri.startswith("ctx://") and not target_uri.startswith(prefix):
                 raise AccessDeniedError(target_uri, ctx.account_id, "target_uri account mismatch")
 
-        result = self._pipeline.run(
-            query, ctx,
-            top_k=top_k,
-            categories=categories,
-            target_uri=target_uri,
-            session_archive=session_archive,
-            score_threshold=score_threshold,
-            mode=mode,
-            fill_content_for_top_k=fill_content_for_top_k,
-            context_type=context_type,
-            resource_type=resource_type,
-            memory_directories=memory_directories,
-            **({"collect_graph_supplement": True} if collect_graph_supplement else {}),
-            **({"use_scene": use_scene} if use_scene is not None else {}),
-            final_top_k=final_top_k,
-            hints=hints,
-            **({"query_vector": query_vector} if query_vector is not None else {}),
-        )
+        span_scope = collect_search_spans() if include_debug else nullcontext(None)
+        with span_scope as spans:
+            with search_phase("search_api"):
+                result = self._pipeline.run(
+                    query, ctx,
+                    top_k=top_k,
+                    categories=categories,
+                    target_uri=target_uri,
+                    session_archive=session_archive,
+                    score_threshold=score_threshold,
+                    mode=mode,
+                    fill_content_for_top_k=fill_content_for_top_k,
+                    context_type=context_type,
+                    resource_type=resource_type,
+                    memory_directories=memory_directories,
+                    **({"collect_graph_supplement": True} if collect_graph_supplement else {}),
+                    **({"use_scene": use_scene} if use_scene is not None else {}),
+                    final_top_k=final_top_k,
+                    hints=hints,
+                    **({"query_vector": query_vector} if query_vector is not None else {}),
+                )
 
-        if not include_debug:
-            result.trace = None
+                include_evidence = (_include_message_evidence if _include_message_evidence is not None
+                                    else not categories and not memory_directories)
+                if (self._message_evidence_provider is not None and include_evidence and result is not None
+                        and not target_uri and not resource_type and context_type in (None, "MEMORY")):
+                    evidence = self._message_evidence_provider(query, ctx, top_k=final_top_k or top_k)
+                    if evidence is not None:
+                        result.message_evidence = evidence.to_dict()
 
-        include_evidence = (_include_message_evidence if _include_message_evidence is not None
-                            else not categories and not memory_directories)
-        if (self._message_evidence_provider is not None and include_evidence and result is not None
-                and not target_uri and not resource_type and context_type in (None, "MEMORY")):
-            evidence = self._message_evidence_provider(query, ctx, top_k=final_top_k or top_k)
-            if evidence is not None:
-                result.message_evidence = evidence.to_dict()
+            if include_debug and result is not None and hasattr(result.trace, "phase_metrics") and spans is not None:
+                result.trace.phase_metrics = search_phase_metrics(spans)
+            elif not include_debug and result is not None:
+                result.trace = None
 
         return result
 

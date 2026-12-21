@@ -210,7 +210,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_sync.add_argument("--prune", action="store_true")
 
     from cli.commands.migration import add_arguments
-    p_migration = sub.add_parser("migration", help="Export, merge and recover through the running service or run the legacy offline GUI/API")
+    p_migration = sub.add_parser("migration", help="Run migration commands or start the standalone offline migration service")
     p_migration.add_argument("--config")
     p_migration.add_argument("--workspace")
     p_migration.add_argument("--maintenance-confirmed", action="store_true")
@@ -251,7 +251,7 @@ def main(argv: list[str] | None = None) -> int:
     if cmd == "migration":
         if args.migration_action is None:
             if not args.config or not args.workspace:
-                parser.error("select an online migration action, or provide --config and --workspace for offline migration")
+                parser.error("select a migration action, or provide --config and --workspace for offline migration")
             from server.migration_server import run
             return run(args)
         logging.getLogger("httpx").setLevel(logging.DEBUG if args.verbose else logging.WARNING)

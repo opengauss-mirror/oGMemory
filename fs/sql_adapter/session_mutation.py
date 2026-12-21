@@ -7,7 +7,7 @@ import threading
 import time
 from concurrent.futures import Future
 from contextlib import contextmanager, suppress
-from contextvars import ContextVar
+from contextvars import ContextVar, copy_context
 
 from fs.sql_adapter.dialect import SQLDialect, resolve_sql_dialect
 from fs.sql_adapter.pool import psycopg2, sql_connection_identity
@@ -25,6 +25,13 @@ class SessionMutationLostError(RuntimeError):
 
 def active_session_guard():
     return _ACTIVE.get()
+
+
+def copy_worker_context():
+    """Copy request state while keeping the SQL session on its owning thread."""
+    context = copy_context()
+    context.run(_ACTIVE.set, None)
+    return context
 
 
 def _dsn_identity(dsn, dialect=None):

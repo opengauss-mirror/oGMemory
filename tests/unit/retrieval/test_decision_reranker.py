@@ -36,6 +36,42 @@ def client(scores):
     return obj
 
 
+def test_rerank_reports_probabilities_by_original_position_not_rank_or_uri():
+    original = items()
+    original[2].update(uri=original[0]["uri"], metadata={"unit_key": "two"})
+    obj, requests = capacity_client([0.2, 0.8])
+    scores = {99: 0.7}
+
+    ranked, stats = rerank_evidence("query", original, obj, scores_by_input_index=scores)
+
+    assert ranked == [original[2], original[1], original[0]]
+    assert scores == {0: 0.2, 2: 0.8}
+    assert len(requests) == 1
+    assert set(stats) == {"candidate_count", "fallback", "request_count", "seconds"}
+    assert [item["score"] for item in original] == [0.9, 0.99, 0.7]
+
+
+@pytest.mark.parametrize(
+    "probabilities, expected",
+    [([0.8], {}), ([0.9, float("nan")], {}), ([0.4, 0.4], {0: 0.4, 2: 0.4})],
+)
+def test_generic_score_output_requires_complete_valid_answers(probabilities, expected):
+    original = items()
+    scores = {0: 0.9}
+    ranked, stats = rerank_evidence("q", original, client(probabilities), scores_by_input_index=scores)
+    assert ranked == original
+    assert scores == expected
+    assert stats["fallback"] == (not expected)
+
+
+def test_skipped_rerank_clears_previous_scores_without_calling_model():
+    obj = client([])
+    scores = {0: 0.9}
+    rerank_evidence("q", items()[:1], obj, scores_by_input_index=scores)
+    assert not scores
+    obj.evaluate.assert_not_called()
+
+
 def test_rerank_only_changes_ordinary_order_not_scores_or_code():
     original = items()
     obj = client([0.2, 0.8])
@@ -567,10 +603,11 @@ def test_all_candidate_encodings_are_checked_before_first_batch(field):
 @pytest.mark.parametrize("fail_later", [False, True])
 def test_batches_fit_and_late_failure_restores_entire_input(fail_later):
     original = [{"content": str(i) + "x" * 8191} for i in range(7)]
-    obj, requests = capacity_client(
-        [0.4, 0.9, 0.6, 0.8, 0.5, 0.7, 0.3], fail_at=2 if fail_later else None
-    )
-    ranked, stats = rerank_evidence("q", original, obj)
+    probabilities = [0.4, 0.9, 0.6, 0.8, 0.5, 0.7, 0.3]
+    obj, requests = capacity_client(probabilities, fail_at=2 if fail_later else None)
+    scores = {0: 1.0}
+    ranked, stats = rerank_evidence("q", original, obj, scores_by_input_index=scores)
+    assert scores == ({} if fail_later else dict(enumerate(probabilities)))
     assert len(requests) == (2 if fail_later else 3)
     assert all(fits(obj.config, r["state"], r["questions"]) for r in requests)
     keys = [key for r in requests for key in r["questions"]]
@@ -598,10 +635,12 @@ def test_capacity_single_request_failure_and_fatal_errors(failure):
         obj.token_tracker.set_usage_store(store)
     expected = {"deadline": OperationDeadlineExceededError, "ledger": UsagePersistenceError}
     original = items()
+    scores = {0: 0.9}
     with operation_deadline(None):
         with pytest.raises(expected[failure]) if failure in expected else nullcontext():
-            ranked, stats = rerank_evidence("q", original, obj)
+            ranked, stats = rerank_evidence("q", original, obj, scores_by_input_index=scores)
             assert ranked is original and stats["fallback"]
+    assert not scores
     transport.assert_called_once()
     if failure == "ledger":
         store.record.assert_called_once()

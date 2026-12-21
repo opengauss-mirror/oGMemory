@@ -2,15 +2,22 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Iterable, Iterator
 from functools import lru_cache
 from heapq import merge
 
+from .space_privacy_numbers import NUMBER_PATTERNS
+
+_Span = tuple[int, int, str]
+
+_REDACTED = '[已遮蔽]'
 _PATTERNS = (
     (re.compile(r"(?<![A-Za-z0-9.!#$%&'*+/=?^_`{|}~-])[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+"), '[邮箱]'),
-    (re.compile(r'(?<!\d)(?:\+?86[ -]?)?1[3-9]\d[ -]?\d{4}[ -]?\d{4}(?!\d)'), '[手机号]'),
-    (re.compile(r'(?<![A-Za-z0-9])[1-9]\d{5}(?:18|19|20)\d{2}(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])\d{3}[\dXx](?![A-Za-z0-9])'), '[身份证号]'),
+    *NUMBER_PATTERNS,
 )
-_MARKERS = re.compile(r'(\[(?:邮箱|手机号|身份证号|已遮蔽)\])')
+_MARKERS = re.compile(
+    '(' + '|'.join(re.escape(label) for label in dict.fromkeys((*(label for _, label in _PATTERNS), _REDACTED))) + ')'
+)
 
 
 @lru_cache(maxsize=256)
@@ -27,30 +34,40 @@ def _matches(pattern, text, replacement, group=0):
 def _custom_matches(text, custom):
     markers = iter(_MARKERS.finditer(text))
     marker = next(markers, None)
-    for start, stop, label in _matches(custom, text, '[已遮蔽]', 1):
+    for start, stop, label in _matches(custom, text, _REDACTED, 1):
         while marker is not None and marker.end() <= start:
             marker = next(markers, None)
         if marker is None or start < marker.start() or stop > marker.end():
             yield start, stop, label
 
 
+def _merge_spans(streams: Iterable[Iterable[_Span]]) -> Iterator[_Span]:
+    """Merge start-sorted streams. Later streams win ties on identical spans."""
+    ordered = merge(*streams, key=lambda span: span[0])
+    first = next(ordered, None)
+    if first is None:
+        return
+    left, end, label = first
+    for start, stop, replacement in ordered:
+        if start >= end:
+            yield left, end, label
+            left, end, label = start, stop, replacement
+        elif start == left and stop >= end:
+            end, label = stop, replacement
+        elif stop > end:
+            end, label = stop, _REDACTED
+    yield left, end, label
+
+
 def _redact_segment(text, custom):
     streams = [_matches(pattern, text, label) for pattern, label in _PATTERNS]
     streams.append(_custom_matches(text, custom))
-    streams.append(((*match.span(), match.group()) for match in _MARKERS.finditer(text)))
-    parts, left, end, label = [], 0, 0, ''
-    # Match original text and merge overlapping ranges before emitting replacements.
-    for start, stop, replacement in merge(*streams, key=lambda span: span[0]):
-        if start < end:
-            if start == left and stop >= end:
-                label = replacement
-            elif stop > end:
-                label = '[已遮蔽]'
-            end = max(end, stop)
-        else:
-            parts.extend((label, text[end:start]))
-            left, end, label = start, stop, replacement
-    parts.extend((label, text[end:]))
+    streams.append((*match.span(), match.group()) for match in _MARKERS.finditer(text))
+    parts, end = [], 0
+    for start, stop, label in _merge_spans(streams):
+        parts.extend((text[end:start], label))
+        end = stop
+    parts.append(text[end:])
     return ''.join(parts)
 
 

@@ -19,6 +19,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor, wait
 from contextvars import copy_context
 from dataclasses import replace
+from threading import Event
 
 from core.errors import AccessDeniedError, EmbeddingError, NodeBrokenError, NodeNotFoundError
 from core.errors import RetrievalError
@@ -52,11 +53,28 @@ from retrieval.query_planner import QueryPlanner, sanitize_query
 from retrieval.result_ranker import ResultRanker, _vec_to_leaf
 from retrieval.scene_stage import SceneRetrievalStage
 from retrieval.seed_retriever import RetrievalConfigError, SeedRetriever
-from retrieval.trace import RetrievalTrace, TraceTimer
+from retrieval.trace import RetrievalTrace, TraceTimer, search_phase
 from scene.retrieval import SceneRanker, SceneSearchSource, select_scene_evidence
 
 logger = logging.getLogger(__name__)
 _SEED_POOL = ThreadPoolExecutor(max_workers=8, thread_name_prefix="retrieval-seed")
+
+
+def submit_joined_read(pool, futures, fn, *args, **kwargs):
+    """Release a queued read only after its future is tracked by the caller."""
+    gate = Event()
+    allowed = False
+
+    def gated():
+        gate.wait()
+        if allowed:
+            return fn(*args, **kwargs)
+
+    try:
+        futures.append(pool.submit(copy_context().run, gated))
+        allowed = True
+    finally:
+        gate.set()
 
 
 class RetrievalPipeline:
@@ -74,6 +92,7 @@ class RetrievalPipeline:
         scene_enabled: bool = True,
         graph_retriever=None,
         graph_supplement=None,
+        bind_joined_read=None,
     ) -> None:
         self.planner = planner
         self.seed_retriever = seed_retriever
@@ -89,6 +108,7 @@ class RetrievalPipeline:
         )
         self._graph_retriever = graph_retriever
         self._graph_supplement = graph_supplement
+        self._bind_joined_read = bind_joined_read
 
     def run(
         self,
@@ -187,11 +207,12 @@ class RetrievalPipeline:
                     all_leaf_hits.extend(expanded_memory[len(memory_hits):])
                 if collect_graph_supplement and self.cfg.graph_supplement_enabled and self._graph_supplement:
                     try:
-                        trace.graph_expansion["two_hop_supplement"] = self._graph_supplement.select(
-                            query, memory_hits, expanded_memory, ctx, query_vector=vector, context_type="MEMORY",
-                            **({"categories": graph_categories} if graph_categories is not None else {}),
-                            **({"memory_directories": memory_directories} if memory_directories is not None else {}),
-                        )
+                        with search_phase("graph_supplement"):
+                            trace.graph_expansion["two_hop_supplement"] = self._graph_supplement.select(
+                                query, memory_hits, expanded_memory, ctx, query_vector=vector, context_type="MEMORY",
+                                **({"categories": graph_categories} if graph_categories is not None else {}),
+                                **({"memory_directories": memory_directories} if memory_directories is not None else {}),
+                            )
                     except Exception as exc:
                         logger.warning("Graph supplement failed; preserving baseline: %s", exc)
                         trace.graph_expansion["two_hop_supplement_error"] = type(exc).__name__
@@ -316,6 +337,8 @@ class RetrievalPipeline:
                 if (type(self._graph_retriever) is OneHopRetriever
                         and self._graph_retriever._embedder is self.seed_retriever.embedder):
                     extra["query_vector"] = query_vector
+                if self._bind_joined_read:
+                    search_method = self._bind_joined_read(search_method)
                 search_result = self._run_async(
                     search_method(
                         query=query,
@@ -463,10 +486,10 @@ class RetrievalPipeline:
                 loop.close()
 
         # Running loop on this thread — execute in a worker thread.
-        import concurrent.futures
+        from fs.sql_adapter.session_mutation import copy_worker_context
 
-        with concurrent.futures.ThreadPoolExecutor(max_workers=1) as ex:
-            return ex.submit(lambda: asyncio.run(coro)).result()
+        with ThreadPoolExecutor(max_workers=1) as ex:
+            return ex.submit(copy_worker_context().run, asyncio.run, coro).result()
 
     # -- Stage runners with degradation ------------------------------------
 
@@ -526,17 +549,18 @@ class RetrievalPipeline:
             st.output_count = st.input_count
         trace.add_stage(st)
         branch_traces = [RetrievalTrace(request_id=trace.request_id) for _ in queries]
-        futures = [
-            _SEED_POOL.submit(
-                copy_context().run, self._run_seed, tq, ctx, branch_trace,
-                mode=mode, query_vector=query_vectors[tq.text],
-            )
-            for tq, branch_trace in zip(queries, branch_traces)
-        ]
+        run_seed = self._bind_joined_read(self._run_seed) if self._bind_joined_read else self._run_seed
+        futures = []
         try:
+            for tq, branch_trace in zip(queries, branch_traces):
+                submit_joined_read(
+                    _SEED_POOL, futures, run_seed, tq, ctx, branch_trace,
+                    mode=mode, query_vector=query_vectors[tq.text],
+                )
             results = [future.result() for future in futures]
         finally:
-            wait(futures)
+            if futures:
+                wait(futures)
         for branch_trace in branch_traces:
             for stage in branch_trace.stages:
                 trace.add_stage(stage)
@@ -638,6 +662,12 @@ class RetrievalPipeline:
         if ((not query_vector and not hybrid) or ctx is None
                 or not isinstance(reader, ContextReader) or not reader.uses_dreaming):
             return hits
+        with search_phase("projection"):
+            return self._score_projections(hits, query_vector, ctx, threshold, query, blend)
+
+    def _score_projections(self, hits, query_vector, ctx, threshold, query, blend):
+        reader = self._context_reader
+        hybrid = self.cfg.hybrid_enabled
         projected, unavailable, bodies = [], set(), {}
         ordered = sorted(hits, key=lambda hit: bool(memory_unit_key(hit.metadata))) if hybrid else hits
         for hit in ordered:
