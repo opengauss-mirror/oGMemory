@@ -106,8 +106,11 @@ def test_compose_rechecks_returned_text_and_hides_denied_candidates(recall):
     assert not result["items"]
 
 
-@pytest.mark.parametrize("error", [None, NodeBrokenError, NodeNotFoundError, PermissionError])
-def test_graph_supplement_has_returned_feedback_item(recall, error):
+@pytest.mark.parametrize("error, fallback", [
+    (None, False), (NodeBrokenError, False), (NodeNotFoundError, False),
+    (PermissionError, False), (PermissionError, True),
+])
+def test_graph_supplement_has_returned_feedback_item(recall, error, fallback):
     from service.api import ReadAPI
     from tests.unit.retrieval.graph_scenario import CTX, ROOT, components, pipeline
 
@@ -119,7 +122,16 @@ def test_graph_supplement_has_returned_feedback_item(recall, error):
     def reject():
         lane.read = Mock(side_effect=error(c))
 
-    pipe = pipeline(reader, graph, lane, embedder, a, before_assembly=reject if error else None)
+    pipe = pipeline(reader, graph, lane, embedder, a, before_assembly=reject if error and not fallback else None)
+    if fallback:
+        deliver = lane.deliver
+
+        def fail_after_denial(*args, **kwargs):
+            reject()
+            deliver(*args, **kwargs)
+            raise RuntimeError("later rendering failure")
+
+        lane.deliver = fail_after_denial
     service._cfg.graph_backend = "sql"
     service.get_read_api = lambda: ReadAPI(pipe, read_service=reader, config=pipe.cfg)
     result = service.compose(dict(params, _ctx=CTX, query="fact"))

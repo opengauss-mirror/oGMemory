@@ -43,6 +43,16 @@ def _clean(value):
     return sanitize_trace_text(value if isinstance(value, str) else json.dumps(value, ensure_ascii=False))
 
 
+def _bound_outcome(proof, trace_uri):
+    fields = {"run_id", "attempt_id", "model_call_id", "submission_ref", "tool_call_id", "dispatch_id",
+              "target_receipt_id", "assessment_id", "source_ref", "source_tier", "verifier_version", "verdict"}
+    return (isinstance(proof, dict) and proof.keys() == fields | {"business_attempt"}
+            and proof["source_ref"] == trace_uri and proof["business_attempt"] == 1
+            and proof["verdict"] in ("success", "failure")
+            and all(isinstance(proof[k], str) and proof[k].strip() and len(proof[k]) <= 512
+                    and _clean(proof[k]) == proof[k] for k in fields))
+
+
 def project_trace(events: list[dict]) -> dict[str, list[dict]]:
     """Project by event type and field provenance before any model invocation."""
     result = {category: [] for category in FIELDS}
@@ -327,6 +337,10 @@ class AgentMemoryExtractor:
                          "lines": [[i + 1, text] for i, text in enumerate(split)]})
         context = {"goal": goal}
         if getattr(self, "outcomes", None) is not None:
+            evidence = {
+                phase: proof for phase, proof in self.outcomes.items()
+                if phase in ("first", "final") and _bound_outcome(proof, trace_uri)
+            }
             context["diagnostics"] = {
                 "trace_uri": trace_uri,
                 "turn_end_status": [
@@ -334,8 +348,9 @@ class AgentMemoryExtractor:
                     for item in events if item["event"].get("event_type") == "turn_end"
                     and isinstance(item["event"].get("status"), str)
                 ][-8:],
-                "first_attempt_outcome": self.outcomes.get("first", "unknown"),
-                "final_outcome": self.outcomes.get("final", "unknown"),
+                "first_attempt_outcome": evidence.get("first", {}).get("verdict", "unknown"),
+                "final_outcome": evidence.get("final", {}).get("verdict", "unknown"),
+                "outcome_evidence": evidence,
             }
         return context, sources, lines, wire
 

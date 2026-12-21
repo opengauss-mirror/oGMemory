@@ -81,7 +81,7 @@ def process_trace_memory(event, *, trace_store, outbox, fs, llm,
             outcomes = None
             if get_feedback_store is not None:
                 try:
-                    outcomes = get_feedback_store().outcomes(ctx, trace_uri)
+                    outcomes = get_feedback_store().outcomes(ctx, trace_uri, with_evidence=True)
                 except Exception as exc:
                     logger.warning("Trace outcome lookup failed (%s)", type(exc).__name__)
             extractor = AgentMemoryExtractor(fs, llm, vector_index=vector_index, embedder=embedder, outcomes=outcomes)

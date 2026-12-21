@@ -65,7 +65,7 @@ def test_sql_revoke_child_never_revives_parent(db, operation):
     assert not store.outcomes(ctx, trace)
 
 
-def test_sql_revoked_source_and_erased_session_deny_queued_tool_replay(db):
+def test_sql_revoked_source_and_erased_session_deny_queued_tool_replay(db, monkeypatch):
     from fs.sql_adapter.feedback_store import feedback_event
 
     store, ctx = db
@@ -77,13 +77,16 @@ def test_sql_revoked_source_and_erased_session_deny_queued_tool_replay(db):
         source_ref=trace + "#event-2",
         subject_type="step",
         subject_id="s",
+        run_id="",
         phase="",
         verdict="failure",
     )
     store.save_assessment(
         ctx, dict(ASSESSMENT, source_ref="", assessment_id="unrelated"), event=event
     )
-    assert store.save_assessment(ctx, record, origin_event_id=event.event_id)
+    with monkeypatch.context() as patch:
+        patch.setattr(store, "_records", lambda *a, **kw: pytest.fail("scanned run history"))
+        assert store.save_assessment(ctx, record, origin_event_id=event.event_id)
     store.revoke_source(ctx, trace)
     assert not store.save_assessment(ctx, record, origin_event_id=event.event_id)
     assert not store.save_assessment(ctx, record)
@@ -773,6 +776,7 @@ def test_sql_conflicting_first_results_and_final_success_are_distinct(
     final = dict(RESULT, assessment_id="final", event_id="final", phase="final")
     store.save_assessment(ctx, dict(final, target_receipt_id="retry"))
     assert store.outcomes(ctx, "result") == {"first": first, "final": "success"}
+    assert set(store.outcomes(ctx, "result", with_evidence=True)) == ({"first"} if complete else set())
     end = dict(
         run_id=RUN["run_id"], client_id=RUN["client_id"], ended_at=LATER, execution_complete=True
     )
@@ -826,6 +830,9 @@ def test_sql_phase_without_a_verified_target_is_not_success(db):
         assert store.outcomes(ctx, ref) == {"first": "unknown", "final": "unknown"}
     store.save_assessment(ctx, dict(RESULT, assessment_id="f", event_id="f", phase="final"))
     assert store.outcomes(ctx, "result") == {"first": "success", "final": "success"}
+    proof = store.outcomes(ctx, "result", with_evidence=True)
+    assert proof["first"]["submission_ref"] == CALL["submission_ref"]
+    assert proof["final"]["assessment_id"] == "f"
     store.revoke_source(ctx, "done")
     assert store.outcomes(ctx, "result") == {"first": "success", "final": "unknown"}
 

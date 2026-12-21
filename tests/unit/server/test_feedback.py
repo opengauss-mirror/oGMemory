@@ -94,18 +94,21 @@ def test_trace_finalization_derives_tool_failures_without_inventing_task_outcome
 
 @pytest.mark.parametrize("status, failed", [
     ({"success": False}, True), ({"is_error": False, "error_code": "E"}, False),
-    ({"error_code": "E"}, True), ({}, None),
+    ({"error_code": "E"}, True), ({"error_code": "sk-123456789abc"}, True), ({}, None),
 ])
 def test_tool_status_consistent_across_trace_inputs(status, failed):
     from core.tool_status import failure_code
     from server.mcp_trace import message_events
 
     call = {"id": "c", "function": {"name": "read"}}
+    content = {"success": False, "error_code": "DATA"}
     paired = message_events([dict(role="assistant", tool_calls=[call]),
-                             dict(role="tool", tool_call_id="c", content="log", **status)])[-1]
+                             dict(role="tool", tool_call_id="c", content=content, **status)])[-1]
     block = message_events([dict(role="user", content=[dict(type="tool_result", content="log", **status)])])[0]
     assert paired["event_type"] == block["event_type"] == ("tool_failure" if failed else "tool_success")
     assert paired.get("is_error") is block.get("is_error") is failed
+    if status.get("error_code", "").startswith("sk-"):
+        assert paired["error_code"] == block["error_code"] == failure_code(paired) == "tool_failure"
     assert failure_code(paired) == failure_code(block) == failure_code(dict(event_type="tool_result", **status))
 
 
@@ -118,10 +121,14 @@ def test_outcome_context_is_not_citable_and_preserves_old_source_hash(status, ve
     assert agent_source_body(source) == '{"assistant_message": "attempted export"}'
     llm = MagicMock()
     llm.complete_with_tools.return_value = [{"tool": "maintain_agent_memory", "input": {"changes": []}}]
-    extractor = AgentMemoryExtractor(MagicMock(), llm, outcomes={"first": verdict, "final": "success"})
+    proof = dict(run_id="run", attempt_id="a", model_call_id="call", submission_ref="request",
+                 tool_call_id="tool", dispatch_id="d", target_receipt_id="target", business_attempt=1,
+                 assessment_id="valid", source_ref=TRACE, source_tier="verifier", verifier_version="v1", verdict=verdict)
+    extractor = AgentMemoryExtractor(MagicMock(), llm, outcomes={"first": proof, "final": "success"})
     extractor.extract_candidates(TRACE, events, CTX)
     prompt = llm.complete_with_tools.call_args.args[0]
-    assert f'"first_attempt_outcome": "{verdict}"' in prompt and '"final_outcome": "success"' in prompt
+    assert f'"first_attempt_outcome": "{verdict}"' in prompt and '"final_outcome": "unknown"' in prompt
+    assert '"assessment_id": "valid"' in prompt and '"submission_ref": "request"' in prompt
     assert f'"turn_end_status": [{{"ordinal": 1, "status": "{status}"}}]' in prompt
     del events[0]["event"]["assistant_message"]
     assert not project_trace(events)["experience"]

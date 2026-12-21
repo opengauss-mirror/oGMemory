@@ -44,7 +44,7 @@ def validate_trace_messages(messages: Any) -> None:
 
 
 def _tool_event(source, name, call_id, content, *, paired=True):
-    failed = tool_failed(source, content if paired else None)
+    failed = tool_failed(source)
     kind = "tool_message"
     if paired:
         # Legacy skill pairing requires a completion event even for unlabelled results.
@@ -53,8 +53,9 @@ def _tool_event(source, name, call_id, content, *, paired=True):
              "tool_response" if paired else "content": content}
     if failed is not None:
         event["is_error"] = failed
-    if failed and "error_code" in source:
-        event["error_code"] = failure_code({**event, "error_code": source["error_code"]})
+    if failed:
+        event["error_code"] = failure_code({"event_type": kind, "is_error": True,
+                                            "error_code": source.get("error_code")})
     return event
 
 

@@ -644,14 +644,12 @@ class SQLFeedbackStore(PoolAdapterMixin):
                 raise ValueError("Task signature must be frozen before recall")
             return
         kinds = {
-            "assessment": ("assessment",),
             "receipt": ("run", "binding", "receipt"),
             "binding": ("run", "binding"),
             "task_end": ("run",),
         }
-        records = self._records(cur, ctx, row["run_id"], kinds=kinds[kind])
-        run = None
-        if kind in ("receipt", "binding", "task_end"):
+        if kind in kinds:
+            records = self._records(cur, ctx, row["run_id"], kinds=kinds[kind])
             data = _inputs(records)
             run = data["run"]
             if not run or run["client_id"] != producer:
@@ -672,12 +670,28 @@ class SQLFeedbackStore(PoolAdapterMixin):
                 raise AccessDeniedError("feedback", ctx.account_id, "unrelated delivery")
             if kind == "receipt":
                 validate_fragment(item, row, body=body)
-        if kind in ("assessment", "receipt", "binding"):
+        if kind == "assessment":
+            # Assessments require an existing parent. Under the account lock a new
+            # ID cannot have pending children, so only check the parent and its children.
+            if not row["supersedes_id"]:
+                return
+            parent = _entry_key(kind, row["supersedes_id"], producer)
+            key = (ctx.account_id, feedback_scope(ctx), parent)
+            cur.execute(
+                "SELECT payload FROM feedback_log WHERE account_id=%s AND scope_id=%s "
+                "AND entry_key=%s AND kind='assessment' UNION ALL "
+                "SELECT l.payload FROM feedback_dependencies d JOIN feedback_log l "
+                "ON l.account_id=d.account_id AND l.scope_id=d.scope_id AND l.seq=d.seq "
+                "WHERE d.account_id=%s AND d.scope_id=%s AND d.ref_key=%s AND l.kind='assessment'",
+                (*key, *key),
+            )
+            rows = [decode_json_value(r[0]) for r in cur.fetchall()]
+            _check_revision(rows, row, kind, None)
+        if kind in ("receipt", "binding"):
             # Look up cross-run edges as well as this run. An out-of-order
             # child must not reserve an unrelated producer's parent.
-            identity = row["assessment_id"] if kind == "assessment" else row["event_id"]
             parent = _entry_key(kind, row["supersedes_id"], producer)
-            current = _entry_key(kind, identity, producer)
+            current = _entry_key(kind, row["event_id"], producer)
             cur.execute(
                 "SELECT payload FROM feedback_log WHERE account_id=%s AND scope_id=%s AND kind=%s "
                 "AND run_id<>%s AND (entry_key=%s OR seq IN (SELECT seq FROM feedback_dependencies "
@@ -838,7 +852,7 @@ class SQLFeedbackStore(PoolAdapterMixin):
             event = event or feedback_event(ctx, "REBUILD_UTILITY", key)
         _enqueue(cur, self.sql_dialect, ctx.account_id, event, row["scope_id"], seq)
 
-    def outcomes(self, ctx, trace_uri):
+    def outcomes(self, ctx, trace_uri, *, with_evidence=False):
         _check_source_account(ctx, trace_uri)
         with self._cursor(ctx, write=False) as cur:
             # Resolve revisions and contradictions from one snapshot of each linked run.
@@ -848,7 +862,7 @@ class SQLFeedbackStore(PoolAdapterMixin):
                 "SELECT run_id,kind,payload FROM feedback_log WHERE account_id=%s AND scope_id=%s "
                 "AND kind IN ('run','binding','assessment','task_end') AND run_id IN ("
                 "SELECT run_id FROM feedback_log WHERE account_id=%s AND scope_id=%s "
-                f"AND kind='assessment' AND {source}=%s) ORDER BY seq",
+                f"AND kind='assessment' AND run_id<>'' AND {source}=%s) ORDER BY seq",
                 (*scope, *scope, trace_uri),
             )
             runs = {}
@@ -856,7 +870,9 @@ class SQLFeedbackStore(PoolAdapterMixin):
                 runs.setdefault(run_id, []).append((kind, decode_json_value(payload)))
 
         results = {}
-        for records in runs.values():
+        evidence = {}
+        linked_runs = set()
+        for run_id, records in runs.items():
             data = _inputs(records)
             task_end = resolve_task_end(
                 data["run"], data["binding"], (r for k, r in records if k == "task_end")
@@ -874,10 +890,32 @@ class SQLFeedbackStore(PoolAdapterMixin):
                     and task_evidence(e, data["run"], data["binding"], task_end=task_end)
                 ]
                 # A diagnostic-only source cannot borrow another source's verdict.
-                if any(e["source_ref"] == trace_uri for e in accepted):
-                    verdicts.update(e["verdict"] for e in accepted)
-                else:
+                linked = [e for e in accepted if e["source_ref"] == trace_uri]
+                if not linked:
                     verdicts.add("unknown")
+                    continue
+                verdicts.update(e["verdict"] for e in accepted)
+                if not with_evidence:
+                    continue
+                linked_runs.add(run_id)
+                binding = data["binding"]
+                calls = first_calls(data["run"], binding)
+                # Only the first dispatch has a request mapping. Never assign that
+                # request to a different terminal receipt after a retry.
+                for e in linked:
+                    if (calls and e["target_receipt_id"] == binding["target_receipt_id"]
+                            and e["assessment_id"] and e["verifier_version"]):
+                        evidence[phase] = {
+                            **{k: e[k] for k in ("verdict", "run_id", "assessment_id", "source_ref",
+                                                "source_tier", "verifier_version", "target_receipt_id")},
+                            **{k: calls[-1][k] for k in ("attempt_id", "model_call_id", "submission_ref")},
+                            **{k: binding[k] for k in ("business_attempt", "tool_call_id", "dispatch_id")},
+                        }
+                        break
+        if with_evidence:
+            # A trace-level pair must never combine different tasks.
+            return {phase: proof for phase, proof in evidence.items()
+                    if len(linked_runs) == 1 and results[phase] == {proof["verdict"]}}
         return {
             phase: next(iter(values)) if len(values) == 1 else "unknown"
             for phase, values in results.items()

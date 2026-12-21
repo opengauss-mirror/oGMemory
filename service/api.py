@@ -1492,8 +1492,11 @@ class ReadAPI:
             raise
         except Exception as exc:
             logger.warning("Graph delivery failed; preserving baseline: %s",exc)
-            stats["graph_supplement_delivery"] = dict(error=type(exc).__name__,added_uris=[],
-                                                      baseline_prefix_unchanged=True)
+            failures = stats.get("graph_supplement_delivery", {}).get("read_failures")
+            fallback = dict(error=type(exc).__name__, added_uris=[], baseline_prefix_unchanged=True)
+            if failures:
+                fallback["read_failures"] = failures
+            stats["graph_supplement_delivery"] = fallback
             return items
 
     def search_memory(
