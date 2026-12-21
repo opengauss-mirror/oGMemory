@@ -209,8 +209,22 @@ def _entry_key(kind, identity, producer):
     return digest(kind, identity)
 
 
-def _dependencies(cur, ctx, seq, kind, row, producer):
-    keys = _source_keys(row)
+def _has_revoked_source(cur, ctx, keys):
+    hashes = tuple(keys)
+    for start in range(0, len(hashes), 256):
+        batch = hashes[start:start + 256]
+        placeholders = ",".join(["%s"] * len(batch))
+        cur.execute(
+            "SELECT 1 FROM feedback_revocations WHERE account_id=%s AND owner_space=%s AND agent_id=%s "
+            f"AND source_hash IN ({placeholders}) LIMIT 1",
+            (ctx.account_id, ctx.user_space_name(), ctx.agent_id, *batch),
+        )
+        if cur.fetchone():
+            return True
+    return False
+
+
+def _dependencies(cur, ctx, seq, kind, row, producer, keys):
     if row.get("supersedes_id"):
         keys.add(_entry_key(kind, row["supersedes_id"], producer))
     for key in keys:
@@ -464,9 +478,12 @@ class SQLFeedbackStore(PoolAdapterMixin):
                 yield cur
 
     @staticmethod
-    def _records(cur, ctx, run_id, watermark=None):
+    def _records(cur, ctx, run_id, watermark=None, *, kinds=()):
         sql = "SELECT kind,payload FROM feedback_log WHERE account_id=%s AND scope_id=%s AND run_id=%s"
         args = [ctx.account_id, feedback_scope(ctx), run_id]
+        if kinds:
+            sql += " AND kind IN (" + ",".join(["%s"] * len(kinds)) + ")"
+            args.extend(kinds)
         if watermark is not None:
             sql += " AND seq<=%s"
             args.append(watermark)
@@ -615,9 +632,24 @@ class SQLFeedbackStore(PoolAdapterMixin):
         return decode_json_value(match[0])
 
     def _validate(self, cur, ctx, kind, row, producer, body):
-        records = self._records(cur, ctx, row["run_id"])
-        if kind == "run" and any(k == "manifest" for k, _ in records):
-            raise ValueError("Task signature must be frozen before recall")
+        if kind == "manifest":
+            return
+        if kind == "run":
+            cur.execute(
+                "SELECT 1 FROM feedback_log WHERE account_id=%s AND scope_id=%s AND run_id=%s "
+                "AND kind='manifest' LIMIT 1",
+                (ctx.account_id, feedback_scope(ctx), row["run_id"]),
+            )
+            if cur.fetchone():
+                raise ValueError("Task signature must be frozen before recall")
+            return
+        kinds = {
+            "assessment": ("assessment",),
+            "receipt": ("run", "binding", "receipt"),
+            "binding": ("run", "binding"),
+            "task_end": ("run",),
+        }
+        records = self._records(cur, ctx, row["run_id"], kinds=kinds[kind])
         run = None
         if kind in ("receipt", "binding", "task_end"):
             data = _inputs(records)
@@ -714,11 +746,8 @@ class SQLFeedbackStore(PoolAdapterMixin):
                 _check_source_account(ctx, ref)
                 if ref[len(prefix) :].startswith(("users/", "agents/", "spaces/", "resources/")):
                     scoped_observation(ctx, {"uri": ref.partition("#")[0]})
-            cur.execute(
-                "SELECT source_hash FROM feedback_revocations WHERE account_id=%s AND owner_space=%s AND agent_id=%s",
-                (account, ctx.user_space_name(), ctx.agent_id),
-            )
-            if _source_keys(row).intersection(r[0] for r in cur.fetchall()):
+            source_keys = _source_keys(row)
+            if _has_revoked_source(cur, ctx, source_keys):
                 if row.get("source_tier") == "tool":
                     return {}
                 raise AccessDeniedError("feedback", account, "revoked source")
@@ -769,7 +798,7 @@ class SQLFeedbackStore(PoolAdapterMixin):
                     self.sql_driver.adapt_json(payload),
                 ),
             )
-            _dependencies(cur, ctx, seq, kind, row, producer)
+            _dependencies(cur, ctx, seq, kind, row, producer, source_keys)
             if kind not in ("run", "task_end") and not row.get("ignored"):
                 self._schedule(cur, ctx, row, kind, seq, key, event)
             return row
@@ -777,6 +806,8 @@ class SQLFeedbackStore(PoolAdapterMixin):
     def _schedule(self, cur, ctx, row, kind, seq, key, event):
         run = row["run_id"]
         if kind == "manifest":
+            if not run and event is None:
+                return
             cur.execute(
                 "SELECT 1 FROM feedback_log WHERE account_id=%s AND scope_id=%s "
                 "AND run_id=%s AND kind IN ('assessment','receipt','binding') LIMIT 1",
@@ -785,7 +816,12 @@ class SQLFeedbackStore(PoolAdapterMixin):
             if not cur.fetchone():
                 return
         if run and (kind != "assessment" or row["subject_type"] == "task"):
-            registration = next((r for k, r in self._records(cur, ctx, run) if k == "run"), {})
+            cur.execute(
+                "SELECT payload FROM feedback_log WHERE account_id=%s AND scope_id=%s AND entry_key=%s",
+                (ctx.account_id, row["scope_id"], _entry_key("run", run, "")),
+            )
+            match = cur.fetchone()
+            registration = decode_json_value(match[0]) if match else {}
             state = registration.get("learning_state", "online")
             cur.execute(
                 "INSERT INTO feedback_utility_history "

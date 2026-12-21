@@ -92,6 +92,23 @@ def test_trace_finalization_derives_tool_failures_without_inventing_task_outcome
     assert rows[1]["reason"] == "BAD_REQUEST"
 
 
+@pytest.mark.parametrize("status, failed", [
+    ({"success": False}, True), ({"is_error": False, "error_code": "E"}, False),
+    ({"error_code": "E"}, True), ({}, None),
+])
+def test_tool_status_consistent_across_trace_inputs(status, failed):
+    from core.tool_status import failure_code
+    from server.mcp_trace import message_events
+
+    call = {"id": "c", "function": {"name": "read"}}
+    paired = message_events([dict(role="assistant", tool_calls=[call]),
+                             dict(role="tool", tool_call_id="c", content="log", **status)])[-1]
+    block = message_events([dict(role="user", content=[dict(type="tool_result", content="log", **status)])])[0]
+    assert paired["event_type"] == block["event_type"] == ("tool_failure" if failed else "tool_success")
+    assert paired.get("is_error") is block.get("is_error") is failed
+    assert failure_code(paired) == failure_code(block) == failure_code(dict(event_type="tool_result", **status))
+
+
 @pytest.mark.parametrize("status, verdict", [("error", "failure"), ("ok", "success")])
 def test_outcome_context_is_not_citable_and_preserves_old_source_hash(status, verdict):
     events = [{"ordinal": 1, "event": {"event_type": "turn_end", "status": status,

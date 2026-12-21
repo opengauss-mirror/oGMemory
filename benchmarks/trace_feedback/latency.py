@@ -98,15 +98,17 @@ def run(out, dsn, count, warmup):
             revision=7, query="private export query", content="Private instructions",
         )
         ctx = params["_ctx"]
+        params.pop("run_id")
+        params.pop("attempt_id")
         summary = dict(started_at=datetime.now(UTC).isoformat(), platform=platform.platform(),
                        python=platform.python_version(), account_id=ctx.account_id, concurrency=1,
-                       paired_requests=count, warmup=warmup, results={})
+                       paired_requests=count, warmup=warmup, results={}, task_binding="omitted")
         with (out / "requests.jsonl").open("w", encoding="utf-8") as log:
             for operation in EXPECTED:
                 rows = []
                 for pair in range(-warmup, count):
                     key = uuid4().hex
-                    args = dict(params, _ctx=replace(ctx, trace_id=key), run_id=key)
+                    args = dict(params, _ctx=replace(ctx, trace_id=key))
                     measurements, results = {}, {}
                     for enabled in (bool(pair % 2), not bool(pair % 2)):
                         row, result = measure(service, args, store, operation, enabled, pair)
@@ -120,7 +122,7 @@ def run(out, dsn, count, warmup):
         with store._cursor(ctx, write=False) as cur:
             cur.execute("SELECT version()")
             summary["database"] = cur.fetchone()[0]
-            cur.execute("SELECT COUNT(*) FROM feedback_log WHERE kind='manifest' AND account_id=%s", (ctx.account_id,))
+            cur.execute("SELECT COUNT(*) FROM feedback_log WHERE kind='manifest' AND run_id='' AND account_id=%s", (ctx.account_id,))
             summary["stored"] = cur.fetchone()[0]
         if summary["stored"] != (count + warmup) * len(EXPECTED):
             raise ValueError("Manifest count does not match the observed requests")

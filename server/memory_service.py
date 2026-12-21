@@ -31,6 +31,7 @@ from billing.context import billing_scope, copy_billing_context
 from billing.models import MeterKey, QuotaDecision, QuotaExceededError
 from commit.outbox_scope import capture_outbox_events, current_outbox_events
 from commit.write_receipts import WriteOutcomeUnknownError
+from core.enums import NON_INDEX_FEEDBACK_EVENTS
 from core.errors import (
     AccessDeniedError,
     ExtractionIncompleteError,
@@ -6142,11 +6143,12 @@ class MemoryService:
                 **({"observe": True} if observation else {}))
         if observation and "graph_supplement_delivery" in search_stats:
             graph = search_stats["graph_supplement_delivery"]
-            if "unavailable_or_unauthorized" in graph.get("rejected_additions", ()):
-                observation.failure(PermissionError())
-            else:
+            selection = (search_stats.get("graph_expansion") or {}).get("two_hop_supplement") or {}
+            for stage in (selection, graph):
+                for reason, count in stage.get("read_failures", {}).items():
+                    observation.failures.extend([reason] * count)
+            if "access_denied" not in observation.failures:
                 observation.replay["graph_supplement"] = graph
-                selection = (search_stats.get("graph_expansion") or {}).get("two_hop_supplement") or {}
                 observation.replay["graph_selected"] = [
                     {k: row[k] for k in ("uri", "revision", "body_sha256", "hop", "path") if k in row}
                     for row in selection.get("selected", [])
@@ -9635,7 +9637,7 @@ class MemoryService:
 
     def _index_exclusions(self):
         # Feedback tasks never produce index entries, even when workers are enabled.
-        excluded = ["ASSESS_TRACE", "REBUILD_UTILITY"]
+        excluded = list(NON_INDEX_FEEDBACK_EVENTS)
         if not self._graph_enabled():
             excluded.append("PROJECT_GRAPH")
         return excluded

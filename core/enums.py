@@ -47,6 +47,9 @@ class EventType(str, Enum):
     DREAM_MEMORY = "DREAM_MEMORY"
 
 
+NON_INDEX_FEEDBACK_EVENTS = (EventType.ASSESS_TRACE.value, EventType.REBUILD_UTILITY.value)
+
+
 class RetrievalIntent(str, Enum):
     """Intent classification for retrieval queries.
 

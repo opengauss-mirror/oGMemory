@@ -9,6 +9,7 @@ from typing import Any
 from uuid import uuid4
 
 from core.models import RequestContext
+from core.tool_status import failure_code, tool_failed
 from skills.sanitizer import sanitize_trace_text
 
 logger = logging.getLogger(__name__)
@@ -42,6 +43,21 @@ def validate_trace_messages(messages: Any) -> None:
                 raise ValueError(f"{path}.tool_calls entries must be objects with a function object")
 
 
+def _tool_event(source, name, call_id, content, *, paired=True):
+    failed = tool_failed(source, content if paired else None)
+    kind = "tool_message"
+    if paired:
+        # Legacy skill pairing requires a completion event even for unlabelled results.
+        kind = "tool_failure" if failed else "tool_success"
+    event = {"event_type": kind, "tool_name": name, "tool_use_id": call_id,
+             "tool_response" if paired else "content": content}
+    if failed is not None:
+        event["is_error"] = failed
+    if failed and "error_code" in source:
+        event["error_code"] = failure_code({**event, "error_code": source["error_code"]})
+    return event
+
+
 def message_events(messages: list[dict[str, Any]]) -> list[dict]:
     """Convert ordered message blocks to canonical lifecycle events."""
     events, calls = [], {}
@@ -50,11 +66,7 @@ def message_events(messages: list[dict[str, Any]]) -> list[dict]:
         content = message.get("content", "")
         call_id = str(message.get("tool_call_id", ""))
         if role == "tool" and call_id and call_id in calls:
-            events.append({
-                "event_type": "tool_failure" if message.get("is_error") is True else "tool_success",
-                "tool_name": calls.pop(call_id), "tool_use_id": call_id,
-                "tool_response": content,
-            })
+            events.append(_tool_event(message, calls.pop(call_id), call_id, content))
             continue
         blocks = content if isinstance(content, list) else [{"type": "text", "text": content}]
         texts, reasoning = [], []
@@ -71,9 +83,8 @@ def message_events(messages: list[dict[str, Any]]) -> list[dict]:
                 events.append({"event_type": f"{role}_message", "prompt": text})
             elif role == "tool" and text:
                 call_id = str(message.get("tool_call_id", ""))
-                events.append({"event_type": "tool_message", "tool_name": message.get("name") or calls.get(call_id, "unknown_tool"),
-                               "tool_use_id": call_id, "content": text,
-                               **({"is_error": True} if message.get("is_error") is True else {})})
+                name = message.get("name") or calls.get(call_id, "unknown_tool")
+                events.append(_tool_event(message, name, call_id, text, paired=False))
             texts.clear()
             reasoning.clear()
 
@@ -95,9 +106,7 @@ def message_events(messages: list[dict[str, Any]]) -> list[dict]:
             elif kind == "tool_result":
                 flush_text()
                 call_id = str(block.get("tool_use_id", ""))
-                events.append({"event_type": "tool_failure" if block.get("is_error") is True else "tool_success",
-                               "tool_name": calls.get(call_id, "unknown_tool"), "tool_use_id": call_id,
-                               "tool_response": block.get("content", "")})
+                events.append(_tool_event(block, calls.get(call_id, "unknown_tool"), call_id, block.get("content", "")))
         flush_text()
         for call in (message.get("tool_calls") or []) if role == "assistant" else []:
             function = call.get("function", {})

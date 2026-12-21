@@ -108,6 +108,7 @@ class RecallObservation:
         self.query, self.params = query, params
         self.branches = []
         self.search_exclusions = {}
+        self.clipped_hits = set()
         self.fragments: list[RenderedFragment] = []
         self.prefetched = {}
         self.failures = []
@@ -252,9 +253,7 @@ class RecallObservation:
                 candidates[index]["reason"] = "output_budget"
                 continue
             row = response["hits"][rank - 1]
-            clipped = any(len(row.get(field) or "") < len(getattr(hit, field) or "")
-                          for field in ("abstract", "overview", "content_excerpt"))
-            candidates[index]["reason"] = "truncated" if clipped else "returned"
+            candidates[index]["reason"] = "truncated" if rank - 1 in self.clipped_hits else "returned"
             body = row.get("content_excerpt") or row.get("overview") or row.get("abstract") or ""
             kind = "excerpt" if row.get("content_excerpt") else "overview" if row.get("overview") else "title"
             item = _item(hit, rank, body, [], kind)

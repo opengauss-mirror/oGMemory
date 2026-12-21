@@ -2,11 +2,12 @@
 
 import json
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 
 from benchmarks.trace_feedback.scenario import recall_scenario
-from core.errors import AccessDeniedError
+from core.errors import AccessDeniedError, NodeBrokenError, NodeNotFoundError
 from core.models import RetrievedBlock
 from server.mcp_tools import query_memory, read_memory
 
@@ -105,7 +106,8 @@ def test_compose_rechecks_returned_text_and_hides_denied_candidates(recall):
     assert not result["items"]
 
 
-def test_graph_supplement_has_returned_feedback_item(recall):
+@pytest.mark.parametrize("error", [None, NodeBrokenError, NodeNotFoundError, PermissionError])
+def test_graph_supplement_has_returned_feedback_item(recall, error):
     from service.api import ReadAPI
     from tests.unit.retrieval.graph_scenario import CTX, ROOT, components, pipeline
 
@@ -113,19 +115,28 @@ def test_graph_supplement_has_returned_feedback_item(recall):
     path = (ROOT + "seed", ROOT + "bridge", ROOT + "supplement")
     fs, reader, graph, lane, embedder, (a, b, c) = components(uris=path)
     fs.nodes[c].content = "Supplemental fact"
-    pipe = pipeline(reader, graph, lane, embedder, a)
+
+    def reject():
+        lane.read = Mock(side_effect=error(c))
+
+    pipe = pipeline(reader, graph, lane, embedder, a, before_assembly=reject if error else None)
     service._cfg.graph_backend = "sql"
     service.get_read_api = lambda: ReadAPI(pipe, read_service=reader, config=pipe.cfg)
     result = service.compose(dict(params, _ctx=CTX, query="fact"))
-    items = store.records[result["retrieval_id"]]["items"]
+    manifest = store.records[result["retrieval_id"]]
+    if error:
+        assert manifest["denied_count"] == int(error is PermissionError)
+        assert bool(manifest["replay"]) == (error is not PermissionError)
+        assert manifest["failures"] == {NodeBrokenError: ["node_broken"], NodeNotFoundError: ["node_missing"],
+                                        PermissionError: []}[error]
+        return
+    items = manifest["items"]
     assert f"{c}\nSupplemental fact" in result["retrievedEvidence"]
     assert [i["uri"] for i in items] == [a, b, c]
     assert items[-1]["returned"] and items[-1]["item_id"] == result["items"][-1]["item_id"]
 
 
 def test_injection_failure_discards_all_mapped_items(recall, monkeypatch):
-    from unittest.mock import Mock
-
     service, params, store, _, _ = recall
     buffer = service.get_session_manager().get_topic_buffer("session")
     monkeypatch.setattr(buffer, "consume_injection", Mock(side_effect=RuntimeError))
@@ -225,8 +236,11 @@ def test_mcp_candidate_filters_and_truncation_are_explained(recall):
     assert manifest["truncated"] and len(result["hits"]) == len(manifest["items"]) == 1
     assert result["hits"][0]["item_id"] == manifest["items"][0]["item_id"]
     hits[:] = [hits[1], hits[0]]
+    hits[0].metadata["grounding"] = [{"uri": "long-source"}]
+    service._cfg.mcp_max_response_chars = len(hits[0].abstract)
     result = query_memory(service, **options)
-    assert store.records[result["retrieval_id"]]["candidates"][-1]["reason"] == "type_filter"
+    assert result["hits"][0]["abstract"] == hits[0].abstract and not result["hits"][0]["grounding"]
+    assert [c["reason"] for c in store.records[result["retrieval_id"]]["candidates"]] == ["truncated", "type_filter"]
 
 
 def test_failed_search_preserves_error_and_records_no_query_or_body(recall):

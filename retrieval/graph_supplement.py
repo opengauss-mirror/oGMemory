@@ -24,6 +24,14 @@ EXPECTED_REJECTIONS = (AccessDeniedError, NodeBrokenError, NodeNotFoundError, Pe
 PROTOCOL = "live-fresh-k3-v1"
 
 
+def _record_read_failure(audit, exc):
+    reason = ("node_missing" if isinstance(exc, NodeNotFoundError) else
+              "node_broken" if isinstance(exc, NodeBrokenError) else "access_denied")
+    counts = audit.setdefault("read_failures", {})
+    counts[reason] = counts.get(reason, 0) + 1
+    return reason
+
+
 def digest(value):
     return hashlib.sha256(json.dumps(value, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
 
@@ -60,6 +68,8 @@ class GraphSupplement:
         # explicitly shared Agents in SQL mode. Do not narrow it by URI prefix.
         block = self.reader.read_authorized(uri, ctx)
         lifecycle = block.metadata.get("status") or block.metadata.get("lifecycle_status") or block.metadata.get("visibility")
+        if str(lifecycle or "").lower() == "broken":
+            raise NodeBrokenError(uri)
         if str(lifecycle or "").lower() in INACTIVE:
             raise NodeNotFoundError(uri)
         return block
@@ -128,18 +138,20 @@ class GraphSupplement:
         def read(uri):
             if uri not in blocks:
                 try:
-                    blocks[uri] = self.read(uri, ctx)
-                    if not matches_context_type(blocks[uri], context_type):
-                        raise NodeNotFoundError(uri)
-                    if categories is not None and blocks[uri].category not in categories:
-                        raise NodeNotFoundError(uri)
-                    from core.memory_names import memory_directory
-                    if memory_directories is not None and memory_directory(uri) not in memory_directories:
-                        raise NodeNotFoundError(uri)
-                    nodes[uri] = body(blocks[uri])
-                except EXPECTED_REJECTIONS:
+                    block = self.read(uri, ctx)
+                except EXPECTED_REJECTIONS as exc:
                     blocks[uri] = None
-                    audit["authorization_rejections"] += 1
+                    if _record_read_failure(audit, exc) == "access_denied":
+                        audit["authorization_rejections"] += 1
+                else:
+                    from core.memory_names import memory_directory
+                    if (not matches_context_type(block, context_type)
+                            or categories is not None and block.category not in categories
+                            or memory_directories is not None and memory_directory(uri) not in memory_directories):
+                        blocks[uri] = None
+                    else:
+                        blocks[uri] = block
+                        nodes[uri] = body(block)
             return blocks[uri]
 
         def neighbors(uri):
@@ -275,18 +287,26 @@ class GraphSupplement:
             marker["rejected_additions"].append("no_unused_native_budget")
             return items
         delivered, seen = list(items), {strip_l2_suffix(i["uri"]) for i in items}
+
+        def checked_read(uri, ctx):
+            try:
+                return self.read(uri, ctx)
+            except EXPECTED_REJECTIONS as exc:
+                _record_read_failure(marker, exc)
+                raise
+
         for selected in audit["selected"]:
             uri = selected["uri"]
             if uri in seen or graph_count + len(marker["added_uris"]) >= MAX_GRAPH_NODES:
                 continue
             try:
-                block = self.read(uri, ctx)  # Re-authorize at the final injection boundary.
+                block = checked_read(uri, ctx)  # Re-authorize at the final injection boundary.
             except EXPECTED_REJECTIONS:
                 marker["rejected_additions"].append("unavailable_or_unauthorized")
                 continue
             receipt = dict(graph_revision_bindings=selected["graph_revision_bindings"],
                            graph_context_type=audit.get("context_type"))
-            if not graph_snapshot_matches(block, receipt, ctx, self.read):
+            if not graph_snapshot_matches(block, receipt, ctx, checked_read):
                 marker["rejected_additions"].append("path_changed_during_request")
                 continue
             if audit.get("categories") is not None and block.category not in audit["categories"]:

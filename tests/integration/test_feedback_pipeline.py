@@ -143,7 +143,8 @@ def test_deleted_session_rejects_inflight_observation_even_after_reuse(runtime):
     store = service._get_feedback_store()
     old = RecallObservation.start(service, ctx, "prefetch", "old", {})
     store.delete_session(ctx, ctx.session_id)
-    assert RecallObservation.start(service, ctx, "prefetch", "new", {}).save({})
+    with patch.object(store, "_records", side_effect=AssertionError("unbound recall read history")):
+        assert RecallObservation.start(service, ctx, "prefetch", "new", {}).save({})
     assert old.save({}) is None and store.watermark(ctx) == 1
 
 

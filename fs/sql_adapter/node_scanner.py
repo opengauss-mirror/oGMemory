@@ -8,7 +8,7 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from typing import Any
 
-from core.enums import EventType
+from core.enums import EventType, NON_INDEX_FEEDBACK_EVENTS
 from core.models import ContextNode
 from fs.sql_adapter.dialect import SQLDialect, resolve_sql_dialect
 from fs.sql_adapter.pool import PoolAdapterMixin
@@ -82,20 +82,21 @@ class SQLCanonicalNodeScanner:
     def projection_is_quiescent(self, *, account_id: str) -> bool:
         """Return whether canonical lexical projection work has settled."""
         dialect = self._dialect
+        excluded = (EventType.EXTRACT_AGENT_MEMORY.value, "PROJECT_GRAPH", *NON_INDEX_FEEDBACK_EVENTS)
+        placeholders = ", ".join(["%s"] * len(excluded))
         conn = self._pool.get_connection(validate=False)
         try:
             PoolAdapterMixin.bind_tenant(conn, account_id, dialect=dialect)
-            with conn.cursor() as cur, self._dialect.statement_timeout(cur, self._statement_timeout_ms):
+            with conn.cursor() as cur, dialect.statement_timeout(cur, self._statement_timeout_ms):
                 cur.execute(
-                    """
+                    f"""
                     SELECT 1 FROM outbox_events
                     WHERE account_id=%s
                       AND status IN ('PENDING','PROCESSING')
-                      AND event_type NOT IN (%s, %s, %s, %s)
+                      AND event_type NOT IN ({placeholders})
                     LIMIT 1
                     """,
-                    (account_id, EventType.EXTRACT_AGENT_MEMORY.value, "PROJECT_GRAPH",
-                     EventType.ASSESS_TRACE.value, EventType.REBUILD_UTILITY.value),
+                    (account_id, *excluded),
                 )
                 pending = cur.fetchone()
             conn.rollback()

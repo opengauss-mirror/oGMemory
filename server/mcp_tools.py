@@ -1290,7 +1290,7 @@ def query_memory(
         payload["retrieval"] = {"mode": "vector_free" if use_agfs else "default",
                                 "status": "partial" if result.partial else "complete"}
     max_chars = _configured_max_response_chars(service)
-    response = _truncate_query_payload(payload, max_chars)
+    response = _truncate_query_payload(payload, max_chars, clipped=observation.clipped_hits if observation else None)
     evidence = getattr(result, "message_evidence", None)
     if evidence:
         from retrieval.evidence.context import evidence_is_incomplete, fit_evidence_payload
@@ -1867,7 +1867,7 @@ def _truncate_payload(payload: dict[str, Any], max_chars: int) -> dict[str, Any]
     return result
 
 
-def _truncate_query_payload(payload: dict[str, Any], max_chars: int) -> dict[str, Any]:
+def _truncate_query_payload(payload: dict[str, Any], max_chars: int, *, clipped: set[int] | None = None) -> dict[str, Any]:
     remaining = max_chars
     truncated = False
     result = dict(payload)
@@ -1877,13 +1877,14 @@ def _truncate_query_payload(payload: dict[str, Any], max_chars: int) -> dict[str
             truncated = True
             break
         row = dict(hit)
+        cut = False
         for field in ("abstract", "overview", "content_excerpt"):
             value = row.get(field)
             if not isinstance(value, str):
                 continue
             if len(value) > remaining:
                 row[field] = value[: max(0, remaining)]
-                truncated = True
+                cut = True
                 remaining = 0
             else:
                 remaining -= len(value)
@@ -1891,7 +1892,11 @@ def _truncate_query_payload(payload: dict[str, Any], max_chars: int) -> dict[str
             sources = row["grounding"]
             row["grounding"], used = _bounded_grounding(sources, remaining)
             remaining -= used
-            truncated = truncated or len(row["grounding"]) < len(sources)
+            cut = cut or len(row["grounding"]) < len(sources)
+        if cut:
+            truncated = True
+            if clipped is not None:
+                clipped.add(len(truncated_hits))
         truncated_hits.append(row)
     result["hits"] = truncated_hits
     result["truncated"] = truncated
