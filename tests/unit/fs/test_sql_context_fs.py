@@ -4,6 +4,7 @@ Tests use mocked psycopg2 connections to verify behavior without
 requiring a running PostgreSQL instance.
 """
 
+from contextlib import closing
 from datetime import UTC, datetime
 from unittest.mock import MagicMock, patch
 
@@ -18,11 +19,14 @@ from core.errors import (
     NodeNotFoundError,
     OperationDeadlineExceededError,
 )
-from core.models import ContextNode, OutboxEvent, RelationEdge, RequestContext
+from core.lexical import lexical_text_digest, scoring_digest_field
+from core.models import ContextNode, IndexRecord, OutboxEvent, RelationEdge, RequestContext
 from core.operation_deadline import operation_deadline
 from core.resource_identity import RootBindingError, compute_workspace_root_id
 from core.tenant_scope import account_fence_key
 from fs.sql_adapter.sql_context_fs import _resource_mutation_lock_key, parse_uri
+from providers.composite_index import CompositeProjectionWriter
+from providers.lexical_index.sqlite_index import SQLiteLexicalIndex
 
 # ---------------------------------------------------------------------------
 # Fixtures
@@ -1046,10 +1050,9 @@ class TestSQLContextFSMoveNode:
                 ctx,
             )
 
-    def test_move_cascades_to_relations_and_outbox(self, mock_sql_fs):
-        """move_node must UPDATE relation_edges and emit DELETE + UPSERT outbox events."""
-        import hashlib
-
+    @pytest.fixture
+    def moved_node(self, mock_sql_fs, request):
+        metadata = getattr(request, "param", {})
         fs, conn, cursor = mock_sql_fs
         ctx = _ctx()
         cursor.rowcount = 1  # main node UPDATE matches 1 row
@@ -1070,12 +1073,20 @@ class TestSQLContextFSMoveNode:
             [(new_uri, 1)],  # moved root version
             [],  # moved descendant versions
             [(new_uri,)],  # all_new_uris — just the moved node
-            [(new_uri, "abs", "ov", "content", "user:alice", "preference", "MEMORY", {}, 1)],  # moved_rows
+            [(new_uri, "abs", "ov", "content", "user:alice", "preference", "MEMORY", metadata, 1,
+              datetime(2026, 1, 1, 12, tzinfo=UTC))],  # moved_rows
         ]
 
         fs.move_node(old_uri, new_uri, ctx)
         conn.commit.assert_called_once()
 
+        return cursor, old_uri, new_uri
+
+    def test_move_cascades_to_relations_and_outbox(self, moved_node):
+        """move_node must UPDATE relation_edges and emit DELETE + UPSERT outbox events."""
+        import hashlib
+
+        cursor, old_uri, new_uri = moved_node
         sql_calls = [str(c[0][0]) for c in cursor.execute.call_args_list]
 
         # 1) relation_edges cascade
@@ -1129,6 +1140,47 @@ class TestSQLContextFSMoveNode:
         l2 = [r for r in records if r["level"] == 2][0]
         assert l2["metadata"]["parent_uri"] == new_uri
 
+    @pytest.mark.parametrize(
+        "moved_node, levels",
+        [
+            ({"created_at": "2025-01-01", "_expected_version": 7, "expected_version": 8}, {0, 1, 2}),
+            ({"node_type": "directory", "_storage_created_at": "2025-01-01"}, {0, 1}),
+        ],
+        indirect=["moved_node"],
+        ids=["leaf", "directory"],
+    )
+    def test_moved_records_retain_scoring_evidence(self, moved_node, levels, tmp_path):
+        cursor, _, new_uri = moved_node
+        (event_id, uri, account, payload), = [
+            call.args[1] for call in cursor.execute.call_args_list if "UPSERT_CONTEXT" in call.args[0]
+        ]
+        assert event_id
+        assert uri == new_uri
+        assert account == "acme"
+        records = [IndexRecord(**record) for record in payload["records"]]
+        assert sorted(record.level for record in records) == sorted(levels)
+        filters = {"account_id": account, "owner_space": "user:alice"}
+        texts = {0: "abs", 1: "ov", 2: "content"}
+        with closing(SQLiteLexicalIndex(str(tmp_path / "move.db"))) as index:
+            CompositeProjectionWriter(None, index).upsert(records)
+            for record in records:
+                level = record.level
+                target = new_uri + "/content.md" if level == 2 else new_uri
+                assert record.id == IndexRecord.generate_id(target, level)
+                assert record.uri == target
+                assert record.text == texts[level]
+                field = scoring_digest_field(level)
+                digest = lexical_text_digest(texts[level])
+                assert record.metadata[field] == digest
+                assert record.metadata["node_created_at"] == "2026-01-01T12:00:00+00:00"
+                if 2 in levels:
+                    assert record.metadata["canonical_revision"] == 1
+                hit, = index.search(record.text, 1, filters)
+                assert hit.id == record.id
+                assert hit.metadata[field] == digest
+                assert hit.metadata["text_digest"] == digest
+                assert hit.metadata["node_created_at"] == record.metadata["node_created_at"]
+
     def test_move_leaf_node_includes_root_in_upsert(self, mock_sql_fs):
         """Moving a leaf node: the root to_uri must appear in UPSERT query."""
         fs, conn, cursor = mock_sql_fs
@@ -1146,7 +1198,7 @@ class TestSQLContextFSMoveNode:
             [(new_uri, 1)],  # moved root version
             [],  # moved descendant versions
             [(new_uri,)],
-            [(new_uri, "a", "o", "c", "user:alice", "preference", "MEMORY", {}, 1)],
+            [(new_uri, "a", "o", "c", "user:alice", "preference", "MEMORY", {"created_at": "2025-03-01"}, 1, None)],
         ]
 
         fs.move_node(
@@ -1164,3 +1216,9 @@ class TestSQLContextFSMoveNode:
         assert len(select_for_upsert) == 1, (
             "Expected SELECT with `uri = %s OR uri LIKE %s` for re-index"
         )
+        assert "created_at" in select_for_upsert[0]
+        payload, = [
+            call.args[1][3] for call in cursor.execute.call_args_list if "UPSERT_CONTEXT" in call.args[0]
+        ]
+        for record in payload["records"]:
+            assert record["metadata"]["node_created_at"] == "2025-03-01T00:00:00+00:00"

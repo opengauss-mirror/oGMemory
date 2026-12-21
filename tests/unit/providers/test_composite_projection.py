@@ -1,7 +1,13 @@
+from types import SimpleNamespace
+from unittest.mock import Mock
+
 import pytest
 
+from core.lexical import HybridLexicalIndex
 from core.models import IndexRecord
-from providers.composite_index import CompositeProjectionWriter
+from core.tenant_scope import current_tenant_scope
+from providers.composite_index import CompositeProjectionWriter, create_projection_writer
+from providers.lexical_index import factory, register_lexical_provider
 
 
 class _Vector:
@@ -121,6 +127,31 @@ def test_invalidation_failure_does_not_mask_vector_error_or_skip_compensation():
         writer.upsert([_record()])
 
     assert lexical.deletes == [["id-1"]]
+
+
+@pytest.mark.parametrize("vector_failure", [False, True], ids=["delete", "compensation"])
+def test_registered_legacy_delete_uses_tenant_scope(monkeypatch, vector_failure):
+    deletes = []
+
+    def delete(ids):
+        deletes.append((ids, current_tenant_scope().account_id))
+
+    lexical = Mock(spec=HybridLexicalIndex)
+    lexical.delete = delete
+    monkeypatch.setattr(factory, "_PROVIDERS", {})
+    register_lexical_provider("legacy", lambda config: lexical)
+    config = SimpleNamespace(retrieval_uses_lexical_projection=True, retrieval_lexical_provider="legacy")
+    writer = create_projection_writer(config, _Vector(fail=vector_failure))
+
+    if vector_failure:
+        with pytest.raises(RuntimeError, match="vector failed"):
+            writer.upsert([_record()])
+        lexical.upsert_many.assert_called_once()
+    else:
+        writer.delete(["id-1"], account_id="acct")
+
+    assert deletes == [(["id-1"], "acct")]
+    lexical.mark_all_scopes_dirty.assert_not_called()
 
 
 def test_delete_updates_both_projections():

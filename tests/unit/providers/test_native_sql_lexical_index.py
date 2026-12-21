@@ -8,13 +8,20 @@ from contextlib import closing, contextmanager, nullcontext
 import pytest
 
 from core.default_lexical_analyzer import DefaultLexicalAnalyzer
-from core.lexical import LexicalRecord, lexical_text_digest
+from core.lexical import (
+    DEFAULT_MAX_DOCUMENT_CHARS,
+    LexicalRecord,
+    lexical_text_digest,
+)
+from core.models import IndexRecord
+from providers.composite_index import CompositeProjectionWriter
 from providers.lexical_index.native_sql_index import (
     DatabaseNativeLexicalIndex,
     OpenGaussLexicalIndex,
     _validate_native_table_prefix,
 )
 from providers.lexical_index.sql_index import _schema_lock_key
+from providers.lexical_index.sqlite_index import SQLiteLexicalIndex
 
 
 class FakeCursor:
@@ -393,3 +400,129 @@ def test_bm25_search_preserves_query_error_when_rollback_also_fails():
     assert index._last_error == "RuntimeError"
     assert connection.rollbacks == 1
     assert connection.closes == 1
+
+
+@pytest.mark.parametrize(
+    "level, source_field, prefix_field",
+    [
+        (0, "abstract_digest", "l0_prefix_digest"),
+        (1, "overview_digest", "overview_prefix_digest"),
+        (2, "content_digest", "content_prefix_digest"),
+    ],
+)
+def test_native_and_sqlite_share_bounded_evidence(tmp_path, level, source_field, prefix_field):
+    prefix = "caf? trail"
+    source = prefix + " mountain"
+    score = {
+        "_bm25_raw_score": 2.5,
+        "_bm25_content_digest": "previous",
+        "_bm25_projected_digest": "projected",
+        "_bm25_scored_uri": "ctx://acct/previous",
+    }
+    metadata = {"node_created_at": "2026-01-01T00:00:00+00:00", **score}
+    record = LexicalRecord(
+        id="m1",
+        uri="ctx://acct/m1",
+        level=level,
+        text=source,
+        account_id="acct",
+        owner_space="user:u1",
+        metadata=metadata.copy(),
+    )
+    native, _ = _index(None)
+    native._max_document_chars = len(prefix)
+    native._document_truncations = 0
+    prepared = native._prepare_record(record)
+    assert prepared.content == prefix
+    expected = {
+        "node_created_at": metadata["node_created_at"],
+        "uri": record.uri,
+        "level": level,
+        source_field: lexical_text_digest(source),
+        prefix_field: lexical_text_digest(prefix),
+        "text_digest": lexical_text_digest(prefix),
+    }
+    assert json.loads(prepared.metadata_json) == expected
+    filters = {"account_id": record.account_id, "owner_space": record.owner_space}
+    with closing(SQLiteLexicalIndex(str(tmp_path / "bounded.db"), max_document_chars=len(prefix))) as index:
+        index.upsert_many([record])
+        hit, = index.search("trail", 1, filters)
+        assert hit.metadata == {**expected, **filters}
+        assert index.replace_scopes(
+            rebuild_id=index.begin_rebuild(),
+            account_id=record.account_id,
+            owner_spaces=[record.owner_space],
+            records=[record],
+        )
+        rebuilt, = index.search("trail", 1, filters)
+        assert rebuilt.metadata == hit.metadata
+    assert record.metadata == metadata
+
+
+def test_default_document_budget_covers_complete_field(tmp_path):
+    record = LexicalRecord(
+        id="m1",
+        uri="ctx://acct/m1",
+        level=2,
+        text="trail".ljust(DEFAULT_MAX_DOCUMENT_CHARS),
+        account_id="acct",
+        owner_space="user:u1",
+        metadata={},
+    )
+    with closing(SQLiteLexicalIndex(str(tmp_path / "default.db"))) as index:
+        index.upsert_many([record])
+        hit, = index.search("trail", 1, {"account_id": "acct"})
+        assert hit.metadata["text_digest"] == lexical_text_digest(record.text)
+        assert hit.metadata["content_digest"] == hit.metadata["text_digest"]
+
+
+def test_rebuild_record_index_supports_staged_account_lookup():
+    cursor = FakeCursor()
+    index, connection = _index(cursor)
+    index._max_document_chars = DEFAULT_MAX_DOCUMENT_CHARS
+    cursor.one = (index._schema_version, index._schema_identity)
+    index._create_schema(connection)
+    ddl, = [
+        sql for sql, _ in cursor.executed
+        if sql.startswith("CREATE INDEX IF NOT EXISTS idx_lex_rebuild_record ")
+    ]
+    with closing(sqlite3.connect(":memory:")) as db:
+        db.executescript("""
+            CREATE TABLE lex_docs(account_id, record_id);
+            CREATE TABLE lex_rebuild_docs(account_id, record_id, rebuild_id);
+            INSERT INTO lex_docs VALUES ('acct', 'live');
+            INSERT INTO lex_rebuild_docs VALUES ('other', 'staged', 'job');
+        """)
+        db.execute(ddl)
+        assert db.execute("PRAGMA index_info(idx_lex_rebuild_record)").fetchall() == [(0, 1, "record_id")]
+        index._record_accounts(cursor, ["live", "staged"])
+        query, args = cursor.executed[-1]
+        assert db.execute(query.replace("%s", "?"), args).fetchall() == [("acct",), ("other",)]
+
+
+@pytest.mark.parametrize("operation", ["delete", "retry", "inferred_account"])
+def test_delete_keeps_other_account_rebuild_current(tmp_path, operation):
+    owner = "user:u1"
+    filters = {"account_id": "acct", "owner_space": owner}
+    record = IndexRecord("m1", "ctx://acct/m1", 0, "trail", filters, {})
+    other = LexicalRecord("m2", "ctx://other/m2", 0, "forest", "other", owner, {})
+    with closing(SQLiteLexicalIndex(str(tmp_path / "accounts.db"))) as index:
+        writer = CompositeProjectionWriter(None, index)
+        index.upsert_many([other])
+        writer.upsert([record])
+        if operation == "retry":
+            writer.delete(["m1"], account_id="acct")
+        rebuild_id = index.begin_rebuild()
+        if operation == "inferred_account":
+            index.delete(["m1"])
+        else:
+            writer.delete(["m1", "m2"], account_id="acct")
+        hit, = index.search("forest", 1, {"account_id": "other"})
+        assert hit.id == other.id
+        assert index.health()["records"] == 1
+        assert index.replace_scopes(
+            rebuild_id=rebuild_id, account_id="other", owner_spaces=[owner], records=[other],
+        )
+        assert index.ready_scopes("other", [owner]) == {owner}
+        rebuilt, = index.search("forest", 1, {"account_id": "other"})
+        assert rebuilt.metadata == hit.metadata

@@ -171,6 +171,38 @@ def test_sqlite_fts_projections_share_live_records_and_checkpoints(tmp_path):
         assert writer.close()
 
 
+@pytest.mark.parametrize("source", ["published", "staged"])
+def test_duplicate_delete_preserves_other_account_rebuild(tmp_path, monkeypatch, source):
+    with closing(SQLiteLexicalIndex(str(tmp_path / "index.db"))) as index:
+        record = _record("m1", "original", account="other")
+        rebuild_id = index.begin_rebuild()
+        if source == "published":
+            index.upsert_many([record])
+            index.delete(["m1", "m1"])
+        else:
+            monkeypatch.setattr("providers.lexical_index.sqlite_index._REBUILD_BATCH_SIZE", 1)
+
+            def records():
+                yield record
+                index.delete(["m1", "m1"])
+
+            index.replace_scopes(rebuild_id=index.begin_rebuild(), account_id="other",
+                                 owner_spaces=["user:alice"], records=records())
+        assert index.replace_scopes(
+            rebuild_id=rebuild_id, account_id="academy", owner_spaces=["user:alice"],
+            records=[_record("m2", "alpine")],
+        )
+        assert _ids(index, "alpine") == ["m2"]
+        plan = " ".join(
+            row[3]
+            for row in index._db.execute(
+                "EXPLAIN QUERY PLAN SELECT account_id FROM staged_documents WHERE record_id=?",
+                ("m1",),
+            ).fetchall()
+        )
+        assert "staged_document_record" in plan
+
+
 def test_sqlite_rebuild_keeps_newer_publications_and_retries(tmp_path):
     path = str(tmp_path / "index.db")
     writer, reader = SQLiteLexicalIndex(path), SQLiteLexicalIndex(path)
