@@ -12,7 +12,15 @@ from retrieval.decision_capacity import CapacityExceededError, fits
 logger = logging.getLogger(__name__)
 
 
-def rerank_evidence(query, items, client):
+def rerank_evidence(query, items, client, *, scores_by_input_index: dict[int, float] | None = None):
+    """Return ranked items and stats, optionally filling a request-local score dictionary.
+
+    Keys are zero-based positions in the original items, including scored candidates
+    dropped by the cutoff. Unscored items have no entry. The dictionary is cleared
+    on entry and stays empty if scoring is skipped or fails.
+    """
+    if scores_by_input_index is not None:
+        scores_by_input_index.clear()
     check_deadline()
     config = getattr(client, "config", None)
     capacity = getattr(config, "supports_retrieval_capacity", lambda: False)() is True
@@ -75,6 +83,8 @@ def rerank_evidence(query, items, client):
             next(replacements, None) if i in scored_positions else item
             for i, item in enumerate(items)
         ]
+        if scores_by_input_index is not None:
+            scores_by_input_index.update(zip(positions, scores))
         return [item for item in ranked if item is not None], stats
     except (OperationDeadlineExceededError, UsagePersistenceError):
         raise
