@@ -1,4 +1,5 @@
 ALTER TABLE cp_accounts ADD COLUMN IF NOT EXISTS authz_rev BIGINT NOT NULL DEFAULT 1;
+ALTER TABLE cp_accounts ADD COLUMN IF NOT EXISTS space_mutations BIGINT NOT NULL DEFAULT 0;
 ALTER TABLE cp_agents ADD COLUMN IF NOT EXISTS status VARCHAR(16) NOT NULL DEFAULT 'active';
 CREATE UNIQUE INDEX IF NOT EXISTS uq_context_account_uri ON context_nodes(account_id,uri);
 
@@ -128,6 +129,7 @@ CREATE TABLE IF NOT EXISTS space_items (
     expires_at TIMESTAMPTZ NOT NULL,
     purge_after TIMESTAMPTZ,
     policy_snapshot JSONB NOT NULL,
+    repair_archived BOOLEAN NOT NULL DEFAULT FALSE,
     superseded_by VARCHAR(64),
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
@@ -331,6 +333,7 @@ CREATE INDEX IF NOT EXISTS idx_space_content_text ON context_nodes USING GIN (to
 
 ALTER TABLE space_item_sources ADD COLUMN IF NOT EXISTS source_epoch CHAR(32) NOT NULL DEFAULT '';
 ALTER TABLE space_items ADD COLUMN IF NOT EXISTS checked_rule_rev BIGINT;
+ALTER TABLE space_items ADD COLUMN IF NOT EXISTS repair_archived BOOLEAN NOT NULL DEFAULT FALSE;
 
 CREATE OR REPLACE FUNCTION ogmemory_space_source_revision() RETURNS trigger AS $$
 DECLARE
@@ -345,6 +348,11 @@ BEGIN
                OR (NEW.metadata->'agfs_content'->>'sha256') IS DISTINCT FROM
                   (OLD.metadata->'agfs_content'->>'sha256') THEN
                 NEW.version := GREATEST(NEW.version, OLD.version + 1);
+            END IF;
+            IF source_epoch IS NULL AND NEW.version = OLD.version THEN
+                NEW.metadata := jsonb_set(NEW.metadata - 'shared_source_epoch',
+                    '{version}', NEW.version::text::jsonb, true);
+                RETURN NEW;
             END IF;
         END IF;
         NEW.metadata := jsonb_set(
@@ -397,3 +405,42 @@ WHERE state='SUCCEEDED';
 CREATE INDEX IF NOT EXISTS idx_jobs_completed_rule
 ON space_jobs(account_id,space_id,rule_id,rule_rev,generation DESC)
 WHERE state='SUCCEEDED' AND operation IN ('GENERATE','RECOMPUTE');
+
+ALTER TABLE space_rule_runtime ADD COLUMN IF NOT EXISTS scanned_authz_rev BIGINT NOT NULL DEFAULT 0;
+ALTER TABLE space_rule_runtime ADD COLUMN IF NOT EXISTS needs_source_scan BOOLEAN NOT NULL DEFAULT TRUE;
+ALTER TABLE space_rule_runtime ADD COLUMN IF NOT EXISTS repair_pending BOOLEAN NOT NULL DEFAULT FALSE;
+CREATE TABLE IF NOT EXISTS space_rule_pending (
+    account_id VARCHAR(128) NOT NULL, space_id VARCHAR(64) NOT NULL, rule_id VARCHAR(64) NOT NULL,
+    uri VARCHAR(512) NOT NULL, first_seen TIMESTAMPTZ NOT NULL DEFAULT NOW(), seq BIGINT NOT NULL DEFAULT 0,
+    source_epoch VARCHAR(64) NOT NULL DEFAULT '',
+    PRIMARY KEY(account_id,space_id,rule_id,uri),
+    FOREIGN KEY(account_id,space_id,rule_id) REFERENCES space_rules(account_id,space_id,rule_id) ON DELETE CASCADE
+);
+ALTER TABLE space_rule_pending ADD COLUMN IF NOT EXISTS source_epoch VARCHAR(64) NOT NULL DEFAULT '';
+CREATE INDEX IF NOT EXISTS idx_space_pending_age ON space_rule_pending(account_id,space_id,rule_id,first_seen,uri);
+ALTER TABLE space_rule_pending ENABLE ROW LEVEL SECURITY;
+ALTER TABLE space_rule_pending FORCE ROW LEVEL SECURITY;
+DO $$ BEGIN
+ CREATE POLICY tenant_isolation ON space_rule_pending
+ USING (account_id = current_setting('app.account_id', true))
+ WITH CHECK (account_id = current_setting('app.account_id', true));
+EXCEPTION WHEN duplicate_object THEN NULL;
+END $$;
+CREATE TABLE IF NOT EXISTS space_rule_consumed (
+    account_id VARCHAR(128) NOT NULL, space_id VARCHAR(64) NOT NULL, rule_id VARCHAR(64) NOT NULL,
+    uri VARCHAR(512) NOT NULL, rule_rev BIGINT NOT NULL, binding_id VARCHAR(64) NOT NULL,
+    grant_rev BIGINT NOT NULL, source_content_rev INTEGER NOT NULL, source_epoch VARCHAR(64) NOT NULL DEFAULT '',
+    seq BIGINT NOT NULL DEFAULT 0,
+    PRIMARY KEY(account_id,space_id,rule_id,uri),
+    FOREIGN KEY(account_id,space_id,rule_id) REFERENCES space_rules(account_id,space_id,rule_id) ON DELETE CASCADE
+);
+ALTER TABLE space_rule_consumed ALTER COLUMN rule_rev TYPE BIGINT;
+ALTER TABLE space_rule_consumed ALTER COLUMN grant_rev TYPE BIGINT;
+ALTER TABLE space_rule_consumed ENABLE ROW LEVEL SECURITY;
+ALTER TABLE space_rule_consumed FORCE ROW LEVEL SECURITY;
+DO $$ BEGIN
+ CREATE POLICY tenant_isolation ON space_rule_consumed
+ USING (account_id = current_setting('app.account_id', true))
+ WITH CHECK (account_id = current_setting('app.account_id', true));
+EXCEPTION WHEN duplicate_object THEN NULL;
+END $$;

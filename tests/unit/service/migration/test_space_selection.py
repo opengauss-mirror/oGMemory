@@ -27,7 +27,7 @@ def test_whole_space_selection(case, reason, monkeypatch):
     if case == 'schema':
         target['schema_sha256'] = 'different'
     catalog = Mock()
-    catalog.description.return_value = target
+    catalog.import_fingerprints.return_value = {target['schema_sha256']}
     catalog.records.return_value = iter([{}] if case == 'catalog' else [])
     monkeypatch.setattr('service.migration.space_selection.SpaceCatalog', lambda adapter: catalog)
     spaces = Mock()
@@ -42,7 +42,8 @@ def test_whole_space_selection(case, reason, monkeypatch):
         vector = None
     result = select_spaces({'source_backend': 'sql', 'shared_spaces': source}, spaces,
         SimpleNamespace(shared_spaces_enabled=case != 'disabled'),
-        SimpleNamespace(backend='agfs' if case == 'backend' else 'sql', conn=None), existing, vector)
+        SimpleNamespace(backend='agfs' if case == 'backend' else 'sql', conn=None,
+                        dialect=SimpleNamespace(name=target['database_type'])), existing, vector)
     assert result == {'spaces': 2, 'nodes': 3, 'action': 'skipped' if reason else 'import', 'reason': reason}
 
 

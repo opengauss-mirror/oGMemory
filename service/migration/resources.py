@@ -17,7 +17,7 @@ SQL_BUSINESS_TABLES = frozenset({
     'skill_work_accounts', 'tool_result_artifacts',
     *FEEDBACK_TABLES,
     'spaces', 'space_members', 'space_source_bindings', 'space_rules',
-    'space_rule_revisions', 'space_rule_runtime', 'space_items',
+    'space_rule_revisions', 'space_rule_runtime', 'space_rule_pending', 'space_rule_consumed', 'space_items',
     'space_item_sources', 'space_read_acl', 'space_jobs', 'space_requests',
     'billing_storage_accounts', 'code_workspace_sync_accounts', 'outbox_known_accounts',
 })
