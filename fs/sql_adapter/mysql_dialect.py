@@ -57,6 +57,19 @@ class MySQLDialect(SQLDialect):
         for row in list(cursor.fetchall() or ()):
             if row and (tbl := str(row[0])) in _OWNER_SPACE_TABLES:
                 cursor.execute(f"ALTER TABLE {tbl} MODIFY COLUMN owner_space VARCHAR(191) CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_bin NOT NULL")
+    def _ensure_audit_index(self, cursor: Any) -> None:
+        name = "idx_cp_audit_account_action_result_ts"
+        if self._fetch_one(cursor, """SELECT 1 FROM information_schema.statistics
+                WHERE table_schema=DATABASE() AND table_name='cp_audit_logs'
+                AND index_name=%s LIMIT 1""", (name,)):
+            return
+        try:
+            cursor.execute(f"CREATE INDEX {name} ON cp_audit_logs (account_id, action, result, timestamp)")
+        except Exception as exc:
+            # Full and control-plane initializers use distinct named locks.
+            if _mysql_errno(exc) != 1061:
+                raise
+
     def _run_locked_ddl(self, cursor: Any, lock_name: str, ddl: str, *, migrate_owner_space: bool = False) -> None:
         self._require_idle_for_ddl(conn := getattr(cursor, "connection", None))
         if not (row := self._fetch_one(cursor, "SELECT GET_LOCK(%s, 30)", (lock_name,))) or row[0] != 1:
@@ -65,6 +78,7 @@ class MySQLDialect(SQLDialect):
             apply_mysql_schema(cursor, ddl)
             if migrate_owner_space:
                 self._widen_owner_space_columns(cursor)
+            self._ensure_audit_index(cursor)
             cursor.execute(_SEED_XACT_LOCKS_SQL)
             if conn is not None and not self.driver.get_autocommit(conn) and callable(getattr(conn, "commit", None)):
                 conn.commit()

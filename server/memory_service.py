@@ -2826,7 +2826,8 @@ class MemoryService:
                 if admission is not None:
                     # Control reads remain available; only durable mutations
                     # participate in business write admission.
-                    for name in ('write_json', 'write_code_workspace_sync_state',
+                    for name in ('write_json', 'append_audit_log', 'create_account_with_admin',
+                                 'set_account_status', 'write_code_workspace_sync_state',
                                  'mutate_code_workspace_sync_state', 'ensure_memorybot_agent'):
                         setattr(store, name, admission.wrap(getattr(store, name), write=True, backend=True, content=False))
                 self._control_store = store

@@ -197,7 +197,13 @@ def _target_lock(target):
 
 def ensure_control_plane_schema(conn, dialect: str | SQLDialect) -> None:
     adapter = resolve_sql_dialect(dialect)
-    adapter.apply_control_plane_schema(conn, _SCHEMA_SQL)
+    try:
+        adapter.apply_control_plane_schema(conn, _SCHEMA_SQL)
+    except Exception as exc:
+        if not adapter.capabilities.supports_transactional_ddl or not adapter.driver.is_duplicate_ddl_error(exc):
+            raise
+        conn.rollback()
+        adapter.apply_control_plane_schema(conn, _SCHEMA_SQL)
 
 
 def ensure_schema(conn, dialect: str | SQLDialect = "postgresql") -> None:

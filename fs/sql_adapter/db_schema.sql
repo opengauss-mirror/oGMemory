@@ -536,6 +536,7 @@ CREATE TABLE IF NOT EXISTS cp_audit_logs (
     details     JSONB        NOT NULL DEFAULT '{}'
 );
 CREATE INDEX IF NOT EXISTS idx_cp_audit_account ON cp_audit_logs (account_id);
+CREATE INDEX IF NOT EXISTS idx_cp_audit_account_action_result_ts ON cp_audit_logs (account_id, action, result, timestamp);
 -- END CONTROL PLANE
 
 -- Protected workspace-sync registry. Canonical local paths stay in the JSON

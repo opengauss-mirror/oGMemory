@@ -1,5 +1,9 @@
 """Shared fixtures for integration tests."""
 
+import os
+import threading
+import uuid
+
 import pytest
 
 from core.errors import NodeNotFoundError
@@ -58,9 +62,10 @@ def memory_fs():
 
 @pytest.fixture
 def native(tmp_path):
-    import os
-    import yaml
     from uuid import uuid4
+
+    import yaml
+
     from fs.agfs_adapter.client import NativeAGFSClient
 
     library = os.environ.get("AGFS_NATIVE_LIBRARY")
@@ -86,3 +91,41 @@ def native(tmp_path):
         yield client, mount, config
     finally:
         client.close()
+
+
+@pytest.fixture
+def registry_connection():
+    psycopg2 = pytest.importorskip("psycopg2")
+    dsn = os.environ.get("TEST_OPENGAUSS_CONNECTION_STRING") or os.environ.get("TEST_SQL_CONNECTION_STRING")
+    if not dsn:
+        pytest.skip("Set TEST_OPENGAUSS_CONNECTION_STRING or TEST_SQL_CONNECTION_STRING")
+    conn = psycopg2.connect(dsn)
+    schema = 'mr375_' + uuid.uuid4().hex[:12]
+    conn.autocommit = True
+    cur = conn.cursor()
+    cur.execute('CREATE SCHEMA ' + schema)
+    cur.execute('SET search_path TO ' + schema)
+    try:
+        yield conn
+    finally:
+        conn.rollback()
+        conn.autocommit = True
+        cur.execute('DROP SCHEMA ' + schema + ' CASCADE')
+        conn.close()
+
+
+@pytest.fixture
+def control_store(registry_connection):
+    from fs.sql_adapter.dialect import resolve_sql_dialect
+    from server.sql_control_plane_store import SQLControlPlaneStore
+
+    conn = registry_connection
+    dialect = resolve_sql_dialect('opengauss' if os.environ.get('TEST_OPENGAUSS_CONNECTION_STRING') else 'postgresql')
+    conn.autocommit = False
+    store = SQLControlPlaneStore.__new__(SQLControlPlaneStore)
+    store._get_connection = lambda: conn
+    store._return_connection = lambda connection: None
+    store._snapshots = threading.local()
+    store._dialect = dialect
+    store._ensure_table(control_plane_only=True)
+    return store

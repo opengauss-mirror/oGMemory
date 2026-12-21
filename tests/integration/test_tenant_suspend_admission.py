@@ -13,7 +13,6 @@ from server.memory_service import MemoryService
 from service.migration.maintenance import MaintenanceStore
 from service.migration.service_admission import ServiceAdmission
 
-
 pytestmark = pytest.mark.skipif(
     not os.environ.get("TEST_TENANT_ADMIN_DSN"),
     reason="isolated openGauss DSNs are required",
@@ -42,10 +41,10 @@ def test_suspend_admission_survives_import_start_before_status_write(tmp_path, m
     original = store.set_account_status
     observations = []
 
-    def start_import(account_id, status):
+    def start_import(account_id, status, audit=None):
         gate.enter("import", mode="import")
         observations.append(gate.drain_diagnostics("import")["pending_writes"])
-        return original(account_id, status)
+        return original(account_id, status, audit=audit)
 
     monkeypatch.setattr(store, "set_account_status", start_import)
     try:
@@ -56,6 +55,7 @@ def test_suspend_admission_survives_import_start_before_status_write(tmp_path, m
         response.close()
         assert keys.get_account(account)["status"] == "suspended"
         assert [event["action"] for event in service.get_audit_service().list_logs(account)] == [
+            "account_created",
             "account_suspended",
         ]
         assert observations == [1]
