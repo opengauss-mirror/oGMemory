@@ -10,6 +10,8 @@ from core.errors import OperationDeadlineExceededError
 from providers.token_tracker import UsagePersistenceError
 from retrieval.identity import canonical_uri, memory_identity, memory_unit_key
 
+FATAL_READ_ERRORS = (OperationDeadlineExceededError, UsagePersistenceError)
+
 
 @dataclass(frozen=True)
 class EvidenceLimits:
@@ -68,6 +70,8 @@ def hydrate_evidence(items, read_memory, ctx, limits=LIMITS, *, read_many=None):
     if read_many is not None and requests:
         try:
             blocks = read_many(requests, ctx)
+        except FATAL_READ_ERRORS:
+            raise
         except Exception:
             pass
     for item, entry in candidates:
@@ -83,6 +87,8 @@ def hydrate_evidence(items, read_memory, ctx, limits=LIMITS, *, read_many=None):
                 block = blocks[(uri, unit_key)]
                 if isinstance(block, Exception):
                     raise block
+        except FATAL_READ_ERRORS:
+            raise
         except Exception as exc:
             entry["reason"] = "read_failed"
             entry["error_kind"] = type(exc).__name__

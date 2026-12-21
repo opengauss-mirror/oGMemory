@@ -35,6 +35,7 @@ from service.fast_resume import FastCommitInterrupted, FastCommitReceipt, FastPa
 from extraction.prefetch import ProfileBudgetError
 from extraction import Extractor
 from extraction.node_processing import NodeProcessor, NodeProcessingPartialError, serialized_topics, topic_directory_scope
+from retrieval.evidence_selector import FATAL_READ_ERRORS
 from retrieval.trace import collect_search_spans, search_phase, search_phase_metrics
 
 logger = get_logger(__name__)
@@ -1578,9 +1579,9 @@ class ReadAPI:
         Since search_memory already returns abstract in results,
         read_memory only reads the actual md file content.
         """
-        return self._read_service.read(uri, ctx=ctx, **({"unit_key": unit_key} if unit_key is not None else {}))
+        return self._read_service.read(uri, ctx=ctx, unit_key=unit_key, propagate=FATAL_READ_ERRORS)
 
     def read_memories(
         self, requests: list[tuple[str, str | None]], ctx: RequestContext,
     ) -> dict[tuple[str, str | None], RetrievedBlock | Exception]:
-        return self._read_service.read_many(requests, ctx)
+        return self._read_service.read_many(requests, ctx, propagate=FATAL_READ_ERRORS)
