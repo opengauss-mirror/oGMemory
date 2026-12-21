@@ -1,15 +1,17 @@
 """Optional Jev ranking of already admitted, ACL-checked memory evidence."""
 
 import logging
-import math
 import time
 
 from core.errors import OperationDeadlineExceededError
 from core.operation_deadline import check_deadline
+from providers.decision.client import is_probability
 from providers.token_tracker import UsagePersistenceError
 from retrieval.decision_capacity import CapacityExceededError, fits
+from retrieval.decision_inputs import decision_metadata
 
 logger = logging.getLogger(__name__)
+RELEVANCE_THRESHOLD = 0.35
 
 
 def rerank_evidence(query, items, client, *, scores_by_input_index: dict[int, float] | None = None):
@@ -70,13 +72,11 @@ def rerank_evidence(query, items, client, *, scores_by_input_index: dict[int, fl
             if set(batch.answers) != set(questions):
                 raise ValueError("Incomplete relevance answers")
             scores = [batch.answers[f"candidate_{i}"] for i in range(len(positions))]
-        if any(
-            type(p) not in (int, float) or not math.isfinite(p) or not 0 <= p <= 1 for p in scores
-        ):
+        if not all(map(is_probability, scores)):
             raise ValueError("Invalid relevance probability")
         order = sorted(range(len(positions)), key=lambda i: -scores[i])
         if capacity:
-            order = order[: max(3, sum(score >= 0.35 for score in scores))]
+            order = order[: max(3, sum(score >= RELEVANCE_THRESHOLD for score in scores))]
         replacements = iter(items[positions[index]] for index in order)
         scored_positions = set(positions)
         ranked = [
@@ -143,19 +143,7 @@ def _capacity_scores(query, items, positions, client, stats):
                 "false": "Unrelated to the query.",
             },
         }
-        for field in ("when", "who"):
-            value = (item.get("metadata") or {}).get(field)
-            value = [value] if isinstance(value, str) else value
-            if not isinstance(value, (list, tuple, set)):
-                continue
-            cleaned_parts = []
-            parts = (part for part in value if isinstance(part, str))
-            for part in sorted(parts) if isinstance(value, set) else parts:
-                part.encode("utf-8")
-                if cleaned := " ".join(part.split()):
-                    cleaned_parts.append(cleaned)
-            if cleaned := ", ".join(cleaned_parts)[:256]:
-                question["instructions"][field] = cleaned
+        question["instructions"].update(decision_metadata(item.get("metadata") or {}))
         _fit_question(client.config, state, key, question)
         prepared[key] = question
     batches, batch = [], {}
