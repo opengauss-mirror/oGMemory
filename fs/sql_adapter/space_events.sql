@@ -3,39 +3,41 @@ DECLARE
     node_uri text;
     tenant text;
     revision integer;
+    event_epoch text;
     change_id text;
+    change_type text := TG_OP;
 BEGIN
-    IF TG_OP = 'DELETE' THEN
-        node_uri := OLD.uri;
-        tenant := OLD.account_id;
-        revision := OLD.version;
-    ELSE
-        node_uri := NEW.uri;
-        tenant := NEW.account_id;
-        revision := NEW.version;
-        IF TG_OP = 'UPDATE' AND
-           (NEW.uri, NEW.status, NEW.content, NEW.abstract, NEW.overview, NEW.version) IS NOT DISTINCT FROM
-           (OLD.uri, OLD.status, OLD.content, OLD.abstract, OLD.overview, OLD.version) THEN
-            RETURN NEW;
+    IF TG_OP = 'UPDATE' AND
+       (NEW.uri, NEW.status, NEW.content, NEW.abstract, NEW.overview, NEW.version) IS NOT DISTINCT FROM
+       (OLD.uri, OLD.status, OLD.content, OLD.abstract, OLD.overview, OLD.version)
+       AND COALESCE(NEW.metadata->>'shared_source_epoch', '') =
+           COALESCE(OLD.metadata->>'shared_source_epoch', '') THEN
+        RETURN NEW;
+    END IF;
+    LOOP
+        IF change_type IN ('DELETE', 'MOVE') THEN
+            node_uri := OLD.uri;
+            tenant := OLD.account_id;
+            revision := OLD.version;
+            event_epoch := COALESCE(OLD.metadata->>'shared_source_epoch', '');
+        ELSE
+            node_uri := NEW.uri;
+            tenant := NEW.account_id;
+            revision := NEW.version;
+            event_epoch := COALESCE(NEW.metadata->>'shared_source_epoch', '');
         END IF;
-    END IF;
-    IF node_uri ~ '^ctx://[^/]+/(users|agents)/[^/]+/memories/' THEN
-        change_id := md5(random()::text || clock_timestamp()::text || node_uri);
-        INSERT INTO outbox_events(event_id,event_type,uri,account_id,payload,status)
-        VALUES(change_id,'SOURCE_CHANGED',node_uri,tenant,
-               json_build_object('change_id',change_id,'source_uri',node_uri,
-                                  'content_rev',revision,'change_type',TG_OP)::jsonb,
-               'SOURCE_PENDING');
-    END IF;
-    IF TG_OP = 'UPDATE' AND OLD.uri <> NEW.uri
-       AND OLD.uri ~ '^ctx://[^/]+/(users|agents)/[^/]+/memories/' THEN
-        change_id := md5(random()::text || clock_timestamp()::text || OLD.uri);
-        INSERT INTO outbox_events(event_id,event_type,uri,account_id,payload,status)
-        VALUES(change_id,'SOURCE_CHANGED',OLD.uri,OLD.account_id,
-               json_build_object('change_id',change_id,'source_uri',OLD.uri,
-                                  'content_rev',OLD.version,'change_type','MOVE')::jsonb,
-               'SOURCE_PENDING');
-    END IF;
+        IF node_uri ~ '^ctx://[^/]+/(users|agents)/[^/]+/memories/' THEN
+            change_id := md5(random()::text || clock_timestamp()::text || node_uri);
+            INSERT INTO outbox_events(event_id,event_type,uri,account_id,payload,status)
+            VALUES(change_id,'SOURCE_CHANGED',node_uri,tenant,
+                   json_build_object('change_id',change_id,'source_uri',node_uri,
+                                     'content_rev',revision,'change_type',change_type,
+                                     'source_epoch',event_epoch)::jsonb,
+                   'SOURCE_PENDING');
+        END IF;
+        EXIT WHEN change_type <> 'UPDATE' OR OLD.uri IS NOT DISTINCT FROM NEW.uri;
+        change_type := 'MOVE';
+    END LOOP;
     IF TG_OP = 'DELETE' THEN
         RETURN OLD;
     END IF;

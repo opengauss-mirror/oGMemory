@@ -46,6 +46,15 @@ def lock_key(account_id, space_id=None):
     return int.from_bytes(hashlib.sha256(text.encode()).digest()[:8], 'big', signed=True)
 
 
+def _rule_scope_clause(account_id, space_id, rule_id=None) -> tuple[str, list]:
+    where = 'account_id=%s AND space_id=%s'
+    params = [account_id, space_id]
+    if rule_id is not None:
+        where += ' AND rule_id=%s'
+        params.append(rule_id)
+    return where, params
+
+
 class SpaceRepository(SpaceJobRepository):
     def __init__(self, pool, initialize=True, content_store=None):
         if pool.sql_dialect.name == "mysql":
@@ -188,7 +197,9 @@ class SpaceRepository(SpaceJobRepository):
                 if exc.diag.constraint_name == 'uq_spaces_account_name':
                     raise SpaceError(409, 'SPACE_NAME_EXISTS', 'A shared space with this name already exists') from None
                 raise
-            cur.execute('UPDATE cp_accounts SET authz_rev=authz_rev+1 WHERE account_id=%s', (ctx.account_id,))
+            # Space edits invalidate cursors. Source scans and job leases track identity changes separately.
+            cur.execute("""UPDATE cp_accounts SET authz_rev=authz_rev+1,space_mutations=space_mutations+1
+                WHERE account_id=%s""", (ctx.account_id,))
             details = {'space_id': space_id, 'request_id': request_id}
             if operation.startswith(('space.rule:', 'space.rule.delete:')):
                 details['rule_id'] = operation.rsplit(':', 1)[-1]
@@ -203,16 +214,25 @@ class SpaceRepository(SpaceJobRepository):
             return result
 
     @staticmethod
-    def _dirty(cur, account_id, space_id):
-        cur.execute('UPDATE space_rule_runtime SET dirty_generation=dirty_generation+1,next_run_at=NOW(),updated_at=NOW() WHERE account_id=%s AND space_id=%s', (account_id, space_id))
+    def _dirty(cur, account_id, space_id, rule_id: str | None = None):
+        where, params = _rule_scope_clause(account_id, space_id, rule_id)
+        cur.execute('UPDATE space_rule_runtime SET needs_source_scan=TRUE,dirty_generation=dirty_generation+1,'
+                    f'next_run_at=NOW(),updated_at=NOW() WHERE {where}', params)
+
+    @staticmethod
+    def _clear_rule_schedule_state(cur, account_id, space_id, rule_id=None):
+        where, params = _rule_scope_clause(account_id, space_id, rule_id)
+        for table in ('space_rule_pending', 'space_rule_consumed'):
+            cur.execute(f'DELETE FROM {table} WHERE {where}', params)
 
     @staticmethod
     def _cancel_jobs(cur, account_id, space_id, rule_id=None):
-        cur.execute("""UPDATE space_jobs SET state='SUPERSEDED',claim_token=NULL,lease_until=NULL,
-            result=jsonb_set(result, '{reason}', %s::jsonb, true),snapshot=snapshot - 'sources',updated_at=NOW()
-            WHERE account_id=%s AND space_id=%s AND (%s IS NULL OR rule_id=%s)
+        where, params = _rule_scope_clause(account_id, space_id, rule_id)
+        cur.execute(f"""UPDATE space_jobs SET state='SUPERSEDED',claim_token=NULL,lease_until=NULL,
+            result=jsonb_set(result, '{{reason}}', %s::jsonb, true),snapshot=snapshot - 'sources',updated_at=NOW()
+            WHERE {where}
             AND state IN ('QUEUED','RUNNING')""",
-            (Json('deleted'), account_id, space_id, rule_id, rule_id))
+            [Json('deleted'), *params])
 
     @staticmethod
     def _bump(cur, account_id, space_id):
@@ -362,6 +382,7 @@ class SpaceRepository(SpaceJobRepository):
             revision = cur.fetchone()['authz_rev']
             self._cancel_jobs(cur, ctx.account_id, space_id)
             self._dirty(cur, ctx.account_id, space_id)
+            self._clear_rule_schedule_state(cur, ctx.account_id, space_id)
             return {'deleted': True, 'space_id': space_id, 'authz_rev': revision}
         return self._mutate(ctx, space_id, f'space.delete:{space_id}', {}, expected_rev,
                             request_id, action, manage=True, deleting_space=True)
@@ -520,7 +541,7 @@ class SpaceRepository(SpaceJobRepository):
             spec_hash = digest(spec)
             cur.execute('INSERT INTO space_rule_revisions(account_id,space_id,rule_id,rule_rev,name,state,spec,spec_hash) VALUES(%s,%s,%s,%s,%s,%s,%s,%s)', (ctx.account_id, space_id, rule_id, revision, name, state, Json(spec), spec_hash))
             if old:
-                cur.execute('UPDATE space_rule_runtime SET dirty_generation=dirty_generation+1,next_run_at=NOW(),updated_at=NOW() WHERE account_id=%s AND space_id=%s AND rule_id=%s', (ctx.account_id, space_id, rule_id))
+                self._dirty(cur, ctx.account_id, space_id, rule_id)
             else:
                 cur.execute('INSERT INTO space_rule_runtime(account_id,space_id,rule_id,dirty_generation) VALUES(%s,%s,%s,1)', (ctx.account_id, space_id, rule_id))
             return {'rule_id': rule_id, 'rule_rev': revision, 'spec_hash': spec_hash, 'state': state}
@@ -542,6 +563,7 @@ class SpaceRepository(SpaceJobRepository):
             cur.execute("""UPDATE space_rules SET rule_rev=%s,state='ARCHIVED',deleted_at=NOW(),updated_at=NOW()
                 WHERE account_id=%s AND space_id=%s AND rule_id=%s""", (revision, ctx.account_id, space_id, rule_id))
             self._cancel_jobs(cur, ctx.account_id, space_id, rule_id)
+            self._clear_rule_schedule_state(cur, ctx.account_id, space_id, rule_id)
             return {'deleted': True, 'rule_id': rule_id, 'rule_rev': revision}
         return self._mutate(ctx, space_id, f'space.rule.delete:{space_id}:{rule_id}', {},
                             expected_rev, request_id, action, manage=True)
