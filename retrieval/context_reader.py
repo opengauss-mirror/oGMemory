@@ -19,9 +19,13 @@ logger = logging.getLogger(__name__)
 _READ_ERRORS = (AccessDeniedError, PermissionError, NodeNotFoundError, NodeBrokenError, FileNotFoundError)
 
 
+def is_agent_memory_v1(metadata: dict) -> bool:
+    return metadata.get("agent_memory_version") == 1
+
+
 def canonical_agent_node(node):
     """Read current and legacy Agent bodies through the canonical fields."""
-    if node.metadata.get("agent_memory_version") != 1:
+    if not is_agent_memory_v1(node.metadata):
         return node
     from extraction.agent_memory import memory_units, node_memory_fields, render_agent_memory
 
@@ -32,11 +36,15 @@ def canonical_agent_node(node):
                    metadata={**node.metadata, "structured_fields": fields, "grounding": grounding})
 
 
+def agent_unit_revision(metadata: dict, unit_key: str) -> int:
+    return metadata.get("agent_memory", {}).get("units", {}).get(unit_key, {}).get("revision", 1)
+
+
 def project_memory_unit(node, unit_key: str):
     """Project a node already read with ACL into its current reusable unit."""
     from extraction.agent_memory import memory_units, node_memory_fields, render_agent_memory
 
-    if node.metadata.get("agent_memory_version") != 1:
+    if not is_agent_memory_v1(node.metadata):
         review = node.metadata.get("dreaming_review", {})
         fact = review.get("facts", {}).get(unit_key)
         if not fact or review.get("version") != node.metadata.get("version"):
@@ -52,14 +60,13 @@ def project_memory_unit(node, unit_key: str):
     if unit is None:
         raise ValueError("Memory unit was not found")
     selected = {**fields, "units": [unit]} if node.category == "tool" else unit
-    state = node.metadata.get("agent_memory", {}).get("units", {}).get(unit_key, {})
     return replace(
         node, abstract=unit["title"], overview="",
         content=render_agent_memory(node.category, selected, grounding=unit.get("grounding")),
         metadata={**node.metadata, "structured_fields": selected,
                   "unit_key": unit_key, "agent_memory_unit_key": unit_key,
                   "grounding": unit.get("grounding", []),
-                  "unit_revision": state.get("revision", 1)},
+                  "unit_revision": agent_unit_revision(node.metadata, unit_key)},
     )
 
 
