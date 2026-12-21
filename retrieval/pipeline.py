@@ -52,6 +52,7 @@ from retrieval.identity import memory_identity, memory_unit_key
 from retrieval.query_planner import QueryPlanner, sanitize_query
 from retrieval.result_ranker import ResultRanker, _vec_to_leaf
 from retrieval.scene_stage import SceneRetrievalStage
+from retrieval.owner_scope import is_inaccessible_owner_space
 from retrieval.seed_retriever import RetrievalConfigError, SeedRetriever
 from retrieval.trace import RetrievalTrace, TraceTimer, search_phase
 from scene.retrieval import SceneRanker, SceneSearchSource, select_scene_evidence
@@ -531,19 +532,32 @@ class RetrievalPipeline:
         from fs.sql_adapter.session_mutation import active_session_guard
 
         embed_query = getattr(self.seed_retriever, "embed_query", None)
+        prepare = getattr(type(self.seed_retriever), "_prepare_seed_filters", None)
+        prepared = []
+        for tq in queries:
+            prepared_filters = prepare(self.seed_retriever, tq, ctx) if callable(prepare) else None
+            owner_space = (
+                prepared_filters.filters.get("owner_space")
+                if prepared_filters is not None
+                else None
+            )
+            prepared.append((tq, prepared_filters, not is_inaccessible_owner_space(owner_space)))
+
         if len(queries) < 2 or not callable(embed_query) or active_session_guard() is not None:
             results = []
-            for tq in queries:
+            for tq, prepared_filters, accessible in prepared:
                 result = self._run_seed(
                     tq, ctx, trace, mode=mode, query_vector=query_vectors.get(tq.text),
+                    prepared_filters=prepared_filters,
                 )
-                query_vectors[tq.text] = result.query_vector
+                if accessible and (result.query_vector or tq.text not in query_vectors):
+                    query_vectors[tq.text] = result.query_vector
                 results.append(result)
             return results
 
         with TraceTimer("query_embedding") as st:
-            for tq in queries:
-                if tq.text not in query_vectors:
+            for tq, _, accessible in prepared:
+                if accessible and tq.text not in query_vectors:
                     query_vectors[tq.text] = embed_query(tq.text)
                     st.input_count += 1
             st.output_count = st.input_count
@@ -552,10 +566,11 @@ class RetrievalPipeline:
         run_seed = self._bind_joined_read(self._run_seed) if self._bind_joined_read else self._run_seed
         futures = []
         try:
-            for tq, branch_trace in zip(queries, branch_traces):
+            for (tq, prepared_filters, accessible), branch_trace in zip(prepared, branch_traces):
                 submit_joined_read(
                     _SEED_POOL, futures, run_seed, tq, ctx, branch_trace,
-                    mode=mode, query_vector=query_vectors[tq.text],
+                    mode=mode, query_vector=query_vectors[tq.text] if accessible else [],
+                    prepared_filters=prepared_filters,
                 )
             results = [future.result() for future in futures]
         finally:
@@ -566,12 +581,16 @@ class RetrievalPipeline:
                 trace.add_stage(stage)
         return results
 
-    def _run_seed(self, tq, ctx, trace, *, mode, query_vector=None) -> SeedResult:
+    def _run_seed(self, tq, ctx, trace, *, mode, query_vector=None, prepared_filters=None) -> SeedResult:
         with TraceTimer("seed_retrieval") as st:
             st.input_count = 1
             try:
                 options = {"query_vector": query_vector} if query_vector is not None else {}
-                result = self.seed_retriever.search(tq, ctx, mode=mode, **options)
+                search_prepared = getattr(type(self.seed_retriever), "_search_prepared", None)
+                if prepared_filters is not None and callable(search_prepared):
+                    result = search_prepared(self.seed_retriever, prepared_filters, tq, ctx, mode=mode, **options)
+                else:
+                    result = self.seed_retriever.search(tq, ctx, mode=mode, **options)
             except RetrievalConfigError:
                 # Config errors must surface: degrading them to an empty
                 # seed would report a misconfigured deployment as "no
