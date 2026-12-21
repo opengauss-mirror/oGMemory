@@ -49,14 +49,19 @@ from fs.sql_adapter.relation_endpoints import lock_relation_endpoints
 from fs.sql_adapter.tenant_fence import account_fence_scope, try_session_account_fence
 
 
-def _stored_node_metadata(raw, created_at, updated_at, version):
+def committed_node_metadata(raw, created_at, version):
     meta = json.loads(raw) if isinstance(raw, str) else dict(raw or {})
     # A write precondition in legacy JSON does not describe the committed revision.
     meta.pop("expected_version", None)
     meta.pop("_expected_version", None)
     meta["version"] = version
-    meta.setdefault("created_at", str(created_at) if created_at else "")
     meta["_storage_created_at"] = str(created_at) if created_at else ""
+    return meta
+
+
+def _stored_node_metadata(raw, created_at, updated_at, version):
+    meta = committed_node_metadata(raw, created_at, version)
+    meta.setdefault("created_at", meta["_storage_created_at"])
     meta.setdefault("updated_at", str(updated_at) if updated_at else "")
     return meta
 

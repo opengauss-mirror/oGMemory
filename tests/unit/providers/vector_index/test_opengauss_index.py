@@ -8,6 +8,7 @@ from unittest.mock import patch
 
 import pytest
 
+from core.lexical import lexical_text_digest
 from core.models import IndexRecord, SeedHit, TypedQuery
 from core.transcript_lexical import SEARCH_FIELD
 
@@ -415,6 +416,7 @@ class TestSearch:
         assert results[0].uri == "ctx://test/users/u1/memories/profile"
         assert results[0].score == 0.85
         assert results[0].metadata["category"] == "profile"
+        assert results[0].metadata["abstract_digest"] == lexical_text_digest("Test abstract")
 
     @patch('providers.vector_index.opengauss_index.psycopg2')
     def test_search_generates_mock_vector_when_no_embedder(self, mock_psycopg2):

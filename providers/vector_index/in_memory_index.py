@@ -17,6 +17,7 @@ from typing import Any
 from core.clip_lookup import clip_ordinal, validate_clip_lookup
 from core.interfaces import VECTOR_MIGRATION_READ_METHODS, VECTOR_MIGRATION_RUNTIME_WRITES, VectorIndex
 from core.memory_names import memory_directory
+from core.lexical import vector_hit_metadata
 from core.models import IndexRecord, SeedHit
 from core.temporal import contains_time, seconds, within_scope
 from core.transcript_lexical import indexed_metadata, transcript_score, validate_transcript_request
@@ -61,7 +62,8 @@ class InMemoryVectorIndex(VectorIndex):
         with self._write_lock:
             check_projection_owner()
             for record in records:
-                record = replace(record, metadata=indexed_metadata(record.metadata))
+                meta = vector_hit_metadata(indexed_metadata(record.metadata), record.level, record.text)
+                record = replace(record, metadata=meta)
                 self._records[record.id] = record
                 # Use real embedding if provided in metadata, otherwise fall back to mock
                 real_embedding = record.metadata.get("_embedding")
@@ -146,14 +148,14 @@ class InMemoryVectorIndex(VectorIndex):
         filters: dict[str, Any],
         top_k: int,
     ) -> list[SeedHit]:
-        hits: list[SeedHit] = []
+        hits: list[tuple[float, IndexRecord]] = []
         for record_id, record in self._records.items():
             if not self._matches_raw_filters(record, filters):
                 continue
             similarity = self._cosine_similarity(query_vector, self._vectors[record_id])
-            hits.append(self._record_to_vector_hit(record, similarity))
-        hits.sort(key=lambda h: h.score, reverse=True)
-        return hits[:top_k]
+            hits.append((similarity, record))
+        hits.sort(key=lambda hit: hit[0], reverse=True)
+        return [self._record_to_vector_hit(record, score) for score, record in hits[:top_k]]
 
     def search_by_transcript(self, query: str, filters: dict[str, Any], top_k: int) -> list[SeedHit]:
         """Independent ASR recall; never uses vectors or full description text."""
@@ -165,9 +167,9 @@ class InMemoryVectorIndex(VectorIndex):
                 continue
             score = transcript_score(query, record.metadata)
             if score > 0:
-                hits.append(self._record_to_vector_hit(record, score))
-        hits.sort(key=lambda hit: (-hit.score, hit.uri))
-        return hits[:top_k]
+                hits.append((score, record))
+        hits.sort(key=lambda hit: (-hit[0], hit[1].uri))
+        return [self._record_to_vector_hit(record, score) for score, record in hits[:top_k]]
 
     def get_embeddings(
         self,
@@ -197,7 +199,7 @@ class InMemoryVectorIndex(VectorIndex):
         # Ensure parent_uri has trailing slash for consistent matching
         normalized_parent = parent_uri if parent_uri.endswith("/") else parent_uri + "/"
 
-        hits: list[SeedHit] = []
+        hits: list[tuple[float, IndexRecord]] = []
         for record_id, record in self._records.items():
             if not record.uri.startswith(normalized_parent):
                 continue
@@ -208,9 +210,9 @@ class InMemoryVectorIndex(VectorIndex):
             if not self._matches_raw_filters(record, filters):
                 continue
             similarity = self._cosine_similarity(query_vector, self._vectors[record_id])
-            hits.append(self._record_to_vector_hit(record, similarity))
-        hits.sort(key=lambda h: h.score, reverse=True)
-        return hits[:top_k]
+            hits.append((similarity, record))
+        hits.sort(key=lambda hit: hit[0], reverse=True)
+        return [self._record_to_vector_hit(record, score) for score, record in hits[:top_k]]
 
     def _matches_raw_filters(self, record: IndexRecord, filters: dict[str, Any]) -> bool:
         if not within_scope(
@@ -248,7 +250,7 @@ class InMemoryVectorIndex(VectorIndex):
     def _record_to_vector_hit(record: IndexRecord, score: float) -> SeedHit:
         meta = record.metadata or {}
         return SeedHit(
-            metadata=dict(meta),
+            metadata=vector_hit_metadata(meta, record.level, record.text),
             uri=record.uri,
             score=score,
             level=record.level,

@@ -1,11 +1,14 @@
 from __future__ import annotations
 
+import json
+import sqlite3
 import threading
+from contextlib import closing, contextmanager, nullcontext
 
 import pytest
 
 from core.default_lexical_analyzer import DefaultLexicalAnalyzer
-from core.lexical import LexicalRecord
+from core.lexical import LexicalRecord, lexical_text_digest
 from providers.lexical_index.native_sql_index import (
     DatabaseNativeLexicalIndex,
     OpenGaussLexicalIndex,
@@ -137,6 +140,9 @@ def test_native_record_projection_bounds_content():
     prepared = index._prepare_record(record)
 
     assert prepared.content == "datab"
+    metadata = json.loads(prepared.metadata_json)
+    assert metadata["l0_prefix_digest"] == lexical_text_digest("datab")
+    assert metadata["abstract_digest"] == lexical_text_digest(record.text)
     assert index._document_truncations == 1
 
 
@@ -237,6 +243,72 @@ def test_provider_fails_when_created_bm25_index_is_not_ready(monkeypatch):
 
     with pytest.raises(RuntimeError, match="post-create validation"):
         index._ensure_schema()
+
+
+def test_native_metadata_upgrade_advances_dirty_generation():
+    cursor = FakeCursor()
+    index, conn = _index(cursor)
+    index._max_document_chars = 1024
+    identity = (index._schema_version, index._schema_identity)
+    cursor.fetchone = iter([(42,), identity, (2,), identity, (1,), (6,), (1,)]).__next__
+    index._create_schema(conn)
+    assert any("ADD COLUMN" in sql and "metadata_version" in sql for sql, _ in cursor.executed)
+    for column in ("metadata_version", "metadata_generation"):
+        assert any("lex_scope_epochs" in sql and "ADD COLUMN" in sql and column in sql
+                   for sql, _ in cursor.executed)
+    assert ("UPDATE lex_metadata SET all_scopes_dirty_generation="
+            "GREATEST(all_scopes_dirty_generation, %s), metadata_version=%s WHERE singleton=1",
+            (6, 2)) in cursor.executed
+
+
+@contextmanager
+def projection_cursor(dirty_generation):
+    class Cursor(sqlite3.Cursor):
+        def execute(self, sql, params=()):
+            if "indexscan" in sql:
+                return super().execute("SELECT record_id,metadata_json,1 FROM lex_docs")
+            sql = sql.replace("(doc.metadata_json::jsonb ->> 'text_digest')", "json_extract(doc.metadata_json, '$.text_digest')")
+            return super().execute(sql.replace("%s", "?").replace("::jsonb", ""), params)
+
+    with closing(sqlite3.connect(":memory:")) as db:
+        cur = db.cursor(Cursor)
+        cur.executescript("""
+            CREATE TABLE lex_metadata(singleton,all_scopes_dirty_generation);
+            CREATE TABLE lex_scope_epochs(account_id,owner_space,rebuild_generation,dirty_generation,
+                                          metadata_version DEFAULT 1,metadata_generation DEFAULT 0);
+            CREATE TABLE lex_docs(record_id,uri,account_id,owner_space,context_type,category,
+                                  level,metadata_json,content,projection_generation);
+            CREATE TABLE lex_tombstones(account_id,record_id,projection_generation);
+            CREATE TABLE lex_scope_tombstones(account_id,owner_space,projection_generation);
+        """)
+        cur.execute("INSERT INTO lex_metadata VALUES (1,%s)", (dirty_generation,))
+        yield cur
+
+
+def test_rolling_upgrade_requires_metadata_for_latest_scope_rebuild(monkeypatch):
+    with projection_cursor(6) as cur:
+        index, conn = _index(cur)
+        conn.cursor = lambda: nullcontext(cur)
+        index._borrow_unscoped = lambda: conn
+        monkeypatch.setattr("providers.lexical_index.sql_index.bind_index_scope", lambda *_: None)
+        scope = ("acct", "user:u1")
+        cur.execute("INSERT INTO lex_scope_epochs(account_id,owner_space,rebuild_generation,dirty_generation) "
+                    "VALUES (%s,%s,7,0)", scope)
+        assert index.ready_scopes("acct", ["user:u1"]) == frozenset()
+        index._upsert_scope_epoch(cur, *scope, rebuild_generation=9, dirty_generation=0)
+        assert index.ready_scopes("acct", ["user:u1"]) == {"user:u1"}
+        cur.execute("UPDATE lex_scope_epochs SET rebuild_generation=11")
+        assert index.ready_scopes("acct", ["user:u1"]) == frozenset()
+        index._ensure_scope_epoch_exists(cur, "acct", "user:empty")
+        index._upsert_scope_epoch(cur, "acct", "user:empty", rebuild_generation=13, dirty_generation=0)
+        assert index.ready_scopes("acct", ["user:empty"]) == {"user:empty"}
+        record = LexicalRecord(id="m1", uri="ctx://acct/m1", level=0, text="trail",
+                               account_id="acct", owner_space="user:empty", metadata={})
+        index._max_document_chars = 1024
+        prepared = index._prepare_record(record)
+        assert index._upsert_doc(cur, record=record, metadata_json=prepared.metadata_json,
+                                 content=prepared.content, generation=14)
+        assert index.ready_scopes("acct", ["user:empty"]) == {"user:empty"}
 
 
 def test_native_schema_identity_includes_document_storage_limit():

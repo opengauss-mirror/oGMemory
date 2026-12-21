@@ -5,7 +5,7 @@ from threading import Barrier, Event
 
 import pytest
 
-from core.lexical import HybridLexicalIndex, LexicalRecord
+from core.lexical import HybridLexicalIndex, LexicalRecord, lexical_text_digest
 from providers.lexical_index.sqlite_index import SQLiteLexicalIndex
 
 
@@ -23,6 +23,73 @@ def _record(record_id, text, *, account="academy", owner="user:alice", directory
 
 def _ids(index, query, **filters):
     return [hit.id for hit in index.search(query, 5, {"account_id": "academy", **filters})]
+
+
+def test_legacy_scope_rebuilds_once_for_metadata_upgrade(tmp_path):
+    path = str(tmp_path / "index.db")
+    scope = dict(account_id="academy", owner_spaces=["user:alice"])
+    record = _record("trip", "mountain trail")
+    state = "SELECT generation, all_scopes_dirty FROM projection_state"
+    with closing(SQLiteLexicalIndex(path, max_document_chars=8)) as index:
+        assert index._db.execute(state).fetchone() == (0, 0)
+        assert index.replace_scopes(rebuild_id=index.begin_rebuild(), records=[record], **scope)
+        assert index.ready_scopes(**scope) == {"user:alice"}
+        with index._db as db:
+            before = db.execute(state).fetchone()[0]
+            db.execute("DROP TABLE projection_metadata_state")
+            db.execute("UPDATE documents SET metadata='{}'")
+    with closing(SQLiteLexicalIndex(path, max_document_chars=8)) as index:
+        assert index.ready_scopes(**scope) == frozenset()
+        assert index._db.execute(state).fetchone() == (before + 1, before + 1)
+        record.metadata["node_created_at"] = "2026-01-01T00:00:00+00:00"
+        assert index.replace_scopes(rebuild_id=index.begin_rebuild(), records=[record], **scope)
+    with closing(SQLiteLexicalIndex(path, max_document_chars=8)) as index:
+        assert index.ready_scopes(**scope) == {"user:alice"}
+        hit, = index.search("mountain", 1, {"account_id": "academy"})
+        assert hit.metadata["content_prefix_digest"] == lexical_text_digest("mountain")
+        assert hit.metadata["content_digest"] == lexical_text_digest(record.text)
+        assert hit.metadata["node_created_at"] == record.metadata["node_created_at"]
+        assert index._db.execute(state).fetchone()[1] == before + 1
+    with closing(sqlite3.connect(path)) as db:
+        db.execute("INSERT OR IGNORE INTO projection_state VALUES (1, '', 0, 0, 0)")
+        db.execute("INSERT OR IGNORE INTO projection_state VALUES (1,0,0,0,?)", ("legacy",))
+        assert db.execute(state).fetchone()[1] == before + 1
+
+
+@pytest.mark.parametrize("legacy_write", ["rebuild", "upsert"])
+def test_rolling_upgrade_requires_metadata_for_latest_scope_rebuild(tmp_path, legacy_write):
+    path = str(tmp_path / "index.db")
+    scopes = dict(account_id="academy", owner_spaces=["user:alice", "user:bob"])
+    record = _record("trip", "mountain trail")
+    record.metadata["node_created_at"] = "2026-01-01T00:00:00+00:00"
+    with closing(SQLiteLexicalIndex(path)) as index:
+        assert index.replace_scopes(rebuild_id=index.begin_rebuild(), records=[record], **scopes)
+        assert index.ready_scopes(**scopes) == {"user:alice", "user:bob"}
+
+        with closing(sqlite3.connect(path)) as legacy, legacy:
+            legacy.execute("UPDATE projection_state SET generation=generation+1")
+            legacy.execute(
+                "UPDATE account_generations SET generation=(SELECT generation FROM projection_state) "
+                "WHERE account_id='academy'"
+            )
+            if legacy_write == "rebuild":
+                legacy.execute(
+                    "UPDATE scope_checkpoints SET rebuilt=(SELECT generation FROM projection_state) "
+                    "WHERE account_id='academy' AND owner_space='user:alice'"
+                )
+            else:
+                legacy.execute("UPDATE documents SET metadata='{}' WHERE record_id='trip'")
+    with closing(SQLiteLexicalIndex(path)) as index:
+        assert index.ready_scopes(**scopes) == {"user:bob"}
+
+        assert index.replace_scopes(
+            rebuild_id=index.begin_rebuild(), account_id="academy",
+            owner_spaces=["user:alice"], records=[record],
+        )
+        assert index.ready_scopes(**scopes) == {"user:alice", "user:bob"}
+        hit, = index.search("mountain", 1, {"account_id": "academy"})
+        assert hit.metadata["text_digest"] == lexical_text_digest(record.text)
+        assert hit.metadata["node_created_at"] == record.metadata["node_created_at"]
 
 
 def test_sqlite_connections_open_and_write_shared_file_concurrently(tmp_path):

@@ -4,16 +4,83 @@ Tests verify the critical invariant: all IndexRecords MUST contain
 account_id + owner_space in filters to prevent cross-tenant leakage.
 """
 
+from unittest.mock import Mock
+
 import pytest
 
-from core.models import ContextNode
+from core.lexical import lexical_record_from_index_record, lexical_text_digest
+from core.models import ContextNode, IndexRecord
 from index.index_record_builder import (
+    build_agfs_lexical_records,
+    build_directory_index_records,
     build_index_records,
     build_single_record,
     _extract_account_id,
     _validate_filters,
     FilterValidationError,
 )
+
+
+@pytest.mark.parametrize("level, field", [
+    (0, "abstract_digest"), (1, "overview_digest"), (2, "content_digest"), (3, "content_digest"),
+])
+def test_lexical_projection_recovers_scoring_digest(level, field):
+    record = IndexRecord(
+        id="legacy", uri="ctx://acme/users/alice/memories/events/trip", level=level,
+        text="Alpine trip", filters={"account_id": "acme", "owner_space": "user:alice"},
+    )
+    assert lexical_record_from_index_record(record).metadata[field] == lexical_text_digest(record.text)
+
+
+def test_chroma_preserves_projection_metadata_and_recovers_legacy_digest(tmp_path):
+    from providers.vector_index.chroma_index import ChromaVectorIndex
+
+    index = ChromaVectorIndex.__new__(ChromaVectorIndex)
+    index._lock_path = str(tmp_path / "chroma.lock")
+    index._collection = Mock()
+    index._collection.count.return_value = 2
+    fields = {"abstract_digest": "a", "overview_digest": "b", "content_digest": "c",
+              "node_created_at": "2026-01-01T12:00:00+00:00"}
+    record = IndexRecord("new", "ctx://acme/resources/demo", 0, "title",
+                         {"account_id": "acme", "owner_space": "agent:main"}, metadata=fields)
+    meta = index._record_to_meta(record)
+    assert fields.items() <= meta.items()
+    index._collection.query.return_value = {
+        "ids": [["new", "old"]], "metadatas": [[meta, {"level": 1}]],
+        "documents": [["title", "legacy"]], "distances": [[0.1, 0.2]],
+    }
+    current, legacy = index.search_by_vector([1.0], {}, 2)
+    assert fields.items() <= current.metadata.items()
+    assert legacy.metadata["overview_digest"] == lexical_text_digest("legacy")
+
+
+def test_directory_records_emit_matching_field_digests():
+    node = ContextNode(
+        uri="ctx://acme/users/alice/memories/events", context_type="MEMORY", category="event",
+        owner_space="user:alice", level=0, abstract="Alpine trips", overview="Winter hiking", content="",
+        metadata={"node_type": "directory", "version": 2},
+    )
+    abstract, overview = build_directory_index_records(node, "acme")
+    for record, field in ((abstract, "abstract_digest"), (overview, "overview_digest")):
+        indexed = lexical_record_from_index_record(record)
+        assert record.metadata[field] == indexed.metadata[field] == lexical_text_digest(record.text)
+        assert "canonical_revision" not in record.metadata
+    node.metadata["evidence_source_refs"] = ["source"]
+    assert [r.metadata["canonical_revision"] for r in build_directory_index_records(node, "acme")] == [2, 2]
+
+
+@pytest.mark.parametrize("extra, revision", [({"resource_type": "code_file"}, None), ({}, 7)])
+def test_agfs_resource_identity(extra, revision):
+    created = "2026-01-01T12:00:00+00:00"
+    node = ContextNode("ctx://acme/resources/demo", "RESOURCE", "resource", 2, "agent:main",
+                       "title", "summary", "body", metadata={"created_at": created, "version": 7, **extra})
+    root, content = build_agfs_lexical_records(node)
+    for record in (root, content):
+        assert record.metadata.get("canonical_revision") == revision
+        assert record.metadata["node_created_at"] == created
+    assert root.metadata["abstract_digest"] == lexical_text_digest(node.abstract)
+    assert root.metadata["overview_digest"] == lexical_text_digest(node.overview)
+    assert content.metadata["content_digest"] == lexical_text_digest(node.content)
 
 
 class TestExtractAccountId:
@@ -119,7 +186,7 @@ class TestValidateFilters:
 class TestBuildIndexRecords:
     """Tests for build_index_records function."""
 
-    def test_returns_two_records_for_leaf_with_content(self):
+    def test_memory_leaf_indexes_abstract_and_content(self):
         node = ContextNode(
             uri="ctx://acme/users/alice/memories/profile",
             context_type="MEMORY",
@@ -129,19 +196,17 @@ class TestBuildIndexRecords:
             abstract="User profile",
             overview="Detailed overview",
             content="Full content",
+            metadata={"_storage_created_at": "2026-01-01 20:00:00+08:00"},
         )
 
         records = build_index_records(node)
 
-        assert len(records) == 2
-        levels = [r.level for r in records]
-        assert 0 in levels  # L0: abstract
-        assert 1 not in levels  # No L1
-        assert 2 in levels  # L2: content
-        l2 = [r for r in records if r.level == 2][0]
+        assert [r.level for r in records] == [0, 2]
+        assert all(r.metadata["node_created_at"] == "2026-01-01T12:00:00+00:00" for r in records)
+        l2 = records[1]
         assert l2.text == "Full content"
 
-    def test_returns_l0_only_when_no_content(self):
+    def test_memory_leaf_indexes_abstract_only(self):
         node = ContextNode(
             uri="ctx://acme/users/alice/memories/profile",
             context_type="MEMORY",
@@ -155,9 +220,7 @@ class TestBuildIndexRecords:
 
         records = build_index_records(node)
 
-        # Only L0 (abstract), no L2 (no content)
-        assert len(records) == 1
-        assert records[0].level == 0
+        assert [r.level for r in records] == [0]
         assert records[0].text == "User profile"
 
     def test_l2_record_has_correct_uri(self):

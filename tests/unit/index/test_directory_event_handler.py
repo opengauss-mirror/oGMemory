@@ -8,10 +8,7 @@ Demonstrates the complete flow:
 5. Vectorization and storage
 """
 
-import sys
-import os
-
-sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
+import pytest
 
 from core.models import OutboxEvent, RequestContext
 from index import OutboxWorker, DirectoryEventHandler
@@ -286,6 +283,48 @@ class _MockVectorIndex:
 
     def upsert(self, records):
         self.upserted_records.extend(records)
+
+
+@pytest.mark.parametrize("dreaming_enabled", [False, True])
+def test_agfs_directory_rebuild_preserves_creation_time(dreaming_enabled):
+    from core.models import ContextNode
+    from fs.agfs_adapter import AGFSContextFS
+    from tests.unit.fs.test_agfs_context_fs import _AtomicMemoryAGFSClient
+
+    fs = AGFSContextFS(_AtomicMemoryAGFSClient(), mount_prefix="/local", dreaming_enabled=dreaming_enabled)
+    ctx = RequestContext("acme", "alice", "main", "session", "trace")
+    uri = "ctx://acme/users/alice/memories/facts/"
+    fs.write_node(ContextNode(uri + "one", "MEMORY", "facts", 2, "user:alice", "fact", "", "body"), ctx)
+    index = _MockVectorIndex()
+    handler = DirectoryEventHandler(fs, _MockLLM(), _MockEmbedder(), index)
+    event = OutboxEvent("rebuild", "UPSERT_DIRECTORY", uri, {}, "PENDING")
+    assert handler.process_directory_event(event, ctx).success
+    created = fs.read_node(uri, ctx).metadata["created_at"]
+    assert handler.process_directory_event(event, ctx).success
+    assert fs.read_node(uri, ctx).metadata["created_at"] == created
+    emitted = [(r.level, r.metadata["node_created_at"]) for r in index.upserted_records]
+    assert emitted == [(0, created), (1, created)] * 2
+
+
+def test_agfs_directory_rebuild_keeps_distinct_created_at_and_storage_created_at():
+    from core.models import ContextNode
+    from fs.agfs_adapter import AGFSContextFS
+    from tests.unit.fs.test_agfs_context_fs import _AtomicMemoryAGFSClient
+
+    fs = AGFSContextFS(_AtomicMemoryAGFSClient(), mount_prefix="/local", dreaming_enabled=True)
+    ctx = RequestContext("acme", "alice", "main", "session", "trace")
+    uri = "ctx://acme/users/alice/memories/facts/"
+    fs.write_node(ContextNode(uri + "one", "MEMORY", "facts", 2, "user:alice", "fact", "", "body"), ctx)
+    orig = "2025-01-01T00:00:00+00:00"
+    fs.write_node(ContextNode(uri, "MEMORY", "facts", 0, "user:alice", "a", "o", "", {"created_at": orig}), ctx)
+    storage = fs.read_node(uri, ctx).metadata["_storage_created_at"]
+    assert storage != orig
+    index = _MockVectorIndex()
+    handler = DirectoryEventHandler(fs, _MockLLM(), _MockEmbedder(), index)
+    assert handler.process_directory_event(OutboxEvent("rebuild2", "UPSERT_DIRECTORY", uri, {}, "PENDING"), ctx).success
+    rebuilt = fs.read_node(uri, ctx).metadata
+    assert rebuilt["created_at"] == orig and rebuilt["_storage_created_at"] == storage
+    assert [(r.level, r.metadata["node_created_at"]) for r in index.upserted_records] == [(0, storage), (1, storage)]
 
 
 class _MockCtx:

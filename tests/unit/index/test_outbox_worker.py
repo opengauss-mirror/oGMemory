@@ -10,7 +10,7 @@ import pytest
 
 from core.errors import NodeNotFoundError
 from core.models import ContextNode, IndexRecord, OutboxEvent, RequestContext
-from index.index_record_builder import build_agfs_lexical_records
+from index.index_record_builder import build_agfs_lexical_records, build_index_records
 from index.outbox_worker import (
     OutboxWorker,
     WorkerConfig,
@@ -234,6 +234,36 @@ class TestOutboxWorkerProcessEvent:
         assert stored_record.uri == "ctx://test/users/u1/memories/profile"
         # Embedding should be added to metadata
         assert "_embedding" in stored_record.metadata
+
+
+@pytest.mark.parametrize("path", ["memories/events", "resources/docs"])
+def test_directory_move_projects_committed_creation_time(path):
+    node = ContextNode(f"ctx://test/users/u1/{path}/moved", "MEMORY", "event", 0, "user:u1",
+                       "Moved", "Overview", "", {"node_type": "directory"})
+    event = create_upsert_event(node.uri, build_index_records(node))
+    created = "2026-01-01T12:00:00+00:00"
+    node.metadata["_storage_created_at"] = created
+    fs, index = Mock(), MockVectorIndex()
+    fs.read_node.return_value = node
+    assert OutboxWorker(index, MockEmbedder(), fs=fs).process_event(event).success
+    assert {r.metadata["node_created_at"] for r in index.records.values()} == {created}
+
+
+@pytest.mark.parametrize("dreaming", [False, True])
+def test_skill_merge_projects_storage_creation_time(dreaming):
+    created = "2026-01-01T12:00:00+00:00"
+    node = ContextNode("ctx://test/agents/main/skills/deploy", "SKILL", "skill", 2, "agent:main",
+                       "Deploy", "", "Check release", {"version": 2, "created_at": "2026-02-01T12:00:00+00:00"})
+    event = create_upsert_event(node.uri, build_index_records(node))
+    node.metadata["_storage_created_at"] = created
+    fs, index = Mock(), MockVectorIndex()
+    fs.read_node.return_value = node
+    if dreaming:
+        event.payload.update(dreaming_visibility=True, expected_version=2)
+    worker = OutboxWorker(index, MockEmbedder(), fs=fs, dreaming=Mock() if dreaming else None)
+    assert worker.process_event(event).success
+    assert {r.metadata["node_created_at"] for r in index.records.values()} == {created}
+    assert {r["metadata"]["node_created_at"] for r in event.payload["records"]} == {created}
 
 
 def test_dreaming_retirement_and_restore_reconcile_lexical_projection():

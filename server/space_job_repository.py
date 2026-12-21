@@ -433,9 +433,15 @@ class SpaceJobRepository:
                 uri, plan["content"], plan["abstract"], plan["content"][:2000], metadata, cur=cur,
             ))
         cur.execute("""INSERT INTO context_nodes(uri,account_id,owner_space,category,context_type,
-            content,abstract,overview,metadata) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s)""",
+            content,abstract,overview,metadata) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s) RETURNING created_at""",
             (uri, account, f"space:{space}", 'experience', 'MEMORY',
              plan["content"], plan["abstract"], plan["content"][:2000], Json(metadata)))
+        row = cur.fetchone()
+        created_at = (
+            row.get("created_at") if isinstance(row, dict)
+            else row[0] if isinstance(row, (tuple, list)) and row else None
+        )
+        node_metadata = {**metadata, "_storage_created_at": str(created_at)} if created_at is not None else metadata
         retention_policy = spec["maintenance_policy"]
         cur.execute("""INSERT INTO space_items(account_id,space_id,item_id,rule_id,rule_rev,uri,kind,
             topic_key,evidence_fingerprint,acl_mode,acl_origin,quality_score,expires_at,policy_snapshot)
@@ -449,7 +455,7 @@ class SpaceJobRepository:
                    "context_type": 'MEMORY', "category": 'experience'}
         node = ContextNode(uri, filters["context_type"], 'experience', 2,
                            f"space:{space}", plan["abstract"], plan["content"][:2000],
-                           plan["content"], metadata=metadata)
+                           plan["content"], metadata=node_metadata)
         records = []
         for record in build_index_records(node):
             record.filters.update(filters)

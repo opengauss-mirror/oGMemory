@@ -251,6 +251,12 @@ class MigrationService:
         self.asset_root = asset_root
         self.snapshot_scope = snapshot_scope or nullcontext
 
+    @property
+    def _sql_storage(self):
+        from service.migration.rebuild import uses_sql_node_storage
+
+        return uses_sql_node_storage(self.cfg)
+
     def export(self, destination, progress=lambda **kw: None):
         validate_instance_features(self.cfg)
         destination = Path(destination)
@@ -358,7 +364,7 @@ class MigrationService:
                 from service.migration.rebuild import records_for_node, validate_lexical_records, validate_relation_endpoints
 
                 for node in inv.records("nodes"):
-                    records_for_node(node)
+                    records_for_node(node, sql_storage=self._sql_storage)
                 validate_relation_endpoints(self.cfg, inv)
                 validate_lexical_records(self.cfg, inv)
                 yield package, inv, assets
@@ -392,7 +398,8 @@ class MigrationService:
                     assets.validate(package, incoming, check_declared=False)
                     adapter.validate_restore(incoming, existing)
                     if not vector_free:
-                        validate_vector_records(vector, embedder, self.cfg.to_provider_config().embedding_dimension, incoming)
+                        validate_vector_records(vector, embedder, self.cfg.to_provider_config().embedding_dimension,
+                                                incoming, sql_storage=self._sql_storage)
                         verify_target_vector_inventory(vector, existing, include_embedding=False)
                     counts = preview_counts(incoming, existing, applied)
                 check_sql_recovery(self.cfg, projection, lifetime)
@@ -518,8 +525,9 @@ class MigrationService:
                 for record in plan.changes('nodes'):
                     old = target.find_node(record['uri'])
                     if old and indexes.vector is not None:
-                        new_ids = {item.id for item in records_for_node(record)}
-                        obsolete = [item.id for item in records_for_node(old) if item.id not in new_ids]
+                        new_ids = {item.id for item in records_for_node(record, sql_storage=self._sql_storage)}
+                        previous = records_for_node(old, sql_storage=self._sql_storage)
+                        obsolete = [item.id for item in previous if item.id not in new_ids]
                         if obsolete:
                             indexes.vector.delete(obsolete, account_id=old['account_id'])
                 count = indexes.rebuild(plan.inventory, progress, changed=lambda: plan.changes('nodes'))
