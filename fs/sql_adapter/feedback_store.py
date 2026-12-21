@@ -33,6 +33,7 @@ from core.feedback import (
     feedback_scope,
     first_calls,
     is_task_result,
+    outcome_proof,
     project,
     resolve_task_end,
     task_evidence,
@@ -577,6 +578,8 @@ class SQLFeedbackStore(PoolAdapterMixin):
 
     def save_task_end(self, ctx, record):
         row = asdict(TaskEnd(**_bind(ctx, record)))
+        if row["terminal_dispatch"] is None:
+            del row["terminal_dispatch"]  # Keep replays of older host records idempotent.
         if not complete_task_end(row):
             raise ValueError("Incomplete task end record")
         timestamp(row["ended_at"])
@@ -898,19 +901,10 @@ class SQLFeedbackStore(PoolAdapterMixin):
                 if not with_evidence:
                     continue
                 linked_runs.add(run_id)
-                binding = data["binding"]
-                calls = first_calls(data["run"], binding)
-                # Only the first dispatch has a request mapping. Never assign that
-                # request to a different terminal receipt after a retry.
                 for e in linked:
-                    if (calls and e["target_receipt_id"] == binding["target_receipt_id"]
-                            and e["assessment_id"] and e["verifier_version"]):
-                        evidence[phase] = {
-                            **{k: e[k] for k in ("verdict", "run_id", "assessment_id", "source_ref",
-                                                "source_tier", "verifier_version", "target_receipt_id")},
-                            **{k: calls[-1][k] for k in ("attempt_id", "model_call_id", "submission_ref")},
-                            **{k: binding[k] for k in ("business_attempt", "tool_call_id", "dispatch_id")},
-                        }
+                    proof = outcome_proof(e, data["run"], data["binding"], task_end)
+                    if proof:
+                        evidence[phase] = proof
                         break
         if with_evidence:
             # A trace-level pair must never combine different tasks.

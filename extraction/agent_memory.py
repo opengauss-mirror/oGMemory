@@ -11,6 +11,7 @@ import jsonschema
 import yaml
 
 from core.errors import AccessDeniedError, NodeNotFoundError
+from core.feedback import valid_outcome
 from core.models import CandidateMemory
 from core.uri_resolver import URIResolver
 from extraction.schemas.registry import SchemaRegistry
@@ -41,16 +42,6 @@ class AgentMemoryCandidate(CandidateMemory):
 
 def _clean(value):
     return sanitize_trace_text(value if isinstance(value, str) else json.dumps(value, ensure_ascii=False))
-
-
-def _bound_outcome(proof, trace_uri):
-    fields = {"run_id", "attempt_id", "model_call_id", "submission_ref", "tool_call_id", "dispatch_id",
-              "target_receipt_id", "assessment_id", "source_ref", "source_tier", "verifier_version", "verdict"}
-    return (isinstance(proof, dict) and proof.keys() == fields | {"business_attempt"}
-            and proof["source_ref"] == trace_uri and proof["business_attempt"] == 1
-            and proof["verdict"] in ("success", "failure")
-            and all(isinstance(proof[k], str) and proof[k].strip() and len(proof[k]) <= 512
-                    and _clean(proof[k]) == proof[k] for k in fields))
 
 
 def project_trace(events: list[dict]) -> dict[str, list[dict]]:
@@ -339,7 +330,7 @@ class AgentMemoryExtractor:
         if getattr(self, "outcomes", None) is not None:
             evidence = {
                 phase: proof for phase, proof in self.outcomes.items()
-                if phase in ("first", "final") and _bound_outcome(proof, trace_uri)
+                if phase in ("first", "final") and valid_outcome(proof, trace_uri, phase)
             }
             context["diagnostics"] = {
                 "trace_uri": trace_uri,

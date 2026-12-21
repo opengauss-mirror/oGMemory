@@ -124,10 +124,14 @@ def test_outcome_context_is_not_citable_and_preserves_old_source_hash(status, ve
     proof = dict(run_id="run", attempt_id="a", model_call_id="call", submission_ref="request",
                  tool_call_id="tool", dispatch_id="d", target_receipt_id="target", business_attempt=1,
                  assessment_id="valid", source_ref=TRACE, source_tier="verifier", verifier_version="v1", verdict=verdict)
-    extractor = AgentMemoryExtractor(MagicMock(), llm, outcomes={"first": proof, "final": "success"})
+    final = dict(proof, attempt_id="b", model_call_id="c2", submission_ref="retry", business_attempt=2,
+                 tool_call_id="t2", dispatch_id="d2", target_receipt_id="r2", assessment_id="f", verdict="success")
+    outcomes = {"first": proof, "final": final if status == "error" else "success"}
+    extractor = AgentMemoryExtractor(MagicMock(), llm, outcomes=outcomes)
     extractor.extract_candidates(TRACE, events, CTX)
     prompt = llm.complete_with_tools.call_args.args[0]
-    assert f'"first_attempt_outcome": "{verdict}"' in prompt and '"final_outcome": "unknown"' in prompt
+    expected = "success" if status == "error" else "unknown"
+    assert f'"first_attempt_outcome": "{verdict}"' in prompt and f'"final_outcome": "{expected}"' in prompt
     assert '"assessment_id": "valid"' in prompt and '"submission_ref": "request"' in prompt
     assert f'"turn_end_status": [{{"ordinal": 1, "status": "{status}"}}]' in prompt
     del events[0]["event"]["assistant_message"]

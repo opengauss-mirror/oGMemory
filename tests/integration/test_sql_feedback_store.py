@@ -780,13 +780,22 @@ def test_sql_conflicting_first_results_and_final_success_are_distinct(
     end = dict(
         run_id=RUN["run_id"], client_id=RUN["client_id"], ended_at=LATER, execution_complete=True
     )
+    dispatch = dict(attempt_id="a2", model_call_id="c2", submission_ref="request2", submitted_seq=7,
+                    tool_call_id="tool2", dispatch_id="d2", dispatch_seq=8, target_seq=9,
+                    target_receipt_id="retry", business_attempt=2)
     for ref, result, receipts in (
         ("done", "result", ["target", "retry"]),
         ("later", "later-result", [retry_first, "retry", "again"]),
     ):
         store.save_task_end(
-            ctx, dict(end, terminal_ref=ref, last_result_ref=result, target_receipt_ids=receipts)
+            ctx, dict(end, terminal_ref=ref, last_result_ref=result, target_receipt_ids=receipts,
+                      terminal_dispatch=dispatch if ref == "done" else None)
         )
+        proof = store.outcomes(ctx, "result", with_evidence=True)
+        if ref == "done":
+            assert proof["final"]["submission_ref"] == "request2" and proof["final"]["business_attempt"] == 2
+        else:
+            assert "final" not in proof
     assert store.outcomes(ctx, "result") == {"first": first, "final": "unknown"}
     store.revoke_source(ctx, "later")
     other = dict(RESULT, assessment_id="again", event_id="again", source_ref="other")
@@ -815,8 +824,22 @@ def test_sql_qualified_peer_projection_and_authorization_after_user_cleanup(db):
     assert store.get_manifest(replace(ctx, user_id="bob"), "r1")["owner_space"] == "user:bob"
 
 
+def test_sql_target_rejection_has_its_own_rule_and_dispatch(db):
+    store, ctx = db
+    register(store, ctx)
+    store.save_binding(ctx, CHAIN)
+    store.save_assessment(ctx, dict(RESULT, verdict="failure", source_tier="tool",
+                                    reason="target_rejected", verifier_version=""))
+    proof = store.outcomes(ctx, "result", with_evidence=True)["first"]
+    assert proof["rule_version"] == "target_rejected-v1" and "verifier_version" not in proof
+    assert proof["dispatch_id"] == CHAIN["dispatch_id"] and proof["verdict"] == "failure"
+
+
 def test_sql_phase_without_a_verified_target_is_not_success(db):
     store, ctx = db
+    for key, bad in (("blank", "   "), ("secret", "sk-123456789abc")):
+        store.save_assessment(ctx, dict(RESULT, assessment_id=key, event_id=key,
+                                        verifier_version=bad))
     store.save_assessment(ctx, RESULT)
     assert store.outcomes(ctx, "result") == {"first": "unknown"}
     store.register_run(ctx, dict(RUN, deadline=LATER))
@@ -831,6 +854,7 @@ def test_sql_phase_without_a_verified_target_is_not_success(db):
     store.save_assessment(ctx, dict(RESULT, assessment_id="f", event_id="f", phase="final"))
     assert store.outcomes(ctx, "result") == {"first": "success", "final": "success"}
     proof = store.outcomes(ctx, "result", with_evidence=True)
+    assert proof["first"]["assessment_id"] == RESULT["assessment_id"]
     assert proof["first"]["submission_ref"] == CALL["submission_ref"]
     assert proof["final"]["assessment_id"] == "f"
     store.revoke_source(ctx, "done")
