@@ -84,13 +84,43 @@ def test_ordinary_role_manages_owned_graph_and_creates_team(tenant_database):
     team = spaces.create_space(ctx, {"name": "Authorized team"})
     assert team["space"]["owner_user_id"] == ctx.user_id
     assert spaces.list_spaces(ctx)["items"][0]["space_id"] == team["space_id"]
+    other = spaces.create_space(ctx, {"name": "Second team"})
+    first = spaces.list_spaces(ctx, limit=1)
+    assert first["next_cursor"]
+    second = spaces.list_spaces(ctx, limit=1, cursor=first["next_cursor"])
+    assert [page["items"][0]["space_id"] for page in (first, second)] == sorted(
+        [team["space_id"], other["space_id"]]
+    )
+    assert spaces.list_principals(ctx, kind="user")["items"][0]["id"] == ctx.user_id
+    assert spaces.list_audit(ctx, team["space_id"], action="space.create")["items"]
 
 
-def test_authorized_member_reads_published_team_memory_and_restores_scope(tenant_database):
+@pytest.mark.parametrize("legacy_source", [False, True])
+def test_authorized_member_reads_published_team_memory_and_restores_scope(tenant_database, legacy_source):
     pool, fs, ctx = tenant_database
     alice = replace(ctx, agent_id='', visible_owner_spaces=('user:alice',))
     APIKeyManager(SQLControlPlaneStore(pool=pool)).register_user(ctx.account_id, 'bob')
+    uri = f'ctx://{ctx.account_id}/users/alice/memories/event/connection'
+    if legacy_source:
+        from pathlib import Path
+
+        uri = uri.ljust(512, '茶')
+        ddl = (Path(__file__).parents[2] / 'server/space_schema.sql').read_text()
+        with pool.schema_connection() as conn, conn, conn.cursor() as cur:
+            dialect = pool.sql_dialect
+            dialect.execute_schema_ddl(cur, dialect.prepare_schema(ddl))
+            # Existing sources predate installation of the revision trigger.
+            cur.execute('DROP TRIGGER ogmemory_space_source_revision ON context_nodes')
+    node = ContextNode(uri, 'MEMORY', 'event', 0, 'user:alice', 'Connection pool', 'Connection pool',
+                              'Check connection leaks and long running transactions.')
+    if legacy_source:
+        fs.write_node(node, alice)
     repository = SpaceRepository(pool)
+    first = repository.list_principals(alice, kind='user', limit=1)
+    assert first['next_cursor']
+    second = repository.list_principals(alice, kind='user', limit=1, cursor=first['next_cursor'])
+    assert [page['items'][0]['id'] for page in (first, second)] == ['alice', 'bob']
+    assert second['next_cursor'] is None
     repository.create_space(alice, {'space_id': 'ops', 'name': 'Operations'})
     repository.set_members(alice, 'ops', {'members': [
         {'principal': 'user:alice', 'role': 'manager'}, {'principal': 'user:bob', 'role': 'member'},
@@ -100,9 +130,9 @@ def test_authorized_member_reads_published_team_memory_and_restores_scope(tenant
         'memory_types': ['event'], 'description': 'Reusable connection troubleshooting.', 'output_kind': 'experience',
         'trigger_policy': {'debounce_seconds': 0, 'min_interval_seconds': 0, 'reconcile_seconds': 1},
     }}, expected_rev=0)
-    uri = f'ctx://{ctx.account_id}/users/alice/memories/event/connection'
-    fs.write_node(ContextNode(uri, 'MEMORY', 'event', 0, 'user:alice', 'Connection pool', 'Connection pool',
-                              'Check connection leaks and long running transactions.'), alice)
+    assert repository.list_rules(alice, 'ops')['items'][0]['rule_id'] == 'rule'
+    if not legacy_source:
+        fs.write_node(node, alice)
     with tenant_scope(DBTenantScope(ctx.account_id, 'system_worker')):
         repository.dispatch_source_events(ctx.account_id)
         with repository.transaction(ctx.account_id) as cur:
@@ -125,7 +155,8 @@ def test_authorized_member_reads_published_team_memory_and_restores_scope(tenant
         assert 'connection' in result['items'][0]['content'].lower()
         assert current_tenant_scope() == scope
         with repository.transaction(ctx.account_id, write=False) as cur:
-            assert len(repository._visible_rows(cur, bob, ['ops'])) == 1
+            [visible] = repository._visible_rows(cur, bob, ['ops'])
+            assert repository._visible_rows(cur, bob, ['ops'], after=visible['item_id']) == []
             cur.execute("SELECT current_setting('app.scope_mode') AS mode, current_setting('app.owner_spaces') AS owners")
             assert dict(cur.fetchone()) == {'mode': 'strict', 'owners': dict(scope.settings())['app.owner_spaces']}
 
@@ -151,7 +182,11 @@ def test_configured_projection_initializes_with_schema_owner(tenant_database, st
             filters={"account_id": ctx.account_id, "owner_space": ctx.user_space_name()},
             metadata={"_embedding": [1., 0.]},
         )])
-        hits = index.search_by_vector([1., 0.], filters={"account_id": ctx.account_id}, top_k=2)
+        with pytest.raises(ValueError, match="owner_space"):
+            index.search_by_vector([1., 0.], filters={"account_id": ctx.account_id}, top_k=2)
+        hits = index.search_by_vector(
+            [1., 0.], filters={"account_id": ctx.account_id, "owner_space": ctx.user_space_name()}, top_k=2
+        )
         print({"result": [hit.uri for hit in hits]}, flush=True)
         assert [hit.uri for hit in hits] == [uri]
     finally:
@@ -185,3 +220,69 @@ def test_schema_grants_follow_libpq_runtime_identity(tenant_database, monkeypatc
             service._sql_pool.close_all()
         with closing(psycopg2.connect(**owner)) as conn, conn, conn.cursor() as cur:
             cur.execute(sql.SQL("DROP SCHEMA {} CASCADE").format(sql.Identifier(schema_name)))
+
+
+def test_space_schema_reapplies_when_only_dialect_migration_changes(tenant_database, monkeypatch):
+    from fs.sql_adapter import opengauss_dialect
+
+    pool, _, _ = tenant_database
+    if pool.dialect != "opengauss":
+        pytest.skip("requires openGauss A-mode migrations")
+    with pool.schema_connection() as conn, conn.cursor() as cur:
+        cur.execute("SHOW sql_compatibility")
+        if cur.fetchone()[0] != "A":
+            pytest.skip("requires openGauss A-mode migrations")
+
+    # Simulate an installation predating the nullable cursor upgrade.
+    with monkeypatch.context() as old:
+        old.setattr(opengauss_dialect, "_EMPTY_UPGRADE", "")
+        SpaceRepository(pool)
+        with pool.schema_connection() as conn, conn.cursor() as cur:
+            cur.execute("ALTER TABLE space_rule_runtime ALTER COLUMN source_after SET NOT NULL")
+            cur.execute("SELECT fingerprint FROM shared_space_schema_state WHERE id=1")
+            previous = cur.fetchone()[0]
+
+    SpaceRepository(pool)
+    with pool.schema_connection() as conn, conn.cursor() as cur:
+        cur.execute("SELECT fingerprint FROM shared_space_schema_state WHERE id=1")
+        assert cur.fetchone()[0] != previous
+        cur.execute("SELECT is_nullable FROM information_schema.columns WHERE table_schema=current_schema() "
+                    "AND table_name='space_rule_runtime' AND column_name='source_after'")
+        assert cur.fetchone() == ("YES",)
+
+
+def test_empty_space_source(tenant_database):
+    pool, fs, ctx = tenant_database
+    alice = replace(ctx, agent_id="", visible_owner_spaces=("user:alice",))
+    repo = SpaceRepository(pool)
+    repo.create_space(alice, {"space_id": "ops", "name": "Operations"})
+    repo.put_source(alice, "ops", "source", {"principal": "user:alice", "memory_types": ["event"]}, expected_rev=0)
+    uri = f"ctx://{ctx.account_id}/users/alice/memories/event/empty"
+    fs.write_node(ContextNode(uri, "MEMORY", "event", 0, "user:alice", "title", "", ""), alice)
+    job = dict(account_id=ctx.account_id, space_id="ops", rule_id="rule", rule_rev=1,
+               snapshot={"rule": {"spec": {"memory_types": ["event"]}}})
+    with tenant_scope(DBTenantScope(ctx.account_id, "system_worker")), repo.transaction(ctx.account_id) as cur:
+        [source] = repo._job_sources(cur, job)
+        assert source["content"] == ""
+
+
+def test_epoch_event_and_query_normalization(tenant_database):
+    pool, fs, ctx = tenant_database
+    uri = f"ctx://{ctx.account_id}/users/alice/memories/event/epoch"
+    fs.write_node(ContextNode(uri, "MEMORY", "event", 0, "user:alice", "title", "", "body"), ctx)
+    repo = SpaceRepository(pool)
+    with pool.schema_connection() as conn, conn, conn.cursor() as cur:
+        # Preserve legacy JSON representations while exercising the AFTER trigger.
+        cur.execute("DROP TRIGGER ogmemory_space_source_revision ON context_nodes")
+    with tenant_scope(DBTenantScope(ctx.account_id, "system_worker")), repo.transaction(ctx.account_id) as cur:
+        for raw in ('{}', '{"shared_source_epoch":""}', '{"shared_source_epoch":"   "}'):
+            cur.execute("UPDATE context_nodes SET metadata=%s::jsonb WHERE uri=%s", (raw, uri))
+            cur.execute("SELECT ogmemory_source_epoch(metadata->>'shared_source_epoch') AS epoch "
+                        "FROM context_nodes WHERE uri=%s", (uri,))
+            assert cur.fetchone()["epoch"] == "legacy"
+        cur.execute("SELECT event_id FROM outbox_events WHERE event_type='SOURCE_CHANGED' AND uri=%s", (uri,))
+        assert not cur.fetchall()
+        cur.execute("UPDATE context_nodes SET content='changed' WHERE uri=%s", (uri,))
+        cur.execute("SELECT payload->>'source_epoch' AS epoch FROM outbox_events "
+                    "WHERE event_type='SOURCE_CHANGED' AND uri=%s", (uri,))
+        assert [row["epoch"] for row in cur.fetchall()] == ["legacy"]

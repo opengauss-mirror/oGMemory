@@ -131,8 +131,8 @@ class _SQLStore:
                 try:
                     with connection.cursor() as cursor:
                         self._lock(cursor, "ogmemory:scene:schema")
-                        pool.sql_dialect.validate_connection(cursor)
-                        cursor.execute(pool.sql_dialect.prepare_schema(_SCHEMA))
+                        pool.sql_dialect.prepare_namespace(cursor)
+                        pool.sql_dialect.apply_schema(cursor, _SCHEMA)
                     connection.commit()
                 except Exception:
                     connection.rollback()

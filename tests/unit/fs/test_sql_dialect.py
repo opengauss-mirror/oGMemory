@@ -152,11 +152,18 @@ def test_opengauss_uses_merge_and_polling():
     assert len(cursor.statements) == 1
 
 
-def test_opengauss_requires_pg_compatibility():
+@pytest.mark.parametrize("mode", ["A", "PG"])
+def test_opengauss_accepts_supported_mode(mode):
     cursor = _Cursor()
-    cursor.fetchone = lambda: ("A",)
+    cursor.fetchone = lambda: (mode,)
+    OpenGaussDialect().validate_connection(cursor)
 
-    with pytest.raises(RuntimeError, match="DBCOMPATIBILITY 'PG'"):
+
+def test_opengauss_rejects_unvalidated_mode():
+    cursor = _Cursor()
+    cursor.fetchone = lambda: ("B",)
+
+    with pytest.raises(RuntimeError, match="Unsupported openGauss mode"):
         OpenGaussDialect().validate_connection(cursor)
 
 
@@ -421,3 +428,239 @@ def test_session_mutation_preserves_custom_unregistered_dialect_instance(monkeyp
     with session_mutation_scope("dbname=test", ctx, 7, __import__("threading").Semaphore(1), timeout_seconds=2.0, dialect="postgresql"):
         conn = mock_store._get_connection()
         mock_store._return_connection(conn)
+
+
+def test_vector_upgrade_is_dialect_owned_and_validates_before_ddl():
+    cursor = _Cursor()
+    columns = ("uri", "node_uri")
+    PostgreSQLDialect().upgrade_vector_table(cursor, "vectors", columns)
+    [(upgrade, _)] = cursor.statements
+    assert all(f"('vectors','{col}',0)" in upgrade for col in columns)
+    assert "WHEN t.width=0 THEN 'TEXT'" in upgrade
+    cursor.statements.clear()
+    with pytest.raises(ValueError):
+        OpenGaussDialect().upgrade_vector_table(cursor, "bad;name", columns)
+    assert not cursor.statements
+    OpenGaussDialect().upgrade_vector_table(cursor, "vectors", columns)
+    *widths, nullable = [sql for sql, _ in cursor.statements]
+    upgrade = "".join(widths)
+    assert "current_setting('sql_compatibility') = 'A'" in nullable
+    assert "ALTER TABLE vectors ALTER COLUMN text DROP NOT NULL" in nullable
+    assert all(column in upgrade for column in columns)
+
+
+def test_pool_uses_namespace_probe_capability_instead_of_dialect_name(monkeypatch):
+    from unittest.mock import MagicMock
+    from psycopg2.extensions import parse_dsn
+
+    class NoProbe(PostgreSQLDialect):
+        name = "opengauss"
+
+    class Compatible(OpenGaussDialect):
+        name = "custom_gauss"
+
+    connect = MagicMock()
+    monkeypatch.setattr(pool_module, "_deadline_connection", connect)
+    monkeypatch.setattr(pool_module, "wait_for_postgres", lambda *_: None)
+    cursor = connect.return_value.__enter__.return_value.cursor.return_value.__enter__.return_value
+    cursor.fetchone.return_value = ("planned",)
+    runtime = "dbname=test user=app"
+    owner = "dbname=test user=owner"
+    plain = SharedConnectionPool(runtime, dialect=NoProbe(), schema_connection_string=owner)
+    assert plain.connection_string == runtime
+    connect.assert_not_called()
+    pool = SharedConnectionPool(runtime, dialect=Compatible(), schema_connection_string=owner)
+    cursor.execute.assert_called_once_with(Compatible().namespace_query())
+    assert parse_dsn(pool.connection_string)["options"] == '-c search_path="planned",public'
+
+
+@pytest.mark.parametrize("inherited", [False, True], ids=["owner-dsn", "worker-pool"])
+def test_non_psycopg2_dialect_skips_namespace_probe(monkeypatch, inherited):
+    from types import SimpleNamespace
+    from unittest.mock import MagicMock
+
+    from fs.sql_adapter.mysql_dialect import MySQLDialect
+    from fs.sql_adapter.resource_identity import validate_sql_role_targets
+
+    class CustomMySQL(MySQLDialect):
+        name = "custom_mysql"
+
+        namespace_query = MagicMock(return_value="SELECT DATABASE()")
+
+    dialect = CustomMySQL()
+    owner, app, worker = [f"mysql://{role}@db/main" for role in ("owner", "app", "worker")]
+    connect = MagicMock()
+    cursor = connect.return_value.cursor.return_value.__enter__.return_value
+    cursor.fetchone.return_value = ("main", "main", "server", 3306)
+    monkeypatch.setattr(dialect.driver, "connect", connect)
+    monkeypatch.setattr(dialect.driver, "require_available", lambda *_: None)
+    pg_connect = MagicMock(side_effect=AssertionError("unexpected psycopg2 connection"))
+    monkeypatch.setattr(pool_module, "_deadline_connection", pg_connect)
+
+    validate_sql_role_targets(SimpleNamespace(
+        sql_dialect=dialect, sql_schema_connection_string=owner,
+        sql_connection_string=app, sql_worker_connection_string=worker,
+    ))
+    assert [call.args[0] for call in connect.call_args_list] == [owner, app, worker]
+    if inherited:
+        parent = SimpleNamespace(_owner_namespace="planned")
+        pool = SharedConnectionPool(worker, dialect=dialect, schema_pool=parent)
+        assert pool.connection_string == worker
+    else:
+        pool = SharedConnectionPool(app, dialect=dialect, schema_connection_string=owner)
+        assert pool.connection_string == app
+    dialect.namespace_query.assert_not_called()
+    pg_connect.assert_not_called()
+
+
+def test_default_a_uri_upgrades_survive_ddl_reformatting():
+    import re
+
+    cursor = _Cursor()
+    cursor.fetchone = lambda: ("A",)
+    dialect = OpenGaussDialect()
+    schema, count = re.subn(
+        r"CREATE\s+TABLE\s+IF\s+NOT\s+EXISTS\s+context_nodes\s*\(",
+        "create\n TABLE  if not\nexists CONTEXT_NODES\n(",
+        schema_module._SCHEMA_SQL, flags=re.IGNORECASE,
+    )
+    assert count == 1
+    dialect.apply_schema(cursor, schema)
+    ddl = "\n".join(sql for sql, _ in cursor.statements)
+    for table, columns in (
+        ("context_nodes", ("uri",)),
+        ("outbox_events", ("uri",)),
+        ("relation_edges", ("from_uri", "to_uri")),
+        ("edge_projection_jobs", ("source_uri", "target_uri")),
+    ):
+        policy = ddl.index(f"CREATE POLICY tenant_isolation ON {table}")
+        for column in columns:
+            upgrade = f"('{table}','{column}',512)"
+            assert ddl.count(upgrade) == 1
+            assert ddl.index(upgrade) < policy
+
+    assert "$width$" not in dialect.schema_ddl(cursor, "ALTER TABLE context_nodes ENABLE ROW LEVEL SECURITY;")
+    cursor.fetchone = lambda: ("PG",)
+    assert "$width$" not in dialect.schema_ddl(cursor, schema)
+
+
+@pytest.mark.parametrize("spacing", [" ", "\n  ", "\t", "   "])
+def test_empty_field_upgrade_and_column_add_ignore_sql_whitespace(spacing):
+    cursor = _Cursor()
+    cursor.fetchone = lambda: ("A",)
+    ddl = "ALTER TABLE space_rule_runtime ADD COLUMN IF NOT EXISTS source_after TEXT NOT NULL DEFAULT '';"
+    dialect = OpenGaussDialect()
+    expected = dialect.schema_ddl(cursor, ddl)
+    assert "ADD COLUMN source_after TEXT DEFAULT NULL" in expected
+    assert "('space_rule_runtime', 'source_after')" in expected
+    assert dialect.schema_ddl(cursor, ddl.replace(" ", spacing)) == expected
+
+
+def test_empty_field_conversion_respects_allowlist_and_pg_constraints():
+    cursor = _Cursor()
+    ddl = """CREATE TABLE context_nodes (
+        content VARCHAR ( 512 ) not\nnull\tdefault '',
+        owner_space TEXT NOT NULL DEFAULT ''
+    );"""
+    dialect = OpenGaussDialect()
+    assert dialect.schema_ddl(cursor, ddl).strip() == ddl
+    cursor.fetchone = lambda: ("A",)
+    rendered = dialect.schema_ddl(cursor, ddl)
+    assert "content NVARCHAR2(512) DEFAULT NULL" in rendered
+    assert "owner_space TEXT NOT NULL DEFAULT ''" in rendered
+    assert "('context_nodes', 'owner_space')" not in rendered
+
+
+def test_default_a_relaxes_only_optional_agent_columns():
+    dialect = OpenGaussDialect()
+    cursor = _Cursor()
+    cursor.fetchone = lambda: ("A",)
+    ddl = dialect.schema_ddl(cursor, schema_module._SCHEMA_SQL)
+    for table in ("trace_events", "trace_sessions", "skill_candidates"):
+        assert f"('{table}', 'agent_id')" in ddl
+    assert "('cp_agents', 'agent_id')" not in ddl
+    assert "('graph_nodes', 'owner_space')" not in ddl
+    cursor.fetchone = lambda: ("PG",)
+    assert "$upgrade$" not in dialect.schema_ddl(cursor, schema_module._SCHEMA_SQL)
+
+
+def test_column_migration_normalizes_names_and_rejects_invalid_targets():
+    from fs.sql_adapter.column_upgrade import column_upgrade_sql
+
+    ddl = column_upgrade_sql({("Mixed_Table", "Label"): 64}, {("Mixed_Table", "Tenant")})
+    assert "('mixed_table','label',64)" in ddl
+    assert "DROP POLICY IF EXISTS tenant ON mixed_table" in ddl
+    assert "character_maximum_length <= t.width" in ddl
+    assert "character_maximum_length IS NOT NULL" in ddl
+    for bad in ({("table", "bad;"): 4}, {("table", "label"): -1}, {("table", "label"): "text"}):
+        with pytest.raises(ValueError):
+            column_upgrade_sql(bad, set())
+
+
+def test_schema_widths_come_from_local_tables_and_include_like_columns():
+    from fs.sql_adapter.opengauss_dialect import _default_a_schema
+
+    ddl = _default_a_schema("""
+        CREATE TABLE IF NOT EXISTS Base (type VARCHAR (24), label VARCHAR(64));
+        CREATE TABLE IF NOT EXISTS copied (LIKE Base INCLUDING CONSTRAINTS);
+        ALTER TABLE other ADD COLUMN IF NOT EXISTS unrelated VARCHAR(99);
+        ALTER TABLE base ALTER COLUMN label TYPE VARCHAR(128);
+    """)
+    assert "('base','type',24)" in ddl and "('copied','type',24)" in ddl
+    assert "('base','label',128)" in ddl
+    assert "('other','unrelated'" not in ddl
+
+
+def test_default_a_scans_static_ddl_without_rewriting_literals_or_comments():
+    from fs.sql_adapter.opengauss_dialect import _default_a_schema
+
+    ddl = _default_a_schema("""
+        CREATE TABLE demo (
+            note TEXT DEFAULT 'it''s a ; fake VARCHAR(12)', -- ; skipped VARCHAR(23)
+            label /* ; */ VARCHAR(64),
+            value TEXT DEFAULT $s$; CREATE TABLE bogus (fake VARCHAR(44));$s$
+        ); CREATE TABLE adjacent (name VARCHAR(24));
+        DO $patch$ BEGIN
+            ALTER TABLE demo ADD COLUMN extra VARCHAR(33);
+            EXECUTE 'ALTER TABLE demo ADD COLUMN bogus VARCHAR(37);';
+        END $patch$;
+        /* CREATE POLICY bogus ON demo; */
+        CREATE FUNCTION demo_fn() RETURNS text AS $$ SELECT 'fake VARCHAR(22)' $$ LANGUAGE sql;
+    """)
+    assert "('demo','label',64)" in ddl and "('demo','extra',33)" in ddl
+    assert "('adjacent','name',24)" in ddl
+    assert "('demo','bogus'" not in ddl and "DROP POLICY IF EXISTS bogus" not in ddl
+    assert "label /* ; */ NVARCHAR2(64)" in ddl and "extra NVARCHAR2(33)" in ddl
+    for width in (12, 23, 44, 37, 22):
+        assert f"VARCHAR({width})" in ddl and f"NVARCHAR2({width})" not in ddl
+
+
+def test_default_a_trigger_dependencies_follow_schema_declarations():
+    from fs.sql_adapter.opengauss_dialect import _default_a_schema
+
+    ddl = _default_a_schema("""
+        CREATE TABLE demo (label VARCHAR(64), extra VARCHAR(20));
+        CREATE TRIGGER renamed AFTER INSERT OR UPDATE OF label,
+            extra ON demo FOR EACH ROW EXECUTE PROCEDURE record_change();
+        -- CREATE TRIGGER ignored AFTER UPDATE OF label ON demo
+        CREATE TRIGGER unrelated AFTER INSERT ON demo FOR EACH ROW EXECUTE PROCEDURE other();
+    """)
+    upgrade = ddl.split("END $width$;")[0]
+    assert "('demo','renamed','label')" in upgrade and "('demo','renamed','extra')" in upgrade
+    assert "ignored" not in upgrade and "unrelated" not in upgrade
+    assert "billing" not in upgrade
+
+
+def test_default_a_uses_connection_string_escaping_and_nested_add_guard():
+    cursor = _Cursor()
+    cursor.fetchone = lambda: ("A",)
+    cursor.connection = type("Connection", (), {"get_parameter_status": lambda self, name: "off"})()
+    ddl = OpenGaussDialect().schema_ddl(cursor, r"""
+        CREATE TABLE demo (note TEXT DEFAULT 'it\'s; ok', label VARCHAR(64));
+        DO $$ BEGIN
+            ALTER TABLE demo ADD COLUMN IF NOT EXISTS label VARCHAR(64) DEFAULT 'x;y';
+        END $$;
+    """)
+    assert "('demo','label',64)" in ddl
+    assert "ADD COLUMN label NVARCHAR2(64) DEFAULT 'x;y';" in ddl
+    assert ddl.count("DO $$") == 1 and "DO $add_column$" not in ddl

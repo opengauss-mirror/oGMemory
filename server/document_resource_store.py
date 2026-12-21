@@ -49,6 +49,7 @@ class SQLDocumentResourceStore:
         self.catalog = KnowledgeBaseRepository(self._transaction)
         with pool.schema_connection() as conn, conn.cursor() as cur:
             cur.execute("SELECT pg_advisory_xact_lock(%s)", (_SCHEMA_LOCK,))
+            pool.sql_dialect.prepare_namespace(cur)
             self.catalog.ensure_schema(cur)
             cur.execute("""
                 CREATE TABLE IF NOT EXISTS document_resource_bindings (

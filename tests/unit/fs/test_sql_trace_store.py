@@ -7,6 +7,7 @@ import pytest
 
 from fs.sql_adapter.sql_trace_store import (
     SQLTraceEventStore,
+    _TurnRange,
     _turn_id,
 )
 from skills.artifact import validate_skill_publication
@@ -219,7 +220,10 @@ def test_fetch_turn_events_caps_stored_projection(store_and_db):
     ]
 
     events, total, actual_start, actual_end = store._fetch_turn_events(
-        cursor, "acct", "user:alice", "agent", "sess", 0, 200
+        cursor, _TurnRange(
+            account_id="acct", owner_space="user:alice", agent_id="agent", session_id="sess",
+            after_event_index=0, stop_event_index=200,
+        ),
     )
 
     assert total == 200
@@ -228,7 +232,8 @@ def test_fetch_turn_events_caps_stored_projection(store_and_db):
     assert events[1]["event_index"] == 74
     assert events[-1]["event_index"] == 200
     assert (actual_start, actual_end) == (started, ended)
-    assert cursor.execute.call_args_list[2].args[1][-1] == 127
+    params = ("acct", "sess", "user:alice", "agent", 0, 200, "")
+    assert [call.args[1] for call in cursor.execute.call_args_list] == [params, params, (*params, 127)]
 
     metadata = store._session_metadata(events, total)
     assert metadata["truncated"] is True

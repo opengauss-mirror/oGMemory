@@ -14,13 +14,13 @@
 
 使用独立密码。运行角色采用普通用户权限。启动检查超级用户、BYPASSRLS、openGauss SYSADMIN 及表所有权。
 
-openGauss 建库示例：
+以下示例为独立角色建库，兼容模式见[openGauss 版本矩阵](../OGMEMORY_ENV.md#opengauss-700-版本兼容性与空库验收)。
 
 ```sql
 CREATE USER ogmem_owner PASSWORD '<owner-password>';
 CREATE USER ogmem_app PASSWORD '<app-password>';
 CREATE USER ogmem_worker PASSWORD '<worker-password>';
-CREATE DATABASE ogmemory OWNER ogmem_owner DBCOMPATIBILITY 'PG';
+CREATE DATABASE ogmemory OWNER ogmem_owner ENCODING 'UTF8';
 ```
 
 连接新建的 `ogmemory` 数据库，由建库管理员执行：

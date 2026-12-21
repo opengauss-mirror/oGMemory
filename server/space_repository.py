@@ -19,6 +19,7 @@ from psycopg2.extras import Json, RealDictCursor, execute_values
 from core.tenant_scope import current_tenant_scope, tenant_scope
 from fs.sql_adapter.pool import PoolAdapterMixin, pooled_sql_transaction, sql_write_settled
 from server.space_job_repository import SpaceJobRepository
+from fs.sql_adapter.pagination import cursor_clause as _cursor_clause
 from server.space_privacy import redact_item
 from server.space_rules import (
     SpaceError,
@@ -69,15 +70,17 @@ class SpaceRepository(SpaceJobRepository):
             schema = Path(__file__).with_name('space_schema.sql').read_text(encoding='utf8')
             events = Path(__file__).parent.parent / 'fs/sql_adapter/space_events.sql'
             event_schema = events.read_text(encoding='utf8') if events.exists() else ''
-            fingerprint = hashlib.sha256((schema + '\n' + event_schema).encode()).hexdigest()
             with pool.schema_connection() as conn, conn, conn.cursor() as cur:
                 cur.execute('SELECT pg_advisory_xact_lock(%s)', (lock_key('__schema__'),))
+                self.dialect.prepare_namespace(cur)
+                ddl = self.dialect.schema_ddl(cur, schema)
+                fingerprint = hashlib.sha256((ddl + '\n' + event_schema).encode()).hexdigest()
                 if not self.dialect.table_exists(cur, 'shared_space_schema_state'):
                     cur.execute('CREATE TABLE shared_space_schema_state (id INTEGER PRIMARY KEY CHECK(id=1), fingerprint CHAR(64) NOT NULL)')
                 cur.execute('SELECT fingerprint FROM shared_space_schema_state WHERE id=1')
                 installed = cur.fetchone()
                 if not installed or installed[0] != fingerprint:
-                    cur.execute(self.dialect.prepare_schema(schema))
+                    self.dialect.execute_schema_ddl(cur, ddl)
                     if event_schema:
                         cur.execute(event_schema)
                     cur.execute('DELETE FROM shared_space_schema_state WHERE id=1')
@@ -293,20 +296,22 @@ class SpaceRepository(SpaceJobRepository):
                 user = self._identity(cur, ctx)
                 is_admin = self._admin(ctx) and user['role'] == 'admin'
             cursor, binding = self._paging(cur, ctx, ['principals', kind, q, space_id], cursor)
-            params = {'account': ctx.account_id, 'space': space_id, 'query': q, 'limit': limit + 1}
+            params = {'account': ctx.account_id, 'space': space_id, 'query': q or None, 'limit': limit + 1}
             branches = []
             for subject_type, table, column in [('agent', 'cp_agents', 'agent_id'), ('user', 'cp_users', 'user_id')]:
                 prefix = subject_type + ':'
                 if (kind and kind != subject_type) or (cursor and cursor.split(':', 1)[0] > subject_type):
                     continue
-                params['after_' + subject_type] = cursor[len(prefix):] if cursor.startswith(prefix) else ''
+                after = cursor[len(prefix):] if cursor.startswith(prefix) else None
+                page_sql, page_args = _cursor_clause(f"p.{column}", after, named=True)
+                params.update(page_args)
                 owner = "p.owner_user_id" if subject_type == 'agent' else 'NULL::text'
                 join = "JOIN cp_users owner ON owner.account_id=p.account_id AND owner.user_id=p.owner_user_id AND owner.status='active'" if subject_type == 'agent' else ''
                 branches.append(f"""(SELECT '{prefix}'||p.{column} AS principal,'{subject_type}' AS type,
                     p.{column} AS id,p.{column} AS display_name,p.status,{owner} AS owner_user_id
                     FROM {table} p {join}
-                    WHERE p.account_id=%(account)s AND p.status='active' AND p.{column}>%(after_{subject_type})s
-                    AND (%(query)s='' OR position(lower(%(query)s) in lower(p.{column}))>0)
+                    WHERE p.account_id=%(account)s AND p.status='active'{page_sql}
+                    AND (%(query)s IS NULL OR position(lower(%(query)s) in lower(p.{column}))>0)
                     AND (%(space)s IS NULL OR NOT EXISTS(SELECT 1 FROM space_members m
                         WHERE m.account_id=p.account_id AND m.space_id=%(space)s AND m.principal='{prefix}'||p.{column}))
                     ORDER BY p.{column} LIMIT %(limit)s)""")
@@ -342,7 +347,8 @@ class SpaceRepository(SpaceJobRepository):
             user = self._identity(cur, ctx)
             limit = self._limit(limit)
             cursor, binding = self._paging(cur, ctx, ['spaces'], cursor)
-            cur.execute("SELECT s.*,m.role AS member_role FROM spaces s LEFT JOIN space_members m ON m.account_id=s.account_id AND m.space_id=s.space_id AND m.principal=%s WHERE s.account_id=%s AND s.space_id>%s AND s.deleted_at IS NULL AND (%s OR s.owner_user_id=%s OR m.principal IS NOT NULL) ORDER BY s.space_id LIMIT %s", ('user:' + ctx.user_id, ctx.account_id, cursor or '', self._admin(ctx) and user['role'] == 'admin', ctx.user_id, limit + 1))
+            page_sql, page_args = _cursor_clause("s.space_id", cursor)
+            cur.execute(f"SELECT s.*,m.role AS member_role FROM spaces s LEFT JOIN space_members m ON m.account_id=s.account_id AND m.space_id=s.space_id AND m.principal=%s WHERE s.account_id=%s{page_sql} AND s.deleted_at IS NULL AND (%s OR s.owner_user_id=%s OR m.principal IS NOT NULL) ORDER BY s.space_id LIMIT %s", ('user:' + ctx.user_id, ctx.account_id, *page_args, self._admin(ctx) and user['role'] == 'admin', ctx.user_id, limit + 1))
             rows = list(cur.fetchall())
             for row in rows:
                 row['is_admin'] = self._admin(ctx) and user['role'] == 'admin'
@@ -573,7 +579,8 @@ class SpaceRepository(SpaceJobRepository):
         with self.transaction(ctx.account_id, write=False) as cur:
             self._space(cur, ctx, space_id)
             cursor, binding = self._paging(cur, ctx, ['rules', space_id, rule_id, revision], cursor)
-            cur.execute('SELECT r.rule_id,v.name,v.state,v.rule_rev,v.spec,v.spec_hash FROM space_rules r JOIN space_rule_revisions v ON v.account_id=r.account_id AND v.space_id=r.space_id AND v.rule_id=r.rule_id AND v.rule_rev=COALESCE(%s,r.rule_rev) WHERE r.account_id=%s AND r.space_id=%s AND r.deleted_at IS NULL AND (%s IS NULL OR r.rule_id=%s) AND r.rule_id>%s ORDER BY r.rule_id LIMIT %s', (revision, ctx.account_id, space_id, rule_id, rule_id, cursor or '', limit + 1))
+            page_sql, page_args = _cursor_clause("r.rule_id", cursor)
+            cur.execute(f'SELECT r.rule_id,v.name,v.state,v.rule_rev,v.spec,v.spec_hash FROM space_rules r JOIN space_rule_revisions v ON v.account_id=r.account_id AND v.space_id=r.space_id AND v.rule_id=r.rule_id AND v.rule_rev=COALESCE(%s,r.rule_rev) WHERE r.account_id=%s AND r.space_id=%s AND r.deleted_at IS NULL AND (%s IS NULL OR r.rule_id=%s){page_sql} ORDER BY r.rule_id LIMIT %s', (revision, ctx.account_id, space_id, rule_id, rule_id, *page_args, limit + 1))
             return self._page(cur.fetchall(), limit, 'rule_id', binding)
 
     def set_acl(self, ctx, space_id, payload, *, expected_rev, request_id=None):
@@ -618,7 +625,8 @@ class SpaceRepository(SpaceJobRepository):
         with self.transaction(ctx.account_id, write=False) as cur:
             self._space(cur, ctx, space_id, manage=True)
             cursor, binding = self._paging(cur, ctx, ['jobs', space_id, rule_id, generation, job_id, state], cursor)
-            cur.execute('SELECT job_id,rule_id,rule_rev,operation,generation,state,attempts,result,last_error,created_at,updated_at FROM space_jobs WHERE account_id=%s AND space_id=%s AND (%s IS NULL OR rule_id=%s) AND (%s IS NULL OR generation>=%s) AND (%s IS NULL OR job_id=%s) AND (%s IS NULL OR state=%s) AND job_id>%s ORDER BY job_id LIMIT %s', (ctx.account_id, space_id, rule_id, rule_id, generation, generation, job_id, job_id, state, state, cursor or '', limit + 1))
+            page_sql, page_args = _cursor_clause("job_id", cursor)
+            cur.execute(f'SELECT job_id,rule_id,rule_rev,operation,generation,state,attempts,result,last_error,created_at,updated_at FROM space_jobs WHERE account_id=%s AND space_id=%s AND (%s IS NULL OR rule_id=%s) AND (%s IS NULL OR generation>=%s) AND (%s IS NULL OR job_id=%s) AND (%s IS NULL OR state=%s){page_sql} ORDER BY job_id LIMIT %s', (ctx.account_id, space_id, rule_id, rule_id, generation, generation, job_id, job_id, state, state, *page_args, limit + 1))
             return self._page(cur.fetchall(), limit, 'job_id', binding)
 
     def list_audit(self, ctx, space_id, limit=50, cursor=None, action=None, rule_id=None, item_id=None, from_time=None, until=None):
@@ -626,7 +634,8 @@ class SpaceRepository(SpaceJobRepository):
         with self.transaction(ctx.account_id, write=False) as cur:
             self._space(cur, ctx, space_id, manage=True)
             cursor, binding = self._paging(cur, ctx, ['audit', space_id, action, rule_id, item_id, from_time, until], cursor)
-            cur.execute("SELECT * FROM cp_audit_logs WHERE account_id=%s AND target=%s AND log_id>%s AND (%s IS NULL OR action=%s) AND (%s IS NULL OR details->>'rule_id'=%s) AND (%s IS NULL OR details->>'item_id'=%s) AND (%s IS NULL OR timestamp>=%s::timestamptz) AND (%s IS NULL OR timestamp<=%s::timestamptz) ORDER BY log_id LIMIT %s", (ctx.account_id, 'space:' + space_id, cursor or '', action, action, rule_id, rule_id, item_id, item_id, from_time, from_time, until, until, limit + 1))
+            page_sql, page_args = _cursor_clause("log_id", cursor)
+            cur.execute(f"SELECT * FROM cp_audit_logs WHERE account_id=%s AND target=%s{page_sql} AND (%s IS NULL OR action=%s) AND (%s IS NULL OR details->>'rule_id'=%s) AND (%s IS NULL OR details->>'item_id'=%s) AND (%s IS NULL OR timestamp>=%s::timestamptz) AND (%s IS NULL OR timestamp<=%s::timestamptz) ORDER BY log_id LIMIT %s", (ctx.account_id, 'space:' + space_id, *page_args, action, action, rule_id, rule_id, item_id, item_id, from_time, from_time, until, until, limit + 1))
             return self._page(cur.fetchall(), limit, 'log_id', binding)
 
     def visible_items(self, ctx, space_ids=None, uris=None, limit=100, *, item_ids=None, query=None, kind=None, after='', hydrate=True):
@@ -649,7 +658,7 @@ class SpaceRepository(SpaceJobRepository):
                 WHERE s.account_id=%(account)s AND s.space_id=ANY(%(spaces)s)
                   AND s.state='ACTIVE' AND s.deleted_at IS NULL
                   AND (%(admin)s OR s.owner_user_id=%(user)s OR member.principal IS NOT NULL)
-                  AND (%(agent)s='' OR EXISTS (
+                  AND (%(agent)s IS NULL OR EXISTS (
                       SELECT 1 FROM cp_agents ag JOIN cp_users owner
                         ON owner.account_id=ag.account_id AND owner.user_id=ag.owner_user_id AND owner.status='active'
                       JOIN space_members am ON am.account_id=ag.account_id AND am.agent_id=ag.agent_id
@@ -658,7 +667,7 @@ class SpaceRepository(SpaceJobRepository):
                         AND (ag.owner_user_id=%(user)s OR %(admin)s OR %(agent_visible)s)))
                 ORDER BY s.space_id""", {
                     'account': ctx.account_id, 'spaces': space_ids, 'user': ctx.user_id,
-                    'principal': 'user:' + ctx.user_id, 'agent': ctx.agent_id or '',
+                    'principal': 'user:' + ctx.user_id, 'agent': ctx.agent_id or None,
                     'admin': self._admin(ctx) and user['role'] == 'admin',
                     'agent_visible': ('agent:' + (ctx.agent_id or '')) in ctx.visible_owner_spaces,
                 })
@@ -682,14 +691,16 @@ class SpaceRepository(SpaceJobRepository):
             return []
         params = {'account': ctx.account_id, 'user': ctx.user_id,
                   'user_principal': 'user:' + ctx.user_id,
-                  'agent': ctx.agent_id or '', 'agent_principal': 'agent:' + (ctx.agent_id or ''),
+                  'agent': ctx.agent_id or None, 'agent_principal': 'agent:' + (ctx.agent_id or ''),
                   'agent_visible': ('agent:' + (ctx.agent_id or '')) in ctx.visible_owner_spaces,
-                  'inspect': inspect, 'after': after, 'spaces': space_ids, 'uris': uris, 'items': item_ids, 'query': query or '', 'kind': kind,
+                  'inspect': inspect, 'spaces': space_ids, 'uris': uris, 'items': item_ids, 'query': query or None, 'kind': kind,
                   'limit': max(1, min(int(limit), 2000))}
         projection = "i.item_id,i.space_id,i.uri,i.kind,n.version,v.spec->'privacy_policy' AS _privacy_policy,json_build_object('agfs_content',(n.metadata->'agfs_content')::json) AS metadata"
         if hydrate:
             projection = """i.*,n.content,n.abstract,n.overview,n.metadata,n.version,v.spec->'privacy_policy' AS _privacy_policy,
   (SELECT count(*) FROM space_item_sources counts WHERE counts.account_id=i.account_id AND counts.space_id=i.space_id AND counts.item_id=i.item_id) AS source_count"""
+        page_sql, page_args = _cursor_clause("i.item_id", after, named=True)
+        params.update(page_args)
         item_source = 'space_items'
         uri_filter = 'AND (%(uris)s IS NULL OR i.uri=ANY(%(uris)s))'
         if self.dialect.name == 'opengauss' and uris is not None:
@@ -706,14 +717,14 @@ JOIN context_nodes n ON n.account_id=i.account_id AND n.uri=i.uri
 JOIN cp_accounts a ON a.account_id=i.account_id AND a.status='active'
 JOIN cp_users u ON u.account_id=i.account_id AND u.user_id=%(user)s AND u.status='active'
 LEFT JOIN space_members m ON m.account_id=i.account_id AND m.space_id=i.space_id AND m.principal=%(user_principal)s
-WHERE i.account_id=%(account)s AND i.item_id>%(after)s AND n.owner_space LIKE 'space:%%'
+WHERE i.account_id=%(account)s{page_sql} AND n.owner_space LIKE 'space:%%'
   AND s.deleted_at IS NULL AND rules.deleted_at IS NULL
   AND ((%(inspect)s AND (u.role='admin' OR s.owner_user_id=%(user)s OR m.role='manager')
         AND i.state<>'PURGED') OR
        (s.state='ACTIVE' AND i.state='ACTIVE' AND n.status='ACTIVE' AND i.expires_at>NOW()
         AND n.metadata->>'shared_projection_ready'='true'
         AND n.metadata->>'indexed_content_rev'=n.version::text))
-  AND (%(query)s='' OR to_tsvector('simple',n.abstract||' '||n.content) @@ plainto_tsquery('simple',%(query)s)
+  AND (%(query)s IS NULL OR to_tsvector('simple',n.abstract||' '||n.content) @@ plainto_tsquery('simple',%(query)s)
        OR strpos(lower(n.abstract||' '||n.content),lower(%(query)s))>0)
   AND (%(kind)s IS NULL OR i.kind=%(kind)s)
   AND (%(spaces)s IS NULL OR i.space_id=ANY(%(spaces)s))
@@ -723,7 +734,7 @@ WHERE i.account_id=%(account)s AND i.item_id>%(after)s AND n.owner_space LIKE 's
        OR (m.principal IS NOT NULL AND (i.acl_mode='inherit' OR EXISTS(
            SELECT 1 FROM space_read_acl r WHERE r.account_id=i.account_id AND r.space_id=i.space_id
            AND r.item_id=i.item_id AND r.principal=%(user_principal)s))))
-  AND (%(agent)s='' OR EXISTS(
+  AND (%(agent)s IS NULL OR EXISTS(
       SELECT 1 FROM cp_agents ag JOIN cp_users agent_owner ON agent_owner.account_id=ag.account_id
       AND agent_owner.user_id=ag.owner_user_id AND agent_owner.status='active'
       JOIN space_members am ON am.account_id=ag.account_id
@@ -749,7 +760,7 @@ WHERE i.account_id=%(account)s AND i.item_id>%(after)s AND n.owner_space LIKE 's
            OR grantor.user_id IS NULL OR (sa.agent_id IS NOT NULL AND agent_owner.user_id IS NULL)
            OR {source_grantor_predicate('b.principal', 'sa.owner_user_id')} IS NOT TRUE
            OR source.uri IS NULL OR source.status<>'ACTIVE' OR source.version<>x.source_content_rev
-           OR COALESCE(source.metadata->>'shared_source_epoch','')<>x.source_epoch))
+           OR ogmemory_source_epoch(source.metadata->>'shared_source_epoch')<>ogmemory_source_epoch(x.source_epoch)))
 ORDER BY i.item_id LIMIT %(limit)s
 """
         with self._authorized_query_scope(cur):
@@ -796,7 +807,8 @@ ORDER BY i.item_id LIMIT %(limit)s
             cursor, _ = self._paging(cur, ctx, scope, cursor)
             inspect = space['capabilities']['manage_space'] and state != 'ACTIVE'
             if inspect:
-                cur.execute("SELECT i.* FROM space_items i JOIN space_rules r USING(account_id,space_id,rule_id) WHERE i.account_id=%s AND i.space_id=%s AND i.kind='experience' AND r.deleted_at IS NULL AND (%s IS NULL OR i.item_id=%s) AND (%s IS NULL OR i.state=%s) AND i.item_id>%s ORDER BY i.item_id LIMIT %s", (ctx.account_id, space_id, item_id, item_id, state, state, cursor, limit + 1))
+                page_sql, page_args = _cursor_clause("i.item_id", cursor)
+                cur.execute(f"SELECT i.* FROM space_items i JOIN space_rules r USING(account_id,space_id,rule_id) WHERE i.account_id=%s AND i.space_id=%s AND i.kind='experience' AND r.deleted_at IS NULL AND (%s IS NULL OR i.item_id=%s) AND (%s IS NULL OR i.state=%s){page_sql} ORDER BY i.item_id LIMIT %s", (ctx.account_id, space_id, item_id, item_id, state, state, *page_args, limit + 1))
                 rows = json_value(cur.fetchall())
                 candidates = self._visible_rows(cur, ctx, [space_id], uris=[row['uri'] for row in rows], limit=limit + 1, inspect=True)
             else:

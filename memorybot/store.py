@@ -205,6 +205,14 @@ def _advisory_lock_id(identity: str) -> int:
     return int.from_bytes(hashlib.sha256(identity.encode()).digest()[:8], "big", signed=True)
 
 
+def _logical_row(table, row):
+    result = dict(row)
+    if table == "bot_identity":
+        for key in ("description", "display_name"):
+            result[key] = result[key] or ""
+    return result
+
+
 class UnitOfWork:
     """A short SQL transaction scoped to account and optionally user.
 
@@ -285,7 +293,7 @@ class UnitOfWork:
             params,
         )
         row = self.cursor.fetchone()
-        return dict(row) if row else None
+        return _logical_row(table, row) if row else None
 
     def list(
         self,
@@ -315,7 +323,7 @@ class UnitOfWork:
             ),
             params + [max(0, limit), max(0, offset)],
         )
-        return [dict(row) for row in self.cursor.fetchall()]
+        return [_logical_row(table, row) for row in self.cursor.fetchall()]
 
     def _lock_references(self, table: str, values: dict) -> set[str]:
         if self.account_id is None:
@@ -374,7 +382,7 @@ class UnitOfWork:
             ),
             [_adapt(values[key]) for key in columns],
         )
-        row = dict(self.cursor.fetchone())
+        row = _logical_row(table, self.cursor.fetchone())
         self._track_missing_references(table, missing, [row])
         return row
 
@@ -405,7 +413,7 @@ class UnitOfWork:
         )
         rows = self.cursor.fetchall()
         self._track_missing_references(table, missing, rows)
-        return dict(rows[0]) if rows else None
+        return _logical_row(table, rows[0]) if rows else None
 
     def delete(self, table: str, filters: dict) -> int:
         where, params = self._where(filters)
@@ -458,11 +466,14 @@ class BotStore:
 
     def initialize(self) -> None:
         schema = SCHEMA_PATH.read_text(encoding="utf-8")
-        version = "memorybot-schema:" + hashlib.sha256(schema.encode()).hexdigest()
         for attempt in range(20):
             try:
                 with self.pool.schema_connection() as conn, self._transaction_on(conn, None) as tx:
+                    with conn.cursor() as cursor:
+                        ddl = self.pool.sql_dialect.schema_ddl(cursor, schema)
+                    version = "memorybot-schema:" + hashlib.sha256(ddl.encode()).hexdigest()
                     tx.advisory_lock("memorybot.admission")
+                    self.pool.sql_dialect.prepare_namespace(tx.cursor)
                     tx.advisory_lock("memorybot.schema.v1")
                     tx.cursor.execute(
                         "SELECT obj_description(c.oid, 'pg_class') AS version FROM pg_class c "
@@ -483,9 +494,7 @@ class BotStore:
                                 sql.SQL(", ").join(_key(table) for table in sorted(existing))
                             )
                         )
-                    with tx.connection.cursor() as cursor:
-                        self.pool.sql_dialect.validate_connection(cursor)
-                    tx.cursor.execute(self.pool.sql_dialect.prepare_schema(schema))
+                    self.pool.sql_dialect.execute_schema_ddl(tx.cursor, ddl)
                     tx.cursor.execute("COMMENT ON TABLE bot_task IS %s", (version,))
                 return
             except psycopg2.Error as error:

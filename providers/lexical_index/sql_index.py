@@ -6,6 +6,7 @@ import hashlib
 import json
 import re
 import threading
+import time
 import uuid
 from collections.abc import Iterable, Sequence
 from contextlib import contextmanager
@@ -30,9 +31,11 @@ from fs.sql_adapter.pool import (
     PoolAdapterMixin,
     grant_schema_access,
     pooled_sql_transaction,
+    resolve_owner_namespace,
     validate_runtime_role,
 )
 from fs.sql_adapter.postgresql_dialect import PostgreSQLDialect
+from fs.sql_adapter.resource_identity import RuntimeSchema, runtime_grant_roles
 from providers.lexical_index.connection_pool import LexicalConnectionPool
 from providers.tenant_index import active_account, bind_index_scope, index_scope
 from retrieval.owner_scope import expand_owner_space_aliases
@@ -183,6 +186,11 @@ class SQLNativeProjectionStore:
         self._closed = False
         self._closing = False
         self._close_lock = threading.Lock()
+        self._owner_namespace = resolve_owner_namespace(
+            self._schema_dialect, schema_connection_string, time.monotonic() + (connect_timeout_seconds or 10)
+        )
+        if pool is None:
+            connection_string = RuntimeSchema(self._owner_namespace, schema_grant_roles or None).dsn(connection_string)
         self._shared_pool = pool or LexicalConnectionPool(
             connection_string,
             pool_size=pool_size,
@@ -689,25 +697,24 @@ class SQLNativeProjectionStore:
             return ok
 
     def _connection_target(self, conn, *, grant_target_schema="", grant_roles=()):
-        from fs.sql_adapter.resource_identity import sql_database_target
-
         try:
-            return sql_database_target(
-                conn, grant_target_schema=grant_target_schema, grant_roles=grant_roles,
-            )[:2]
+            namespace = getattr(self, "_owner_namespace", None) if grant_target_schema else None
+            plan = RuntimeSchema(namespace, grant_roles)
+            return plan.target(conn, existing_schema=grant_target_schema)[:2]
         finally:
             self._rollback_preserving(conn)
 
     def _ensure_schema(self) -> None:
         with self._schema_connection() as conn:
             if getattr(self, "_schema_connection_string", None):
-                schema_target = self._connection_target(conn)
+                database, current = self._connection_target(conn)
+                schema_target = (database, self._owner_namespace or current)
                 runtime_conn = self._borrow_unscoped()
                 try:
+                    if self._owner_namespace:
+                        self._schema_grant_roles = runtime_grant_roles(runtime_conn, self._schema_grant_roles)
                     runtime_target = self._connection_target(
-                        runtime_conn,
-                        grant_target_schema=schema_target[1],
-                        grant_roles=tuple(getattr(self, "_schema_grant_roles", ())),
+                        runtime_conn, grant_target_schema=schema_target[1], grant_roles=self._schema_grant_roles,
                     )
                 finally:
                     self._return(runtime_conn)
@@ -721,6 +728,7 @@ class SQLNativeProjectionStore:
     def _create_schema(self, conn) -> None:
         try:
             with conn.cursor() as cur:
+                self._schema_dialect.prepare_namespace(cur)
                 _acquire_schema_lock(cur, self._table)
                 cur.execute(
                     """
@@ -1661,7 +1669,7 @@ class SQLNativeProjectionStore:
                 conn = self._shared_pool.open_connection(self._schema_connection_string)
             try:
                 yield conn
-                grant_schema_access(conn, self._schema_grant_roles)
+                grant_schema_access(conn, self._schema_grant_roles, expected_schema=self._owner_namespace)
             finally:
                 conn.close()
         else:

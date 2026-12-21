@@ -31,9 +31,15 @@ class DialectCapabilities:
     lock_timeout_parameter: str | None = "lock_timeout"
 
 
+def supports_namespace_probe(driver: SQLDriver) -> bool:
+    """The search_path probe and runtime DSN rewrite require psycopg2."""
+    return driver.name == "psycopg2"
+
+
 class SQLDialect(ABC):
     """Own database-specific SQL syntax, locking, schema, and DML strategies."""
 
+    null_safe_equal_operator = "IS NOT DISTINCT FROM"
     name: str
     driver_name: str = "psycopg2"
     capabilities: DialectCapabilities = DialectCapabilities()
@@ -49,19 +55,42 @@ class SQLDialect(ABC):
     # Connection, tenant, timeout, and locking lifecycle
     # ------------------------------------------------------------------
 
+    def namespace_query(self) -> str | None:
+        """For psycopg2 only, predict the schema selected by prepare_namespace without DDL."""
+        return None
+
+    def prepare_namespace(self, cursor: Any) -> None:
+        return None
+
+    def upgrade_vector_table(self, cursor: Any, table: str, uri_columns: tuple[str, ...]) -> None:
+        """Upgrade an existing vector table before reinstalling its policy."""
+        return None
+
     def prepare_schema(self, schema_sql: str) -> str:
         return schema_sql
 
-    def apply_schema(self, cursor: Any, schema_sql: str) -> None:
-        from fs.sql_adapter.schema import split_postgres_schema_statements
+    def schema_ddl(self, cursor: Any, schema_sql: str) -> str:
+        """Render the complete DDL for this connection, including migrations."""
+        return self.prepare_schema(schema_sql)
 
+    def apply_schema(self, cursor: Any, schema_sql: str) -> None:
+        self.execute_schema_ddl(cursor, self.schema_ddl(cursor, schema_sql))
+
+    @staticmethod
+    def _standard_conforming_strings(cursor: Any) -> bool:
         conn = getattr(cursor, "connection", None)
         status = getattr(conn, "get_parameter_status", None)
         if status is None:
             status = getattr(getattr(conn, "info", None), "parameter_status", None)
         setting = status("standard_conforming_strings") if callable(status) else None
+        return setting != "off"
+
+    def execute_schema_ddl(self, cursor: Any, ddl: str) -> None:
+        """Execute an already rendered schema, respecting driver statement boundaries."""
+        from fs.sql_adapter.schema import split_postgres_schema_statements
+
         for statement in split_postgres_schema_statements(
-            self.prepare_schema(schema_sql), standard_conforming_strings=setting != "off"
+            ddl, standard_conforming_strings=self._standard_conforming_strings(cursor)
         ):
             cursor.execute(statement)
 

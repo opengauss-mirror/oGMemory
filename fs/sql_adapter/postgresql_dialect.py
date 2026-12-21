@@ -9,6 +9,7 @@ from contextlib import contextmanager
 from typing import Any
 from uuid import uuid4
 
+from fs.sql_adapter.column_upgrade import column_upgrade_sql
 from fs.sql_adapter.dialect import POSTGRESQL, DialectCapabilities, SQLDialect
 from fs.sql_adapter.outbox_receipt import PROJECTION_RECEIPT_SQL
 
@@ -54,16 +55,22 @@ class PostgreSQLDialect(SQLDialect):
     # Connection, schema, tenant, timeout, and locking lifecycle
     # ------------------------------------------------------------------
 
+    def upgrade_vector_table(self, cursor: Any, table: str, uri_columns: tuple[str, ...]) -> None:
+        # Projection URIs include suffixes such as /content.md beyond the node limit.
+        cursor.execute(column_upgrade_sql(
+            {(table, column): None for column in uri_columns}, {(table, "tenant_isolation")}
+        ))
+
     def _prepare_control_plane_ddl(self, ddl: str) -> str:
         return ddl
 
     def apply_control_plane_schema(self, conn: Any, schema_sql: str) -> None:
         ddl = schema_sql.split("-- BEGIN CONTROL PLANE", 1)[1].split("-- END CONTROL PLANE", 1)[0]
-        ddl = self._prepare_control_plane_ddl(ddl)
         with conn.cursor() as cur:
-            self.validate_connection(cur)
+            self.prepare_namespace(cur)
+            ddl = self._prepare_control_plane_ddl(ddl)
             self.acquire_xact_lock(cur, _CONTROL_PLANE_LOCK_KEY)
-            cur.execute(ddl)
+            self.apply_schema(cur, ddl)
         conn.commit()
 
     def schema_target(

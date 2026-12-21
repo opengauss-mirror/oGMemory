@@ -11,7 +11,7 @@ import threading
 from contextlib import contextmanager, nullcontext
 from pathlib import Path
 
-from fs.sql_adapter.dialect import SQLDialect, resolve_sql_dialect
+from fs.sql_adapter.dialect import SQLDialect, resolve_sql_dialect, supports_namespace_probe
 from fs.sql_adapter.pool import (
     mark_connection_unusable,
     sql_connection_reusable,
@@ -428,6 +428,9 @@ def ensure_schema(conn, dialect: str | SQLDialect = "postgresql") -> None:
             "(DDL causes an implicit commit)"
         )
     with schema_autocommit(driver, raw, True) if idle else nullcontext():
+        if supports_namespace_probe(driver) and adapter.namespace_query():
+            with conn.cursor() as cur:
+                adapter.prepare_namespace(cur)
         target = _schema_target(conn, raw, adapter, in_transaction=not idle)
         # Caller transactions can already hold DDL locks awaited by an idle initializer.
         # Keep their subsequent DDL in database lock ordering alone.

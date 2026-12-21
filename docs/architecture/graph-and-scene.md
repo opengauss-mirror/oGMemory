@@ -110,7 +110,7 @@ COMMIT;
 
 ### 3.1 存储与配置边界
 
-- 复用 `SQLContextFS` 连接池（支持 PostgreSQL 及 PG 兼容模式的 openGauss），持久化场景快照、聚合任务、通知去重键与每 owner 配置历史。
+- 复用 `SQLContextFS` 连接池（支持 PostgreSQL 及 [openGauss](../OGMEMORY_ENV.md#opengauss-700-版本兼容性与空库验收)），持久化场景快照、聚合任务、通知去重键与每 owner 配置历史。
 - 可选启用场景词法索引（`scene.options.lexical_enabled: true`），复用已配置的 openGauss 原生 BM25 provider，独立表名为 `scene_lexical_v1`，且支持按 `(account_id, owner_space)` 运行时热更新。
 
 ### 3.2 Outbox 租约驱动聚类流水线

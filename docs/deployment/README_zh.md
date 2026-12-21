@@ -26,7 +26,7 @@ flowchart LR
     end
 
     subgraph Storage["存储、索引与外部依赖"]
-        SQL["SQL 主存储与控制面 — openGauss (PG 兼容) / PostgreSQL 16"]
+        SQL["SQL 主存储与控制面 — openGauss / PostgreSQL 16"]
         AGFS["AGFS 存储 (native 或 HTTP :1833) + 可选 CacheFS (Redis / DynamicProvider)"]
         Vec["向量索引 — openGauss Vector / pgvector / Milvus / Chroma"]
         Lex["词法倒排索引 (可选) — openGauss 原生 BM25 / SQLite FTS5"]
@@ -105,7 +105,7 @@ flowchart LR
 
 | 主存储（`storage.backend`） | 向量数据库（`vector_db.type`） | 倒排索引（`retrieval.inverted_index.provider`） | 说明 |
 | --- | --- | --- | --- |
-| `sql`（openGauss PG 兼容模式或 PostgreSQL 16） | `opengauss`（openGauss Vector 或 PG+pgvector） | `none`、`sqlite_fts`（共享文件 `options.path`）或 `opengauss_native`（仅 RC3/LTS） | 推荐用于生产部署、多 Worker 扩展、团队空间与 memoryBot。 |
+| `sql`（[openGauss](../OGMEMORY_ENV.md#opengauss-700-版本兼容性与空库验收)或 PostgreSQL 16） | `opengauss`（openGauss Vector 或 PG+pgvector） | `none`、`sqlite_fts`（共享文件 `options.path`）或 `opengauss_native`（仅 RC3/LTS） | 推荐用于生产部署、多 Worker 扩展、团队空间与 memoryBot。 |
 | `sql` | `milvus`（外部 Milvus 2.6，安装 `.[milvus]`） | `none`、`sqlite_fts`（或配 openGauss RC3/LTS DSN 用 `opengauss_native`） | Docker 构建需传入 `--build-arg VECTOR_DB_EXTRA=milvus`，详见 [Milvus 向量索引](../integrations/backends/milvus.md)。 |
 | `sql` | `chroma`（仅本地/headless 模式） | `none` 或 `sqlite_fts` | 适用于单机本地部署；Docker 向导仅支持 `opengauss` 或 `milvus`。 |
 | `agfs`（native `libagfsbinding.so` 或 HTTP `:1833`） | `opengauss`、`milvus`、`chroma` 或 `memory` | `none`、`sqlite_fts` 或 `opengauss_native`（仅 RC3/LTS） | 使用 `Dockerfile.standalone` 内置 AGFS 时必须显式指定 `--target standalone-agfs`。 |
@@ -113,25 +113,14 @@ flowchart LR
 
 ### 3.2 openGauss 版本兼容性（`7.0.0-RC2` / `7.0.0-RC3` / `7.0.0 LTS`）
 
-所有承载 oGMemory 数据的 openGauss 数据库均须使用 UTF8 编码与 PG 兼容模式，并在配置中设置 `storage.dialect: opengauss`：
-
-```sql
-CREATE DATABASE ogmemory TEMPLATE template0 ENCODING 'UTF8' DBCOMPATIBILITY 'PG';
-```
-
-| openGauss 版本 | 首次部署与团队空间（Shared Spaces） | 原生 BM25（`opengauss_native`） |
-| --- | --- | --- |
-| **7.0.0-RC2** | 支持纯 SQL 存储（`storage.backend: sql`），以及 SQL 控制面/元数据 + AGFS 正文（`storage.backend: agfs` + `storage.connection_string`）。 | **初始化时拒绝并报最低版本错误**（RC2 重建提交存在实例崩溃风险）。部署时必须设 `retrieval.inverted_index.provider: none` 与 `retrieval.hybrid_enabled: false`。 |
-| **7.0.0-RC3 / 7.0.0 LTS** | 支持上述两种存储模式。 | **完整支持**（写入、更新、作用域重建、重建后检索与并发写入）。 |
-
-完整的 RC2/RC3 配置片段与空库 `pytest` 验收命令，请直接查阅 [配置参考 — 主存储后端与 openGauss 版本兼容](../OGMEMORY_ENV.md#主存储后端storage与-opengauss-版本兼容)。
+建库命令、兼容模式、团队空间和原生 BM25 的版本要求及空库验收步骤见[openGauss 版本矩阵](../OGMEMORY_ENV.md#opengauss-700-版本兼容性与空库验收)。
 
 ### 3.3 特性对后端的要求
 
 | 特性能力 | 存储与数据库要求 | 附加运行时要求 |
 | --- | --- | --- |
 | **memoryBot**（`bot.enabled: true`） | **同时支持** `storage.backend: sql`（正文、向量和 Bot 状态表同库 openGauss）与 `storage.backend: agfs` + 任意向量库（openGauss / Milvus / Chroma）。Bot 会话、计划与任务状态表统一通过 `storage.connection_string` 落库 SQL；上传原件与生成文件统一经由 **AGFS HTTP**（`bot.files.base_url` + `bot.files.mount_prefix`）读写（即使核心存储采用 native AGFS 模式亦然）。 | 须开启 `auth.role_control_enabled: true`、安装 `uv sync --extra bot`，并运行后台 `ogmem bot worker`。详见 [memoryBot 长期记忆助手](../features.md#memorybot-长期记忆助手)。 |
-| **团队空间**（`shared_spaces.enabled: true`） | 须提供 SQL 数据库（`storage.connection_string`，openGauss `DBCOMPATIBILITY 'PG'` 或 PostgreSQL）；记忆正文支持 `sql` 或 `agfs`。与 `retrieval.mode: vector_free` 互斥。 | 须开启 `auth.role_control_enabled: true` 并通过 `server.management_app`（或同源 `/management` 挂载）提供管理面；多副本部署需共享相同的 `OGMEM_SPACE_CURSOR_SECRET`。详见 [团队共享空间](../features.md#团队共享空间team-shared-spaces)。 |
+| **团队空间**（`shared_spaces.enabled: true`） | 须提供 SQL 数据库（`storage.connection_string`，[openGauss](../OGMEMORY_ENV.md#opengauss-700-版本兼容性与空库验收) 或 PostgreSQL）；记忆正文支持 `sql` 或 `agfs`。与 `retrieval.mode: vector_free` 互斥。 | 须开启 `auth.role_control_enabled: true` 并通过 `server.management_app`（或同源 `/management` 挂载）提供管理面；多副本部署需共享相同的 `OGMEM_SPACE_CURSOR_SECRET`。详见 [团队共享空间](../features.md#团队共享空间team-shared-spaces)。 |
 | **知识库 / 文档资源**（`knowledge_base.mode`） | 当前仅支持 `knowledge_base.mode: external`（`provider: ragflow`）配合 SQL 控制面（`storage.connection_string`）。**默认 `knowledge_base.mode: local` 不可用，调用文档接口会返回 HTTP `503`**。 | 须开启 `auth.role_control_enabled: true` 并设置 `OGMEM_KNOWLEDGE_BASE_EXTERNAL_API_KEY`。 |
 | **Agent 技能沉淀**（`skills.sedimentation.enabled: true`） | 支持 SQL（单机或多实例协同）或 AGFS（**仅支持单进程**，须设 `service.workers: 1`）。与 `vector_free` 互斥。 | Trace Hook 需开启内容采集（`OGMEM_TRACE_CAPTURE_CONTENT=1`）。 |
 | **AGFS CacheFS**（`cachefs.enabled: true`） | 在 `agfs-server -c` 配置文件中按需开启（默认关闭）；仅适用于单 AGFS 实例独占写入的 LocalFS、S3FS 或 SQLite 版 SQLFS。 | 需配套 Redis（跨主机建议使用 `rediss://`）或可信 C `DynamicProvider`。详见 [特性使用指南](../features.md) 与 [系统设计文档](../architecture/README_zh.md)。 |

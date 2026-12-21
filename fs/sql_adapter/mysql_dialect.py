@@ -49,6 +49,7 @@ class SchemaLockTimeoutError(TimeoutError, RuntimeError):
     """Timed out waiting for a MySQL named schema lock."""
 class MySQLDialect(SQLDialect):
     """Complete MySQL 8.0.17+ dialect implementation using PyMySQL."""
+    null_safe_equal_operator = "<=>"
     name, driver_name, migration_admin_query, supports_batch_claim, lock_timeout_parameter = MYSQL, "pymysql", None, False, None
     capabilities = DialectCapabilities(False, False, False, False, False, False, False, False, _XACT_LOCK_SLOT_COUNT, None)
     def _adapt_mysql_json(self, value: Any) -> Any: return value if value is None or isinstance(value, str) else self.driver.adapt_json(getattr(value, "adapted", value))

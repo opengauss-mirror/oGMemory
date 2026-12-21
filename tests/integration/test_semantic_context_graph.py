@@ -84,11 +84,13 @@ def test_sql_projection_outbox_and_live_retrieval(graph_db):
     pipe._run_planner = Mock(return_value=[TypedQuery("fact","MEMORY",[],top_k=1)])
     pipe._run_seed = Mock(return_value=SeedResult(query_vector=[1.,0.]))
     pipe._run_expand = Mock(return_value=[LeafHit(a.uri,1.,abstract="Fact a",owner_space="user:alice")])
-    result = pipe.run("fact",ctx,collect_graph_supplement=True)
+    from core.tenant_scope import DBTenantScope, tenant_scope
+    with tenant_scope(DBTenantScope.from_context(ctx)):
+        result = pipe.run("fact",ctx,collect_graph_supplement=True)
     assert [h.uri for h in result.hits] == [a.uri,b.uri]
     assert result.hits[1].content_excerpt == "Details b"
     assert result.trace.graph_expansion["two_hop_supplement"]["selected"][0]["uri"] == c.uri
-    records = index.get_records([IndexRecord.generate_id(a.uri,0),"missing"])
+    records = index.get_records([IndexRecord.generate_id(a.uri,0),"missing"], account_id=ctx.account_id)
     assert records[0].metadata["_embedding"] == [1.,0.] and records[1] is None
     with pytest.raises(AccessDeniedError):
         store.get_traversal_neighbors(a.uri,replace(ctx,user_id="mallory"),embedding_profile=profile)
@@ -187,7 +189,7 @@ def test_real_extraction_writer_and_index_pipeline_keeps_descriptors(graph_db):
     assert stats["failed"] == 0
     source = result["plans"][0]["target_uri"]
     assert store.get_relation_neighbors(source,ctx)[0].edge_projection is not None
-    descriptor = index.get_record(IndexRecord.generate_id(source,3))
+    descriptor = index.get_record(IndexRecord.generate_id(source,3), account_id=ctx.account_id)
     assert descriptor.level == 3 and descriptor.metadata["record_kind"] == "update_activation"
 
 

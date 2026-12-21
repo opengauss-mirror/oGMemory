@@ -52,7 +52,7 @@ When using the openGauss vector backend, verify that the target environment can 
 1. On each machine that needs to run the offline migration service, allow in-flight writes, archives, and flushes to finish, then stop the business HTTP, MCP, management gateway, and background worker processes (including `IndexService` and `ogmem bot worker`). Stop source services for an offline export and target services for an offline import.
 2. Prepare an **empty** target canonical store and persistent vector database, and configure target models. Every path component of AGFS nodes and archives is capped at **255 UTF-8 bytes** (verified during preflight and import). Existing vector tables or collections must match the target embedding dimension; the in-memory `memory` vector backend cannot be used as an import target.
 3. Configure target identity and access control. Migration preserves account, user, and agent identifiers, but **never copies credentials or database connection strings**.
-4. Full-instance SQL migration requires a role that bypasses tenant RLS: PostgreSQL `superuser` or openGauss `SYSADMIN`. Target openGauss databases must be created with `DBCOMPATIBILITY 'PG'` and `ENCODING 'UTF8'`.
+4. Full-instance SQL migration requires a role that bypasses tenant RLS: PostgreSQL `superuser` or openGauss `SYSADMIN`. For target database requirements, see the [openGauss version matrix](../OGMEMORY_ENV_en.md#opengauss-700-version-matrix--empty-db-acceptance).
 
 The archive includes data only up to the snapshot. For a full cutover, stop source business writes before taking the final snapshot and keep them stopped until target verification and the client cutover are complete.
 

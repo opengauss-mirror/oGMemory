@@ -752,7 +752,7 @@ def test_cli_edit_changes_identity_and_prevents_resume(tmp_path, monkeypatch, cl
     [
         ("openGauss 7.0.0", "PG", True),
         ("PostgreSQL 16", "PG", False),
-        ("openGauss 7.0.0", "A", False),
+        ("openGauss 7.0.0", "A", True),
     ],
 )
 def test_database_checks_engine_mode_and_cleans_up(
@@ -808,7 +808,7 @@ def test_database_checks_engine_mode_and_cleans_up(
             )
             evidence = prepare.read_json(tmp_path / "database.json")
             assert evidence["dialect"] == "opengauss"
-            assert evidence["sql_compatibility"] == "PG"
+            assert evidence["sql_compatibility"] == compatibility
 
     if valid:
         exercise()
@@ -816,7 +816,7 @@ def test_database_checks_engine_mode_and_cleans_up(
         with pytest.raises(RuntimeError, match="requires openGauss"):
             exercise()
         assert not (tmp_path / "database.json").exists()
-    assert any("DBCOMPATIBILITY 'PG'" in str(arg) for call in calls for arg in call)
+    assert any("CREATE DATABASE swebench OWNER swebench;" in str(arg) for call in calls for arg in call)
     assert "GS_USERNAME=swebench" in (private / "opengauss.env").read_text()
     cleanup.assert_called_once()
     assert prepare.read_json(tmp_path / "cleanup.json")["removed"] is True

@@ -57,7 +57,7 @@ CREATE INDEX IF NOT EXISTS idx_oe_pending ON outbox_events (account_id, status, 
 DO $$ BEGIN
     IF NOT EXISTS (
         SELECT 1 FROM information_schema.columns
-        WHERE table_name = 'outbox_events' AND column_name = 'seq'
+        WHERE table_schema = current_schema() AND table_name = 'outbox_events' AND column_name = 'seq'
     ) THEN
         CREATE SEQUENCE IF NOT EXISTS outbox_events_seq_seq;
         ALTER TABLE outbox_events ADD COLUMN seq BIGINT NOT NULL DEFAULT nextval('outbox_events_seq_seq');
@@ -96,7 +96,7 @@ BEGIN
         WHERE table_schema = current_schema()
           AND table_name = 'relation_edges'
           AND column_name = 'relation_type'
-          AND data_type = 'character varying'
+          AND data_type IN ('character varying', 'nvarchar2')
           AND character_maximum_length < 256
     ) THEN
         ALTER TABLE relation_edges ALTER COLUMN relation_type TYPE VARCHAR(256);
@@ -352,17 +352,17 @@ DO $$ BEGIN
 END $$;
 CREATE POLICY tenant_isolation ON context_nodes
     USING (account_id = current_setting('app.account_id', true)
-    AND (
-        current_setting('app.scope_mode', true) IN ('tenant_admin', 'system_worker')
-        OR (owner_space <> '' AND owner_space = ANY(
-            COALESCE(NULLIF(current_setting('app.owner_spaces', true), ''), '{}')::text[]))
-    ))
+        AND (
+            current_setting('app.scope_mode', true) IN ('tenant_admin', 'system_worker')
+            OR (COALESCE(length(owner_space), 0) > 0 AND owner_space = ANY(
+                COALESCE(NULLIF(current_setting('app.owner_spaces', true), ''), '{}')::text[]))
+        ))
     WITH CHECK (account_id = current_setting('app.account_id', true)
-    AND (
-        current_setting('app.scope_mode', true) IN ('tenant_admin', 'system_worker')
-        OR (owner_space <> '' AND owner_space = ANY(
-            COALESCE(NULLIF(current_setting('app.owner_spaces', true), ''), '{}')::text[]))
-    ));
+        AND (
+            current_setting('app.scope_mode', true) IN ('tenant_admin', 'system_worker')
+            OR (COALESCE(length(owner_space), 0) > 0 AND owner_space = ANY(
+                COALESCE(NULLIF(current_setting('app.owner_spaces', true), ''), '{}')::text[]))
+        ));
 
 -- Preserve pre-upgrade extraction states and immutable stage results.
 DO $$ DECLARE tenant VARCHAR(128); migrated BOOLEAN := FALSE;
@@ -429,17 +429,21 @@ DROP POLICY IF EXISTS tenant_isolation ON session_archives;
 CREATE POLICY tenant_isolation ON session_archives
     USING (account_id = current_setting('app.account_id', true)
         AND (current_setting('app.scope_mode', true) IN ('tenant_admin', 'system_worker')
-            OR (owner_user_id <> '' AND owner_user_id = current_setting('app.user_id', true)
-                AND owner_agent_id = current_setting('app.agent_id', true))))
+            OR (coalesce(length(owner_user_id), 0) > 0 AND owner_user_id = current_setting('app.user_id', true)
+                AND (coalesce(owner_agent_id = current_setting('app.agent_id', true), false) OR (
+                    coalesce(length(owner_agent_id), 0) = 0
+                    AND coalesce(length(current_setting('app.agent_id', true)), 0) = 0)))))
     WITH CHECK (account_id = current_setting('app.account_id', true)
         AND (current_setting('app.scope_mode', true) IN ('tenant_admin', 'system_worker')
-            OR (owner_user_id <> '' AND owner_user_id = current_setting('app.user_id', true)
-                AND owner_agent_id = current_setting('app.agent_id', true))));
+            OR (coalesce(length(owner_user_id), 0) > 0 AND owner_user_id = current_setting('app.user_id', true)
+                AND (coalesce(owner_agent_id = current_setting('app.agent_id', true), false) OR (
+                    coalesce(length(owner_agent_id), 0) = 0
+                    AND coalesce(length(current_setting('app.agent_id', true)), 0) = 0)))));
 
 DROP POLICY IF EXISTS archive_evidence ON session_archives;
 CREATE POLICY archive_evidence ON session_archives FOR SELECT
     USING (account_id = current_setting('app.account_id', true)
-        AND owner_user_id <> '' AND owner_user_id = current_setting('app.user_id', true)
+        AND coalesce(length(owner_user_id), 0) > 0 AND owner_user_id = current_setting('app.user_id', true)
         AND current_setting('app.worker_mode', true) = 'archive_evidence');
 
 -- Complete logical tool outputs externalized from ordinary memory messages.
@@ -463,35 +467,35 @@ ALTER TABLE tool_result_artifacts FORCE ROW LEVEL SECURITY;
 DROP POLICY IF EXISTS tenant_isolation ON tool_result_artifacts;
     CREATE POLICY tenant_isolation ON tool_result_artifacts
         USING (account_id = current_setting('app.account_id', true)
-        AND (
-            current_setting('app.scope_mode', true) IN ('tenant_admin', 'system_worker')
-            OR (owner_user_id <> '' AND owner_agent_id = current_setting('app.agent_id', true)
-                AND ('user:' || owner_user_id) = ANY(
-                COALESCE(NULLIF(current_setting('app.owner_spaces', true), ''), '{}')::text[]))
-        ))
+            AND (
+                current_setting('app.scope_mode', true) IN ('tenant_admin', 'system_worker')
+                OR (coalesce(length(owner_user_id), 0) > 0 AND owner_agent_id = current_setting('app.agent_id', true)
+                    AND ('user:' || owner_user_id) = ANY(
+                    COALESCE(NULLIF(current_setting('app.owner_spaces', true), ''), '{}')::text[]))
+            ))
         WITH CHECK (account_id = current_setting('app.account_id', true)
-        AND (
-            current_setting('app.scope_mode', true) IN ('tenant_admin', 'system_worker')
-            OR (owner_user_id <> '' AND owner_agent_id = current_setting('app.agent_id', true)
-                AND ('user:' || owner_user_id) = ANY(
-                COALESCE(NULLIF(current_setting('app.owner_spaces', true), ''), '{}')::text[]))
-        ));
+            AND (
+                current_setting('app.scope_mode', true) IN ('tenant_admin', 'system_worker')
+                OR (coalesce(length(owner_user_id), 0) > 0 AND owner_agent_id = current_setting('app.agent_id', true)
+                    AND ('user:' || owner_user_id) = ANY(
+                    COALESCE(NULLIF(current_setting('app.owner_spaces', true), ''), '{}')::text[]))
+            ));
 
 -- dream_recalls
 ALTER TABLE dream_recalls ENABLE ROW LEVEL SECURITY;
 ALTER TABLE dream_recalls FORCE ROW LEVEL SECURITY;
 DROP POLICY IF EXISTS dream_recalls_tenant ON dream_recalls;
-    CREATE POLICY dream_recalls_tenant ON dream_recalls
-        USING (account_id = current_setting('app.account_id', true)
+CREATE POLICY dream_recalls_tenant ON dream_recalls
+    USING (account_id = current_setting('app.account_id', true)
         AND (
             current_setting('app.scope_mode', true) IN ('tenant_admin', 'system_worker')
-            OR (owner_space <> '' AND owner_space = ANY(
+            OR (COALESCE(length(owner_space), 0) > 0 AND owner_space = ANY(
                 COALESCE(NULLIF(current_setting('app.owner_spaces', true), ''), '{}')::text[]))
         ))
-        WITH CHECK (account_id = current_setting('app.account_id', true)
+    WITH CHECK (account_id = current_setting('app.account_id', true)
         AND (
             current_setting('app.scope_mode', true) IN ('tenant_admin', 'system_worker')
-            OR (owner_space <> '' AND owner_space = ANY(
+            OR (COALESCE(length(owner_space), 0) > 0 AND owner_space = ANY(
                 COALESCE(NULLIF(current_setting('app.owner_spaces', true), ''), '{}')::text[]))
         ));
 
@@ -613,17 +617,17 @@ CREATE INDEX IF NOT EXISTS idx_trace_events_agent_time
 ALTER TABLE trace_events ENABLE ROW LEVEL SECURITY;
 ALTER TABLE trace_events FORCE ROW LEVEL SECURITY;
 DROP POLICY IF EXISTS tenant_isolation ON trace_events;
-    CREATE POLICY tenant_isolation ON trace_events
-        USING (account_id = current_setting('app.account_id', true)
+CREATE POLICY tenant_isolation ON trace_events
+    USING (account_id = current_setting('app.account_id', true)
         AND (
             current_setting('app.scope_mode', true) IN ('tenant_admin', 'system_worker')
-            OR (owner_space <> '' AND owner_space = ANY(
+            OR (COALESCE(length(owner_space), 0) > 0 AND owner_space = ANY(
                 COALESCE(NULLIF(current_setting('app.owner_spaces', true), ''), '{}')::text[]))
         ))
-        WITH CHECK (account_id = current_setting('app.account_id', true)
+    WITH CHECK (account_id = current_setting('app.account_id', true)
         AND (
             current_setting('app.scope_mode', true) IN ('tenant_admin', 'system_worker')
-            OR (owner_space <> '' AND owner_space = ANY(
+            OR (COALESCE(length(owner_space), 0) > 0 AND owner_space = ANY(
                 COALESCE(NULLIF(current_setting('app.owner_spaces', true), ''), '{}')::text[]))
         ));
 
@@ -756,17 +760,17 @@ END $$;
 ALTER TABLE trace_sessions ENABLE ROW LEVEL SECURITY;
 ALTER TABLE trace_sessions FORCE ROW LEVEL SECURITY;
 DROP POLICY IF EXISTS tenant_isolation ON trace_sessions;
-    CREATE POLICY tenant_isolation ON trace_sessions
-        USING (account_id = current_setting('app.account_id', true)
+CREATE POLICY tenant_isolation ON trace_sessions
+    USING (account_id = current_setting('app.account_id', true)
         AND (
             current_setting('app.scope_mode', true) IN ('tenant_admin', 'system_worker')
-            OR (owner_space <> '' AND owner_space = ANY(
+            OR (COALESCE(length(owner_space), 0) > 0 AND owner_space = ANY(
                 COALESCE(NULLIF(current_setting('app.owner_spaces', true), ''), '{}')::text[]))
         ))
-        WITH CHECK (account_id = current_setting('app.account_id', true)
+    WITH CHECK (account_id = current_setting('app.account_id', true)
         AND (
             current_setting('app.scope_mode', true) IN ('tenant_admin', 'system_worker')
-            OR (owner_space <> '' AND owner_space = ANY(
+            OR (COALESCE(length(owner_space), 0) > 0 AND owner_space = ANY(
                 COALESCE(NULLIF(current_setting('app.owner_spaces', true), ''), '{}')::text[]))
         ));
 
@@ -1096,7 +1100,7 @@ CREATE TABLE IF NOT EXISTS billing_known_accounts (
 CREATE OR REPLACE FUNCTION ogmem_register_billing_storage_account()
 RETURNS TRIGGER LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog AS $$
 BEGIN
-    IF NEW.account_id IS NOT NULL AND NEW.account_id <> '' THEN
+    IF NEW.account_id IS NOT NULL AND length(NEW.account_id) > 0 THEN
         EXECUTE format(
             'INSERT INTO %I.billing_storage_accounts (account_id) SELECT $1 '
             'WHERE NOT EXISTS (SELECT 1 FROM %I.billing_storage_accounts WHERE account_id = $1)',
@@ -1109,25 +1113,45 @@ EXCEPTION WHEN unique_violation THEN
 END $$;
 REVOKE ALL ON FUNCTION ogmem_register_billing_storage_account() FROM PUBLIC;
 
-DO $$ DECLARE source_table text;
+DROP TRIGGER IF EXISTS trg_billing_storage_account ON context_nodes;
+CREATE TRIGGER trg_billing_storage_account AFTER INSERT OR UPDATE OF account_id ON context_nodes
+    FOR EACH ROW EXECUTE PROCEDURE ogmem_register_billing_storage_account();
+DROP TRIGGER IF EXISTS trg_billing_storage_account ON relation_edges;
+CREATE TRIGGER trg_billing_storage_account AFTER INSERT OR UPDATE OF account_id ON relation_edges
+    FOR EACH ROW EXECUTE PROCEDURE ogmem_register_billing_storage_account();
+DROP TRIGGER IF EXISTS trg_billing_storage_account ON session_archives;
+CREATE TRIGGER trg_billing_storage_account AFTER INSERT OR UPDATE OF account_id ON session_archives
+    FOR EACH ROW EXECUTE PROCEDURE ogmem_register_billing_storage_account();
+DROP TRIGGER IF EXISTS trg_billing_storage_account ON trace_events;
+CREATE TRIGGER trg_billing_storage_account AFTER INSERT OR UPDATE OF account_id ON trace_events
+    FOR EACH ROW EXECUTE PROCEDURE ogmem_register_billing_storage_account();
+DROP TRIGGER IF EXISTS trg_billing_storage_account ON trace_sessions;
+CREATE TRIGGER trg_billing_storage_account AFTER INSERT OR UPDATE OF account_id ON trace_sessions
+    FOR EACH ROW EXECUTE PROCEDURE ogmem_register_billing_storage_account();
+DROP TRIGGER IF EXISTS trg_billing_storage_account ON trace_session_events;
+CREATE TRIGGER trg_billing_storage_account AFTER INSERT OR UPDATE OF account_id ON trace_session_events
+    FOR EACH ROW EXECUTE PROCEDURE ogmem_register_billing_storage_account();
+
+-- Backfill only on first installation, using the same tables as the triggers.
+DO $$
+DECLARE
+    source_table text;
 BEGIN
     CREATE TABLE billing_storage_accounts (account_id VARCHAR(128) PRIMARY KEY);
-    FOREACH source_table IN ARRAY ARRAY[
-        'context_nodes', 'relation_edges', 'session_archives', 'trace_events', 'trace_sessions', 'trace_session_events'
-    ] LOOP
+    FOR source_table IN
+        SELECT c.relname FROM pg_trigger t JOIN pg_class c ON c.oid=t.tgrelid
+        JOIN pg_namespace n ON n.oid=c.relnamespace
+        WHERE n.nspname=current_schema() AND NOT t.tgisinternal
+          AND t.tgfoid='ogmem_register_billing_storage_account()'::regprocedure
+    LOOP
         EXECUTE format('ALTER TABLE %I NO FORCE ROW LEVEL SECURITY', source_table);
         EXECUTE format(
             'INSERT INTO billing_storage_accounts (account_id) '
-            'SELECT DISTINCT src.account_id FROM %I src WHERE src.account_id <> '''' '
+            'SELECT DISTINCT src.account_id FROM %I src WHERE length(src.account_id) > 0 '
             'AND NOT EXISTS (SELECT 1 FROM billing_storage_accounts known WHERE known.account_id = src.account_id)',
             source_table
         );
         EXECUTE format('ALTER TABLE %I FORCE ROW LEVEL SECURITY', source_table);
-        EXECUTE format(
-            'CREATE TRIGGER trg_billing_storage_account AFTER INSERT OR UPDATE OF account_id ON %I '
-            'FOR EACH ROW EXECUTE PROCEDURE ogmem_register_billing_storage_account()',
-            source_table
-        );
     END LOOP;
 EXCEPTION WHEN duplicate_table THEN NULL;
 END $$;
