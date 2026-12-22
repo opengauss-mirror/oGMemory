@@ -27,6 +27,50 @@ async function viewer(t, api, options = {}) {
   await page.goto(origin + '/memory-viewer/migration');
   return page;
 }
+test('migration keeps the live viewer sidebar and supports history navigation', async t => {
+  const page = await browser.newPage();
+  t.after(() => page.close());
+  const errors = [];
+  page.on('pageerror', error => errors.push(error.message));
+  await page.route(origin + '/**', async route => {
+    const url = new URL(route.request().url());
+    if (url.pathname === '/api/v1/migration/status')
+      return route.fulfill({json:status([])});
+    if (url.pathname.startsWith('/api/'))
+      return route.fulfill({json:{account_id:'test',user_id:'tester',agents:[]}});
+    let file = path.basename(url.pathname);
+    if (file === 'migration' && url.searchParams.get('embedded') === '1')
+      file = 'online-migration.html';
+    else if (file === 'migration' || file === 'memory-viewer')
+      file = 'index.html';
+    return route.fulfill({path:path.join(assets, file)});
+  });
+  await page.goto(origin + '/memory-viewer/');
+  const sidebar = page.locator('.app-sidebar');
+  const link = sidebar.getByRole('link', {name:'导入导出'});
+  const frame = page.frameLocator('#migration-frame');
+  await page.locator('.sidebar-connection.online').waitFor();
+  await sidebar.evaluate(element => { element.dataset.testMarker = 'original'; });
+  await page.getByRole('button', {name:'收起侧栏'}).click();
+  const width = (await sidebar.boundingBox()).width;
+  await link.click();
+  await page.waitForURL('**/memory-viewer/migration');
+  await frame.getByRole('tab', {name:'导出记忆'}).waitFor();
+  assert.equal(await sidebar.getAttribute('data-test-marker'), 'original');
+  assert.equal((await sidebar.boundingBox()).width, width);
+  assert.equal(await link.getAttribute('aria-current'), 'page');
+  await page.locator('#theme-button').click();
+  await frame.locator('html[data-theme=dark]').waitFor({state:'attached'});
+  await page.goBack();
+  assert(await page.locator('#memory-view').isVisible());
+  await page.goForward();
+  await frame.getByRole('tab', {name:'导出记忆'}).waitFor();
+  await page.reload();
+  await frame.getByRole('tab', {name:'导出记忆'}).waitFor();
+  assert.equal(await link.getAttribute('aria-current'), 'page');
+  assert.deepEqual(errors, []);
+});
+
 function status(jobs, maintenance = null) {
   return {storage:'sql',vector:'none',jobs,maintenance};
 }

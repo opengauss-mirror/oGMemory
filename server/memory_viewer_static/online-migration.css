@@ -53,3 +53,12 @@
   #operations[data-gate="import"] .migration-progress { order: -1; }
   #operations[data-gate="import"] > #recover { order: -2; }
 }
+
+.migration-offline-link { display: none; }
+.migration-embedded body, .migration-embedded .migration-shell { min-height: 0; }
+.migration-embedded .migration-shell { display: block; }
+.migration-embedded .migration-shell .app-sidebar,
+.migration-embedded .migration-shell .topbar { display: none; }
+.migration-embedded .migration-shell .app-main { margin-left: 0; }
+.migration-embedded .migration-main { padding: 0; }
+.migration-embedded .migration-offline-link { display: inline-block; }

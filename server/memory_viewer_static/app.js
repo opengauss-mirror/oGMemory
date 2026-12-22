@@ -347,7 +347,9 @@ async function loadTree(verifiedScope = null) {
     showTreeError(message);
     if (state.view === 'spaces') window.sharedSpaces?.notify(message, true);
     setConnection(false);
-    if (!state.apiKey || error.status === 401) openSettings(state.apiKey ? 'API Key 无效，请重新填写。' : '');
+    if (state.view !== 'migration' && (!state.apiKey || error.status === 401)) {
+      openSettings(state.apiKey ? 'API Key 无效，请重新填写。' : '');
+    }
   } finally {
     if (requestId === state.treeRequestId) setLoading(false);
   }
@@ -1492,7 +1494,38 @@ function resetRetrieval() {
   $('#retrieval-result-count').textContent = '';
   elements.retrievalResults.innerHTML = '<div class="retrieval-empty"><span>⌕</span><strong>输入内容后开始检索</strong><p>结果将按语义相关度排序。</p></div>';
 }
-function switchView(view, loadContent = true) {
+const migrationPath = '/memory-viewer/migration';
+const migrationFrame = $('#migration-frame');
+let migrationResizeObserver;
+
+function mountMigrationFrame() {
+  if (!migrationFrame.hasAttribute('src')) migrationFrame.src = migrationPath + '?embedded=1';
+}
+
+migrationFrame.addEventListener('load', () => {
+  migrationResizeObserver?.disconnect();
+  const panel = migrationFrame.contentDocument?.querySelector('.migration-main');
+  if (!panel) return;
+  const resize = () => {
+    migrationFrame.style.height = Math.ceil(panel.getBoundingClientRect().height) + 'px';
+  };
+  migrationResizeObserver = new ResizeObserver(resize);
+  migrationResizeObserver.observe(panel);
+  resize();
+});
+
+window.addEventListener('storage', event => {
+  if (event.storageArea !== sessionStorage || event.key !== API_KEY_STORAGE_KEY) return;
+  const key = event.newValue || '';
+  if (key === state.apiKey) return;
+  setApiKey(key);
+  apiKeyChannel?.postMessage({ type: 'update', apiKey: state.apiKey });
+  loadCurrentScope();
+});
+
+function switchView(view, loadContent = true, updateLocation = true) {
+  const migration = view === 'migration';
+  const wasMigration = state.view === 'migration';
   const leavingKnowledge = state.view === 'knowledge' && view !== 'knowledge';
   if (leavingKnowledge) {
     knowledgeScopeRequestId += 1;
@@ -1511,7 +1544,15 @@ function switchView(view, loadContent = true) {
       renderAccounts(state.tree.accounts || []);
     }
   }
-  if (location.hash !== `#${view}`) history.replaceState(null, '', `#${view}`);
+  if (updateLocation) {
+    if (migration && location.pathname !== migrationPath) {
+      history.pushState(null, '', migrationPath);
+    } else if (!migration && (wasMigration || location.pathname === migrationPath)) {
+      history.pushState(null, '', `/memory-viewer/#${view}`);
+    } else if (!migration && location.hash !== `#${view}`) {
+      history.replaceState(null, '', `#${view}`);
+    }
+  }
   document.querySelectorAll('[data-view]').forEach((item) => {
     item.classList.toggle('active', item.dataset.view === view);
     if (!item.matches('.sidebar-link')) return;
@@ -1531,18 +1572,21 @@ function switchView(view, loadContent = true) {
   elements.botView.hidden = !bot;
   elements.shell.classList.toggle('bot-active', bot);
   elements.dashboardView.hidden = !dashboard;
-  elements.memoryView.hidden = dashboard || retrieval || monitoring || tasks || billing || scenes || spaces || tenants || bot || knowledge;
+  elements.memoryView.hidden = dashboard || retrieval || monitoring || tasks || billing || scenes || spaces || tenants || bot || knowledge || migration;
   $('#spaces-view').hidden = !spaces;
   $('#tenant-view').hidden = !tenants;
   $('#knowledge-view').hidden = !knowledge;
-  elements.account.closest('.scope-switcher').hidden = spaces || bot || tenants;
+  elements.account.closest('.scope-switcher').hidden = spaces || bot || tenants || migration;
+  elements.refresh.hidden = migration;
+  $('#migration-view').hidden = !migration;
   elements.retrievalView.hidden = !retrieval;
   elements.monitoringView.hidden = !monitoring;
   elements.tasksView.hidden = !tasks;
   elements.billingView.hidden = !billing;
   elements.scenesView.hidden = !scenes;
-  elements.pageTitle.textContent = bot ? 'memoryBot' : spaces ? '团队空间' : tenants ? '租户管理' : dashboard ? '控制台' : retrieval ? '检索' : monitoring ? '监控' : tasks ? '任务中心' : billing ? '计费与配额' : scenes ? '场景记忆' : knowledge ? '资源管理' : view === 'skill' ? 'Agent Skill' : '记忆';
+  elements.pageTitle.textContent = migration ? '导入导出' : bot ? 'memoryBot' : spaces ? '团队空间' : tenants ? '租户管理' : dashboard ? '控制台' : retrieval ? '检索' : monitoring ? '监控' : tasks ? '任务中心' : billing ? '计费与配额' : scenes ? '场景记忆' : knowledge ? '资源管理' : view === 'skill' ? 'Agent Skill' : '记忆';
   document.title = `${elements.pageTitle.textContent} · oGMemory`;
+  if (migration) { mountMigrationFrame(); return; }
   if (spaces) { if (loadContent) window.sharedSpaces?.load(); return; }
   if (tenants) { if (loadContent) window.tenantAdmin?.load(); return; }
   if (bot) { showBot(); return; }
@@ -1629,7 +1673,12 @@ elements.account.addEventListener('change', async () => {
 });
 document.querySelector('.app-sidebar').addEventListener('click', (event) => {
   const view = event.target.closest('[data-view]');
-  if (view) navigateToView(view.dataset.view, view);
+  if (!view) return;
+  if (view.dataset.view === 'migration') {
+    if (event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
+    event.preventDefault();
+  }
+  navigateToView(view.dataset.view, view);
 });
 elements.dashboardView.addEventListener('click', (event) => {
   const view = event.target.closest('[data-view]');
@@ -1878,14 +1927,22 @@ window.addEventListener('message', (event) => {
   if (event.data?.type === 'memorybot:open-settings') openSettings();
 });
 function showHashView({ initial = false } = {}) {
-  const view = location.hash.slice(1);
+  if (location.pathname === migrationPath) {
+    if (state.view !== 'migration') switchView('migration', true, false);
+    return;
+  }
+  const view = location.hash.slice(1) || 'memory';
   if (!['bot', 'memory', 'dashboard', 'scenes', 'retrieval', 'skill', 'monitoring', 'tasks', 'billing', 'spaces', 'tenants', 'knowledge'].includes(view)) return;
   if (initial) { switchView(view, view !== 'spaces' && view !== 'knowledge'); return; }
   if (view === state.view) return;
+  if (state.view === 'migration') { switchView(view, true, false); return; }
   if (state.view === 'spaces') history.replaceState(null, '', '#spaces');
   navigateToView(view, document.querySelector(`.sidebar-link[data-view="${state.view}"]`));
 }
 window.addEventListener('hashchange', () => showHashView());
+window.addEventListener('popstate', () => {
+  if (state.view === 'migration' || location.pathname === migrationPath) showHashView();
+});
 $('#settings-button').addEventListener('click', () => openSettings());
 $('#settings-close').addEventListener('click', () => elements.settings.close());
 $('#api-key-visibility').addEventListener('click', () => setKeyVisibility(apiKeyInput.type === 'password'));

@@ -577,4 +577,13 @@ async function connect() {
   }
 }
 el('reconnect').onclick = connect;
+if (typeof window !== 'undefined' && new URLSearchParams(location.search).get('embedded') === '1') {
+  document.documentElement.classList.add('migration-embedded');
+  window.addEventListener('storage', event => {
+    if (event.storageArea === localStorage && event.key === 'ogmemory-viewer-theme') {
+      document.documentElement.dataset.theme = event.newValue || 'light';
+    }
+    if (event.storageArea === sessionStorage && event.key === 'ogmemory-viewer-api-key') connect();
+  });
+}
 controls(); connect();
