@@ -112,8 +112,11 @@ def test_tool_status_consistent_across_trace_inputs(status, failed):
     assert failure_code(paired) == failure_code(block) == failure_code(dict(event_type="tool_result", **status))
 
 
-@pytest.mark.parametrize("status, verdict", [("error", "failure"), ("ok", "success")])
-def test_outcome_context_is_not_citable_and_preserves_old_source_hash(status, verdict):
+@pytest.mark.parametrize("status, verdict, expected", [
+    ("ok", "failure", "unknown"), ("ok", "failure", "failure"), ("ok", "failure", "success"),
+    ("error", "failure", "success"), ("ok", "success", "unknown"),
+])
+def test_outcome_context_is_not_citable_and_preserves_old_source_hash(status, verdict, expected):
     events = [{"ordinal": 1, "event": {"event_type": "turn_end", "status": status,
                                         "assistant_message": "attempted export"}}]
     source = project_trace(events)["experience"][0]
@@ -125,12 +128,14 @@ def test_outcome_context_is_not_citable_and_preserves_old_source_hash(status, ve
                  tool_call_id="tool", dispatch_id="d", target_receipt_id="target", business_attempt=1,
                  assessment_id="valid", source_ref=TRACE, source_tier="verifier", verifier_version="v1", verdict=verdict)
     final = dict(proof, attempt_id="b", model_call_id="c2", submission_ref="retry", business_attempt=2,
-                 tool_call_id="t2", dispatch_id="d2", target_receipt_id="r2", assessment_id="f", verdict="success")
-    outcomes = {"first": proof, "final": final if status == "error" else "success"}
+                 tool_call_id="t2", dispatch_id="d2", target_receipt_id="r2", assessment_id="f", verdict=expected)
+    if verdict == "failure":
+        del proof["verifier_version"]
+        proof.update(source_tier="tool", rule_version="target_rejected-v1")
+    outcomes = {"first": proof, "final": final if expected != "unknown" else "success"}
     extractor = AgentMemoryExtractor(MagicMock(), llm, outcomes=outcomes)
     extractor.extract_candidates(TRACE, events, CTX)
     prompt = llm.complete_with_tools.call_args.args[0]
-    expected = "success" if status == "error" else "unknown"
     assert f'"first_attempt_outcome": "{verdict}"' in prompt and f'"final_outcome": "{expected}"' in prompt
     assert '"assessment_id": "valid"' in prompt and '"submission_ref": "request"' in prompt
     assert f'"turn_end_status": [{{"ordinal": 1, "status": "{status}"}}]' in prompt

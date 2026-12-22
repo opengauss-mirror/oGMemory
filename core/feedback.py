@@ -479,7 +479,7 @@ def resolve_task_end(run, binding, task_ends) -> TaskEndResolution:
     if not run or not binding or not run.get("deadline") or not _same_task(run, binding):
         return TaskEndResolution()
     deadline = timestamp(run["deadline"])
-    selected = history = None
+    selected = history = terminal_dispatch = None
     for end in task_ends:
         if (
             not _same_task(run, end)
@@ -492,6 +492,11 @@ def resolve_task_end(run, binding, task_ends) -> TaskEndResolution:
         if history is not None and current != history:
             return TaskEndResolution(conflict=True)
         history = current
+        # Legacy records neither supply nor invalidate an explicit dispatch.
+        if end.get("terminal_dispatch") is not None:
+            if terminal_dispatch is not None and end["terminal_dispatch"] != terminal_dispatch:
+                return TaskEndResolution(conflict=True)
+            terminal_dispatch = end["terminal_dispatch"]
         if end["terminal_ref"] == binding.get("terminal_ref"):
             selected = end
     if history is not None:
@@ -589,6 +594,13 @@ def outcome_proof(row, run, binding, task_end):
             or dispatch["target_seq"] <= binding["target_seq"]
         ):
             return None
+        occupied = {binding["dispatch_seq"], binding["target_seq"]}
+        occupied.update(
+            call[k] for call in binding["calls"] for k in ("reserved_seq", "submitted_seq")
+            if type(call.get(k)) is int
+        )
+        if dispatch["dispatch_seq"] in occupied or dispatch["target_seq"] in occupied:
+            return None
         # A single response can dispatch multiple calls. A later submission,
         # however, cannot reuse the original request or its attempt ID.
         if dispatch["attempt_id"] == run["initial_attempt_id"]:
@@ -599,9 +611,14 @@ def outcome_proof(row, run, binding, task_end):
                 for call in first_calls(run, binding)
             ):
                 return None
-        elif dispatch["submitted_seq"] <= binding["dispatch_seq"] or any(
-            call.get("model_call_id") == dispatch["model_call_id"]
-            or call.get("submission_ref") == dispatch["submission_ref"] for call in binding["calls"]
+        elif (
+            dispatch["submitted_seq"] <= binding["dispatch_seq"]
+            or dispatch["submitted_seq"] in occupied
+            or any(
+                call.get("model_call_id") == dispatch["model_call_id"]
+                or call.get("submission_ref") == dispatch["submission_ref"]
+                for call in binding["calls"]
+            )
         ):
             return None
         request = dispatch

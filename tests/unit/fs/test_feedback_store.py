@@ -138,6 +138,27 @@ def test_terminal_history_checks_legacy_receipts_and_conflicting_results():
     assert not task_evidence(final, run, binding, task_end=conflict)
 
 
+def test_terminal_dispatch_requires_distinct_events_and_consistent_bindings():
+    from core.feedback import outcome_proof, resolve_task_end
+
+    run = dict(RUN, deadline=LATER)
+    binding = dict(CHAIN, calls=[dict(CALL, tool_call_ids=["tool", "t2"])],
+                   terminal_ref="done", terminal_receipt_id="retry")
+    dispatch = dict(attempt_id=CALL["attempt_id"], model_call_id="call", submission_ref="request",
+                    submitted_seq=4, tool_call_id="t2", dispatch_id="d2", dispatch_seq=7,
+                    target_seq=9, target_receipt_id="retry", business_attempt=2)
+    end = dict(run_id=run["run_id"], client_id=run["client_id"], terminal_ref="done", ended_at=AT,
+               execution_complete=True, target_receipt_ids=["target", "retry"], last_result_ref="result")
+    final = dict(RESULT, phase="final", target_receipt_id="retry")
+    legacy = dict(end, terminal_ref="other")
+    for seq in (7, 5, 6):
+        record = dict(end, terminal_dispatch=dict(dispatch, dispatch_seq=seq))
+        resolved = resolve_task_end(run, binding, [record, legacy])
+        assert bool(outcome_proof(final, run, binding, resolved)) == (seq == 7)
+    other = dict(legacy, terminal_dispatch=dict(dispatch, submission_ref="other"))
+    assert resolve_task_end(run, binding, [dict(end, terminal_dispatch=dispatch), legacy, other]).conflict
+
+
 def test_same_tier_conflict_and_revision_use_original_reward_time():
     lower = dict(RESULT, assessment_id="u", verdict="failure", source_tier="user")
     other = dict(RESULT, assessment_id="a2", verdict="failure", observed_at=LATER)
