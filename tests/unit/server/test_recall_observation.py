@@ -76,9 +76,18 @@ def test_old_compose_and_storage_failure_never_issue_ids(recall, caplog):
 
 def test_prefetch_links_original_search_even_when_live_search_deduplicates(recall):
     service, params, store, _, hits = recall
+    buffer = service.get_session_manager().get_topic_buffer("session")
+    save, pending = store.save_manifest, []
+
+    def before_save(*args, **kwargs):
+        pending.append(buffer.injection_snapshot()[0])
+        save(*args, **kwargs)
+
+    store.save_manifest = before_save
     del hits[2:]
     assert service.prefetch(params)["prefetched"] == 2
     prefetch, = store.records.values()
+    assert pending == [None]
     assert prefetch["channel"] == "prefetch" and not prefetch["items"]
     hits.pop()
     result = service.compose(params)
@@ -180,24 +189,50 @@ def test_prefetch_timeout(recall, monkeypatch, stage):
     assert bool(record["candidates"]) == (stage != "search")
 
 
-def test_message_only_delivery(recall):
-    from core.evidence_query import MessageEvidenceResult
+def test_message_only_delivery(recall, monkeypatch):
     from core.models import SearchMemoryResult
+    from tests.feedback_samples import RUN
+    from tests.unit.evidence.test_context import fact, result, unit
 
     service, params, store, _, hits = recall
     hits.clear()
-    unit = dict(evidence_unit_id="u", text="private message", session_id="s", message_id="m", role="user",
-                parent_span=[0, 15])
-    evidence = MessageEvidenceResult("r", "q", [unit], diagnostics=dict(evidence_groups=[["u"]], partial=False,
-                                                                      truncated=False))
+    quote = "我完成了摄影课程。"
+    item = unit("u", "背景介绍。" * 20 + quote + "其他话题。" * 20)
+    evidence = result([item], [fact(item, quote)], [["u"]])
+    evidence.query = "我完成了什么摄影课程？"
+    evidence.diagnostics.update(partial=False, truncated=False)
+    monkeypatch.setattr("server.recall_observation.current_host", lambda *_: (RUN, lambda: 1, {"snapshot_ref": "s"}))
     service._retrieve_message_evidence = Mock(return_value=evidence)
-    assert unit["text"] in service.compose(params)["retrievedEvidence"]
-    result = SearchMemoryResult(message_evidence=evidence.to_dict())
-    service.get_read_api = lambda: Mock(search_memory=Mock(return_value=result))
-    assert query_memory(service, query="q", request_context=params["_ctx"])["message_evidence"]["evidence"] == [unit]
-    assert len(store.records) == 2 and unit["text"] not in json.dumps(store.records)
-    for record in store.records.values():
-        assert not record["empty"] and not record["items"] and record["replay"]["message"]["returned"]
+    assert quote in service.compose(params)["retrievedEvidence"]
+    search = SearchMemoryResult(message_evidence=evidence.to_dict())
+    service.get_read_api = lambda: Mock(search_memory=Mock(return_value=search))
+    assert query_memory(service, query="q", request_context=params["_ctx"])["message_evidence"]["evidence"] == [item]
+    compose, mcp = store.records.values()
+    assert compose["truncated"] and compose["replay"]["message"]["shortened_count"] == 1
+    assert quote not in json.dumps(store.records, ensure_ascii=False)
+    for record in (compose, mcp):
+        message = record["replay"]["message"]
+        assert not record["empty"] and not record["items"] and message["returned"]
+        assert record["replay"]["snapshot_available"] and not message["recomputable"] and message["missing_reason"]
+
+
+def test_message_permission_denial_and_default_budget(recall, monkeypatch):
+    from service.api import ReadAPI
+
+    service, params, store, *_ = recall
+    service._cfg.extraction_engine = "deterministic"
+    monkeypatch.setattr("service.evidence_service.EvidenceService.search", Mock(side_effect=PermissionError))
+    service.compose(dict(params, tokenBudget=32))
+    service.compose(params)
+    api = ReadAPI(Mock(run=service.get_read_api().search_memory),
+                  message_evidence_provider=service._retrieve_message_evidence)
+    api._cfg.feedback_observation_enabled = True
+    service.get_read_api = lambda: api
+    assert query_memory(service, query="q", request_context=params["_ctx"])["hits"]
+    small, compose, mcp = store.records.values()
+    assert small["budget_chars"] == 80000 and small["items"]
+    for row in (compose, mcp):
+        assert row["denied_count"] == 1 and not any(row[k] for k in ("query_hash", "candidates", "replay"))
 
 
 @pytest.mark.parametrize("only,field,kind", [(True, "content", "full_content"), (False, "overview", "overview"),

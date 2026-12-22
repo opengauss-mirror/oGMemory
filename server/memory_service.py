@@ -3402,6 +3402,10 @@ class MemoryService:
             working_set: List of retrieved memory items
             budget: dict allocation from allocate()
         """
+        working_set_budget = budget.get("working_set", 20000)
+        max_chars = max(0, working_set_budget * 4)
+        if observation:
+            observation.budget = max_chars
         if not working_set:
             return ""
         fragments = observation.fragments if observation else None
@@ -3418,9 +3422,6 @@ class MemoryService:
                        if (item.get("metadata") or {}).get("retrieval_origin") != "graph_neighbor"]
         code_items = [item for item in working_set if item.get("category") == "code"]
         ordinary_items = [item for item in working_set if item.get("category") != "code"]
-        working_set_budget = budget.get("working_set", 20000)
-        max_chars = max(0, working_set_budget * 4)
-
         if code_items:
             locator_entries = format_code_evidence_entries(
                 code_items,
@@ -4604,6 +4605,8 @@ class MemoryService:
             return EvidenceService(self._get_context_fs()).search(
                 query[:4000], ctx, top_k=min(50, top_k), use_memories=True, use_events=True, use_time=True,
             )
+        except (AccessDeniedError, PermissionError):
+            raise
         except Exception as exc:
             if diagnostics is not None:
                 diagnostics["retrieval"] = "failed"
@@ -4624,6 +4627,7 @@ class MemoryService:
                 max_top_k=self._cfg.retrieval_max_top_k,
                 default_top_k=self._cfg.retrieval_default_top_k,
                 lexical_top_k=self._cfg.retrieval_lexical_top_k,
+                feedback_observation_enabled=getattr(self._cfg, "feedback_observation_enabled", False) is True,
             )
             lexical_backfill = self._get_lexical_backfill()
             pipeline = AGFSRetrieval(
@@ -5306,7 +5310,6 @@ class MemoryService:
         observation = response = None
         stages = {}
         stage = "search"
-        reference = []
         try:
             ctx = params.get("_ctx") or self.build_context(params)
             session_id = params.get("sessionId") or ctx.session_id
@@ -5351,10 +5354,9 @@ class MemoryService:
                 if getattr(hit, "uri", "")
             ]
             if observation:
-                # Publish the whole batch's link together, only after its manifest is durable.
-                for hit in hits:
-                    hit.metadata["_prefetch_reference"] = reference
-            topic_buffer.set_pending_injection(hits)
+                topic_buffer.set_pending_injection(hits, staged=True)
+            else:
+                topic_buffer.set_pending_injection(hits)
             stages["staging"] = "success"
             stage = "billing"
             _service_billing_record(
@@ -5384,8 +5386,12 @@ class MemoryService:
             if observation:
                 observation.replay["prefetch"] = stages
                 retrieval_id = observation.save(response)
-                if retrieval_id and stages.get("staging") == "success":
-                    reference.extend((observation.prefetch_scope, retrieval_id))
+                if stages.get("staging") == "success":
+                    if retrieval_id:
+                        reference = (observation.prefetch_scope, retrieval_id)
+                        for hit in hits:
+                            hit.metadata["_prefetch_reference"] = reference
+                    topic_buffer.publish_injection(hits)
 
     def session_working_set(self, params: dict | None = None) -> dict:
         params = params or {}
@@ -6216,7 +6222,12 @@ class MemoryService:
                         context = render_evidence_context(message_evidence, max_chars=max_chars)
                         if observation:
                             diagnostics["render"] = "rendered" if context.text else "empty"
-                            diagnostics["rendered_count"] = len(context.blocks)
+                            diagnostics.update(
+                                rendered_count=len(context.blocks),
+                                shortened_count=len(context.diagnostics["shortened_unit_ids"]),
+                                budget_skipped_count=sum(group["reason"] == "character_budget"
+                                                         for group in context.diagnostics["skipped_groups"]),
+                            )
                             observation.message_text = context.text
                         if context.text:
                             message_context = heading + context.text
@@ -6224,6 +6235,9 @@ class MemoryService:
                             working_budget = {**budget_allocation, "working_set": available_tokens - used_tokens}
                             if observation:
                                 diagnostics["used_tokens"] = used_tokens
+            except (AccessDeniedError, PermissionError) as exc:
+                if observation:
+                    observation.failure(exc)
             except Exception as exc:
                 if observation:
                     diagnostics["render"] = "failed"
@@ -6252,7 +6266,6 @@ class MemoryService:
 
         if observation:
             observation.working_text = working_set_msg
-            observation.budget = working_budget.get("working_set", 0) * 4
             observation.replay["assembly"] = "fallback"
 
         # Step 4b: Get/compress session state → Layer 2 (updates every N turns)

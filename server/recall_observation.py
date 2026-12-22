@@ -253,9 +253,16 @@ class RecallObservation:
             replay = manifest["replay"]
             replay.pop("decision_input", None)
             replay.pop("decision_output", None)
-            for stage in ("decision", "graph_supplement"):
-                if stage in replay and not replay[stage].get("skipped"):
-                    replay[stage] = dict(recomputable=False, missing_reason="transient_code")
+            if "decision" in replay:
+                stats = replay["decision"]
+                summary = {k: stats[k] for k in ("request_count", "candidate_count", "fallback") if k in stats}
+                if stats.get("skipped") or stats.get("request_count") == 0:
+                    summary["skipped"] = True
+                else:
+                    summary.update(recomputable=False, missing_reason="transient_code")
+                replay["decision"] = summary
+            if "graph_supplement" in replay:
+                replay["graph_supplement"] = dict(recomputable=False, missing_reason="transient_code")
             if not manifest["denied_count"]:
                 replay["transient_code_returned"] = transient if returned else 0
         cursor = 0
@@ -279,6 +286,8 @@ class RecallObservation:
         message = self.replay.get("message", {})
         delivered = bool(message.get("joined") and self.message_text and evidence == working_text)
         if delivered:
+            if message["shortened_count"] or message["budget_skipped_count"]:
+                manifest["truncated"] = True
             message.update(returned=True, delivered_count=message["rendered_count"],
                            delivery_hash=_hash(self.message_text))
         return delivered or (bool(transient) and returned)
@@ -290,9 +299,13 @@ class RecallObservation:
         message = response.get("message_evidence") or {}
         units = message.get("evidence") or []
         if not manifest["denied_count"]:
-            if units:
-                manifest["replay"]["message"] = dict(returned=True, delivered_count=len(units),
-                                                       delivery_hash=digest(message))
+            if message or any(getattr(result, "message_evidence", None) for _, _, result, _ in self.branches):
+                stage = manifest["replay"]["message"] = dict(
+                    returned=bool(units), delivered_count=len(units),
+                    recomputable=False, missing_reason="no_message_snapshot",
+                )
+                if units:
+                    stage["delivery_hash"] = digest(message)
             manifest["replay"]["before_clip"] = [
                 [len(getattr(hit, field) or "") for field in ("abstract", "overview", "content_excerpt")]
                 for _, hit in public_hits

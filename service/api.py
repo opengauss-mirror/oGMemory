@@ -1559,9 +1559,14 @@ class ReadAPI:
                                     else not categories and not memory_directories)
                 if (self._message_evidence_provider is not None and include_evidence and result is not None
                         and not target_uri and not resource_type and context_type in (None, "MEMORY")):
-                    evidence = self._message_evidence_provider(query, ctx, top_k=final_top_k or top_k)
-                    if evidence is not None:
-                        result.message_evidence = evidence.to_dict()
+                    try:
+                        evidence = self._message_evidence_provider(query, ctx, top_k=final_top_k or top_k)
+                        if evidence is not None:
+                            result.message_evidence = evidence.to_dict()
+                    except (AccessDeniedError, PermissionError):
+                        result.message_evidence = None
+                        if getattr(self._cfg, "feedback_observation_enabled", False) is True:
+                            result._feedback_denied = getattr(result, "_feedback_denied", 0) + 1
 
             if include_debug and result is not None and hasattr(result.trace, "phase_metrics") and spans is not None:
                 result.trace.phase_metrics = search_phase_metrics(spans)
