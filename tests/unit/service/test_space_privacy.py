@@ -3,6 +3,7 @@ import json
 
 import pytest
 
+from server.space_job_repository import _item_digest, fingerprint
 from server.space_privacy import _merge_spans, redact_text
 from server.space_rules import validate_rule
 from service.space_lifecycle import generate_plans
@@ -25,6 +26,14 @@ def test_custom_phrases_cover_sensitive_spans(text, terms, expected):
     print(json.dumps({'request': {'text': text, 'policy': policy}, 'response': result}, ensure_ascii=False))
     assert result == expected
     assert redact_text(result, policy) == result
+
+def test_empty_topic_identity_uses_topic_digest():
+    assert _item_digest({'metadata': {'topic': 'pool', 'topic_identity': ''}}) == fingerprint('pool')
+
+@pytest.mark.parametrize('contact', ['199 0000 0000@example.invalid', '199 00000000@example.invalid', '+86 19900000000@example.invalid', 'ops@host.199 0000 0000', 'ops@host.199-0000 0000'])
+def test_builtin_masks_merge_overlapping_contacts(contact):
+    text = '联系' + contact + ' 在线'
+    assert redact_text(text) == redact_text(text, {'redact_terms': ['内部']}) == '联系[已遮蔽] 在线'
 
 
 @pytest.mark.parametrize('description', ['Summarize experience', 'Summarize Alice <alice@example.org>'])
@@ -109,7 +118,7 @@ def test_keep_applies_current_privacy_policy():
     print(json.dumps({'request': snapshot, 'model_request': model.payload,
                       'model_response': model.response, 'response': result}, ensure_ascii=False))
     assert result == [
-        dict(old, action='UPDATE', item_id='old', content='[已遮蔽]: inspect pool waits'),
+        dict(old, action='UPDATE', inherited_identity=True, item_id='old', content='[已遮蔽]: inspect pool waits'),
         {'action': 'KEEP', 'item_id': 'clean'},
     ]
 

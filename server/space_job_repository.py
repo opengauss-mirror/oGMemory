@@ -15,8 +15,76 @@ from core.models import ContextNode, IndexRecord
 from core.shared_space_content import PURGED_BODY, PURGED_NODE_STATUS, PURGED_STATE
 from index.index_record_builder import build_index_records, set_shared_projection
 from server.space_locks import lock_space_account
-from server.space_privacy import redact_item
-from server.space_rules import digest as fingerprint, source_grantor_predicate
+from server.space_privacy import has_redaction_marker, normalize_topic, redact_item
+from server.space_rules import digest as fingerprint
+from server.space_rules import source_grantor_predicate
+
+
+def _evidence_hash(evidence):
+    return fingerprint(sorted((s["uri"], s["sha256"]) for s in evidence))
+def _legacy_aliases(metadata, key="legacy_aliases"):
+    return {(int(a["rev"]), a["digest"]) for a in metadata.get(key) or []}
+def _plan_aliases(plan):
+    return _legacy_aliases(meta := plan.get("metadata") or {}) | _legacy_aliases(meta, "legacy_lookup_aliases")
+def _alias_metadata(metadata, groups):
+    return {key: [{"rev": r, "digest": d} for r, d in sorted(values | _legacy_aliases(metadata, key))] for key, values in groups.items() if values}
+def _item_topic_identities(item):
+    identities = {("legacy", str(rev), digest) for rev, digest in _legacy_aliases(item["metadata"])}
+    if (identity := _stored_identity(item)) is not None:
+        identities.add(("digest", identity))
+    return identities or {("legacy", str(item["rule_rev"]), fingerprint(item["metadata"].get("topic", "")))}
+def _topic_revisions(items, manual_domains):
+    revisions = {str(i["rule_rev"]) for i in items.values()} | {str(r) for i in items.values() for r, _ in _legacy_aliases(i["metadata"])}
+    return revisions | {key[1] for key in manual_domains if key[0] == "legacy"}
+def _plan_topic_identities(plan, display_topic, revisions):
+    if identity := plan.get("topic_digest"):
+        yield "digest", identity
+    if "legacy_topic" in plan or plan.get("inherited_identity"):
+        yield from (("legacy", str(rev), digest) for rev, digest in _plan_aliases(plan))
+        if not plan.get("legacy_topics_by_rev"):
+            return
+    for rev in revisions:
+        yield from (("legacy", rev, fingerprint(t)) for t in plan.get("legacy_topics_by_rev", {}).get(rev, (display_topic,)))
+def _stored_identity(item):
+    return fingerprint(item["metadata"]["topic"]) if (identity := item["metadata"].get("topic_identity")) == "" else identity
+def _item_digest(item):
+    return _stored_identity(item) or (None if has_redaction_marker(topic := item["metadata"]["topic"]) else fingerprint(topic))
+def _same_topic(item, plan):
+    return (identity := _stored_identity(item)) is not None and identity == plan.get("topic_digest")
+def _append_match(job, plan, items, reserved, evidence_hash):
+    if job["snapshot"]["rule"]["spec"]["merge_policy"] == "append" and (digest := plan.get("topic_digest")):
+        return next((i for i in items.values() if i["kind"] == "experience" and i["state"] in {"ACTIVE", "RECOMPUTING"}
+                     and i["item_id"] not in reserved and i["rule_rev"] == job["rule_rev"] and i["evidence_fingerprint"] == evidence_hash
+                     and i["metadata"].get("source_window") == job["snapshot"]["window"] and _item_digest(i) == digest), None)
+def _predecessors(job, plan, items, identities, explicit_item_ids, kept_ids, reserved):
+    snapshot, digest, previous = job["snapshot"], plan.get("topic_digest"), items.get(plan.get("item_id"))
+    local = [i for i in items.values() if i["metadata"].get("source_window") == snapshot["window"]] if snapshot["rule"]["spec"]["merge_policy"] == "by_topic" else []
+    replaced = [i for i in local if digest and i["state"] == "ACTIVE" and i["item_id"] not in reserved and _item_digest(i) == digest]
+    if previous or not local:
+        return previous, False, replaced
+    matching = (i for i in local if i["item_id"] not in reserved and i["item_id"] not in explicit_item_ids and i.get("superseded_by") is None and i["state"] != "SUPERSEDED"
+                and (i["item_id"] not in kept_ids or (digest is not None and _item_digest(i) == digest))
+                and (_same_topic(i, plan) or ((i["metadata"].get("topic_identity") is None or plan.get("preserve_legacy_topic")) and identities.intersection(_item_topic_identities(i)))))
+    previous = max(matching, key=lambda i: (i["metadata"].get("topic_identity") is not None, i["created_at"]), default=None)
+    return previous, previous is not None and previous["metadata"].get("topic_identity") is None, replaced
+def _matching_aliases(previous, plan, legacy_previous, identities):
+    if not previous or plan.get("preserve_legacy_topic"):
+        return set()
+    aliases = _item_topic_identities(previous)
+    return {(int(k[1]), k[2]) for k in aliases if k[0] == "legacy"} if legacy_previous or previous["metadata"].get("topic_identity") is not None or aliases & identities else set()
+def _item_policy(cur, account, space, item):
+    if "readers" not in item:
+        cur.execute("SELECT principal FROM space_read_acl WHERE account_id=%s AND space_id=%s AND item_id=%s", (account, space, item["item_id"]))
+        item["readers"] = [row["principal"] for row in cur.fetchall()]
+    return {"mode": item["acl_mode"], "readers": item["readers"]}
+def _merge_domains(domains, keys, policy):
+    for key in keys:
+        domains[key] = _manual_policy([domains[key], policy]) if key in domains else policy
+def _manual_policy(matches):
+    if not matches:
+        return None
+    restricted = [set(policy["readers"]) for policy in matches if policy["mode"] == "restricted"]
+    return {"mode": "restricted", "readers": sorted(set.intersection(*restricted))} if restricted else {"mode": "inherit", "readers": []}
 
 
 def maintenance_state(item, now):
@@ -266,6 +334,13 @@ class SpaceJobRepository:
                         "target_revisions": [{"item_id": i["item_id"], "content_rev": i["content_rev"]} for i in items],
                         "source_fingerprint": signature, "unchanged": unchanged}
             snapshot.pop("sources", None)
+            snapshot.pop("legacy_privacy_policies", None)
+            cur.execute("""SELECT v.rule_rev,v.spec->'privacy_policy' AS policy FROM space_rule_revisions v WHERE v.account_id=%s AND v.space_id=%s AND v.rule_id=%s AND v.rule_rev IN (
+                    WITH active_items AS ( SELECT i.rule_rev,n.metadata FROM space_items i JOIN context_nodes n USING(account_id,uri)
+                        WHERE i.account_id=%s AND i.space_id=%s AND i.rule_id=%s AND i.superseded_by IS NULL) SELECT rule_rev FROM active_items WHERE (metadata->>'topic_identity') IS NULL
+                    UNION SELECT (jsonb_array_elements(metadata->'legacy_aliases')->>'rev')::bigint FROM active_items)""", (account, space, job["rule_id"]) * 2)
+            if policies := cur.fetchall():
+                snapshot["legacy_privacy_policies"] = {str(r["rule_rev"]): r["policy"] for r in policies}
             model_input = {**snapshot, "sources": sources}
             if len(json.dumps(model_input, ensure_ascii=False).encode()) > 20 * 1024 * 1024:
                 raise ValueError("shared memory source snapshot exceeds 20 MiB")
@@ -330,24 +405,69 @@ class SpaceJobRepository:
                     WHERE account_id=%s AND space_id=%s AND rule_id=%s""", (account, space, job["rule_id"]))
                 return result
             target_ids = [item["item_id"] for item in job["snapshot"]["target_revisions"]]
-            topics = sorted({plan["topic"].strip().casefold() for plan in plans if "topic" in plan})
+            append = job["snapshot"]["rule"]["spec"]["merge_policy"] == "append"
+            batch_evidence = {tuple(p["source_uris"]): _evidence_hash(s for s in sources if s["uri"] in p["source_uris"]) for p in plans if append and p["action"] in {"ADD", "UPDATE", "MERGE"}}
+            explicit_item_ids = {p["item_id"] for p in plans if p.get("item_id") and p["action"] != "KEEP"}
+            candidates, existing_legacy = {t for p in plans for ts in p.get("legacy_topics_by_rev", {}).values() for t in ts}, set()
+            topics = candidates | {normalize_topic(p["topic"]) for p in plans if "topic" in p} | {p["legacy_topic"] for p in plans if "legacy_topic" in p}
+            if candidates:
+                cur.execute("""SELECT DISTINCT i.rule_rev,n.metadata->>'topic' AS topic FROM space_items i JOIN context_nodes n USING(account_id,uri)
+                    WHERE i.account_id=%s AND i.space_id=%s AND i.rule_id=%s AND i.superseded_by IS NULL AND i.state<>'SUPERSEDED'
+                      AND (n.metadata->>'topic_identity') IS NULL AND (n.metadata->>'topic')=ANY(%s)""", (account, space, job["rule_id"], sorted(candidates)))
+                existing_legacy = {(r["rule_rev"], fingerprint(r["topic"])) for r in cur.fetchall()}
+                cur.execute("""SELECT DISTINCT (a->>'rev')::int AS rev,a->>'digest' AS digest
+                    FROM space_items i JOIN context_nodes n USING(account_id,uri), jsonb_array_elements(n.metadata->'legacy_aliases') a
+                    WHERE i.account_id=%s AND i.space_id=%s AND i.rule_id=%s AND i.superseded_by IS NULL AND i.state<>'SUPERSEDED' AND a->>'digest'=ANY(%s)""",
+                    (account, space, job["rule_id"], [fingerprint(t) for t in candidates]))
+                existing_legacy.update((r["rev"], r["digest"]) for r in cur.fetchall())
+            display_digests = {topic: fingerprint(topic) for topic in topics}
+            alias_set = set(display_digests.values()) | {d for p in plans for _, d in _plan_aliases(p)}
+            digest_set, plain_manual, plain = {d for plan in plans if (d := plan.get("topic_digest"))}, [], {}
+            if digest_set or alias_set:
+                cur.execute("""SELECT DISTINCT n.metadata->>'topic' AS topic FROM space_items i JOIN context_nodes n USING(account_id,uri)
+                    WHERE i.account_id=%s AND i.space_id=%s AND i.rule_id=%s AND i.acl_origin='manual' AND i.superseded_by IS NULL AND (n.metadata->>'topic_identity') IS NULL
+                      AND COALESCE(jsonb_array_length(n.metadata->'legacy_aliases'),0)=0""", (account, space, job["rule_id"]))
+                for row in cur.fetchall():
+                    if (value := fingerprint(topic := row["topic"] or "")) in digest_set and not has_redaction_marker(topic):
+                        plain_manual.append(value)
+                    elif value not in alias_set:
+                        continue
+                    display_digests[topic] = value
+            topics, digests, aliases = sorted(display_digests), sorted(digest_set), sorted(alias_set)
+            # Earlier plain topics stored an empty identity. Resolve them before locking matches.
+            if digests:
+                cur.execute("""SELECT i.item_id,n.metadata->>'topic' AS topic FROM space_items i JOIN context_nodes n USING(account_id,uri)
+                    WHERE i.account_id=%s AND i.space_id=%s AND i.rule_id=%s AND n.metadata->>'topic_identity'=''
+                      AND (n.metadata->>'source_window'=%s OR (i.acl_origin='manual' AND i.superseded_by IS NULL))""", (account, space, job["rule_id"], job["snapshot"]["window"]))
+                plain = {r["item_id"]: identity for r in cur.fetchall() if (identity := fingerprint(r["topic"])) in digest_set}
             cur.execute("""SELECT i.*,n.version AS content_rev,n.metadata FROM space_items i JOIN context_nodes n USING(account_id,uri)
                 WHERE i.account_id=%s AND i.space_id=%s AND i.rule_id=%s AND (i.item_id=ANY(%s) OR i.item_id IN (
-                    SELECT DISTINCT ON (n2.metadata->>'topic',i2.acl_origin) i2.item_id FROM space_items i2
+                    SELECT DISTINCT ON (n2.metadata->>'topic',n2.metadata->>'topic_identity',
+                        n2.metadata->>'legacy_aliases',i2.rule_rev,i2.acl_origin,i2.evidence_fingerprint) i2.item_id FROM space_items i2
                     JOIN context_nodes n2 USING(account_id,uri) WHERE i2.account_id=%s AND i2.space_id=%s AND i2.rule_id=%s
-                    AND n2.metadata->>'topic'=ANY(%s) AND (n2.metadata->>'source_window'=%s OR i2.acl_origin='manual')
-                    ORDER BY n2.metadata->>'topic',i2.acl_origin,i2.updated_at DESC,i2.item_id)) ORDER BY i.item_id FOR UPDATE OF i,n""",
-                (account, space, job["rule_id"], target_ids, account, space, job["rule_id"], topics, job["snapshot"]["window"]))
+                    AND (n2.metadata->>'topic'=ANY(%s) OR n2.metadata->>'topic_identity'=ANY(%s)
+                         OR EXISTS (SELECT 1 FROM jsonb_array_elements(n2.metadata->'legacy_aliases') a WHERE a->>'digest'=ANY(%s)) OR i2.item_id=ANY(%s))
+                    AND i2.superseded_by IS NULL AND i2.state<>'SUPERSEDED' AND n2.metadata->>'source_window'=%s AND (%s OR i2.evidence_fingerprint=ANY(%s))
+                    ORDER BY n2.metadata->>'topic',n2.metadata->>'topic_identity',n2.metadata->>'legacy_aliases',
+                        i2.rule_rev,i2.acl_origin,i2.evidence_fingerprint,i2.created_at DESC,i2.item_id))
+                ORDER BY i.item_id FOR UPDATE OF i,n""", (account, space, job["rule_id"], target_ids, account, space, job["rule_id"],
+                 topics, digests, aliases, list(plain), job["snapshot"]["window"], not append, sorted(set(batch_evidence.values()))))
             items = {row["item_id"]: dict(row) for row in cur.fetchall()}
             expected = {i["item_id"]: i["content_rev"] for i in job["snapshot"]["target_revisions"]}
             if any(items.get(key, {}).get("content_rev") != rev for key, rev in expected.items()):
                 self._finish_job(cur, job, {"reason": "target_changed"}, "SUPERSEDED")
                 return {"reason": "target_changed"}
-            cur.execute("""WITH manual AS (
-                    SELECT i.item_id,i.acl_mode,n.metadata->>'topic' AS topic FROM space_items i
+            cur.execute("""WITH candidates AS (SELECT i.item_id,i.acl_mode,i.rule_rev::text AS rev, %s::jsonb->>(n.metadata->>'topic') AS display_digest,
+                        COALESCE(%s::jsonb->>i.item_id,n.metadata->>'topic_identity') AS identity,n.metadata->'legacy_aliases' AS aliases FROM space_items i
                     JOIN context_nodes n USING(account_id,uri)
                     WHERE i.account_id=%s AND i.space_id=%s AND i.rule_id=%s AND i.acl_origin='manual'
-                      AND i.superseded_by IS NULL AND n.metadata->>'topic'=ANY(%s)
+                      AND i.superseded_by IS NULL AND (n.metadata->>'topic'=ANY(%s) OR n.metadata->>'topic_identity'=ANY(%s)
+                           OR EXISTS (SELECT 1 FROM jsonb_array_elements(n.metadata->'legacy_aliases') a WHERE a->>'digest'=ANY(%s)) OR i.item_id=ANY(%s))
+                ), manual AS ( SELECT item_id,acl_mode,CASE WHEN identity IS NULL THEN ARRAY['legacy',rev,display_digest]
+                        ELSE ARRAY['digest',COALESCE(NULLIF(identity,''),display_digest)] END AS topic FROM candidates
+                    WHERE identity IS NOT NULL OR COALESCE(jsonb_array_length(aliases),0)=0 UNION SELECT item_id,acl_mode,ARRAY['digest',display_digest] FROM candidates
+                    WHERE identity IS NULL AND COALESCE(jsonb_array_length(aliases),0)=0 AND display_digest=ANY(%s)
+                    UNION SELECT item_id,acl_mode,ARRAY['legacy',a->>'rev',a->>'digest'] FROM (SELECT item_id,acl_mode,jsonb_array_elements(aliases) AS a FROM candidates) expanded
                 ), restricted_counts AS (
                     SELECT topic,COUNT(*) AS count FROM manual WHERE acl_mode='restricted' GROUP BY topic
                 ), shared_readers AS (
@@ -357,11 +477,25 @@ class SpaceJobRepository:
                 ) SELECT m.topic,BOOL_OR(m.acl_mode='restricted') AS restricted,
                     COALESCE((SELECT ARRAY_AGG(r.principal ORDER BY r.principal) FROM shared_readers r WHERE r.topic=m.topic),
                              ARRAY[]::varchar[]) AS readers FROM manual m GROUP BY m.topic""",
-                (account, space, job["rule_id"], topics, account, space))
-            manual_domains = {row["topic"]: {"mode": "restricted" if row["restricted"] else "inherit",
-                                             "readers": list(row["readers"])} for row in cur.fetchall()}
+                (Json(display_digests), Json(plain), account, space, job["rule_id"], topics, digests, aliases, list(plain), plain_manual, account, space))
+            manual_domains = {tuple(row["topic"]): {"mode": "restricted" if row["restricted"] else "inherit", "readers": list(row["readers"])} for row in cur.fetchall()}
             result = {"source_fingerprint": signature, "items": []}
-            kept = [plan["item_id"] for plan in plans if plan["action"] == "KEEP"]
+            kept, edges, pending_explicit = [p["item_id"] for p in plans if p["action"] == "KEEP"], [], explicit_item_ids.copy()
+            preview_items = {k: dict(v) for k, v in items.items()}
+            for plan in plans:
+                if plan["action"] == "ARCHIVE":
+                    preview_items[plan["item_id"]]["state"] = "ARCHIVED"
+                elif plan["action"] != "KEEP":
+                    self._publish_plan(cur, job, plan, sources, preview_items, manual_domains, explicit_item_ids, existing_legacy, kept, pending_explicit, edges)
+                pending_explicit.discard(plan.get("item_id"))
+            pending_explicit, changed = explicit_item_ids.copy(), True
+            while changed:
+                changed = False
+                for keys, lookup, prev_policy in edges:
+                    if merged := _manual_policy([p for p in (prev_policy, *(manual_domains.get(k) for k in lookup)) if p]):
+                        for k in keys:
+                            if manual_domains.get(k) != merged:
+                                manual_domains[k], changed = merged, True
             if kept:
                 rule_managed = [key for key in kept if items[key]["acl_origin"] == "rule"]
                 if rule_managed:
@@ -379,46 +513,93 @@ class SpaceJobRepository:
                     self._transition_item(cur, item, "ARCHIVED", job["job_id"])
                     result["items"].append({"item_id": item["item_id"], "state": "ARCHIVED"})
                 else:
-                    result["items"].append(self._publish_plan(cur, job, plan, sources, items, manual_domains))
+                    result["items"].append(self._publish_plan(cur, job, plan, sources, items, manual_domains, explicit_item_ids, existing_legacy, kept, pending_explicit))
+                pending_explicit.discard(plan.get("item_id"))
+            for entry in result["items"]:
+                if entry["item_id"] in items:
+                    entry["state"] = items[entry["item_id"]]["state"]
             self._finish_job(cur, job, result)
             return result
 
-    def _publish_plan(self, cur, job, plan, sources, items, manual_domains):
+    def _publish_plan(self, cur, job, plan, sources, items, manual_domains, explicit_item_ids=(), existing_legacy=(), kept_ids=(), pending_explicit=frozenset(), preview_edges=None):
         account, space = job["account_id"], job["space_id"]
         spec = job["snapshot"]["rule"]["spec"]
         evidence = [source for source in sources if source["uri"] in plan["source_uris"]]
-        evidence_hash = fingerprint(sorted((s["uri"], s["sha256"]) for s in evidence))
+        evidence_hash = _evidence_hash(evidence)
         acl = spec["output_acl"]
-        previous = items.get(plan.get("item_id"))
-        if previous is None and spec["merge_policy"] == "by_topic":
-            matching = [item for item in items.values() if item["metadata"].get("topic") == plan["topic"].strip().casefold()
-                        and item["metadata"].get("source_window") == job["snapshot"]["window"]]
-            if matching:
-                previous = max(matching, key=lambda item: item["created_at"])
-        policy = manual_domains.get(plan["topic"].strip().casefold())
-        if previous and previous["acl_origin"] == "manual":
-            cur.execute("SELECT principal FROM space_read_acl WHERE account_id=%s AND space_id=%s AND item_id=%s ORDER BY principal",
-                        (account, space, previous["item_id"]))
-            policy = {"mode": previous["acl_mode"], "readers": [row["principal"] for row in cur.fetchall()]}
+        identities = set(_plan_topic_identities(plan, display_topic := normalize_topic(plan["topic"]), _topic_revisions(items, manual_domains)))
+        digest, reserved = plan.get("topic_digest"), pending_explicit - {plan.get("item_id")}
+        previous, legacy_previous, replaced = _predecessors(job, plan, items, identities, explicit_item_ids, kept_ids, reserved)
+        def manual(items):
+            return [_item_policy(cur, account, space, i) for i in items if i and i["acl_origin"] == "manual"]
+        policy = _manual_policy(manual([previous, *replaced]) + [manual_domains[k] for k in identities if k in manual_domains])
         acl_mode = policy["mode"] if policy else acl["mode"]
         readers = policy["readers"] if policy else acl["readers"]
         acl_origin = "manual" if policy else "rule"
         domain = {"mode": acl_mode, "readers": sorted(readers) if acl_mode == "restricted" else []}
-        topic = fingerprint([plan["topic"].strip().casefold(), domain, job["snapshot"]["window"], 'experience'])
+        topic_key_input = {"digest": digest} if "topic_digest" in plan else plan["metadata"]["legacy_aliases"] if plan.get("preserve_legacy_topic") else display_topic
+        topic_keys = [topic := fingerprint([topic_key_input, domain, job["snapshot"]["window"], 'experience'])]
+        if plan.get("plain_topic"):
+            topic_keys.append(fingerprint([display_topic, domain, job["snapshot"]["window"], 'experience']))
         cur.execute("""SELECT item_id,state FROM space_items WHERE account_id=%s AND space_id=%s
-            AND rule_id=%s AND rule_rev=%s AND topic_key=%s AND evidence_fingerprint=%s AND kind='experience'
-            AND state IN ('ACTIVE','RECOMPUTING')""",
-            (account, space, job["rule_id"], job["rule_rev"], topic, evidence_hash))
+            AND rule_id=%s AND rule_rev=%s AND topic_key=ANY(%s) AND evidence_fingerprint=%s AND kind='experience'
+            AND state IN ('ACTIVE','RECOMPUTING') AND NOT (item_id = ANY(%s))""", (account, space, job["rule_id"], job["rule_rev"], topic_keys, evidence_hash, list(reserved)))
         same = cur.fetchone()
-        if (same is None and previous and previous['state'] in {'ACTIVE', 'RECOMPUTING'}
+        if (preview := preview_edges is not None):
+            same = same if same and items.get(same["item_id"], same)["state"] in {"ACTIVE", "RECOMPUTING"} else None
+            same = same or next((i for i in items.values() if i.get("topic_key") in topic_keys and i["item_id"] not in reserved
+                and i["kind"] == "experience" and i["state"] in {"ACTIVE", "RECOMPUTING"} and i["rule_rev"] == job["rule_rev"] and i["evidence_fingerprint"] == evidence_hash), None)
+        explicit_legacy = plan.get("item_id") and previous and previous["metadata"].get("topic_identity") is None
+        old_topic = previous["metadata"].get("topic", "") if previous else ""
+        same_plain = ((explicit_legacy or (legacy_previous and plan.get("plain_topic"))) and not has_redaction_marker(old_topic) and fingerprint(old_topic) == digest)
+        if (same is None and previous and (_same_topic(previous, plan) or same_plain or (explicit_legacy and plan.get("preserve_legacy_topic")))
+                and previous['state'] in {'ACTIVE', 'RECOMPUTING'}
                 and previous['kind'] == 'experience' and previous["rule_rev"] == job["rule_rev"]
                 and previous["evidence_fingerprint"] == evidence_hash):
             same = {"item_id": previous["item_id"], "state": previous["state"]}
+        if same is None and (match := _append_match(job, plan, items, reserved, evidence_hash)):
+            same = {"item_id": match["item_id"], "state": match["state"]}
+        groups = {"legacy_aliases": _matching_aliases(previous, plan, legacy_previous, identities) if policy or legacy_previous or preview_edges is not None else set(),
+                  "legacy_lookup_aliases": _legacy_aliases(metadata := plan.get("metadata") or {}, "legacy_lookup_aliases")}
+        reused = same and items.get(same["item_id"])
+        superseded = replaced if not same or (reused and _item_digest(reused) == digest and reused["metadata"].get("source_window") == job["snapshot"]["window"]) else []
+        for key in groups:
+            groups[key].update(alias for item in superseded for alias in _legacy_aliases(item["metadata"], key))
+        if existing_legacy and plan.get("topic_digest") and plan["topic_digest"] != fingerprint(display_topic):
+            groups["legacy_lookup_aliases"] |= existing_legacy.intersection(
+                (int(rev), fingerprint(t)) for rev, ts in plan.get("legacy_topics_by_rev", {}).items() for t in ts) - groups["legacy_aliases"]
+        if preview and (previous or superseded or reused):
+            keys = {("legacy", str(r), d) for r, d in groups["legacy_aliases"] | _legacy_aliases(metadata)} | {k for k in identities if k[0] == "digest"}
+            keys |= _item_topic_identities(reused) if reused else set()
+            lookup = keys | identities | {("legacy", str(r), d) for r, d in _plan_aliases(plan)}
+            preview_edges.append((keys, lookup, _manual_policy(manual([previous, *superseded, reused]))))
+        def finish_publication(published_id):
+            if not preview and acl_origin == "manual" and published_id in items:
+                _merge_domains(manual_domains, _item_topic_identities(items[published_id]), domain)
+            for item in [previous, *superseded]:
+                if not preview:
+                    self._supersede_item(cur, item, published_id, job["job_id"])
+                elif item and item["item_id"] != published_id:
+                    item["superseded_by"] = published_id
+                    if item["state"] in {"ACTIVE", "RECOMPUTING"}:
+                        item["state"] = "SUPERSEDED"
+        refresh_aliases = any(values and (not reused or values - _legacy_aliases(reused["metadata"], key)) for key, values in groups.items())
+        if reused:
+            reused["metadata"] = {**reused["metadata"], **_alias_metadata(reused["metadata"], groups)}
+            if policy:
+                reused.update(acl_mode=acl_mode, acl_origin=acl_origin, readers=list(readers))
+        if same and preview:
+            return finish_publication(same["item_id"])
         if same:
+            if refresh_aliases:
+                cur.execute("""SELECT n.uri,n.metadata FROM space_items i JOIN context_nodes n USING(account_id,uri)
+                    WHERE i.account_id=%s AND i.space_id=%s AND i.item_id=%s FOR UPDATE OF n""", (account, space, same["item_id"]))
+                alias = _alias_metadata((node := cur.fetchone())["metadata"], groups)
+                cur.execute("""UPDATE context_nodes SET metadata=metadata || %s::jsonb WHERE account_id=%s AND uri=%s""", (Json(alias), account, node["uri"]))
             self._replace_contributions(cur, account, space, same["item_id"], evidence)
             if policy:
                 self._set_output_acl(cur, account, space, [same["item_id"]], acl_mode, readers, acl_origin)
-            self._supersede_item(cur, previous, same["item_id"], job["job_id"])
+            finish_publication(same["item_id"])
             self._system_audit(cur, account, space, job["job_id"], same["item_id"], "REFRESH_SOURCES")
             return dict(same)
         item_id = str(uuid.uuid4())
@@ -426,8 +607,17 @@ class SpaceJobRepository:
         projection_event_id = str(uuid.uuid4())
         metadata = {"shared_projection_event_id": projection_event_id, "rule_id": job["rule_id"], "rule_rev": job["rule_rev"], "job_id": job["job_id"],
                     "content_hash": hashlib.sha256(plan["content"].encode()).hexdigest(),
-                    "topic": plan["topic"].strip().casefold(), "source_window": job["snapshot"]["window"],
-                    **plan.get("metadata", {})}
+                    "topic": display_topic, "source_window": job["snapshot"]["window"], **metadata, **_alias_metadata(metadata, groups)}
+        if not plan.get("preserve_legacy_topic"):
+            metadata["topic_identity"] = plan.get("topic_digest") or fingerprint(display_topic)
+        items[item_id] = dict(item_id=item_id, account_id=account, space_id=space, uri=uri, rule_rev=job["rule_rev"],
+                              topic_key=topic, kind="experience", state="ACTIVE", superseded_by=None, policy_snapshot=spec["maintenance_policy"],
+                              acl_origin=acl_origin, acl_mode=acl_mode, readers=list(readers), created_at=datetime.now(UTC), evidence_fingerprint=evidence_hash, metadata=metadata, content_rev=1)
+        if preview:
+            for key in reserved:
+                if (old := items[key]).get("topic_key") == topic and old["rule_rev"] == job["rule_rev"] and old["evidence_fingerprint"] == evidence_hash and old["state"] in {"ACTIVE", "RECOMPUTING"}:
+                    old.update(state="SUPERSEDED", released=True)
+            return finish_publication(item_id)
         if getattr(self, "content_store", None) is not None:
             metadata.update(self.content_store.store_shared(
                 uri, plan["content"], plan["abstract"], plan["content"][:2000], metadata, cur=cur,
@@ -442,6 +632,13 @@ class SpaceJobRepository:
             else row[0] if isinstance(row, (tuple, list)) and row else None
         )
         node_metadata = {**metadata, "_storage_created_at": str(created_at)} if created_at is not None else metadata
+        if reserved:
+            # Release the unique evidence key until the pending plan completes its transition.
+            cur.execute("""UPDATE space_items SET state='SUPERSEDED' WHERE account_id=%s AND space_id=%s
+                AND rule_id=%s AND rule_rev=%s AND topic_key=%s AND evidence_fingerprint=%s AND state IN ('ACTIVE','RECOMPUTING') AND item_id=ANY(%s) RETURNING item_id""",
+                (account, space, job["rule_id"], job["rule_rev"], topic, evidence_hash, list(reserved)))
+            for released in cur.fetchall():
+                items[released["item_id"]].update(state="SUPERSEDED", released=True)
         retention_policy = spec["maintenance_policy"]
         cur.execute("""INSERT INTO space_items(account_id,space_id,item_id,rule_id,rule_rev,uri,kind,
             topic_key,evidence_fingerprint,acl_mode,acl_origin,quality_score,expires_at,policy_snapshot)
@@ -450,7 +647,7 @@ class SpaceJobRepository:
              acl_mode, acl_origin, plan["quality_score"], retention_policy["retention_days"], Json(retention_policy)))
         self._replace_contributions(cur, account, space, item_id, evidence)
         self._set_output_acl(cur, account, space, [item_id], acl_mode, readers, acl_origin)
-        self._supersede_item(cur, previous, item_id, job["job_id"])
+        finish_publication(item_id)
         filters = {"account_id": account, "owner_space": f"space:{space}",
                    "context_type": 'MEMORY', "category": 'experience'}
         node = ContextNode(uri, filters["context_type"], 'experience', 2,
@@ -466,12 +663,13 @@ class SpaceJobRepository:
         return {"item_id": item_id, "uri": uri, "state": "ACTIVE"}
 
     def _supersede_item(self, cur, previous, item_id, job_id):
-        if previous is None or previous["item_id"] == item_id:
+        if previous is None or previous["item_id"] == item_id or (previous["state"] == "SUPERSEDED" and not previous.get("released")):
             return
-        if previous["state"] in {"ACTIVE", "RECOMPUTING"}:
+        if previous.pop("released", False) or previous["state"] in {"ACTIVE", "RECOMPUTING"}:
             self._transition_item(cur, previous, "SUPERSEDED", job_id)
-        cur.execute("""UPDATE space_items SET superseded_by=%s WHERE account_id=%s AND space_id=%s AND item_id=%s""",
+        cur.execute("""UPDATE space_items SET superseded_by=%s WHERE account_id=%s AND space_id=%s AND item_id=%s AND superseded_by IS NULL""",
                     (item_id, previous["account_id"], previous["space_id"], previous["item_id"]))
+        previous["superseded_by"] = item_id
 
     def _set_output_acl(self, cur, account, space, item_ids, mode, readers, origin):
         cur.execute("UPDATE space_items SET acl_mode=%s,acl_origin=%s WHERE account_id=%s AND space_id=%s AND item_id=ANY(%s)",
@@ -503,6 +701,7 @@ class SpaceJobRepository:
              Json({"job_id": job_id, "space_id": space, "item_id": item_id})))
 
     def _transition_item(self, cur, item, state, job_id):
+        item["state"] = state
         purge = state == PURGED_STATE
         cur.execute("""UPDATE space_items SET state=%s,purge_after=COALESCE(purge_after,
             NOW()+(%s * INTERVAL '1 day')),updated_at=NOW()
@@ -512,6 +711,7 @@ class SpaceJobRepository:
             content=CASE WHEN %s THEN %s ELSE content END,abstract=CASE WHEN %s THEN %s ELSE abstract END,
             overview=CASE WHEN %s THEN %s ELSE overview END,
             metadata=CASE WHEN %s THEN json_build_object('topic',metadata->>'topic',
+                'topic_identity',metadata->>'topic_identity','legacy_aliases',COALESCE(metadata->>'legacy_aliases','[]')::json,
                 'source_window',metadata->>'source_window','job_id',%s::text,'state',%s::text)::jsonb ELSE metadata END
             WHERE account_id=%s AND uri=%s""",
             (PURGED_NODE_STATUS, purge, PURGED_BODY, purge, PURGED_BODY, purge, PURGED_BODY,
