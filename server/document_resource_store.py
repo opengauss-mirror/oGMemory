@@ -15,6 +15,7 @@ from core.resource_models import DocumentResource
 from core.tenant_scope import account_fence_key, current_tenant_scope
 from fs.sql_adapter.dialect import require_psycopg2_dialect
 from fs.sql_adapter.pool import PoolAdapterMixin, SharedConnectionPool, validate_runtime_role
+from fs.sql_adapter.schema import schema_initialization_cursor
 from server.knowledge_base_repository import KnowledgeBaseRepository, knowledge_base_lock_id
 from server.resource_rls import resource_policy_sql
 
@@ -47,9 +48,9 @@ class SQLDocumentResourceStore:
             "knowledge_base_connection", default=None
         )
         self.catalog = KnowledgeBaseRepository(self._transaction)
-        with pool.schema_connection() as conn, conn.cursor() as cur:
-            cur.execute("SELECT pg_advisory_xact_lock(%s)", (_SCHEMA_LOCK,))
-            pool.sql_dialect.prepare_namespace(cur)
+        with pool.schema_connection() as conn, conn, schema_initialization_cursor(
+            conn, pool.sql_dialect, lock_key=_SCHEMA_LOCK,
+        ) as cur:
             self.catalog.ensure_schema(cur)
             cur.execute("""
                 CREATE TABLE IF NOT EXISTS document_resource_bindings (
@@ -96,7 +97,6 @@ class SQLDocumentResourceStore:
                     WHERE knowledge_base_id IS NULL;
             """)
             cur.execute(resource_policy_sql(pool.sql_dialect.name))
-            conn.commit()
 
     @staticmethod
     def _upgrade_resource_binding(cur: Any, table: str, legacy_defaults: tuple[KnowledgeBase, ...]) -> None:

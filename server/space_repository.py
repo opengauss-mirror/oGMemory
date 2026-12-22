@@ -18,6 +18,7 @@ from psycopg2.extras import Json, RealDictCursor, execute_values
 
 from core.tenant_scope import current_tenant_scope, tenant_scope
 from fs.sql_adapter.pool import PoolAdapterMixin, pooled_sql_transaction, sql_write_settled
+from fs.sql_adapter.schema import schema_initialization_cursor
 from server.space_job_repository import SpaceJobRepository
 from fs.sql_adapter.pagination import cursor_clause as _cursor_clause
 from server.space_privacy import redact_item
@@ -70,9 +71,9 @@ class SpaceRepository(SpaceJobRepository):
             schema = Path(__file__).with_name('space_schema.sql').read_text(encoding='utf8')
             events = Path(__file__).parent.parent / 'fs/sql_adapter/space_events.sql'
             event_schema = events.read_text(encoding='utf8') if events.exists() else ''
-            with pool.schema_connection() as conn, conn, conn.cursor() as cur:
-                cur.execute('SELECT pg_advisory_xact_lock(%s)', (lock_key('__schema__'),))
-                self.dialect.prepare_namespace(cur)
+            with pool.schema_connection() as conn, conn, schema_initialization_cursor(
+                conn, self.dialect, lock_key=lock_key('__schema__'),
+            ) as cur:
                 ddl = self.dialect.schema_ddl(cur, schema)
                 fingerprint = hashlib.sha256((ddl + '\n' + event_schema).encode()).hexdigest()
                 if not self.dialect.table_exists(cur, 'shared_space_schema_state'):

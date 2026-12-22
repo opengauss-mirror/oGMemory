@@ -47,31 +47,6 @@ _TRIGGER = re.compile(
 )
 
 
-def _schema_statements(sql: str, standard_strings: bool, offset: int = 0):
-    """Yield offsets and code-only SQL, descending into static DDL in DO bodies."""
-    from fs.sql_adapter.schema import postgres_schema_tokens
-
-    start = 0
-    code = list(sql)
-    first = None
-    for i, end, token, _, _ in postgres_schema_tokens(sql, standard_strings):
-        if token == ";":
-            yield offset + start, "".join(code[start:i]), bool(offset)
-            start, first = end, None
-        elif token is None:
-            code[i:end] = " " * (end - i)
-        elif token in ("", '"'):
-            if first == "DO" and sql[i] == "$":
-                tag = sql.index("$", i + 1) - i + 1
-                yield from _schema_statements(sql[i + tag:end - tag], standard_strings, offset + i + tag)
-            if sql[i:end] != "''":
-                code[i:end] = "#" * (end - i)
-        elif first is None:
-            first = token
-    if start < len(sql):
-        yield offset + start, "".join(code[start:]), bool(offset)
-
-
 def _replace_spans(sql, edits):
     parts = []
     previous = 0
@@ -82,6 +57,8 @@ def _replace_spans(sql, edits):
 
 
 def _default_a_schema(schema_sql: str, standard_strings: bool = True) -> str:
+    from fs.sql_adapter.schema import postgres_static_statements
+
     nullable = set()
     created = set()
     widths = {}
@@ -89,7 +66,7 @@ def _default_a_schema(schema_sql: str, standard_strings: bool = True) -> str:
     policies = set()
     triggers = []
     edits = []
-    for offset, code, _ in _schema_statements(schema_sql, standard_strings):
+    for offset, code, _ in postgres_static_statements(schema_sql, standard_strings):
         if policy := _POLICY.search(code):
             policies.add((policy[2].lower(), policy[1].lower()))
         if trigger := _TRIGGER.search(code):
@@ -148,8 +125,10 @@ _ADD_COLUMN_RE = re.compile(
 
 
 def _guard_column_additions(sql: str, standard_strings: bool) -> str:
+    from fs.sql_adapter.schema import postgres_static_statements
+
     edits = []
-    for offset, code, nested in _schema_statements(sql, standard_strings):
+    for offset, code, nested in postgres_static_statements(sql, standard_strings):
         if match := _ADD_COLUMN_RE.search(code):
             end = offset + len(code)
             definition = sql[offset + match.end():end]

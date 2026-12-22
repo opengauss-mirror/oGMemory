@@ -10,7 +10,7 @@ from typing import Any
 from uuid import uuid4
 
 from fs.sql_adapter.column_upgrade import column_upgrade_sql
-from fs.sql_adapter.dialect import POSTGRESQL, DialectCapabilities, SQLDialect
+from fs.sql_adapter.dialect import POSTGRESQL, DialectCapabilities, SQLDialect, supports_namespace_probe
 from fs.sql_adapter.outbox_receipt import PROJECTION_RECEIPT_SQL
 
 _CONTROL_PLANE_LOCK_KEY = 0x4F474D454D435041
@@ -66,10 +66,10 @@ class PostgreSQLDialect(SQLDialect):
 
     def apply_control_plane_schema(self, conn: Any, schema_sql: str) -> None:
         ddl = schema_sql.split("-- BEGIN CONTROL PLANE", 1)[1].split("-- END CONTROL PLANE", 1)[0]
-        with conn.cursor() as cur:
-            self.prepare_namespace(cur)
+        from fs.sql_adapter.schema import schema_initialization_cursor
+
+        with schema_initialization_cursor(conn, self, lock_key=_CONTROL_PLANE_LOCK_KEY) as cur:
             ddl = self._prepare_control_plane_ddl(ddl)
-            self.acquire_xact_lock(cur, _CONTROL_PLANE_LOCK_KEY)
             self.apply_schema(cur, ddl)
         conn.commit()
 
@@ -88,6 +88,10 @@ class PostgreSQLDialect(SQLDialect):
                     "current_user, pg_catalog.current_schema(), pg_catalog.current_schemas(true)"
                 )
                 row = cur.fetchone()
+                planned_schema = None
+                if row and (query := self.namespace_query()) and supports_namespace_probe(self.driver):
+                    cur.execute(query)
+                    planned_schema, = cur.fetchone()
                 namespaces = {}
                 if row and len(row) == 7 and isinstance(row[6], (list, tuple)):
                     cur.execute(
@@ -124,6 +128,8 @@ class PostgreSQLDialect(SQLDialect):
                 return None
             endpoint = ("unix", info.host, info.port)
         resolved_path = tuple((name, namespaces[name]) for name in search_path)
+        if planned_schema and planned_schema != schema:
+            return self.name, endpoint, database, database_oid, role, planned_schema, None
         return self.name, endpoint, database, database_oid, role, schema, resolved_path
 
     def is_connection_alive(self, conn: Any) -> bool:

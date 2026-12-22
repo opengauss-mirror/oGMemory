@@ -144,9 +144,10 @@ def test_archive_without_agent(storage):
     ("OGMEM_SPLIT_OWNER_DSN", None),
     ("OGMEM_CUSTOM_OWNER_DSN", "custom_owner"),
 ])
-def test_split_runtime_schema(env, expected):
+def test_split_runtime_schema(env, expected, monkeypatch):
     from types import SimpleNamespace
     from fs.sql_adapter.resource_identity import validate_sql_role_targets
+    from fs.sql_adapter import schema as schema_module
 
     dsn = os.environ.get(env)
     if not dsn:
@@ -165,7 +166,13 @@ def test_split_runtime_schema(env, expected):
     explicit = psycopg2.extensions.make_dsn(background, options=f"-c search_path={expected},public")
     validate(explicit)
     if env == "OGMEM_SPLIT_OWNER_DSN":
-        # Both probes must leave the fresh database untouched until DDL runs.
+        # A failed first DDL must roll back the planned owner namespace as well.
+        with closing(psycopg2.connect(dsn)) as conn, monkeypatch.context() as patch:
+            patch.setattr(schema_module, "_SCHEMA_SQL", "CREATE TABLE broken (id NOT_A_REAL_TYPE);")
+            with pytest.raises(psycopg2.errors.UndefinedObject):
+                schema_module.ensure_schema(conn, "opengauss")
+            assert not conn.autocommit
+        # Both probes and the failed initialization leave the database untouched.
         with closing(psycopg2.connect(dsn)) as conn, conn.cursor() as cur:
             cur.execute("SELECT current_schema(), EXISTS (SELECT 1 FROM pg_namespace WHERE nspname=current_user)")
             assert cur.fetchone() == ("public", False)
@@ -186,6 +193,12 @@ def test_split_runtime_schema(env, expected):
         finally:
             configured.close_all()
         SQLContextFS(pool=app)
+        with closing(psycopg2.connect(dsn)) as conn, monkeypatch.context() as patch:
+            def unexpected_ddl(_cursor):
+                pytest.fail("a cache hit ran namespace DDL")
+
+            patch.setattr(type(app.sql_dialect), "prepare_namespace", staticmethod(unexpected_ddl))
+            schema_module.ensure_schema(conn, app.sql_dialect)
         validate(background)
         for pool in (app, worker):
             conn = pool.get_connection()

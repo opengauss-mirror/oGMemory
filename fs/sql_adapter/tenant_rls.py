@@ -93,6 +93,43 @@ _STATIC_POLICIES = {
 }
 
 
+_CREATE_POLICY = re.compile(r"\bCREATE\s+POLICY\s+(\w+)\s+ON\s+(\w+)\b", re.I)
+
+
+def _render_policies(ddl, policies):
+    from fs.sql_adapter.schema import postgres_static_statements
+
+    edits = []
+    found = set()
+    for offset, code, _ in postgres_static_statements(ddl, True):
+        match = _CREATE_POLICY.search(code)
+        if match is None:
+            continue
+        policy, table = (name.lower() for name in match.groups())
+        expected = policies.get(table)
+        if expected is None or policy != expected[0]:
+            continue
+        end = offset + len(code)
+        if table in found or ddl[end:end + 1] != ";":
+            raise ValueError(f"Expected one complete {policy} policy on {table}")
+        found.add(table)
+        start = offset + match.start()
+        line_prefix = ddl[ddl.rfind("\n", 0, start) + 1:start]
+        padding = line_prefix if not line_prefix.strip() else ""
+        statement = _create_policy(table, policy, expected[1])
+        edits.append((start, end + 1, indent(statement, padding).removeprefix(padding)))
+
+    for table in policies.keys() - found:
+        raise ValueError(f"Expected one {policies[table][0]} policy on {table}")
+
+    parts = []
+    start = 0
+    for begin, end, statement in edits:
+        parts.extend((ddl[start:begin], statement))
+        start = end
+    return "".join((*parts, ddl[start:]))
+
+
 def generated_schemas():
     from pathlib import Path
 
@@ -100,16 +137,7 @@ def generated_schemas():
     # edge_projection_jobs has different read/write rules. archive_evidence is SELECT-only.
     for filename, policies in _STATIC_POLICIES.items():
         path = Path(__file__).with_name(filename)
-        ddl = path.read_text(encoding="utf-8")
-        for table, (policy, predicate) in policies.items():
-            create = _create_policy(table, policy, predicate)
-            ddl, count = re.subn(
-                rf"(?m)^([ \t]*)CREATE POLICY {policy} ON {table}\b[^;]*;",
-                lambda match, statement=create: indent(statement, match[1]), ddl,
-            )
-            if count != 1:
-                raise ValueError(f"Expected one {policy} policy on {table}")
-        yield path, ddl
+        yield path, _render_policies(path.read_text(encoding="utf-8"), policies)
 
 
 if __name__ == "__main__":

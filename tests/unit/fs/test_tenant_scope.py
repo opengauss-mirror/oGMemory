@@ -87,3 +87,26 @@ def test_all_symmetric_standalone_policies_are_generated():
         policies.discard(("archive_evidence", "session_archives"))  # read only
         policies.discard(("tenant_isolation", "edge_projection_jobs"))  # different write rule
         assert policies == {(name, table) for table, (name, _) in _STATIC_POLICIES[path.name].items()}
+
+
+def test_generated_policy_replaces_complete_statement_inside_do():
+    from fs.sql_adapter.tenant_rls import _render_policies
+
+    ddl = """-- CREATE POLICY tenant ON demo USING (false);
+DO $install$ BEGIN
+    EXECUTE 'CREATE POLICY tenant ON demo USING (false);';
+    CREATE POLICY tenant ON demo
+        USING (note = 'x;y' /* ; */)
+        WITH CHECK (note = $literal$a;b$literal$);
+EXCEPTION WHEN duplicate_object THEN NULL;
+END $install$;
+"""
+    assert _render_policies(ddl, {"demo": ("tenant", "allowed")}) == """-- CREATE POLICY tenant ON demo USING (false);
+DO $install$ BEGIN
+    EXECUTE 'CREATE POLICY tenant ON demo USING (false);';
+    CREATE POLICY tenant ON demo
+        USING (allowed)
+        WITH CHECK (allowed);
+EXCEPTION WHEN duplicate_object THEN NULL;
+END $install$;
+"""

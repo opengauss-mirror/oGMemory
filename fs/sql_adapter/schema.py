@@ -98,6 +98,31 @@ def postgres_schema_tokens(sql: str, standard_conforming_strings: bool):
         else:
             token, i = sql[i], i + 1
         yield pos, i, token, continued, mode if token == "" else ""
+
+
+def postgres_static_statements(sql: str, standard_strings: bool, offset: int = 0):
+    """Yield offsets and code-only SQL, descending into static DDL in DO bodies."""
+    start = 0
+    code = list(sql)
+    first = None
+    for i, end, token, _, _ in postgres_schema_tokens(sql, standard_strings):
+        if token == ";":
+            yield offset + start, "".join(code[start:i]), bool(offset)
+            start, first = end, None
+        elif token is None:
+            code[i:end] = " " * (end - i)
+        elif token in ("", '"'):
+            if first == "DO" and sql[i] == "$":
+                tag = sql.index("$", i + 1) - i + 1
+                yield from postgres_static_statements(sql[i + tag:end - tag], standard_strings, offset + i + tag)
+            if sql[i:end] != "''":
+                code[i:end] = "#" * (end - i)
+        elif first is None:
+            first = token
+    if start < len(sql):
+        yield offset + start, "".join(code[start:]), bool(offset)
+
+
 def classify_block_token(before, prev, token, in_block):
     if token == "BEGIN" and (not in_block or prev in (";", "BEGIN", "THEN", "ELSE", "LOOP", "DECLARE", "EXCEPTION", "DO")
                              or (before, prev) == (">", ">")):
@@ -387,6 +412,17 @@ def schema_autocommit(driver, conn, enabled):
                 raise
 
 
+@contextmanager
+def schema_initialization_cursor(conn, adapter, *, lock_key=None):
+    """Use the caller's schema transaction for the lock, namespace and DDL."""
+    with conn.cursor() as cur:
+        if lock_key is not None:
+            adapter.acquire_xact_lock(cur, lock_key)
+        if supports_namespace_probe(adapter.driver) and adapter.namespace_query():
+            adapter.prepare_namespace(cur)
+        yield cur
+
+
 def ensure_control_plane_schema(conn, dialect: str | SQLDialect) -> None:
     adapter = resolve_sql_dialect(dialect)
     try:
@@ -428,9 +464,6 @@ def ensure_schema(conn, dialect: str | SQLDialect = "postgresql") -> None:
             "(DDL causes an implicit commit)"
         )
     with schema_autocommit(driver, raw, True) if idle else nullcontext():
-        if supports_namespace_probe(driver) and adapter.namespace_query():
-            with conn.cursor() as cur:
-                adapter.prepare_namespace(cur)
         target = _schema_target(conn, raw, adapter, in_transaction=not idle)
         # Caller transactions can already hold DDL locks awaited by an idle initializer.
         # Keep their subsequent DDL in database lock ordering alone.
@@ -438,22 +471,28 @@ def ensure_schema(conn, dialect: str | SQLDialect = "postgresql") -> None:
         with _acquire_target_lock(target, timeout=timeout) if idle else nullcontext():
             if target is not None and target in _schema_ensured:
                 return
-            with conn.cursor() as cur:
-                adapter.validate_connection(cur)
+            def apply():
+                with schema_initialization_cursor(conn, adapter) as cur:
+                    adapter.validate_connection(cur)
+                    adapter.apply_schema(cur, _SCHEMA_SQL)
 
-                def apply():
-                    if idle and adapter.capabilities.supports_transactional_ddl:
-                        with schema_autocommit(driver, raw, False), sql_transaction_outcome(conn):
-                            adapter.apply_schema(cur, _SCHEMA_SQL)
-                    else:
-                        adapter.apply_schema(cur, _SCHEMA_SQL)
+            def initialize():
+                if idle and adapter.capabilities.supports_transactional_ddl:
+                    with schema_autocommit(driver, raw, False), sql_transaction_outcome(conn):
+                        apply()
+                else:
+                    apply()
 
-                try:
-                    apply()
-                except Exception as exc:
-                    if not idle or not sql_connection_reusable(exc) or not driver.is_duplicate_ddl_error(exc):
-                        raise
-                    apply()
-            if idle and target is not None:
-                _schema_ensured.add(target)
+            try:
+                initialize()
+            except Exception as exc:
+                if not idle or not sql_connection_reusable(exc) or not driver.is_duplicate_ddl_error(exc):
+                    raise
+                initialize()
+            if idle:
+                # A planned namespace has no OID until its creation commits.
+                if supports_namespace_probe(driver) and adapter.namespace_query():
+                    target = _schema_target(conn, raw, adapter, in_transaction=False)
+                if target is not None:
+                    _schema_ensured.add(target)
             logger.info("Schema ensured (dialect=%s)", adapter.name)
