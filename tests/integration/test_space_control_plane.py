@@ -7,7 +7,6 @@ from pathlib import Path
 
 import pytest
 
-psycopg2 = pytest.importorskip("psycopg2")
 import server.app as app_module
 from fs.sql_adapter.dialect import resolve_sql_dialect
 from providers.unified_config import OgMemConfig
@@ -18,6 +17,7 @@ from server.memory_service import MemoryService
 from server.sql_control_plane_store import SQLControlPlaneStore
 from server.tenant_admin import TenantAdminService
 
+psycopg2 = pytest.importorskip("psycopg2")
 
 @pytest.fixture
 def registry_connection():
@@ -59,6 +59,14 @@ def control_store(registry_connection):
     store._dialect = dialect
     return store
 
+
+def test_fk_soft_delete_audit(control_store, registry_connection):
+    (manager := APIKeyManager(control_store)).create_account('tenant', 'alice'), manager.register_user('tenant', 'bob')
+    with registry_connection, registry_connection.cursor() as cur:
+        cur.execute("INSERT INTO spaces(account_id,space_id,name,owner_user_id) VALUES ('tenant','team','Team','bob')")
+    manager.delete_user('tenant', 'bob', preserve_admin=False)
+    details, = [e['details'] for e in AuditService(control_store).list_logs('tenant') if e['action'] == 'user_deleted']
+    assert details['soft_delete'] is True and details['soft_deleted_users'] == ['bob'] and details.get('removed_registrations', 0) == 0
 
 def test_registry_writes_with_space_references(registry_connection, control_store):
     conn = registry_connection

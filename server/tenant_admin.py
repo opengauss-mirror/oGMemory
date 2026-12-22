@@ -13,6 +13,7 @@ from server.api_keys import APIKeyManager
 from server.audit import (
     AuditService,
     IdentityAuditContext,
+    identity_audit_kwargs,
     supports_identity_audit,
 )
 from server.control_plane_store import ControlPlaneStore
@@ -66,8 +67,9 @@ class TenantAdminService:
     def _mutation_audit(ctx, action, target, **details):
         return IdentityAuditContext(actor=ctx.user_id, trace_id=ctx.trace_id, action=action, target=target, details=details)
 
-    def _record_fallback(self, account_id, audit: IdentityAuditContext):
-        if not supports_identity_audit(self._store):
+    def _record_fallback(self, account_id, audit: IdentityAuditContext, found=True):
+        if not found or not supports_identity_audit(self._store):
+            audit = audit if found else replace(audit, result="not_found")
             self._audit.record(account_id, **asdict(audit))
 
     def suspend_account(self, ctx: RequestContext, account_id: str) -> dict:
@@ -104,9 +106,7 @@ class TenantAdminService:
             raise ValueError(f"account not found: {account_id}")
         self._validate_id(user_id, "user_id")
         stored_role = self._storage_role_name(role)
-        key = self._key_manager.register_user(account_id, user_id, stored_role)
-        self._audit.record(
-            account_id,
+        audit = IdentityAuditContext(
             actor=ctx.user_id,
             target=f"user:{user_id}",
             action="user_created",
@@ -114,6 +114,8 @@ class TenantAdminService:
             trace_id=ctx.trace_id,
             details={"role": self._public_role_name(stored_role)},
         )
+        key = self._key_manager.register_user(account_id, user_id, stored_role, audit=audit)
+        self._record_fallback(account_id, audit)
         return {
             "account_id": account_id,
             "user_id": user_id,
@@ -134,15 +136,16 @@ class TenantAdminService:
 
     def delete_user(self, ctx: RequestContext, account_id: str, user_id: str) -> dict:
         self._require_account_admin(ctx, account_id)
-        deleted = self._key_manager.delete_user(account_id, user_id, preserve_admin=True)
-        self._audit.record(
-            account_id,
+        self._validate_target_id(user_id, "user_id")
+        audit = IdentityAuditContext(
             actor=ctx.user_id,
             target=f"user:{user_id}",
             action="user_deleted",
-            result="success" if deleted else "not_found",
+            details={},
             trace_id=ctx.trace_id,
         )
+        deleted = self._key_manager.delete_user(account_id, user_id, preserve_admin=True, audit=audit)
+        self._record_fallback(account_id, audit, deleted)
         return {"deleted": deleted}
 
     def list_roles(self, ctx: RequestContext, account_id: str) -> dict:
@@ -157,17 +160,17 @@ class TenantAdminService:
 
     def set_role(self, ctx: RequestContext, account_id: str, user_id: str, role: str) -> dict:
         self._require_account_admin(ctx, account_id)
+        self._validate_target_id(user_id, "user_id")
         stored_role = self._storage_role_name(role)
-        ok = self._key_manager.set_role(account_id, user_id, stored_role, preserve_admin=True)
-        self._audit.record(
-            account_id,
+        audit = IdentityAuditContext(
             actor=ctx.user_id,
             target=f"user:{user_id}",
             action="role_changed",
-            result="success" if ok else "not_found",
             trace_id=ctx.trace_id,
             details={"role": self._public_role_name(stored_role)},
         )
+        ok = self._key_manager.set_role(account_id, user_id, stored_role, preserve_admin=True, audit=audit)
+        self._record_fallback(account_id, audit, ok)
         return {"updated": ok, "role": self._public_role_name(stored_role)}
 
     def reveal_member_key(self, ctx: RequestContext, account_id: str, user_id: str) -> dict:
@@ -183,13 +186,13 @@ class TenantAdminService:
 
     def rotate_user_key(self, ctx: RequestContext, account_id: str, user_id: str) -> dict:
         self._require_account_admin(ctx, account_id)
-        key = self._key_manager.rotate_key(account_id, user_id)
+        self._validate_target_id(user_id, "user_id")
+        audit = self._mutation_audit(ctx, "user_key_rotated", f"user:{user_id}")
+        key = self._key_manager.rotate_key(account_id, user_id, audit=audit)
         if key is None:
+            self._record_fallback(account_id, audit, found=False)
             raise FileNotFoundError("user not found")
-        self._audit.record(
-            account_id, actor=ctx.user_id, target=f"user:{user_id}", action="user_key_rotated",
-            result="success", trace_id=ctx.trace_id,
-        )
+        self._record_fallback(account_id, audit)
         return {"account_id": account_id, "user_id": user_id, "user_key": key}
 
     def list_agents(
@@ -228,10 +231,12 @@ class TenantAdminService:
             raise ValueError(f"account not found: {account_id}")
         owner_user_id = "" if owner_user_id is None else owner_user_id
         with self._key_manager.identity_mutation(account_id):
-            if owner_user_id != "" and not self._user_exists(account_id, owner_user_id):
+            if (owners := self._owner_generations(account_id, owner_user_id)) is None:
                 raise ValueError(f"owner user not found: {owner_user_id}")
             path = self._store.agents_path(account_id)
             payload = self._store.read_json(path, {"agents": {}})
+            if owners:
+                payload._owner_gens = owners
             payload.setdefault("agents", {})
             if agent_id in payload["agents"]:
                 raise ValueError(f"agent already exists: {agent_id}")
@@ -240,17 +245,11 @@ class TenantAdminService:
                 "owner_user_id": owner_user_id,
                 "created_at": now,
             }
-            self._store.write_json(path, payload)
-        self._audit.record(
-            account_id,
-            actor=ctx.user_id,
-            target=f"agent:{agent_id}",
-            action="agent_created",
-            result="success",
-            trace_id=ctx.trace_id,
-            details={"owner_user_id": owner_user_id},
-        )
-        return {"agent_id": agent_id, **payload["agents"][agent_id]}
+            audit = self._mutation_audit(ctx, "agent_created", f"agent:{agent_id}", owner_user_id=owner_user_id)
+            if self._store.write_json(path, payload, **identity_audit_kwargs(self._store, audit)) is False:
+                raise ValueError(f"Agent creation conflict: {agent_id}")
+        self._record_fallback(account_id, audit)
+        return {"agent_id": agent_id, "owner_user_id": owner_user_id, "created_at": payload["agents"][agent_id]["created_at"]}
 
     def ensure_memorybot_agent(
         self, ctx: RequestContext, agent_id: str, operation_id: str,
@@ -293,7 +292,8 @@ class TenantAdminService:
                         "created_at": datetime.now(UTC).isoformat(), "status": "active",
                     }
                     agents[agent_id] = meta
-                    self._store.write_json(path, payload)
+                    if self._store.write_json(path, payload) is False:
+                        raise ValueError(f"Agent creation conflict: {agent_id}")
                 result = {"agent_id": agent_id, **meta}
         self._audit.record(
             ctx.account_id, actor=ctx.user_id, target=f"agent:{agent_id}",
@@ -322,27 +322,27 @@ class TenantAdminService:
 
     def update_agent(self, ctx: RequestContext, account_id: str, agent_id: str, owner_user_id: str | None = None) -> dict:
         self._require_account_admin(ctx, account_id)
+        self._validate_target_id(agent_id, "agent_id")
         with self._key_manager.identity_mutation(account_id):
-            if owner_user_id not in (None, "") and not self._user_exists(account_id, owner_user_id):
+            if (owners := self._owner_generations(account_id, owner_user_id)) is None:
                 raise ValueError(f"owner user not found: {owner_user_id}")
             path = self._store.agents_path(account_id)
             payload = self._store.read_json(path, {"agents": {}})
+            if owners:
+                payload._owner_gens = owners
             payload.setdefault("agents", {})
             if agent_id not in payload["agents"]:
+                audit = self._mutation_audit(ctx, "agent_updated", f"agent:{agent_id}", owner_user_id=owner_user_id)
+                self._record_fallback(account_id, audit, found=False)
                 raise FileNotFoundError(f"agent not found: {agent_id}")
             meta = payload["agents"][agent_id]
             if owner_user_id is not None:
                 meta["owner_user_id"] = owner_user_id
-            self._store.write_json(path, payload)
-        self._audit.record(
-            account_id,
-            actor=ctx.user_id,
-            target=f"agent:{agent_id}",
-            action="agent_updated",
-            result="success",
-            trace_id=ctx.trace_id,
-            details={"owner_user_id": meta.get("owner_user_id")},
-        )
+            audit = self._mutation_audit(ctx, "agent_updated", f"agent:{agent_id}", owner_user_id=meta.get("owner_user_id"))
+            if self._store.write_json(path, payload, **identity_audit_kwargs(self._store, audit)) is False:
+                self._record_fallback(account_id, audit, found=False)
+                raise FileNotFoundError(f"agent not found: {agent_id}")
+        self._record_fallback(account_id, audit)
         return {"agent_id": agent_id, **meta}
 
     def get_agent_sharing_config(self, ctx: RequestContext, cfg) -> dict:
@@ -405,8 +405,12 @@ class TenantAdminService:
     def _account_exists(self, account_id: str) -> bool:
         return any(row["account_id"] == account_id for row in self._key_manager.get_accounts())
 
-    def _user_exists(self, account_id: str, user_id: str) -> bool:
-        return any(row["user_id"] == user_id for row in self._key_manager.get_users(account_id))
+    def _owner_generations(self, account_id, owner):
+        if owner in (None, ""):
+            return {}
+        users = self._store.read_json(self._store.users_path(account_id), {"users": {}})
+        if owner in (rows := users.get("users", {})) and rows[owner].get("status", "active") == "active":
+            return {owner: snapshot[2][owner]} if (snapshot := getattr(users, "_snapshot", None)) else {}
 
     @staticmethod
     def _public_role_name(role: str) -> str:
@@ -416,6 +420,11 @@ class TenantAdminService:
         if normalized in ("user", "MEMBER", "member"):
             return "MEMBER"
         return normalized
+
+    @staticmethod
+    def _validate_target_id(value: str, name: str) -> None:
+        if not isinstance(value, str) or not 1 <= len(value) <= 250 or "\x00" in value:
+            raise ValueError(f"{name} must be 1 to 250 characters without NUL")
 
     @staticmethod
     def _validate_id(value: str, name: str) -> None:
