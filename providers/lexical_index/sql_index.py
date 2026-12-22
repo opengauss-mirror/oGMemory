@@ -15,6 +15,7 @@ from typing import Any
 from core.default_lexical_analyzer import DefaultLexicalAnalyzer
 from core.errors import before_persistent_write
 from core.lexical import (
+    DEFAULT_MAX_DOCUMENT_CHARS,
     DEFAULT_MAX_QUERY_TERMS,
     LEXICAL_METADATA_VERSION,
     LEXICAL_MIGRATION_READ_METHODS,
@@ -84,7 +85,6 @@ DEFAULT_POOL_SIZE = 5
 DEFAULT_TABLE_NAME = "lexical_index"
 DEFAULT_MAX_WRITE_BATCH_SIZE = 1000
 DEFAULT_REBUILD_LEASE_SECONDS = 3600
-DEFAULT_MAX_DOCUMENT_CHARS = 262_144
 MAX_WRITE_BATCH_SIZE = 5000
 MAX_QUERY_TERMS = 256
 MAX_DOCUMENT_CHARS = 1_048_576
@@ -293,6 +293,9 @@ class SQLNativeProjectionStore:
         except Exception as exc:
             self._last_error = type(exc).__name__
             raise
+
+    def delete_for_account(self, record_ids: Sequence[str], *, account_id: str) -> None:
+        self.delete(record_ids, account_id=account_id)
 
     def delete(self, record_ids: Sequence[str], *, account_id: str = "") -> None:
         ids = tuple(dict.fromkeys(str(record_id) for record_id in record_ids if record_id))
@@ -839,6 +842,14 @@ class SQLNativeProjectionStore:
                         PRIMARY KEY(rebuild_id, record_id)
                     )
                     """
+                )
+                # Deletion looks up staged records across all rebuilds by record_id.
+                record_index = f"idx_{self._table}_rebuild_record"
+                if len(record_index) > 63:
+                    suffix = hashlib.sha256(self._table.lower().encode()).hexdigest()[:16]
+                    record_index = f"idx_rebuild_record_{suffix}"
+                cur.execute(
+                    f"CREATE INDEX IF NOT EXISTS {record_index} ON {self._rebuild_docs_table}(record_id)"
                 )
                 cur.execute(
                     self._schema_dialect.prepare_schema(

@@ -2088,6 +2088,7 @@ class SQLContextFS(PoolAdapterMixin):
                     # --- 5b) Emit DELETE_CONTEXT for old URIs.
                     #
                     # Build ids using the canonical IndexRecord.generate_id().
+                    from core.lexical import lexical_text_digest
                     from core.models import IndexRecord as _IndexRecord
 
                     def _record_id(uri: str, level: int) -> str:
@@ -2136,7 +2137,7 @@ class SQLContextFS(PoolAdapterMixin):
                     # canonical revisions. Keep the move path's existing L1.
                     cur.execute(
                         "SELECT uri, abstract, overview, content, "
-                        "owner_space, category, context_type, metadata, version "
+                        "owner_space, category, context_type, metadata, version, created_at "
                         "FROM context_nodes "
                         f"WHERE account_id = %s AND (uri = %s OR uri LIKE %s ESCAPE '!') AND {moved_in_sql}",
                         (account_id, to_uri, to_like, *moved_in_params),
@@ -2144,12 +2145,12 @@ class SQLContextFS(PoolAdapterMixin):
                     moved_rows = [row for row in cur.fetchall() if row[0] in new_versions]
 
                     for row in moved_rows:
-                        r_uri, r_abstract, r_overview, r_content, r_owner, r_cat, r_ct, metadata, version = row
+                        (r_uri, r_abstract, r_overview, r_content, r_owner, r_cat, r_ct,
+                         raw_metadata, version, created_at) = row
                         from index.index_record_builder import build_index_records
-                        metadata = dict(self.sql_dialect.driver.decode_json(metadata, {}) or {})
-                        metadata.pop("_expected_version", None)
-                        metadata.pop("expected_version", None)
-                        metadata["version"] = version
+                        metadata = committed_node_metadata(
+                            self.sql_dialect.driver.decode_json(raw_metadata, {}), created_at, version
+                        )
                         node = ContextNode(uri=r_uri, context_type=r_ct, category=r_cat, level=2,
                             owner_space=r_owner, abstract=r_abstract or "", overview=r_overview or "",
                             content=r_content or "", metadata=metadata)
@@ -2157,7 +2158,12 @@ class SQLContextFS(PoolAdapterMixin):
                         if r_overview and built and not any(record.level == 1 for record in built):
                             built.append(_IndexRecord(id=_record_id(r_uri, 1), uri=r_uri, level=1,
                                 text=r_overview, filters=dict(built[0].filters),
-                                metadata={**built[0].metadata, "level":"overview", "record_kind":"node_overview"}))
+                                metadata={
+                                    **built[0].metadata,
+                                    "level": "overview",
+                                    "record_kind": "node_overview",
+                                    "overview_digest": lexical_text_digest(r_overview),
+                                }))
                         from dataclasses import asdict
                         records = [asdict(record) for record in built]
 
