@@ -168,6 +168,7 @@ def test_feedback_may_only_reference_a_returned_item():
 
 def test_mcp_write_exposes_retryable_trace_status_when_feedback_enqueue_fails():
     from server.mcp_tools import write_memory
+    from server.mcp_trace import TraceCaptureResult, trace_capture_fields
 
     service, _ = service_with_store()
     outbox = MagicMock()
@@ -175,14 +176,32 @@ def test_mcp_write_exposes_retryable_trace_status_when_feedback_enqueue_fails():
     service._get_context_fs = MagicMock()
     service._get_outbox_store = lambda fs: outbox
     service.after_turn = MagicMock(return_value={"ok": True, "status": "accumulating"})
-    service.add_session_trace = MagicMock(return_value={"ok": True, "event_index": 2})
+    stored_ids = []
+
+    def add_trace(params):
+        if params["eventId"] not in stored_ids:
+            stored_ids.append(params["eventId"])
+        return {"ok": True, "event_index": stored_ids.index(params["eventId"]) + 1}
+
+    service.add_session_trace = MagicMock(side_effect=add_trace)
     service._get_trace_event_store().finalize_session.return_value = {"ok": True, "uri": TRACE}
 
-    first = write_memory(service, text="Remember this.", session_id="sess", client_request_id="req-1", request_context=CTX)
+    first = write_memory(service, text="Remember this.", session_id="sess", request_context=CTX)
     assert first["ok"] is True and first["status"] == "accumulating" and first["retryable"] is False
     assert first["trace_captured"] is False and first["trace_status"] == "PENDING"
     assert first["trace_error"]["retry_action"] == "retry_trace" and first["trace_error"]["retryable"] is True
+    retry_id = first["trace_error"]["trace_request_id"]
 
-    retried = write_memory(service, text="Remember this.", session_id="sess", client_request_id="req-1", request_context=CTX)
+    retried = write_memory(service, text="Remember this.", session_id="sess", trace_request_id=retry_id, request_context=CTX)
     assert retried["ok"] is True and retried["trace_captured"] is True and retried["trace_status"] == "CAPTURED"
-    assert "trace_error" not in retried and outbox.register_once.call_args.args[0].event_type == "ASSESS_TRACE"
+    assert "trace_error" not in retried and service.after_turn.call_count == 1 and len(stored_ids) == 2
+    assert outbox.register_once.call_args.args[0].event_type == "ASSESS_TRACE"
+
+    service.add_session_trace = MagicMock(return_value={"ok": False, "error_code": "trace_unsupported_dialect", "retryable": False})
+    perm = write_memory(service, text="Remember this.", session_id="sess", client_request_id="req-2", request_context=CTX)
+    assert perm["trace_captured"] is False and perm["trace_status"] == "FAILED"
+    assert perm["trace_error"]["retryable"] is False and "retry_action" not in perm["trace_error"]
+    assert perm["trace_error"]["error_code"] == "trace_unsupported_dialect"
+
+    no_id = trace_capture_fields(TraceCaptureResult(False, batch_id="b", error_code="trace_finalization_unavailable", retryable=True))
+    assert no_id["trace_status"] == "FAILED" and no_id["trace_error"]["retryable"] is False and "retry_action" not in no_id["trace_error"]

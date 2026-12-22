@@ -22,7 +22,8 @@ class RenderedFragment:
     ranges: list[list[int]]
     budget_chars: int
     overview: bool
-    truncated: bool = False
+    byte_truncated: bool = False
+    output_truncated: bool = False
 
 
 @dataclass(frozen=True)
@@ -139,10 +140,10 @@ def hydrate_evidence(items, read_memory, ctx, limits=LIMITS, *, read_many=None, 
         entry.update(content_chars=len(content), content_bytes=length)
         if length > limits.max_node_bytes:
             hydrated_item["content"] = ""
-            entry["reason"] = "node_byte_limit"
+            entry["reason"] = entry["byte_limit_reason"] = "node_byte_limit"
         elif total_bytes + length > limits.max_total_bytes:
             hydrated_item["content"] = ""
-            entry["reason"] = "total_byte_limit"
+            entry["reason"] = entry["byte_limit_reason"] = "total_byte_limit"
         else:
             total_bytes += length
             entry["reason"] = "ready" if content else "summary_only"
@@ -246,7 +247,7 @@ def select_evidence(items, query, max_chars, *, embedder_factory=None, limits=LI
                           "delivered_uris": [], "delivered_units": []}
     if max_chars <= 0:
         for item in items:
-            item.get("_evidence_diagnostic", {}).update(reason="output_budget")
+            item.get("_evidence_diagnostic", {}).update(reason="output_budget", output_truncated=True)
         return "", {**stats, "output_chars": 0, "output_bytes": 0,
                     "output_budget_chars": 0, "estimated_tokens": 0}
     query = _clip(query, limits.max_query_bytes)
@@ -259,7 +260,7 @@ def select_evidence(items, query, max_chars, *, embedder_factory=None, limits=LI
         if len(_heading(item)) + len(HEADER_BREAK) <= max_chars:
             admitted.append(item)
         else:
-            item.get("_evidence_diagnostic", {}).update(reason="output_budget")
+            item.get("_evidence_diagnostic", {}).update(reason="output_budget", output_truncated=True)
     items = admitted
     for index, item in enumerate(items):
         if item.get("category") == "skill" and item.get("overview"):
@@ -299,7 +300,7 @@ def select_evidence(items, query, max_chars, *, embedder_factory=None, limits=LI
         body = content or item.get("overview") or ""
         full_chars -= len(header) + (len(HEADER_BREAK) + len(body) if body else 0) + len(EVIDENCE_BREAK)
         all_fit = full_chars <= max_chars
-        item.get("_evidence_diagnostic", {}).update(reason="output_budget")
+        item.get("_evidence_diagnostic", {}).update(reason="output_budget", output_truncated=True)
     candidates = [c for c in candidates if c[0] < len(plans)] if not all_fit else []
     if len(candidates) > limits.max_blocks:
         ranked = sorted(candidates, key=lambda candidate: -candidate[3])
@@ -362,7 +363,7 @@ def select_evidence(items, query, max_chars, *, embedder_factory=None, limits=LI
         separator_chars = len(EVIDENCE_BREAK) if entries else 0
         body_budget = allowance - len(header) - separator_chars - len(HEADER_BREAK)
         if body_budget < 0:
-            entry["reason"] = "output_budget"
+            entry.update(reason="output_budget", output_truncated=True)
             continue
         ranges = []
         if content and len(content) <= body_budget:
@@ -390,20 +391,23 @@ def select_evidence(items, query, max_chars, *, embedder_factory=None, limits=LI
             overview = item.get("overview") or ""
             body = overview[:body_budget]
             if len(body) < len(overview):
-                entry["reason"] = "output_budget"
+                entry.update(reason="output_budget", output_truncated=True)
         rendered = header + (HEADER_BREAK + body if body else "")
         remaining -= len(rendered) + separator_chars
         entry.update(selected_ranges=sorted(ranges), delivered_bytes=_size(body),
                      delivered_chars=sum(end - start for start, end in ranges))
         if content:
-            entry["reason"] = "full_content" if ranges == [[0, len(content)]] else "selected_passages" if ranges else "output_budget"
+            if ranges == [[0, len(content)]]:
+                entry["reason"] = "full_content"
+            else:
+                entry.update(reason="selected_passages" if ranges else "output_budget", output_truncated=True)
         if fragments is not None and "_feedback_source" in item:
             fragments.append(RenderedFragment(
                 source=item["_feedback_source"], body=body, rendered=rendered,
                 ranges=entry["selected_ranges"], budget_chars=allowance,
                 overview=entry.get("source_field") == "overview",
-                truncated=entry.get("reason") in ("selected_passages", "output_budget",
-                                                  "node_byte_limit", "total_byte_limit"),
+                byte_truncated=bool(entry.get("byte_limit_reason")),
+                output_truncated=bool(entry.get("output_truncated")),
             ))
         entries.append(rendered)
         if body or not (content or item.get("overview")):

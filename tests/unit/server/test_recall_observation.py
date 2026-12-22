@@ -156,8 +156,11 @@ def test_graph_supplement_has_returned_feedback_item(recall, error, fallback):
         return
     items = manifest["items"]
     assert f"{c}\nSupplemental fact" in result["retrievedEvidence"]
-    assert [i["uri"] for i in items] == [a, b, c]
+    assert [i["uri"] for i in items] == [a, b, c] and not manifest["truncated"]
     assert items[-1]["returned"] and items[-1]["item_id"] == result["items"][-1]["item_id"]
+    fs.nodes[c].content = "Supplemental fact " * 5000
+    tight = store.records[service.compose(dict(params, _ctx=CTX, query="fact", tokenBudget=56000))["retrieval_id"]]
+    assert tight["truncated"] and [i["uri"] for i in tight["items"]] == [a, b]
 
 
 def test_graph_path_denial_is_anonymous(recall):
@@ -216,6 +219,9 @@ def test_message_only_delivery(recall, monkeypatch):
         message = record["replay"]["message"]
         assert not record["empty"] and not record["items"] and message["returned"]
         assert record["replay"]["snapshot_available"] and not message["recomputable"] and message["missing_reason"]
+    service._format_working_set = Mock(side_effect=RuntimeError("ws down"))
+    skipped = store.records[service.compose(dict(params, tokenBudget=55002))["retrieval_id"]]
+    assert skipped["truncated"] and skipped["replay"]["message"]["render_skip_reason"] == "character_budget"
 
 
 def test_message_permission_denial_and_default_budget(recall, monkeypatch):
@@ -469,6 +475,10 @@ def test_compose_partial_passages_and_unknown_generation_never_learn(recall):
     assert store.event is None
     dropped = service.compose({**params, "tokenBudget": 55001})
     assert store.records[dropped["retrieval_id"]]["truncated"] and not store.records[dropped["retrieval_id"]]["items"]
+    node.category = hits[0].category = "skill"
+    node.overview, node.content, node.metadata, hits[0].metadata = "Short overview", "x" * 70000, {}, {}
+    byte_clipped = store.records[service.compose(params)["retrieval_id"]]
+    assert byte_clipped["truncated"] and byte_clipped["items"][0]["render_type"] == "overview"
 
 
 def test_latency_report_uses_paired_deltas_and_checks_each_manifest():

@@ -1124,6 +1124,13 @@ def create_mcp_server(
                     description="Optional stable ID for client-side retry correlation and audit."
                 ),
             ] = None,
+            trace_request_id: Annotated[
+                str | None,
+                BeforeValidator(_raw_string_argument),
+                Field(
+                    description="Optional reusable trace retry identifier returned in trace_error.trace_request_id to retry only the original trace batch."
+                ),
+            ] = None,
             force_extract: Annotated[
                 bool,
                 Field(
@@ -1161,6 +1168,7 @@ def create_mcp_server(
                 session_id=session_id,
                 agent_id=agent_id,
                 client_request_id=client_request_id,
+                trace_request_id=trace_request_id,
                 force_extract=force_extract,
                 wait=wait,
                 **_auth_kwargs_from_context(ctx),
@@ -1221,6 +1229,13 @@ def create_mcp_server(
                 BeforeValidator(_raw_string_argument),
                 Field(
                     description="Optional stable ID for client-side retry correlation and audit."
+                ),
+            ] = None,
+            trace_request_id: Annotated[
+                str | None,
+                BeforeValidator(_raw_string_argument),
+                Field(
+                    description="Optional reusable trace retry identifier returned in trace_error.trace_request_id to retry only the original trace batch."
                 ),
             ] = None,
             ctx: Context | None = None,

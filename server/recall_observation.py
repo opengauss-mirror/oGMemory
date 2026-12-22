@@ -282,29 +282,33 @@ class RecallObservation:
             row = _delivery(source, self.ctx, rank, body,
                             [[0, len(body)]] if body else [], kind,
                             rendered=included, returned=included and response_matches)
-            if response_matches and (fragment.truncated or (working_text and not included)):
+            if response_matches and (
+                fragment.byte_truncated or fragment.output_truncated or (working_text and not included)
+            ):
                 manifest["truncated"] = True
             row["budget_chars"] = fragment.budget_chars
             key = memory_identity(source.uri, source.metadata)
             if key in self.prefetched:
                 row["source_retrieval_id"] = self.prefetched[key]
             manifest["items"].append(row)
-        message = self.replay.get("message", {})
-        if (
-            (response_matches and (
-                self.budget_dropped
-                or any(row.get("reason") in ("output_budget", "node_byte_limit", "total_byte_limit")
-                       for row in self.sources)
-            ))
-            or (evidence == working_text and message.get("budget_skipped_count"))
+        if response_matches and (
+            self.budget_dropped
+            or any(row.get("byte_limit_reason") or row.get("output_truncated") for row in self.sources)
         ):
             manifest["truncated"] = True
+        message = self.replay.get("message", {})
         delivered = bool(message.get("joined") and self.message_text and evidence == working_text)
         if delivered:
             if message["shortened_count"] or message["budget_skipped_count"]:
                 manifest["truncated"] = True
             message.update(returned=True, delivered_count=message["rendered_count"],
                            delivery_hash=_hash(self.message_text))
+        if evidence == working_text and (
+            message.get("budget_skipped_count")
+            or message.get("render_skip_reason") == "character_budget"
+            or message.get("join_skip_reason") == "character_budget"
+        ):
+            manifest["truncated"] = True
         return delivered or (bool(transient) and returned)
 
     def _search(self, manifest, response, public_hits, budget):

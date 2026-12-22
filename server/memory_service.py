@@ -6188,6 +6188,10 @@ class MemoryService:
         if observation and "graph_supplement_delivery" in search_stats:
             graph = search_stats["graph_supplement_delivery"]
             selection = (search_stats.get("graph_expansion") or {}).get("two_hop_supplement") or {}
+            rejected = graph.get("rejected_additions", ())
+            if ("whole_node_exceeds_unused_budget" in rejected
+                    or ("no_unused_native_budget" in rejected and bool(selection.get("selected")))):
+                observation.budget_dropped = True
             for stage in (selection, graph):
                 for reason, count in stage.get("read_failures", {}).items():
                     observation.failures.extend([reason] * count)
@@ -6238,7 +6242,7 @@ class MemoryService:
                             if observation:
                                 diagnostics["used_tokens"] = used_tokens
                     elif observation:
-                        observation.budget_dropped = True
+                        diagnostics["render_skip_reason"] = "character_budget"
             except (AccessDeniedError, PermissionError) as exc:
                 if observation:
                     observation.failure(exc)
@@ -6268,7 +6272,7 @@ class MemoryService:
             if observation:
                 diagnostics["joined"] = True
         elif message_context and observation:
-            observation.budget_dropped = True
+            diagnostics["join_skip_reason"] = "character_budget"
 
         if observation:
             observation.working_text = working_set_msg

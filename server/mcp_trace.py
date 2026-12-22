@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+from dataclasses import dataclass
 from typing import Any
 from uuid import uuid4
 
@@ -120,32 +121,58 @@ def message_events(messages: list[dict[str, Any]], *, observe=False) -> list[dic
     return events
 
 
-def trace_capture_fields(captured: bool) -> dict[str, Any]:
+@dataclass(frozen=True)
+class TraceCaptureResult:
+    captured: bool
+    batch_id: str = ""
+    request_id: str = ""
+    stop_event_index: int | None = None
+    error_code: str = ""
+    retryable: bool = False
+
+
+def trace_capture_fields(
+    outcome: TraceCaptureResult,
+    *,
+    reusable_request_id: str | None = None,
+) -> dict[str, Any]:
     """Build consistent trace capture status fields without altering write receipts."""
-    fields: dict[str, Any] = {
-        "trace_captured": captured,
-        "trace_status": "CAPTURED" if captured else "PENDING",
+    if outcome.captured:
+        return {"trace_captured": True, "trace_status": "CAPTURED"}
+    retry_id = (reusable_request_id or "").strip()
+    can_retry = bool(outcome.retryable and retry_id)
+    error_code = outcome.error_code or "trace_capture_failed"
+    error: dict[str, Any] = {
+        "code": "TRACE_CAPTURE_PENDING" if can_retry else error_code.upper(),
+        "error_code": error_code,
+        "retryable": can_retry,
     }
-    if not captured:
-        fields["trace_error"] = {
-            "code": "TRACE_CAPTURE_PENDING",
-            "retry_action": "retry_trace",
-            "retryable": True,
-        }
-    return fields
+    if outcome.batch_id:
+        error["trace_batch_id"] = outcome.batch_id
+    if can_retry:
+        error["retry_action"] = "retry_trace"
+        error["trace_request_id"] = retry_id
+        if outcome.stop_event_index is not None:
+            error["stop_event_index"] = outcome.stop_event_index
+    return {
+        "trace_captured": False,
+        "trace_status": "PENDING" if can_retry else "FAILED",
+        "trace_error": error,
+    }
 
 
-def capture_write_trace(
+def capture_write_trace_result(
     service: Any,
     ctx: RequestContext,
     messages: list[dict[str, Any]],
     *,
     session_id: str,
     client_request_id: str | None = None,
-) -> bool:
-    """Persist an ordered, bounded write batch and finalize its turn."""
+) -> TraceCaptureResult:
+    """Persist an ordered, bounded write batch, finalize its turn, and keep structured failure details."""
+    request_id = (client_request_id or "").strip() or uuid4().hex
+    batch = ""
     try:
-        request_id = (client_request_id or "").strip() or uuid4().hex
         identity = [ctx.account_id, ctx.user_id, ctx.agent_id, session_id, request_id]
         batch = hashlib.sha256(
             json.dumps([identity, messages], ensure_ascii=False, sort_keys=True).encode()
@@ -171,17 +198,49 @@ def capture_write_trace(
         events.append(end)
         for index, event in enumerate(events):
             stored = _append(service, ctx, batch, index, event, session_id=session_id)
+            if not stored.get("ok"):
+                return TraceCaptureResult(
+                    captured=False, batch_id=batch, request_id=request_id,
+                    error_code=str(stored.get("error_code") or "trace_persistence_unavailable"),
+                    retryable=bool(stored.get("retryable", True)),
+                )
         result = service.finalize_session_trace({
             "_ctx": ctx,
             "sessionId": session_id,
             "stopEventIndex": stored["event_index"],
         })
         if not result.get("ok"):
-            raise RuntimeError("trace finalization unavailable")
-        return True
+            return TraceCaptureResult(
+                captured=False, batch_id=batch, request_id=request_id,
+                stop_event_index=stored.get("event_index"),
+                error_code=str(result.get("error_code") or "trace_finalization_unavailable"),
+                retryable=bool(result.get("retryable", True)),
+            )
+        return TraceCaptureResult(
+            captured=True, batch_id=batch, request_id=request_id,
+            stop_event_index=stored.get("event_index"),
+        )
     except Exception as exc:
         logger.warning("MCP write trace capture failed: %s", type(exc).__name__)
-        return False
+        return TraceCaptureResult(
+            captured=False, batch_id=batch, request_id=request_id,
+            error_code="trace_capture_failed",
+            retryable=isinstance(exc, (TimeoutError, ConnectionError, OSError)),
+        )
+
+
+def capture_write_trace(
+    service: Any,
+    ctx: RequestContext,
+    messages: list[dict[str, Any]],
+    *,
+    session_id: str,
+    client_request_id: str | None = None,
+) -> bool:
+    """Persist an ordered, bounded write batch and finalize its turn."""
+    return capture_write_trace_result(
+        service, ctx, messages, session_id=session_id, client_request_id=client_request_id,
+    ).captured
 
 
 def _append(
@@ -189,13 +248,10 @@ def _append(
     *, session_id: str,
 ) -> dict[str, Any]:
     event_id = hashlib.sha256(f"mcp-write:{batch}:{index}".encode()).hexdigest()
-    result = service.add_session_trace({
+    return service.add_session_trace({
         "_ctx": ctx,
         "sessionId": session_id,
         "eventId": event_id,
         "hookType": event["event_type"],
         "event": {**event, "write_batch_id": batch},
     })
-    if not result.get("ok"):
-        raise RuntimeError("trace persistence unavailable")
-    return result
