@@ -18,10 +18,12 @@ from core.default_lexical_analyzer import DefaultLexicalAnalyzer
 from core.errors import OperationDeadlineExceededError
 from core.lexical import (
     DEFAULT_MAX_QUERY_TERMS,
+    LEXICAL_METADATA_VERSION,
     LEXICAL_MIGRATION_READ_METHODS,
     LEXICAL_MIGRATION_RUNTIME_WRITES,
     LexicalHit,
     LexicalRecord,
+    lexical_document_metadata,
 )
 from core.memory_names import memory_directory
 from core.operation_deadline import check_deadline, operation_deadline, remaining_seconds
@@ -48,11 +50,19 @@ _SCHEMA = """
         all_scopes_dirty INTEGER NOT NULL, records_deleted INTEGER NOT NULL,
         schema_identity TEXT NOT NULL
     );
+    CREATE TABLE IF NOT EXISTS projection_metadata_state (
+        singleton INTEGER PRIMARY KEY CHECK(singleton=1), metadata_version INTEGER NOT NULL DEFAULT 1
+    );
     CREATE TABLE IF NOT EXISTS account_generations (
         account_id TEXT PRIMARY KEY, generation INTEGER NOT NULL
     );
     CREATE TABLE IF NOT EXISTS scope_checkpoints (
         account_id TEXT, owner_space TEXT, rebuilt INTEGER NOT NULL, dirty INTEGER NOT NULL,
+        PRIMARY KEY(account_id, owner_space)
+    );
+    CREATE TABLE IF NOT EXISTS scope_metadata_versions (
+        account_id TEXT NOT NULL, owner_space TEXT NOT NULL,
+        metadata_version INTEGER NOT NULL, metadata_generation INTEGER NOT NULL,
         PRIMARY KEY(account_id, owner_space)
     );
     CREATE TABLE IF NOT EXISTS documents (
@@ -61,6 +71,8 @@ _SCHEMA = """
         level INTEGER NOT NULL, memory_directory TEXT, metadata TEXT NOT NULL, terms TEXT NOT NULL
     );
     CREATE INDEX IF NOT EXISTS document_scope ON documents(account_id,owner_space);
+    CREATE INDEX IF NOT EXISTS document_missing_text_digest ON documents(account_id,owner_space)
+        WHERE json_extract(metadata, '$.text_digest') IS NULL;
     CREATE VIRTUAL TABLE IF NOT EXISTS postings USING fts5(
         terms, content='documents', content_rowid='row_id'
     );
@@ -140,13 +152,23 @@ class SQLiteLexicalIndex:
             self._db.executescript("BEGIN IMMEDIATE; " + _SCHEMA)
             identity = f"fts5-v1:{self._analyzer.identity}:chars={max_document_chars}"
             with self._db as db:
-                db.execute("INSERT OR IGNORE INTO projection_state VALUES (1,0,0,0,?)", (identity,))
                 stored = db.execute(
                     "SELECT schema_identity FROM projection_state WHERE id=1"
-                ).fetchone()[0]
-                if stored != identity:
+                ).fetchone()
+                if stored and stored[0] != identity:
                     raise RuntimeError(
                         "SQLite lexical index schema changed; configure a new projection path"
+                    )
+                if not stored:
+                    db.execute("INSERT INTO projection_state(id,generation,all_scopes_dirty,records_deleted,"
+                               "schema_identity) VALUES (1,0,0,0,?)", (identity,))
+                row = db.execute("SELECT metadata_version FROM projection_metadata_state WHERE singleton=1").fetchone()
+                if not row or row[0] < LEXICAL_METADATA_VERSION:
+                    if stored:
+                        db.execute("UPDATE projection_state SET all_scopes_dirty=? WHERE id=1",
+                                   (self._next_generation(db),))
+                    db.execute(
+                        "INSERT OR REPLACE INTO projection_metadata_state VALUES (1,?)", (LEXICAL_METADATA_VERSION,),
                     )
         except Exception:
             self._db.close()
@@ -189,14 +211,10 @@ class SQLiteLexicalIndex:
     def _document(self, record: LexicalRecord) -> tuple:
         if not record.account_id or not record.owner_space:
             raise ValueError("lexical records require account_id and owner_space")
-        metadata = dict(record.metadata or {})
-        metadata.update(
-            uri=record.uri,
-            level=record.level,
-            account_id=record.account_id,
-            owner_space=record.owner_space,
-        )
-        terms = self._analyzer.analyze_document((record.text or "")[: self._max_document_chars])
+        content = (record.text or "")[: self._max_document_chars]
+        metadata = lexical_document_metadata(record, content)
+        metadata.update(account_id=record.account_id, owner_space=record.owner_space)
+        terms = self._analyzer.analyze_document(content)
         return (
             record.id,
             record.account_id,
@@ -244,6 +262,7 @@ class SQLiteLexicalIndex:
                 args,
             )
             db.execute(f"DELETE FROM scope_checkpoints AS d WHERE {where}", args)
+            db.execute(f"DELETE FROM scope_metadata_versions AS d WHERE {where}", args)
             return db.execute(f"DELETE FROM documents AS d WHERE {where}", args).rowcount
 
     @staticmethod
@@ -373,6 +392,13 @@ class SQLiteLexicalIndex:
                         "ON CONFLICT(account_id,owner_space) DO UPDATE SET rebuilt=excluded.rebuilt",
                         ((account_id, scope, generation) for scope in scopes),
                     )
+                    db.executemany(
+                        "INSERT INTO scope_metadata_versions VALUES (?,?,?,?) "
+                        "ON CONFLICT(account_id,owner_space) DO UPDATE SET "
+                        "metadata_version=excluded.metadata_version, "
+                        "metadata_generation=excluded.metadata_generation",
+                        ((account_id, scope, LEXICAL_METADATA_VERSION, generation) for scope in scopes),
+                    )
                 db.execute("DELETE FROM rebuilds WHERE id=?", (rebuild_id,))
                 return publish
         except Exception:
@@ -388,9 +414,14 @@ class SQLiteLexicalIndex:
         where, args = self._filters({"account_id": account_id, "owner_space": owner_spaces})
         with self._lock:
             rows = self._db.execute(
-                "SELECT d.owner_space FROM scope_checkpoints d CROSS JOIN projection_state s "
-                f"WHERE {where} AND d.rebuilt>=MAX(d.dirty,s.all_scopes_dirty)",
-                args,
+                "SELECT d.owner_space FROM scope_checkpoints d "
+                "JOIN scope_metadata_versions m ON m.account_id=d.account_id AND m.owner_space=d.owner_space "
+                "CROSS JOIN projection_state s "
+                f"WHERE {where} AND d.rebuilt>=MAX(d.dirty,s.all_scopes_dirty) "
+                "AND m.metadata_version>=? AND m.metadata_generation=d.rebuilt "
+                "AND NOT EXISTS (SELECT 1 FROM documents doc WHERE doc.account_id=d.account_id "
+                "AND doc.owner_space=d.owner_space AND json_extract(doc.metadata, '$.text_digest') IS NULL)",
+                (*args, LEXICAL_METADATA_VERSION),
             ).fetchall()
         return frozenset(scope for (scope,) in rows)
 

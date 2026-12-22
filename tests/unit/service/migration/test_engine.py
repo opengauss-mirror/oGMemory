@@ -777,6 +777,7 @@ def test_scoped_index_reads_decode_each_node_once(tmp_path, count):
             scopes.append((account, owner))
         inv.finish()
         rebuilder = Rebuilder.__new__(Rebuilder)
+        rebuilder.cfg = config()
         with patch("service.migration.engine.json", wraps=json) as codec:
             decode = codec.loads
             for scope in scopes:
@@ -883,6 +884,7 @@ def test_milvus_payload_rejected_before_content_restore(tmp_path, oversize):
         _records = Rebuilder._records
 
         def __init__(self, cfg):
+            self.cfg = cfg
             self.vector = vector
             self.embedder = SimpleNamespace(model='m' * (65536 if oversize == 'metadata' else 8))
             self.provider = SimpleNamespace(embedding_dimension=8)

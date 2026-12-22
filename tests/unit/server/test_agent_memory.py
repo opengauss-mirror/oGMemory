@@ -2,6 +2,7 @@
 
 import json
 from copy import deepcopy
+from datetime import UTC, datetime
 from unittest.mock import MagicMock
 
 import pytest
@@ -353,14 +354,11 @@ def test_enabled_service_constructs_the_shared_write_api():
     assert {schema.owner_scope for schema in api._schema_registry.list_enabled()} == {"user"}
 
 
-def test_tool_units_keep_typed_history_and_rebuild_all_retrieval_layers():
-    from dataclasses import replace
-
+@pytest.fixture
+def tool_write():
     from commit.agent_memory import AgentMemoryArchiveBuilder, AgentMemoryPolicy
-    from commit.dreaming_facts import assess_facts
     from core.uri_resolver import URIResolver
-    from extraction.agent_memory import AgentMemoryExtractor, render_agent_memory
-    from index.index_record_builder import build_index_records
+    from extraction.agent_memory import AgentMemoryExtractor
 
     client, llm = _MemoryAGFS(), ExtractionLLM()
     fs = NodeFS(client)
@@ -373,7 +371,34 @@ def test_tool_units_keep_typed_history_and_rebuild_all_retrieval_layers():
                      if c.category == "tool")
     policy = AgentMemoryPolicy(fs, URIResolver(agent_memory_registry()))
     builder = AgentMemoryArchiveBuilder(llm)
+    return fs, candidate, policy, builder, page
+
+
+@pytest.mark.parametrize("archived_version", [None, 4])
+def test_tool_create_sets_creation_time(tool_write, monkeypatch, archived_version):
+    fs, candidate, policy, builder, _ = tool_write
+    if archived_version is not None:
+        monkeypatch.setattr(NodeFS, "archived_node_version", lambda self, uri, ctx: archived_version, raising=False)
+    plan = policy.plan(candidate, CTX)
+    assert plan.merged_fields["expected_version"] == (archived_version or 0)
+    before = datetime.now(UTC)
+    node = builder.build(candidate, plan, CTX)
+    assert before <= datetime.fromisoformat(node.metadata["created_at"]) <= datetime.now(UTC)
+    assert node.metadata["created_at"] == node.metadata["updated_at"]
+
+
+def test_tool_units_keep_typed_history_and_rebuild_all_retrieval_layers(tool_write):
+    from dataclasses import replace
+
+    from commit.dreaming_facts import assess_facts
+    from extraction.agent_memory import render_agent_memory
+    from index.index_record_builder import build_index_records
+
+    fs, candidate, policy, builder, page = tool_write
     original = builder.build(candidate, policy.plan(candidate, CTX), CTX)
+    original.metadata.update(
+        created_at="2025-01-01T00:00:00Z", _storage_created_at="2025-02-01T00:00:00Z",
+    )
     fs.write_node(original, CTX)
 
     second = deepcopy(candidate)
@@ -394,7 +419,12 @@ def test_tool_units_keep_typed_history_and_rebuild_all_retrieval_layers():
         operation_id="second", base_units={"batch_limit": 1},
         grounding={"response_check": [{**source, "source_id": source_id}]},
     )
-    updated = builder.build(second, policy.plan(second, CTX), CTX)
+    plan = policy.plan(second, CTX)
+    assert plan.merged_fields["created_at"] == original.metadata["created_at"]
+    assert plan.merged_fields["_storage_created_at"] == original.metadata["_storage_created_at"]
+    updated = builder.build(second, plan, CTX)
+    assert updated.metadata["created_at"] == "2025-01-01T00:00:00Z"
+    assert updated.metadata["_storage_created_at"] == "2025-02-01T00:00:00Z"
     fs.write_node(updated, CTX)
     assert [item["key"] for item in updated.metadata["structured_fields"]["units"]] == [
         "batch_limit", "response_check",
@@ -409,7 +439,7 @@ def test_tool_units_keep_typed_history_and_rebuild_all_retrieval_layers():
     assert updated.abstract == "API batches: 100 items maximum."
     assert "Response check" in updated.overview
     index = InMemoryVectorIndex()
-    outbox = OutboxStore(client, fs, mount_prefix="/local")
+    outbox = OutboxStore(fs.client, fs, mount_prefix="/local")
     worker = OutboxWorker(index, SameEmbedding(), fs=fs)
     first_event = outbox.build_write_event(updated)
     assert worker.process_event(first_event).success

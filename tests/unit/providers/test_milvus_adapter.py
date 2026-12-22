@@ -5,6 +5,7 @@ from unittest.mock import MagicMock
 
 import pytest
 
+from core.lexical import lexical_text_digest
 from core.models import IndexRecord
 from providers.vector_index.milvus_index import MilvusVectorIndex
 
@@ -81,7 +82,7 @@ def test_search_filters_before_top_k_and_preserves_hit(index):
                 "entity": {
                     "uri": "ctx://a/test",
                     "level": 0,
-                    "metadata": {"grounding": [1], "abstract": "summary"},
+                    "metadata": {"grounding": [1], "abstract": "summary", "abstract_digest": "stored"},
                     "owner_space": "user:u",
                     "account_id": "a",
                     "parent_uri": "ctx://a/parent",
@@ -98,6 +99,30 @@ def test_search_filters_before_top_k_and_preserves_hit(index):
     assert call["limit"] == 1 and call["consistency_level"] == "Strong"
     assert hits[0].metadata["grounding"] == [1]
     assert hits[0].abstract == "summary" and hits[0].score == 0.9
+
+
+def test_search_recovers_legacy_digests_in_batches(index):
+    ids = [str(i) for i in range(34)]
+    index._heads = MagicMock(return_value={("a", key): key for key in ids})
+    index._client.search.return_value = [[
+        {"id": key, "distance": 0.9, "entity": {
+            "uri": f"ctx://a/{key}", "account_id": "a", "level": 1,
+            "metadata": {"overview_digest": "stored"} if key == ids[-1] else {},
+        }} for key in ids
+    ]]
+    batches = []
+
+    def query(**request):
+        batch = json.loads(request["filter"].split("id in ")[-1])
+        batches.append(batch)
+        return [{"id": key, "text": "part", "text_1": key} for key in reversed(batch)]
+
+    index._client.query.side_effect = query
+    hits = index.search_by_vector([1., 0., 0.], {"account_id": "a"}, len(ids))
+    assert batches == [ids[:32], ids[32:33]]
+    assert [hit.metadata["overview_digest"] for hit in hits] == [
+        lexical_text_digest("part" + key) for key in ids[:-1]
+    ] + ["stored"]
 
 
 def test_get_embeddings_text_guard_and_bounded_query(index):

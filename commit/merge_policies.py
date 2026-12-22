@@ -5,6 +5,7 @@ to create, merge, append, or skip a candidate memory.
 """
 
 import uuid as uuid_lib
+from collections.abc import Mapping
 from datetime import UTC, datetime
 
 from commit.routing_key import normalize_routing_key
@@ -14,6 +15,20 @@ from core.interfaces import ContextFS, MergePolicy
 from core.models import CandidateMemory, RequestContext, WritePlan
 from core.uri_resolver import URIResolver
 from core.validation import validate_candidate
+
+
+def existing_creation_fields(metadata: Mapping | None) -> dict:
+    if metadata is None:
+        return {}
+    return {key: value for key in ("created_at", "_storage_created_at") if (value := metadata.get(key))}
+
+
+def apply_creation_fields(metadata: dict, source: Mapping | None, *, default_created_at: str) -> dict:
+    preserved = existing_creation_fields(source)
+    metadata["created_at"] = preserved.get("created_at") or default_created_at
+    if "_storage_created_at" in preserved:
+        metadata["_storage_created_at"] = preserved["_storage_created_at"]
+    return metadata
 
 
 def _merge_provenance_ids(
@@ -184,6 +199,7 @@ class AggregateTopicPolicy(MergePolicy):
             action="merge",
             target_uri=target_uri,
             merged_fields={
+                **existing_creation_fields(existing_node.metadata),
                 "abstract": candidate.abstract,
                 "existing_overview": existing_node.overview,
                 "overview_append": candidate.overview,
@@ -233,7 +249,7 @@ class AppendOnlyPolicy(MergePolicy):
         Returns:
             WritePlan with action="create" and unique event ID
         """
-        from commit.write_receipts import LOCATED_OPERATION_PREFIX, located_target
+        from commit.write_receipts import located_target
 
         target_uri = located_target(self._fs, self._uri_resolver, candidate, ctx)
         if target_uri is None:
@@ -246,8 +262,7 @@ class AppendOnlyPolicy(MergePolicy):
         return WritePlan(
             action="create",
             target_uri=target_uri,
-            merged_fields=({"expected_version": 0}
-                           if candidate.write_operation_id.startswith(LOCATED_OPERATION_PREFIX) else {}),
+            merged_fields={"expected_version": 0},
             relation_edges=[],
         )
 
@@ -302,6 +317,7 @@ class SkillToolPolicy(MergePolicy):
                 action="merge",
                 target_uri=target_uri,
                 merged_fields={
+                    **existing_creation_fields(existing_node.metadata),
                     "skill_merge": True,
                     "existing_content": existing_node.content,
                     "existing_overview": existing_node.overview,

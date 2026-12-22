@@ -3,13 +3,18 @@
 from __future__ import annotations
 
 import re
+from dataclasses import asdict, replace
 from datetime import UTC, datetime
 from itertools import islice
 
 from core.agent_visibility import agent_readers, shared_agent_ids
 from core.models import RequestContext, Role
 from server.api_keys import APIKeyManager
-from server.audit import AuditService
+from server.audit import (
+    AuditService,
+    IdentityAuditContext,
+    supports_identity_audit,
+)
 from server.control_plane_store import ControlPlaneStore
 
 
@@ -36,11 +41,12 @@ class TenantAdminService:
         self._require_root(ctx)
         self._validate_id(account_id, "account_id")
         self._validate_id(admin_user_id, "admin_user_id")
-        key = self._key_manager.create_account(account_id, admin_user_id)
-        self._audit.record(
-            account_id, actor=ctx.user_id, target=f"account:{account_id}", action="account_created",
-            result="success", trace_id=ctx.trace_id, details={"admin_user_id": admin_user_id},
-        )
+        audit = self._mutation_audit(ctx, "account_created", f"account:{account_id}", admin_user_id=admin_user_id)
+        if supports_identity_audit(self._store):
+            key = self._key_manager.create_account(account_id, admin_user_id, audit=audit)
+        else:
+            key = self._key_manager.create_account(account_id, admin_user_id)
+            self._record_fallback(account_id, audit)
         return {"account_id": account_id, "user_id": admin_user_id, "user_key": key, "role": "ADMIN"}
 
     def get_account(self, ctx: RequestContext, account_id: str) -> dict:
@@ -56,20 +62,26 @@ class TenantAdminService:
             "authz_rev": account.get("authz_rev", 1),
         }
 
+    @staticmethod
+    def _mutation_audit(ctx, action, target, **details):
+        return IdentityAuditContext(actor=ctx.user_id, trace_id=ctx.trace_id, action=action, target=target, details=details)
+
+    def _record_fallback(self, account_id, audit: IdentityAuditContext):
+        if not supports_identity_audit(self._store):
+            self._audit.record(account_id, **asdict(audit))
+
     def suspend_account(self, ctx: RequestContext, account_id: str) -> dict:
         self._require_root(ctx)
         self._validate_id(account_id, "account_id")
         current = self._key_manager.get_account(account_id)
         if self._checkpoint_sessions is not None and current and current.get("status", "active") == "active":
             self._checkpoint_sessions(account_id)
-        account = self._key_manager.set_account_status(account_id, "suspended")
+        audit = self._mutation_audit(ctx, "account_suspended", f"account:{account_id}")
+        account = self._key_manager.set_account_status(account_id, "suspended", audit=audit)
         if self._discard_sessions is not None:
             self._discard_sessions(account_id)
-        self._audit.record(
-            account_id, actor=ctx.user_id, target=f"account:{account_id}",
-            action="account_suspended", result="success", trace_id=ctx.trace_id,
-            details={"authz_rev": account.get("authz_rev", 1)},
-        )
+        audit = replace(audit, details={"authz_rev": account.get("authz_rev", 1)})
+        self._record_fallback(account_id, audit)
         return {"account_id": account_id, "status": "suspended",
                 "authz_rev": account.get("authz_rev", 1)}
 

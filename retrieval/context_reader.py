@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 from dataclasses import replace
 from datetime import UTC, datetime
+from functools import partial
 
 from core.dreaming_access import ACCESS_KEY
 from core.errors import AccessDeniedError, NodeBrokenError, NodeNotFoundError, ValidationError
@@ -18,9 +19,13 @@ logger = logging.getLogger(__name__)
 _READ_ERRORS = (AccessDeniedError, PermissionError, NodeNotFoundError, NodeBrokenError, FileNotFoundError)
 
 
+def is_agent_memory_v1(metadata: dict) -> bool:
+    return metadata.get("agent_memory_version") == 1
+
+
 def canonical_agent_node(node):
     """Read current and legacy Agent bodies through the canonical fields."""
-    if node.metadata.get("agent_memory_version") != 1:
+    if not is_agent_memory_v1(node.metadata):
         return node
     from extraction.agent_memory import memory_units, node_memory_fields, render_agent_memory
 
@@ -31,11 +36,15 @@ def canonical_agent_node(node):
                    metadata={**node.metadata, "structured_fields": fields, "grounding": grounding})
 
 
+def agent_unit_revision(metadata: dict, unit_key: str) -> int:
+    return metadata.get("agent_memory", {}).get("units", {}).get(unit_key, {}).get("revision", 1)
+
+
 def project_memory_unit(node, unit_key: str):
     """Project a node already read with ACL into its current reusable unit."""
     from extraction.agent_memory import memory_units, node_memory_fields, render_agent_memory
 
-    if node.metadata.get("agent_memory_version") != 1:
+    if not is_agent_memory_v1(node.metadata):
         review = node.metadata.get("dreaming_review", {})
         fact = review.get("facts", {}).get(unit_key)
         if not fact or review.get("version") != node.metadata.get("version"):
@@ -51,14 +60,13 @@ def project_memory_unit(node, unit_key: str):
     if unit is None:
         raise ValueError("Memory unit was not found")
     selected = {**fields, "units": [unit]} if node.category == "tool" else unit
-    state = node.metadata.get("agent_memory", {}).get("units", {}).get(unit_key, {})
     return replace(
         node, abstract=unit["title"], overview="",
         content=render_agent_memory(node.category, selected, grounding=unit.get("grounding")),
         metadata={**node.metadata, "structured_fields": selected,
                   "unit_key": unit_key, "agent_memory_unit_key": unit_key,
                   "grounding": unit.get("grounding", []),
-                  "unit_revision": state.get("revision", 1)},
+                  "unit_revision": agent_unit_revision(node.metadata, unit_key)},
     )
 
 
@@ -140,6 +148,7 @@ class ContextReader:
         ctx: RequestContext,
         *,
         unit_key: str | None = None,
+        propagate: tuple[type[Exception], ...] = (),
     ) -> RetrievedBlock:
         self._check_acl(uri, ctx)
 
@@ -153,7 +162,7 @@ class ContextReader:
             # Strip file suffix from L2 URIs (e.g. "/content.md") — read_node
             # expects the directory URI, not the file URI stored in the vector index.
             node = self._fs.read_node(uri.removesuffix("/content.md"), ctx)
-        except _READ_ERRORS:
+        except _READ_ERRORS + propagate:
             raise
         except Exception as exc:
             logger.warning("[ContextReader] read_node failed for %s: %s", uri, exc, exc_info=True)
@@ -163,7 +172,9 @@ class ContextReader:
 
     def read_many(
         self, requests: list[tuple[str, str | None]], ctx: RequestContext,
+        *, propagate: tuple[type[Exception], ...] = (),
     ) -> dict[tuple[str, str | None], RetrievedBlock | Exception]:
+        """Keep failures per key unless the caller requests immediate propagation."""
         results = {}
         read_nodes = getattr(self._fs, "read_nodes", None)
         if callable(read_nodes):
@@ -173,12 +184,16 @@ class ContextReader:
                 try:
                     self._check_acl(uri, ctx)
                     read_uris[key] = uri.removesuffix("/content.md")
+                except propagate:
+                    raise
                 except Exception as exc:
                     results[key] = exc
             if not read_uris:
                 return results
             try:
                 nodes = read_nodes(list(dict.fromkeys(read_uris.values())), ctx)
+            except propagate:
+                raise
             except Exception as exc:
                 logger.warning("[ContextReader] read_nodes failed: %s", exc)
             else:
@@ -187,7 +202,7 @@ class ContextReader:
                         node = nodes[read_uri]
                         if self.uses_dreaming and isinstance(node, NodeNotFoundError):
                             results[uri, unit_key] = self.read_authorized(uri, ctx, unit_key=unit_key)
-                        elif (isinstance(node, _READ_ERRORS)
+                        elif (isinstance(node, _READ_ERRORS + propagate)
                               or (self.uses_dreaming and isinstance(node, Exception))):
                             raise node
                         elif isinstance(node, Exception):
@@ -195,14 +210,22 @@ class ContextReader:
                             results[uri, unit_key] = RetrievedBlock(uri=uri, level_hit="L2")
                         else:
                             results[uri, unit_key] = self._project(uri, node, unit_key, ctx)
+                    except propagate:
+                        raise
                     except Exception as exc:
                         results[uri, unit_key] = exc
                 return results
 
-        read = self.read_authorized if self.uses_dreaming else self.read
+        read = self.read
+        if self.uses_dreaming:
+            read = self.read_authorized
+        elif propagate:
+            read = partial(self.read, propagate=propagate)
         for uri, unit_key in requests:
             try:
                 results[uri, unit_key] = read(uri, ctx, unit_key=unit_key)
+            except propagate:
+                raise
             except Exception as exc:
                 results[uri, unit_key] = exc
         return results

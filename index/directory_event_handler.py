@@ -478,9 +478,13 @@ class DirectoryEventHandler:
                 except NodeNotFoundError:
                     current = None
                 if current is not None:
-                    node = replace(node, metadata={**node.metadata, "_expected_version": current.metadata.get("version", 0)})
+                    metadata = {**node.metadata, "_expected_version": current.metadata.get("version", 0)}
+                    existing_created = current.metadata.get("created_at") or current.metadata.get("_storage_created_at")
+                    if existing_created and not metadata.get("created_at"):
+                        metadata["created_at"] = existing_created
+                    node = replace(node, metadata=metadata)
             self._fs.write_node(node, ctx)
-            return self._fs.read_node(node.uri, ctx) if source_refs(node) else node
+            return self._fs.read_node(node.uri, ctx) if (self._projection is not None or source_refs(node)) else node
 
     def _publish_vectors(self, node, records, ctx):
         with publication_guard(self._fs, node, ctx, revision=node.metadata.get("version") if source_refs(node) else None):

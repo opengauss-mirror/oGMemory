@@ -14,12 +14,15 @@ import threading
 from collections.abc import Callable, Mapping
 from contextlib import contextmanager, nullcontext, suppress
 from contextvars import ContextVar
+from dataclasses import asdict, replace
+from datetime import UTC, datetime
 from typing import Any
 
 from core.tenant_scope import current_tenant_scope
 from fs.sql_adapter.dialect import infer_sql_driver_for_dialect_or_dsn
 from fs.sql_adapter.driver import decode_json_value, decode_utc_timestamp
 from fs.sql_adapter.pool import PoolAdapterMixin
+from server.audit import IdentityAuditContext, build_audit_log
 from server.control_plane_store import CODE_WORKSPACE_SYNC_BINDINGS_ROOT_ID
 from server.space_locks import lock_space_account
 
@@ -42,6 +45,22 @@ _registration_connection: ContextVar[tuple[object, Any] | None] = ContextVar(
 )
 
 
+def _account_status_audit_context(context: IdentityAuditContext, account_id: str, status: str,
+                                  revision: int) -> IdentityAuditContext:
+    action = "account_status_changed"
+    suspended = context.action == "account_suspended" and status == "suspended"
+    compatible = (context.target in (None, "accounts", f"account:{account_id}")
+                  and (context.action in (None, action) or suspended))
+    details = dict(context.details or {}) if compatible else {}
+    details.update(status=status, authz_rev=revision)
+    return replace(
+        context,
+        action=(context.action or action) if compatible else action,
+        target=f"account:{account_id}",
+        details=details,
+    )
+
+
 class SQLControlPlaneStore(PoolAdapterMixin):
     """PostgreSQL-backed control-plane store.
 
@@ -49,6 +68,7 @@ class SQLControlPlaneStore(PoolAdapterMixin):
     dispatch to the correct table operations.
     """
 
+    transactional_identity_audit = True
     _registration_lock = threading.Lock()
 
     @contextmanager
@@ -472,10 +492,9 @@ class SQLControlPlaneStore(PoolAdapterMixin):
             conn.rollback()
             self._return_connection(conn)
 
-    def set_account_status(self, account_id: str, status: str) -> dict:
+    def set_account_status(self, account_id: str, status: str, *, audit: IdentityAuditContext | dict | None = None) -> dict:
         from core.tenant_scope import account_fence_key
-        conn = self._get_connection()
-        try:
+        with self._connection_transaction() as conn:
             with conn.cursor() as cur:
                 self.sql_dialect.acquire_xact_lock(cur, account_fence_key(account_id))
                 lock_space_account(cur, account_id, dialect=self.sql_dialect)
@@ -491,35 +510,36 @@ class SQLControlPlaneStore(PoolAdapterMixin):
                 revision = row[1] + (row[0] != status)
                 cur.execute("UPDATE cp_accounts SET status=%s, authz_rev=%s WHERE account_id=%s",
                             (status, revision, account_id))
-            conn.commit()
-            self._snapshots.values = {}
-            return {"account_id": account_id, "status": status, "authz_rev": revision}
-        except Exception:
-            conn.rollback()
-            raise
-        finally:
-            self._return_connection(conn)
+                if audit is not None or row[0] != status:
+                    context = IdentityAuditContext.coerce(audit)
+                    self._identity_audit(cur, account_id, _account_status_audit_context(
+                        context, account_id, status, revision,
+                    ))
+        self._snapshots.values = {}
+        return {"account_id": account_id, "status": status, "authz_rev": revision}
 
-    def create_account_with_admin(self, account_id: str, user_id: str, key: str) -> None:
+    def create_account_with_admin(
+        self, account_id: str, user_id: str, key: str, *, audit: IdentityAuditContext | dict | None = None,
+    ) -> None:
         key_col = self._col("key")
-        conn = self._get_connection()
-        try:
+        with self._connection_transaction() as conn:
             with conn.cursor() as cur:
                 lock_space_account(cur, "__accounts__", dialect=self.sql_dialect)
                 cur.execute("SELECT 1 FROM cp_accounts WHERE account_id=%s", (account_id,))
                 if cur.fetchone():
                     raise ValueError(f"account already exists: {account_id}")
-                cur.execute("INSERT INTO cp_accounts(account_id) VALUES (%s)", (account_id,))
+                now = self._ts(datetime.now(UTC))
+                cur.execute("INSERT INTO cp_accounts(account_id,created_at) VALUES (%s,%s)", (account_id, now))
                 cur.execute(
-                    f"INSERT INTO cp_users(account_id,user_id,role,{key_col}) VALUES (%s,%s,'admin',%s)",
-                    (account_id, user_id, key),
+                    f"INSERT INTO cp_users(account_id,user_id,role,{key_col},created_at) VALUES (%s,%s,'admin',%s,%s)",
+                    (account_id, user_id, key, now),
                 )
-            conn.commit()
-        except Exception:
-            conn.rollback()
-            raise
-        finally:
-            self._return_connection(conn)
+                context = IdentityAuditContext.coerce(audit)
+                target = f"account:{account_id}"
+                compatible = context.target in (None, "accounts", target)
+                details = dict(context.details or {}) if compatible else {}
+                details["admin_user_id"] = user_id
+                self._identity_audit(cur, account_id, replace(context, action="account_created", target=target, details=details))
 
     def get_member_key(self, account_id: str, user_id: str) -> str | None:
         key_col = self._col("key")
@@ -672,6 +692,13 @@ class SQLControlPlaneStore(PoolAdapterMixin):
         finally:
             conn.rollback()
             self._return_connection(conn)
+
+    def _identity_audit(self, cur, account_id, audit: IdentityAuditContext):
+        if not account_id:
+            raise ValueError("Identity audit requires an account ID")
+        event = build_audit_log(actor=audit.actor, target=audit.target or f"account:{account_id}", action=audit.action,
+                                result="success", trace_id=audit.trace_id, details=audit.details)
+        self._insert_audit_log(cur, {"account_id": account_id, **asdict(event)})
 
     def write_json(self, path: str, data: Any, *, preserve_admin: bool = False) -> None:
         entity, account_id = self._parse_path(path)
@@ -846,9 +873,17 @@ class SQLControlPlaneStore(PoolAdapterMixin):
         with self._connection_transaction() as conn:
             with conn.cursor() as cur:
                 for event in data.get('events', []):
-                    self.sql_dialect.insert_audit_log(cur, (
-                        event.get('log_id'), account_id, event.get('actor', ''),
-                        event.get('target', ''), event.get('action', ''),
-                        event.get('timestamp') or None, event.get('result', ''),
-                        event.get('trace_id', ''), self._json(event.get('details', {})),
-                    ))
+                    self._insert_audit_log(cur, {**event, "account_id": account_id})
+
+    def append_audit_log(self, account_id, event):
+        with self._connection_transaction() as conn:
+            with conn.cursor() as cur:
+                self._insert_audit_log(cur, {**event, "account_id": account_id})
+
+    def _insert_audit_log(self, cur, event):
+        self.sql_dialect.insert_audit_log(cur, (
+            event.get('log_id'), event['account_id'], event.get('actor', ''),
+            event.get('target', ''), event.get('action', ''),
+            event.get('timestamp') or None, event.get('result', ''),
+            event.get('trace_id', ''), self._json(event.get('details', {})),
+        ))

@@ -10,10 +10,12 @@ TODO (missing coverage for merge_policies.py):
 """
 
 import pytest
+from types import MappingProxyType
 from unittest.mock import Mock
 
 from commit.merge_policies import (
     _merge_provenance_ids,
+    apply_creation_fields,
     ProfilePolicy,
     AggregateTopicPolicy,
     SkillToolPolicy,
@@ -111,6 +113,31 @@ class TestProfilePolicyProvenance:
         candidate = _make_candidate(provenance_ids=["prov:1:archive:new1:"])
         plan = policy.plan(candidate, _make_ctx())
         assert "provenance_ids" not in plan.merged_fields
+
+
+def test_creation_fields_use_default_and_preserve_storage_time():
+    assert apply_creation_fields({}, None, default_created_at="now") == {"created_at": "now"}
+    source = MappingProxyType({"created_at": "", "_storage_created_at": "stored", "version": 1})
+    assert apply_creation_fields({}, source, default_created_at="now") == {
+        "created_at": "now", "_storage_created_at": "stored",
+    }
+
+
+@pytest.mark.parametrize(("policy_type", "category"), [
+    (AggregateTopicPolicy, "preference"),
+    (SkillToolPolicy, "skill"),
+])
+def test_merge_preserves_creation_times(policy_type, category):
+    fs = _mock_fs()
+    fs.read_node.return_value.metadata.update(
+        created_at="2025-01-01T00:00:00Z", _storage_created_at="2025-02-01T00:00:00Z",
+    )
+    policy = policy_type(fs, _mock_uri_resolver())
+    plan = policy.plan(_make_candidate(category), _make_ctx())
+
+    assert plan.action == "merge"
+    assert plan.merged_fields["created_at"] == "2025-01-01T00:00:00Z"
+    assert plan.merged_fields["_storage_created_at"] == "2025-02-01T00:00:00Z"
 
 
 class TestAggregateTopicPolicyProvenance:

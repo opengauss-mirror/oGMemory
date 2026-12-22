@@ -66,10 +66,14 @@ def validate_relation_endpoints(cfg, inv):
                 _sql_relation_endpoint(inv, relation[key], node_only=node_only)
 
 
-def records_for_node(r, *, leaf_builder=build_index_records):
+def uses_sql_node_storage(cfg) -> bool:
+    return getattr(cfg, "storage_backend", None) == "sql" or bool(getattr(cfg, "shared_spaces_enabled", False))
+
+
+def records_for_node(r, *, leaf_builder=build_index_records, sql_storage: bool = False):
     if r["status"] != "ACTIVE" or r["metadata"].get("indexing_disabled") is True:
         return []
-    node = node_object(r)
+    node = node_object(r, sql_storage=sql_storage)
     if node.uri.endswith("/"):
         return [record for record in build_directory_index_records(node, r['account_id']) if record.text]
     records = leaf_builder(node)
@@ -81,8 +85,9 @@ def records_for_node(r, *, leaf_builder=build_index_records):
 
 def lexical_records(cfg, inv, scope=None):
     builder = build_agfs_lexical_records if cfg.agfs_retrieval_enabled else build_index_records
+    sql_storage = uses_sql_node_storage(cfg)
     for node in inv.records("nodes", scope=scope):
-        for record in records_for_node(node, leaf_builder=builder):
+        for record in records_for_node(node, leaf_builder=builder, sql_storage=sql_storage):
             yield lexical_record_from_index_record(record)
 
 
@@ -123,11 +128,11 @@ def validate_vector_target(vector, *, include_embedding=True):
         raise PackageError(str(exc)) from exc
 
 
-def validate_vector_records(vector, embedder, dimension, inv):
+def validate_vector_records(vector, embedder, dimension, inv, *, sql_storage: bool = False):
     validate = getattr(vector, 'validate_records', None)
     if not callable(validate):
         return
-    records = (record for node in inv.records('nodes') for record in records_for_node(node))
+    records = (record for node in inv.records('nodes') for record in records_for_node(node, sql_storage=sql_storage))
     for batch in batches(records):
         values = augment_with_embeddings(batch, ([0.0] * dimension for _ in batch), embedder)
         try:
@@ -213,16 +218,18 @@ class Rebuilder:
             return
         if self.embedder is None:
             self.embedder = self.provider.create_embedder()
-        validate_vector_records(self.vector, self.embedder, self.provider.embedding_dimension, inv)
+        validate_vector_records(self.vector, self.embedder, self.provider.embedding_dimension, inv,
+                                sql_storage=uses_sql_node_storage(self.cfg))
 
     def probe(self):
         if self.embedder is None:
             self.embedder = self.provider.create_embedder()
         self._embed(["migration validation"])
 
-    def _records(self, inv, scope=None):
-        for r in inv.records("nodes", scope=scope):
-            yield from records_for_node(r)
+    def _records(self, inv, scope=None, *, changed=None):
+        nodes = inv.records("nodes", scope=scope) if changed is None else changed()
+        for r in nodes:
+            yield from records_for_node(r, sql_storage=uses_sql_node_storage(self.cfg))
 
     def validate_existing(self):
         """A merge preserves existing vectors, so their model identity must match."""
@@ -244,8 +251,7 @@ class Rebuilder:
         if self.vector is None:
             progress(phase="reindexing", index_records=0)
         else:
-            records = self._records(inv) if changed is None else (
-                record for node in changed() for record in records_for_node(node))
+            records = self._records(inv, changed=changed)
             for batch in batches(records):
                 vectors = self._embed([r.text for r in batch])
                 self.vector.upsert(augment_with_embeddings(batch, vectors, self.embedder))

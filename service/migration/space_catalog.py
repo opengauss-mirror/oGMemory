@@ -14,7 +14,7 @@ COLUMNS = {
     'space_source_bindings': 'account_id space_id binding_id principal memory_types authorized_by grant_rev state created_at updated_at deleted_at',
     'space_rules': 'account_id space_id rule_id name rule_rev state created_at updated_at deleted_at',
     'space_rule_revisions': 'account_id space_id name state rule_id rule_rev spec spec_hash created_at updated_at',
-    'space_items': 'account_id space_id topic_key evidence_fingerprint item_id rule_id rule_rev uri kind state acl_mode acl_origin quality_score last_used_at expires_at purge_after policy_snapshot superseded_by created_at updated_at checked_rule_rev',
+    'space_items': 'account_id space_id topic_key evidence_fingerprint item_id rule_id rule_rev uri kind state acl_mode acl_origin quality_score last_used_at expires_at purge_after policy_snapshot superseded_by created_at updated_at checked_rule_rev repair_archived',
     'space_item_sources': 'account_id space_id item_id binding_id source_uri grant_rev source_content_rev source_hash created_at updated_at source_epoch',
     'space_read_acl': 'account_id space_id item_id principal created_at updated_at',
 }
@@ -38,6 +38,8 @@ STATES = {
 
 
 def normalize(table, row):
+    if table == 'space_items' and isinstance(row, dict) and row.keys() == set(COLUMNS['space_items']) - {'repair_archived'}:
+        row = {**row, 'repair_archived': False}
     if not isinstance(table, str) or table not in COLUMNS or not isinstance(row, dict) or set(row) != set(COLUMNS[table]):
         raise PackageError('unsupported shared-space record fields')
     row = {key: iso(value) if isinstance(value, datetime) else value for key, value in row.items()}
@@ -53,6 +55,9 @@ def normalize(table, row):
             expected = list if key == 'memory_types' else dict
             if not isinstance(value, expected):
                 raise PackageError('invalid shared-space JSON value')
+        elif key == 'repair_archived':
+            if type(value) is not bool:
+                raise PackageError('invalid shared-space repair flag')
         elif key in INTEGER_FIELDS:
             if type(value) is not int or value < 1:
                 raise PackageError('invalid shared-space revision')
@@ -96,12 +101,16 @@ def record_key(table, row):
     return json.dumps([row[key] for key in ('account_id', 'space_id', *KEYS[table])], separators=(',', ':'))
 
 
+def _fingerprint(layout):
+    return hashlib.sha256(json.dumps(layout, sort_keys=True).encode()).hexdigest()
+
+
 class SpaceCatalog:
     def __init__(self, adapter):
         self.adapter = adapter
         self.conn = adapter.conn
 
-    def description(self):
+    def _layout(self):
         layout = []
         with self.conn.cursor() as cur:
             for table, columns in COLUMNS.items():
@@ -112,8 +121,20 @@ class SpaceCatalog:
                 if {row[0] for row in fields} != set(columns):
                     raise PackageError('shared-space SQL schema is missing or incompatible')
                 layout.append([table, fields])
-        return {'database_type': self.adapter.dialect.name,
-                'schema_sha256': hashlib.sha256(json.dumps(layout, sort_keys=True).encode()).hexdigest()}
+        return layout
+
+    def description(self):
+        return {'database_type': self.adapter.dialect.name, 'schema_sha256': _fingerprint(self._layout())}
+
+    def import_fingerprints(self):
+        layout = self._layout()
+        accepted = {_fingerprint(layout)}
+        items = dict(layout)['space_items']
+        flag = ['repair_archived', 'boolean', None, 'NO']
+        if flag in items:
+            items.remove(flag)
+            accepted.add(_fingerprint(layout))
+        return accepted
 
     def records(self):
         self.description()

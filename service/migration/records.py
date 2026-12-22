@@ -174,7 +174,11 @@ def archive_uri(r):
     return f"ctx://{r['account_id']}/sessions/{r['session_id']}/history/{r['archive_id']}"
 
 
-def node_object(r):
+def node_object(r, *, sql_storage: bool = False):
+    storage_created = (
+        r.get("created_at") if sql_storage
+        else (r["metadata"].get("_storage_created_at") or r.get("created_at"))
+    )
     return ContextNode(
         **{
             k: r[k]
@@ -189,7 +193,12 @@ def node_object(r):
                 "content",
             )
         },
-        metadata={**r["metadata"], "version": r["version"], "status": r["status"]},
+        metadata={
+            **r["metadata"],
+            "version": r["version"],
+            "status": r["status"],
+            **({"_storage_created_at": storage_created} if storage_created else {}),
+        },
     )
 
 

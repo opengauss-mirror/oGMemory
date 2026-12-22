@@ -9,6 +9,7 @@ from dataclasses import replace
 from datetime import UTC, datetime
 
 from commit.evidence_merge import EvidenceMerge
+from commit.merge_policies import apply_creation_fields
 from core.dreaming_evidence import EVIDENCE_KEY, merge_evidence
 from core.enums import ContextType
 from core.errors import ValidationError
@@ -139,15 +140,11 @@ class ArchiveBuilder:
             abstract = candidate.abstract
 
         # Build metadata
-        metadata = {
-            "created_at": datetime.now(UTC).isoformat(),
-        }
+        metadata = dict(profile_metadata)
         if candidate.category == "profile":
-            metadata.update(plan.merged_fields.get("existing_metadata", {}))
             for transient in ("profile_attributes", "profile_metadata", "expected_version",
                               "_expected_version", "has_content"):
                 metadata.pop(transient, None)
-            metadata["updated_at"] = plan.merged_fields.get("updated_at", metadata["created_at"])
             if plan.action == "create":
                 metadata["_expected_version"] = 0
 
@@ -213,6 +210,12 @@ class ArchiveBuilder:
                 if (self._card_format_enabled and candidate.category in {"entity", "preference"}
                         and "existing_overview" in plan.merged_fields):
                     abstract = " ".join(abstract.splitlines()).strip()
+
+        apply_creation_fields(
+            metadata, fields, default_created_at=metadata.get("created_at") or datetime.now(UTC).isoformat(),
+        )
+        if candidate.category == "profile":
+            metadata["updated_at"] = fields.get("updated_at", metadata["created_at"])
 
         evidence = merge_evidence(old_evidence, incoming_evidence)
         if evidence:

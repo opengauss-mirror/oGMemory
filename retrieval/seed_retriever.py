@@ -8,6 +8,7 @@ Splits results into starting_points (L0/L1) and initial_candidates (L2).
 from __future__ import annotations
 
 import logging
+from dataclasses import dataclass
 from typing import Any
 
 from core.enums import ContextType
@@ -22,7 +23,11 @@ from core.models import (
 )
 from retrieval.candidate_pool import candidate_top_k
 from retrieval.identity import memory_identity
-from retrieval.owner_scope import allowed_owner_space_filter, visible_agent_ids
+from retrieval.owner_scope import (
+    allowed_owner_space_filter,
+    is_inaccessible_owner_space,
+    visible_agent_ids,
+)
 from retrieval.trace import search_phase
 
 logger = logging.getLogger(__name__)
@@ -36,6 +41,13 @@ class RetrievalConfigError(RuntimeError):
     silently returning vector-only results forever. Subclasses
     ``RuntimeError`` so pre-existing catch sites keep working.
     """
+
+
+@dataclass(frozen=True)
+class _PreparedSeedFilters:
+    typed_query: TypedQuery
+    ctx: RequestContext
+    filters: dict[str, Any]
 
 
 class SeedRetriever:
@@ -70,6 +82,17 @@ class SeedRetriever:
             )
             return []
 
+    def _prepare_seed_filters(
+        self,
+        typed_query: TypedQuery,
+        ctx: RequestContext,
+    ) -> _PreparedSeedFilters:
+        return _PreparedSeedFilters(
+            typed_query=typed_query,
+            ctx=ctx,
+            filters=self.prepare_search_filters(typed_query, ctx),
+        )
+
     def search(
         self,
         typed_query: TypedQuery,
@@ -78,6 +101,53 @@ class SeedRetriever:
         mode: str = RetrieverMode.QUICK,
         query_vector: list[float] | None = None,
     ) -> SeedResult:
+        return self._search_with_filters(
+            typed_query,
+            ctx,
+            self.prepare_search_filters(typed_query, ctx),
+            mode=mode,
+            query_vector=query_vector,
+        )
+
+    def _search_prepared(
+        self,
+        prepared: _PreparedSeedFilters,
+        typed_query: TypedQuery,
+        ctx: RequestContext,
+        *,
+        mode: str = RetrieverMode.QUICK,
+        query_vector: list[float] | None = None,
+    ) -> SeedResult:
+        if (
+            not isinstance(prepared, _PreparedSeedFilters)
+            or prepared.typed_query is not typed_query
+            or prepared.ctx is not ctx
+        ):
+            raise ValueError("prepared search filters do not match query context")
+        return self._search_with_filters(
+            typed_query,
+            ctx,
+            dict(prepared.filters),
+            mode=mode,
+            query_vector=query_vector,
+        )
+
+    def _search_with_filters(
+        self,
+        typed_query: TypedQuery,
+        ctx: RequestContext,
+        base_filters: dict[str, Any],
+        *,
+        mode: str = RetrieverMode.QUICK,
+        query_vector: list[float] | None = None,
+    ) -> SeedResult:
+        if is_inaccessible_owner_space(base_filters.get("owner_space")):
+            return SeedResult(
+                starting_points=[],
+                initial_candidates=[],
+                query_vector=[],
+                root_uris=[],
+            )
         semantic_enabled = (
             not self.config.hybrid_enabled or self.config.semantic_weight > 0
         )
@@ -95,7 +165,7 @@ class SeedRetriever:
                 query_vector = self.embed_query(typed_query.text)
             if query_vector:
                 global_results = self._global_vector_search(
-                    query_vector, typed_query, ctx
+                    query_vector, typed_query, base_filters
                 )
             else:
                 global_results = []
@@ -117,7 +187,7 @@ class SeedRetriever:
         ):
             try:
                 if self.config.hybrid_enabled:
-                    owner_spaces = self._hybrid_owner_spaces(typed_query, ctx)
+                    owner_spaces = self._hybrid_owner_spaces(base_filters.get("owner_space"))
                     if not owner_spaces:
                         bm25_results = []
                     else:
@@ -128,14 +198,14 @@ class SeedRetriever:
                         with search_phase("lexical_ready"):
                             ready = self.lexical_backfill.ensure_ready(ctx, owner_spaces)
                         if ready:
-                            bm25_results = self._bm25_search(typed_query, ctx)
+                            bm25_results = self._bm25_search(typed_query, ctx, base_filters)
                         elif self._allow_lexical_warming:
                             lexical_warming = True
                             bm25_results = []
                         else:
                             raise RetrievalConfigError("required lexical backfill is not ready")
                 else:
-                    bm25_results = self._bm25_search(typed_query, ctx)
+                    bm25_results = self._bm25_search(typed_query, ctx, base_filters)
             except RetrievalConfigError:
                 # Misconfiguration must fail fast — silently degrading to
                 # vector-only results would hide a broken deployment forever.
@@ -229,11 +299,11 @@ class SeedRetriever:
         self,
         query_vector: list[float],
         typed_query: TypedQuery,
-        ctx: RequestContext,
+        base_filters: dict[str, Any],
     ) -> list[SeedHit]:
         filters = {
+            **base_filters,
             "level": [0, 1, 2] if self.config.expand_hierarchy else 2,
-            **self._search_filters(typed_query, ctx),
         }
 
         return self.vector_index.search_by_vector(
@@ -250,7 +320,7 @@ class SeedRetriever:
             ),
         )
 
-    def _search_filters(
+    def prepare_search_filters(
         self,
         typed_query: TypedQuery,
         ctx: RequestContext,
@@ -282,9 +352,12 @@ class SeedRetriever:
         self,
         typed_query: TypedQuery,
         ctx: RequestContext,
+        base_filters: dict[str, Any] | None = None,
     ) -> list[SeedHit]:
         """BM25 keyword search with metadata filtering."""
-        filters = self._search_filters(typed_query, ctx)
+        if base_filters is None:
+            base_filters = self.prepare_search_filters(typed_query, ctx)
+        filters = base_filters.copy()
         lexical_only = (
             self.config.hybrid_enabled and self.config.semantic_weight <= 0
         )
@@ -366,13 +439,8 @@ class SeedRetriever:
         return hits
 
     @staticmethod
-    def _hybrid_owner_spaces(
-        typed_query: TypedQuery, ctx: RequestContext
-    ) -> list[str]:
-        value = allowed_owner_space_filter(
-            typed_query, ctx, enforce_visible_scope=True
-        )
-        if not value or value == "__inaccessible__":
+    def _hybrid_owner_spaces(value: str | list[str] | None) -> list[str]:
+        if not value or is_inaccessible_owner_space(value):
             return []
         return list(value) if isinstance(value, list) else [str(value)]
 

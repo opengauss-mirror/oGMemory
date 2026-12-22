@@ -7,6 +7,15 @@ from core.models import RequestContext, TypedQuery
 from core.resource_identity import resource_owner_space
 
 
+INACCESSIBLE_OWNER_SPACE = "__inaccessible__"
+
+
+def is_inaccessible_owner_space(owner_space: str | list[str] | None) -> bool:
+    if isinstance(owner_space, list):
+        return bool(owner_space) and all(space == INACCESSIBLE_OWNER_SPACE for space in owner_space)
+    return owner_space == INACCESSIBLE_OWNER_SPACE
+
+
 def canonical_owner_space(space: str) -> str:
     """Normalize legacy user and agent prefixes while preserving the identifier."""
     for prefix in ("user_", "agent_"):
@@ -41,10 +50,10 @@ def allowed_owner_space_filter(
         requested = expand_owner_space_aliases(requested)
         allowed = [space for space in requested if space in authorized_spaces]
         if not allowed:
-            return "__inaccessible__"
+            return INACCESSIBLE_OWNER_SPACE
         return _compact_owner_spaces(allowed)
 
-    return authorized_spaces or "__inaccessible__"
+    return authorized_spaces or INACCESSIBLE_OWNER_SPACE
 
 
 def _default_owner_spaces(ctx: RequestContext) -> list[str]:

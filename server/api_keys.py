@@ -6,6 +6,7 @@ import secrets
 from contextlib import nullcontext
 from datetime import UTC, datetime
 
+from server.audit import IdentityAuditContext, identity_audit_kwargs
 from server.control_plane_store import ControlPlaneStore
 
 
@@ -27,12 +28,12 @@ class APIKeyManager:
             return lookup(account_id)
         return next((row for row in self.get_accounts() if row["account_id"] == account_id), None)
 
-    def set_account_status(self, account_id: str, status: str) -> dict:
+    def set_account_status(self, account_id: str, status: str, *, audit: IdentityAuditContext | dict | None = None) -> dict:
         if status not in {"active", "suspended", "deleting"}:
             raise ValueError("invalid account status")
         update = getattr(self._store, "set_account_status", None)
         if update is not None:
-            return update(account_id, status)
+            return update(account_id, status, **identity_audit_kwargs(self._store, audit))
         with self.identity_mutation():
             path = self._store.global_accounts_path()
             payload = self._store.read_json(path, {"accounts": {}})
@@ -46,11 +47,11 @@ class APIKeyManager:
                 self._store.write_json(path, payload)
             return {"account_id": account_id, **account}
 
-    def create_account(self, account_id: str, admin_user_id: str) -> str:
+    def create_account(self, account_id: str, admin_user_id: str, *, audit: IdentityAuditContext | dict | None = None) -> str:
         create = getattr(self._store, "create_account_with_admin", None)
         if create is not None:
             key = secrets.token_hex(16)
-            create(account_id, admin_user_id, key)
+            create(account_id, admin_user_id, key, **identity_audit_kwargs(self._store, audit))
             return key
         with self.identity_mutation():
             path = self._store.global_accounts_path()

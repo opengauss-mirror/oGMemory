@@ -115,14 +115,13 @@ class SQLSessionArchiveStore(PoolAdapterMixin):
     # ------------------------------------------------------------------
 
     def _ensure_table(self) -> None:
-        from fs.sql_adapter.schema import ensure_schema
+        from fs.sql_adapter.schema import ensure_schema, store_schema_error
 
         with self._schema_connection() as conn:
             try:
                 ensure_schema(conn, self.sql_dialect)
             except Exception as exc:
-                conn.rollback()
-                raise RuntimeError(f"Failed to ensure schema: {exc}") from exc
+                raise store_schema_error(exc, f"Failed to ensure schema: {exc}") from exc
 
     def write_archive(
         self,

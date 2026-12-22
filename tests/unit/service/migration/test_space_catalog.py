@@ -1,11 +1,15 @@
+import hashlib
+import json
 from datetime import UTC, datetime
 from types import SimpleNamespace
+from unittest.mock import MagicMock
 
 import pytest
 
 from service.migration.package import PackageError
-from service.migration.space_catalog import normalize
+from service.migration.space_catalog import COLUMNS, normalize
 from service.migration.space_inventory import SpaceInventory
+from service.migration.space_selection import select_spaces
 
 
 def space(**changes):
@@ -16,6 +20,46 @@ def space(**changes):
 
 def entry(table, row):
     return {'table': table, 'row': row}
+
+
+@pytest.mark.parametrize('archived', [True, False, None])
+def test_item_repair_flag_survives_restore(tmp_path, archived):
+    now = space()['created_at']
+    item = dict(account_id='acme', space_id='team', topic_key='pool', evidence_fingerprint='abc',
+                item_id='item', rule_id='rule', rule_rev=1, uri='ctx://acme/item', kind='experience',
+                state='ARCHIVED', acl_mode='inherit', acl_origin='rule', quality_score=1,
+                last_used_at=None, expires_at=now, purge_after=None, policy_snapshot={'repair_archived': True},
+                superseded_by=None, created_at=now, updated_at=now, checked_rule_rev=None, repair_archived=archived)
+    if archived is None:
+        item.pop('repair_archived')
+    inv = SpaceInventory(tmp_path / 'space.db', [entry('spaces', space()), entry('space_items', item)])
+    try:
+        if archived is None:
+            check_legacy_selection(inv)
+        [restored] = inv.restored_rows('space_items')
+        assert restored['repair_archived'] is bool(archived)
+    finally:
+        inv.close()
+
+
+def check_legacy_selection(inv):
+    adapter = MagicMock(backend='sql')
+    adapter.dialect.name = 'opengauss'
+    cur = adapter.conn.cursor.return_value.__enter__.return_value
+    fields = {table: [[col, 'text', None, 'NO'] for col in sorted(cols) if col != 'repair_archived']
+              for table, cols in COLUMNS.items()}
+    legacy = hashlib.sha256(json.dumps(list(fields.items())).encode()).hexdigest()
+    fields['space_items'].append(['repair_archived', 'boolean', None, 'NO'])
+    cur.__iter__.side_effect = lambda: iter(fields[cur.execute.call_args.args[1][0]])
+    existing = SimpleNamespace(has_records=lambda: False)
+
+    def select(digest):
+        source = {'database_type': 'opengauss', 'schema_sha256': digest}
+        return select_spaces({'source_backend': 'sql', 'shared_spaces': source}, inv,
+                             SimpleNamespace(shared_spaces_enabled=True), adapter, existing, None)
+
+    assert select(legacy)['action'] == 'import'
+    assert select('0' * 64)['reason'] == 'shared_schema_differs'
 
 
 def test_space_snapshot_normalizes_dates_without_mutating_source():
@@ -84,8 +128,10 @@ def test_shared_node_uri_is_bound_to_its_account_and_space(tmp_path):
 
 def test_unconfirmed_shared_body_move_stays_pending_after_readback_not_found(tmp_path):
     from unittest.mock import Mock
-    from fs.agfs_adapter.client import confirmed_rejection
+
     from pyagfs.exceptions import AGFSClientError
+
+    from fs.agfs_adapter.client import confirmed_rejection
     from service.migration.executor import ExecutorStore
     from service.migration.shared_storage import SharedStorage
 
@@ -144,6 +190,7 @@ def test_all_importable_space_tables_have_sql_rollback_coverage():
 
 def test_restoring_an_active_rule_only_pauses_its_current_revision(tmp_path):
     from contextlib import closing
+
     from server.space_rules import digest
 
     common = dict(account_id='acme', space_id='team', rule_id='r', name='Rule',

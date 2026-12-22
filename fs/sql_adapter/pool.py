@@ -78,9 +78,9 @@ def sql_transaction_outcome(connection, *, write=True, commit_if=None):
             connection.rollback()
         except BaseException as rollback_error:
             if not isinstance(exc, Exception):
-                exc.sql_rollback_failed = True
+                mark_connection_unusable(exc, "rollback")
                 raise exc from rollback_error
-            rollback_error.sql_rollback_failed = True
+            mark_connection_unusable(rollback_error, "rollback")
             raise rollback_error from exc
         if not committing:
             exc.sql_rollback_confirmed = True
@@ -89,7 +89,7 @@ def sql_transaction_outcome(connection, *, write=True, commit_if=None):
     try:
         connection.rollback()
     except BaseException as exc:
-        exc.sql_rollback_failed = True
+        mark_connection_unusable(exc, "rollback")
         raise
 
 
@@ -111,8 +111,20 @@ def sql_write_settled(error):
             or getattr(error, "write_not_started", False) is True)
 
 
+def mark_connection_unusable(target, stage):
+    vars(target).setdefault("sql_unusable_stage", stage)
+
 def sql_connection_reusable(error):
-    return not getattr(error, 'sql_rollback_failed', False)
+    pending, seen = [error], set()
+    while pending:
+        exc = pending.pop()
+        if exc is None or id(exc) in seen:
+            continue
+        seen.add(id(exc))
+        if getattr(exc, "sql_unusable_stage", None):
+            return False
+        pending.extend((exc.__cause__, exc.__context__))
+    return True
 
 
 @contextmanager
@@ -137,6 +149,28 @@ def pooled_sql_transaction(borrow, release, discard, *, write=True):
         with sql_transaction_outcome(connection, write=write):
             yield connection
 
+
+@contextmanager
+def _schema_lease(conn, driver, release, discard):
+    previous, reusable = None, False
+    try:
+        previous = driver.get_autocommit(conn)
+        yield conn
+        reusable = driver.get_autocommit(conn) == previous
+    except BaseException as exc:
+        if previous is not None and sql_connection_reusable(exc):
+            try:
+                if getattr(exc, "sql_rollback_confirmed", False) is not True:
+                    conn.rollback()
+                reusable = driver.get_autocommit(conn) == previous
+            except BaseException as cleanup:
+                mark_connection_unusable(exc, "rollback")
+                raise exc from cleanup
+        raise
+    finally:
+        if isinstance(getattr(conn, "sql_unusable_stage", None), str):
+            reusable = False
+        (release if reusable else discard)(conn)
 
 def grant_schema_access(conn, roles):
     """Grant initialized tables and sequences to the configured runtime roles."""
@@ -613,13 +647,8 @@ class SharedConnectionPool:
         else:
             with before_persistent_write():
                 conn = self.get_connection()
-            try:
+            with _schema_lease(conn, self.sql_driver, self.return_connection, self.discard_connection):
                 yield conn
-            except Exception:
-                conn.rollback()
-                raise
-            finally:
-                self.return_connection(conn)
 
     @contextmanager
     def deadline_connection(self, deadline):
@@ -781,13 +810,8 @@ class PoolAdapterMixin:
         else:
             with before_persistent_write():
                 conn = self._get_connection()
-            try:
+            with _schema_lease(conn, self.sql_driver, self._return_connection, self._discard_connection):
                 yield conn
-            except Exception:
-                conn.rollback()
-                raise
-            finally:
-                self._return_connection(conn)
 
     # ------------------------------------------------------------------
     # Standalone (no shared pool) connection management

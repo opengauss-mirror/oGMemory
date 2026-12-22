@@ -14,7 +14,9 @@ from unittest.mock import Mock, patch
 import pytest
 from pyagfs.exceptions import AGFSClientError
 
+from commit.archive_builder import ArchiveBuilder
 from commit.identity_resolver import MemoryIdentityResolver
+from commit.merge_policies import AggregateTopicPolicy, AppendOnlyPolicy, SkillToolPolicy
 from commit.outbox_store import OutboxStore
 from core.dreaming_evidence import EVIDENCE_KEY, bind_archive_evidence
 from core.enums import EventType, NodeStatus
@@ -355,6 +357,62 @@ def _atomic_code_context() -> RequestContext:
     )
 
 
+FIXED_URI_POLICIES = [
+    (SkillToolPolicy, "skill", "agent", "agents/agent/skills/generated/review"),
+    (AggregateTopicPolicy, "pattern", "user", "users/alice/memories/patterns/review"),
+]
+
+
+@pytest.mark.parametrize("policy, category, scope, path", [
+    *FIXED_URI_POLICIES,
+    (AppendOnlyPolicy, "event", "user", "users/alice/memories/events/review"),
+])
+def test_create_plan_skips_metadata_reads_when_dreaming_disabled(policy, category, scope, path):
+    client = _AtomicMemoryAGFSClient()
+    fs, ctx = AGFSContextFS(client, dreaming_enabled=False), _atomic_code_context()
+    resolver = Mock()
+    resolver.resolve.return_value = f"ctx://acme/{path}"
+    candidate = CandidateMemory(category, scope, "review", "Review", "Review", "Review", 0.9)
+    plan = policy(fs, resolver).plan(candidate, ctx)
+    assert plan.action == "create"
+    assert plan.merged_fields.get("expected_version") == (0 if policy is AppendOnlyPolicy else None)
+    node = ArchiveBuilder(llm=Mock()).build(candidate, plan, ctx)
+
+    reads = []
+    client.before_read = reads.append
+    fs.write_node(node, ctx)
+
+    assert fs._uri_to_agfs_path(node.uri) + fs.FILE_META in client.files
+    assert sum(target.endswith(fs.FILE_META) for target in reads) == 0
+
+
+@pytest.mark.parametrize("policy, category, scope, path", FIXED_URI_POLICIES)
+@pytest.mark.parametrize("dreaming_enabled", [False, True])
+def test_create_reactivates_archived_fixed_uri(policy, category, scope, path, dreaming_enabled):
+    client = _AtomicMemoryAGFSClient()
+    fs = AGFSContextFS(client, dreaming_enabled=dreaming_enabled)
+    ctx = _atomic_code_context()
+    resolver = Mock()
+    uri = resolver.resolve.return_value = f"ctx://acme/{path}"
+    merger = policy(fs, resolver)
+    builder = ArchiveBuilder(llm=Mock())
+
+    def write(content):
+        candidate = CandidateMemory(category, scope, "review", "Review", "Review", content, 0.9)
+        plan = merger.plan(candidate, ctx)
+        assert (plan.action, plan.target_uri) == ("create", uri)
+        fs.write_node(builder.build(candidate, plan, ctx), ctx)
+
+    write("Original")
+    fs.archive_node(uri, ctx)
+    meta_path = fs._uri_to_agfs_path(uri) + fs.FILE_META
+    assert json.loads(client.files[meta_path])["status"] == NodeStatus.ARCHIVED.value
+    write("Replacement")
+    current = fs.read_node(uri, ctx)
+    assert current.metadata["status"] == NodeStatus.ACTIVE.value
+    assert current.content == "Replacement"
+
+
 @pytest.mark.parametrize("enqueue_after_projection, merge_available", [(False, False), (True, False), (False, True)])
 def test_dreaming_reviews_duplicates_in_maintenance_mode(enqueue_after_projection, merge_available, monkeypatch):
     from commit.dreaming import Dreaming, maintenance_event
@@ -388,6 +446,31 @@ def dreaming_storage():
     client.api_base = "memory://dreaming"
     fs = AGFSContextFS(client, dreaming_enabled=True)
     return fs, OutboxStore(client, fs), _atomic_code_context()
+
+
+def test_merge_preserves_storage_created_at_across_dreaming_toggle(dreaming_storage):
+    fs, _, ctx = dreaming_storage
+    uri = "ctx://acme/users/alice/memories/patterns/first"
+    created_at = "2025-01-01T00:00:00Z"
+    node = ContextNode(uri, "MEMORY", "pattern", 0, "user:alice", "Fact", "Fact", "Fact",
+                       {"_expected_version": 0, "created_at": created_at})
+    fs.write_node(node, ctx)
+    current = fs.read_node(uri, ctx)
+    stored = current.metadata["_storage_created_at"]
+    assert stored != current.metadata["created_at"]
+
+    fs.dreaming_enabled = False
+    with patch.object(fs, "_read_file", wraps=fs._read_file) as read_file:
+        fs.write_node(replace(current, content="Merged", metadata={
+            "created_at": created_at, "_expected_version": current.metadata["version"],
+        }), ctx)
+    meta_path = fs._uri_to_agfs_path(uri) + fs.FILE_META
+    assert sum(call.args[0] == meta_path for call in read_file.call_args_list) == 1
+    fs.dreaming_enabled = True
+    merged = fs.read_node(uri, ctx)
+    assert merged.content == "Merged"
+    assert merged.metadata["created_at"] == created_at
+    assert merged.metadata["_storage_created_at"] == stored
 
 
 @contextmanager
@@ -3381,7 +3464,7 @@ def test_version_conflict_preserves_unconfirmed_lease_renewal(monkeypatch, atomi
 
         renew_name = "_write_update_lease"
         interval = "_UPDATE_LOCK_RENEW_INTERVAL_SECONDS"
-        read_name = "_read_node_version"
+        read_name = "_read_existing_meta"
     write(node)
     response_lost = Event()
     renew = getattr(fs, renew_name)

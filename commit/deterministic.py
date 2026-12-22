@@ -7,6 +7,7 @@ from contextvars import ContextVar
 from copy import deepcopy
 from dataclasses import replace
 
+from commit.merge_policies import existing_creation_fields
 from core.errors import NodeNotFoundError, ValidationError
 from core.evidence import DETERMINISTIC_MEMORY_TYPES, deterministic_payload, digest, fact_source_refs
 from core.models import WritePlan
@@ -79,6 +80,7 @@ def plan_deterministic_write(candidate, uri, data, current):
     same = current is not None and data == current.metadata["deterministic"]
     return WritePlan("skip" if same else "merge" if current else "create", uri,
                      {"identity_metadata": {"deterministic": data},
+                      **existing_creation_fields(current.metadata if current else None),
                       "expected_version": current.metadata.get("version", 0) if current else 0,
                       "identity_create": current is None, "resolved_abstract": abstract,
                       "resolved_overview": overview, "resolved_content": content})

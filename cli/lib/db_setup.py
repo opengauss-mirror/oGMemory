@@ -161,6 +161,8 @@ def init_schema(connection_string: str, dialect: str = "postgresql") -> bool:
         finally:
             conn.close()
         return True
+    except TimeoutError:
+        raise
     except ImportError as e:
         logger.error("Missing dependency: %s", e)
         return False

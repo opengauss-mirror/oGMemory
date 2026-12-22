@@ -16,6 +16,7 @@ from core.default_lexical_analyzer import DefaultLexicalAnalyzer
 from core.errors import before_persistent_write
 from core.lexical import (
     DEFAULT_MAX_QUERY_TERMS,
+    LEXICAL_METADATA_VERSION,
     LEXICAL_MIGRATION_READ_METHODS,
     LEXICAL_MIGRATION_RUNTIME_WRITES,
     LexicalAnalyzer,
@@ -116,6 +117,7 @@ class SQLNativeProjectionStore:
 
     supported_filters = _FILTER_COLUMNS
     _schema_version = _SCHEMA_VERSION
+    _metadata_version = LEXICAL_METADATA_VERSION
 
     _schema_dialect = PostgreSQLDialect()
 
@@ -454,8 +456,15 @@ class SQLNativeProjectionStore:
                       AND e.owner_space IN ({placeholders})
                       AND e.rebuild_generation >= e.dirty_generation
                       AND e.rebuild_generation >= m.all_scopes_dirty_generation
+                      AND e.metadata_version >= %s
+                      AND e.metadata_generation = e.rebuild_generation
+                      AND NOT EXISTS (
+                          SELECT 1 FROM {self._docs_table} doc
+                          WHERE doc.account_id=e.account_id AND doc.owner_space=e.owner_space
+                            AND (doc.metadata_json::jsonb ->> 'text_digest') IS NULL
+                      )
                     """,
-                    (account_id, *spaces),
+                    (account_id, *spaces, self._metadata_version),
                 )
                 return frozenset(str(row[0]) for row in cur.fetchall())
         finally:
@@ -745,10 +754,14 @@ class SQLNativeProjectionStore:
                         analyzer_identity TEXT NOT NULL,
                         record_count BIGINT NOT NULL DEFAULT 0,
                         all_scopes_dirty_generation BIGINT NOT NULL DEFAULT 0,
+                        metadata_version INTEGER NOT NULL DEFAULT 1,
                         CHECK(singleton=1)
                     )
                     """
                 )
+                cur.execute(self._schema_dialect.prepare_schema(
+                    f"ALTER TABLE {self._metadata_table} ADD COLUMN IF NOT EXISTS metadata_version INTEGER NOT NULL DEFAULT 1;"
+                ))
                 cur.execute(
                     f"""
                     CREATE TABLE IF NOT EXISTS {self._docs_table} (
@@ -775,6 +788,10 @@ class SQLNativeProjectionStore:
                 )
                 cur.execute(
                     f"CREATE INDEX IF NOT EXISTS idx_{self._table}_type ON {self._docs_table}(account_id, context_type, category, level)"
+                )
+                cur.execute(
+                    f"CREATE INDEX IF NOT EXISTS idx_{self._table}_missing_digest ON {self._docs_table}(account_id, owner_space) "
+                    "WHERE (metadata_json::jsonb ->> 'text_digest') IS NULL"
                 )
                 cur.execute(
                     "SELECT count(*) FROM information_schema.columns WHERE table_schema=current_schema() "
@@ -839,6 +856,11 @@ class SQLNativeProjectionStore:
                     )
                     """
                 )
+                for column in ("metadata_version INTEGER NOT NULL DEFAULT 1",
+                               "metadata_generation BIGINT NOT NULL DEFAULT 0"):
+                    cur.execute(self._schema_dialect.prepare_schema(
+                        f"ALTER TABLE {self._scope_epochs_table} ADD COLUMN IF NOT EXISTS {column};"
+                    ))
                 cur.execute(
                     f"""
                     CREATE TABLE IF NOT EXISTS {self._scope_tombstones_table} (
@@ -867,13 +889,21 @@ class SQLNativeProjectionStore:
                         f"""
                         INSERT INTO {self._metadata_table}(
                             singleton,schema_version,analyzer_identity,
-                            record_count,all_scopes_dirty_generation
-                        ) VALUES(1,%s,%s,0,0)
+                            record_count,all_scopes_dirty_generation,metadata_version
+                        ) VALUES(1,%s,%s,0,0,%s)
                         """,
-                        (self._schema_version, self._schema_identity),
+                        (self._schema_version, self._schema_identity, self._metadata_version),
                     )
                 elif int(row[0]) != self._schema_version or str(row[1]) != self._schema_identity:
                     self._handle_schema_mismatch(cur, row)
+                else:
+                    cur.execute(f"SELECT COALESCE(metadata_version, 1) FROM {self._metadata_table} WHERE singleton=1")
+                    if int(cur.fetchone()[0]) < self._metadata_version:
+                        cur.execute(
+                            f"UPDATE {self._metadata_table} SET all_scopes_dirty_generation="
+                            "GREATEST(all_scopes_dirty_generation, %s), metadata_version=%s WHERE singleton=1",
+                            (self._next_generation(cur), self._metadata_version),
+                        )
                 from fs.sql_adapter.tenant_rls import owner_policy_sql, tenant_policy_sql
                 for table in (self._docs_table, self._rebuild_docs_table,
                               self._scope_epochs_table, self._scope_tombstones_table):
@@ -1389,14 +1419,13 @@ class SQLNativeProjectionStore:
         rebuild_generation: int,
         dirty_generation: int,
     ) -> None:
-        cur.execute(
-            f"""
+        epoch = (rebuild_generation, dirty_generation, self._metadata_version, rebuild_generation)
+        update_sql = f"""
             UPDATE {self._scope_epochs_table}
-            SET rebuild_generation=%s, dirty_generation=%s
+            SET rebuild_generation=%s, dirty_generation=%s, metadata_version=%s, metadata_generation=%s
             WHERE account_id=%s AND owner_space=%s
-            """,
-            (rebuild_generation, dirty_generation, account_id, owner_space),
-        )
+            """
+        cur.execute(update_sql, (*epoch, account_id, owner_space))
         if cur.rowcount:
             return
         cur.execute("SAVEPOINT lexical_scope_epoch_insert")
@@ -1404,22 +1433,15 @@ class SQLNativeProjectionStore:
             cur.execute(
                 f"""
                 INSERT INTO {self._scope_epochs_table}(
-                    account_id,owner_space,rebuild_generation,dirty_generation
-                ) VALUES(%s,%s,%s,%s)
+                    account_id,owner_space,rebuild_generation,dirty_generation,metadata_version,metadata_generation
+                ) VALUES(%s,%s,%s,%s,%s,%s)
                 """,
-                (account_id, owner_space, rebuild_generation, dirty_generation),
+                (account_id, owner_space, *epoch),
             )
             cur.execute("RELEASE SAVEPOINT lexical_scope_epoch_insert")
         except psycopg2.IntegrityError:
             cur.execute("ROLLBACK TO SAVEPOINT lexical_scope_epoch_insert")
-            cur.execute(
-                f"""
-                UPDATE {self._scope_epochs_table}
-                SET rebuild_generation=%s, dirty_generation=%s
-                WHERE account_id=%s AND owner_space=%s
-                """,
-                (rebuild_generation, dirty_generation, account_id, owner_space),
-            )
+            cur.execute(update_sql, (*epoch, account_id, owner_space))
             if not cur.rowcount:
                 raise
             cur.execute("RELEASE SAVEPOINT lexical_scope_epoch_insert")

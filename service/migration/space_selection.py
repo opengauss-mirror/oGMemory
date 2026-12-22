@@ -18,14 +18,14 @@ def select_spaces(manifest, spaces, cfg, adapter, existing, vector):
     else:
         catalog = SpaceCatalog(adapter)
         try:
-            target = catalog.description()
+            fingerprints = catalog.import_fingerprints()
         except PackageError:
             reason = SpaceSkipReason.SCHEMA.value
         else:
             source = manifest['shared_spaces']
-            if source['database_type'] != target['database_type']:
+            if source['database_type'] != adapter.dialect.name:
                 reason = SpaceSkipReason.DATABASE.value
-            elif source['schema_sha256'] != target['schema_sha256']:
+            elif source['schema_sha256'] not in fingerprints:
                 reason = SpaceSkipReason.SCHEMA.value
         if reason is None:
             count_vectors = None if vector is None else getattr(vector, 'migration_record_count', vector.count)

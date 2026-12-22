@@ -72,8 +72,9 @@ def _blocks(content, lines):
         yield start, end, token.type, token.markup
 
 
-def source_units(content: str, *, source_id: str, snapshot_id: str | None = None) -> list[EvidencePassage]:
+def source_units(content: str, *, source_id: str, snapshot_id: str | None = None, whole: bool = False) -> list[EvidencePassage]:
     """Split Markdown into source_id-prefixed units for the given snapshot_id.
+    With whole=True, preserve nonempty input as one unit without parsing Markdown.
     Group adjacent paragraphs, quotes or lists of one kind up to 1536 UTF-8 bytes.
     Keep oversized blocks intact and emit standalone headings as spans.
     At the nesting limit, return the entire source as one unit.
@@ -91,7 +92,8 @@ def source_units(content: str, *, source_id: str, snapshot_id: str | None = None
         if not heading.carried:
             groups.append(heading.span)
 
-    for start, end, token_type, markup in _blocks(content, lines):
+    blocks = [(0, len(lines), "document", "")] if whole and lines else _blocks(content, lines)
+    for start, end, token_type, markup in blocks:
         if token_type == "heading_open":
             level = len(markup) if markup.startswith("#") else 1 if markup == "=" else 2
             # ATX titles are their stripped line; Setext titles keep the underline.

@@ -10,6 +10,20 @@ from uuid import uuid4
 from server.control_plane_store import ControlPlaneStore
 
 
+@dataclass(frozen=True, slots=True)
+class IdentityAuditContext:
+    actor: str = "system"
+    action: str | None = None
+    target: str | None = None
+    trace_id: str = ""
+    result: str = "success"
+    details: dict | None = None
+
+    @classmethod
+    def coerce(cls, audit: IdentityAuditContext | dict | None) -> IdentityAuditContext:
+        return audit if isinstance(audit, cls) else cls(**(audit or {}))
+
+
 @dataclass
 class AuditLog:
     log_id: str
@@ -20,6 +34,27 @@ class AuditLog:
     result: str
     trace_id: str
     details: dict
+
+
+def supports_identity_audit(store) -> bool:
+    return getattr(store, "transactional_identity_audit", False) is True
+
+
+def identity_audit_kwargs(store, audit: IdentityAuditContext | dict | None):
+    return {"audit": audit} if supports_identity_audit(store) else {}
+
+
+def build_audit_log(*, actor, target, action, result, trace_id, details=None) -> AuditLog:
+    return AuditLog(
+        log_id=str(uuid4()),
+        actor=actor,
+        target=target,
+        action=action,
+        timestamp=datetime.now(UTC).isoformat(),
+        result=result,
+        trace_id=trace_id,
+        details=details or {},
+    )
 
 
 class AuditService:
@@ -38,16 +73,12 @@ class AuditService:
         trace_id: str,
         details: dict | None = None,
     ) -> AuditLog:
-        event = AuditLog(
-            log_id=str(uuid4()),
-            actor=actor,
-            target=target,
-            action=action,
-            timestamp=datetime.now(UTC).isoformat(),
-            result=result,
-            trace_id=trace_id,
-            details=details or {},
-        )
+        event = build_audit_log(actor=actor, target=target, action=action, result=result,
+                                trace_id=trace_id, details=details)
+        append = getattr(self._store, "append_audit_log", None)
+        if append is not None:
+            append(account_id, asdict(event))
+            return event
         path = self._store.audit_logs_path(account_id)
         payload = self._store.read_json(path, {"events": []})
         payload.setdefault("events", []).append(asdict(event))

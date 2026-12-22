@@ -53,7 +53,17 @@ class SQLDialect(ABC):
         return schema_sql
 
     def apply_schema(self, cursor: Any, schema_sql: str) -> None:
-        cursor.execute(self.prepare_schema(schema_sql))
+        from fs.sql_adapter.schema import split_postgres_schema_statements
+
+        conn = getattr(cursor, "connection", None)
+        status = getattr(conn, "get_parameter_status", None)
+        if status is None:
+            status = getattr(getattr(conn, "info", None), "parameter_status", None)
+        setting = status("standard_conforming_strings") if callable(status) else None
+        for statement in split_postgres_schema_statements(
+            self.prepare_schema(schema_sql), standard_conforming_strings=setting != "off"
+        ):
+            cursor.execute(statement)
 
     @abstractmethod
     def apply_control_plane_schema(self, conn: Any, schema_sql: str) -> None: ...

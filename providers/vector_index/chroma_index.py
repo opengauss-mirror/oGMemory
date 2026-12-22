@@ -17,6 +17,7 @@ from typing import Any
 
 from core.errors import before_persistent_write
 from core.interfaces import VECTOR_MIGRATION_READ_METHODS, VECTOR_MIGRATION_RUNTIME_WRITES, VectorIndex
+from core.lexical import vector_hit_metadata
 from core.memory_names import memory_directory
 from core.models import SHARED_VECTOR_FILTER_FIELDS, IndexRecord, SeedHit
 from core.projection_ownership import check_projection_owner
@@ -209,16 +210,17 @@ class ChromaVectorIndex(VectorIndex):
             return hits
         for i in range(len(results["ids"][0])):
             meta = results["metadatas"][0][i] if results["metadatas"] else {}
-            meta = dict(meta)
+            doc = results["documents"][0][i] if results["documents"] else ""
+            level = int(meta.get("level", 2))
+            meta = vector_hit_metadata(meta, level, doc)
             if "agent_memory_grounding_json" in meta:
                 meta["grounding"] = json.loads(meta.pop("agent_memory_grounding_json"))
-            doc = results["documents"][0][i] if results["documents"] else ""
             dist = results["distances"][0][i] if results["distances"] else 1.0
             score = max(0.0, 1.0 - dist)
             hits.append(SeedHit(
                 uri=meta.get("uri", ""),
                 score=score,
-                level=int(meta.get("level", 2)),
+                level=level,
                 parent_uri=meta.get("parent_uri"),
                 context_type=meta.get("context_type", ""),
                 category=meta.get("category", ""),
@@ -361,6 +363,10 @@ class ChromaVectorIndex(VectorIndex):
             "representation_version",
             "memory_revision",
             "canonical_revision",
+            "abstract_digest",
+            "overview_digest",
+            "content_digest",
+            "node_created_at",
             "embedding_model",
             "embedding_dimension",
             *CODE_INDEX_METADATA_FIELDS,

@@ -5,17 +5,20 @@ from __future__ import annotations
 import json
 import logging
 import math
+import re
 import threading
 import time
 from copy import deepcopy
+from functools import partial
 
 from billing.context import BillingContext, billing_scope
 from billing.models import MeterKey
 from core.tenant_scope import DBTenantScope, tenant_scope
 from core.tenant_selection import TenantSelection
 from providers.token_tracker import usage_scope
-from server.space_privacy import redact_item, redact_text
-from server.space_rules import memory_definition
+from server import space_privacy
+from server.space_privacy import has_redaction_marker, normalize_topic, redact_item, redact_text
+from server.space_rules import digest, memory_definition
 
 logger = logging.getLogger(__name__)
 
@@ -38,7 +41,52 @@ def _json_excerpt(text, budget):
     return text
 
 
-def _keep_plan(item, sources, quality, privacy, rule_rev):
+def _same_privacy(a, b):
+    def terms(policy):
+        return {t.strip() for t in policy.get("redact_terms") or [] if t and t.strip()}
+    ta, tb = terms(a), terms(b)
+    return (all(a.get(k) == b.get(k) for k in a.keys() | b.keys() if k != "redact_terms")
+            and all(any(re.fullmatch(re.escape(x), y, re.IGNORECASE) for y in right) for left, right in ((ta, tb), (tb, ta)) for x in left))
+
+def _inherit_topic_identity(plan, item, privacy, policies, *, topic=None, keep=False, shown_topic=None):
+    metadata = item.get("metadata", {})
+    old = metadata.get("topic", "")
+    if not keep:
+        redacted_old = normalize_topic(redact_text(old, privacy))
+        if normalize_topic(topic) not in (normalize_topic(old), redacted_old, shown_topic):
+            return
+    plan.pop("legacy_topics_by_rev", None)
+    if lookup := metadata.get("legacy_lookup_aliases"):
+        plan["metadata"]["legacy_lookup_aliases"] = lookup
+    identity = metadata.get("topic_identity", item.get("topic_digest"))
+    if identity == "":
+        identity = digest(old)
+    if digest(old) == identity or (identity is None and not has_redaction_marker(old)):
+        plan["legacy_topics_by_rev"] = {rev: _legacy_topics(old, policy) for rev, policy in policies.items()}
+    if identity is not None:
+        plan["topic_digest"] = identity
+        if digest(old) != identity:
+            plan["inherited_identity"] = True
+        if aliases := metadata.get("legacy_aliases"):
+            plan["metadata"]["legacy_aliases"] = aliases
+        return
+
+    # Legacy displays can be lossy. Keep the original alias through policy changes.
+    if has_redaction_marker(old):
+        plan.pop("topic_digest", None)
+        plan["preserve_legacy_topic"] = True
+    else:
+        plan["topic_digest"] = digest(old)
+    plan["legacy_topic"] = old
+    if (rev := item.get("rule_rev")) is not None:
+        plan["metadata"]["legacy_aliases"] = metadata.get("legacy_aliases") or [{"rev": rev, "digest": digest(old)}]
+        if not metadata.get("legacy_aliases") and (policy := policies.get(str(rev))) is not None:
+            matches = [{"rev": int(r), "digest": digest(old)} for r, p in policies.items()
+                       if int(r) != rev and _same_privacy(p, policy)]
+            if matches:
+                plan["metadata"]["legacy_lookup_aliases"] = (lookup or []) + matches
+
+def _keep_plan(item, sources, quality, privacy, rule_rev, policies):
     refs = set()
     for previous in item["sources"]:
         uri = previous["source_uri"]
@@ -66,9 +114,11 @@ def _keep_plan(item, sources, quality, privacy, rule_rev):
         return archived
     if len(topic) > _MAX_TOPIC_LENGTH or len(content.encode()) > _MAX_CONTENT_BYTES:
         return archived
-    return {"action": "UPDATE", "item_id": item_id, "topic": topic, "content": content,
+    plan = {"action": "UPDATE", "item_id": item_id, "topic": topic, "content": content,
             "abstract": abstract[:_MAX_ABSTRACT_LENGTH], "source_uris": sorted(refs), "quality_score": score,
             "metadata": {"privacy_redacted": True}}
+    _inherit_topic_identity(plan, item, privacy, policies, keep=True)
+    return plan
 
 
 _PLAN_SCHEMA = {
@@ -86,6 +136,11 @@ _PLAN_SCHEMA = {
     },
 }
 
+
+def _legacy_topics(topic, policy):
+    redact = partial(redact_text, policy=policy) if (policy or {}).get("redact_terms") else space_privacy.legacy_redact_topic
+    once = redact(topic)
+    return sorted({once.strip().casefold(), redact(once).strip().casefold()})
 
 def generate_plans(llm, snapshot):
     """Generate redacted text with server-owned provenance and target identities."""
@@ -133,6 +188,7 @@ def generate_plans(llm, snapshot):
         topic = items[entry['item_id']].get('metadata', {}).get('topic', '')
         entry['topic'] = _json_excerpt(redact_text(topic, privacy), topic_allowance)
         budget -= len(json.dumps(entry['topic'], ensure_ascii=False).encode()) - 2
+    shown_topics = {entry["item_id"]: normalize_topic(entry["topic"]) for entry in existing}
     for index, entry in enumerate(evidence):
         allowance = min(4000, budget // (len(evidence) - index))
         excerpt = _json_excerpt(redact_text(sources[source_uris[entry["uri"]]]["content"], privacy), allowance)
@@ -146,6 +202,7 @@ def generate_plans(llm, snapshot):
     if not isinstance(operations, list) or len(operations) > 100:
         raise ValueError("shared memory operations must be a bounded array")
     plans, seen = [], set()
+    policies = snapshot.get("legacy_privacy_policies") or {}
     for operation in operations:
         if not isinstance(operation, dict):
             raise ValueError("shared memory operation must be an object")
@@ -157,7 +214,7 @@ def generate_plans(llm, snapshot):
                 raise ValueError("shared memory target must be a unique current item")
             seen.add(item_id)
         if action == "KEEP":
-            plans.append(_keep_plan(items[item_id], sources, quality, privacy, rule.get("rule_rev")))
+            plans.append(_keep_plan(items[item_id], sources, quality, privacy, rule.get("rule_rev"), policies))
             continue
         plan = {"action": action}
         if action != "ADD":
@@ -184,12 +241,24 @@ def generate_plans(llm, snapshot):
             plan.update(topic=topic, source_uris=sorted({source_uris[ref] for ref in refs}), quality_score=score,
                         content=content, abstract=abstract, metadata=metadata)
             plan = redact_item(plan, privacy)
+            plan["topic_digest"] = digest(normalize_topic(topic))
+            if policies:
+                plan["legacy_topics_by_rev"] = {rev: _legacy_topics(topic, policy) for rev, policy in policies.items()}
+            if action in ("UPDATE", "MERGE"):
+                _inherit_topic_identity(plan, items[item_id], privacy, policies, topic=topic, shown_topic=shown_topics.get(item_id))
             plan['abstract'] = plan['abstract'][:_MAX_ABSTRACT_LENGTH]
             if len(plan['content'].encode()) > _MAX_CONTENT_BYTES or len(plan['topic']) > _MAX_TOPIC_LENGTH:
                 raise ValueError("redacted shared memory exceeds text limits")
         plans.append(plan)
     if set(items) != seen:
         raise ValueError("shared memory plan must account for each current item")
+    for plan in plans:
+        if (display := plan.get("topic")) and not has_redaction_marker(display) and plan.get("topic_digest") == digest(normalize_topic(display)):
+            plan["plain_topic"] = True
+    if spec["merge_policy"] == "by_topic" and (window := snapshot.get("window")):
+        from_keep = {op["item_id"] for op in operations if op["action"] == "KEEP" and items[op["item_id"]]["metadata"].get("source_window") == window}
+        added = {p["topic_digest"] for p in plans if p["action"] == "ADD"}
+        plans = [p for p in plans if not (p.get("item_id") in from_keep and p.get("topic_digest") in added)]
     return plans
 
 

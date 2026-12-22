@@ -1,14 +1,17 @@
 from __future__ import annotations
 
+from contextlib import nullcontext
 from unittest.mock import MagicMock
 
-from core.lexical import LexicalRecord
+from core.lexical import LexicalRecord, lexical_text_digest
 from providers.lexical_index import sql_index as module
 from providers.lexical_index.connection_pool import LexicalConnectionPool
+from providers.lexical_index.native_sql_index import OpenGaussLexicalIndex
 from providers.lexical_index.sql_index import (
     PreparedSQLLexicalRecord,
     SQLNativeProjectionStore,
 )
+from .test_native_sql_lexical_index import projection_cursor
 
 
 class DuplicateKeyError(Exception):
@@ -32,6 +35,36 @@ def _record() -> LexicalRecord:
         owner_space="user:u1",
         metadata={"context_type": "memory", "category": "profile"},
     )
+
+
+def test_legacy_incremental_upsert_requires_metadata_backfill(monkeypatch):
+    monkeypatch.setattr(OpenGaussLexicalIndex, "_ensure_schema", lambda self: None)
+    monkeypatch.setattr(module, "bind_index_scope", MagicMock())
+    monkeypatch.setattr("providers.lexical_index.native_sql_index.bind_index_scope", MagicMock())
+    index = OpenGaussLexicalIndex(connection_string="dbname=test", table_name="lex")
+    conn = MagicMock()
+    index._borrow_unscoped = lambda: conn
+    index._return = MagicMock()
+    index._configure_bm25_session = MagicMock()
+    record = _record()
+    record.metadata["node_created_at"] = "2026-01-01T00:00:00+00:00"
+    with projection_cursor(0) as cur:
+        conn.cursor.return_value = nullcontext(cur)
+
+        def backfill(generation):
+            index._upsert_scope_epoch(cur, "acct", "user:u1", rebuild_generation=generation, dirty_generation=0)
+            prepared = index._prepare_record(record)
+            index._upsert_doc(cur, record=record, metadata_json=prepared.metadata_json,
+                              content=prepared.content, generation=generation)
+            assert index.ready_scopes("acct", ["user:u1"]) == {"user:u1"}
+
+        backfill(1)
+        index._upsert_doc(cur, record=record, metadata_json="{}", content=record.text, generation=2)
+        assert index.ready_scopes("acct", ["user:u1"]) == frozenset()
+        backfill(3)
+        hit, = index.search("coffee", 1, {"account_id": "acct", "owner_space": "user:u1"})
+        assert hit.metadata["text_digest"] == lexical_text_digest(record.text)
+        assert hit.metadata["node_created_at"] == record.metadata["node_created_at"]
 
 
 def test_owned_pool_is_closed_when_schema_initialization_fails(monkeypatch):

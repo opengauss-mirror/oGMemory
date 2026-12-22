@@ -15,6 +15,7 @@ from core.interfaces import (
     VECTOR_MIGRATION_RUNTIME_WRITES,
     VectorIndex,
 )
+from core.lexical import vector_hit_metadata
 from core.models import SHARED_VECTOR_FILTER_FIELDS, IndexRecord, SeedHit, TypedQuery
 from core.projection_ownership import current_projection_owner
 from core.temporal import contains_time, seconds
@@ -1156,7 +1157,7 @@ class OpenGaussVectorIndex(PoolAdapterMixin, VectorIndex):
         # Prefer explicit column, fall back to JSONB for old rows
         owner = row.get("owner_space") or filt.get("owner_space", "")
         node_id = row.get("node_id")
-        hit_metadata: dict[str, Any] = dict(meta)
+        hit_metadata: dict[str, Any] = vector_hit_metadata(meta, level, row.get("text"))
         hit_metadata.pop("_embedding", None)
         if node_id is not None:
             hit_metadata["node_id"] = str(node_id)
