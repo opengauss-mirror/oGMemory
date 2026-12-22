@@ -29,6 +29,7 @@ CREATE DATABASE ogverify OWNER ogverify;
 CREATE USER ogruntime PASSWORD '$GS_PASSWORD';
 CREATE USER ogworker PASSWORD '$GS_PASSWORD';
 CREATE DATABASE ogsplit OWNER ogverify;
+CREATE DATABASE ogconcurrent OWNER ogverify;
 CREATE DATABASE ogsession OWNER ogverify;
 CREATE DATABASE ogvector OWNER ogverify;
 CREATE DATABASE oglexical OWNER ogverify;
@@ -42,6 +43,7 @@ address=$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{
 export TEST_SQL_CONNECTION_STRING="host=$address port=5432 dbname=ogverify user=ogverify password=$GS_PASSWORD"
 export OGMEM_SCHEMA_OPENGAUSS_TEST_DSN="$TEST_SQL_CONNECTION_STRING" GRAPH_TEST_DSN="$TEST_SQL_CONNECTION_STRING"
 export OGMEM_SPLIT_OWNER_DSN="${TEST_SQL_CONNECTION_STRING/dbname=ogverify/dbname=ogsplit}"
+export OGMEM_CONCURRENT_OWNER_DSN="${TEST_SQL_CONNECTION_STRING/dbname=ogverify/dbname=ogconcurrent}"
 export OGMEM_SESSION_OWNER_DSN="${TEST_SQL_CONNECTION_STRING/dbname=ogverify/dbname=ogsession}"
 export OGMEM_VECTOR_OWNER_DSN="${TEST_SQL_CONNECTION_STRING/dbname=ogverify/dbname=ogvector}"
 export OGMEM_LEXICAL_OWNER_DSN="${TEST_SQL_CONNECTION_STRING/dbname=ogverify/dbname=oglexical}"

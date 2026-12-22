@@ -31,6 +31,14 @@ class DialectCapabilities:
     lock_timeout_parameter: str | None = "lock_timeout"
 
 
+@dataclass(frozen=True)
+class SchemaTarget:
+    """Identify the namespace to lock and the installed schema to cache."""
+
+    lock_key: tuple[Any, ...]
+    cache_key: tuple[Any, ...] | None
+
+
 def supports_namespace_probe(driver: SQLDriver) -> bool:
     """The search_path probe and runtime DSN rewrite require psycopg2."""
     return driver.name == "psycopg2"
@@ -100,7 +108,7 @@ class SQLDialect(ABC):
     @abstractmethod
     def schema_target(
         self, conn: Any, raw: Any, *, in_transaction: bool
-    ) -> tuple[Any, ...] | None: ...
+    ) -> SchemaTarget | None: ...
 
     def validate_connection(self, cursor: Any) -> None:
         return None

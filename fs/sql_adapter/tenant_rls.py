@@ -93,16 +93,13 @@ _STATIC_POLICIES = {
 }
 
 
-_CREATE_POLICY = re.compile(r"\bCREATE\s+POLICY\s+(\w+)\s+ON\s+(\w+)\b", re.I)
-
-
 def _render_policies(ddl, policies):
-    from fs.sql_adapter.schema import postgres_static_statements
+    from fs.sql_adapter.schema import match_create_policy, postgres_static_statements, replace_sql_spans
 
     edits = []
     found = set()
     for offset, code, _ in postgres_static_statements(ddl, True):
-        match = _CREATE_POLICY.search(code)
+        match = match_create_policy(code)
         if match is None:
             continue
         policy, table = (name.lower() for name in match.groups())
@@ -122,12 +119,7 @@ def _render_policies(ddl, policies):
     for table in policies.keys() - found:
         raise ValueError(f"Expected one {policies[table][0]} policy on {table}")
 
-    parts = []
-    start = 0
-    for begin, end, statement in edits:
-        parts.extend((ddl[start:begin], statement))
-        start = end
-    return "".join((*parts, ddl[start:]))
+    return replace_sql_spans(ddl, edits)
 
 
 def generated_schemas():

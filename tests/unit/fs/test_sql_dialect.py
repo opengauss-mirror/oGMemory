@@ -664,3 +664,16 @@ def test_default_a_uses_connection_string_escaping_and_nested_add_guard():
     assert "('demo','label',64)" in ddl
     assert "ADD COLUMN label NVARCHAR2(64) DEFAULT 'x;y';" in ddl
     assert ddl.count("DO $$") == 1 and "DO $add_column$" not in ddl
+
+
+def test_opengauss_policy_conversion_uses_scanned_policy_boundaries():
+    ddl = OpenGaussDialect().prepare_schema("""
+        -- CREATE POLICY fake ON unrelated WITH CHECK (false);
+        CREATE POLICY tenant ON demo
+            USING (note <> 'WITH CHECK (false)')
+            WITH CHECK (note = 'SELECT;)' /* ) ; */);
+    """)
+    assert "USING (note <> 'WITH CHECK (false)')" in ddl
+    assert "ADD CONSTRAINT demo_tenant_write_guard" in ddl
+    assert "CHECK (note = 'SELECT;)' /* ) ; */) NOT VALID" in ddl
+    assert "unrelated_tenant_write_guard" not in ddl

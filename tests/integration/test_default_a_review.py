@@ -549,3 +549,69 @@ def test_column_upgrade_with_semicolons(schema_database):  # noqa: F811
         """)
         cur.execute("INSERT INTO migration_probe(label) VALUES (%s) RETURNING label, note", ("名" * 64,))
         assert cur.fetchone() == ("名" * 64, "a;b")
+
+
+def test_concurrent_first_core_initialization_runs_ddl_once(monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from contextlib import contextmanager
+    from threading import Barrier
+
+    from fs.sql_adapter import schema
+    from fs.sql_adapter.opengauss_dialect import OpenGaussDialect
+
+    dsn = os.environ.get("OGMEM_CONCURRENT_OWNER_DSN")
+    if not dsn:
+        pytest.skip("requires a fresh default-A database dedicated to concurrent initialization")
+    owner = psycopg2.extensions.parse_dsn(dsn)["user"]
+    with closing(psycopg2.connect(dsn)) as conn, conn.cursor() as cur:
+        cur.execute("SHOW sql_compatibility")
+        assert cur.fetchone() == ("A",)
+        cur.execute("SELECT current_schema(), EXISTS (SELECT 1 FROM pg_namespace WHERE nspname=current_user)")
+        assert cur.fetchone() == ("public", False)
+
+    before_lock = Barrier(2)
+    lock_keys = []
+    ddl_runs = []
+    acquire = schema._acquire_target_lock
+    apply = OpenGaussDialect.apply_schema
+
+    @contextmanager
+    def acquire_together(key, **kwargs):
+        lock_keys.append(key)
+        before_lock.wait(timeout=20)
+        with acquire(key, **kwargs):
+            yield
+
+    def record_ddl(dialect, cursor, ddl):
+        ddl_runs.append(cursor.connection.get_backend_pid())
+        apply(dialect, cursor, ddl)
+
+    def initialize():
+        with closing(psycopg2.connect(dsn)) as conn:
+            schema.ensure_schema(conn, "opengauss")
+            with conn.cursor() as cur:
+                cur.execute("SELECT current_schema(), EXISTS (SELECT 1 FROM pg_tables "
+                            "WHERE schemaname=current_schema() AND tablename='context_nodes')")
+                assert cur.fetchone() == (owner, True)
+
+    monkeypatch.setattr(schema, "_schema_ensured", set())
+    monkeypatch.setattr(OpenGaussDialect, "apply_schema", record_ddl)
+    with monkeypatch.context() as patch:
+        patch.setattr(schema, "_acquire_target_lock", acquire_together)
+        with ThreadPoolExecutor(max_workers=2) as workers:
+            first = workers.submit(initialize)
+            second = workers.submit(initialize)
+            first.result(timeout=60)
+            second.result(timeout=60)
+
+    # The same logical lock must also be used once the owner schema exists.
+    @contextmanager
+    def record_lock(key, **kwargs):
+        lock_keys.append(key)
+        with acquire(key, **kwargs):
+            yield
+
+    monkeypatch.setattr(schema, "_acquire_target_lock", record_lock)
+    initialize()
+    assert len(ddl_runs) == 1, f"core DDL ran on backend sessions {ddl_runs}"
+    assert len(lock_keys) == 3 and lock_keys[0] == lock_keys[1] == lock_keys[2]

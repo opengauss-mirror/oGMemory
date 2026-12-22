@@ -9,7 +9,7 @@ from contextlib import contextmanager, suppress
 from pathlib import Path
 from typing import Any
 
-from fs.sql_adapter.dialect import MYSQL, DialectCapabilities, SQLDialect
+from fs.sql_adapter.dialect import MYSQL, DialectCapabilities, SQLDialect, SchemaTarget
 from fs.sql_adapter.driver import _close_quietly, decode_json_value
 from fs.sql_adapter.pool import mark_connection_unusable
 from fs.sql_adapter.schema import ACTIVE_SESSION_SCHEMA_INIT_WAIT_SECONDS, apply_mysql_schema
@@ -120,13 +120,22 @@ class MySQLDialect(SQLDialect):
             cp_ddl = _MYSQL_SCHEMA_SQL.split("-- BEGIN CONTROL PLANE", 1)[1].split("-- END CONTROL PLANE", 1)[0]
             self._run_locked_ddl(cur, "ogmem:cp_schema_init", _XACT_LOCKS_DDL + cp_ddl)
         conn.commit()
-    def schema_target(self, conn: Any, raw: Any, *, in_transaction: bool) -> tuple[Any, ...] | None:
+    def schema_target(self, conn: Any, raw: Any, *, in_transaction: bool) -> SchemaTarget | None:
         del in_transaction
         with conn.cursor() as cur:
             row = self._fetch_one(cur, "SELECT @@hostname, @@port, DATABASE(), CURRENT_USER()")
         if not row or len(row) != 4 or not row[2] or not row[3]:
             return None
-        return (self.name, ("unix", us, int(row[1] or 0)) if isinstance(us := getattr(raw, "unix_socket", None), str) and us else ("tcp", str(row[0] or getattr(raw, "host", "")), int(row[1]) if row[1] not in (None, "") else int(getattr(raw, "port", 3306))), str(row[2]), str(row[3]))
+        host, port, database, role = row
+        socket = getattr(raw, "unix_socket", None)
+        if isinstance(socket, str) and socket:
+            endpoint = ("unix", socket, int(port or 0))
+        else:
+            number = int(port) if port not in (None, "") else int(getattr(raw, "port", 3306))
+            endpoint = ("tcp", str(host or getattr(raw, "host", "")), number)
+        key = (self.name, endpoint, str(database), str(role))
+        return SchemaTarget(key, key)
+
     def validate_connection(self, cursor: Any) -> None:
         if not (version := str(row[0] if (row := self._fetch_one(cursor, "SELECT VERSION()")) else "").strip()):
             raise RuntimeError("MySQL server version could not be determined")

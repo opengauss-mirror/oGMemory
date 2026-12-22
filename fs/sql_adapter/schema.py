@@ -10,6 +10,7 @@ import re
 import threading
 from contextlib import contextmanager, nullcontext
 from pathlib import Path
+from time import monotonic
 
 from fs.sql_adapter.dialect import SQLDialect, resolve_sql_dialect, supports_namespace_probe
 from fs.sql_adapter.pool import (
@@ -121,6 +122,27 @@ def postgres_static_statements(sql: str, standard_strings: bool, offset: int = 0
             first = token
     if start < len(sql):
         yield offset + start, "".join(code[start:]), bool(offset)
+
+
+_CREATE_POLICY = re.compile(
+    r"\bCREATE\s+POLICY\s+([a-z_][a-z_0-9]*)\s+ON\s+([a-z_][a-z_0-9]*)(?![\w$]|\s*\.)",
+    re.I | re.ASCII,
+)
+
+
+def match_create_policy(code: str):
+    """Match an unqualified CREATE POLICY in a scanned SQL statement."""
+    return _CREATE_POLICY.search(code)
+
+
+def replace_sql_spans(sql: str, edits: list[tuple[int, int, str]]) -> str:
+    """Replace ordered, non-overlapping source spans without reformatting SQL."""
+    parts = []
+    previous = 0
+    for start, end, replacement in edits:
+        parts.extend((sql[previous:start], replacement))
+        previous = end
+    return "".join((*parts, sql[previous:]))
 
 
 def classify_block_token(before, prev, token, in_block):
@@ -393,6 +415,24 @@ def _acquire_target_lock(target, *, timeout: float | None = None):
 
 
 @contextmanager
+def _locked_schema_target(conn, raw, adapter, timeout):
+    deadline = monotonic() + timeout if timeout is not None else None
+    target = _schema_target(conn, raw, adapter, in_transaction=False)
+    while True:
+        lock_key = target.lock_key if target is not None else None
+        remaining = None if deadline is None else max(0, deadline - monotonic())
+        with _acquire_target_lock(lock_key, timeout=remaining):
+            target = _schema_target(conn, raw, adapter, in_transaction=False)
+            current_key = target.lock_key if target is not None else None
+            if current_key == lock_key:
+                yield target
+                return
+        # Another namespace may have become visible while we waited.
+        if deadline is not None and monotonic() >= deadline:
+            raise TimeoutError("Schema initialization target changed while waiting for its lock")
+
+
+@contextmanager
 def schema_autocommit(driver, conn, enabled):
     if (previous := driver.get_autocommit(conn)) != enabled:
         driver.set_autocommit(conn, enabled)
@@ -464,13 +504,17 @@ def ensure_schema(conn, dialect: str | SQLDialect = "postgresql") -> None:
             "(DDL causes an implicit commit)"
         )
     with schema_autocommit(driver, raw, True) if idle else nullcontext():
-        target = _schema_target(conn, raw, adapter, in_transaction=not idle)
-        # Caller transactions can already hold DDL locks awaited by an idle initializer.
-        # Keep their subsequent DDL in database lock ordering alone.
+        # Existing caller transactions use database lock ordering alone.
         timeout = ACTIVE_SESSION_SCHEMA_INIT_WAIT_SECONDS if guard is not None else None
-        with _acquire_target_lock(target, timeout=timeout) if idle else nullcontext():
-            if target is not None and target in _schema_ensured:
+        if idle:
+            resolved_target = _locked_schema_target(conn, raw, adapter, timeout)
+        else:
+            resolved_target = nullcontext(_schema_target(conn, raw, adapter, in_transaction=True))
+        with resolved_target as target:
+            cache_key = target.cache_key if target is not None else None
+            if cache_key is not None and cache_key in _schema_ensured:
                 return
+
             def apply():
                 with schema_initialization_cursor(conn, adapter) as cur:
                     adapter.validate_connection(cur)
@@ -489,10 +533,12 @@ def ensure_schema(conn, dialect: str | SQLDialect = "postgresql") -> None:
                 if not idle or not sql_connection_reusable(exc) or not driver.is_duplicate_ddl_error(exc):
                     raise
                 initialize()
-            if idle:
-                # A planned namespace has no OID until its creation commits.
-                if supports_namespace_probe(driver) and adapter.namespace_query():
-                    target = _schema_target(conn, raw, adapter, in_transaction=False)
-                if target is not None:
-                    _schema_ensured.add(target)
+            if idle and target is not None:
+                if cache_key is None:
+                    # Publish the installed OIDs while still holding the logical lock.
+                    installed = _schema_target(conn, raw, adapter, in_transaction=False)
+                    if installed is not None and installed.lock_key == target.lock_key:
+                        cache_key = installed.cache_key
+                if cache_key is not None:
+                    _schema_ensured.add(cache_key)
             logger.info("Schema ensured (dialect=%s)", adapter.name)

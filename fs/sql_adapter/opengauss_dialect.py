@@ -41,23 +41,13 @@ _COLUMN = re.compile(
     r"(\s+NOT\s+NULL\s+DEFAULT\s+'')?", re.I,
 )
 _LIKE_TABLE = re.compile(r"\bLIKE\s+(\w+)\s+INCLUDING\b", re.I)
-_POLICY = re.compile(r"CREATE\s+POLICY\s+(\w+)\s+ON\s+(\w+)", re.I)
 _TRIGGER = re.compile(
     r"\bCREATE\s+TRIGGER\s+(\w+)\s+.*?\bUPDATE\s+OF\s+(\w+(?:\s*,\s*\w+)*)\s+ON\s+(\w+)", re.I | re.S,
 )
 
 
-def _replace_spans(sql, edits):
-    parts = []
-    previous = 0
-    for start, end, replacement in edits:
-        parts.extend((sql[previous:start], replacement))
-        previous = end
-    return "".join((*parts, sql[previous:]))
-
-
 def _default_a_schema(schema_sql: str, standard_strings: bool = True) -> str:
-    from fs.sql_adapter.schema import postgres_static_statements
+    from fs.sql_adapter.schema import match_create_policy, postgres_static_statements, replace_sql_spans
 
     nullable = set()
     created = set()
@@ -67,7 +57,7 @@ def _default_a_schema(schema_sql: str, standard_strings: bool = True) -> str:
     triggers = []
     edits = []
     for offset, code, _ in postgres_static_statements(schema_sql, standard_strings):
-        if policy := _POLICY.search(code):
+        if policy := match_create_policy(code):
             policies.add((policy[2].lower(), policy[1].lower()))
         if trigger := _TRIGGER.search(code):
             triggers.extend((trigger[3].lower(), trigger[1], col.strip()) for col in trigger[2].split(","))
@@ -95,7 +85,7 @@ def _default_a_schema(schema_sql: str, standard_strings: bool = True) -> str:
                     continue
                 edits.append((offset + field.start(4), offset + field.end(4), replacement))
 
-    sql = _replace_spans(schema_sql, edits)
+    sql = replace_sql_spans(schema_sql, edits)
     for child, parent in inherited.items():
         for (table, column), width in list(widths.items()):
             if table == parent:
@@ -125,7 +115,7 @@ _ADD_COLUMN_RE = re.compile(
 
 
 def _guard_column_additions(sql: str, standard_strings: bool) -> str:
-    from fs.sql_adapter.schema import postgres_static_statements
+    from fs.sql_adapter.schema import postgres_static_statements, replace_sql_spans
 
     edits = []
     for offset, code, nested in postgres_static_statements(sql, standard_strings):
@@ -139,7 +129,7 @@ def _guard_column_additions(sql: str, standard_strings: bool) -> str:
                     tag = tag[:-1] + "_$"
                 block = f"DO {tag} {block} {tag}"
             edits.append((offset + match.start(), end, block))
-    return _replace_spans(sql, edits)
+    return replace_sql_spans(sql, edits)
 
 
 def _add_column_if_missing(table, column, definition):
@@ -155,35 +145,29 @@ def _add_column_if_missing(table, column, definition):
 END"""
 
 
-def _strip_write_checks(schema_sql: str):
+def _strip_write_checks(schema_sql: str, standard_strings: bool):
+    from fs.sql_adapter.schema import match_create_policy, postgres_static_statements, replace_sql_spans
+
     guards = {}
-    fragments = []
-    previous = 0
-    for match in _WITH_CHECK_RE.finditer(schema_sql):
-        depth, quoted, end = 1, False, match.end()
-        while depth and end < len(schema_sql):
-            char = schema_sql[end]
-            if char == "'":
-                if quoted and end + 1 < len(schema_sql) and schema_sql[end + 1] == "'":
-                    end += 2
-                    continue
-                quoted = not quoted
-            elif not quoted:
-                depth += (char == "(") - (char == ")")
+    edits = []
+    for offset, code, _ in postgres_static_statements(schema_sql, standard_strings):
+        policy = match_create_policy(code)
+        if policy is None or not (check := _WITH_CHECK_RE.search(code, policy.end())):
+            continue
+        depth, end = 1, check.end()
+        while depth and end < len(code):
+            depth += (code[end] == "(") - (code[end] == ")")
             end += 1
         if depth:
             raise ValueError("Unbalanced policy WITH CHECK expression")
-        predicate = schema_sql[match.end():end - 1]
-        policies = list(_POLICY.finditer(schema_sql[:match.start()]))
-        if policies and not re.search(r"\bSELECT\b", predicate, re.IGNORECASE):
-            table = policies[-1].group(2)
-            if table not in {"knowledge_bases", "knowledge_base_members", "document_resource_bindings",
-                             "document_resource_pending_uploads"}:
-                guards[table] = predicate
-        fragments.append(schema_sql[previous:match.start()])
-        previous = end
-    fragments.append(schema_sql[previous:])
-    return "".join(fragments), guards
+        table = policy.group(2).lower()
+        if table not in {"knowledge_bases", "knowledge_base_members", "document_resource_bindings",
+                         "document_resource_pending_uploads"} and not re.search(
+            r"\bSELECT\b", code[check.end():end - 1], re.IGNORECASE
+        ):
+            guards[table] = schema_sql[offset + check.end():offset + end - 1]
+        edits.append((offset + check.start(), offset + end, ""))
+    return replace_sql_spans(schema_sql, edits), guards
 
 
 def _tenant_write_constraints(guards: dict[str, str]) -> str:
@@ -260,7 +244,7 @@ class OpenGaussDialect(PostgreSQLDialect):
             r"current_setting\(('app\.[^']+'),\s*true\)",
             r"current_setting(\1)", schema_sql,
         )
-        sql, guards = _strip_write_checks(sql)
+        sql, guards = _strip_write_checks(sql, standard_strings)
         sql = _guard_column_additions(sql, standard_strings)
         return sql + "\n" + _tenant_write_constraints(guards)
 

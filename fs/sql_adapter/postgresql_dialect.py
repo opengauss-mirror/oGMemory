@@ -10,7 +10,7 @@ from typing import Any
 from uuid import uuid4
 
 from fs.sql_adapter.column_upgrade import column_upgrade_sql
-from fs.sql_adapter.dialect import POSTGRESQL, DialectCapabilities, SQLDialect, supports_namespace_probe
+from fs.sql_adapter.dialect import POSTGRESQL, DialectCapabilities, SQLDialect, SchemaTarget, supports_namespace_probe
 from fs.sql_adapter.outbox_receipt import PROJECTION_RECEIPT_SQL
 
 _CONTROL_PLANE_LOCK_KEY = 0x4F474D454D435041
@@ -75,7 +75,9 @@ class PostgreSQLDialect(SQLDialect):
 
     def schema_target(
         self, conn: Any, raw: Any, *, in_transaction: bool
-    ) -> tuple[Any, ...] | None:
+    ) -> SchemaTarget | None:
+        query = self.namespace_query() if supports_namespace_probe(self.driver) else None
+        planned_column = f", ({query})" if query else ""
         savepoint = "schema_lookup_" + uuid4().hex if in_transaction else None
         with conn.cursor() as cur:
             if savepoint:
@@ -86,14 +88,11 @@ class PostgreSQLDialect(SQLDialect):
                     "pg_catalog.current_database(), "
                     "(SELECT oid FROM pg_catalog.pg_database WHERE datname=pg_catalog.current_database()), "
                     "current_user, pg_catalog.current_schema(), pg_catalog.current_schemas(true)"
+                    + planned_column
                 )
                 row = cur.fetchone()
-                planned_schema = None
-                if row and (query := self.namespace_query()) and supports_namespace_probe(self.driver):
-                    cur.execute(query)
-                    planned_schema, = cur.fetchone()
                 namespaces = {}
-                if row and len(row) == 7 and isinstance(row[6], (list, tuple)):
+                if row and len(row) == (8 if query else 7) and isinstance(row[6], (list, tuple)):
                     cur.execute(
                         "SELECT nspname, oid FROM pg_catalog.pg_namespace "
                         "WHERE nspname = ANY(pg_catalog.current_schemas(true))"
@@ -107,14 +106,16 @@ class PostgreSQLDialect(SQLDialect):
             else:
                 if savepoint:
                     cur.execute(f"RELEASE SAVEPOINT {savepoint}")
-        if not row or len(row) != 7:
+        if not row or len(row) != (8 if query else 7):
             return None
-        address, port, database, database_oid, role, schema, search_path = row
+        address, port, database, database_oid, role, schema, search_path = row[:7]
+        namespace = row[7] if query else schema
         if (
             not database
             or not database_oid
             or not role
             or not schema
+            or not namespace
             or not isinstance(search_path, (list, tuple))
         ):
             return None
@@ -127,10 +128,12 @@ class PostgreSQLDialect(SQLDialect):
             if info is None or not info.host or not info.host.startswith(("/", "@")) or not info.port:
                 return None
             endpoint = ("unix", info.host, info.port)
+        lock_key = (self.name, endpoint, database, database_oid, namespace)
+        if namespace != schema:
+            return SchemaTarget(lock_key, cache_key=None)
         resolved_path = tuple((name, namespaces[name]) for name in search_path)
-        if planned_schema and planned_schema != schema:
-            return self.name, endpoint, database, database_oid, role, planned_schema, None
-        return self.name, endpoint, database, database_oid, role, schema, resolved_path
+        cache_key = (self.name, endpoint, database, database_oid, role, schema, resolved_path)
+        return SchemaTarget(lock_key, cache_key)
 
     def is_connection_alive(self, conn: Any) -> bool:
         if self.driver.is_closed(conn):
