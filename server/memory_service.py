@@ -5303,7 +5303,10 @@ class MemoryService:
         """Best-effort pre-compose retrieval staged into the session topic buffer."""
         if not getattr(self._cfg, "prefetch_enabled", False):
             return {"ok": True, "prefetched": 0, "reason": "disabled"}
-        observation = None
+        observation = response = None
+        stages = {}
+        stage = "search"
+        reference = []
         try:
             ctx = params.get("_ctx") or self.build_context(params)
             session_id = params.get("sessionId") or ctx.session_id
@@ -5337,22 +5340,23 @@ class MemoryService:
                     _include_message_evidence=False,
                     hints={"include_all_memories": True},
                 )
+            if observation:
+                observation.search(result, "prefetch", top_k)
+            stages["search"] = "success"
+            stage = "staging"
             ordinary_hits = list(getattr(result, "hits", []) or [])
             hits = [
                 _retrieved_block_to_seed_hit(hit)
                 for hit in ordinary_hits[:top_k]
                 if getattr(hit, "uri", "")
             ]
-            response = {"ok": True, "prefetched": len(hits)}
             if observation:
-                observation.search(result, "prefetch", top_k)
-                retrieval_id = observation.save(response)
-                reference = (observation.prefetch_scope, retrieval_id) if retrieval_id else None
-                observation = None  # Later staging failures must not record the search twice.
-                if reference:
-                    for hit in hits:
-                        hit.metadata["_prefetch_reference"] = reference
+                # Publish the whole batch's link together, only after its manifest is durable.
+                for hit in hits:
+                    hit.metadata["_prefetch_reference"] = reference
             topic_buffer.set_pending_injection(hits)
+            stages["staging"] = "success"
+            stage = "billing"
             _service_billing_record(
                 self,
                 meter_key=MeterKey.OP_MEMORY_SEARCH,
@@ -5363,17 +5367,25 @@ class MemoryService:
                 sub_operation="prefetch",
                 metadata={"prefetched": len(hits)},
             )
+            stages["billing"] = "success"
+            response = {"ok": True, "prefetched": len(hits)}
             if self._agfs_retrieval_enabled and result is not None:
                 response["retrieval"] = {"mode": "vector_free", "status": "partial" if result.partial else "complete"}
             return response
-        except QuotaExceededError:
-            raise
         except Exception as exc:
             if observation:
-                observation.failure(exc)
-                observation.save(None)
+                stages[stage] = "failed"
+                observation.failure(exc, default=stage + "_failed" if stage != "search" else "retrieval_failed")
+            if isinstance(exc, QuotaExceededError):
+                raise
             logger.warning("prefetch failed: %s", exc, exc_info=True)
             return {"ok": False, "prefetched": 0, "error": str(exc)}
+        finally:
+            if observation:
+                observation.replay["prefetch"] = stages
+                retrieval_id = observation.save(response)
+                if retrieval_id and stages.get("staging") == "success":
+                    reference.extend((observation.prefetch_scope, retrieval_id))
 
     def session_working_set(self, params: dict | None = None) -> dict:
         params = params or {}
@@ -6183,7 +6195,7 @@ class MemoryService:
         if observation:
             diagnostics = observation.replay["message"] = dict(
                 budget=budget_allocation.get("working_set"), has_working_set=bool(working_set),
-                retrieval="skipped", render="skipped", used_tokens=0, joined=False,
+                retrieval="skipped", render="skipped", used_tokens=0, joined=False, returned=False,
                 renderer="message-context-v1", recomputable=False, missing_reason="no_message_snapshot")
         if available_tokens > 0:
             try:
@@ -6204,6 +6216,7 @@ class MemoryService:
                         context = render_evidence_context(message_evidence, max_chars=max_chars)
                         if observation:
                             diagnostics["render"] = "rendered" if context.text else "empty"
+                            diagnostics["rendered_count"] = len(context.blocks)
                             observation.message_text = context.text
                         if context.text:
                             message_context = heading + context.text

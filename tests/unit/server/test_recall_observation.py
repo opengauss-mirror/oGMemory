@@ -163,32 +163,77 @@ def test_graph_path_denial_is_anonymous(recall):
     assert record["denied_count"] == 1 and not any(record[k] for k in ("replay", "query_hash", "candidates"))
 
 
-def test_prefetch_timeout(recall):
+@pytest.mark.parametrize("stage", ["search", "staging", "billing"])
+def test_prefetch_timeout(recall, monkeypatch, stage):
     service, params, store, *_ = recall
-    service.get_read_api = lambda: Mock(search_memory=Mock(side_effect=TimeoutError))
+    fail = Mock(side_effect=TimeoutError)
+    if stage == "search":
+        service.get_read_api = lambda: Mock(search_memory=fail)
+    elif stage == "staging":
+        monkeypatch.setattr(service.get_session_manager().get_topic_buffer("session"), "set_pending_injection", fail)
+    else:
+        monkeypatch.setattr("server.memory_service._service_billing_record", fail)
     assert not service.prefetch(params)["ok"]
     record, = store.records.values()
     assert record["partial"] and record["failures"] == ["timeout"]
+    assert record["replay"]["prefetch"][stage] == "failed"
+    assert bool(record["candidates"]) == (stage != "search")
+
+
+def test_message_only_delivery(recall):
+    from core.evidence_query import MessageEvidenceResult
+    from core.models import SearchMemoryResult
+
+    service, params, store, _, hits = recall
+    hits.clear()
+    unit = dict(evidence_unit_id="u", text="private message", session_id="s", message_id="m", role="user",
+                parent_span=[0, 15])
+    evidence = MessageEvidenceResult("r", "q", [unit], diagnostics=dict(evidence_groups=[["u"]], partial=False,
+                                                                      truncated=False))
+    service._retrieve_message_evidence = Mock(return_value=evidence)
+    assert unit["text"] in service.compose(params)["retrievedEvidence"]
+    result = SearchMemoryResult(message_evidence=evidence.to_dict())
+    service.get_read_api = lambda: Mock(search_memory=Mock(return_value=result))
+    assert query_memory(service, query="q", request_context=params["_ctx"])["message_evidence"]["evidence"] == [unit]
+    assert len(store.records) == 2 and unit["text"] not in json.dumps(store.records)
+    for record in store.records.values():
+        assert not record["empty"] and not record["items"] and record["replay"]["message"]["returned"]
 
 
 @pytest.mark.parametrize("only,field,kind", [(True, "content", "full_content"), (False, "overview", "overview"),
-                                             (True, "abstract", "abstract"), (True, "content", None)])
-def test_code_delivery_matches_response(recall, only, field, kind):
+                                             (True, "abstract", "abstract"), (True, "content", None),
+                                             (False, "content", None)])
+def test_code_delivery_matches_response(recall, only, field, kind, tmp_path):
+    from service.code_resource_lifecycle import build_code_resource_nodes
+
     service, params, store, _, hits = recall
-    hits.clear()
+    if only or kind:
+        hits.clear()
     service._cfg.code_retrieval_enabled = True
-    item = dict(uri="ctx://ac/resources/code/file", category="code", metadata={"version": 3})
-    item.update({field: "code body", "persisted": kind is not None})
+    service._rerank_decision_evidence = lambda q, items, **kw: (items, {"order": [i["uri"] for i in items]})
+    path = tmp_path / "main.py"
+    path.write_text("answer = 42")
+    _, _, nodes = build_code_resource_nodes(account_id="ac", workspace_root=tmp_path, file_path=path,
+                                             resource_root_slug="test")
+    node = nodes[0]
+    item = dict(uri=node.uri, category="code", metadata=node.metadata, persisted=bool(kind))
+    item[field] = getattr(node, field)
     service._get_code_retrieval_service = lambda: Mock(search=Mock(return_value=([item], {})))
-    result = service.compose(dict(params, query="show code in src/main.py", code_memory_only=only))
+    result = service.compose(dict(params, query="show code in src/main.py", code_memory_only=only,
+                                  tokenBudget=32 if only and not kind else 128000))
     manifest = store.records[result["retrieval_id"]]
-    assert result["retrievedEvidence"].endswith(item[field]) and not manifest["empty"]
+    assert "[code]" in result["retrievedEvidence"] and not manifest["empty"]
     if not kind:
-        assert not result["items"] and not manifest["items"] and item["uri"] not in json.dumps(manifest)
+        assert item["uri"] not in json.dumps(manifest)
+        if only:
+            assert not result["items"] and not manifest["items"] and manifest["truncated"]
+        else:
+            assert manifest["items"][0]["rank"] == 2 and not manifest["replay"]["decision"]["recomputable"]
         return
     row, = manifest["items"]
-    assert row["render_type"] == kind and row["content_generation"] == "3"
-    assert result["items"][0]["item_id"] == row["item_id"] and row["ranges"] == [[0, 9]]
+    assert row["render_type"] == kind and row["content_generation"] == node.metadata["chunk_key"]
+    assert row["content_hash"] == "sha256:" + node.metadata["chunk_hash"]
+    assert result["items"][0]["item_id"] == row["item_id"] and row["ranges"] == [[0, len(item[field])]]
 
 
 def test_injection_failure_discards_all_mapped_items(recall, monkeypatch):

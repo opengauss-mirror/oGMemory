@@ -176,11 +176,11 @@ class RecallObservation:
         if isinstance(ref, (list, tuple)) and len(ref) == 2 and ref[0] == self.prefetch_scope:
             self.prefetched[identity] = ref[1]
 
-    def failure(self, exc):
+    def failure(self, exc, *, default="retrieval_failed"):
         if isinstance(exc, (AccessDeniedError, PermissionError)):
             self.failures.append("access_denied")
         else:
-            self.failures.append("timeout" if isinstance(exc, TimeoutError) else "retrieval_failed")
+            self.failures.append("timeout" if isinstance(exc, TimeoutError) else default)
 
     def _manifest(self):
         params = self.params
@@ -228,30 +228,38 @@ class RecallObservation:
         rendered = bool(working_text) and self.replay.get("working_set") != "failed"
         returned = rendered and evidence == working_text
         transient = 0
-        for entry, original, body, kind in self.code_entries:
+        for rank, (entry, original, body, kind) in enumerate(self.code_entries, 1):
+            if returned and body != original:
+                manifest["truncated"] = True
             if not entry.get("persisted", True):
                 transient += 1
                 manifest["partial"] = True
                 continue
-            if body != original:
-                manifest["truncated"] = True
             meta = entry.get("metadata") or {}
+            generation = meta.get("chunk_key") or meta.get("resource_version") or meta.get("version")
+            chunk_hash = meta.get("chunk_hash")
+            content_hash = f"sha256:{chunk_hash}" if chunk_hash else ""
+            if not content_hash and entry.get("content"):
+                content_hash = _hash(original)
             manifest["items"].append(dict(
                 item_id=uuid4().hex, uri=entry["uri"], category="code", unit_key="",
-                rank=len(manifest["items"]) + 1,
-                selected=True, rendered=rendered, returned=returned,
-                content_generation=str(meta.get("resource_version") or meta.get("version") or ""),
-                content_hash=_hash(original), fragment_hash=_hash(body), body_chars=len(body),
+                rank=rank, selected=True, rendered=rendered, returned=returned,
+                content_generation=str(generation or chunk_hash or ""),
+                content_hash=content_hash, fragment_hash=_hash(body), body_chars=len(body),
                 ranges=[[0, len(body)]] if body else [], budget_chars=budget, exposure="unknown",
                 render_type=kind))
         if transient or any(not item.get("persisted", True) for item in self.decision_input):
             # Decision and graph snapshots may contain transient code identities.
-            for key in ("decision_input", "decision_output", "decision", "graph_supplement"):
-                manifest["replay"].pop(key, None)
+            replay = manifest["replay"]
+            replay.pop("decision_input", None)
+            replay.pop("decision_output", None)
+            for stage in ("decision", "graph_supplement"):
+                if stage in replay and not replay[stage].get("skipped"):
+                    replay[stage] = dict(recomputable=False, missing_reason="transient_code")
             if not manifest["denied_count"]:
-                manifest["replay"]["transient_code_returned"] = transient if returned else 0
+                replay["transient_code_returned"] = transient if returned else 0
         cursor = 0
-        for fragment in self.fragments:
+        for rank, fragment in enumerate(self.fragments, len(self.code_entries) + 1):
             source, body, ranges = fragment.source, fragment.body, fragment.ranges
             kind = ("overview" if fragment.overview
                     else "full_content" if body and body == source.content_excerpt and ranges == [[0, len(body)]]
@@ -260,7 +268,7 @@ class RecallObservation:
             included = offset >= 0
             if included:
                 cursor = offset + len(fragment.rendered)
-            row = _delivery(source, self.ctx, len(manifest["items"]) + 1, body,
+            row = _delivery(source, self.ctx, rank, body,
                             [[0, len(body)]] if body else [], kind,
                             rendered=included, returned=included and evidence == working_text)
             row["budget_chars"] = fragment.budget_chars
@@ -268,13 +276,23 @@ class RecallObservation:
             if key in self.prefetched:
                 row["source_retrieval_id"] = self.prefetched[key]
             manifest["items"].append(row)
-        return bool(transient) and returned
+        message = self.replay.get("message", {})
+        delivered = bool(message.get("joined") and self.message_text and evidence == working_text)
+        if delivered:
+            message.update(returned=True, delivered_count=message["rendered_count"],
+                           delivery_hash=_hash(self.message_text))
+        return delivered or (bool(transient) and returned)
 
     def _search(self, manifest, response, public_hits, budget):
         manifest["budget_chars"] = budget
         manifest["truncated"] = response["truncated"]
         candidates = manifest["candidates"]
+        message = response.get("message_evidence") or {}
+        units = message.get("evidence") or []
         if not manifest["denied_count"]:
+            if units:
+                manifest["replay"]["message"] = dict(returned=True, delivered_count=len(units),
+                                                       delivery_hash=digest(message))
             manifest["replay"]["before_clip"] = [
                 [len(getattr(hit, field) or "") for field in ("abstract", "overview", "content_excerpt")]
                 for _, hit in public_hits
@@ -295,6 +313,7 @@ class RecallObservation:
             item = _item(hit, rank, body, [], kind)
             item["budget_chars"] = budget
             manifest["items"].append(item)
+        return bool(units)
 
     def _read(self, manifest, response, node, budget):
         manifest["replay"]["before_clip"] = [len(getattr(node, k) or "") for k in ("abstract", "overview", "content")]
@@ -328,14 +347,14 @@ class RecallObservation:
                 if not isinstance(value, str) or len(value) > 128 or value != value.strip() or "\x00" in value:
                     raise ValueError("Invalid task reference")
             self._candidates(manifest)
-            transient_returned = False
+            other_returned = False
             if self.channel == "compose":
-                transient_returned = self._compose(manifest, response, self.working_text, self.budget)
+                other_returned = self._compose(manifest, response, self.working_text, self.budget)
             elif self.channel == "mcp_search" and response is not None:
-                self._search(manifest, response, public_hits, budget)
+                other_returned = self._search(manifest, response, public_hits, budget)
             elif self.channel == "mcp_read" and response is not None:
                 self._read(manifest, response, node, budget)
-            manifest["empty"] = not (transient_returned or any(i["returned"] for i in manifest["items"]))
+            manifest["empty"] = not (other_returned or any(i["returned"] for i in manifest["items"]))
             if response is not None:
                 # A transport cannot confirm a response it cannot encode.
                 json.dumps(response, ensure_ascii=False, allow_nan=False).encode("utf-8")
