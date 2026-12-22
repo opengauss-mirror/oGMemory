@@ -22,7 +22,7 @@ from dataclasses import replace
 from threading import Event
 
 from core.errors import AccessDeniedError, EmbeddingError, NodeBrokenError, NodeNotFoundError
-from core.errors import RetrievalError
+from core.errors import RetrievalError, RetrievalSearchError
 from core.models import (
     LeafHit,
     RequestContext,
@@ -591,10 +591,9 @@ class RetrievalPipeline:
                     result = search_prepared(self.seed_retriever, prepared_filters, tq, ctx, mode=mode, **options)
                 else:
                     result = self.seed_retriever.search(tq, ctx, mode=mode, **options)
-            except RetrievalConfigError:
-                # Config errors must surface: degrading them to an empty
-                # seed would report a misconfigured deployment as "no
-                # memories".
+            except (RetrievalConfigError, RetrievalSearchError):
+                # Explicitly surfaced retrieval failures are distinct from
+                # a successful search with no matching memories.
                 raise
             except Exception as exc:
                 # Do not re-raise: during embedder/vector-index outages
