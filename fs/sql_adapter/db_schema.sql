@@ -1284,6 +1284,9 @@ CREATE TABLE IF NOT EXISTS feedback_log (
     PRIMARY KEY (account_id, seq)
 );
 CREATE INDEX IF NOT EXISTS idx_feedback_log ON feedback_log (account_id, scope_id, run_id, seq);
+CREATE INDEX IF NOT EXISTS idx_feedback_session ON feedback_log (account_id, owner_space, session_id, scope_id);
+CREATE INDEX IF NOT EXISTS idx_feedback_retrieval ON feedback_log (account_id, scope_id, (payload->>'retrieval_id'))
+    WHERE run_id='' AND kind='assessment';
 ALTER TABLE feedback_log ENABLE ROW LEVEL SECURITY;
 ALTER TABLE feedback_log FORCE ROW LEVEL SECURITY;
 DROP POLICY IF EXISTS tenant_isolation ON feedback_log;

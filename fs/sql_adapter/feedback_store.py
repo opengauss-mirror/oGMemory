@@ -1153,22 +1153,63 @@ class SQLFeedbackStore(PoolAdapterMixin):
             (account, scope, seq),
         )
 
+    def _unbound_records(self, cur, ctx, scope, session, source_hash):
+        # Empty run IDs do not form a task. Follow only delivery and revision edges.
+        args = (ctx.account_id, scope)
+        select = ("SELECT seq,kind,payload FROM feedback_log WHERE account_id=%s "
+                  "AND scope_id=%s AND run_id='' AND ")
+        if session is not None:
+            cur.execute(select + "owner_space=%s AND session_id=%s", (*args, ctx.user_space_name(), session))
+        else:
+            cur.execute(select + "seq IN (SELECT seq FROM feedback_dependencies "
+                        "WHERE account_id=%s AND ref_key=%s)", (*args, ctx.account_id, source_hash))
+        pending = list(cur.fetchall())
+        touched = {seq for seq, _, _ in pending}
+        records = {}
+        while pending:
+            seq, kind, payload = pending.pop()
+            if seq in records:
+                continue
+            row = decode_json_value(payload)
+            records[seq] = kind, row
+            if kind == "manifest":
+                rid = row["retrieval_id"]
+                key = "payload->>'retrieval_id'"
+                if self.sql_dialect.name == "mysql":
+                    key = "CAST(payload->>'$.retrieval_id' AS CHAR(191)) COLLATE utf8mb4_0900_bin"
+                    rid = rid[:191]
+                cur.execute(select + f"kind='assessment' AND {key}=%s", (*args, rid))
+            elif kind == "assessment":
+                if row["supersedes_id"]:
+                    cur.execute(select + "entry_key=%s", (*args, _entry_key(kind, row["supersedes_id"], "")))
+                    pending.extend(cur.fetchall())
+                cur.execute(select + "seq IN (SELECT seq FROM feedback_dependencies "
+                            "WHERE account_id=%s AND ref_key=%s)",
+                            (*args, ctx.account_id, _entry_key(kind, row["assessment_id"], "")))
+            else:
+                continue
+            pending.extend(cur.fetchall())
+        return dict(sorted(records.items())), touched
+
     def _redact_run(self, cur, ctx, scope, run, watermark, *, source_hash=None, session=None):
         """Erase only dependent chains. A shared registration or submission binds the run."""
         account = ctx.account_id
-        cur.execute(
-            "SELECT seq,session_id,kind,payload FROM feedback_log "
-            "WHERE account_id=%s AND scope_id=%s AND run_id=%s ORDER BY seq",
-            (account, scope, run),
-        )
-        records, touched = {}, set()
-        for seq, session_id, kind, payload in cur.fetchall():
-            row = decode_json_value(payload)
-            records[seq] = kind, row
-            if (session is not None and session_id == session) or (
-                source_hash and source_hash in _source_keys(row)
-            ):
-                touched.add(seq)
+        if not run:
+            records, touched = self._unbound_records(cur, ctx, scope, session, source_hash)
+        else:
+            cur.execute(
+                "SELECT seq,session_id,kind,payload FROM feedback_log "
+                "WHERE account_id=%s AND scope_id=%s AND run_id=%s ORDER BY seq",
+                (account, scope, run),
+            )
+            records, touched = {}, set()
+            for seq, session_id, kind, payload in cur.fetchall():
+                row = decode_json_value(payload)
+                records[seq] = kind, row
+                if (session is not None and session_id == session) or (
+                    source_hash and source_hash in _source_keys(row)
+                ):
+                    touched.add(seq)
 
         targets = _redaction_targets(records, touched, source_hash)
         if targets is None:

@@ -871,6 +871,10 @@ CREATE TABLE IF NOT EXISTS feedback_log (
     INDEX idx_feedback_log (account_id, scope_id, run_id, seq)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_bin;
 
+CREATE INDEX idx_feedback_session ON feedback_log (account_id, owner_space, session_id, scope_id);
+CREATE INDEX idx_feedback_retrieval ON feedback_log
+    (account_id, scope_id, (CAST(payload->>'$.retrieval_id' AS CHAR(191)) COLLATE utf8mb4_0900_bin));
+
 CREATE TABLE IF NOT EXISTS feedback_utility_history (
     account_id VARCHAR(128) NOT NULL,
     agent_id VARCHAR(128) NOT NULL,

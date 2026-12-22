@@ -1,6 +1,7 @@
 """Stable origins and outcomes shared by semantic graph retrieval and tracing."""
 from enum import StrEnum
 
+from core.errors import AccessDeniedError
 from core.uri_parser import strip_l2_suffix
 
 
@@ -24,7 +25,7 @@ def matches_context_type(block, context_type):
     return str(getattr(block, "context_type", "")).upper() == str(context_type).upper()
 
 
-def graph_snapshot_matches(block, metadata, ctx, read_node, *, recheck_target=False):
+def graph_snapshot_matches(block, metadata, ctx, read_node, *, recheck_target=False, diagnostics=None):
     """Recheck an edge/path snapshot before mixing its score with canonical text.
 
     Only native graph hits carry these bindings. Legacy third-party retrievers
@@ -52,7 +53,10 @@ def graph_snapshot_matches(block, metadata, ctx, read_node, *, recheck_target=Fa
                                                "superseded", "tombstoned", "expired"}
                     or not matches_context_type(current, context_type)):
                 return False
-    except Exception:
+    except Exception as exc:
+        if diagnostics is not None:
+            if isinstance(exc, (PermissionError, AccessDeniedError)):
+                diagnostics["access_denied"] = diagnostics.get("access_denied", 0) + 1
         return False
     return True
 

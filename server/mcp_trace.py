@@ -43,23 +43,25 @@ def validate_trace_messages(messages: Any) -> None:
                 raise ValueError(f"{path}.tool_calls entries must be objects with a function object")
 
 
-def _tool_event(source, name, call_id, content, *, paired=True):
-    failed = tool_failed(source)
+def _tool_event(source, name, call_id, content, *, observe, paired=True):
+    failed = tool_failed(source) if observe else source.get("is_error")
     kind = "tool_message"
     if paired:
         # Legacy skill pairing requires a completion event even for unlabelled results.
         kind = "tool_failure" if failed else "tool_success"
     event = {"event_type": kind, "tool_name": name, "tool_use_id": call_id,
              "tool_response" if paired else "content": content}
+    if not observe:
+        return event
     if failed is not None:
         event["is_error"] = failed
     if failed:
-        event["error_code"] = failure_code({"event_type": kind, "is_error": True,
-                                            "error_code": source.get("error_code")})
+        event["error_code"] = failure_code({**event, "error_code": source.get("error_code"),
+                                            "error": source.get("error")})
     return event
 
 
-def message_events(messages: list[dict[str, Any]]) -> list[dict]:
+def message_events(messages: list[dict[str, Any]], *, observe=False) -> list[dict]:
     """Convert ordered message blocks to canonical lifecycle events."""
     events, calls = [], {}
     for message in messages:
@@ -67,7 +69,7 @@ def message_events(messages: list[dict[str, Any]]) -> list[dict]:
         content = message.get("content", "")
         call_id = str(message.get("tool_call_id", ""))
         if role == "tool" and call_id and call_id in calls:
-            events.append(_tool_event(message, calls.pop(call_id), call_id, content))
+            events.append(_tool_event(message, calls.pop(call_id), call_id, content, observe=observe))
             continue
         blocks = content if isinstance(content, list) else [{"type": "text", "text": content}]
         texts, reasoning = [], []
@@ -85,7 +87,7 @@ def message_events(messages: list[dict[str, Any]]) -> list[dict]:
             elif role == "tool" and text:
                 call_id = str(message.get("tool_call_id", ""))
                 name = message.get("name") or calls.get(call_id, "unknown_tool")
-                events.append(_tool_event(message, name, call_id, text, paired=False))
+                events.append(_tool_event(message, name, call_id, text, observe=observe, paired=False))
             texts.clear()
             reasoning.clear()
 
@@ -107,7 +109,7 @@ def message_events(messages: list[dict[str, Any]]) -> list[dict]:
             elif kind == "tool_result":
                 flush_text()
                 call_id = str(block.get("tool_use_id", ""))
-                events.append(_tool_event(block, calls.get(call_id, "unknown_tool"), call_id, block.get("content", "")))
+                events.append(_tool_event(block, calls.get(call_id, "unknown_tool"), call_id, block.get("content", ""), observe=observe))
         flush_text()
         for call in (message.get("tool_calls") or []) if role == "assistant" else []:
             function = call.get("function", {})
@@ -133,7 +135,8 @@ def capture_write_trace(
         batch = hashlib.sha256(
             json.dumps([identity, messages], ensure_ascii=False, sort_keys=True).encode()
         ).hexdigest()
-        events = message_events(messages)
+        observe = getattr(getattr(service, "_cfg", None), "feedback_observation_enabled", False) is True
+        events = message_events(messages, observe=observe)
         assistant = ""
         for event in events:
             for field in ("prompt", "assistant_message", "reasoning", "tool_input", "tool_response", "content"):

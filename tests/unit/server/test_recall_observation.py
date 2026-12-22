@@ -148,6 +148,31 @@ def test_graph_supplement_has_returned_feedback_item(recall, error, fallback):
     assert items[-1]["returned"] and items[-1]["item_id"] == result["items"][-1]["item_id"]
 
 
+def test_graph_path_denial_is_anonymous(recall):
+    from retrieval.evidence_selector import hydrate_evidence
+    from server.recall_observation import RecallObservation
+
+    service, params, store, node, _ = recall
+    ctx = params["_ctx"]
+    obs = RecallObservation.start(service, ctx, "compose", "private", params)
+    entries = [dict(uri=node.uri, metadata={"graph_revision_bindings": {node.uri: 1, "bridge": 2}})]
+    read = Mock(side_effect=[RetrievedBlock(node.uri, abstract="hit", metadata={"version": 1}), PermissionError()])
+    obs.hydrated("ordinary", entries, *hydrate_evidence(entries, read, ctx, observe=True))
+    record = store.records[obs.save({})]
+    assert record["denied_count"] == 1 and not any(record[k] for k in ("replay", "query_hash", "candidates"))
+
+
+def test_code_only_delivery_matches_response(recall):
+    service, params, store, _, _ = recall
+    service._cfg.code_retrieval_enabled = True
+    item = dict(uri="ctx://ac/resources/code/file", category="code", content="code body", metadata={"version": 3})
+    service._get_code_retrieval_service = lambda: Mock(search=Mock(return_value=([item], {})))
+    result = service.compose(dict(params, code_memory_only=True))
+    row, = store.records[result["retrieval_id"]]["items"]
+    assert result["retrievedEvidence"].endswith(item["content"]) and row["content_generation"] == "3"
+    assert result["items"][0]["item_id"] == row["item_id"] and row["ranges"] == [[0, 9]]
+
+
 def test_injection_failure_discards_all_mapped_items(recall, monkeypatch):
     service, params, store, _, _ = recall
     buffer = service.get_session_manager().get_topic_buffer("session")
@@ -305,7 +330,7 @@ def test_compose_partial_passages_and_unknown_generation_never_learn(recall):
     result = service.compose({**params, "tokenBudget": 55300})
     item, = store.records[result["retrieval_id"]]["items"]
     assert item["render_type"] == "passages" and item["exposure"] == "partial"
-    assert item["ranges"] and store.event is None
+    assert item["ranges"] == [[0, item["body_chars"]]] and store.event is None
     node.metadata.pop("created_at")
     result = service.compose(params)
     item, = store.records[result["retrieval_id"]]["items"]

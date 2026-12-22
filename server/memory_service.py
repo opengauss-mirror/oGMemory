@@ -5421,6 +5421,7 @@ class MemoryService:
     def _format_code_memory_only_evidence(
         code_items: list[dict[str, Any]],
         budget: Mapping[str, int],
+        rendered_bodies=None,
     ) -> str:
         """Render canonical code entries without the generic memory formatter."""
 
@@ -5444,6 +5445,7 @@ class MemoryService:
             format_code_evidence_entries(
                 code_items,
                 body_budget_chars=body_budget_chars,
+                rendered_bodies=rendered_bodies,
             )
         )
         return "\n".join(lines)
@@ -5455,6 +5457,7 @@ class MemoryService:
         query: str,
         ctx: RequestContext | None,
         budget: Mapping[str, int],
+        observation=None,
     ) -> dict:
         """Compose only canonical code evidence, never the generic memory path."""
 
@@ -5488,19 +5491,27 @@ class MemoryService:
                     if isinstance(item, Mapping) and item.get("category") == "code"
                 ]
                 code_stats = dict(raw_stats)
-            except Exception:
+            except Exception as exc:
+                if observation:
+                    observation.failure(exc)
                 logger.warning("code-only compose retrieval unavailable")
                 code_stats = self._code_memory_only_fallback_stats(
                     status="error",
                     reason="service_unavailable",
                 )
 
+        bodies = []
         try:
             retrieved_evidence = self._format_code_memory_only_evidence(
-                code_items,
-                budget,
+                code_items, budget, **({"rendered_bodies": bodies} if observation else {})
             )
-        except Exception:
+            if observation:
+                observation.working_text = retrieved_evidence
+                observation.budget = max(0, budget.get("working_set", 0) * 4)
+                observation.code_entries = list(zip(code_items, bodies))
+        except Exception as exc:
+            if observation:
+                observation.failure(exc)
             logger.warning("code-only compose evidence formatting unavailable")
             retrieved_evidence = ""
             code_stats = self._code_memory_only_fallback_stats(
@@ -5875,9 +5886,14 @@ class MemoryService:
             if ctx is None:
                 return compose_code()
             _service_billing_check_quota(self, ctx, MeterKey.OP_MEMORY_SEARCH)
+            observation = RecallObservation.start(self, ctx, "compose", query, params)
+            if observation:
+                compose_code = partial(compose_code, observation=observation)
             result = _run_with_usage_scope(ctx, compose_code, stage="compose")
             if result.get("ok") is not False:
                 _service_billing_record(self, meter_key=MeterKey.OP_MEMORY_SEARCH, stage="compose", ctx=ctx, input_units=1)
+                if observation:
+                    observation.save(result)
             return result
 
         messages = (
@@ -6142,6 +6158,9 @@ class MemoryService:
                 working_set,query,search_stats,ctx,budget_allocation,
                 lambda items, allocation: self._format_working_set(items, allocation, query=query),
                 **({"observe": True} if observation else {}))
+        if observation:
+            expansion = search_stats.get("graph_expansion") or {}
+            observation.failures.extend(["access_denied"] * expansion.get("access_denied", 0))
         if observation and "graph_supplement_delivery" in search_stats:
             graph = search_stats["graph_supplement_delivery"]
             selection = (search_stats.get("graph_expansion") or {}).get("two_hop_supplement") or {}
@@ -6160,12 +6179,14 @@ class MemoryService:
         if observation:
             diagnostics = observation.replay["message"] = dict(
                 budget=budget_allocation.get("working_set"), has_working_set=bool(working_set),
-                retrieval="skipped", render="skipped", used_tokens=0, joined=False)
+                retrieval="skipped", render="skipped", used_tokens=0, joined=False,
+                renderer="message-context-v1", recomputable=False, missing_reason="no_message_snapshot")
         if available_tokens > 0:
             try:
                 message_evidence = self._retrieve_message_evidence(
                     query, ctx, **({"diagnostics": diagnostics} if observation else {}))
                 if observation and message_evidence is not None:
+                    observation.message_input = message_evidence
                     diagnostics["retrieval"] = "found" if message_evidence.evidence else "empty"
                 if message_evidence is not None and message_evidence.evidence:
                     from retrieval.evidence.context import render_evidence_context
@@ -6174,11 +6195,12 @@ class MemoryService:
                     tokens = max(1, available_tokens // 4) if working_set else available_tokens
                     max_chars = min(30000, tokens * 4) - len(heading) - 2
                     if observation:
-                        diagnostics["max_chars"] = max_chars
+                        diagnostics.update(max_chars=max_chars, heading=heading)
                     if max_chars > 0:
                         context = render_evidence_context(message_evidence, max_chars=max_chars)
                         if observation:
                             diagnostics["render"] = "rendered" if context.text else "empty"
+                            observation.message_text = context.text
                         if context.text:
                             message_context = heading + context.text
                             used_tokens = (len(message_context) + 5) // 4

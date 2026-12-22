@@ -288,37 +288,54 @@ class GraphSupplement:
             return items
         delivered, seen = list(items), {strip_l2_suffix(i["uri"]) for i in items}
 
+        outcomes = []
+        if observe:
+            marker["candidate_outcomes"] = outcomes
+
+        def reject(reason):
+            outcome["status"] = reason
+            marker["rejected_additions"].append(reason)
+
         def checked_read(uri, ctx):
             try:
                 return self.read(uri, ctx)
             except EXPECTED_REJECTIONS as exc:
-                _record_read_failure(marker, exc)
+                reason = _record_read_failure(marker, exc)
+                if observe:
+                    if reason == "access_denied":
+                        marker.pop("candidate_outcomes", None)
+                    else:
+                        outcome["read_failure"] = reason
                 raise
 
         for selected in audit["selected"]:
             uri = selected["uri"]
+            outcome = {}
+            if observe:
+                outcomes.append(outcome)
             if uri in seen or graph_count + len(marker["added_uris"]) >= MAX_GRAPH_NODES:
+                outcome["status"] = "duplicate" if uri in seen else "quota"
                 continue
             try:
                 block = checked_read(uri, ctx)  # Re-authorize at the final injection boundary.
             except EXPECTED_REJECTIONS:
-                marker["rejected_additions"].append("unavailable_or_unauthorized")
+                reject("unavailable_or_unauthorized")
                 continue
             receipt = dict(graph_revision_bindings=selected["graph_revision_bindings"],
                            graph_context_type=audit.get("context_type"))
             if not graph_snapshot_matches(block, receipt, ctx, checked_read):
-                marker["rejected_additions"].append("path_changed_during_request")
+                reject("path_changed_during_request")
                 continue
             if audit.get("categories") is not None and block.category not in audit["categories"]:
-                marker["rejected_additions"].append("category_outside_request")
+                reject("category_outside_request")
                 continue
             from core.memory_names import memory_directory
             if (audit.get("memory_directories") is not None
                     and memory_directory(uri) not in audit["memory_directories"]):
-                marker["rejected_additions"].append("directory_outside_request")
+                reject("directory_outside_request")
                 continue
             if revision(block) != selected["revision"] or digest(body(block)) != selected["body_sha256"]:
-                marker["rejected_additions"].append("node_changed_during_request")
+                reject("node_changed_during_request")
                 continue
             item = dict(uri=uri, **body(block), category=block.category, score=selected["score"],
                 when=block.metadata.get("when"), who=block.metadata.get("who"), where=block.metadata.get("where"),
@@ -326,7 +343,7 @@ class GraphSupplement:
                           "graph_hop_distance": selected["hop"], "graph_path": selected["path"]})
             text = formatter(delivered+[item], full_budget(delivered+[item]))
             if len(text) > limit*4:
-                marker["rejected_additions"].append("whole_node_exceeds_unused_budget")
+                reject("whole_node_exceeds_unused_budget")
                 continue
             if baseline and not text.startswith(baseline):
                 raise AssertionError("Graph supplement changed the native evidence prefix")
@@ -335,6 +352,7 @@ class GraphSupplement:
             delivered.append(item)
             seen.add(uri)
             marker["added_uris"].append(uri)
+            outcome.update(status="added", order=len(marker["added_uris"]))
         final = formatter(delivered, budget)
         if baseline and not final.startswith(baseline):
             raise AssertionError("Graph supplement changed the delivered evidence prefix")

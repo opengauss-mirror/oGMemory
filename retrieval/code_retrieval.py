@@ -986,6 +986,7 @@ def format_code_evidence_entries(
     items: list[dict[str, Any]],
     *,
     body_budget_chars: int,
+    rendered_bodies: list[str] | None = None,
 ) -> list[str]:
     """Format code evidence while preserving every complete locator."""
 
@@ -1017,6 +1018,8 @@ def format_code_evidence_entries(
                 body = body[: per_item_body - len(marker)].rstrip() + marker
         elif per_item_body == 0:
             body = ""
+        if rendered_bodies is not None:
+            rendered_bodies.append(body)
         entries.append(f"- [code] {header}" + (f"\n{body}" if body else ""))
     return entries
 

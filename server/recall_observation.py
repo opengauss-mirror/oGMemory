@@ -114,6 +114,8 @@ class RecallObservation:
         self.failures = []
         self.sources = []
         self.score_gap = set()
+        self.code_entries = []
+        self.message_input = self.message_text = None
         self.working_text = ""
         self.budget = 0
         self.replay = {"snapshot_available": False, "missing_reason": "no_retained_snapshot"}
@@ -189,7 +191,7 @@ class RecallObservation:
 
     def _candidates(self, manifest):
         diagnostics = {memory_identity(row["uri"], row): row for row in self.sources}
-        denied = {key for key, row in diagnostics.items()
+        denied = {memory_identity(row["uri"], row) for row in self.sources
                   if row.get("error_kind") in ("AccessDeniedError", "PermissionError")}
         manifest["denied_count"] = len(denied) + self.failures.count("access_denied")
         if manifest["denied_count"]:
@@ -220,6 +222,19 @@ class RecallObservation:
     def _compose(self, manifest, response, working_text, budget):
         manifest["budget_chars"] = budget
         evidence = response.get("retrievedEvidence", "")
+        for rank, (entry, body) in enumerate(self.code_entries, 1):
+            if not entry.get("persisted", True):
+                manifest["partial"] = True
+                continue
+            meta = entry.get("metadata") or {}
+            original = str(entry.get("content") or entry.get("overview") or entry.get("abstract") or "")
+            manifest["items"].append(dict(
+                item_id=uuid4().hex, uri=entry["uri"], category="code", unit_key="", rank=rank,
+                selected=True, rendered=True, returned=bool(working_text) and evidence == working_text,
+                content_generation=str(meta.get("resource_version") or meta.get("version") or ""),
+                content_hash=_hash(original), fragment_hash=_hash(body), body_chars=len(body),
+                ranges=[[0, len(body)]] if body else [], budget_chars=budget, exposure="unknown",
+                render_type="title" if not body else "full_content" if body == original else "passages"))
         cursor = 0
         for fragment in self.fragments:
             source, body, ranges = fragment.source, fragment.body, fragment.ranges
@@ -230,7 +245,8 @@ class RecallObservation:
             included = offset >= 0
             if included:
                 cursor = offset + len(fragment.rendered)
-            row = _delivery(source, self.ctx, len(manifest["items"]) + 1, body, ranges, kind,
+            row = _delivery(source, self.ctx, len(manifest["items"]) + 1, body,
+                            [[0, len(body)]] if body else [], kind,
                             rendered=included, returned=included and evidence == working_text)
             row["budget_chars"] = fragment.budget_chars
             key = memory_identity(source.uri, source.metadata)
@@ -310,6 +326,21 @@ class RecallObservation:
                 if snapshot.get("snapshot_ref"):
                     self.replay.update(snapshot_available=True, snapshot_ref=snapshot["snapshot_ref"])
                     self.replay.pop("missing_reason")
+                    message = self.replay.get("message")
+                    if message and self.message_input is not None:
+                        # Bind ordered offsets to the retained input, never copy message text.
+                        message.update(snapshot_ref=snapshot["snapshot_ref"],
+                                       input_hash=digest(self.message_input.to_dict()),
+                                       result_order=[digest(u) for u in self.message_input.evidence])
+                        if self.message_text is not None:
+                            message["output_hash"] = _hash(self.message_text)
+                        for stage in ("input", "output"):
+                            ref = snapshot.get(f"message_{stage}_ref")
+                            if ref and stage + "_hash" in message:
+                                message[stage + "_ref"] = ref
+                        if "input_ref" in message and "output_ref" in message:
+                            message.update(recomputable=True)
+                            message.pop("missing_reason")
                 manifest.update({k: run[k] for k in ("client_id", "task_signature", "signature_method",
                                                      "signature_version", "signature_input_ref")})
                 if response is not None and self.channel != "prefetch":

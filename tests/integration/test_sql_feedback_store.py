@@ -1035,6 +1035,10 @@ def test_sql_unbound_recall_is_not_one_shared_run(db, operation):
     second = manifest(other, run_id="", retrieval_id="r2", delivery_ref="source-b")
     store.save_manifest(ctx, first)
     store.save_manifest(other, second)
+    item = dict(ASSESSMENT, subject_type="item", subject_id="i1", run_id="", retrieval_id="r1",
+                item_id="i1", source_ref="", phase="")
+    store.save_assessment(other, item)
+    store.save_assessment(other, dict(item, assessment_id="a2", event_id="e2", supersedes_id="a1"))
     if operation == "session":
         store.delete_session(ctx, ctx.session_id)
     else:
@@ -1042,6 +1046,8 @@ def test_sql_unbound_recall_is_not_one_shared_run(db, operation):
     with pytest.raises(AccessDeniedError):
         store.get_manifest(ctx, "r1")
     assert store.get_manifest(other, "r2")["delivery_ref"] == "source-b"
+    with store._cursor(other, write=False) as cur:
+        assert [kind for kind, _ in store._records(cur, other, "")] == ["manifest"]
 
 
 def test_sql_nested_replay_cannot_name_an_invisible_owner(db):

@@ -101,15 +101,18 @@ def test_tool_status_consistent_across_trace_inputs(status, failed):
     from server.mcp_trace import message_events
 
     call = {"id": "c", "function": {"name": "read"}}
-    content = {"success": False, "error_code": "DATA"}
-    paired = message_events([dict(role="assistant", tool_calls=[call]),
-                             dict(role="tool", tool_call_id="c", content=content, **status)])[-1]
-    block = message_events([dict(role="user", content=[dict(type="tool_result", content="log", **status)])])[0]
+    content = {"success": False, "error_code": "DATA"} if not failed else "log"
+    messages = [dict(role="assistant", tool_calls=[call]), dict(role="tool", tool_call_id="c", content=content, **status)]
+    assert message_events(messages, observe=False)[-1]["event_type"] == "tool_success"
+    paired = message_events(messages, observe=True)[-1]
+    block = message_events([dict(role="user", content=[dict(type="tool_result", content="log", **status)])], observe=True)[0]
     assert paired["event_type"] == block["event_type"] == ("tool_failure" if failed else "tool_success")
     assert paired.get("is_error") is block.get("is_error") is failed
     if status.get("error_code", "").startswith("sk-"):
         assert paired["error_code"] == block["error_code"] == failure_code(paired) == "tool_failure"
     assert failure_code(paired) == failure_code(block) == failure_code(dict(event_type="tool_result", **status))
+    messages[-1] = dict(role="tool", tool_call_id="c", is_error=True, content={"error": {"code": "INVALID_FORMAT"}})
+    assert failure_code(message_events(messages, observe=True)[-1]) == "INVALID_FORMAT"
 
 
 @pytest.mark.parametrize("status, verdict, expected", [
@@ -119,11 +122,16 @@ def test_tool_status_consistent_across_trace_inputs(status, failed):
 def test_outcome_context_is_not_citable_and_preserves_old_source_hash(status, verdict, expected):
     events = [{"ordinal": 1, "event": {"event_type": "turn_end", "status": status,
                                         "assistant_message": "attempted export"}}]
+    from commit.dreaming_agent_evidence import _proofs
+    from extraction.agent_memory import AgentMemoryPartialError
+
     source = project_trace(events)["experience"][0]
     assert "status" not in source
     assert agent_source_body(source) == '{"assistant_message": "attempted export"}'
     llm = MagicMock()
-    llm.complete_with_tools.return_value = [{"tool": "maintain_agent_memory", "input": {"changes": []}}]
+    change = dict(routing_key="export", key="export", title="Export", content="Use the verified export.",
+                  grounding=[{"source_id": "first_attempt_outcome"}], corrections=[], removals=[])
+    llm.complete_with_tools.return_value = [{"tool": "maintain_agent_memory", "input": {"changes": [change]}}]
     proof = dict(run_id="run", attempt_id="a", model_call_id="call", submission_ref="request",
                  tool_call_id="tool", dispatch_id="d", target_receipt_id="target", business_attempt=1,
                  assessment_id="valid", source_ref=TRACE, source_tier="verifier", verifier_version="v1", verdict=verdict)
@@ -134,7 +142,13 @@ def test_outcome_context_is_not_citable_and_preserves_old_source_hash(status, ve
         proof.update(source_tier="tool", rule_version="target_rejected-v1")
     outcomes = {"first": proof, "final": final if expected != "unknown" else "success"}
     extractor = AgentMemoryExtractor(MagicMock(), llm, outcomes=outcomes)
-    extractor.extract_candidates(TRACE, events, CTX)
+    old = "f6dca50067b3703c1b279a50246f2a48f3d1c4404d266b6619a6787a6095b44b"
+    ref, = extractor._evidence(TRACE, events)[3]
+    node = MagicMock(uri="ctx://acct/agents/agent", category="experience", metadata={"provenance_ids": [TRACE]})
+    unit = {"grounding": [dict(ref, content_hash=old, resource_version=old, quote="attempted export")]}
+    assert list(_proofs(node, unit, lambda uri: events, {}))
+    with pytest.raises(AgentMemoryPartialError, match="first_attempt_outcome"):
+        extractor.extract_candidates(TRACE, events, CTX)
     prompt = llm.complete_with_tools.call_args.args[0]
     assert f'"first_attempt_outcome": "{verdict}"' in prompt and f'"final_outcome": "{expected}"' in prompt
     assert '"assessment_id": "valid"' in prompt and '"submission_ref": "request"' in prompt

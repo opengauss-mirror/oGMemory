@@ -110,7 +110,10 @@ def hydrate_evidence(items, read_memory, ctx, limits=LIMITS, *, read_many=None, 
         # compose performs another canonical read after search. A graph score
         # must never be attached to new content or a changed source/path here.
         from retrieval.edge_retrieval_contract import graph_snapshot_matches
-        if not graph_snapshot_matches(block, item.get("metadata") or {}, ctx, read_memory):
+        if not graph_snapshot_matches(block, item.get("metadata") or {}, ctx, read_memory,
+                                      diagnostics=entry if observe else None):
+            if entry.pop("access_denied", 0):
+                entry["error_kind"] = "AccessDeniedError"
             entry["reason"] = "graph_snapshot_changed"
             continue
         hydrated_item = {**item, "uri": uri}

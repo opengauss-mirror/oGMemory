@@ -247,7 +247,7 @@ class RetrievalPipeline:
                     if key in {"retrieval_origin", "scene_expanded"} or key.startswith("graph_")
                 }
                 if not graph_snapshot_matches(
-                    current, retrieval_metadata, ctx, self._context_reader.read_authorized
+                    current, retrieval_metadata, ctx, self._context_reader.read_authorized, diagnostics=trace.graph_expansion
                 ):
                     continue
                 block.abstract, block.overview = current.abstract, current.overview
@@ -382,6 +382,7 @@ class RetrievalPipeline:
             # Normalise URIs before dedup: vector hits carry /content.md,
             # graph neighbour URIs do not — without stripping, a node that
             # is both a seed and a neighbour would appear twice.
+            read_stats = {}
             candidate_uris = {strip_l2_suffix(c.uri) for c in candidates}
             expanded_hits: list[LeafHit] = []
             for hit in graph_hits:
@@ -399,6 +400,8 @@ class RetrievalPipeline:
                 try:
                     hydrated = self._context_reader.read_authorized(hit.uri, ctx)
                 except Exception as exc:
+                    if isinstance(exc, (AccessDeniedError, PermissionError)):
+                        read_stats["access_denied"] = read_stats.get("access_denied", 0) + 1
                     logger.debug("[graph_expansion] hydration rejected %s: %s", hit.uri, exc)
                     report.hydration_rejection_count += 1
                     continue
@@ -413,7 +416,8 @@ class RetrievalPipeline:
                         strip_l2_suffix(hit.anchor_uri): hit.source_revision,
                         norm: hit.target_revision,
                     }, graph_context_type=context_type)
-                    if not graph_snapshot_matches(hydrated, receipt, ctx, self._context_reader.read_authorized):
+                    if not graph_snapshot_matches(hydrated, receipt, ctx, self._context_reader.read_authorized,
+                                                  diagnostics=read_stats):
                         report.hydration_rejection_count += 1
                         continue
                 if categories is not None and hydrated.category not in categories:
@@ -460,7 +464,7 @@ class RetrievalPipeline:
             if report.hydration_rejection_count and not expanded_hits:
                 report.outcome = GraphExpansionOutcome.HYDRATION_REJECTION
             st.metrics = report.to_dict()
-            trace.graph_expansion = dict(st.metrics)
+            trace.graph_expansion = dict(st.metrics, **read_stats)
         trace.add_stage(st)
 
         return candidates + expanded_hits
@@ -829,7 +833,8 @@ class RetrievalPipeline:
                 receipt = graph_receipts.get(strip_l2_suffix(block.uri))
                 if receipt is not None:
                     reader = getattr(self._context_reader, "read_authorized", None)
-                    if not graph_snapshot_matches(block, receipt, ctx, reader, recheck_target=True):
+                    if not graph_snapshot_matches(block, receipt, ctx, reader, recheck_target=True,
+                                                  diagnostics=trace.graph_expansion):
                         trace.graph_expansion["final_snapshot_rejections"] = (
                             trace.graph_expansion.get("final_snapshot_rejections", 0) + 1)
                         continue
