@@ -208,6 +208,16 @@ def session_agfs():
                     process.wait()
 
 
+def test_extract_content_text_variants():
+    """extract_content_text handles various content formats."""
+    assert extract_content_text("plain text") == "plain text"
+    assert extract_content_text([{"text": "hello"}]) == "hello"
+    assert extract_content_text([{"text": "a"}, {"text": "b"}]) == "a b"
+    assert extract_content_text(["a", "b"]) == "a b"
+    assert extract_content_text(123) == "123"
+
+
+@pytest.mark.integration
 class TestMemoryServiceSessionIntegration:
     @pytest.fixture
     def service(self, session_agfs):
@@ -315,14 +325,6 @@ class TestMemoryServiceSessionIntegration:
         })
         assert result["ok"] is True
         assert result["compacted"] is False
-
-    def test_extract_content_text_variants(self):
-        """extract_content_text handles various content formats."""
-        assert extract_content_text("plain text") == "plain text"
-        assert extract_content_text([{"text": "hello"}]) == "hello"
-        assert extract_content_text([{"text": "a"}, {"text": "b"}]) == "a b"
-        assert extract_content_text(["a", "b"]) == "a b"
-        assert extract_content_text(123) == "123"
 
     def test_after_turn_skips_pre_prompt(self, service):
         """after_turn skips messages before prePromptMessageCount."""
