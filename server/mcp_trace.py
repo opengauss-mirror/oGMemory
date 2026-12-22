@@ -120,6 +120,21 @@ def message_events(messages: list[dict[str, Any]], *, observe=False) -> list[dic
     return events
 
 
+def trace_capture_fields(captured: bool) -> dict[str, Any]:
+    """Build consistent trace capture status fields without altering write receipts."""
+    fields: dict[str, Any] = {
+        "trace_captured": captured,
+        "trace_status": "CAPTURED" if captured else "PENDING",
+    }
+    if not captured:
+        fields["trace_error"] = {
+            "code": "TRACE_CAPTURE_PENDING",
+            "retry_action": "retry_trace",
+            "retryable": True,
+        }
+    return fields
+
+
 def capture_write_trace(
     service: Any,
     ctx: RequestContext,
@@ -130,7 +145,7 @@ def capture_write_trace(
 ) -> bool:
     """Persist an ordered, bounded write batch and finalize its turn."""
     try:
-        request_id = client_request_id or uuid4().hex
+        request_id = (client_request_id or "").strip() or uuid4().hex
         identity = [ctx.account_id, ctx.user_id, ctx.agent_id, session_id, request_id]
         batch = hashlib.sha256(
             json.dumps([identity, messages], ensure_ascii=False, sort_keys=True).encode()

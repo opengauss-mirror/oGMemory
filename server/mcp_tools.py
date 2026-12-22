@@ -45,7 +45,7 @@ from server.mcp_security import (
     raise_not_found_or_not_visible,
     with_untrusted_data_notice,
 )
-from server.mcp_trace import capture_write_trace
+from server.mcp_trace import capture_write_trace, trace_capture_fields
 from server.recall_observation import RecallObservation
 from service.evidence_lifecycle import ensure_sources_active
 from skills.artifact import canonical_skill_uri
@@ -2504,11 +2504,13 @@ def write_memory(
     )
 
     accepted_messages = len(normalized_messages) if accepted else 0
+    trace_fields: dict[str, Any] = {}
     if accepted:
-        capture_write_trace(
+        captured = capture_write_trace(
             service, ctx, messages or normalized_messages,
             session_id=session_id, client_request_id=client_request_id,
         )
+        trace_fields = trace_capture_fields(captured)
     result = public_write_result(result)
     return {
         "ok": result.get("ok", accepted),
@@ -2521,6 +2523,7 @@ def write_memory(
         "accepted_messages": accepted_messages,
         "stats": _public_write_stats(result),
         **{key: result[key] for key in PUBLIC_FIELDS if key in result},
+        **trace_fields,
     }
 
 

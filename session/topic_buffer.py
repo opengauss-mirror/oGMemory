@@ -191,7 +191,6 @@ class SessionTopicBuffer:
         """Clear injected URI tracking (e.g., for new session)."""
         with self._injection_lock:
             self._injected_uris.clear()
-            self._staged_injection = None
             self._injection_epoch += 1
 
     # ---------------------------------------------------------------------

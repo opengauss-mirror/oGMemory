@@ -22,6 +22,7 @@ class RenderedFragment:
     ranges: list[list[int]]
     budget_chars: int
     overview: bool
+    truncated: bool = False
 
 
 @dataclass(frozen=True)
@@ -386,7 +387,10 @@ def select_evidence(items, query, max_chars, *, embedder_factory=None, limits=LI
                     body_budget -= cost
             body = EVIDENCE_BREAK.join(text for _, text in sorted(selected))
         else:
-            body = (item.get("overview") or "")[:body_budget]
+            overview = item.get("overview") or ""
+            body = overview[:body_budget]
+            if len(body) < len(overview):
+                entry["reason"] = "output_budget"
         rendered = header + (HEADER_BREAK + body if body else "")
         remaining -= len(rendered) + separator_chars
         entry.update(selected_ranges=sorted(ranges), delivered_bytes=_size(body),
@@ -398,6 +402,8 @@ def select_evidence(items, query, max_chars, *, embedder_factory=None, limits=LI
                 source=item["_feedback_source"], body=body, rendered=rendered,
                 ranges=entry["selected_ranges"], budget_chars=allowance,
                 overview=entry.get("source_field") == "overview",
+                truncated=entry.get("reason") in ("selected_passages", "output_budget",
+                                                  "node_byte_limit", "total_byte_limit"),
             ))
         entries.append(rendered)
         if body or not (content or item.get("overview")):

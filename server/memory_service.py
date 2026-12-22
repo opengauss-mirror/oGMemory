@@ -3486,6 +3486,8 @@ class MemoryService:
                     fragments.extend(additions)
                 if delivery_stats is not None:
                     delivery_stats.setdefault("delivered_uris", []).extend(graph_stats["delivered_uris"])
+            elif addition and observation:
+                observation.budget_dropped = True
         return ws_text
 
     def _get_session_state(
@@ -6235,6 +6237,8 @@ class MemoryService:
                             working_budget = {**budget_allocation, "working_set": available_tokens - used_tokens}
                             if observation:
                                 diagnostics["used_tokens"] = used_tokens
+                    elif observation:
+                        observation.budget_dropped = True
             except (AccessDeniedError, PermissionError) as exc:
                 if observation:
                     observation.failure(exc)
@@ -6263,6 +6267,8 @@ class MemoryService:
             working_set_msg = "\n\n".join(filter(None, (working_set_msg, message_context)))
             if observation:
                 diagnostics["joined"] = True
+        elif message_context and observation:
+            observation.budget_dropped = True
 
         if observation:
             observation.working_text = working_set_msg

@@ -81,10 +81,12 @@ def test_prefetch_links_original_search_even_when_live_search_deduplicates(recal
 
     def before_save(*args, **kwargs):
         pending.append(buffer.injection_snapshot()[0])
+        buffer.clear_injected_tracking()
         save(*args, **kwargs)
 
     store.save_manifest = before_save
     del hits[2:]
+    buffer.mark_injected([hits[0].uri])
     assert service.prefetch(params)["prefetched"] == 2
     prefetch, = store.records.values()
     assert pending == [None]
@@ -264,6 +266,14 @@ def test_code_delivery_matches_response(recall, only, field, kind, tmp_path):
             assert not result["items"] and not manifest["items"] and manifest["truncated"]
         else:
             assert manifest["items"][0]["rank"] == 2 and not manifest["replay"]["decision"]["recomputable"]
+            for decision_stats, skipped in (
+                ({"candidate_count": 2, "request_count": 0, "fallback": True, "error_type": "CapacityExceededError"}, False),
+                ({"candidate_count": 1, "request_count": 0, "fallback": False}, True),
+            ):
+                service._rerank_decision_evidence = lambda q, items, stats=decision_stats, **kw: (items, stats)
+                decision = store.records[service.compose(dict(params, query="show code in src/main.py"))["retrieval_id"]]["replay"]["decision"]
+                assert bool(decision.get("skipped")) is skipped
+                assert (decision.get("recomputable") is False and decision.get("missing_reason") == "transient_code") is (not skipped)
         return
     row, = manifest["items"]
     assert row["render_type"] == kind and row["content_generation"] == node.metadata["chunk_key"]
@@ -447,14 +457,18 @@ def test_compose_partial_passages_and_unknown_generation_never_learn(recall):
     node.metadata["structured_fields"]["units"][0]["content"] = "export text " * 2000
     service._get_shared_embedder = lambda: None
     result = service.compose({**params, "tokenBudget": 55300})
-    item, = store.records[result["retrieval_id"]]["items"]
-    assert item["render_type"] == "passages" and item["exposure"] == "partial"
+    manifest = store.records[result["retrieval_id"]]
+    item, = manifest["items"]
+    assert manifest["truncated"] and item["render_type"] == "passages" and item["exposure"] == "partial"
     assert item["ranges"] == [[0, item["body_chars"]]] and store.event is None
     node.metadata.pop("created_at")
     result = service.compose(params)
-    item, = store.records[result["retrieval_id"]]["items"]
-    assert item["render_type"] == "full_content" and item["exposure"] == "unknown"
+    manifest = store.records[result["retrieval_id"]]
+    item, = manifest["items"]
+    assert not manifest["truncated"] and item["render_type"] == "full_content" and item["exposure"] == "unknown"
     assert store.event is None
+    dropped = service.compose({**params, "tokenBudget": 55001})
+    assert store.records[dropped["retrieval_id"]]["truncated"] and not store.records[dropped["retrieval_id"]]["items"]
 
 
 def test_latency_report_uses_paired_deltas_and_checks_each_manifest():

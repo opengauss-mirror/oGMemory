@@ -164,3 +164,25 @@ def test_feedback_may_only_reference_a_returned_item():
         service.submit_feedback({"_ctx": CTX, "assessment": TASK | dict(
             subject_type="item", subject_id="a", item_id="a", phase="", verdict="useful")})
     store.save_assessment.assert_not_called()
+
+
+def test_mcp_write_exposes_retryable_trace_status_when_feedback_enqueue_fails():
+    from server.mcp_tools import write_memory
+
+    service, _ = service_with_store()
+    outbox = MagicMock()
+    outbox.register_once.side_effect = [OSError("queue down"), None]
+    service._get_context_fs = MagicMock()
+    service._get_outbox_store = lambda fs: outbox
+    service.after_turn = MagicMock(return_value={"ok": True, "status": "accumulating"})
+    service.add_session_trace = MagicMock(return_value={"ok": True, "event_index": 2})
+    service._get_trace_event_store().finalize_session.return_value = {"ok": True, "uri": TRACE}
+
+    first = write_memory(service, text="Remember this.", session_id="sess", client_request_id="req-1", request_context=CTX)
+    assert first["ok"] is True and first["status"] == "accumulating" and first["retryable"] is False
+    assert first["trace_captured"] is False and first["trace_status"] == "PENDING"
+    assert first["trace_error"]["retry_action"] == "retry_trace" and first["trace_error"]["retryable"] is True
+
+    retried = write_memory(service, text="Remember this.", session_id="sess", client_request_id="req-1", request_context=CTX)
+    assert retried["ok"] is True and retried["trace_captured"] is True and retried["trace_status"] == "CAPTURED"
+    assert "trace_error" not in retried and outbox.register_once.call_args.args[0].event_type == "ASSESS_TRACE"

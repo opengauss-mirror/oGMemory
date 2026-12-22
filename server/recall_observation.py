@@ -118,6 +118,7 @@ class RecallObservation:
         self.message_input = self.message_text = None
         self.working_text = ""
         self.budget = 0
+        self.budget_dropped = False
         self.replay = {"snapshot_available": False, "missing_reason": "no_retained_snapshot"}
         self.reads = []
         self.decision_input = []
@@ -189,7 +190,7 @@ class RecallObservation:
                     attempt_id=params.get("attempt_id") or params.get("attemptId") or "",
                     task_signature="", replay=self.replay,
                     query_hash="" if "access_denied" in self.failures else _hash(self.query),
-                    request_ids=[], candidates=[], items=[],
+                    request_ids=[], candidates=[], items=[], truncated=False,
                     partial=bool(self.failures), failures=self.failures, denied_count=0)
 
     def _candidates(self, manifest):
@@ -225,8 +226,9 @@ class RecallObservation:
     def _compose(self, manifest, response, working_text, budget):
         manifest["budget_chars"] = budget
         evidence = response.get("retrievedEvidence", "")
+        response_matches = self.replay.get("working_set") != "failed" and evidence == working_text
         rendered = bool(working_text) and self.replay.get("working_set") != "failed"
-        returned = rendered and evidence == working_text
+        returned = rendered and response_matches
         transient = 0
         for rank, (entry, original, body, kind) in enumerate(self.code_entries, 1):
             if returned and body != original:
@@ -255,8 +257,10 @@ class RecallObservation:
             replay.pop("decision_output", None)
             if "decision" in replay:
                 stats = replay["decision"]
-                summary = {k: stats[k] for k in ("request_count", "candidate_count", "fallback") if k in stats}
-                if stats.get("skipped") or stats.get("request_count") == 0:
+                summary = {k: stats[k] for k in ("request_count", "candidate_count", "fallback",
+                                                 "error_type", "status_code")
+                           if k in stats and stats[k] is not None}
+                if stats.get("skipped") or (stats.get("request_count") == 0 and not stats.get("fallback")):
                     summary["skipped"] = True
                 else:
                     summary.update(recomputable=False, missing_reason="transient_code")
@@ -277,13 +281,24 @@ class RecallObservation:
                 cursor = offset + len(fragment.rendered)
             row = _delivery(source, self.ctx, rank, body,
                             [[0, len(body)]] if body else [], kind,
-                            rendered=included, returned=included and evidence == working_text)
+                            rendered=included, returned=included and response_matches)
+            if response_matches and (fragment.truncated or (working_text and not included)):
+                manifest["truncated"] = True
             row["budget_chars"] = fragment.budget_chars
             key = memory_identity(source.uri, source.metadata)
             if key in self.prefetched:
                 row["source_retrieval_id"] = self.prefetched[key]
             manifest["items"].append(row)
         message = self.replay.get("message", {})
+        if (
+            (response_matches and (
+                self.budget_dropped
+                or any(row.get("reason") in ("output_budget", "node_byte_limit", "total_byte_limit")
+                       for row in self.sources)
+            ))
+            or (evidence == working_text and message.get("budget_skipped_count"))
+        ):
+            manifest["truncated"] = True
         delivered = bool(message.get("joined") and self.message_text and evidence == working_text)
         if delivered:
             if message["shortened_count"] or message["budget_skipped_count"]:
