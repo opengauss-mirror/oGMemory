@@ -123,6 +123,7 @@ def test_graph_supplement_has_returned_feedback_item(recall, error, fallback):
         lane.read = Mock(side_effect=error(c))
 
     pipe = pipeline(reader, graph, lane, embedder, a, before_assembly=reject if error and not fallback else None)
+    pipe.cfg.feedback_observation_enabled = True
     if fallback:
         deliver = lane.deliver
 
@@ -162,14 +163,31 @@ def test_graph_path_denial_is_anonymous(recall):
     assert record["denied_count"] == 1 and not any(record[k] for k in ("replay", "query_hash", "candidates"))
 
 
-def test_code_only_delivery_matches_response(recall):
-    service, params, store, _, _ = recall
+def test_prefetch_timeout(recall):
+    service, params, store, *_ = recall
+    service.get_read_api = lambda: Mock(search_memory=Mock(side_effect=TimeoutError))
+    assert not service.prefetch(params)["ok"]
+    record, = store.records.values()
+    assert record["partial"] and record["failures"] == ["timeout"]
+
+
+@pytest.mark.parametrize("only,field,kind", [(True, "content", "full_content"), (False, "overview", "overview"),
+                                             (True, "abstract", "abstract"), (True, "content", None)])
+def test_code_delivery_matches_response(recall, only, field, kind):
+    service, params, store, _, hits = recall
+    hits.clear()
     service._cfg.code_retrieval_enabled = True
-    item = dict(uri="ctx://ac/resources/code/file", category="code", content="code body", metadata={"version": 3})
+    item = dict(uri="ctx://ac/resources/code/file", category="code", metadata={"version": 3})
+    item.update({field: "code body", "persisted": kind is not None})
     service._get_code_retrieval_service = lambda: Mock(search=Mock(return_value=([item], {})))
-    result = service.compose(dict(params, code_memory_only=True))
-    row, = store.records[result["retrieval_id"]]["items"]
-    assert result["retrievedEvidence"].endswith(item["content"]) and row["content_generation"] == "3"
+    result = service.compose(dict(params, query="show code in src/main.py", code_memory_only=only))
+    manifest = store.records[result["retrieval_id"]]
+    assert result["retrievedEvidence"].endswith(item[field]) and not manifest["empty"]
+    if not kind:
+        assert not result["items"] and not manifest["items"] and item["uri"] not in json.dumps(manifest)
+        return
+    row, = manifest["items"]
+    assert row["render_type"] == kind and row["content_generation"] == "3"
     assert result["items"][0]["item_id"] == row["item_id"] and row["ranges"] == [[0, 9]]
 
 
@@ -292,6 +310,27 @@ def test_failed_search_preserves_error_and_records_no_query_or_body(recall):
     manifest, = store.records.values()
     assert manifest["empty"] and manifest["partial"] and manifest["failures"] == ["timeout"]
     assert "private" not in json.dumps(manifest)
+
+
+def test_mcp_graph_denial_without_debug(recall):
+    from service.api import ReadAPI
+    from tests.unit.retrieval.graph_scenario import CTX, components, pipeline
+
+    service, _, store, *_ = recall
+    fs, reader, graph, lane, embedder, (a, b, _) = components()
+    pipe = pipeline(reader, graph, lane, embedder, a)
+    pipe.cfg.feedback_observation_enabled = True
+    service.get_read_api = lambda: ReadAPI(pipe, read_service=reader, config=pipe.cfg)
+
+    def deny(uri, count):
+        if uri == b:
+            raise PermissionError
+
+    fs.before_read = deny
+    result = query_memory(service, query="fact", request_context=CTX, include_feedback_ids=True)
+    manifest = store.records[result["retrieval_id"]]
+    assert manifest["denied_count"] and not any(manifest[k] for k in ("replay", "candidates", "query_hash"))
+    assert manifest["items"][0]["item_id"] == result["hits"][0]["item_id"]
 
 
 def test_mcp_denial_retains_only_anonymous_count(recall):

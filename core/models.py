@@ -424,6 +424,7 @@ class RetrievalConfig:
     graph_edge_similarity_threshold: float = 0.35
     graph_edge_embedding_profile: str = "shared-node-embedding-v1"
     graph_supplement_enabled: bool = True
+    feedback_observation_enabled: bool = False
 
 
 # ---------------------------------------------------------------------------

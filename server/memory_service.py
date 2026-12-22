@@ -3184,6 +3184,8 @@ class MemoryService:
                         items.extend(code_items)
                         stats.update(code_stats)
                     except Exception as exc:
+                        if observation:
+                            observation.failure(exc)
                         stats["code_retrieval_error"] = type(exc).__name__
                         logger.warning(
                             "Code retrieval degraded account=%s error=%s",
@@ -3433,6 +3435,7 @@ class MemoryService:
                 format_code_evidence_entries(
                     code_items,
                     body_budget_chars=code_body_budget,
+                    rendered_entries=observation.code_entries if observation else None,
                 )
             )
 
@@ -4668,6 +4671,7 @@ class MemoryService:
                 semantic_weight=getattr(self._cfg, "retrieval_semantic_weight", 1.0),
                 lexical_weight=getattr(self._cfg, "retrieval_lexical_weight", 1.0),
                 enable_graph_expansion=self._graph_enabled() and self._cfg.enable_graph_expansion,
+                feedback_observation_enabled=getattr(self._cfg, "feedback_observation_enabled", False) is True,
                 graph_expand_top_k=getattr(self._cfg,"graph_expand_top_k",5),
                 graph_expand_limit=getattr(self._cfg,"graph_expand_limit",3),
                 graph_min_weight=getattr(self._cfg,"graph_min_weight",0.0),
@@ -5299,6 +5303,7 @@ class MemoryService:
         """Best-effort pre-compose retrieval staged into the session topic buffer."""
         if not getattr(self._cfg, "prefetch_enabled", False):
             return {"ok": True, "prefetched": 0, "reason": "disabled"}
+        observation = None
         try:
             ctx = params.get("_ctx") or self.build_context(params)
             session_id = params.get("sessionId") or ctx.session_id
@@ -5342,8 +5347,9 @@ class MemoryService:
             if observation:
                 observation.search(result, "prefetch", top_k)
                 retrieval_id = observation.save(response)
-                if retrieval_id:
-                    reference = (observation.prefetch_scope, retrieval_id)
+                reference = (observation.prefetch_scope, retrieval_id) if retrieval_id else None
+                observation = None  # Later staging failures must not record the search twice.
+                if reference:
                     for hit in hits:
                         hit.metadata["_prefetch_reference"] = reference
             topic_buffer.set_pending_injection(hits)
@@ -5363,6 +5369,9 @@ class MemoryService:
         except QuotaExceededError:
             raise
         except Exception as exc:
+            if observation:
+                observation.failure(exc)
+                observation.save(None)
             logger.warning("prefetch failed: %s", exc, exc_info=True)
             return {"ok": False, "prefetched": 0, "error": str(exc)}
 
@@ -5421,7 +5430,7 @@ class MemoryService:
     def _format_code_memory_only_evidence(
         code_items: list[dict[str, Any]],
         budget: Mapping[str, int],
-        rendered_bodies=None,
+        rendered_entries=None,
     ) -> str:
         """Render canonical code entries without the generic memory formatter."""
 
@@ -5445,7 +5454,7 @@ class MemoryService:
             format_code_evidence_entries(
                 code_items,
                 body_budget_chars=body_budget_chars,
-                rendered_bodies=rendered_bodies,
+                rendered_entries=rendered_entries,
             )
         )
         return "\n".join(lines)
@@ -5500,15 +5509,13 @@ class MemoryService:
                     reason="service_unavailable",
                 )
 
-        bodies = []
         try:
             retrieved_evidence = self._format_code_memory_only_evidence(
-                code_items, budget, **({"rendered_bodies": bodies} if observation else {})
+                code_items, budget, **({"rendered_entries": observation.code_entries} if observation else {})
             )
             if observation:
                 observation.working_text = retrieved_evidence
                 observation.budget = max(0, budget.get("working_set", 0) * 4)
-                observation.code_entries = list(zip(code_items, bodies))
         except Exception as exc:
             if observation:
                 observation.failure(exc)
@@ -6158,9 +6165,6 @@ class MemoryService:
                 working_set,query,search_stats,ctx,budget_allocation,
                 lambda items, allocation: self._format_working_set(items, allocation, query=query),
                 **({"observe": True} if observation else {}))
-        if observation:
-            expansion = search_stats.get("graph_expansion") or {}
-            observation.failures.extend(["access_denied"] * expansion.get("access_denied", 0))
         if observation and "graph_supplement_delivery" in search_stats:
             graph = search_stats["graph_supplement_delivery"]
             selection = (search_stats.get("graph_expansion") or {}).get("two_hop_supplement") or {}

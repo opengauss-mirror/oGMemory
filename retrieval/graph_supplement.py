@@ -27,6 +27,8 @@ PROTOCOL = "live-fresh-k3-v1"
 def _record_read_failure(audit, exc):
     reason = ("node_missing" if isinstance(exc, NodeNotFoundError) else
               "node_broken" if isinstance(exc, NodeBrokenError) else "access_denied")
+    if audit is None:
+        return reason
     counts = audit.setdefault("read_failures", {})
     counts[reason] = counts.get(reason, 0) + 1
     return reason
@@ -108,7 +110,7 @@ class GraphSupplement:
         return result
 
     def select(self, query, pregraph, ordinary, ctx, *, query_vector=None, categories=None,
-               memory_directories=None, context_type=None):
+               memory_directories=None, context_type=None, observe=False):
         audit = dict(protocol=PROTOCOL, reference_method=REFERENCE_METHOD,
             embedding_profile=dict(self.profile), query_sha256=digest(query), scope=binding(ctx),
             anchors=[], selected=[], decisions=[], expanded_nodes=[], authorization_rejections=0,
@@ -141,7 +143,7 @@ class GraphSupplement:
                     block = self.read(uri, ctx)
                 except EXPECTED_REJECTIONS as exc:
                     blocks[uri] = None
-                    if _record_read_failure(audit, exc) == "access_denied":
+                    if _record_read_failure(audit if observe else None, exc) == "access_denied":
                         audit["authorization_rejections"] += 1
                 else:
                     from core.memory_names import memory_directory
@@ -300,8 +302,8 @@ class GraphSupplement:
             try:
                 return self.read(uri, ctx)
             except EXPECTED_REJECTIONS as exc:
-                reason = _record_read_failure(marker, exc)
                 if observe:
+                    reason = _record_read_failure(marker, exc)
                     if reason == "access_denied":
                         marker.pop("candidate_outcomes", None)
                     else:
