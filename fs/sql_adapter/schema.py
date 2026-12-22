@@ -422,6 +422,9 @@ def _locked_schema_target(conn, raw, adapter, timeout):
         lock_key = target.lock_key if target is not None else None
         remaining = None if deadline is None else max(0, deadline - monotonic())
         with _acquire_target_lock(lock_key, timeout=remaining):
+            if not adapter.capabilities.supports_transactional_ddl:
+                yield target
+                return
             target = _schema_target(conn, raw, adapter, in_transaction=False)
             current_key = target.lock_key if target is not None else None
             if current_key == lock_key:
