@@ -1502,7 +1502,14 @@ function mountMigrationFrame() {
   if (!migrationFrame.hasAttribute('src')) migrationFrame.src = migrationPath + '?embedded=1';
 }
 
+function syncMigrationTheme() {
+  migrationFrame.contentWindow?.postMessage({
+    type: 'memory-migration:theme', theme: document.documentElement.dataset.theme,
+  }, location.origin);
+}
+
 migrationFrame.addEventListener('load', () => {
+  syncMigrationTheme();
   migrationResizeObserver?.disconnect();
   const panel = migrationFrame.contentDocument?.querySelector('.migration-main');
   if (!panel) return;
@@ -1514,16 +1521,28 @@ migrationFrame.addEventListener('load', () => {
   resize();
 });
 
-window.addEventListener('storage', event => {
-  if (event.storageArea !== sessionStorage || event.key !== API_KEY_STORAGE_KEY) return;
-  const key = event.newValue || '';
-  if (key === state.apiKey) return;
-  setApiKey(key);
-  apiKeyChannel?.postMessage({ type: 'update', apiKey: state.apiKey });
-  loadCurrentScope();
+window.addEventListener('message', async event => {
+  if (event.origin !== location.origin || event.source !== migrationFrame.contentWindow) return;
+  const message = event.data;
+  if (message?.type !== 'memory-migration:login' || typeof message.apiKey !== 'string') return;
+  const key = message.apiKey.trim();
+  const previousKey = message.previousKey || '';
+  if (!key || key === state.apiKey || state.apiKey !== previousKey) return;
+  const shouldApply = () => state.apiKey === previousKey;
+  const apply = () => {
+    if (!shouldApply()) return;
+    setApiKey(key);
+    apiKeyChannel?.postMessage({ type: 'update', apiKey: state.apiKey });
+    loadCurrentScope();
+  };
+  if (state.view === 'spaces') {
+    await window.sharedSpaces.guardNavigation(apply, document.activeElement, { shouldApply });
+  } else if (state.view === 'migration') {
+    apply();
+  }
 });
 
-function switchView(view, loadContent = true, updateLocation = true) {
+function switchView(view, loadContent = true, fromHistory = false) {
   const migration = view === 'migration';
   const wasMigration = state.view === 'migration';
   const leavingKnowledge = state.view === 'knowledge' && view !== 'knowledge';
@@ -1544,14 +1563,10 @@ function switchView(view, loadContent = true, updateLocation = true) {
       renderAccounts(state.tree.accounts || []);
     }
   }
-  if (updateLocation) {
-    if (migration && location.pathname !== migrationPath) {
-      history.pushState(null, '', migrationPath);
-    } else if (!migration && (wasMigration || location.pathname === migrationPath)) {
-      history.pushState(null, '', `/memory-viewer/#${view}`);
-    } else if (!migration && location.hash !== `#${view}`) {
-      history.replaceState(null, '', `#${view}`);
-    }
+  const hash = `#${view}`;
+  if (location.hash !== hash) {
+    if (!fromHistory && (migration || wasMigration)) history.pushState(null, '', hash);
+    else history.replaceState(null, '', hash);
   }
   document.querySelectorAll('[data-view]').forEach((item) => {
     item.classList.toggle('active', item.dataset.view === view);
@@ -1623,14 +1638,14 @@ function switchView(view, loadContent = true, updateLocation = true) {
   renderContextTree();
 }
 
-function navigateToView(view, trigger) {
+function navigateToView(view, trigger, { fromHistory = false } = {}) {
   if (state.view === 'tenants' && view !== 'tenants' && view !== 'knowledge' && state.tenantDirectoryChanged) {
     state.tenantDirectoryChanged = false;
-    switchView(view, false);
+    switchView(view, false, fromHistory);
     return loadTree();
   }
-  if (state.view === 'spaces') return window.sharedSpaces.guardNavigation(() => switchView(view), trigger);
-  return switchView(view);
+  if (state.view === 'spaces') return window.sharedSpaces.guardNavigation(() => switchView(view, true, fromHistory), trigger);
+  return switchView(view, true, fromHistory);
 }
 
 function showTreeError(message) {
@@ -1889,6 +1904,7 @@ $('#theme-button').addEventListener('click', () => {
   document.documentElement.dataset.theme = next;
   localStorage.setItem('ogmemory-viewer-theme', next);
   sendBotMessage('memorybot:theme');
+  syncMigrationTheme();
 });
 function setSidebarCollapsed(collapsed, focusControl = false) {
   elements.shell.classList.toggle('sidebar-collapsed', collapsed);
@@ -1927,22 +1943,14 @@ window.addEventListener('message', (event) => {
   if (event.data?.type === 'memorybot:open-settings') openSettings();
 });
 function showHashView({ initial = false } = {}) {
-  if (location.pathname === migrationPath) {
-    if (state.view !== 'migration') switchView('migration', true, false);
-    return;
-  }
   const view = location.hash.slice(1) || 'memory';
-  if (!['bot', 'memory', 'dashboard', 'scenes', 'retrieval', 'skill', 'monitoring', 'tasks', 'billing', 'spaces', 'tenants', 'knowledge'].includes(view)) return;
-  if (initial) { switchView(view, view !== 'spaces' && view !== 'knowledge'); return; }
+  if (!['bot', 'memory', 'dashboard', 'scenes', 'retrieval', 'skill', 'monitoring', 'tasks', 'billing', 'spaces', 'tenants', 'knowledge', 'migration'].includes(view)) return;
+  if (initial) { switchView(view, view !== 'spaces' && view !== 'knowledge', true); return; }
   if (view === state.view) return;
-  if (state.view === 'migration') { switchView(view, true, false); return; }
   if (state.view === 'spaces') history.replaceState(null, '', '#spaces');
-  navigateToView(view, document.querySelector(`.sidebar-link[data-view="${state.view}"]`));
+  navigateToView(view, document.querySelector(`.sidebar-link[data-view="${state.view}"]`), {fromHistory: true});
 }
 window.addEventListener('hashchange', () => showHashView());
-window.addEventListener('popstate', () => {
-  if (state.view === 'migration' || location.pathname === migrationPath) showHashView();
-});
 $('#settings-button').addEventListener('click', () => openSettings());
 $('#settings-close').addEventListener('click', () => elements.settings.close());
 $('#api-key-visibility').addEventListener('click', () => setKeyVisibility(apiKeyInput.type === 'password'));
@@ -2068,6 +2076,7 @@ elements.settings.addEventListener('click', (event) => {
 document.addEventListener('DOMContentLoaded', () => {
   document.documentElement.dataset.theme = localStorage.getItem('ogmemory-viewer-theme') || 'light';
   setSidebarCollapsed(localStorage.getItem('ogmemory-viewer-sidebar') === 'collapsed');
+  if (location.pathname === migrationPath) history.replaceState(null, '', '/memory-viewer/#migration');
   showHashView({ initial: true });
   if (initialTreeLoadPending) {
     apiKeyChannel.postMessage({ type: 'request', requestId: apiKeySyncRequestId });

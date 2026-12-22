@@ -11,41 +11,35 @@ let browser;
 before(async () => { browser = await chromium.launch({executablePath:process.env.CHROME_PATH}); });
 after(async () => { await browser?.close(); });
 
-async function viewer(t, api, options = {}) {
+async function viewer(t, api, options = {}, start = '/memory-viewer/migration?embedded=1') {
   const context = await browser.newContext(options);
   t.after(() => context.close());
   const page = await context.newPage();
   await page.route(origin + '/**', async route => {
-    const pathname = new URL(route.request().url()).pathname;
-    if (pathname.startsWith('/api/v1/migration/'))
-      return api(route, pathname.slice('/api/v1/migration/'.length));
-    const file = path.basename(pathname);
-    if (file === 'migration' || /\.(js|css)$/.test(file))
-      return route.fulfill({path:path.join(assets, file === 'migration' ? 'online-migration.html' : file)});
-    return route.fulfill({status:404});
-  });
-  await page.goto(origin + '/memory-viewer/migration');
-  return page;
-}
-test('migration keeps the live viewer sidebar and supports history navigation', async t => {
-  const page = await browser.newPage();
-  t.after(() => page.close());
-  const errors = [];
-  page.on('pageerror', error => errors.push(error.message));
-  await page.route(origin + '/**', async route => {
     const url = new URL(route.request().url());
-    if (url.pathname === '/api/v1/migration/status')
-      return route.fulfill({json:status([])});
+    if (url.pathname.startsWith('/api/v1/migration/'))
+      return api(route, url.pathname.slice('/api/v1/migration/'.length));
+    if (url.pathname === '/management/spaces')
+      return route.fulfill({json:{items:[]}});
     if (url.pathname.startsWith('/api/'))
       return route.fulfill({json:{account_id:'test',user_id:'tester',agents:[]}});
     let file = path.basename(url.pathname);
-    if (file === 'migration' && url.searchParams.get('embedded') === '1')
+    if (url.pathname === '/memory-viewer/migration' && url.searchParams.get('embedded') === '1')
       file = 'online-migration.html';
-    else if (file === 'migration' || file === 'memory-viewer')
+    else if (['/memory-viewer/', '/memory-viewer/migration'].includes(url.pathname))
       file = 'index.html';
+    else if (!/^\/memory-viewer\/[^/]+\.(js|css)$/.test(url.pathname))
+      return route.fulfill({status:404});
     return route.fulfill({path:path.join(assets, file)});
   });
-  await page.goto(origin + '/memory-viewer/');
+  await page.goto(origin + start);
+  return page;
+}
+
+test('migration keeps the live viewer sidebar and supports history navigation', async t => {
+  const page = await viewer(t, route => route.fulfill({json:status([])}), {}, '/memory-viewer/');
+  const errors = [];
+  page.on('pageerror', error => errors.push(error.message));
   const sidebar = page.locator('.app-sidebar');
   const link = sidebar.getByRole('link', {name:'导入导出'});
   const frame = page.frameLocator('#migration-frame');
@@ -54,7 +48,7 @@ test('migration keeps the live viewer sidebar and supports history navigation', 
   await page.getByRole('button', {name:'收起侧栏'}).click();
   const width = (await sidebar.boundingBox()).width;
   await link.click();
-  await page.waitForURL('**/memory-viewer/migration');
+  await page.waitForURL('**/memory-viewer/#migration');
   await frame.getByRole('tab', {name:'导出记忆'}).waitFor();
   assert.equal(await sidebar.getAttribute('data-test-marker'), 'original');
   assert.equal((await sidebar.boundingBox()).width, width);
@@ -68,7 +62,57 @@ test('migration keeps the live viewer sidebar and supports history navigation', 
   await page.reload();
   await frame.getByRole('tab', {name:'导出记忆'}).waitFor();
   assert.equal(await link.getAttribute('aria-current'), 'page');
+  await page.goto(origin + '/memory-viewer/migration');
+  await page.waitForURL('**/memory-viewer/#migration');
+  await frame.getByRole('tab', {name:'导出记忆'}).waitFor();
   assert.deepEqual(errors, []);
+});
+
+test('returning to migration asks before discarding a team space draft', async t => {
+  const page = await viewer(t, route => route.fulfill({json:status([])}), {}, '/memory-viewer/#migration');
+  await page.locator('.app-sidebar [data-view="spaces"]').click();
+  const name = page.getByRole('textbox', {name:'团队空间名称'});
+  await name.fill('未保存的空间');
+  await page.goBack();
+  await page.getByRole('button', {name:'继续编辑'}).click();
+  assert.equal(new URL(page.url()).hash, '#spaces');
+  assert.equal(await name.inputValue(), '未保存的空间');
+  await page.getByRole('link', {name:'导入导出'}).click();
+  await page.getByRole('button', {name:'放弃更改'}).click();
+  await page.waitForURL('**/memory-viewer/#migration');
+  await page.frameLocator('#migration-frame').getByRole('tab', {name:'导出记忆'}).waitFor();
+});
+
+test('a delayed migration login cannot clear a team space draft without confirmation', async t => {
+  let releaseLogin, markRequested;
+  const pendingLogin = new Promise(resolve => { releaseLogin = resolve; });
+  const requested = new Promise(resolve => { markRequested = resolve; });
+  t.after(() => releaseLogin());
+  const page = await viewer(t, async route => {
+    if (route.request().headers()['x-api-key'] !== 'root-key')
+      return route.fulfill({status:401,json:{error:'需要 ROOT 密钥'}});
+    markRequested();
+    await pendingLogin;
+    return route.fulfill({json:status([])});
+  }, {}, '/memory-viewer/#migration');
+  const panel = page.frameLocator('#migration-frame');
+  await panel.locator('#root-key').fill('root-key');
+  await panel.getByRole('button', {name:'连接当前实例'}).click();
+  await requested;
+  await page.locator('.app-sidebar [data-view="spaces"]').click();
+  const name = page.getByRole('textbox', {name:'团队空间名称'});
+  await name.fill('未保存的空间');
+  releaseLogin();
+  await page.getByRole('button', {name:'继续编辑'}).click();
+  assert.equal(await name.inputValue(), '未保存的空间');
+  assert.equal(await page.evaluate(() => sessionStorage.getItem('ogmemory-viewer-api-key')), null);
+
+  await page.getByRole('link', {name:'导入导出'}).click();
+  await page.getByRole('button', {name:'放弃更改'}).click();
+  await panel.locator('#root-key').fill('root-key');
+  await panel.getByRole('button', {name:'连接当前实例'}).click();
+  await panel.getByRole('tab', {name:'导出记忆'}).waitFor();
+  assert.equal(await page.evaluate(() => sessionStorage.getItem('ogmemory-viewer-api-key')), 'root-key');
 });
 
 function status(jobs, maintenance = null) {

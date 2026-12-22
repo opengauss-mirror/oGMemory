@@ -5,11 +5,11 @@ from server.memory_viewer import create_memory_viewer_blueprint
 
 
 @pytest.mark.parametrize('path,marker', [
-    ('/memory-viewer/', '/memory-viewer/migration'),
+    ('/memory-viewer/', '/memory-viewer/#migration'),
     ('/memory-viewer/migration', 'id="migration-frame"'),
     ('/memory-viewer/migration?embedded=1', 'id="progress"'),
     ('/memory-viewer/online-migration.js', '/api/v1/migration'),
-    ('/memory-viewer/online-migration.css', '.migration-shell'),
+    ('/memory-viewer/online-migration.css', '.migration-panel'),
 ])
 def test_migration_page_and_assets(path, marker):
     def forbidden(*args, **kwargs):

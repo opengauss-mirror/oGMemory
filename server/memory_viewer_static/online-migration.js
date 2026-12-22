@@ -1,6 +1,7 @@
 'use strict';
 const el = (id) => document.getElementById(id);
 const apiBase = '/api/v1/migration/';
+const embedded = typeof window !== 'undefined' && window.parent !== window;
 const authHeaders = () => ({'X-API-Key':sessionStorage.getItem('ogmemory-viewer-api-key') || ''});
 let maintenanceTask = null, retryableRequest = null, connectionSummary = '';
 let pendingSubmission = JSON.parse(sessionStorage.getItem('ogmemory-migration-pending') || 'null');
@@ -223,6 +224,7 @@ async function resolveMissingSubmission(submission, current) {
 }
 async function refresh({resume = true, showLatest = true, key, recheckGate = true} = {}) {
   const generation = pollGeneration, request = ++statusRequest, selectionAtStart = historySelection;
+  const previousKey = sessionStorage.getItem('ogmemory-viewer-api-key');
   const current = () => generation === pollGeneration && request === statusRequest;
   const options = {signal:AbortSignal.timeout(30000)};
   if (key !== undefined) options.headers = {'X-API-Key':key};
@@ -234,7 +236,13 @@ async function refresh({resume = true, showLatest = true, key, recheckGate = tru
     return;
   }
   if (!current()) return;
-  if (key !== undefined) sessionStorage.setItem('ogmemory-viewer-api-key', key);
+  if (key !== undefined && key !== sessionStorage.getItem('ogmemory-viewer-api-key')) {
+    if (embedded) {
+      window.parent.postMessage({ type: 'memory-migration:login', apiKey: key, previousKey }, location.origin);
+      return;
+    }
+    sessionStorage.setItem('ogmemory-viewer-api-key', key);
+  }
   el('reconnect').hidden = true;
   el('login-panel').hidden = true;
   uncertain = false;
@@ -554,12 +562,11 @@ function showKey(visible) {
   el('toggle-key').setAttribute('aria-label', label + ' ROOT 密钥');
 }
 el('toggle-key').onclick = () => showKey(el('root-key').type === 'password');
-try { document.documentElement.dataset.theme = localStorage.getItem('ogmemory-viewer-theme') || 'light'; } catch {}
-el('theme-button').onclick = () => { const next = document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark'; document.documentElement.dataset.theme = next; try { localStorage.setItem('ogmemory-viewer-theme', next); } catch {} };
+if (!embedded) document.documentElement.dataset.theme = localStorage.getItem('ogmemory-viewer-theme') || 'light';
 el('recover').onclick = () => submit('recover').catch(handlePollError);
 el('login-panel').onsubmit = async event => {
   event.preventDefault();
-  const input = el('root-key'), key = input.value;
+  const input = el('root-key'), key = input.value.trim();
   input.value = ''; showKey(false); el('error').textContent = '';
   try { await refresh({key}); } catch (error) { fail(error); }
 };
@@ -577,12 +584,14 @@ async function connect() {
   }
 }
 el('reconnect').onclick = connect;
-if (typeof window !== 'undefined' && new URLSearchParams(location.search).get('embedded') === '1') {
-  document.documentElement.classList.add('migration-embedded');
-  window.addEventListener('storage', event => {
-    if (event.storageArea === localStorage && event.key === 'ogmemory-viewer-theme') {
-      document.documentElement.dataset.theme = event.newValue || 'light';
+if (embedded) {
+  window.addEventListener('message', event => {
+    if (event.origin !== location.origin || event.source !== window.parent) return;
+    if (event.data?.type === 'memory-migration:theme' && ['light', 'dark'].includes(event.data.theme)) {
+      document.documentElement.dataset.theme = event.data.theme;
     }
+  });
+  window.addEventListener('storage', event => {
     if (event.storageArea === sessionStorage && event.key === 'ogmemory-viewer-api-key') connect();
   });
 }
