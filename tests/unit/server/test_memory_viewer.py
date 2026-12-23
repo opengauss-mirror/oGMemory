@@ -983,6 +983,37 @@ def test_memory_viewer_agfs_account_search_merges_authorized_owner_results(monke
     assert limited.json["hits"] == rows[:2]
 
 
+def test_memory_viewer_agfs_account_metrics_use_public_result_types(monkeypatch):
+    service = _AdminService()
+    service._cfg.storage_backend = "agfs"
+    metrics = []
+    service.record_retrieval_metric = lambda ctx, **kwargs: metrics.append(kwargs)
+
+    def search(query, ctx, **options):
+        hits = []
+        if ctx.agent_id == "agent-a":
+            hits = [
+                RetrievedBlock(uri="ctx://acct/agents/agent-a/memories/tools/example",
+                               category="tool", score=0.9),
+                RetrievedBlock(uri="ctx://acct/agents/agent-a/memories/tool_units/example",
+                               category="tool", score=0.8),
+            ]
+        return SearchMemoryResult(query=query, hits=hits)
+
+    service.get_read_api = lambda: SimpleNamespace(search_memory=search)
+    monkeypatch.setattr(app_module, "_service", service)
+    response = app_module.app.test_client().post(
+        "/api/v1/memory-viewer/search",
+        json={"query": "example", "types": ["tool_memory", "tool_evidence"], "top_k": 2},
+        headers={"X-API-Key": "admin-key"},
+    )
+    assert response.status_code == 200
+    assert [hit["type"] for hit in response.json["hits"]] == ["tool_memory", "tool_evidence"]
+    [metric] = metrics
+    assert metric["categories"] == ["tool_memory", "tool_evidence"]
+    assert metric["scores"] == [0.9, 0.8]
+
+
 def test_memory_viewer_ranks_account_results_before_applying_response_budget(monkeypatch):
     service = _AdminService()
     service._cfg.storage_backend = "agfs"

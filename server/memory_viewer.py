@@ -25,6 +25,7 @@ from server.mcp_security import is_not_found_or_not_visible_error
 from server.mcp_tools import (
     _configured_max_response_chars,
     _hit_to_public,
+    _public_hit_locator,
     _list_memory_node_entries_page,
     _memory_list_cursor,
     _memory_list_cursor_key,
@@ -788,6 +789,13 @@ def _search_memories(service, actor, build_context, params):
 def _search_admin_agfs_account(service, actor, account_id, options):
     requested_types = _validate_memory_query(service, **options, agent_id=None)
     categories, directories = _memory_search_filters(service, requested_types, bool(options["types"]))
+    def metric_category(hit):
+        try:
+            _, memory_type = _public_hit_locator(hit)
+        except ValueError:
+            return None
+        return memory_type if memory_type in requested_types else None
+
     result = search_agfs_account(
         service,
         actor,
@@ -795,6 +803,7 @@ def _search_admin_agfs_account(service, actor, account_id, options):
         query=options["query"],
         top_k=options["top_k"],
         categories=categories,
+        metric_category=metric_category,
         memory_directories=directories,
         score_threshold=options["score_threshold"],
         session_id=options["session_id"],

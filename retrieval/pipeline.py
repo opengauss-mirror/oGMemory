@@ -41,7 +41,7 @@ from core.models import (
     SeedResult,
     TypedQuery,
 )
-from core.operation_deadline import check_deadline
+from core.operation_deadline import check_deadline, remaining_seconds
 from core.uri_parser import strip_l2_suffix
 from core.vector_math import cosine_similarity
 from retrieval.candidate_pool import candidate_top_k
@@ -704,6 +704,7 @@ class RetrievalPipeline:
         projected, unavailable, bodies = [], set(), {}
         ordered = sorted(hits, key=lambda hit: bool(memory_unit_key(hit.metadata))) if hybrid else hits
         for hit in ordered:
+            check_deadline()
             unit_key = memory_unit_key(hit.metadata)
             if (str(hit.metadata.get("context_type", "MEMORY")).upper() != "MEMORY"
                     or (unit_key and (not hybrid or not projected))):
@@ -726,13 +727,22 @@ class RetrievalPipeline:
             bodies[id(hit)] = current
             if changed:
                 projected.append((hit, current))
+        check_deadline()
         visible = [hit for hit in hits if id(hit) not in unavailable]
         if projected:
             pool = [hit for hit in visible if id(hit) in bodies] if hybrid else [hit for hit, _ in projected]
             try:
                 scored = []
                 if query_vector and (not hybrid or self.cfg.semantic_weight > 0):
-                    vectors = self.seed_retriever.embedder.embed_texts([bodies[id(hit)].content_excerpt for hit in pool])
+                    texts = [bodies[id(hit)].content_excerpt for hit in pool]
+                    timeout = remaining_seconds()
+                    embedder = self.seed_retriever.embedder
+                    embed_with_timeout = getattr(embedder, "embed_texts_with_timeout", None)
+                    if timeout is not None and callable(embed_with_timeout):
+                        vectors = embed_with_timeout(texts, timeout_seconds=timeout)
+                    else:
+                        vectors = embedder.embed_texts(texts)
+                    check_deadline()
                     scored = [(hit, cosine_similarity(query_vector, vector, strict_dimensions=True))
                               for hit, vector in zip(pool, vectors, strict=True)]
                 if hybrid:
@@ -753,7 +763,10 @@ class RetrievalPipeline:
                             visible.remove(hit)
                         else:
                             hit.score = blend_hotness(score, hit.active_count, hit.updated_at, self.cfg) if blend else score
+            except OperationDeadlineExceededError:
+                raise
             except (EmbeddingError, TimeoutError, ConnectionError, sqlite3.Error) as exc:
+                check_deadline()
                 logger.warning("Current-content ranking unavailable (%s)", type(exc).__name__)
                 pending = {id(hit) for hit, _ in projected}
                 visible = [hit for hit in visible if id(hit) not in pending]

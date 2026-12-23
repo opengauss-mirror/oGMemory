@@ -53,6 +53,7 @@ def search_agfs_account(
     query: str,
     top_k: int,
     categories: list[str],
+    metric_category,
     memory_directories: list[str] | None = None,
     score_threshold: float | None = None,
     session_id: str | None = None,
@@ -107,10 +108,12 @@ def search_agfs_account(
     recorder = getattr(service, "record_retrieval_metric", None)
     if callable(recorder):
         try:
+            classified = [(hit, metric_category(hit)) for hit in result.hits]
+            classified = [(hit, category) for hit, category in classified if category is not None]
             recorder(
                 billing_ctx, request_id=result.request_id, duration_ms=(perf_counter() - started) * 1000,
-                scores=[float(hit.score) for hit in result.hits],
-                categories=[hit.category for hit in result.hits],
+                scores=[float(hit.score or 0) for hit, _ in classified],
+                categories=[category for _, category in classified],
                 rerank_used=bool(getattr(getattr(service, "_cfg", None), "retrieval_global_result_rerank_enabled", False)),
             )
         except Exception:
