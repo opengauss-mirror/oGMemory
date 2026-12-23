@@ -7,6 +7,7 @@ from datetime import datetime
 from urllib.parse import unquote, urlsplit
 
 from core.models import ContextNode
+from core.uri_parser import write_operation_path
 from service.migration.package import PackageError
 
 NODE_FIELDS = (
@@ -199,15 +200,6 @@ def node_object(r, *, sql_storage: bool = False):
             "status": r["status"],
             **({"_storage_created_at": storage_created} if storage_created else {}),
         },
-    )
-
-
-def write_operation_path(parts):
-    """Reserved receipt namespace, scoped to a user/Agent memory root."""
-    return (
-        len(parts) >= 4
-        and parts[0] in {"users", "agents"}
-        and parts[2:4] == ["memories", ".write_operations"]
     )
 
 
