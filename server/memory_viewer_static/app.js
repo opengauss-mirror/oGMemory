@@ -1521,26 +1521,18 @@ migrationFrame.addEventListener('load', () => {
   resize();
 });
 
-window.addEventListener('message', async event => {
+window.addEventListener('message', event => {
   if (event.origin !== location.origin || event.source !== migrationFrame.contentWindow) return;
   const message = event.data;
   if (message?.type !== 'memory-migration:login' || typeof message.apiKey !== 'string') return;
-  const key = message.apiKey.trim();
+  const apiKey = message.apiKey.trim();
   const previousKey = message.previousKey || '';
-  if (!key || key === state.apiKey || state.apiKey !== previousKey) return;
-  const shouldApply = () => state.apiKey === previousKey;
-  const apply = () => {
-    if (!shouldApply()) return;
-    setApiKey(key);
-    apiKeyChannel?.postMessage({ type: 'update', apiKey: state.apiKey });
-    loadCurrentScope();
-  };
-  if (state.view === 'spaces') {
-    await window.sharedSpaces.guardNavigation(apply, document.activeElement, { shouldApply });
-  } else if (state.view === 'migration') {
-    apply();
-  }
+  if (!apiKey || state.apiKey !== previousKey || !['spaces', 'migration'].includes(state.view)) return;
+  void requestApiKeyUpdate({ apiKey, previousKey, broadcast: true });
 });
+
+let viewHistoryPosition = history.state?.viewerPosition ?? 0;
+let pendingHistoryNavigation = false;
 
 function switchView(view, loadContent = true, fromHistory = false) {
   const migration = view === 'migration';
@@ -1564,9 +1556,11 @@ function switchView(view, loadContent = true, fromHistory = false) {
     }
   }
   const hash = `#${view}`;
-  if (location.hash !== hash) {
-    if (!fromHistory && (migration || wasMigration)) history.pushState(null, '', hash);
-    else history.replaceState(null, '', hash);
+  if (fromHistory) viewHistoryPosition = history.state?.viewerPosition ?? viewHistoryPosition;
+  if (location.hash !== hash && !fromHistory && (migration || wasMigration)) {
+    history.pushState({ viewerPosition: ++viewHistoryPosition }, '', hash);
+  } else if (location.hash !== hash || history.state?.viewerPosition !== viewHistoryPosition) {
+    history.replaceState({ ...history.state, viewerPosition: viewHistoryPosition }, '', hash);
   }
   document.querySelectorAll('[data-view]').forEach((item) => {
     item.classList.toggle('active', item.dataset.view === view);
@@ -1942,13 +1936,42 @@ window.addEventListener('message', (event) => {
   if (event.origin !== location.origin || event.source !== elements.botFrame.contentWindow) return;
   if (event.data?.type === 'memorybot:open-settings') openSettings();
 });
-function showHashView({ initial = false } = {}) {
+function hashView() {
   const view = location.hash.slice(1) || 'memory';
-  if (!['bot', 'memory', 'dashboard', 'scenes', 'retrieval', 'skill', 'monitoring', 'tasks', 'billing', 'spaces', 'tenants', 'knowledge', 'migration'].includes(view)) return;
+  return ['bot', 'memory', 'dashboard', 'scenes', 'retrieval', 'skill', 'monitoring', 'tasks', 'billing', 'spaces', 'tenants', 'knowledge', 'migration'].includes(view) ? view : null;
+}
+
+async function showHashView({ initial = false } = {}) {
+  if (history.state?.viewerPosition === undefined) {
+    // Native fragment navigation adds an entry without a viewer position.
+    history.replaceState({ ...history.state, viewerPosition: viewHistoryPosition + (initial ? 0 : 1) }, '');
+  }
+  if (pendingHistoryNavigation) return;
+  const view = hashView();
+  if (!view) return;
   if (initial) { switchView(view, view !== 'spaces' && view !== 'knowledge', true); return; }
-  if (view === state.view) return;
-  if (state.view === 'spaces') history.replaceState(null, '', '#spaces');
-  navigateToView(view, document.querySelector(`.sidebar-link[data-view="${state.view}"]`), {fromHistory: true});
+  if (view === state.view) {
+    viewHistoryPosition = history.state.viewerPosition;
+    return;
+  }
+  const trigger = document.querySelector(`.sidebar-link[data-view="${state.view}"]`);
+  if (state.view !== 'spaces') {
+    navigateToView(view, trigger, { fromHistory: true });
+    return;
+  }
+
+  const previousPosition = viewHistoryPosition;
+  pendingHistoryNavigation = true;
+  try {
+    const shouldApply = () => Boolean(hashView() && hashView() !== state.view);
+    const accepted = await window.sharedSpaces.guardNavigation(() => {
+      if (shouldApply()) switchView(hashView(), true, true);
+    }, trigger, { shouldApply });
+    const distance = previousPosition - history.state.viewerPosition;
+    if (!accepted && distance) history.go(distance);
+  } finally {
+    pendingHistoryNavigation = false;
+  }
 }
 window.addEventListener('hashchange', () => showHashView());
 $('#settings-button').addEventListener('click', () => openSettings());
@@ -2025,6 +2048,35 @@ $('#settings-form').addEventListener('submit', async (event) => {
 });
 let pendingApiKeyUpdate = null;
 let botFrameMountTimer = null;
+
+async function requestApiKeyUpdate(candidate) {
+  if (pendingApiKeyUpdate) {
+    pendingApiKeyUpdate.candidate = candidate;
+    return;
+  }
+  const pending = { candidate };
+  const shouldApply = () => {
+    const { apiKey, previousKey } = pending.candidate;
+    return apiKey !== state.apiKey && (previousKey === undefined || previousKey === state.apiKey);
+  };
+  const apply = () => {
+    if (!shouldApply()) return;
+    const { apiKey, broadcast } = pending.candidate;
+    setApiKey(apiKey);
+    if (broadcast) apiKeyChannel?.postMessage({ type: 'update', apiKey: state.apiKey });
+    loadCurrentScope();
+    mountBotFrame();
+  };
+  if (!shouldApply()) return;
+  if (state.view !== 'spaces') { apply(); return; }
+  pendingApiKeyUpdate = pending;
+  try {
+    await window.sharedSpaces.guardNavigation(apply, document.activeElement, { shouldApply });
+  } finally {
+    pendingApiKeyUpdate = null;
+  }
+}
+
 apiKeyChannel?.addEventListener('message', async (event) => {
   const message = event.data;
   if (!message || typeof message !== 'object') return;
@@ -2040,34 +2092,12 @@ apiKeyChannel?.addEventListener('message', async (event) => {
   const initialLoad = initialTreeLoadPending;
   apiKeySyncRequestId = null;
   initialTreeLoadPending = false;
-  if (pendingApiKeyUpdate) {
-    pendingApiKeyUpdate.apiKey = apiKey;
-    return;
-  }
-  if (apiKey === state.apiKey) {
+  if (apiKey === state.apiKey && !pendingApiKeyUpdate) {
     if (initialLoad) loadCurrentScope();
     mountBotFrame();
     return;
   }
-  const update = { apiKey };
-  const applyUpdate = () => {
-    if (update.apiKey === state.apiKey) return;
-    setApiKey(update.apiKey);
-    loadCurrentScope();
-  };
-  if (state.view !== 'spaces') {
-    applyUpdate();
-    mountBotFrame();
-    return;
-  }
-  pendingApiKeyUpdate = update;
-  try {
-    await window.sharedSpaces.guardNavigation(applyUpdate, document.activeElement, {
-      shouldApply: () => update.apiKey !== state.apiKey,
-    });
-  } finally {
-    pendingApiKeyUpdate = null;
-  }
+  await requestApiKeyUpdate({ apiKey });
 });
 elements.settings.addEventListener('click', (event) => {
   if (event.target === elements.settings) elements.settings.close();
@@ -2076,7 +2106,7 @@ elements.settings.addEventListener('click', (event) => {
 document.addEventListener('DOMContentLoaded', () => {
   document.documentElement.dataset.theme = localStorage.getItem('ogmemory-viewer-theme') || 'light';
   setSidebarCollapsed(localStorage.getItem('ogmemory-viewer-sidebar') === 'collapsed');
-  if (location.pathname === migrationPath) history.replaceState(null, '', '/memory-viewer/#migration');
+  if (location.pathname === migrationPath) history.replaceState(history.state, '', '/memory-viewer/#migration');
   showHashView({ initial: true });
   if (initialTreeLoadPending) {
     apiKeyChannel.postMessage({ type: 'request', requestId: apiKeySyncRequestId });

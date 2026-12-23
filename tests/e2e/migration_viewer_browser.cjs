@@ -68,19 +68,27 @@ test('migration keeps the live viewer sidebar and supports history navigation', 
   assert.deepEqual(errors, []);
 });
 
-test('returning to migration asks before discarding a team space draft', async t => {
-  const page = await viewer(t, route => route.fulfill({json:status([])}), {}, '/memory-viewer/#migration');
+test('canceling browser back preserves the migration history entry', async t => {
+  const page = await viewer(t, route => route.fulfill({json:status([])}), {}, '/memory-viewer/');
+  await page.getByRole('link', {name:'导入导出'}).click();
   await page.locator('.app-sidebar [data-view="spaces"]').click();
   const name = page.getByRole('textbox', {name:'团队空间名称'});
   await name.fill('未保存的空间');
   await page.goBack();
   await page.getByRole('button', {name:'继续编辑'}).click();
-  assert.equal(new URL(page.url()).hash, '#spaces');
+  await page.waitForURL('**/memory-viewer/#spaces');
   assert.equal(await name.inputValue(), '未保存的空间');
-  await page.getByRole('link', {name:'导入导出'}).click();
+  await page.goBack();
+  assert.equal(new URL(page.url()).hash, '#migration');
   await page.getByRole('button', {name:'放弃更改'}).click();
-  await page.waitForURL('**/memory-viewer/#migration');
   await page.frameLocator('#migration-frame').getByRole('tab', {name:'导出记忆'}).waitFor();
+  await page.goForward();
+  await page.waitForURL('**/memory-viewer/#spaces');
+  assert.equal(await name.inputValue(), '');
+  await page.goBack();
+  await page.waitForURL('**/memory-viewer/#migration');
+  await page.goBack();
+  await page.waitForURL('**/memory-viewer/#memory');
 });
 
 test('a delayed migration login cannot clear a team space draft without confirmation', async t => {
@@ -113,6 +121,45 @@ test('a delayed migration login cannot clear a team space draft without confirma
   await panel.getByRole('button', {name:'连接当前实例'}).click();
   await panel.getByRole('tab', {name:'导出记忆'}).waitFor();
   assert.equal(await page.evaluate(() => sessionStorage.getItem('ogmemory-viewer-api-key')), 'root-key');
+});
+
+test('migration and cross-tab key updates use one draft confirmation', async t => {
+  let allowLogin, markRequested;
+  const pendingLogin = new Promise(resolve => { allowLogin = resolve; });
+  const requested = new Promise(resolve => { markRequested = resolve; });
+  t.after(() => allowLogin());
+  const page = await viewer(t, async route => {
+    if (route.request().headers()['x-api-key'] === 'root-key') {
+      markRequested();
+      await pendingLogin;
+      return route.fulfill({json:status([])});
+    }
+    return route.fulfill({status:401,json:{error:'需要 ROOT 密钥'}});
+  }, {}, '/memory-viewer/#migration');
+  const panel = page.frameLocator('#migration-frame');
+  await panel.locator('#root-key').fill('root-key');
+  await panel.getByRole('button', {name:'连接当前实例'}).click();
+  await requested;
+  await page.locator('.app-sidebar [data-view="spaces"]').click();
+  await page.getByRole('textbox', {name:'团队空间名称'}).fill('未保存的空间');
+  allowLogin();
+  const dialog = page.getByRole('dialog', {name:'放弃未保存的更改？'});
+  await dialog.waitFor();
+  await page.evaluate(() => new Promise(resolve => {
+    const sender = new BroadcastChannel('ogmemory-viewer-api-key-sync');
+    const receiver = new BroadcastChannel('ogmemory-viewer-api-key-sync');
+    receiver.addEventListener('message', () => {
+      sender.close();
+      receiver.close();
+      resolve();
+    }, { once: true });
+    sender.postMessage({type:'update', apiKey:'cross-tab-key'});
+  }));
+  assert.equal(await page.locator('dialog.space-delete-dialog[open]').count(), 1);
+  assert.equal(await page.evaluate(() => sessionStorage.getItem('ogmemory-viewer-api-key')), null);
+  await dialog.getByRole('button', {name:'放弃更改'}).click();
+  await dialog.waitFor({state:'hidden'});
+  assert.equal(await page.evaluate(() => sessionStorage.getItem('ogmemory-viewer-api-key')), 'cross-tab-key');
 });
 
 function status(jobs, maintenance = null) {
