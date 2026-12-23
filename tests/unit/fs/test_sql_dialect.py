@@ -733,12 +733,13 @@ def test_bounded_text_schema_only_migrates_requested_columns(mode, expected):
 def test_tool_artifact_insert_binds_names_independently_of_mapping_order(dialect_name, monkeypatch):
     import json
     import re
+    from copy import deepcopy
     from datetime import datetime
 
     from fs.sql_adapter.dialect import ToolResultArtifactInsert
 
     cursor = _Cursor()
-    row = ToolResultArtifactInsert(
+    input_values = dict(
         owner_agent_id="agent-id",
         owner_user_id="user-id",
         session_id="session-id",
@@ -749,8 +750,12 @@ def test_tool_artifact_insert_binds_names_independently_of_mapping_order(dialect
         content_sha256="content-digest",
         created_at="2026-01-02T03:04:05+00:00",
     )
-    named_fields = row.sql_parameters()
-    reverse_order = dict(reversed(tuple(named_fields.items())))
+    # Take the expectation from the fixture before production code can mutate it.
+    expected_values = deepcopy(input_values)
+    row = ToolResultArtifactInsert(**input_values)
+    serialized = row.sql_parameters()
+    assert serialized == expected_values
+    reverse_order = dict(reversed(tuple(serialized.items())))
     monkeypatch.setattr(ToolResultArtifactInsert, "sql_parameters", lambda self: reverse_order.copy())
     dialect = resolve_sql_dialect(dialect_name)
     assert dialect.insert_tool_result_artifact(cursor, row) is True
@@ -777,7 +782,7 @@ def test_tool_artifact_insert_binds_names_independently_of_mapping_order(dialect
         # Resolve each MERGE target through its VALUES reference and SELECT alias.
         assert all(value.startswith("source.") for value in values)
         bound_fields = [source_bindings[value.removeprefix("source.")] for value in values]
-        assert set(source_bindings.values()) == named_fields.keys()
+        assert set(source_bindings.values()) == input_values.keys()
     else:
         bound_fields = []
         for value in values:
@@ -787,15 +792,14 @@ def test_tool_artifact_insert_binds_names_independently_of_mapping_order(dialect
 
     assert len(target_columns) == len(set(target_columns))
     column_bindings = dict(zip(target_columns, bound_fields, strict=True))
-    assert column_bindings == {name: name for name in named_fields}
+    assert column_bindings == {name: name for name in input_values}
     assert tuple(args) == tuple(reverse_order)
     stored_values = {column: args[parameter] for column, parameter in column_bindings.items()}
-    expected_values = named_fields.copy()
     if dialect_name == "mysql":
         stored_values["metadata"] = json.loads(stored_values["metadata"])
         expected_values["created_at"] = datetime(2026, 1, 2, 3, 4, 5)
     else:
-        assert stored_values["metadata"] is row.metadata
+        assert stored_values["metadata"] is input_values["metadata"]
     assert stored_values == expected_values
     if dialect_name == "opengauss":
         assert "ogmemory_tool_result_agent_key(%(owner_agent_id)s::text)::varchar AS owner_agent_id" in statement
