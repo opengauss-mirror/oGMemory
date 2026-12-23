@@ -7,6 +7,7 @@ const {chromium} = require('playwright');
 const origin = 'http://localhost:18091';
 const assets = path.join(__dirname, '../../server/memory_viewer_static');
 const time = 1700000000;
+const requestTimeout = 10_000;
 let browser;
 before(async () => { browser = await chromium.launch({executablePath:process.env.CHROME_PATH}); });
 after(async () => { await browser?.close(); });
@@ -34,6 +35,16 @@ async function viewer(t, api, options = {}, start = '/memory-viewer/migration?em
   });
   await page.goto(origin + start);
   return page;
+}
+
+async function submitRootLogin(page, panel) {
+  await panel.locator('#root-key').fill('root-key');
+  await Promise.all([
+    page.waitForRequest(request => request.method() === 'GET'
+      && new URL(request.url()).pathname === '/api/v1/migration/status'
+      && request.headers()['x-api-key'] === 'root-key', {timeout:requestTimeout}),
+    panel.getByRole('button', {name:'连接当前实例'}).click(),
+  ]);
 }
 
 test('migration keeps the live viewer sidebar and supports history navigation', async t => {
@@ -108,21 +119,17 @@ test('canceling consecutive fragment changes restores the original draft entry',
 });
 
 test('a delayed migration login cannot clear a team space draft without confirmation', async t => {
-  let releaseLogin, markRequested;
+  let releaseLogin;
   const pendingLogin = new Promise(resolve => { releaseLogin = resolve; });
-  const requested = new Promise(resolve => { markRequested = resolve; });
   t.after(() => releaseLogin());
   const page = await viewer(t, async route => {
     if (route.request().headers()['x-api-key'] !== 'root-key')
       return route.fulfill({status:401,json:{error:'需要 ROOT 密钥'}});
-    markRequested();
     await pendingLogin;
     return route.fulfill({json:status([])});
   }, {}, '/memory-viewer/#migration');
   const panel = page.frameLocator('#migration-frame');
-  await panel.locator('#root-key').fill('root-key');
-  await panel.getByRole('button', {name:'连接当前实例'}).click();
-  await requested;
+  await submitRootLogin(page, panel);
   await page.locator('.app-sidebar [data-view="spaces"]').click();
   const name = page.getByRole('textbox', {name:'团队空间名称'});
   await name.fill('未保存的空间');
@@ -140,37 +147,38 @@ test('a delayed migration login cannot clear a team space draft without confirma
 });
 
 test('migration and cross-tab key updates use one draft confirmation', async t => {
-  let allowLogin, markRequested;
+  let allowLogin;
   const pendingLogin = new Promise(resolve => { allowLogin = resolve; });
-  const requested = new Promise(resolve => { markRequested = resolve; });
   t.after(() => allowLogin());
   const page = await viewer(t, async route => {
     if (route.request().headers()['x-api-key'] === 'root-key') {
-      markRequested();
       await pendingLogin;
       return route.fulfill({json:status([])});
     }
     return route.fulfill({status:401,json:{error:'需要 ROOT 密钥'}});
   }, {}, '/memory-viewer/#migration');
   const panel = page.frameLocator('#migration-frame');
-  await panel.locator('#root-key').fill('root-key');
-  await panel.getByRole('button', {name:'连接当前实例'}).click();
-  await requested;
+  await submitRootLogin(page, panel);
   await page.locator('.app-sidebar [data-view="spaces"]').click();
   await page.getByRole('textbox', {name:'团队空间名称'}).fill('未保存的空间');
   allowLogin();
   const dialog = page.getByRole('dialog', {name:'放弃未保存的更改？'});
   await dialog.waitFor();
-  await page.evaluate(() => new Promise(resolve => {
+  await page.evaluate(timeout => new Promise((resolve, reject) => {
     const sender = new BroadcastChannel('ogmemory-viewer-api-key-sync');
     const receiver = new BroadcastChannel('ogmemory-viewer-api-key-sync');
+    const closeChannels = () => { sender.close(); receiver.close(); };
+    const timer = setTimeout(() => {
+      closeChannels();
+      reject(new Error('Cross-tab API key update was not delivered'));
+    }, timeout);
     receiver.addEventListener('message', () => {
-      sender.close();
-      receiver.close();
+      clearTimeout(timer);
+      closeChannels();
       resolve();
     }, { once: true });
     sender.postMessage({type:'update', apiKey:'cross-tab-key'});
-  }));
+  }), requestTimeout);
   assert.equal(await page.locator('dialog.space-delete-dialog[open]').count(), 1);
   assert.equal(await page.evaluate(() => sessionStorage.getItem('ogmemory-viewer-api-key')), null);
   await dialog.getByRole('button', {name:'放弃更改'}).click();
@@ -183,17 +191,18 @@ test('a clean team space refresh does not block navigation or alter migration hi
   await page.locator('.app-sidebar [data-view="spaces"]').click();
   await page.getByRole('textbox', {name:'团队空间名称'}).waitFor();
 
-  let releaseRefresh, markRequested;
+  let releaseRefresh;
   const held = new Promise(resolve => { releaseRefresh = resolve; });
-  const requested = new Promise(resolve => { markRequested = resolve; });
   t.after(() => releaseRefresh());
   await page.route(url => url.pathname === '/management/spaces', async route => {
-    markRequested();
     await held;
     await route.fulfill({json:{items:[]}});
   });
-  await page.locator('#refresh-button').click();
-  await requested;
+  await Promise.all([
+    page.waitForRequest(request => request.method() === 'GET'
+      && new URL(request.url()).pathname === '/management/spaces', {timeout:requestTimeout}),
+    page.locator('#refresh-button').click(),
+  ]);
   await page.locator('.app-sidebar [data-view="dashboard"]').click();
   await page.locator('#dashboard-view').waitFor({timeout:5000});
   await page.goBack();
@@ -208,14 +217,12 @@ test('a clean team space refresh does not block navigation or alter migration hi
 
 for (const loginFirst of [false, true]) {
   test(`browser back and migration login serialize draft decisions (login first: ${loginFirst})`, async t => {
-    let releaseLogin, markRequested;
+    let releaseLogin;
     const pendingLogin = new Promise(resolve => { releaseLogin = resolve; });
-    const requested = new Promise(resolve => { markRequested = resolve; });
     t.after(() => releaseLogin());
     const page = await viewer(t, async route => {
       if (route.request().headers()['x-api-key'] !== 'root-key')
         return route.fulfill({status:401,json:{error:'需要 ROOT 密钥'}});
-      markRequested();
       await pendingLogin;
       return route.fulfill({json:status([])});
     }, {}, '/memory-viewer/#migration');
@@ -225,9 +232,7 @@ for (const loginFirst of [false, true]) {
         if (event.data?.type === 'memory-migration:login') document.body.dataset.testLoginReceived = 'true';
       });
     });
-    await panel.locator('#root-key').fill('root-key');
-    await panel.getByRole('button', {name:'连接当前实例'}).click();
-    await requested;
+    await submitRootLogin(page, panel);
     await page.locator('.app-sidebar [data-view="spaces"]').click();
     await page.getByRole('textbox', {name:'团队空间名称'}).fill('未保存的空间');
     const dialog = page.getByRole('dialog', {name:'放弃未保存的更改？'});
@@ -281,11 +286,14 @@ test('selected task owns its feedback, confirmation, path and download', async t
   assert.match(await plan.textContent(), /2023.*耗时 12 秒/);
   await plan.click(); await page.waitForFunction(()=>!document.querySelector('#import').disabled);
   assert.equal(await page.locator('#task-error').textContent(), '');
-  const confirmation = new Promise(resolve => page.once('dialog',async dialog => {
-    const text = dialog.message(); await dialog.dismiss(); resolve(text);
-  }));
-  await page.click('#import');
-  const text = await confirmation;
+  const [text] = await Promise.all([
+    page.waitForEvent('dialog', {timeout:requestTimeout}).then(async dialog => {
+      const message = dialog.message();
+      await dialog.dismiss();
+      return message;
+    }),
+    page.click('#import'),
+  ]);
   for (const detail of [origin,'team.tar.gz','artifact','新增 8','重复 2','冲突 3','业务读写将暂停'])
     assert.ok(text.includes(detail), detail);
   await page.getByRole('button',{name:/导出.*saved\.tar\.gz/}).click();
