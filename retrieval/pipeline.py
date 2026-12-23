@@ -18,7 +18,7 @@ import sqlite3
 import time
 from concurrent.futures import ThreadPoolExecutor, wait
 from contextvars import copy_context
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from threading import Event
 
 from core.errors import AccessDeniedError, EmbeddingError, NodeBrokenError, NodeNotFoundError
@@ -46,19 +46,27 @@ from retrieval.edge_retrieval_contract import (
     matches_context_type,
 )
 from retrieval.graph_retriever import GraphRetrievalReport, OneHopRetriever
-from retrieval.hierarchical_searcher import HierarchicalSearcher
+from retrieval.hierarchical_searcher import ExpandWorkItem, HierarchicalSearcher
 from retrieval.hotness import blend_hotness
 from retrieval.identity import memory_identity, memory_unit_key
 from retrieval.query_planner import QueryPlanner, sanitize_query
 from retrieval.result_ranker import ResultRanker, _vec_to_leaf
 from retrieval.scene_stage import SceneRetrievalStage
 from retrieval.owner_scope import is_inaccessible_owner_space
-from retrieval.seed_retriever import RetrievalConfigError, SeedRetriever
+from retrieval.seed_retriever import RetrievalConfigError, SeedRetriever, PreparedSeedSearch
 from retrieval.trace import RetrievalTrace, TraceTimer, search_phase
 from scene.retrieval import SceneRanker, SceneSearchSource, select_scene_evidence
 
 logger = logging.getLogger(__name__)
 _SEED_POOL = ThreadPoolExecutor(max_workers=8, thread_name_prefix="retrieval-seed")
+
+
+@dataclass
+class SeedWorkItem:
+    query: TypedQuery
+    prepared_filters: PreparedSeedSearch | None
+    accessible: bool
+    trace: RetrievalTrace
 
 
 def submit_joined_read(pool, futures, fn, *args, **kwargs):
@@ -76,6 +84,15 @@ def submit_joined_read(pool, futures, fn, *args, **kwargs):
         allowed = True
     finally:
         gate.set()
+
+
+def _supports_batch_expand(searcher: HierarchicalSearcher) -> bool:
+    return (
+        getattr(type(searcher), "expand", None) is HierarchicalSearcher.expand
+        and "expand" not in vars(searcher)
+        and callable(getattr(searcher, "prefetch", None))
+        and callable(getattr(searcher, "expand_item", None))
+    )
 
 
 class RetrievalPipeline:
@@ -168,16 +185,23 @@ class RetrievalPipeline:
         dreaming = isinstance(self._context_reader, ContextReader) and self._context_reader.uses_dreaming
         scene_stage = (self._scene_stage.bind(ctx, typed_queries, trace)
                        if scene_enabled and self._scene_stage else None)
-        for tq, sr in zip(typed_queries, all_seed_results):
-            reserve = None
+        items = []
+        for tq, sr in zip(typed_queries, all_seed_results, strict=True):
             limit = candidate_top_k(self.cfg, tq.top_k, fallback_top_k=tq.top_k)
             if getattr(self._context_reader, "uses_dreaming", False) is True:
                 limit = max(limit, self.cfg.global_search_topk)
-            leaves = self._run_expand(
-                tq, sr, ctx, trace,
-                limit=limit, mode=mode,
-                score_threshold=score_threshold,
-            )
+            items.append(ExpandWorkItem(tq, sr, limit, mode, score_threshold))
+        searcher = self.hierarchical_searcher
+        use_batch_expand = False
+        if self.cfg.expand_hierarchy and len(items) > 1 and searcher is not None:
+            use_batch_expand = _supports_batch_expand(searcher)
+            if use_batch_expand:
+                with search_phase("hierarchical"):
+                    searcher.prefetch(items, ctx)
+        for item in items:
+            tq, sr = item.typed_query, item.seed_result
+            reserve = None
+            leaves = self._run_expand(item, ctx, trace, use_batch_expand)
             if scene_stage is not None:
                 is_visible = getattr(self._context_reader, "is_visible", None)
                 if callable(is_visible):
@@ -533,51 +557,59 @@ class RetrievalPipeline:
 
         embed_query = getattr(self.seed_retriever, "embed_query", None)
         prepare = getattr(type(self.seed_retriever), "_prepare_seed_filters", None)
-        prepared = []
+        parallel = len(queries) >= 2 and callable(embed_query) and active_session_guard() is None
+        items = []
         for tq in queries:
             prepared_filters = prepare(self.seed_retriever, tq, ctx) if callable(prepare) else None
-            owner_space = (
-                prepared_filters.filters.get("owner_space")
-                if prepared_filters is not None
-                else None
-            )
-            prepared.append((tq, prepared_filters, not is_inaccessible_owner_space(owner_space)))
+            owner_space = prepared_filters.filters.get("owner_space") if prepared_filters is not None else None
+            items.append(SeedWorkItem(
+                query=tq,
+                prepared_filters=prepared_filters,
+                accessible=not is_inaccessible_owner_space(owner_space),
+                trace=RetrievalTrace(request_id=trace.request_id) if parallel else trace,
+            ))
 
-        if len(queries) < 2 or not callable(embed_query) or active_session_guard() is not None:
+        if not parallel:
             results = []
-            for tq, prepared_filters, accessible in prepared:
+            for item in items:
+                text = item.query.text
                 result = self._run_seed(
-                    tq, ctx, trace, mode=mode, query_vector=query_vectors.get(tq.text),
-                    prepared_filters=prepared_filters,
+                    item.query, ctx, item.trace, mode=mode, query_vector=query_vectors.get(text),
+                    prepared_filters=item.prepared_filters,
                 )
-                if accessible and (result.query_vector or tq.text not in query_vectors):
-                    query_vectors[tq.text] = result.query_vector
+                if item.accessible and (result.query_vector or text not in query_vectors):
+                    query_vectors[text] = result.query_vector
                 results.append(result)
             return results
 
         with TraceTimer("query_embedding") as st:
-            for tq, _, accessible in prepared:
-                if accessible and tq.text not in query_vectors:
-                    query_vectors[tq.text] = embed_query(tq.text)
+            for item in items:
+                text = item.query.text
+                if item.accessible and text not in query_vectors:
+                    query_vectors[text] = embed_query(text)
                     st.input_count += 1
             st.output_count = st.input_count
         trace.add_stage(st)
-        branch_traces = [RetrievalTrace(request_id=trace.request_id) for _ in queries]
+        if (type(self.seed_retriever) is SeedRetriever
+                and all(item.accessible and item.query.text == items[0].query.text for item in items)):
+            self.seed_retriever.batch_vector_hits(
+                [item.prepared_filters for item in items], query_vectors[items[0].query.text],
+            )
         run_seed = self._bind_joined_read(self._run_seed) if self._bind_joined_read else self._run_seed
         futures = []
         try:
-            for (tq, prepared_filters, accessible), branch_trace in zip(prepared, branch_traces):
+            for item in items:
                 submit_joined_read(
-                    _SEED_POOL, futures, run_seed, tq, ctx, branch_trace,
-                    mode=mode, query_vector=query_vectors[tq.text] if accessible else [],
-                    prepared_filters=prepared_filters,
+                    _SEED_POOL, futures, run_seed, item.query, ctx, item.trace,
+                    mode=mode, query_vector=query_vectors[item.query.text] if item.accessible else [],
+                    prepared_filters=item.prepared_filters,
                 )
             results = [future.result() for future in futures]
         finally:
             if futures:
                 wait(futures)
-        for branch_trace in branch_traces:
-            for stage in branch_trace.stages:
+        for item in items:
+            for stage in item.trace.stages:
                 trace.add_stage(stage)
         return results
 
@@ -623,7 +655,9 @@ class RetrievalPipeline:
         trace.add_stage(st)
         return result
 
-    def _run_expand(self, tq, sr, ctx, trace, *, limit, mode, score_threshold) -> list[LeafHit]:
+    def _run_expand(self, item: ExpandWorkItem, ctx, trace, use_batch_expand: bool) -> list[LeafHit]:
+        tq, sr, limit = item.typed_query, item.seed_result, item.limit
+        score_threshold = item.score_threshold
         threshold = self.cfg.default_score_threshold if score_threshold is None else score_threshold
         if not self.cfg.expand_hierarchy:
             with TraceTimer("direct_retrieval") as st:
@@ -659,10 +693,12 @@ class RetrievalPipeline:
             with TraceTimer("hierarchical") as st:
                 st.input_count = len(sr.starting_points) + len(sr.initial_candidates)
                 try:
-                    leaves = self.hierarchical_searcher.expand(
-                        tq, sr, ctx,
-                        limit=limit, mode=mode, score_threshold=score_threshold,
-                    )
+                    if use_batch_expand and item.has_prefetch_state:
+                        leaves = self.hierarchical_searcher.expand_item(item, ctx)
+                    else:
+                        leaves = self.hierarchical_searcher.expand(
+                            tq, sr, ctx, limit=limit, mode=item.mode, score_threshold=score_threshold,
+                        )
                     leaves = self._refresh_projection_scores(leaves, sr.query_vector, ctx, threshold, query=tq.text, blend=True)
                 except Exception as exc:
                     logger.error("[hierarchical] expand failed: %s", exc, exc_info=True)

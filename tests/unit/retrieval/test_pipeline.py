@@ -350,3 +350,108 @@ class TestPipeline:
         assert [(hit.ranking_score, hit.metadata.get("unit_key")) for hit in hits] == [
             (0.95, "first"), (0.9, None), (0.8, "second"),
         ]
+
+
+def test_batch_backend_uses_instance_expand_for_each_route(ctx, monkeypatch):
+    from unittest.mock import Mock
+
+    index = InMemoryVectorIndex()
+    monkeypatch.setattr(index, "search_vector_batch", lambda vector, requests: [[], []], raising=False)
+    pipe = _build_pipeline(index, MockEmbedder(), RetrievalConfig(expand_hierarchy=True))
+    queries = [TypedQuery("topic", "MEMORY", [c], top_k=3) for c in ("a", "b")]
+    seed = SeedResult(starting_points=[SeedHit(uri="parent", level=1, score=.9)], query_vector=[1.])
+    monkeypatch.setattr(pipe, "_run_planner", Mock(return_value=queries))
+    monkeypatch.setattr(pipe, "_run_seeds", Mock(return_value=[seed, seed]))
+    hooks = Mock()
+    hooks.expand.return_value = []
+    for name in ("prefetch", "expand_item", "expand"):
+        monkeypatch.setattr(pipe.hierarchical_searcher, name, getattr(hooks, name))
+
+    pipe.run("topic", ctx)
+    assert [c[0] for c in hooks.mock_calls] == ["expand", "expand"]
+    assert [c.args[0] for c in hooks.expand.call_args_list] == queries
+
+
+@pytest.mark.parametrize("change", ["vector", "categories", "context_type", "limit"])
+def test_prepared_search_refreshes_changed_inputs(ctx, change):
+    from unittest.mock import Mock
+
+    index = Mock()
+    index.search_vector_batch.return_value = [[SeedHit(uri="first", level=2, score=.9)]]
+    index.search_by_vector.return_value = [SeedHit(uri="updated", level=2, score=.9)]
+    cfg = RetrievalConfig(hybrid_enabled=False, global_search_topk=20, candidate_pool_enabled=False)
+    seeds = SeedRetriever(index, MockEmbedder(), cfg)
+    query = TypedQuery("topic", "MEMORY", ["profile"], top_k=3)
+    prepared = seeds._prepare_seed_filters(query, ctx)
+    vector = (1.0,)
+    seeds.batch_vector_hits([prepared], vector)
+    result = seeds._search_prepared(prepared, query, ctx, query_vector=vector)
+    assert result.initial_candidates[0].uri == "first"
+
+    if change == "vector":
+        vector = (2.0,)
+    elif change == "categories":
+        query.categories = ["preferences"]
+    elif change == "context_type":
+        query.context_type = "RESOURCE"
+    else:
+        cfg.global_search_topk = 30
+
+    result = seeds._search_prepared(prepared, query, ctx, query_vector=vector)
+    assert result.initial_candidates[0].uri == "updated"
+    args = index.search_by_vector.call_args.kwargs
+    assert args["query_vector"] == vector
+    assert args["filters"]["category"] == query.categories
+    assert args["filters"]["context_type"] == query.context_type
+    assert args["top_k"] == cfg.global_search_topk
+
+
+@pytest.mark.parametrize("count", [1, 3, None], ids=["short", "extra", "error"])
+def test_seed_batch_falls_back_for_every_route(ctx, count):
+    batches = []
+    calls = []
+
+    class BatchIndex(InMemoryVectorIndex):
+        def search_vector_batch(self, vector, requests):
+            batches.append([r.filters["category"][0] for r in requests])
+            if count is None:
+                raise RuntimeError("batch failed")
+            return [[] for _ in range(count)]
+
+        def search_by_vector(self, query_vector, filters, top_k):
+            category = filters["category"][0]
+            calls.append(category)
+            return [SeedHit(uri=category, level=2, score=.9)]
+
+    cfg = RetrievalConfig(hybrid_enabled=False, expand_hierarchy=False)
+    pipeline = _build_pipeline(BatchIndex(), MockEmbedder(), cfg)
+    queries = [TypedQuery(text="topic", context_type="MEMORY", categories=[c], top_k=3)
+               for c in ("a", "b")]
+    results = pipeline._run_seeds(queries, ctx, RetrievalTrace(), mode="quick", query_vectors={})
+
+    assert batches == [["a", "b"]]
+    assert sorted(calls) == ["a", "b"]
+    assert [result.initial_candidates[0].uri for result in results] == ["a", "b"]
+
+
+def test_prepared_seed_fallback_uses_current_filters_for_vector_and_bm25(ctx):
+    from unittest.mock import Mock
+
+    index = Mock(spec=["search_by_vector", "search_vector_batch"])
+    index.search_vector_batch.return_value = None
+    index.search_by_vector.return_value = [SeedHit(uri="updated", level=2, score=.9)]
+    bm25 = Mock(spec=["doc_count", "search"], doc_count=1)
+    bm25.search.return_value = []
+    cfg = RetrievalConfig(hybrid_enabled=False, expand_hierarchy=False)
+    seeds = SeedRetriever(index, MockEmbedder(), cfg, bm25_index=bm25)
+    query = TypedQuery(text="topic", context_type="MEMORY", categories=["profile"], top_k=5)
+    prepared = seeds._prepare_seed_filters(query, ctx)
+    query.categories.append("preferences")
+    query.categories = ["profile"]
+    assert seeds._resolve_filters(prepared)["category"] == ["profile"]
+    query.categories = ["preferences"]
+    assert seeds.batch_vector_hits([prepared], (1.0,)) is None
+    result = seeds._search_prepared(prepared, query, ctx, query_vector=(1.0,))
+    assert result.initial_candidates[0].uri == "updated"
+    assert index.search_by_vector.call_args.kwargs["filters"]["category"] == ["preferences"]
+    assert bm25.search.call_args.kwargs["filters"]["category"] == ["preferences"]
