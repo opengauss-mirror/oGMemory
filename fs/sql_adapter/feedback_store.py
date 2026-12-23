@@ -60,7 +60,7 @@ def _scope(ctx):
     )
 
 
-def _bind(ctx, data, *, require_agent=True):
+def _bind(ctx, data):
     active = current_tenant_scope()
     if active and active.account_id != ctx.account_id:
         raise AccessDeniedError("feedback", ctx.account_id, "unrelated database account")
@@ -69,23 +69,38 @@ def _bind(ctx, data, *, require_agent=True):
         and active.scope_mode == "strict"
         and (
             active.user_id != ctx.user_id
-            or (require_agent and active.agent_id and active.agent_id != ctx.agent_id)
-            or (
-                not feedback_owners(ctx).issubset(active.owner_spaces)
-                if require_agent
-                else ctx.user_space_name() not in active.owner_spaces
-            )
+            or (active.agent_id and active.agent_id != ctx.agent_id)
+            or not feedback_owners(ctx).issubset(active.owner_spaces)
+        )
+    ):
+        raise AccessDeniedError("feedback", ctx.account_id, "unrelated database scope")
+    scope = _scope(ctx)
+    if (
+        not ctx.account_id
+        or not ctx.user_id
+        or not ctx.agent_id
+        or any(data.get(k, v) != v for k, v in scope.items())
+    ):
+        raise AccessDeniedError("feedback", ctx.account_id, "unrelated scope")
+    return data | scope
+
+
+def _bind_user_erasure(ctx):
+    """Authorize account+user erasure scope for delete_session/delete_user without requiring agent_id."""
+    active = current_tenant_scope()
+    if active and active.account_id != ctx.account_id:
+        raise AccessDeniedError("feedback", ctx.account_id, "unrelated database account")
+    if (
+        active
+        and active.scope_mode == "strict"
+        and (
+            active.user_id != ctx.user_id
+            or ctx.user_space_name() not in active.owner_spaces
         )
     ):
         raise AccessDeniedError("feedback", ctx.account_id, "unrelated database scope")
     if not ctx.account_id or not ctx.user_id:
         raise AccessDeniedError("feedback", ctx.account_id, "unrelated scope")
-    if not require_agent:
-        return data
-    scope = _scope(ctx)
-    if not ctx.agent_id or any(data.get(k, v) != v for k, v in scope.items()):
-        raise AccessDeniedError("feedback", ctx.account_id, "unrelated scope")
-    return data | scope
 
 
 def scoped_observation(ctx, row):
@@ -494,8 +509,7 @@ class SQLFeedbackStore(PoolAdapterMixin):
                 ensure_schema(conn, self.sql_dialect)
 
     @contextmanager
-    def _cursor(self, ctx, *, write=True, if_present=False, nowait=False, require_agent=True):
-        _bind(ctx, {}, require_agent=require_agent)
+    def _open_cursor(self, ctx, *, write=True, if_present=False, nowait=False):
         with self._connection_transaction(write=write) as conn:
             self.bind_tenant(conn, ctx.account_id)
             with conn.cursor() as cur:
@@ -505,6 +519,18 @@ class SQLFeedbackStore(PoolAdapterMixin):
                 if write:
                     _lock(cur, ctx.account_id, self.sql_dialect, nowait=nowait)
                 yield cur
+
+    @contextmanager
+    def _cursor(self, ctx, *, write=True, if_present=False, nowait=False):
+        _bind(ctx, {})
+        with self._open_cursor(ctx, write=write, if_present=if_present, nowait=nowait) as cur:
+            yield cur
+
+    @contextmanager
+    def _user_erasure_cursor(self, ctx, *, if_present=False):
+        _bind_user_erasure(ctx)
+        with self._open_cursor(ctx, write=True, if_present=if_present) as cur:
+            yield cur
 
     @staticmethod
     def _records(cur, ctx, run_id, watermark=None, *, kinds=()):
@@ -1334,7 +1360,7 @@ class SQLFeedbackStore(PoolAdapterMixin):
         )
 
     def delete_session(self, ctx, session_id):
-        with self._cursor(ctx, if_present=True, require_agent=False) as cur:
+        with self._user_erasure_cursor(ctx, if_present=True) as cur:
             if cur is None:
                 return
             if self.sql_dialect.table_exists(cur, "feedback_sessions"):
@@ -1368,7 +1394,7 @@ class SQLFeedbackStore(PoolAdapterMixin):
                 self._redact_runs(cur, ctx, affected, session=session_id)
 
     def delete_user(self, ctx):
-        with self._cursor(ctx, require_agent=False) as cur:
+        with self._user_erasure_cursor(ctx) as cur:
             self.delete_user_in_transaction(cur, ctx.account_id, ctx.user_id, self.sql_dialect)
 
     @staticmethod

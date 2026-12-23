@@ -842,6 +842,33 @@ class AGFSTraceEventStore:
     def _due(candidate: dict) -> bool:
         return _parse_time(candidate.get("next_attempt_at")) <= _now()
 
+    def find_event(
+        self,
+        *,
+        event_id: str,
+        account_id: str,
+        owner_space: str,
+        agent_id: str,
+        session_id: str,
+        hook_type: str,
+    ) -> dict | None:
+        """Return an already-persisted authenticated trace event without consuming write quota."""
+        with self._lock:
+            existing = self._read_record(account_id, "events", event_id, session_id)
+            if existing is None or (
+                existing.get("owner_space"),
+                existing.get("agent_id"),
+                existing.get("hook_type"),
+            ) != (owner_space, agent_id, hook_type):
+                return None
+            return {
+                "ok": True,
+                "event_id": existing["event_id"],
+                "uri": existing["uri"],
+                "event_index": int(existing["event_index"]),
+                "inserted": False,
+            }
+
     def insert(
         self,
         *,

@@ -392,6 +392,24 @@ def test_mcp_candidate_filters_and_truncation_are_explained(recall):
     result = query_memory(service, **options)
     assert result["hits"][0]["abstract"] == hits[0].abstract and not result["hits"][0]["grounding"]
     assert [c["reason"] for c in store.records[result["retrieval_id"]]["candidates"]] == ["truncated", "type_filter"]
+    # Optional feedback IDs never push a previously-fitting search or unit read over mcp_max_response_chars.
+    hits[0].metadata.pop("grounding", None)
+    hits[0].abstract = "Export summary " * 15
+    service._cfg.mcp_max_response_chars = 10_000
+    base_search = query_memory(service, query=params["query"], types=["tool_evidence"], top_k=1, request_context=params["_ctx"])
+    service._cfg.mcp_max_response_chars = len(json.dumps(base_search, ensure_ascii=False))
+    bounded_search = query_memory(service, **options)
+    assert len(json.dumps(bounded_search, ensure_ascii=False)) <= service._cfg.mcp_max_response_chars
+    assert store.records[bounded_search["retrieval_id"]]["truncated"] is True
+    node.metadata["structured_fields"]["units"][0]["content"] = "Export instructions " * 20
+    service._cfg.mcp_max_response_chars = 10_000
+    read_uri = "ogmemory://memories/tool_evidence/export"
+    base_read = read_memory(service, uri=read_uri, unit_key="first", request_context=params["_ctx"])
+    service._cfg.mcp_max_response_chars = len(json.dumps(base_read, ensure_ascii=False))
+    bounded_read = read_memory(service, uri=read_uri, unit_key="first", request_context=params["_ctx"], include_feedback_ids=True)
+    assert len(json.dumps(bounded_read, ensure_ascii=False)) <= service._cfg.mcp_max_response_chars
+    read_item, = store.records[bounded_read["retrieval_id"]]["items"]
+    assert store.records[bounded_read["retrieval_id"]]["truncated"] is True and read_item["body_chars"] == len(bounded_read["content"])
 
 
 def test_failed_search_preserves_error_and_records_no_query_or_body(recall):

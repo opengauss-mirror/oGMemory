@@ -284,6 +284,31 @@ class SQLTraceEventStore(PoolAdapterMixin):
             "inserted": inserted,
         }
 
+    def find_event(
+        self,
+        *,
+        event_id: str,
+        account_id: str,
+        owner_space: str,
+        agent_id: str,
+        session_id: str,
+        hook_type: str,
+    ) -> dict | None:
+        """Return an already-persisted authenticated trace event without consuming write quota."""
+        with self._connection_transaction(write=False) as conn:
+            self._bind_tenant(conn, account_id)
+            with conn.cursor() as cur:
+                cur.execute(
+                    "SELECT event_id, uri, event_index FROM trace_events "
+                    "WHERE account_id = %s AND owner_space = %s AND agent_id = %s "
+                    "AND session_id = %s AND event_id = %s AND hook_type = %s",
+                    (account_id, owner_space, agent_id, session_id, event_id, hook_type),
+                )
+                row = cur.fetchone()
+        if row is None:
+            return None
+        return {"ok": True, "event_id": row[0], "uri": row[1], "event_index": int(row[2]), "inserted": False}
+
     def finalize_session(
         self,
         *,

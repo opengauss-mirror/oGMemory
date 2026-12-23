@@ -6722,7 +6722,27 @@ class MemoryService:
             }
 
         try:
-            _service_billing_check_quota(self, ctx, MeterKey.OP_TRACE_INGEST)
+            lookup = getattr(store, "find_event", None)
+            lookup_kwargs = dict(
+                event_id=event_id,
+                account_id=ctx.account_id,
+                owner_space=ctx.user_space_name(),
+                agent_id=ctx.agent_id,
+                session_id=session_id,
+                hook_type=hook_type,
+            )
+            if hook_type in ("turn_end", "Stop") and callable(lookup):
+                existing = lookup(**lookup_kwargs)
+                if isinstance(existing, dict) and existing.get("ok") is True and "event_index" in existing:
+                    return existing
+            try:
+                _service_billing_check_quota(self, ctx, MeterKey.OP_TRACE_INGEST)
+            except QuotaExceededError:
+                if hook_type not in ("turn_end", "Stop") and callable(lookup):
+                    existing = lookup(**lookup_kwargs)
+                    if isinstance(existing, dict) and existing.get("ok") is True and "event_index" in existing:
+                        return existing
+                raise
             if hook_type in ("turn_end", "Stop"):
                 if (feedback_store := MemoryService._feedback_store_if_enabled(self, ctx)) is not None:
                     bound_gen = str(params.get("feedbackSessionGeneration") or "").strip() or (
@@ -6843,27 +6863,23 @@ class MemoryService:
             feedback_store = MemoryService._feedback_store_if_enabled(self, ctx)
             explicit_generation = str(params.get("feedbackSessionGeneration") or "").strip() or None
             finalized = store.finalize_session(**finalize_kwargs)
-            has_persisted_gen = "feedback_session_generation" in finalized
             persisted_generation = str(finalized.pop("feedback_session_generation", "") or "").strip() or None
-            if feedback_store is not None and finalized.get("uri"):
-                generation = persisted_generation or explicit_generation
-                if generation is None and not has_persisted_gen:
-                    generation = feedback_store.begin_observation(bound, nowait=False)
-                if generation is not None:
-                    try:
-                        outbox = self._get_outbox_store(self._get_context_fs())
-                        if outbox is None:
-                            raise RuntimeError("feedback outbox unavailable")
-                        if feedback_store.enqueue_trace_assessment(
-                            bound,
-                            finalized["uri"],
-                            generation=generation,
-                            outbox=outbox,
-                        ):
-                            self._start_outbox_worker()
-                    except Exception as exc:
-                        # The sealed turn and ASSESS_TRACE key are stable across finalization retries.
-                        raise RuntimeError("trace feedback enqueue failed") from exc
+            generation = persisted_generation or explicit_generation
+            if feedback_store is not None and finalized.get("uri") and generation is not None:
+                try:
+                    outbox = self._get_outbox_store(self._get_context_fs())
+                    if outbox is None:
+                        raise RuntimeError("feedback outbox unavailable")
+                    if feedback_store.enqueue_trace_assessment(
+                        bound,
+                        finalized["uri"],
+                        generation=generation,
+                        outbox=outbox,
+                    ):
+                        self._start_outbox_worker()
+                except Exception as exc:
+                    # The sealed turn and ASSESS_TRACE key are stable across finalization retries.
+                    raise RuntimeError("trace feedback enqueue failed") from exc
             if self._cfg.agent_memory_enabled and ctx.agent_id and finalized.get("uri"):
                 from server.agent_memory import trace_memory_event
 

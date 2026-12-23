@@ -370,6 +370,22 @@ class RecallObservation:
         manifest.update(items=[item], budget_chars=budget, truncated=response["truncated"],
                         request_ids=[self.ctx.trace_id])
 
+    def include_feedback_ids(self) -> bool:
+        return self.params.get("include_feedback_ids") is True or self.params.get("includeFeedbackIds") is True
+
+    def feedback_id_overhead(self, *, hit_count: int = 0) -> int:
+        """Exact serialized character overhead reserved when optional feedback IDs will be appended."""
+        if not self.include_feedback_ids():
+            return 0
+        extra = {"retrieval_id": "0" * 32}
+        if self.channel == "mcp_read":
+            extra["request_id"] = self.ctx.trace_id
+            extra["item_id"] = "0" * 32
+        overhead = len(json.dumps(extra, ensure_ascii=False))
+        if self.channel == "mcp_search" and hit_count > 0:
+            overhead += hit_count * len(json.dumps({"item_id": "0" * 32}, ensure_ascii=False))
+        return overhead
+
     def save(self, response, *, budget=0, public_hits=(), node=None):
         """Issue references only after durable save. Observation errors cannot affect recall."""
         try:
@@ -421,8 +437,7 @@ class RecallObservation:
                     manifest.update(completed_seq=next_sequence(), completed_at=datetime.now(UTC).isoformat(),
                                     delivery_ref=manifest["retrieval_id"])
             self.store.save_manifest(self.ctx, manifest, generation=self.generation)
-            if response is not None and (self.params.get("include_feedback_ids") is True
-                                         or self.params.get("includeFeedbackIds") is True):
+            if response is not None and self.include_feedback_ids():
                 response["retrieval_id"] = manifest["retrieval_id"]
                 if self.channel == "compose":
                     response["items"] = [{k: item[k] for k in ("item_id", "uri", "unit_key", "fragment_hash")}

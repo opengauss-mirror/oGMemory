@@ -120,3 +120,29 @@ def test_http_after_turn_trace_retry_recovers_sealed_turn_under_quota_exhaustion
     ok = client.post("/api/v1/after_turn", json={"accountId": "acct-1", "userId": "alice", "agentId": "agent",
                      "sessionId": "s-http", "traceMessages": msgs, "traceRequestId": retry_id}, headers=headers)
     assert ok.status_code == 200 and ok.get_json()["trace_captured"] is True
+
+    # Trace-only retry preserves quota HTTP statuses (429 rate-limit vs custom 403 policy reject).
+    for status, retryable in ((429, True), (403, False)):
+        monkeypatch.setattr(svc, "finalize_session_trace", MagicMock(side_effect=QuotaExceededError(
+            "quota", decision=QuotaDecision(action="reject", mode="enforce", http_status=status))))
+        resp = client.post("/api/v1/after_turn", json={"accountId": "acct-1", "userId": "alice", "agentId": "agent",
+                           "sessionId": "s-http", "traceMessages": msgs, "traceRequestId": retry_id}, headers=headers)
+        assert resp.status_code == status and resp.get_json()["retryable"] is retryable
+
+    # Redelivering an already-persisted turn_end to /api/v1/trace/events bypasses OP_TRACE_INGEST quota to retry finalize.
+    monkeypatch.undo()
+    monkeypatch.setattr(app_module, "_service", svc)
+    seal_calls = []
+
+    def flaky_seal(params):
+        seal_calls.append(params)
+        return {"ok": False, "retryable": True} if len(seal_calls) == 1 else orig_finalize(params)
+
+    monkeypatch.setattr(svc, "finalize_session_trace", flaky_seal)
+    ev = {"account_id": "acct-1", "user_id": "alice", "agent_id": "agent", "session_id": "s-trace-q",
+          "request_id": "ev-end-1", "event": {"event_type": "turn_end", "status": "ok", "assistant_message": "done"}}
+    assert client.post("/api/v1/trace/events", json=ev, headers=headers).status_code == 503
+    monkeypatch.setattr("server.memory_service._service_billing_check_quota", MagicMock(side_effect=QuotaExceededError(
+        "quota", decision=QuotaDecision(action="reject", mode="enforce", http_status=402))))
+    recovered = client.post("/api/v1/trace/events", json=ev, headers=headers)
+    assert recovered.status_code == 200 and recovered.get_json()["turn"]["ok"] is True

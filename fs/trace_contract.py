@@ -11,7 +11,7 @@ TRACE_RUNTIME_WRITES = frozenset({
 
 TRACE_READ_METHODS = frozenset({
     'count_skill_distinct_sessions', 'count_skill_example_distinct_sessions',
-    'count_skill_work_accounts', 'list_pending_skill_accounts', 'list_ready_skill_capabilities',
+    'count_skill_work_accounts', 'find_event', 'list_pending_skill_accounts', 'list_ready_skill_capabilities',
     'list_skill_candidates', 'read_skill_trace_event_page', 'dreaming_trace_is_visible'
 })
 

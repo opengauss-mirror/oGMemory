@@ -739,9 +739,9 @@ def handle_after_turn():
                 **status_fields,
                 "http_status": (
                     200 if outcome.captured else
+                    outcome.http_status if isinstance(outcome.http_status, int) else
                     503 if status_fields["retryable"] else
-                    400 if outcome.error_code == "trace_retry_batch_mismatch" else
-                    402 if outcome.error_code == "quota_exceeded" else 500
+                    400 if outcome.error_code == "trace_retry_batch_mismatch" else 500
                 ),
             }
         else:

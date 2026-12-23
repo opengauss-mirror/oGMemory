@@ -65,7 +65,7 @@ def test_trace_finalization_derives_tool_failures_without_inventing_task_outcome
     service._get_context_fs = MagicMock()
     service._get_outbox_store = lambda fs: outbox
     traces = service._get_trace_event_store()
-    traces.finalize_session.return_value = {"ok": True, "uri": TRACE}
+    traces.finalize_session.return_value = {"ok": True, "uri": TRACE, "feedback_session_generation": "gen-1"}
     traces.dreaming_trace_is_visible.return_value = True
     events = [{"event_type": "tool_start"}, {"event_type": "turn_end", "status": "error"}]
     events.append({"event_type": "tool_success", "tool_response": '{"error":{"code":"ENOENT"}}'})
@@ -116,6 +116,10 @@ def test_trace_finalization_derives_tool_failures_without_inventing_task_outcome
     real_store.delete_session(no_agent_ctx, "missing-sess")
     with pytest.raises(AccessDeniedError):
         real_store.save_assessment(no_agent_ctx, TASK)
+    # Missing generation on a finalized trace must not mint a new generation or enqueue feedback.
+    traces.finalize_session.return_value = {"ok": True, "uri": TRACE}
+    store.enqueue_trace_assessment.reset_mock()
+    assert service.finalize_session_trace(params)["ok"] and store.enqueue_trace_assessment.call_count == 0
 
 
 @pytest.mark.parametrize("status, failed", [
@@ -217,7 +221,9 @@ def test_mcp_write_exposes_retryable_trace_status_when_feedback_enqueue_fails():
         return {"ok": True, "event_index": stored_ids.index(params["eventId"]) + 1}
 
     service.add_session_trace = MagicMock(side_effect=add_trace)
-    service._get_trace_event_store().finalize_session.return_value = {"ok": True, "uri": TRACE}
+    service._get_trace_event_store().finalize_session.return_value = {
+        "ok": True, "uri": TRACE, "feedback_session_generation": "gen-1",
+    }
     mcp = create_mcp_server(service=service, config=service._cfg)
     tools = {tool.name: tool.input_schema["properties"] for tool in anyio.run(mcp.list_tools)}
     assert "trace_request_id" in tools["ogm_write_memory"] and "trace_request_id" not in tools["ogm_delete_memory"]

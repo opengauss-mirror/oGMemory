@@ -1297,13 +1297,30 @@ def query_memory(
         payload["retrieval"] = {"mode": "vector_free" if use_agfs else "default",
                                 "status": "partial" if result.partial else "complete"}
     max_chars = _configured_max_response_chars(service)
-    response = _truncate_query_payload(payload, max_chars, clipped=observation.clipped_hits if observation else None)
+    include_ids = bool(observation and observation.include_feedback_ids())
+    clipped = observation.clipped_hits if observation else None
+    response = _truncate_query_payload(payload, max_chars, clipped=clipped)
+    actual_overhead = observation.feedback_id_overhead(hit_count=len(response["hits"])) if include_ids else 0
+    if include_ids and (base_len := len(json.dumps(response, ensure_ascii=False, default=str))) <= max_chars:
+        overflow = base_len + actual_overhead - max_chars
+        if overflow > 0 and (used := sum(_payload_text_chars(row) for row in response["hits"])) > 0:
+            if clipped is not None:
+                clipped.clear()
+            response = _truncate_query_payload(payload, max(0, used - overflow), clipped=clipped)
+            actual_overhead = observation.feedback_id_overhead(hit_count=len(response["hits"]))
+        while response["hits"] and len(json.dumps(response, ensure_ascii=False, default=str)) + actual_overhead > max_chars:
+            response["hits"].pop()
+            response["truncated"] = True
+            if clipped is not None:
+                clipped.discard(len(response["hits"]))
+            actual_overhead = observation.feedback_id_overhead(hit_count=len(response["hits"]))
     evidence = getattr(result, "message_evidence", None)
     if evidence:
         from retrieval.evidence.context import evidence_is_incomplete, fit_evidence_payload
 
         if evidence["evidence"] or evidence_is_incomplete(evidence["diagnostics"]):
-            fitted = fit_evidence_payload(evidence, max_chars - len(json.dumps(response, ensure_ascii=False, default=str)))
+            evidence_budget = max_chars - len(json.dumps(response, ensure_ascii=False, default=str)) - actual_overhead
+            fitted = fit_evidence_payload(evidence, evidence_budget)
             if fitted is not None:
                 response["message_evidence"] = fitted
             if fitted is None or len(fitted["evidence"]) < len(evidence["evidence"]):
@@ -1682,7 +1699,13 @@ def read_memory(
             payload["content"] = node.content
         if unit_key is not None or node.metadata.get("grounding"):
             payload["grounding"] = node.metadata["grounding"]
-        response = record_retrieval_usage(service, ctx, _truncate_payload(payload, max_chars),
+        id_overhead = observation.feedback_id_overhead() if observation else 0
+        truncated_payload = _truncate_payload(payload, max_chars)
+        if id_overhead and (base_len := len(json.dumps(truncated_payload, ensure_ascii=False, default=str))) <= max_chars:
+            overflow = base_len + id_overhead - max_chars
+            if overflow > 0 and (used := _payload_text_chars(truncated_payload)) > 0:
+                truncated_payload = _truncate_payload(payload, max(0, used - overflow))
+        response = record_retrieval_usage(service, ctx, truncated_payload,
                                           type=canonical_parsed.memory_type, level=level)
         if observation:
             observation.save(response, node=node, budget=max_chars)
@@ -1849,6 +1872,17 @@ def _bounded_grounding(sources: list, max_chars: int) -> tuple[list, int]:
         selected.append(source)
         used += cost
     return selected, used
+
+
+def _payload_text_chars(payload: Mapping[str, Any]) -> int:
+    total = sum(
+        len(payload[k])
+        for k in ("abstract", "overview", "content", "content_excerpt")
+        if isinstance(payload.get(k), str)
+    )
+    if isinstance(payload.get("grounding"), list):
+        total += sum(len(json.dumps(item, ensure_ascii=False, default=str)) for item in payload["grounding"])
+    return total
 
 
 def _truncate_payload(payload: dict[str, Any], max_chars: int) -> dict[str, Any]:

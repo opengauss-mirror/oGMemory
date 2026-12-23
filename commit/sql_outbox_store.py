@@ -385,11 +385,7 @@ class SQLOutboxStore(PoolAdapterMixin):
     def register_once(self, event: OutboxEvent, ctx: RequestContext, *, cur=None) -> None:
         self.bind_context(ctx)
         if cur is not None:
-            cur.execute(
-                "SELECT 1 FROM outbox_events WHERE account_id = %s AND event_id = %s",
-                (ctx.account_id, event.event_id),
-            )
-            if cur.fetchone() is None:
+            if self._event_status_in_cursor(cur, ctx.account_id, event.uri, event.event_id) is None:
                 self._insert_event_in_cursor(cur, event, ctx.account_id)
             return
         if self.get_event_status(event.uri, event.event_id) is not None:
@@ -752,21 +748,25 @@ class SQLOutboxStore(PoolAdapterMixin):
             self._return_connection(conn)
         return self._row_to_event(row)[1] if row else None
 
+    @staticmethod
+    def _event_status_in_cursor(cur, account_id: str, node_uri: str, event_id: str) -> str | None:
+        cur.execute(
+            "SELECT status FROM outbox_events WHERE account_id = %s AND uri = %s AND event_id = %s",
+            (account_id, node_uri, event_id),
+        )
+        row = cur.fetchone()
+        return row[0] if row else None
+
     def get_event_status(self, node_uri: str, event_id: str) -> str | None:
         account_id = self._extract_account_id(node_uri)
         conn = self._get_connection()
         try:
             self._bind_queue(conn, account_id)
             with conn.cursor() as cur:
-                cur.execute(
-                    "SELECT status FROM outbox_events WHERE account_id = %s AND uri = %s AND event_id = %s",
-                    (account_id, node_uri, event_id),
-                )
-                row = cur.fetchone()
+                return self._event_status_in_cursor(cur, account_id, node_uri, event_id)
         finally:
             conn.rollback()
             self._return_connection(conn)
-        return row[0] if row else None
 
     def retry_failed(self, account_id: str, event: OutboxEvent) -> OutboxEvent | None:
         """Atomically requeue a failed task with a fresh retry budget."""

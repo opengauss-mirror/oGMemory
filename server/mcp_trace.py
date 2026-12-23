@@ -136,6 +136,7 @@ class TraceCaptureResult:
     session_generation: str = ""
     error_code: str = ""
     retryable: bool = False
+    http_status: int | None = None
 
 
 @dataclass(frozen=True)
@@ -373,12 +374,14 @@ def capture_write_trace_result(
     except QuotaExceededError as exc:
         logger.warning("MCP write trace capture quota rejected: %s", type(exc).__name__)
         code = str(getattr(exc, "error_code", None) or "QUOTA_EXCEEDED").strip().lower() or "quota_exceeded"
+        http_status = getattr(exc, "http_status", None)
         return TraceCaptureResult(
             captured=False, batch_id=batch, request_id=request_id,
             stop_event_index=stored_stop_index,
             session_generation=bound_gen,
             error_code=code,
-            retryable=getattr(exc, "http_status", None) == 429,
+            retryable=http_status == 429,
+            http_status=http_status if isinstance(http_status, int) else None,
         )
     except Exception as exc:
         logger.warning("MCP write trace capture failed: %s", type(exc).__name__)
