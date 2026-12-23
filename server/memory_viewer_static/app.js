@@ -88,6 +88,7 @@ const state = {
   taskRetryEnabled: false, selectedTaskId: '',
   sceneScopes: new Map(), scenes: [], sceneRequestId: 0, sceneOffset: 0, sceneNextOffset: null,
   selectedSceneId: '',
+  migrationRevision: 0, treeMigrationRevision: 0,
 };
 const apiKeyChannel = typeof BroadcastChannel === 'function'
   ? new BroadcastChannel(API_KEY_CHANNEL_NAME)
@@ -290,6 +291,7 @@ async function loadKnowledgeScope(verifiedScope) {
 }
 
 async function loadTree(verifiedScope = null) {
+  const migrationRevision = state.migrationRevision;
   const requestId = ++state.treeRequestId;
   const accountRequestId = ++state.accountRequestId;
   const requestOptions = { headers: requestHeaders(), signal: AbortSignal.timeout(VIEWER_REQUEST_TIMEOUT_MS) };
@@ -316,6 +318,7 @@ async function loadTree(verifiedScope = null) {
     const tenantNav = $('[data-view="tenants"]');
     tenantNav.hidden = !adminMode;
     state.tree = body;
+    if (!tenantOnly) state.treeMigrationRevision = migrationRevision;
     state.accountId = body.account_id || '';
     state.accountTrees.clear();
     state.inventories.clear();
@@ -1497,7 +1500,6 @@ function resetRetrieval() {
 const migrationPath = '/memory-viewer/migration';
 const migrationFrame = $('#migration-frame');
 let migrationResizeObserver;
-let migrationTreeNeedsRefresh = false;
 
 function mountMigrationFrame() {
   if (!migrationFrame.hasAttribute('src')) migrationFrame.src = migrationPath + '?embedded=1';
@@ -1526,13 +1528,13 @@ window.addEventListener('message', event => {
   if (event.origin !== location.origin || event.source !== migrationFrame.contentWindow) return;
   const message = event.data;
   if (message?.type === 'memory-migration:target-updated') {
+    state.migrationRevision += 1;
     state.directories.clear();
     state.accountTrees.clear();
     state.inventories.clear();
     clearDetail();
     // Knowledge uses its own scope; refresh the tree when leaving that view.
-    if (state.view === 'knowledge') migrationTreeNeedsRefresh = true;
-    else void loadTree();
+    if (state.view !== 'knowledge') void loadTree();
     return;
   }
   if (message?.type !== 'memory-migration:login' || typeof message.apiKey !== 'string') return;
@@ -1559,8 +1561,8 @@ function switchView(view, loadContent = true, fromHistory = false) {
   if (leavingKnowledge) {
     setKnowledgeSetupRequired(false);
     const refreshDirectory = view !== 'tenants' && state.tenantDirectoryChanged;
-    if (refreshDirectory || migrationTreeNeedsRefresh || !state.tree || (view === 'tenants' && !state.tenantScope)) {
-      migrationTreeNeedsRefresh = false;
+    const migrationInvalidatedTree = state.treeMigrationRevision !== state.migrationRevision;
+    if (refreshDirectory || migrationInvalidatedTree || !state.tree || (view === 'tenants' && !state.tenantScope)) {
       if (refreshDirectory) state.tenantDirectoryChanged = false;
       loadTree();
       loadContent = false;

@@ -168,6 +168,76 @@ for (const kind of ['import', 'recover']) {
   });
 }
 
+test('a durable import and its final receipt notify the viewer only once', async t => {
+  let jobs = [];
+  const page = await viewer(t, async (route, endpoint) => {
+    assert.equal(endpoint, 'status');
+    return route.fulfill({json:{...status(jobs),latest_successful_import_at:time}});
+  }, {}, '/memory-viewer/');
+  await page.evaluate(() => {
+    document.body.dataset.migrationNotifications = '0';
+    window.addEventListener('message', event => {
+      if (event.data?.type === 'memory-migration:target-updated') {
+        document.body.dataset.migrationNotifications = String(+document.body.dataset.migrationNotifications + 1);
+      }
+      if (event.data?.type === 'test:receipt-rendered') document.body.dataset.receiptRendered = 'true';
+    });
+  });
+  await page.getByRole('link', {name:'导入导出'}).click();
+  const panel = page.frameLocator('#migration-frame');
+  await page.locator('body[data-migration-notifications="1"]').waitFor({state:'attached'});
+
+  jobs = [{id:'import-receipt',kind:'import',status:'succeeded',phase:'complete',
+    created_at:time,updated_at:time+20,result:{}}];
+  await panel.locator('#retry-status').click();
+  await panel.locator('#history button').waitFor();
+  await panel.locator('#history button').evaluate(() => {
+    window.parent.postMessage({type:'test:receipt-rendered'}, location.origin);
+  });
+  await page.locator('body[data-receipt-rendered=true]').waitFor({state:'attached'});
+  assert.equal(await page.locator('body').getAttribute('data-migration-notifications'), '1');
+});
+
+test('returning from knowledge retries a migration refresh interrupted by that view', async t => {
+  let importFinished = false;
+  const page = await viewer(t, route => route.fulfill({
+    json:{...status([]),latest_successful_import_at:importFinished ? time : 0},
+  }), {}, '/memory-viewer/');
+  const tree = page.locator('#hierarchy-tree');
+  await tree.getByText('tester', {exact:true}).waitFor();
+  await page.getByRole('link', {name:'导入导出'}).click();
+  const panel = page.frameLocator('#migration-frame');
+  await panel.locator('#operations').waitFor();
+
+  let releaseScope;
+  const pendingScope = new Promise(resolve => { releaseScope = resolve; });
+  t.after(() => releaseScope());
+  const isTreeScope = url => url.pathname === '/api/v1/memory-viewer/scope';
+  let refreshes = 0;
+  await page.route(isTreeScope, async route => {
+    refreshes += 1;
+    if (refreshes === 1) await pendingScope;
+    await route.fulfill({json:{account_id:'test',user_id:'updated-user',agents:[]}});
+  });
+  await page.route(url => url.pathname === '/api/v1/resources/documents/scope', route =>
+    route.fulfill({status:404,json:{code:'KNOWLEDGE_BASE_NOT_CONFIGURED',error:'未配置'}}));
+  importFinished = true;
+  await Promise.all([
+    page.waitForRequest(request => isTreeScope(new URL(request.url())), {timeout:requestTimeout}),
+    panel.locator('#retry-status').click(),
+  ]);
+  await page.locator('.app-sidebar [data-view="knowledge"]').click();
+  await page.locator('#knowledge-setup').waitFor();
+
+  const oldResponse = page.waitForResponse(response => isTreeScope(new URL(response.url())), {timeout:requestTimeout});
+  releaseScope();
+  await oldResponse;
+  await page.getByRole('button', {name:'记忆',exact:true}).click();
+  await tree.getByText('updated-user', {exact:true}).waitFor();
+  assert.equal(await tree.getByText('tester', {exact:true}).count(), 0);
+  assert.equal(refreshes, 2);
+});
+
 test('a delayed migration login cannot clear a team space draft without confirmation', async t => {
   let releaseLogin;
   const pendingLogin = new Promise(resolve => { releaseLogin = resolve; });
