@@ -111,8 +111,9 @@ def submit(service, ctx, data, receipt=None, body=None):
         raise ValueError("Missing retrieval_id")
     if row["source_ref"]:
         uri = row["source_ref"]
+        traces = service._get_trace_event_store()
         if not (uri.startswith(f"ctx://{ctx.account_id}/traces/{ctx.session_id}/turns/")
-                and service._get_trace_event_store().dreaming_trace_is_visible(uri, ctx)):
+                and traces is not None and traces.dreaming_trace_is_visible(uri, ctx)):
             raise AccessDeniedError("feedback", ctx.account_id, "inaccessible trace")
     result = _save(store, ctx, row, "user")
     service._start_outbox_worker()
@@ -137,7 +138,7 @@ def process(service, event):
     traces = service._get_trace_event_store()
     if not key.startswith(f"ctx://{ctx.account_id}/traces/{ctx.session_id}/turns/"):
         raise AccessDeniedError("feedback", ctx.account_id, "invalid trace binding")
-    if not traces.dreaming_trace_is_visible(key, ctx):
+    if traces is None or not traces.dreaming_trace_is_visible(key, ctx):
         return
     for page in iter_skill_trace_pages(traces, account_id=ctx.account_id, evidence_uri=key):
         for item in page["events"]:

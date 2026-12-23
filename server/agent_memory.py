@@ -74,14 +74,15 @@ def process_trace_memory(event, *, trace_store, outbox, fs, llm,
         if require_model_quota is not None:
             require_model_quota()
         try:
-            events = []
+            events, cursor = [], 0
             for page in iter_skill_trace_pages(trace_store, account_id=ctx.account_id, evidence_uri=trace_uri, limit=32):
                 events.extend(page["events"])
                 cursor = page["next_ordinal"]
             outcomes = None
             if get_feedback_store is not None:
                 try:
-                    outcomes = get_feedback_store().outcomes(ctx, trace_uri, with_evidence=True)
+                    feedback_store = get_feedback_store()
+                    outcomes = feedback_store.outcomes(ctx, trace_uri, with_evidence=True) if feedback_store is not None else {}
                 except Exception as exc:
                     outcomes = {}
                     logger.warning("Trace outcome lookup failed (%s)", type(exc).__name__)

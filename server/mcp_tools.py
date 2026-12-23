@@ -1297,29 +1297,42 @@ def query_memory(
         payload["retrieval"] = {"mode": "vector_free" if use_agfs else "default",
                                 "status": "partial" if result.partial else "complete"}
     max_chars = _configured_max_response_chars(service)
-    include_ids = bool(observation and observation.include_feedback_ids())
     clipped = observation.clipped_hits if observation else None
     response = _truncate_query_payload(payload, max_chars, clipped=clipped)
-    actual_overhead = observation.feedback_id_overhead(hit_count=len(response["hits"])) if include_ids else 0
-    if include_ids and (base_len := len(json.dumps(response, ensure_ascii=False, default=str))) <= max_chars:
-        overflow = base_len + actual_overhead - max_chars
-        if overflow > 0 and (used := sum(_payload_text_chars(row) for row in response["hits"])) > 0:
-            if clipped is not None:
-                clipped.clear()
-            response = _truncate_query_payload(payload, max(0, used - overflow), clipped=clipped)
-            actual_overhead = observation.feedback_id_overhead(hit_count=len(response["hits"]))
-        while response["hits"] and len(json.dumps(response, ensure_ascii=False, default=str)) + actual_overhead > max_chars:
-            response["hits"].pop()
-            response["truncated"] = True
-            if clipped is not None:
-                clipped.discard(len(response["hits"]))
-            actual_overhead = observation.feedback_id_overhead(hit_count=len(response["hits"]))
+
+    def _shrink_search(base_response: dict[str, Any]) -> dict[str, Any]:
+        kept: list[dict[str, Any]] = []
+        shell = {**base_response, "hits": kept, "truncated": True}
+        if clipped is not None:
+            clipped.clear()
+        if _mcp_response_chars(shell) + observation.feedback_id_overhead(hit_count=0) > max_chars:
+            return shell
+        for orig_hit in payload["hits"]:
+            kept.append(orig_hit)
+            trial = _mcp_response_chars(shell) + observation.feedback_id_overhead(hit_count=len(kept))
+            if trial <= max_chars:
+                continue
+            excess = trial - max_chars
+            hit_text = _payload_text_chars(orig_hit)
+            if hit_text > excess:
+                kept[-1] = _truncate_query_payload({**payload, "hits": [orig_hit]}, hit_text - excess)["hits"][0]
+                if _mcp_response_chars(shell) + observation.feedback_id_overhead(hit_count=len(kept)) <= max_chars:
+                    if clipped is not None:
+                        clipped.add(len(kept) - 1)
+                    break
+            kept.pop()
+            break
+        return shell
+
+    response, emit_feedback_ids, reserved_overhead = _apply_feedback_id_budget(
+        response, max_chars, observation, shrink=_shrink_search,
+    )
     evidence = getattr(result, "message_evidence", None)
     if evidence:
         from retrieval.evidence.context import evidence_is_incomplete, fit_evidence_payload
 
         if evidence["evidence"] or evidence_is_incomplete(evidence["diagnostics"]):
-            evidence_budget = max_chars - len(json.dumps(response, ensure_ascii=False, default=str)) - actual_overhead
+            evidence_budget = max_chars - _mcp_response_chars(response) - reserved_overhead
             fitted = fit_evidence_payload(evidence, evidence_budget)
             if fitted is not None:
                 response["message_evidence"] = fitted
@@ -1353,7 +1366,7 @@ def query_memory(
             )
     if observation:
         observation.search(result, "agfs" if use_agfs else "vector", search_top_k)
-        observation.save(response, public_hits=public_hits, budget=max_chars)
+        observation.save(response, public_hits=public_hits, budget=max_chars, emit_ids=emit_feedback_ids)
     return response
 
 
@@ -1699,16 +1712,20 @@ def read_memory(
             payload["content"] = node.content
         if unit_key is not None or node.metadata.get("grounding"):
             payload["grounding"] = node.metadata["grounding"]
-        id_overhead = observation.feedback_id_overhead() if observation else 0
         truncated_payload = _truncate_payload(payload, max_chars)
-        if id_overhead and (base_len := len(json.dumps(truncated_payload, ensure_ascii=False, default=str))) <= max_chars:
-            overflow = base_len + id_overhead - max_chars
-            if overflow > 0 and (used := _payload_text_chars(truncated_payload)) > 0:
-                truncated_payload = _truncate_payload(payload, max(0, used - overflow))
+
+        def _shrink_read(base_response: dict[str, Any]) -> dict[str, Any]:
+            overflow = _mcp_response_chars(base_response) + observation.feedback_id_overhead() - max_chars
+            used = _payload_text_chars(base_response)
+            return _truncate_payload(payload, max(0, used - overflow)) if used > 0 else base_response
+
+        truncated_payload, emit_feedback_ids, _ = _apply_feedback_id_budget(
+            truncated_payload, max_chars, observation, shrink=_shrink_read,
+        )
         response = record_retrieval_usage(service, ctx, truncated_payload,
                                           type=canonical_parsed.memory_type, level=level)
         if observation:
-            observation.save(response, node=node, budget=max_chars)
+            observation.save(response, node=node, budget=max_chars, emit_ids=emit_feedback_ids)
         return response
     except Exception as exc:
         if observation:
@@ -1872,6 +1889,36 @@ def _bounded_grounding(sources: list, max_chars: int) -> tuple[list, int]:
         selected.append(source)
         used += cost
     return selected, used
+
+
+def _mcp_response_chars(payload: Mapping[str, Any]) -> int:
+    return len(json.dumps(payload, ensure_ascii=False, default=str))
+
+
+def _apply_feedback_id_budget(
+    response: dict[str, Any],
+    max_chars: int,
+    observation: RecallObservation | None,
+    *,
+    shrink: Callable[[dict[str, Any]], dict[str, Any]],
+) -> tuple[dict[str, Any], bool, int]:
+    """Reserve serialized space for optional feedback IDs; omit IDs if even a zero-text shell cannot fit."""
+    if not (observation and observation.include_feedback_ids()):
+        return response, True, 0
+    overhead_for = lambda resp: observation.feedback_id_overhead(hit_count=len(resp.get("hits", ())))
+    overhead = overhead_for(response)
+    base_len = _mcp_response_chars(response)
+    if base_len > max_chars or base_len + overhead <= max_chars:
+        return response, True, overhead
+    saved_clipped = set(observation.clipped_hits)
+    candidate = shrink(response)
+    cand_overhead = overhead_for(candidate)
+    fits = _mcp_response_chars(candidate) + cand_overhead <= max_chars
+    if fits and ("hits" not in response or candidate["hits"] or not response["hits"]):
+        return candidate, True, cand_overhead
+    observation.clipped_hits.clear()
+    observation.clipped_hits.update(saved_clipped)
+    return response, False, 0
 
 
 def _payload_text_chars(payload: Mapping[str, Any]) -> int:

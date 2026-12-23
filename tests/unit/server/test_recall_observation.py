@@ -392,14 +392,19 @@ def test_mcp_candidate_filters_and_truncation_are_explained(recall):
     result = query_memory(service, **options)
     assert result["hits"][0]["abstract"] == hits[0].abstract and not result["hits"][0]["grounding"]
     assert [c["reason"] for c in store.records[result["retrieval_id"]]["candidates"]] == ["truncated", "type_filter"]
-    # Optional feedback IDs never push a previously-fitting search or unit read over mcp_max_response_chars.
-    hits[0].metadata.pop("grounding", None)
-    hits[0].abstract = "Export summary " * 15
+    # Optional feedback IDs keep top-ranked short hits incrementally and omit IDs if even a zero-text read cannot fit.
+    from dataclasses import replace as _replace
+
+    short_meta = {k: v for k, v in hits[0].metadata.items() if k != "grounding"}
+    short_hits = [_replace(hits[0], uri=f"{hits[0].uri}-{i}", abstract=f"Short {i}", metadata=dict(short_meta)) for i in range(4)]
+    hits[:] = short_hits
     service._cfg.mcp_max_response_chars = 10_000
-    base_search = query_memory(service, query=params["query"], types=["tool_evidence"], top_k=1, request_context=params["_ctx"])
+    base_search = query_memory(service, query=params["query"], types=["tool_evidence"], top_k=4, request_context=params["_ctx"])
+    assert len(base_search["hits"]) == 4
     service._cfg.mcp_max_response_chars = len(json.dumps(base_search, ensure_ascii=False))
-    bounded_search = query_memory(service, **options)
-    assert len(json.dumps(bounded_search, ensure_ascii=False)) <= service._cfg.mcp_max_response_chars
+    bounded_search = query_memory(service, query=params["query"], types=["tool_evidence"], top_k=4,
+                                  request_context=params["_ctx"], include_feedback_ids=True)
+    assert len(bounded_search["hits"]) >= 1 and len(json.dumps(bounded_search, ensure_ascii=False)) <= service._cfg.mcp_max_response_chars
     assert store.records[bounded_search["retrieval_id"]]["truncated"] is True
     node.metadata["structured_fields"]["units"][0]["content"] = "Export instructions " * 20
     service._cfg.mcp_max_response_chars = 10_000
@@ -410,6 +415,14 @@ def test_mcp_candidate_filters_and_truncation_are_explained(recall):
     assert len(json.dumps(bounded_read, ensure_ascii=False)) <= service._cfg.mcp_max_response_chars
     read_item, = store.records[bounded_read["retrieval_id"]]["items"]
     assert store.records[bounded_read["retrieval_id"]]["truncated"] is True and read_item["body_chars"] == len(bounded_read["content"])
+    node.metadata["structured_fields"]["units"][0]["content"] = "tiny"
+    service._cfg.mcp_max_response_chars = 10_000
+    tiny_base = read_memory(service, uri=read_uri, unit_key="first", request_context=params["_ctx"])
+    before_manifests = len(store.records)
+    service._cfg.mcp_max_response_chars = len(json.dumps(tiny_base, ensure_ascii=False))
+    tiny_read = read_memory(service, uri=read_uri, unit_key="first", request_context=params["_ctx"], include_feedback_ids=True)
+    assert "retrieval_id" not in tiny_read and len(store.records) == before_manifests + 1
+    assert len(json.dumps(tiny_read, ensure_ascii=False)) <= service._cfg.mcp_max_response_chars
 
 
 def test_failed_search_preserves_error_and_records_no_query_or_body(recall):

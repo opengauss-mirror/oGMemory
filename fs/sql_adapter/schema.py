@@ -296,8 +296,7 @@ def _is_repeatable_mysql_ddl_error(stmt: str, exc: BaseException) -> bool:
     if not args or type(args[0]) is not int:
         return False
     if args[0] == 1061:  # Duplicate key name on repeated schema initialization.
-        return stmt.lstrip().startswith(("CREATE INDEX idx_feedback_session ON feedback_log",
-                                         "CREATE INDEX idx_feedback_retrieval ON feedback_log"))
+        return _mysql_create_object_kind(_tokenize_mysql_ddl(stmt)) in {"INDEX", "UNIQUE"}
     if args[0] == _MYSQL_TRIGGER_ALREADY_EXISTS_ERRNO:
         return _mysql_create_object_kind(_tokenize_mysql_ddl(stmt)) == "TRIGGER"
     if args[0] != _MYSQL_COLUMN_ALREADY_EXISTS_ERRNO:

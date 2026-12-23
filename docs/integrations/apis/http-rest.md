@@ -209,7 +209,7 @@ curl -fsS "$BASE/api/v1/admin/accounts/acct-1/roles" \
 
 仅重试 Trace 模式按错误类型返回两类响应：
 - 参数校验失败（无效 `trace_request_id`、与 `client_request_id` 不一致或缺少非空 `traceMessages`）：返回 `400` 通用写入错误回执（`ok: false`、`accepted: false`、`error_detail.code: "WRITE_INVALID_ARGUMENT"`，不含 `trace_error`）。
-- Trace 重试业务回执（返回 `ok`、`status`、`request_status`、`retryable`、`trace_captured`、`trace_status`，失败时附 `trace_error`）：重试成功返回 `200`（`status: "trace_captured"`、`request_status: "COMPLETED"`、`trace_status: "CAPTURED"`）；可重试失败返回 `status: "trace_pending"`、`request_status: "FAILED"`、`retryable: true`、`trace_status: "PENDING"`（瞬态故障返回 `503`，配额限流保留策略状态码 `429`）；不可重试失败返回 `status: "trace_failed"`、`request_status: "FAILED"`、`retryable: false`、`trace_status: "FAILED"`（批次不匹配 `trace_error.error_code: "trace_retry_batch_mismatch"` 返回 `400`，配额拒绝保留策略状态码如 `402`，其他永久失败返回 `500`）。
+- Trace 重试业务回执（返回 `ok`、`status`、`request_status`、`retryable`、`trace_captured`、`trace_status`，失败时附 `trace_error`）：重试成功返回 `200`（`status: "trace_captured"`、`request_status: "COMPLETED"`、`trace_status: "CAPTURED"`）；可重试失败返回 `status: "trace_pending"`、`request_status: "FAILED"`、`retryable: true`、`trace_status: "PENDING"`（瞬态故障返回 `503`，配额限流保留策略状态码 `429`）；不可重试失败返回 `status: "trace_failed"`、`request_status: "FAILED"`、`retryable: false`、`trace_status: "FAILED"`（批次不匹配 `trace_retry_batch_mismatch` 或无效边界 `invalid_trace_boundary` 返回 `400`，配额拒绝保留策略状态码如 `402`，其他永久失败返回 `500`）。
 
 ### 3.5 `POST /api/v1/ingest` 与 `/api/v1/ingest_batch`
 

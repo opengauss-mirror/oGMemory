@@ -175,6 +175,11 @@ def max_trace_retry_id(client_request_id: str | None = None) -> str:
     return format_trace_retry_id("f" * 64, request_token, _MAX_BIGINT_INDEX, "f" * 32)
 
 
+def max_trace_retry_header_bytes(client_request_id: str | None = None) -> int:
+    """Upper-bound serialized JSON byte overhead for attaching trace_request_id to a retry."""
+    return len(json.dumps({"trace_request_id": max_trace_retry_id(client_request_id)}, ensure_ascii=False).encode("utf-8"))
+
+
 def parse_trace_retry_id(token: str) -> TraceRetryTarget:
     """Parse and validate a structured trace retry token."""
     parts = token.split(":", 4)
@@ -189,7 +194,7 @@ def parse_trace_retry_id(token: str) -> TraceRetryTarget:
         raise ValueError("Invalid trace_request_id")
     stop_index: int | None = None
     if stop_raw:
-        if not stop_raw.isdigit() or not (0 < int(stop_raw) <= _MAX_BIGINT_INDEX):
+        if not (stop_raw.isascii() and stop_raw.isdigit()) or not (0 < int(stop_raw) <= _MAX_BIGINT_INDEX):
             raise ValueError("Invalid trace_request_id")
         stop_index = int(stop_raw)
     return TraceRetryTarget(
@@ -314,7 +319,18 @@ def capture_write_trace_result(
         if expected_batch_id is None and not bound_gen:
             begin_fn = getattr(service, "begin_trace_feedback_generation", None)
             if callable(begin_fn):
-                bound_gen = str(begin_fn(ctx, session_id) or "").strip()
+                try:
+                    bound_gen = str(begin_fn(ctx, session_id) or "").strip()
+                except Exception as exc:
+                    from core.errors import AccessDeniedError
+
+                    retryable = not isinstance(exc, (AccessDeniedError, ValueError))
+                    logger.warning("MCP write trace generation lookup failed: %s", type(exc).__name__)
+                    return TraceCaptureResult(
+                        captured=False, batch_id=batch, request_id=request_id,
+                        error_code="trace_persistence_unavailable" if retryable else "trace_capture_failed",
+                        retryable=retryable,
+                    )
         if stored_stop_index is None:
             observe = getattr(getattr(service, "_cfg", None), "feedback_observation_enabled", False) is True
             events = message_events(messages, observe=observe)

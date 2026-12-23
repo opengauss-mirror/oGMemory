@@ -120,6 +120,10 @@ def test_trace_finalization_derives_tool_failures_without_inventing_task_outcome
     traces.finalize_session.return_value = {"ok": True, "uri": TRACE}
     store.enqueue_trace_assessment.reset_mock()
     assert service.finalize_session_trace(params)["ok"] and store.enqueue_trace_assessment.call_count == 0
+    # outcomes() uses feedback_dependencies index rather than scanning feedback_log JSON.
+    cur.execute.reset_mock()
+    assert real_store.outcomes(CTX, TRACE) == {}
+    assert "FROM feedback_dependencies d JOIN feedback_log l" in cur.execute.call_args.args[0]
 
 
 @pytest.mark.parametrize("status, failed", [
@@ -293,3 +297,7 @@ def test_mcp_write_exposes_retryable_trace_status_when_feedback_enqueue_fails():
     after_erase = write_memory(service, text="Before erase.", session_id="sess",
                                trace_request_id=first_fin_fail["trace_error"]["trace_request_id"], request_context=CTX)
     assert after_erase["trace_captured"] is True and store.begin_observation.call_count == 1
+    # Transient DB error while binding initial session generation keeps trace retryable.
+    store.begin_observation.side_effect = RuntimeError("db unavailable")
+    gen_fail = write_memory(service, text="Transient gen.", session_id="sess", request_context=CTX)
+    assert gen_fail["trace_status"] == "PENDING" and gen_fail["trace_error"]["retryable"] is True

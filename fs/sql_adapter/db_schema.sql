@@ -1346,6 +1346,8 @@ CREATE TABLE IF NOT EXISTS feedback_revocations (
     source_hash VARCHAR(64) NOT NULL,
     PRIMARY KEY (account_id, scope_id, source_hash)
 );
+CREATE INDEX IF NOT EXISTS idx_feedback_revocations_owner
+    ON feedback_revocations (account_id, owner_space, agent_id, source_hash);
 ALTER TABLE feedback_revocations ENABLE ROW LEVEL SECURITY;
 ALTER TABLE feedback_revocations FORCE ROW LEVEL SECURITY;
 DROP POLICY IF EXISTS tenant_isolation ON feedback_revocations;

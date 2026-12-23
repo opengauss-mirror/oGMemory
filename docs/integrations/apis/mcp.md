@@ -208,7 +208,7 @@ ogmem mcp --transport sse --host 0.0.0.0 --port 8191 --path /mcp
 
 默认关闭（由 `read-write`/`all`/`full` 或 `enable_write_tools` 开启）。参数：`session_id`（必填）、`text` 或 `messages`（二选一，不可同传；`messages[].role` 为 `system`/`user`/`assistant`/`tool`）、`agent_id`、`client_request_id`、`trace_request_id`（可选，仅用于按 `trace_error.trace_request_id` 重试原 Trace 批次）、`force_extract`（默认 `false`）、`wait`（默认 `false`）。
 
-- 写入受理后，统一入口自动脱敏并按顺序记录本次消息 Trace（每条上限 10,000 字符），并以 `turn_end` 汇总提交；携带相同 `client_request_id` 重试会复用事件 ID。若仅 Trace 捕获/入队可重试失败，响应保留原写入回执并在 `trace_error.trace_request_id` 返回绑定原批次的重试标识；使用 `trace_request_id` 重试时须原样重发 `session_id`、`agent_id` 及 `text`/`messages`，仅处理原批次而不重复写入记忆。
+- 写入受理后，统一入口自动脱敏并按顺序记录本次消息 Trace（每条上限 10,000 字符），并以 `turn_end` 汇总提交；携带相同 `client_request_id` 重试会复用事件 ID。若仅 Trace 捕获/入队可重试失败（`trace_captured=false`、`trace_status="PENDING"`），响应保留原写入回执并在 `trace_error.trace_request_id` 返回绑定原批次的重试标识（同时附带 `trace_batch_id` 与可选 `stop_event_index`）；使用 `trace_request_id` 重试时须原样重发 `session_id`、`agent_id` 及 `text`/`messages`，仅处理原批次而不重复写入记忆。
 - 若返回 `request_status` 为 `FAILED`、`DEGRADED` 或 `NEEDS_CONFIRMATION`（含仅重试 Trace 失败），MCP 响应的 `CallToolResult.isError` 将置为 `true` 并附带 `structuredContent`。
 
 #### `ogm_get_write_request_status`

@@ -5752,7 +5752,7 @@ class MemoryService:
                     from fs.sql_adapter.feedback_store import SQLFeedbackStore
 
                     # Erasure still applies after observation has been switched off.
-                    SQLFeedbackStore(self._get_shared_sql_pool(), ensure=False).delete_session(ctx, session_id)
+                    SQLFeedbackStore(self._get_shared_sql_pool(), ensure=False, cfg=self._cfg).delete_session(ctx, session_id)
                 deleted = mgr.delete_session_archives(session_id, ctx)
                 steps["archives"] = {"ok": True, "deleted": deleted}
             except Exception as exc:
@@ -6723,7 +6723,7 @@ class MemoryService:
 
         try:
             lookup = getattr(store, "find_event", None)
-            lookup_kwargs = dict(
+            event_identity = dict(
                 event_id=event_id,
                 account_id=ctx.account_id,
                 owner_space=ctx.user_space_name(),
@@ -6732,14 +6732,14 @@ class MemoryService:
                 hook_type=hook_type,
             )
             if hook_type in ("turn_end", "Stop") and callable(lookup):
-                existing = lookup(**lookup_kwargs)
+                existing = lookup(**event_identity)
                 if isinstance(existing, dict) and existing.get("ok") is True and "event_index" in existing:
                     return existing
             try:
                 _service_billing_check_quota(self, ctx, MeterKey.OP_TRACE_INGEST)
             except QuotaExceededError:
                 if hook_type not in ("turn_end", "Stop") and callable(lookup):
-                    existing = lookup(**lookup_kwargs)
+                    existing = lookup(**event_identity)
                     if isinstance(existing, dict) and existing.get("ok") is True and "event_index" in existing:
                         return existing
                 raise
@@ -6752,12 +6752,7 @@ class MemoryService:
                 elif "feedback_session_generation" in event:
                     event = {k: v for k, v in event.items() if k != "feedback_session_generation"}
             res = store.insert(
-                event_id=event_id,
-                account_id=ctx.account_id,
-                owner_space=ctx.user_space_name(),
-                agent_id=ctx.agent_id,
-                session_id=session_id,
-                hook_type=hook_type,
+                **event_identity,
                 content=event,
                 event_time=event_time,
             )

@@ -907,3 +907,4 @@ CREATE TABLE IF NOT EXISTS feedback_revocations (
     source_hash VARCHAR(64) NOT NULL,
     PRIMARY KEY (account_id, scope_id, source_hash)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_bin;
+CREATE INDEX idx_feedback_revocations_owner ON feedback_revocations (account_id, owner_space, agent_id, source_hash);

@@ -292,13 +292,18 @@ class SQLOutboxStore(PoolAdapterMixin):
             ),
         )
 
-    def _insert_event(self, event: OutboxEvent, account_id: str) -> None:
+    @staticmethod
+    def _check_session_guard(account_id: str) -> None:
         from fs.sql_adapter.session_mutation import active_session_guard
+
         guard = active_session_guard()
         if guard is not None:
             if account_id != guard.ctx.account_id:
                 guard.poison("outbox account does not match its mutation session")
             guard.check_active()
+
+    def _insert_event(self, event: OutboxEvent, account_id: str) -> None:
+        self._check_session_guard(account_id)
         with self._connection_transaction() as conn:
             self._bind_queue(conn, account_id)
             with conn.cursor() as cur:
@@ -385,6 +390,7 @@ class SQLOutboxStore(PoolAdapterMixin):
     def register_once(self, event: OutboxEvent, ctx: RequestContext, *, cur=None) -> None:
         self.bind_context(ctx)
         if cur is not None:
+            self._check_session_guard(ctx.account_id)
             if self._event_status_in_cursor(cur, ctx.account_id, event.uri, event.event_id) is None:
                 self._insert_event_in_cursor(cur, event, ctx.account_id)
             return

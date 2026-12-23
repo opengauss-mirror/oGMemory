@@ -386,7 +386,7 @@ class RecallObservation:
             overhead += hit_count * len(json.dumps({"item_id": "0" * 32}, ensure_ascii=False))
         return overhead
 
-    def save(self, response, *, budget=0, public_hits=(), node=None):
+    def save(self, response, *, budget=0, public_hits=(), node=None, emit_ids=True):
         """Issue references only after durable save. Observation errors cannot affect recall."""
         try:
             manifest = self._manifest()
@@ -437,7 +437,7 @@ class RecallObservation:
                     manifest.update(completed_seq=next_sequence(), completed_at=datetime.now(UTC).isoformat(),
                                     delivery_ref=manifest["retrieval_id"])
             self.store.save_manifest(self.ctx, manifest, generation=self.generation)
-            if response is not None and self.include_feedback_ids():
+            if response is not None and emit_ids and self.include_feedback_ids():
                 response["retrieval_id"] = manifest["retrieval_id"]
                 if self.channel == "compose":
                     response["items"] = [{k: item[k] for k in ("item_id", "uri", "unit_key", "fragment_hash")}

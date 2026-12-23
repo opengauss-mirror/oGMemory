@@ -1061,6 +1061,7 @@ class AGFSTraceEventStore:
                 "stop_event_index": stop_event_index,
                 "prev_stop_event_index": prev_stop,
                 "status": "finalized",
+                "feedback_session_generation": str((stop.get("content") or {}).get("feedback_session_generation") or ""),
             }
 
     def enqueue_skill_candidate_from_trace(

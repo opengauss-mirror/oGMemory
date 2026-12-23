@@ -704,7 +704,7 @@ def handle_after_turn():
         params["_ctx"] = ctx
         from server.mcp_trace import (
             capture_write_trace_result,
-            max_trace_retry_id,
+            max_trace_retry_header_bytes,
             parse_trace_retry_request,
             retry_write_trace_result,
             trace_capture_fields,
@@ -719,11 +719,7 @@ def handle_after_turn():
             if params.get("traceRequestId") is not None
             else params.get("trace_request_id")
         )
-        raw_client_id = (
-            params.get("clientRequestId")
-            if params.get("clientRequestId") is not None
-            else params.get("client_request_id")
-        )
+        raw_client_id = str(params.get("clientRequestId") or params.get("client_request_id") or "").strip() or None
         if raw_trace_retry is not None:
             retry_target = parse_trace_retry_request(
                 raw_trace_retry, client_request_id=raw_client_id,
@@ -741,7 +737,7 @@ def handle_after_turn():
                     200 if outcome.captured else
                     outcome.http_status if isinstance(outcome.http_status, int) else
                     503 if status_fields["retryable"] else
-                    400 if outcome.error_code == "trace_retry_batch_mismatch" else 500
+                    400 if outcome.error_code in {"trace_retry_batch_mismatch", "invalid_trace_boundary"} else 500
                 ),
             }
         else:
@@ -751,11 +747,7 @@ def handle_after_turn():
                 if request.content_length is not None
                 else len(request.get_data(cache=True))
             )
-            retry_extra = len(json.dumps(
-                {"trace_request_id": max_trace_retry_id(str(raw_client_id or "").strip() or None)},
-                ensure_ascii=False,
-            ).encode("utf-8"))
-            if trace_messages and body_bytes + retry_extra > max_http_bytes:
+            if trace_messages and body_bytes + max_trace_retry_header_bytes(raw_client_id) > max_http_bytes:
                 raise RequestEntityTooLarge()
             result = _get_service().after_turn(params)
             if trace_messages and _lifecycle_result_ok(result):

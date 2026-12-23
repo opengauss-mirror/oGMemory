@@ -60,47 +60,39 @@ def _scope(ctx):
     )
 
 
-def _bind(ctx, data):
+def _authorize_account_user(ctx):
     active = current_tenant_scope()
     if active and active.account_id != ctx.account_id:
         raise AccessDeniedError("feedback", ctx.account_id, "unrelated database account")
+    if active and active.scope_mode == "strict" and active.user_id != ctx.user_id:
+        raise AccessDeniedError("feedback", ctx.account_id, "unrelated database scope")
+    if not ctx.account_id or not ctx.user_id:
+        raise AccessDeniedError("feedback", ctx.account_id, "unrelated scope")
+    return active
+
+
+def _bind(ctx, data):
+    active = _authorize_account_user(ctx)
     if (
         active
         and active.scope_mode == "strict"
         and (
-            active.user_id != ctx.user_id
-            or (active.agent_id and active.agent_id != ctx.agent_id)
+            (active.agent_id and active.agent_id != ctx.agent_id)
             or not feedback_owners(ctx).issubset(active.owner_spaces)
         )
     ):
         raise AccessDeniedError("feedback", ctx.account_id, "unrelated database scope")
     scope = _scope(ctx)
-    if (
-        not ctx.account_id
-        or not ctx.user_id
-        or not ctx.agent_id
-        or any(data.get(k, v) != v for k, v in scope.items())
-    ):
+    if not ctx.agent_id or any(data.get(k, v) != v for k, v in scope.items()):
         raise AccessDeniedError("feedback", ctx.account_id, "unrelated scope")
     return data | scope
 
 
 def _bind_user_erasure(ctx):
     """Authorize account+user erasure scope for delete_session/delete_user without requiring agent_id."""
-    active = current_tenant_scope()
-    if active and active.account_id != ctx.account_id:
-        raise AccessDeniedError("feedback", ctx.account_id, "unrelated database account")
-    if (
-        active
-        and active.scope_mode == "strict"
-        and (
-            active.user_id != ctx.user_id
-            or ctx.user_space_name() not in active.owner_spaces
-        )
-    ):
+    active = _authorize_account_user(ctx)
+    if active and active.scope_mode == "strict" and ctx.user_space_name() not in active.owner_spaces:
         raise AccessDeniedError("feedback", ctx.account_id, "unrelated database scope")
-    if not ctx.account_id or not ctx.user_id:
-        raise AccessDeniedError("feedback", ctx.account_id, "unrelated scope")
 
 
 def scoped_observation(ctx, row):
@@ -603,6 +595,7 @@ class SQLFeedbackStore(PoolAdapterMixin):
 
         if not generation:
             return False
+        _check_source_account(ctx, trace_uri)
         with self._cursor(ctx) as cur:
             if _has_revoked_source(cur, ctx, {digest(canonical_uri(trace_uri))}):
                 return False
@@ -936,15 +929,19 @@ class SQLFeedbackStore(PoolAdapterMixin):
     def outcomes(self, ctx, trace_uri, *, with_evidence=False):
         _check_source_account(ctx, trace_uri)
         with self._cursor(ctx, write=False) as cur:
-            # Resolve revisions and contradictions from one snapshot of each linked run.
-            source = self.sql_dialect.json_extract_text("payload", "source_ref")
+            # Locate linked assessments via feedback_dependencies(account_id, ref_key, seq),
+            # then verify exact source_ref and read one snapshot of each linked run.
+            source = self.sql_dialect.json_extract_text("l.payload", "source_ref")
             scope = (ctx.account_id, feedback_scope(ctx))
+            source_hash = digest(canonical_uri(trace_uri))
             cur.execute(
                 "SELECT run_id,kind,payload FROM feedback_log WHERE account_id=%s AND scope_id=%s "
                 "AND kind IN ('run','binding','assessment','task_end') AND run_id IN ("
-                "SELECT run_id FROM feedback_log WHERE account_id=%s AND scope_id=%s "
-                f"AND kind='assessment' AND run_id<>'' AND {source}=%s) ORDER BY seq",
-                (*scope, *scope, trace_uri),
+                "SELECT DISTINCT l.run_id FROM feedback_dependencies d "
+                "JOIN feedback_log l ON l.account_id=d.account_id AND l.seq=d.seq "
+                "WHERE d.account_id=%s AND d.ref_key=%s AND d.scope_id=%s "
+                f"AND l.scope_id=%s AND l.kind='assessment' AND l.run_id<>'' AND {source}=%s) ORDER BY seq",
+                (*scope, ctx.account_id, source_hash, scope[1], scope[1], trace_uri),
             )
             runs = {}
             for run_id, kind, payload in cur.fetchall():

@@ -129,9 +129,15 @@ def test_http_after_turn_trace_retry_recovers_sealed_turn_under_quota_exhaustion
                            "sessionId": "s-http", "traceMessages": msgs, "traceRequestId": retry_id}, headers=headers)
         assert resp.status_code == status and resp.get_json()["retryable"] is retryable
 
-    # Redelivering an already-persisted turn_end to /api/v1/trace/events bypasses OP_TRACE_INGEST quota to retry finalize.
-    monkeypatch.undo()
-    monkeypatch.setattr(app_module, "_service", svc)
+
+def test_trace_events_redelivery_recovers_finalize_under_quota_exhaustion(trace_client, monkeypatch):
+    from unittest.mock import MagicMock
+    from billing.models import QuotaDecision, QuotaExceededError
+
+    client, _ = trace_client
+    svc = app_module._service
+    headers = {"X-API-Key": "root-key", "X-Account-ID": "acct-1", "X-User-ID": "alice"}
+    orig_finalize = svc.finalize_session_trace
     seal_calls = []
 
     def flaky_seal(params):
