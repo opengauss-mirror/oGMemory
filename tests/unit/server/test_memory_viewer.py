@@ -983,6 +983,39 @@ def test_memory_viewer_agfs_account_search_merges_authorized_owner_results(monke
     assert limited.json["hits"] == rows[:2]
 
 
+def test_memory_viewer_agfs_account_search_preserves_user_id_isolation(monkeypatch):
+    service = _AdminService()
+    service._cfg.storage_backend = "agfs"
+    admin = service.get_tenant_admin_service()
+    admin.list_agents = lambda ctx, account_id: {
+        "agents": [
+            {"agent_id": "agent-a", "owner_user_id": "alice"},
+            {"agent_id": "unbound"},
+            {"agent_id": "unknown-owner", "owner_user_id": "other-user"},
+        ],
+    }
+    service.get_tenant_admin_service = lambda: admin
+    contexts = []
+
+    def search(query, ctx, **options):
+        contexts.append((ctx.user_id, ctx.agent_id, ctx.visible_owner_spaces))
+        return SearchMemoryResult(query=query)
+
+    service.get_read_api = lambda: SimpleNamespace(search_memory=search)
+    monkeypatch.setattr(app_module, "_service", service)
+    response = app_module.app.test_client().post(
+        "/api/v1/memory-viewer/search",
+        json={"query": "test", "top_k": 4},
+        headers={"X-API-Key": "admin-key"},
+    )
+    assert response.status_code == 200
+    assert contexts == [
+        ("alice", "", ("user:alice",)),
+        ("bob", "", ("user:bob",)),
+        ("alice", "agent-a", ("agent:agent-a",)),
+    ]
+
+
 def test_memory_viewer_agfs_account_metrics_use_public_result_types(monkeypatch):
     service = _AdminService()
     service._cfg.storage_backend = "agfs"
