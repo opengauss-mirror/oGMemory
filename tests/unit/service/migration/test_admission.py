@@ -1,15 +1,109 @@
 import asyncio
-from contextlib import contextmanager
+import sqlite3
+import threading
+from contextlib import closing, contextmanager
 
 import pytest
 
-from service.migration.maintenance import MaintenanceError
+from service.migration.admission import Admission
+from service.migration.maintenance import MaintenanceError, OperationKind, sqlite_lock_contended
 from service.migration.executor import ExecutorStore as MaintenanceStore
 
 
 @pytest.fixture
 def admission(make_admission, tmp_path):
     return make_admission(MaintenanceStore(tmp_path / 'gate.db', 'instance'))
+
+
+def test_finishing_settled_operation_survives_sqlite_writer_contention(tmp_path, monkeypatch):
+    store = MaintenanceStore(tmp_path / 'gate.db', 'instance')
+    store.register_participant('service')
+    admission = Admission(store, 'service')
+    transaction = store._transaction
+    attempts = 0
+
+    with closing(sqlite3.connect(store.path)) as writer, monkeypatch.context() as patch:
+        @contextmanager
+        def no_busy_wait(timeout=5):
+            nonlocal attempts
+            attempts += 1
+            try:
+                with transaction(timeout=0) as db:
+                    yield db
+            except sqlite3.OperationalError:
+                writer.rollback()
+                raise
+
+        with admission.scope(OperationKind.CONTENT_WRITE):
+            store.enter('export', mode='export')
+            writer.execute('BEGIN IMMEDIATE')
+            patch.setattr(store, '_transaction', no_busy_wait)
+
+    assert attempts == 2
+    store.wait_drained('export', 0)
+
+
+@pytest.mark.asyncio
+async def test_async_scope_can_exit_while_sqlite_lock_outlasts_busy_timeout(tmp_path, monkeypatch):
+    store = MaintenanceStore(tmp_path / 'gate.db', 'instance')
+    store.register_participant('service')
+    admission = Admission(store, 'service')
+    acquired, release, unlocked, retry_timed_out = (threading.Event() for _ in range(4))
+    delete_operation = store._delete_operation
+    event_loop_thread = threading.current_thread()
+
+    def observe_delete(token, *, timeout=None):
+        if threading.current_thread() is event_loop_thread:
+            assert timeout == 0, 'SQLite permit cleanup must not wait on the event loop thread'
+            return delete_operation(token, timeout=timeout)
+        try:
+            return delete_operation(token, timeout=.05)
+        except sqlite3.OperationalError as exc:
+            if sqlite_lock_contended(exc):
+                retry_timed_out.set()
+            raise
+
+    monkeypatch.setattr(store, '_delete_operation', observe_delete)
+
+    def hold_writer_lock():
+        with closing(sqlite3.connect(store.path)) as writer:
+            writer.execute('BEGIN IMMEDIATE')
+            acquired.set()
+            # A watchdog releases the lock even when the event loop is blocked.
+            release.wait(8)
+            writer.rollback()
+        unlocked.set()
+
+    def permits():
+        with closing(sqlite3.connect(store.path)) as db:
+            return db.execute('SELECT token FROM operations').fetchall()
+
+    with admission.content_scope():
+        uncertain = admission._operation.get().token
+        admission.mark_write_uncertain()
+
+    writer = threading.Thread(target=hold_writer_lock)
+    try:
+        with admission.content_scope():
+            settled = admission._operation.get().token
+            writer.start()
+            assert await asyncio.to_thread(acquired.wait, 2)
+        assert not unlocked.is_set(), 'scope exit blocked until the writer unlocked'
+        assert await asyncio.to_thread(retry_timed_out.wait, 2), 'no background SQLite timeout was observed'
+        with pytest.raises(TimeoutError):
+            await asyncio.wait_for(asyncio.Event().wait(), .01)
+        assert not unlocked.is_set()
+        assert set(permits()) == {(settled,), (uncertain,)}
+    finally:
+        release.set()
+        if writer.ident is not None:
+            await asyncio.to_thread(writer.join)
+
+    async def wait_for_cleanup():
+        while permits() != [(uncertain,)]:
+            await asyncio.sleep(.01)
+
+    await asyncio.wait_for(wait_for_cleanup(), 2)
 
 
 def test_export_rejects_upgrade_without_leaking_reader(admission):
