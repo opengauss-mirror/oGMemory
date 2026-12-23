@@ -7,7 +7,7 @@ import re
 from contextlib import suppress
 
 from core.models import RequestContext
-from fs.sql_adapter.dialect import infer_sql_driver_for_dialect_or_dsn
+from fs.sql_adapter.dialect import ToolResultArtifactInsert, infer_sql_driver_for_dialect_or_dsn
 from fs.sql_adapter.driver import decode_json_value
 from fs.sql_adapter.pool import PoolAdapterMixin
 
@@ -97,25 +97,28 @@ class SQLToolResultArtifactStore(PoolAdapterMixin, ToolResultArtifactStore):
             or hashlib.sha256(encoded).hexdigest() != metadata.sha256
         ):
             raise ValueError("artifact output does not match metadata")
-        scope_sql, scope_params = self._artifact_scope(ctx, metadata.session_id)
         conn = self._get_connection()
         try:
             self.bind_context(conn, ctx)
             with conn.cursor() as cur:
-                params = (
-                    *scope_params,
-                    metadata.artifact_id,
-                    output_text,
-                    self._json(metadata.to_dict()),
-                    metadata.sha256,
-                    metadata.created_at,
+                artifact = ToolResultArtifactInsert(
+                    account_id=ctx.account_id,
+                    session_id=metadata.session_id,
+                    owner_user_id=ctx.user_id,
+                    owner_agent_id=ctx.agent_id,
+                    artifact_id=metadata.artifact_id,
+                    output_text=output_text,
+                    metadata=self._json(metadata.to_dict()),
+                    content_sha256=metadata.sha256,
+                    created_at=metadata.created_at,
                 )
-                inserted = self.sql_dialect.insert_tool_result_artifact(cur, params)
+                inserted = self.sql_dialect.insert_tool_result_artifact(cur, artifact)
                 if inserted:
                     conn.commit()
                     return False
                 # INSERT waits for a concurrent unique-key winner. A new
                 # READ COMMITTED statement can then observe and verify it.
+                scope_sql, scope_params = self._artifact_scope(ctx, metadata.session_id)
                 cur.execute(
                     f"""
                     SELECT metadata, output_text FROM tool_result_artifacts

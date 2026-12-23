@@ -10,7 +10,7 @@ from typing import Any
 from uuid import uuid4
 
 from fs.sql_adapter.column_upgrade import column_upgrade_sql
-from fs.sql_adapter.dialect import OPENGAUSS, DialectCapabilities
+from fs.sql_adapter.dialect import OPENGAUSS, DialectCapabilities, ToolResultArtifactInsert
 from fs.sql_adapter.postgresql_dialect import PostgreSQLDialect
 
 _EMPTY_UPGRADE = Path(__file__).with_name("opengauss_empty_text_upgrade.sql").read_text(encoding="utf-8")
@@ -467,7 +467,7 @@ class OpenGaussDialect(PostgreSQLDialect):
     def tool_result_agent_key(self, expression: str) -> str:
         return f"ogmemory_tool_result_agent_key({expression}::text)"
 
-    def insert_tool_result_artifact(self, cursor: Any, values: tuple[Any, ...]) -> bool:
+    def insert_tool_result_artifact(self, cursor: Any, artifact: ToolResultArtifactInsert) -> bool:
         agent_key = self.tool_result_agent_key("%s")
         cursor.execute(
             f"""
@@ -493,7 +493,17 @@ class OpenGaussDialect(PostgreSQLDialect):
                  source.owner_agent_id, source.artifact_id, source.output_text,
                  source.metadata, source.content_sha256, source.created_at)
             """,
-            values,
+            (
+                artifact.account_id,
+                artifact.session_id,
+                artifact.owner_user_id,
+                artifact.owner_agent_id,
+                artifact.artifact_id,
+                artifact.output_text,
+                artifact.metadata,
+                artifact.content_sha256,
+                artifact.created_at,
+            ),
         )
         return cursor.rowcount > 0
 

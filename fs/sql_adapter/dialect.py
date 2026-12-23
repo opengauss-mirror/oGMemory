@@ -39,6 +39,19 @@ class SchemaTarget:
     cache_key: tuple[Any, ...] | None
 
 
+@dataclass(frozen=True, kw_only=True)
+class ToolResultArtifactInsert:
+    account_id: str
+    session_id: str
+    owner_user_id: str
+    owner_agent_id: str
+    artifact_id: str
+    output_text: str
+    metadata: Any
+    content_sha256: str
+    created_at: str
+
+
 def supports_namespace_probe(driver: SQLDriver) -> bool:
     """The search_path probe and runtime DSN rewrite require psycopg2."""
     return driver.name == "psycopg2"
@@ -297,7 +310,7 @@ class SQLDialect(ABC):
         return expression
 
     @abstractmethod
-    def insert_tool_result_artifact(self, cursor: Any, values: tuple[Any, ...]) -> bool: ...
+    def insert_tool_result_artifact(self, cursor: Any, artifact: ToolResultArtifactInsert) -> bool: ...
 
     @abstractmethod
     def insert_audit_log(self, cursor: Any, values: tuple[Any, ...]) -> None: ...

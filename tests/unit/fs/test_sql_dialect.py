@@ -727,3 +727,36 @@ def test_bounded_text_schema_only_migrates_requested_columns(mode, expected):
         assert "account_id" not in upgrade
     else:
         assert upgrade == ""
+
+
+@pytest.mark.parametrize("dialect_name", ["postgresql", "opengauss", "mysql"])
+def test_tool_artifact_insert_binds_named_fields_in_column_order(dialect_name):
+    from datetime import datetime
+
+    from fs.sql_adapter.dialect import ToolResultArtifactInsert
+
+    cursor = _Cursor()
+    row = ToolResultArtifactInsert(
+        owner_agent_id="agent-id",
+        owner_user_id="user-id",
+        session_id="session-id",
+        account_id="account-id",
+        artifact_id="artifact-id",
+        output_text="body",
+        metadata='{"tag":"example"}',
+        content_sha256="content-digest",
+        created_at="2026-01-02T03:04:05+00:00",
+    )
+    dialect = resolve_sql_dialect(dialect_name)
+    assert dialect.insert_tool_result_artifact(cursor, row) is True
+    statement, args = cursor.statements[0]
+    assert "account_id, session_id, owner_user_id, owner_agent_id" in statement
+    assert args[:8] == (
+        "account-id", "session-id", "user-id", "agent-id",
+        "artifact-id", "body", '{"tag":"example"}', "content-digest",
+    )
+    expected_timestamp = datetime(2026, 1, 2, 3, 4, 5) if dialect_name == "mysql" else row.created_at
+    assert args[8] == expected_timestamp
+    if dialect_name == "opengauss":
+        assert "MERGE INTO" in statement
+        assert "ogmemory_tool_result_agent_key(%s::text)::varchar AS owner_agent_id" in statement

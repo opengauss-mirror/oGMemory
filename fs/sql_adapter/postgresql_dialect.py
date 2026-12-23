@@ -10,7 +10,7 @@ from typing import Any
 from uuid import uuid4
 
 from fs.sql_adapter.column_upgrade import column_upgrade_sql
-from fs.sql_adapter.dialect import POSTGRESQL, DialectCapabilities, SQLDialect, SchemaTarget, supports_namespace_probe
+from fs.sql_adapter.dialect import POSTGRESQL, DialectCapabilities, SQLDialect, SchemaTarget, ToolResultArtifactInsert, supports_namespace_probe
 from fs.sql_adapter.outbox_receipt import PROJECTION_RECEIPT_SQL
 
 _CONTROL_PLANE_LOCK_KEY = 0x4F474D454D435041
@@ -607,7 +607,7 @@ class PostgreSQLDialect(SQLDialect):
             values,
         )
 
-    def insert_tool_result_artifact(self, cursor: Any, values: tuple[Any, ...]) -> bool:
+    def insert_tool_result_artifact(self, cursor: Any, artifact: ToolResultArtifactInsert) -> bool:
         cursor.execute(
             """
             INSERT INTO tool_result_artifacts
@@ -619,7 +619,17 @@ class PostgreSQLDialect(SQLDialect):
             DO NOTHING
             RETURNING artifact_id
             """,
-            values,
+            (
+                artifact.account_id,
+                artifact.session_id,
+                artifact.owner_user_id,
+                artifact.owner_agent_id,
+                artifact.artifact_id,
+                artifact.output_text,
+                artifact.metadata,
+                artifact.content_sha256,
+                artifact.created_at,
+            ),
         )
         return cursor.fetchone() is not None
 
