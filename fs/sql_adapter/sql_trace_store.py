@@ -302,12 +302,13 @@ class SQLTraceEventStore(PoolAdapterMixin):
 
         d = self.sql_dialect
         batch_expr = d.json_extract_text("content", "write_batch_id")
+        gen_expr = d.json_extract_text("content", "feedback_session_generation")
         with self._connection_transaction() as conn:
             self._bind_tenant(conn, account_id)
             with conn.cursor() as cur:
                 cur.execute(
                     f"""
-                    SELECT event_time, COALESCE({batch_expr}, '')
+                    SELECT event_time, COALESCE({batch_expr}, ''), COALESCE({gen_expr}, '')
                     FROM trace_events
                     WHERE account_id = %s AND session_id = %s
                       AND owner_space = %s AND agent_id = %s
@@ -327,6 +328,7 @@ class SQLTraceEventStore(PoolAdapterMixin):
                     raise ValueError("turn-end event not found")
 
                 write_batch_id = stop_row[1]
+                feedback_generation = str(stop_row[2] or "") if len(stop_row) > 2 else ""
                 if expected_batch_id and write_batch_id != expected_batch_id:
                     raise ValueError("turn-end batch mismatch")
                 prev_stop_index = None
@@ -424,6 +426,7 @@ class SQLTraceEventStore(PoolAdapterMixin):
             "stop_event_index": stop_event_index,
             "prev_stop_event_index": prev_stop_index,
             "status": "finalized",
+            "feedback_session_generation": feedback_generation,
         }
 
     def enqueue_skill_candidate_from_trace(

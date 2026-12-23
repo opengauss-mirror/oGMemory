@@ -259,6 +259,39 @@ class SQLOutboxStore(PoolAdapterMixin):
                 continue
         return abstracts
 
+    def _insert_event_in_cursor(self, cur, event: OutboxEvent, account_id: str) -> None:
+        cur.execute(
+            """
+            INSERT INTO outbox_events
+                (event_id, event_type, uri, account_id, payload,
+                 status, retry_count, created_at, next_retry_at)
+            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
+            """,
+            (
+                event.event_id,
+                event.event_type,
+                event.uri,
+                account_id,
+                self._json(event.payload),
+                event.status,
+                event.retry_count,
+                self._ts(event.created_at or datetime.now(UTC).isoformat()),
+                self._ts(event.next_retry_at or None),
+            ),
+        )
+        self.sql_dialect.notify_outbox(
+            cur,
+            self.notify_channel,
+            json.dumps(
+                {
+                    "event_id": event.event_id,
+                    "account_id": account_id,
+                    "event_type": event.event_type,
+                },
+                ensure_ascii=False,
+            ),
+        )
+
     def _insert_event(self, event: OutboxEvent, account_id: str) -> None:
         from fs.sql_adapter.session_mutation import active_session_guard
         guard = active_session_guard()
@@ -269,37 +302,7 @@ class SQLOutboxStore(PoolAdapterMixin):
         with self._connection_transaction() as conn:
             self._bind_queue(conn, account_id)
             with conn.cursor() as cur:
-                cur.execute(
-                    """
-                    INSERT INTO outbox_events
-                        (event_id, event_type, uri, account_id, payload,
-                         status, retry_count, created_at, next_retry_at)
-                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
-                    """,
-                    (
-                        event.event_id,
-                        event.event_type,
-                        event.uri,
-                        account_id,
-                        self._json(event.payload),
-                        event.status,
-                        event.retry_count,
-                        self._ts(event.created_at or datetime.now(UTC).isoformat()),
-                        self._ts(event.next_retry_at or None),
-                    ),
-                )
-                self.sql_dialect.notify_outbox(
-                    cur,
-                    self.notify_channel,
-                    json.dumps(
-                        {
-                            "event_id": event.event_id,
-                            "account_id": account_id,
-                            "event_type": event.event_type,
-                        },
-                        ensure_ascii=False,
-                    ),
-                )
+                self._insert_event_in_cursor(cur, event, account_id)
         from commit.outbox_scope import record_persisted_event
         record_persisted_event(event.uri, event.event_id)
 
@@ -379,8 +382,16 @@ class SQLOutboxStore(PoolAdapterMixin):
     # OutboxStore Protocol
     # ------------------------------------------------------------------
 
-    def register_once(self, event: OutboxEvent, ctx: RequestContext) -> None:
+    def register_once(self, event: OutboxEvent, ctx: RequestContext, *, cur=None) -> None:
         self.bind_context(ctx)
+        if cur is not None:
+            cur.execute(
+                "SELECT 1 FROM outbox_events WHERE account_id = %s AND event_id = %s",
+                (ctx.account_id, event.event_id),
+            )
+            if cur.fetchone() is None:
+                self._insert_event_in_cursor(cur, event, ctx.account_id)
+            return
         if self.get_event_status(event.uri, event.event_id) is not None:
             return
         with self.processing_lock(event.uri):

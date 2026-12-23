@@ -704,7 +704,9 @@ def handle_after_turn():
         params["_ctx"] = ctx
         from server.mcp_trace import (
             capture_write_trace_result,
+            max_trace_retry_id,
             parse_trace_retry_request,
+            retry_write_trace_result,
             trace_capture_fields,
             trace_retry_outcome_fields,
             validate_trace_messages,
@@ -723,16 +725,14 @@ def handle_after_turn():
             else params.get("client_request_id")
         )
         if raw_trace_retry is not None:
-            retry_batch_id, retry_stop_index, retry_request_id = parse_trace_retry_request(
+            retry_target = parse_trace_retry_request(
                 raw_trace_retry, client_request_id=raw_client_id,
             )
             if not trace_messages:
                 raise ValueError("traceMessages is required for trace_request_id")
-            outcome = capture_write_trace_result(
+            outcome = retry_write_trace_result(
                 _get_service(), ctx, trace_messages, session_id=ctx.session_id,
-                client_request_id=retry_request_id,
-                expected_batch_id=retry_batch_id,
-                stop_event_index=retry_stop_index,
+                target=retry_target,
             )
             status_fields = trace_retry_outcome_fields(outcome)
             result = {
@@ -751,7 +751,11 @@ def handle_after_turn():
                 if request.content_length is not None
                 else len(request.get_data(cache=True))
             )
-            if trace_messages and body_bytes + 300 > max_http_bytes:
+            retry_extra = len(json.dumps(
+                {"trace_request_id": max_trace_retry_id(str(raw_client_id or "").strip() or None)},
+                ensure_ascii=False,
+            ).encode("utf-8"))
+            if trace_messages and body_bytes + retry_extra > max_http_bytes:
                 raise RequestEntityTooLarge()
             result = _get_service().after_turn(params)
             if trace_messages and _lifecycle_result_ok(result):

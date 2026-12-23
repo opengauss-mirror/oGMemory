@@ -198,14 +198,16 @@ curl -fsS "$BASE/api/v1/admin/accounts/acct-1/roles" \
 
 | 字段 | 类型 | 必填 | 默认值 | 说明 |
 | --- | --- | --- | --- | --- |
-| `messages` | array | 是 | `[]` | 本轮消息，每项含 `role`（`system`/`user`/`assistant`/`tool`）、`content`、可选 `created_at` 与 `id` |
-| `traceMessages` | array | 否 | 无 | 可选的结构化工具调用/执行轨迹消息（如 Deep Agents 中间件上报） |
+| `messages` | array | 普通写入：是；仅重试 Trace：否 | `[]` | 本轮消息，每项含 `role`（`system`/`user`/`assistant`/`tool`）、`content`、可选 `created_at` 与 `id`；仅重试 Trace 模式可省略 |
+| `traceMessages` | array | 普通写入：否；仅重试 Trace：是（非空） | 无 | 结构化工具调用/执行轨迹消息（如 Deep Agents 中间件上报）；仅重试 Trace 模式须原样重发原批次 |
 | `prePromptMessageCount` | integer | 否 | `0` | 跳过前置系统/记忆消息数量 |
 | `forceExtract` | boolean | 否 | `false` | 忽略 `after_turn_threshold` 阈值立即抽取 |
 | `client_request_id` | string | 否 | 自动生成 | 幂等与写入回执查询关联 ID |
-| `trace_request_id` / `traceRequestId` | string | 否 | 无 | 按 `trace_error.trace_request_id` 仅重试原 Trace 批次（须原样重发四元组身份与 `traceMessages`，不重复执行写回） |
+| `trace_request_id` / `traceRequestId` | string | 否 | 无 | 启用仅重试 Trace 模式：传入 `trace_error.trace_request_id`，并原样重发四元组身份与 `traceMessages`，不重复执行记忆写回 |
 
-常见返回状态：`accumulating`（已接收但未达阈值，不保证立即检索）、`processing`（后台抽取中，附 `extraction_run_id`）、`completed`（附 `candidates_extracted`、`candidates_filtered`、`writes_completed`、`writes_skipped`、`writes_failed`）。
+普通写入模式常见返回状态：`accumulating`（已接收但未达阈值，不保证立即检索）、`processing`（后台抽取中，附 `extraction_run_id`）、`completed`（附 `candidates_extracted`、`candidates_filtered`、`writes_completed`、`writes_skipped`、`writes_failed`）。若附带 `traceMessages` 且写入已受理，响应保留原写入回执与 HTTP 状态并附加 `trace_captured`/`trace_status`：捕获成功为 `CAPTURED`；可重试失败为 `PENDING` 并附 `trace_error`（含 `retryable: true`、`retry_action: "retry_trace"`、`trace_batch_id`、`trace_request_id` 与可选 `stop_event_index`）；不可重试失败为 `FAILED`（`trace_error.retryable: false`）。
+
+仅重试 Trace 模式返回 `ok`、`status`、`request_status`、`retryable`、`trace_captured`、`trace_status`（失败时附 `trace_error`）：重试成功返回 `200`（`status: "trace_captured"`、`request_status: "COMPLETED"`、`trace_status: "CAPTURED"`）；可重试失败返回 `503`（`status: "trace_pending"`、`request_status: "FAILED"`、`retryable: true`、`trace_status: "PENDING"`）；不可重试失败返回 `status: "trace_failed"`、`request_status: "FAILED"`、`retryable: false`、`trace_status: "FAILED"`（非法参数或批次不匹配 `trace_retry_batch_mismatch` 返回 `400`，配额不足 `quota_exceeded` 返回 `402`，其他永久失败返回 `500`）。
 
 ### 3.5 `POST /api/v1/ingest` 与 `/api/v1/ingest_batch`
 

@@ -6723,6 +6723,14 @@ class MemoryService:
 
         try:
             _service_billing_check_quota(self, ctx, MeterKey.OP_TRACE_INGEST)
+            if hook_type in ("turn_end", "Stop"):
+                if (feedback_store := MemoryService._feedback_store_if_enabled(self, ctx)) is not None:
+                    bound_gen = str(params.get("feedbackSessionGeneration") or "").strip() or (
+                        feedback_store.begin_observation(replace(ctx, session_id=session_id), nowait=False)
+                    )
+                    event = {**event, "feedback_session_generation": bound_gen}
+                elif "feedback_session_generation" in event:
+                    event = {k: v for k, v in event.items() if k != "feedback_session_generation"}
             res = store.insert(
                 event_id=event_id,
                 account_id=ctx.account_id,
@@ -6775,6 +6783,19 @@ class MemoryService:
                 embedder=None if self._agfs_retrieval_enabled else self._get_shared_embedder(),
             )
 
+    @staticmethod
+    def _feedback_store_if_enabled(service, ctx: RequestContext):
+        if getattr(getattr(service, "_cfg", None), "feedback_observation_enabled", False) and getattr(service, "_use_sql", False) and ctx.agent_id:
+            return service._get_feedback_store()
+        return None
+
+    def begin_trace_feedback_generation(self, ctx: RequestContext, session_id: str) -> str | None:
+        """Capture or create the session generation bound to a trace batch on initial capture."""
+        feedback_store = MemoryService._feedback_store_if_enabled(self, ctx)
+        if feedback_store is None or not session_id or session_id == "unknown":
+            return None
+        return feedback_store.begin_observation(replace(ctx, session_id=session_id), nowait=False)
+
     def finalize_session_trace(self, params: dict) -> dict:
         """Finalize the turn-end-bounded turn containing ``stopEventIndex``."""
         ctx = params.get("_ctx")
@@ -6819,40 +6840,30 @@ class MemoryService:
             if write_batch_id:
                 finalize_kwargs["expected_batch_id"] = write_batch_id
             bound = replace(ctx, session_id=session_id)
-            observe_feedback = bool(
-                getattr(self._cfg, "feedback_observation_enabled", False)
-                and self._use_sql
-                and ctx.agent_id
-            )
-            feedback_store = self._get_feedback_store() if observe_feedback else None
-            generation = (
-                feedback_store.begin_observation(bound, nowait=False)
-                if feedback_store is not None
-                else None
-            )
+            feedback_store = MemoryService._feedback_store_if_enabled(self, ctx)
+            explicit_generation = str(params.get("feedbackSessionGeneration") or "").strip() or None
             finalized = store.finalize_session(**finalize_kwargs)
+            has_persisted_gen = "feedback_session_generation" in finalized
+            persisted_generation = str(finalized.pop("feedback_session_generation", "") or "").strip() or None
             if feedback_store is not None and finalized.get("uri"):
-                try:
-                    from commit.sql_outbox_store import SQLOutboxStore
-
-                    outbox = self._get_outbox_store(self._get_context_fs())
-                    if outbox is None:
-                        raise RuntimeError("feedback outbox unavailable")
-                    inline_sql = (
-                        isinstance(outbox, SQLOutboxStore)
-                        and getattr(getattr(outbox, "register_once", None), "__func__", None)
-                        is SQLOutboxStore.register_once
-                    )
-                    if feedback_store.enqueue_trace_assessment(
-                        bound,
-                        finalized["uri"],
-                        generation=generation,
-                        register=None if inline_sql else (lambda event: outbox.register_once(event, bound)),
-                    ):
-                        self._start_outbox_worker()
-                except Exception as exc:
-                    # The sealed turn and ASSESS_TRACE key are stable across finalization retries.
-                    raise RuntimeError("trace feedback enqueue failed") from exc
+                generation = persisted_generation or explicit_generation
+                if generation is None and not has_persisted_gen:
+                    generation = feedback_store.begin_observation(bound, nowait=False)
+                if generation is not None:
+                    try:
+                        outbox = self._get_outbox_store(self._get_context_fs())
+                        if outbox is None:
+                            raise RuntimeError("feedback outbox unavailable")
+                        if feedback_store.enqueue_trace_assessment(
+                            bound,
+                            finalized["uri"],
+                            generation=generation,
+                            outbox=outbox,
+                        ):
+                            self._start_outbox_worker()
+                    except Exception as exc:
+                        # The sealed turn and ASSESS_TRACE key are stable across finalization retries.
+                        raise RuntimeError("trace feedback enqueue failed") from exc
             if self._cfg.agent_memory_enabled and ctx.agent_id and finalized.get("uri"):
                 from server.agent_memory import trace_memory_event
 

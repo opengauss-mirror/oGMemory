@@ -26,8 +26,8 @@ def service_with_store():
     store.get_manifest.return_value = {"run_id": "run", "items": [{"item_id": "a"}]}
     store.save_assessment.side_effect = lambda ctx, assessment, **kwargs: assessment
     store.begin_observation.return_value = "gen-1"
-    store.enqueue_trace_assessment.side_effect = lambda ctx, uri, *, generation, register: (
-        register(feedback_event(ctx, "ASSESS_TRACE", uri, generation=generation)) or True
+    store.enqueue_trace_assessment.side_effect = lambda ctx, uri, *, generation, outbox: (
+        outbox.register_once(feedback_event(ctx, "ASSESS_TRACE", uri, generation=generation), ctx) or True
     )
     service._get_feedback_store = lambda: store
     service._get_trace_event_store = MagicMock()
@@ -100,11 +100,22 @@ def test_trace_finalization_derives_tool_failures_without_inventing_task_outcome
     from fs.sql_adapter.feedback_store import SQLFeedbackStore
 
     real_store = object.__new__(SQLFeedbackStore)
+    real_store._sql_dialect = "postgresql"
     cur = MagicMock()
-    cur.fetchone.side_effect = [None, ("gen-new",), (1,)]
-    real_store._cursor = contextmanager(lambda ctx, **kw: (yield cur))
-    assert real_store.enqueue_trace_assessment(CTX, TRACE, generation="gen-old", register=outbox.register_once) is False
-    assert real_store.enqueue_trace_assessment(CTX, TRACE, generation="gen-new", register=outbox.register_once) is False
+    cur.fetchone.side_effect = [None, ("gen-new",), (1,), ("ok",), ("ok",), ("ok",), ("ok",)]
+    cur.fetchall.return_value = []
+    conn = MagicMock()
+    conn.cursor.side_effect = lambda: contextmanager(lambda: (yield cur))()
+    real_store._connection_transaction = lambda **kw: contextmanager(lambda: (yield conn))()
+    real_store.bind_tenant = lambda *a: None
+    assert real_store.enqueue_trace_assessment(CTX, TRACE, generation="gen-old", outbox=outbox) is False
+    assert real_store.enqueue_trace_assessment(CTX, TRACE, generation="gen-new", outbox=outbox) is False
+    assert real_store.enqueue_trace_assessment(CTX, TRACE, generation="", outbox=outbox) is False
+    # Session-level erasure allows ROOT/ADMIN contexts with omitted agent_id while writes still require it.
+    no_agent_ctx = replace(CTX, agent_id="", role="ROOT")
+    real_store.delete_session(no_agent_ctx, "missing-sess")
+    with pytest.raises(AccessDeniedError):
+        real_store.save_assessment(no_agent_ctx, TASK)
 
 
 @pytest.mark.parametrize("status, failed", [
@@ -189,7 +200,7 @@ def test_mcp_write_exposes_retryable_trace_status_when_feedback_enqueue_fails():
     from server.mcp_tools import write_memory
     from server.mcp_trace import TraceCaptureResult, trace_capture_fields
 
-    service, _ = service_with_store()
+    service, store = service_with_store()
     service._cfg.mcp_enable_write_tools = service._cfg.mcp_enable_delete_tools = True
     service.get_auth_service = lambda: MagicMock(role_control_active=lambda: False)
     service.build_context = lambda params, identity=None: CTX
@@ -249,8 +260,9 @@ def test_mcp_write_exposes_retryable_trace_status_when_feedback_enqueue_fails():
 
     # Near-limit accepted MCP writes reserve enough space to retry verbatim with trace_request_id.
     import json
-    from server.mcp_trace import max_trace_retry_id
+    from server.mcp_trace import format_trace_retry_id, max_trace_retry_id
 
+    assert len(format_trace_retry_id("a" * 64, "c", 9_223_372_036_854_775_807, "b" * 32)) <= len(max_trace_retry_id("c"))
     near_text = "k" * 200
     service._cfg.mcp_max_request_bytes = len(json.dumps({
         "messages": [{"role": "user", "content": near_text}],
@@ -265,3 +277,13 @@ def test_mcp_write_exposes_retryable_trace_status_when_feedback_enqueue_fails():
     near_retry = write_memory(service, text=near_text, session_id="sess",
                               trace_request_id=near_first["trace_error"]["trace_request_id"], request_context=CTX)
     assert near_first["trace_status"] == "PENDING" and near_retry["trace_captured"] is True
+
+    # First finalization failure -> session deletion -> retry must keep original generation, not mint a new one.
+    store.begin_observation.reset_mock()
+    service._get_trace_event_store().finalize_session.side_effect = [RuntimeError("db down"), {"ok": True, "uri": TRACE, "feedback_session_generation": "gen-1"}]
+    first_fin_fail = write_memory(service, text="Before erase.", session_id="sess", request_context=CTX)
+    assert first_fin_fail["trace_status"] == "PENDING" and store.begin_observation.call_count == 1
+    store.enqueue_trace_assessment.side_effect = lambda ctx, uri, *, generation, outbox: False
+    after_erase = write_memory(service, text="Before erase.", session_id="sess",
+                               trace_request_id=first_fin_fail["trace_error"]["trace_request_id"], request_context=CTX)
+    assert after_erase["trace_captured"] is True and store.begin_observation.call_count == 1

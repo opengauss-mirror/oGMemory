@@ -182,14 +182,16 @@ Accepts identity fields, `prompt`/`query`/`messages`, and optional `prefetchTopK
 
 | Field | Type | Required | Default | Description |
 | --- | --- | --- | --- | --- |
-| `messages` | array | Yes | `[]` | Turn messages (`role`: `system`/`user`/`assistant`/`tool`, `content`, optional `created_at`, `id`) |
-| `traceMessages` | array | No | — | Optional structured tool-call / execution trace messages (e.g., from Deep Agents middleware) |
+| `messages` | array | Normal write: Yes; Trace-only retry: No | `[]` | Turn messages (`role`: `system`/`user`/`assistant`/`tool`, `content`, optional `created_at`, `id`); may be omitted in trace-only retry mode |
+| `traceMessages` | array | Normal write: No; Trace-only retry: Yes (non-empty) | — | Structured tool-call / execution trace messages (e.g., from Deep Agents middleware); must match the original batch verbatim in trace-only retry mode |
 | `prePromptMessageCount` | integer | No | `0` | Leading system/memory messages to skip |
 | `forceExtract` | boolean | No | `false` | Bypass `after_turn_threshold` and trigger immediate extraction |
 | `client_request_id` | string | No | Auto-generated | Idempotency and write-receipt tracking ID |
-| `trace_request_id` / `traceRequestId` | string | No | — | Retry only the original Trace batch using `trace_error.trace_request_id` (resend matching identity fields and `traceMessages` without repeating the memory write) |
+| `trace_request_id` / `traceRequestId` | string | No | — | Enable trace-only retry mode using `trace_error.trace_request_id` with matching identity fields and `traceMessages`, without repeating the memory write |
 
-Typical response statuses: `accumulating` (buffered below threshold; not yet guaranteed searchable), `processing` (background extraction running; returns `extraction_run_id`), `completed` (includes `candidates_extracted`, `candidates_filtered`, `writes_completed`, `writes_skipped`, `writes_failed`).
+Typical normal-write statuses: `accumulating` (buffered below threshold; not yet guaranteed searchable), `processing` (background extraction running; returns `extraction_run_id`), `completed` (includes `candidates_extracted`, `candidates_filtered`, `writes_completed`, `writes_skipped`, `writes_failed`). When `traceMessages` is supplied on an accepted write, the original write receipt and HTTP status are preserved alongside `trace_captured`/`trace_status`: `CAPTURED` on success, `PENDING` with `trace_error` (`retryable: true`, `retry_action: "retry_trace"`, `trace_batch_id`, `trace_request_id`, optional `stop_event_index`) on retryable failure, or `FAILED` (`trace_error.retryable: false`) on permanent failure.
+
+Trace-only retry mode returns `ok`, `status`, `request_status`, `retryable`, `trace_captured`, and `trace_status` (plus `trace_error` on failure): `200` on success (`status: "trace_captured"`, `request_status: "COMPLETED"`, `trace_status: "CAPTURED"`), `503` on retryable failure (`status: "trace_pending"`, `request_status: "FAILED"`, `retryable: true`, `trace_status: "PENDING"`), and `status: "trace_failed"`, `request_status: "FAILED"`, `retryable: false`, `trace_status: "FAILED"` on permanent failure (`400` for invalid arguments or `trace_retry_batch_mismatch`, `402` for `quota_exceeded`, `500` for other permanent failures).
 
 ### 3.5 Two-Phase Compaction: `POST /api/v1/prepare_compaction` → `POST /api/v1/compact`
 

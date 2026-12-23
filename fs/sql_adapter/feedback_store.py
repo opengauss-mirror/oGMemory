@@ -60,7 +60,7 @@ def _scope(ctx):
     )
 
 
-def _bind(ctx, data):
+def _bind(ctx, data, *, require_agent=True):
     active = current_tenant_scope()
     if active and active.account_id != ctx.account_id:
         raise AccessDeniedError("feedback", ctx.account_id, "unrelated database account")
@@ -69,18 +69,21 @@ def _bind(ctx, data):
         and active.scope_mode == "strict"
         and (
             active.user_id != ctx.user_id
-            or (active.agent_id and active.agent_id != ctx.agent_id)
-            or not feedback_owners(ctx).issubset(active.owner_spaces)
+            or (require_agent and active.agent_id and active.agent_id != ctx.agent_id)
+            or (
+                not feedback_owners(ctx).issubset(active.owner_spaces)
+                if require_agent
+                else ctx.user_space_name() not in active.owner_spaces
+            )
         )
     ):
         raise AccessDeniedError("feedback", ctx.account_id, "unrelated database scope")
+    if not ctx.account_id or not ctx.user_id:
+        raise AccessDeniedError("feedback", ctx.account_id, "unrelated scope")
+    if not require_agent:
+        return data
     scope = _scope(ctx)
-    if (
-        not ctx.account_id
-        or not ctx.user_id
-        or not ctx.agent_id
-        or any(data.get(k, v) != v for k, v in scope.items())
-    ):
+    if not ctx.agent_id or any(data.get(k, v) != v for k, v in scope.items()):
         raise AccessDeniedError("feedback", ctx.account_id, "unrelated scope")
     return data | scope
 
@@ -211,6 +214,24 @@ def _entry_key(kind, identity, producer):
     if kind in ("receipt", "binding"):
         return digest(kind, producer, identity)
     return digest(kind, identity)
+
+
+def _record_revocation(cur, ctx, source_ref, *, session_id=None):
+    """Idempotently persist one canonical source revocation marker on an open cursor."""
+    source_hash = digest(canonical_uri(source_ref))
+    scope = _scope(ctx)
+    cur.execute(
+        "SELECT 1 FROM feedback_revocations WHERE account_id=%s AND scope_id=%s AND source_hash=%s",
+        (ctx.account_id, scope["scope_id"], source_hash),
+    )
+    if cur.fetchone():
+        return source_hash, False
+    cur.execute(
+        "INSERT INTO feedback_revocations "
+        "(account_id,owner_space,agent_id,scope_id,session_id,source_hash) VALUES (%s,%s,%s,%s,%s,%s)",
+        (*scope.values(), ctx.session_id if session_id is None else session_id, source_hash),
+    )
+    return source_hash, True
 
 
 def _has_revoked_source(cur, ctx, keys):
@@ -473,8 +494,8 @@ class SQLFeedbackStore(PoolAdapterMixin):
                 ensure_schema(conn, self.sql_dialect)
 
     @contextmanager
-    def _cursor(self, ctx, *, write=True, if_present=False, nowait=False):
-        _bind(ctx, {})
+    def _cursor(self, ctx, *, write=True, if_present=False, nowait=False, require_agent=True):
+        _bind(ctx, {}, require_agent=require_agent)
         with self._connection_transaction(write=write) as conn:
             self.bind_tenant(conn, ctx.account_id)
             with conn.cursor() as cur:
@@ -550,26 +571,26 @@ class SQLFeedbackStore(PoolAdapterMixin):
                 )
             return generation
 
-    def enqueue_trace_assessment(self, ctx, trace_uri, *, generation, register=None):
+    def enqueue_trace_assessment(self, ctx, trace_uri, *, generation, outbox):
         """Serialize ASSESS_TRACE registration with session erasure under the account lock."""
+        from commit.sql_outbox_store import SQLOutboxStore
+
+        if not generation:
+            return False
         with self._cursor(ctx) as cur:
             if _has_revoked_source(cur, ctx, {digest(canonical_uri(trace_uri))}):
                 return False
-            if generation is not None and self._session_generation(cur, ctx) != generation:
+            if self._session_generation(cur, ctx) != generation:
                 return False
             event = feedback_event(ctx, "ASSESS_TRACE", trace_uri, generation=generation)
-            if register is not None:
-                register(event)
-                return True
-            cur.execute(
-                "SELECT 1 FROM outbox_events WHERE account_id=%s AND event_id=%s",
-                (ctx.account_id, event.event_id),
-            )
-            if not cur.fetchone():
-                _enqueue(cur, self.sql_dialect, ctx.account_id, event, feedback_scope(ctx), 0)
-        from commit.outbox_scope import record_persisted_event
+            if isinstance(outbox, SQLOutboxStore):
+                outbox.register_once(event, ctx, cur=cur)
+            else:
+                outbox.register_once(event, ctx)
+        if isinstance(outbox, SQLOutboxStore):
+            from commit.outbox_scope import record_persisted_event
 
-        record_persisted_event(event.uri, event.event_id)
+            record_persisted_event(event.uri, event.event_id)
         return True
 
     def save_manifest(self, ctx, manifest, *, event=None, generation=None):
@@ -1121,21 +1142,12 @@ class SQLFeedbackStore(PoolAdapterMixin):
     def revoke_source(self, ctx, source_ref):
         if not source_ref:
             raise ValueError("Missing source reference")
-        account, scope = ctx.account_id, feedback_scope(ctx)
+        account = ctx.account_id
         _check_source_account(ctx, source_ref)
-        source_hash = digest(canonical_uri(source_ref))
         with self._cursor(ctx) as cur:
-            cur.execute(
-                "SELECT 1 FROM feedback_revocations WHERE account_id=%s AND scope_id=%s AND source_hash=%s",
-                (account, scope, source_hash),
-            )
-            if cur.fetchone():
+            source_hash, inserted = _record_revocation(cur, ctx, source_ref)
+            if not inserted:
                 return
-            cur.execute(
-                "INSERT INTO feedback_revocations "
-                "(account_id,owner_space,agent_id,scope_id,session_id,source_hash) VALUES (%s,%s,%s,%s,%s,%s)",
-                (*_scope(ctx).values(), ctx.session_id, source_hash),
-            )
             _erase_events(
                 cur, self.sql_dialect, account, ctx.user_id, source=source_ref, agent=ctx.agent_id
             )
@@ -1322,7 +1334,7 @@ class SQLFeedbackStore(PoolAdapterMixin):
         )
 
     def delete_session(self, ctx, session_id):
-        with self._cursor(ctx, if_present=True) as cur:
+        with self._cursor(ctx, if_present=True, require_agent=False) as cur:
             if cur is None:
                 return
             if self.sql_dialect.table_exists(cur, "feedback_sessions"):
@@ -1340,21 +1352,10 @@ class SQLFeedbackStore(PoolAdapterMixin):
                     (ctx.account_id, ctx.user_space_name(), session_id),
                 )
                 for agent_id, trace_uri in cur.fetchall():
-                    if not agent_id or not trace_uri:
-                        continue
-                    scoped = replace(ctx, agent_id=agent_id, session_id=session_id)
-                    scope_id = feedback_scope(scoped)
-                    source_hash = digest(canonical_uri(trace_uri))
-                    cur.execute(
-                        "SELECT 1 FROM feedback_revocations WHERE account_id=%s AND scope_id=%s AND source_hash=%s",
-                        (ctx.account_id, scope_id, source_hash),
-                    )
-                    if not cur.fetchone():
-                        cur.execute(
-                            "INSERT INTO feedback_revocations "
-                            "(account_id,owner_space,agent_id,scope_id,session_id,source_hash) "
-                            "VALUES (%s,%s,%s,%s,%s,%s)",
-                            (*_scope(scoped).values(), session_id, source_hash),
+                    if agent_id and trace_uri:
+                        _record_revocation(
+                            cur, replace(ctx, agent_id=agent_id, session_id=session_id),
+                            trace_uri, session_id=session_id,
                         )
             _erase_events(cur, self.sql_dialect, ctx.account_id, ctx.user_id, session=session_id)
             cur.execute(
@@ -1367,7 +1368,7 @@ class SQLFeedbackStore(PoolAdapterMixin):
                 self._redact_runs(cur, ctx, affected, session=session_id)
 
     def delete_user(self, ctx):
-        with self._cursor(ctx) as cur:
+        with self._cursor(ctx, require_agent=False) as cur:
             self.delete_user_in_transaction(cur, ctx.account_id, ctx.user_id, self.sql_dialect)
 
     @staticmethod

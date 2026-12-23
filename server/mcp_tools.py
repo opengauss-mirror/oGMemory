@@ -49,6 +49,7 @@ from server.mcp_trace import (
     capture_write_trace_result,
     max_trace_retry_id,
     parse_trace_retry_request,
+    retry_write_trace_result,
     trace_capture_fields,
     trace_retry_outcome_fields,
 )
@@ -2428,17 +2429,13 @@ def write_memory(
         raise ValueError("session_id is required for write_memory")
     if client_request_id is not None and len(client_request_id.strip()) > 128:
         raise ValueError("client_request_id must be at most 128 characters")
-    retry_trace_id: str | None = None
-    retry_batch_id: str | None = None
-    retry_stop_index: int | None = None
-    retry_request_id: str | None = None
-    if trace_request_id is not None:
-        retry_batch_id, retry_stop_index, retry_request_id = parse_trace_retry_request(
-            trace_request_id, client_request_id=client_request_id,
-        )
-        retry_trace_id = trace_request_id.strip()
+    retry_target = (
+        parse_trace_retry_request(trace_request_id, client_request_id=client_request_id)
+        if trace_request_id is not None
+        else None
+    )
     normalized_messages = _normalize_write_messages(text=text, messages=messages)
-    reserved_trace_id = retry_trace_id if retry_trace_id is not None else max_trace_retry_id(client_request_id)
+    reserved_trace_id = retry_target.token if retry_target is not None else max_trace_retry_id(client_request_id)
     for candidate_messages in (messages or normalized_messages, normalized_messages):
         _validate_request_size(
             service,
@@ -2461,17 +2458,15 @@ def write_memory(
         allow_stdio_env_auth=allow_stdio_env_auth,
         resolved_identity=resolved_identity,
     )
-    if retry_batch_id is not None:
-        outcome = capture_write_trace_result(
+    if retry_target is not None:
+        outcome = retry_write_trace_result(
             service, ctx, messages or normalized_messages,
             session_id=session_id,
-            client_request_id=retry_request_id,
-            expected_batch_id=retry_batch_id,
-            stop_event_index=retry_stop_index,
+            target=retry_target,
         )
         _record_mcp_write_audit(
             service, ctx, session_id=session_id, agent_id=agent_id,
-            client_request_id=retry_request_id,
+            client_request_id=retry_target.request_id,
             result="success" if outcome.captured else "failed",
             details={"status": "trace_retry", "trace_captured": outcome.captured, "error_code": outcome.error_code},
         )

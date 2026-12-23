@@ -162,6 +162,16 @@ def test_deleted_session_rejects_inflight_observation_even_after_reuse(runtime):
     with patch.object(traces, "finalize_session", side_effect=finalize_then_erase):
         assert service.finalize_session_trace(params)["ok"]
     assert service.finalize_session_trace(params)["ok"]
+    # First finalization failure -> session deletion (before trace_sessions exists) -> retry must stay erased.
+    for index, event in enumerate([{"event_type": "tool_failure", "error": {"code": "E_FAIL"}},
+                                   {"event_type": "turn_end", "status": "ok"}]):
+        unsealed = service.add_session_trace({"_ctx": ctx, "sessionId": ctx.session_id, "event": event,
+                                              "hookType": event["event_type"], "eventId": f"unsealed-{index}"})
+    unsealed_params = {"_ctx": ctx, "sessionId": ctx.session_id, "stopEventIndex": unsealed["event_index"]}
+    with patch.object(traces, "finalize_session", side_effect=RuntimeError("transient seal failure")):
+        assert not service.finalize_session_trace(unsealed_params)["ok"]
+    store.delete_session(ctx, ctx.session_id)
+    assert service.finalize_session_trace(unsealed_params)["ok"]
     assert not service._get_outbox_store(service._get_context_fs()).list_pending(ctx.account_id)
 
 
