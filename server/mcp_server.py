@@ -52,6 +52,7 @@ from server.mcp_security import (
     has_mcp_http_request,
     headers_from_mcp_context,
     identity_from_mcp_context,
+    request_bytes_from_mcp_context,
 )
 from server.mcp_tools import _validate_request_size
 from server.mcp_tools import delete_memory as delete_memory_tool
@@ -1164,6 +1165,12 @@ def create_mcp_server(
             """
 
             validate_write_arguments(_raw_tool_arguments())
+            if trace_request_id is None and (http_bytes := request_bytes_from_mcp_context(ctx)) is not None:
+                from server.mcp_trace import max_trace_retry_id
+
+                extra = len(json.dumps({"trace_request_id": max_trace_retry_id(client_request_id)}, ensure_ascii=False).encode("utf-8"))
+                if http_bytes + extra > runtime.max_request_body_size:
+                    raise ValueError(f"MCP request exceeds mcp_max_request_bytes ({runtime.max_request_body_size})")
             result = write_memory_tool(
                 service,
                 text=text,
@@ -1734,6 +1741,7 @@ class _MCPHttpTransportGuard:
             if not message.get("more_body", False):
                 break
 
+        scope.setdefault("state", {})["ogmem_mcp_request_bytes"] = received_bytes
         replay_messages = iter(
             [
                 {"type": "http.request", "body": bytes(body), "more_body": False},

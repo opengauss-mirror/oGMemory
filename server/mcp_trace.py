@@ -123,6 +123,7 @@ def message_events(messages: list[dict[str, Any]], *, observe=False) -> list[dic
 
 
 _RETRY_PREFIX = "tr1"
+_AUTO = object()
 
 
 @dataclass(frozen=True)
@@ -139,6 +140,19 @@ def format_trace_retry_id(batch_id: str, request_id: str, stop_event_index: int 
     """Bind a trace retry token to the original batch, request ID, and persisted turn-end index."""
     stop = str(stop_event_index) if isinstance(stop_event_index, int) and stop_event_index > 0 else ""
     return f"{_RETRY_PREFIX}:{batch_id}:{stop}:{request_id}"
+
+
+def issue_trace_retry_id(outcome: TraceCaptureResult) -> str | None:
+    """Single issuance rule for batch-bound trace retry tokens across initial and retry failures."""
+    if outcome.retryable and outcome.batch_id and outcome.request_id:
+        return format_trace_retry_id(outcome.batch_id, outcome.request_id, outcome.stop_event_index)
+    return None
+
+
+def max_trace_retry_id(client_request_id: str | None = None) -> str:
+    """Upper-bound retry token shape reserved during initial request-size validation."""
+    request_token = (client_request_id or "").strip() or ("0" * 64)
+    return format_trace_retry_id("f" * 64, request_token, 9_999_999_999)
 
 
 def parse_trace_retry_id(token: str) -> tuple[str, int | None, str]:
@@ -159,15 +173,37 @@ def parse_trace_retry_id(token: str) -> tuple[str, int | None, str]:
     return batch_id, stop_index, request_id
 
 
+def parse_trace_retry_request(
+    trace_request_id: Any,
+    *,
+    client_request_id: Any = None,
+) -> tuple[str, int | None, str]:
+    """Validate a public trace_request_id argument and enforce agreement with client_request_id."""
+    if (
+        not isinstance(trace_request_id, str)
+        or not trace_request_id.strip()
+        or len(trace_request_id.strip()) > 256
+        or "\x00" in trace_request_id
+    ):
+        raise ValueError("Invalid trace_request_id")
+    batch_id, stop_index, request_id = parse_trace_retry_id(trace_request_id.strip())
+    if client_request_id is not None:
+        raw_client = str(client_request_id).strip()
+        if raw_client and raw_client != request_id:
+            raise ValueError("trace_request_id cannot differ from client_request_id")
+    return batch_id, stop_index, request_id
+
+
 def trace_capture_fields(
     outcome: TraceCaptureResult,
     *,
-    reusable_request_id: str | None = None,
+    reusable_request_id: Any = _AUTO,
 ) -> dict[str, Any]:
     """Build consistent trace capture status fields without altering write receipts."""
     if outcome.captured:
         return {"trace_captured": True, "trace_status": "CAPTURED"}
-    retry_id = (reusable_request_id or "").strip()
+    resolved = issue_trace_retry_id(outcome) if reusable_request_id is _AUTO else reusable_request_id
+    retry_id = str(resolved or "").strip()
     can_retry = bool(outcome.retryable and retry_id)
     error_code = outcome.error_code or "trace_capture_failed"
     error: dict[str, Any] = {
@@ -186,6 +222,19 @@ def trace_capture_fields(
         "trace_captured": False,
         "trace_status": "PENDING" if can_retry else "FAILED",
         "trace_error": error,
+    }
+
+
+def trace_retry_outcome_fields(outcome: TraceCaptureResult) -> dict[str, Any]:
+    """Build top-level acknowledgement fields for trace-only retry calls."""
+    fields = trace_capture_fields(outcome)
+    can_retry = fields.get("trace_status") == "PENDING"
+    return {
+        "ok": outcome.captured,
+        "status": "trace_captured" if outcome.captured else ("trace_pending" if can_retry else "trace_failed"),
+        "request_status": "COMPLETED" if outcome.captured else "FAILED",
+        "retryable": bool(not outcome.captured and can_retry),
+        **fields,
     }
 
 

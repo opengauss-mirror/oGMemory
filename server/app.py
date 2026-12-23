@@ -384,7 +384,7 @@ def _lifecycle_result_response(result: dict):
 
 
 def _lifecycle_error_response(exc: Exception, params: dict):
-    if isinstance(exc, QuotaExceededError):
+    if isinstance(exc, (QuotaExceededError, RequestEntityTooLarge)):
         return _error_response(exc)
     response, status = _error_response(exc)
     fields = error_fields(exc, str(params.get("clientRequestId") or params.get("client_request_id") or ""))
@@ -702,21 +702,67 @@ def handle_after_turn():
     try:
         ctx = _build_authenticated_context(params)
         params["_ctx"] = ctx
-        from server.mcp_trace import capture_write_trace_result, trace_capture_fields, validate_trace_messages
+        from server.mcp_trace import (
+            capture_write_trace_result,
+            parse_trace_retry_request,
+            trace_capture_fields,
+            trace_retry_outcome_fields,
+            validate_trace_messages,
+        )
         trace_messages = params.get("traceMessages")
         if trace_messages is not None:
             validate_trace_messages(trace_messages)
-        result = _get_service().after_turn(params)
-        if trace_messages and _lifecycle_result_ok(result):
-            trace_request_id = str(
-                params.get("clientRequestId") or params.get("client_request_id")
-                or result.get("request_id") or ""
-            ).strip()
+        raw_trace_retry = (
+            params.get("traceRequestId")
+            if params.get("traceRequestId") is not None
+            else params.get("trace_request_id")
+        )
+        raw_client_id = (
+            params.get("clientRequestId")
+            if params.get("clientRequestId") is not None
+            else params.get("client_request_id")
+        )
+        if raw_trace_retry is not None:
+            retry_batch_id, retry_stop_index, retry_request_id = parse_trace_retry_request(
+                raw_trace_retry, client_request_id=raw_client_id,
+            )
+            if not trace_messages:
+                raise ValueError("traceMessages is required for trace_request_id")
             outcome = capture_write_trace_result(
                 _get_service(), ctx, trace_messages, session_id=ctx.session_id,
-                client_request_id=trace_request_id or None,
+                client_request_id=retry_request_id,
+                expected_batch_id=retry_batch_id,
+                stop_event_index=retry_stop_index,
             )
-            result.update(trace_capture_fields(outcome, reusable_request_id=trace_request_id))
+            status_fields = trace_retry_outcome_fields(outcome)
+            result = {
+                **status_fields,
+                "http_status": (
+                    200 if outcome.captured else
+                    503 if status_fields["retryable"] else
+                    400 if outcome.error_code == "trace_retry_batch_mismatch" else
+                    402 if outcome.error_code == "quota_exceeded" else 500
+                ),
+            }
+        else:
+            max_http_bytes = int(app.config.get("MAX_CONTENT_LENGTH") or _MAX_HTTP_BODY_BYTES)
+            body_bytes = (
+                request.content_length
+                if request.content_length is not None
+                else len(request.get_data(cache=True))
+            )
+            if trace_messages and body_bytes + 300 > max_http_bytes:
+                raise RequestEntityTooLarge()
+            result = _get_service().after_turn(params)
+            if trace_messages and _lifecycle_result_ok(result):
+                trace_request_id = str(
+                    raw_client_id or result.get("request_id") or ""
+                ).strip()
+                outcome = capture_write_trace_result(
+                    _get_service(), ctx, trace_messages, session_id=ctx.session_id,
+                    client_request_id=trace_request_id or None,
+                )
+                result.update(trace_capture_fields(outcome))
         if rec.enabled:
             after = rec.snapshot_tokens()
             tokens, cost, source = rec.finalize_tokens(after, before)

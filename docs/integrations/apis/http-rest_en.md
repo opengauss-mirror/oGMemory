@@ -187,6 +187,7 @@ Accepts identity fields, `prompt`/`query`/`messages`, and optional `prefetchTopK
 | `prePromptMessageCount` | integer | No | `0` | Leading system/memory messages to skip |
 | `forceExtract` | boolean | No | `false` | Bypass `after_turn_threshold` and trigger immediate extraction |
 | `client_request_id` | string | No | Auto-generated | Idempotency and write-receipt tracking ID |
+| `trace_request_id` / `traceRequestId` | string | No | — | Retry only the original Trace batch using `trace_error.trace_request_id` (resend matching identity fields and `traceMessages` without repeating the memory write) |
 
 Typical response statuses: `accumulating` (buffered below threshold; not yet guaranteed searchable), `processing` (background extraction running; returns `extraction_run_id`), `completed` (includes `candidates_extracted`, `candidates_filtered`, `writes_completed`, `writes_skipped`, `writes_failed`).
 

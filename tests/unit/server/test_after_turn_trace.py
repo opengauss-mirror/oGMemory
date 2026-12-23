@@ -87,3 +87,36 @@ def test_after_turn_accepts_native_tool_and_reasoning_structures(trace_client, t
     assert sanitize_trace(events).tools == {"read_file"}
     assert events[1]["reasoning"] == "Check the limit."
     assert events[-1]["assistant_message"] == final["content"]
+
+
+def test_http_after_turn_trace_retry_recovers_sealed_turn_under_quota_exhaustion(trace_client, monkeypatch):
+    from unittest.mock import MagicMock
+    from billing.models import QuotaDecision, QuotaExceededError
+
+    client, _ = trace_client
+    svc = app_module._service
+    headers = {"X-API-Key": "root-key", "X-Account-ID": "acct-1", "X-User-ID": "alice"}
+    msgs = [{"role": "user", "content": "Save rule."}, {"role": "assistant", "content": "Saved."}]
+    calls = []
+    orig_finalize = svc.finalize_session_trace
+
+    def flaky_finalize(params):
+        calls.append(params)
+        if len(calls) == 1:
+            return {"ok": False, "error_code": "trace_finalization_unavailable", "retryable": True}
+        return orig_finalize(params)
+
+    monkeypatch.setattr(svc, "finalize_session_trace", flaky_finalize)
+    first = client.post("/api/v1/after_turn", json={"accountId": "acct-1", "userId": "alice", "agentId": "agent",
+                        "sessionId": "s-http", "messages": msgs, "traceMessages": msgs}, headers=headers)
+    assert first.status_code == 202 and first.get_json()["trace_status"] == "PENDING"
+    retry_id = first.get_json()["trace_error"]["trace_request_id"]
+    monkeypatch.setattr(svc, "after_turn", MagicMock(side_effect=AssertionError("re-ran after_turn")))
+    monkeypatch.setattr(svc, "add_session_trace", MagicMock(side_effect=QuotaExceededError(
+        "quota", decision=QuotaDecision(action="reject", mode="enforce", http_status=402))))
+    bad = client.post("/api/v1/after_turn", json={"accountId": "acct-1", "userId": "alice", "agentId": "agent",
+                      "sessionId": "s-http", "traceMessages": [msgs[0]], "traceRequestId": retry_id}, headers=headers)
+    assert bad.status_code == 400 and bad.get_json()["trace_error"]["error_code"] == "trace_retry_batch_mismatch"
+    ok = client.post("/api/v1/after_turn", json={"accountId": "acct-1", "userId": "alice", "agentId": "agent",
+                     "sessionId": "s-http", "traceMessages": msgs, "traceRequestId": retry_id}, headers=headers)
+    assert ok.status_code == 200 and ok.get_json()["trace_captured"] is True

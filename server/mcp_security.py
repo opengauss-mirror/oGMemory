@@ -164,6 +164,29 @@ def identity_from_mcp_context(context: Any | None) -> Any | None:
     return state.get("ogmem_mcp_identity")
 
 
+def request_bytes_from_mcp_context(context: Any | None) -> int | None:
+    """Return raw HTTP request body size for an MCP call when available."""
+
+    request = _request_from_mcp_context(context)
+    if request is None:
+        return None
+    raw_body = getattr(request, "_body", None)
+    if isinstance(raw_body, (bytes, bytearray)):
+        return len(raw_body)
+    scope = getattr(request, "scope", None)
+    if isinstance(scope, dict) and isinstance(scope.get("state"), dict):
+        size = scope["state"].get("ogmem_mcp_request_bytes")
+        if isinstance(size, int):
+            return size
+    headers = getattr(request, "headers", None)
+    if headers is not None and (length := headers.get("content-length")):
+        try:
+            return int(length)
+        except ValueError:
+            pass
+    return None
+
+
 def _request_from_mcp_context(context: Any | None) -> Any | None:
     if context is None:
         return None

@@ -121,16 +121,19 @@ def _lock(cur, account_id, dialect, *, nowait=False):
         raise TimeoutError("Feedback account busy")
 
 
-def feedback_event(ctx, kind, key):
+def feedback_event(ctx, kind, key, *, generation=None):
     """Stable Outbox envelope shared with the trace/utility worker."""
     value = json.dumps(("feedback-v1", feedback_scope(ctx), kind, key), separators=(",", ":"))
     identity = hashlib.sha256(value.encode()).hexdigest()[:32]
+    payload = {"context": asdict(ctx), "key": key}
+    if generation:
+        payload["generation"] = generation
     return OutboxEvent(
         event_id=identity,
         event_type=kind,
         status="PENDING",
         uri=f"ctx://{ctx.account_id}/users/{ctx.user_id}/memories/feedback/{identity}",
-        payload={"context": asdict(ctx), "key": key},
+        payload=payload,
     )
 
 
@@ -447,6 +450,7 @@ class SQLFeedbackStore(PoolAdapterMixin):
     migration_runtime_writes = frozenset(
         {
             "begin_observation",
+            "enqueue_trace_assessment",
             "save_manifest",
             "save_assessment",
             "register_run",
@@ -455,6 +459,9 @@ class SQLFeedbackStore(PoolAdapterMixin):
             "save_receipt",
             "rebuild",
             "rebuild_from_event",
+            "revoke_source",
+            "delete_session",
+            "delete_user",
         }
     )
 
@@ -530,9 +537,9 @@ class SQLFeedbackStore(PoolAdapterMixin):
         row = cur.fetchone()
         return row[0] if row else None
 
-    def begin_observation(self, ctx):
-        """Capture the session generation before retrieval, without locking across the search."""
-        with self._cursor(ctx, nowait=True) as cur:
+    def begin_observation(self, ctx, *, nowait=True):
+        """Capture the session generation before retrieval or trace sealing."""
+        with self._cursor(ctx, nowait=nowait) as cur:
             generation = self._session_generation(cur, ctx)
             if generation is None:
                 generation = uuid4().hex
@@ -542,6 +549,28 @@ class SQLFeedbackStore(PoolAdapterMixin):
                     (ctx.account_id, ctx.user_space_name(), ctx.session_id, generation),
                 )
             return generation
+
+    def enqueue_trace_assessment(self, ctx, trace_uri, *, generation, register=None):
+        """Serialize ASSESS_TRACE registration with session erasure under the account lock."""
+        with self._cursor(ctx) as cur:
+            if _has_revoked_source(cur, ctx, {digest(canonical_uri(trace_uri))}):
+                return False
+            if generation is not None and self._session_generation(cur, ctx) != generation:
+                return False
+            event = feedback_event(ctx, "ASSESS_TRACE", trace_uri, generation=generation)
+            if register is not None:
+                register(event)
+                return True
+            cur.execute(
+                "SELECT 1 FROM outbox_events WHERE account_id=%s AND event_id=%s",
+                (ctx.account_id, event.event_id),
+            )
+            if not cur.fetchone():
+                _enqueue(cur, self.sql_dialect, ctx.account_id, event, feedback_scope(ctx), 0)
+        from commit.outbox_scope import record_persisted_event
+
+        record_persisted_event(event.uri, event.event_id)
+        return True
 
     def save_manifest(self, ctx, manifest, *, event=None, generation=None):
         row = _prepare_manifest(ctx, manifest)
@@ -756,6 +785,8 @@ class SQLFeedbackStore(PoolAdapterMixin):
                     or row["source_ref"].partition("#")[0] != payload["key"]
                 ):
                     raise AccessDeniedError("feedback", account, "unrelated trace")
+                if payload.get("generation") and payload["generation"] != self._session_generation(cur, ctx):
+                    return {}
             prefix = f"ctx://{account}/"
             for ref in _references(row):
                 if not ref.startswith("ctx://"):
@@ -1299,6 +1330,32 @@ class SQLFeedbackStore(PoolAdapterMixin):
                     "DELETE FROM feedback_sessions WHERE account_id=%s AND owner_space=%s AND session_id=%s",
                     (ctx.account_id, ctx.user_space_name(), session_id),
                 )
+            if (
+                self.sql_dialect.table_exists(cur, "trace_sessions")
+                and self.sql_dialect.table_exists(cur, "feedback_revocations")
+            ):
+                cur.execute(
+                    "SELECT DISTINCT agent_id, uri FROM trace_sessions "
+                    "WHERE account_id=%s AND owner_space=%s AND session_id=%s",
+                    (ctx.account_id, ctx.user_space_name(), session_id),
+                )
+                for agent_id, trace_uri in cur.fetchall():
+                    if not agent_id or not trace_uri:
+                        continue
+                    scoped = replace(ctx, agent_id=agent_id, session_id=session_id)
+                    scope_id = feedback_scope(scoped)
+                    source_hash = digest(canonical_uri(trace_uri))
+                    cur.execute(
+                        "SELECT 1 FROM feedback_revocations WHERE account_id=%s AND scope_id=%s AND source_hash=%s",
+                        (ctx.account_id, scope_id, source_hash),
+                    )
+                    if not cur.fetchone():
+                        cur.execute(
+                            "INSERT INTO feedback_revocations "
+                            "(account_id,owner_space,agent_id,scope_id,session_id,source_hash) "
+                            "VALUES (%s,%s,%s,%s,%s,%s)",
+                            (*_scope(scoped).values(), session_id, source_hash),
+                        )
             _erase_events(cur, self.sql_dialect, ctx.account_id, ctx.user_id, session=session_id)
             cur.execute(
                 "SELECT DISTINCT scope_id,run_id,agent_id FROM feedback_log WHERE account_id=%s AND owner_space=%s "

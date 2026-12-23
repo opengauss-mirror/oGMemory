@@ -6818,16 +6818,38 @@ class MemoryService:
             )
             if write_batch_id:
                 finalize_kwargs["expected_batch_id"] = write_batch_id
+            bound = replace(ctx, session_id=session_id)
+            observe_feedback = bool(
+                getattr(self._cfg, "feedback_observation_enabled", False)
+                and self._use_sql
+                and ctx.agent_id
+            )
+            feedback_store = self._get_feedback_store() if observe_feedback else None
+            generation = (
+                feedback_store.begin_observation(bound, nowait=False)
+                if feedback_store is not None
+                else None
+            )
             finalized = store.finalize_session(**finalize_kwargs)
-            if (getattr(self._cfg, "feedback_observation_enabled", False) and self._use_sql
-                    and ctx.agent_id and finalized.get("uri")):
-                from fs.sql_adapter.feedback_store import feedback_event
-
+            if feedback_store is not None and finalized.get("uri"):
                 try:
-                    bound = replace(ctx, session_id=session_id)
-                    event = feedback_event(bound, "ASSESS_TRACE", finalized["uri"])
-                    self._get_outbox_store(self._get_context_fs()).register_once(event, bound)
-                    self._start_outbox_worker()
+                    from commit.sql_outbox_store import SQLOutboxStore
+
+                    outbox = self._get_outbox_store(self._get_context_fs())
+                    if outbox is None:
+                        raise RuntimeError("feedback outbox unavailable")
+                    inline_sql = (
+                        isinstance(outbox, SQLOutboxStore)
+                        and getattr(getattr(outbox, "register_once", None), "__func__", None)
+                        is SQLOutboxStore.register_once
+                    )
+                    if feedback_store.enqueue_trace_assessment(
+                        bound,
+                        finalized["uri"],
+                        generation=generation,
+                        register=None if inline_sql else (lambda event: outbox.register_once(event, bound)),
+                    ):
+                        self._start_outbox_worker()
                 except Exception as exc:
                     # The sealed turn and ASSESS_TRACE key are stable across finalization retries.
                     raise RuntimeError("trace feedback enqueue failed") from exc

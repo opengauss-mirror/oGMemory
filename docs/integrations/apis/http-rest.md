@@ -203,6 +203,7 @@ curl -fsS "$BASE/api/v1/admin/accounts/acct-1/roles" \
 | `prePromptMessageCount` | integer | 否 | `0` | 跳过前置系统/记忆消息数量 |
 | `forceExtract` | boolean | 否 | `false` | 忽略 `after_turn_threshold` 阈值立即抽取 |
 | `client_request_id` | string | 否 | 自动生成 | 幂等与写入回执查询关联 ID |
+| `trace_request_id` / `traceRequestId` | string | 否 | 无 | 按 `trace_error.trace_request_id` 仅重试原 Trace 批次（须原样重发四元组身份与 `traceMessages`，不重复执行写回） |
 
 常见返回状态：`accumulating`（已接收但未达阈值，不保证立即检索）、`processing`（后台抽取中，附 `extraction_run_id`）、`completed`（附 `candidates_extracted`、`candidates_filtered`、`writes_completed`、`writes_skipped`、`writes_failed`）。
 

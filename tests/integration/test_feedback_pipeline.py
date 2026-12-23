@@ -146,6 +146,23 @@ def test_deleted_session_rejects_inflight_observation_even_after_reuse(runtime):
     with patch.object(store, "_records", side_effect=AssertionError("unbound recall read history")):
         assert RecallObservation.start(service, ctx, "prefetch", "new", {}).save({})
     assert old.save({}) is None and store.watermark(ctx) == 1
+    for index, event in enumerate([{"event_type": "tool_failure", "error": {"code": "E_FAIL"}},
+                                   {"event_type": "turn_end", "status": "ok"}]):
+        saved = service.add_session_trace({"_ctx": ctx, "sessionId": ctx.session_id, "event": event,
+                                          "hookType": event["event_type"], "eventId": f"del-{index}"})
+    traces = service._get_trace_event_store()
+    real_finalize = traces.finalize_session
+
+    def finalize_then_erase(**kw):
+        res = real_finalize(**kw)
+        store.delete_session(ctx, ctx.session_id)
+        return res
+
+    params = {"_ctx": ctx, "sessionId": ctx.session_id, "stopEventIndex": saved["event_index"]}
+    with patch.object(traces, "finalize_session", side_effect=finalize_then_erase):
+        assert service.finalize_session_trace(params)["ok"]
+    assert service.finalize_session_trace(params)["ok"]
+    assert not service._get_outbox_store(service._get_context_fs()).list_pending(ctx.account_id)
 
 
 def test_compose_to_frozen_unit_and_retraction(runtime):

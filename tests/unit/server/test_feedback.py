@@ -18,11 +18,17 @@ TASK = dict(event_id="e1", subject_type="task", subject_id="run", run_id="run",
 
 
 def service_with_store():
+    from fs.sql_adapter.feedback_store import feedback_event
+
     service = MemoryService(config=OgMemConfig(storage_backend="sql", sql_connection_string="postgresql://unused/test",
                                              feedback_observation_enabled=True, index_workers=0))
     store = MagicMock()
     store.get_manifest.return_value = {"run_id": "run", "items": [{"item_id": "a"}]}
     store.save_assessment.side_effect = lambda ctx, assessment, **kwargs: assessment
+    store.begin_observation.return_value = "gen-1"
+    store.enqueue_trace_assessment.side_effect = lambda ctx, uri, *, generation, register: (
+        register(feedback_event(ctx, "ASSESS_TRACE", uri, generation=generation)) or True
+    )
     service._get_feedback_store = lambda: store
     service._get_trace_event_store = MagicMock()
     return service, store
@@ -90,6 +96,15 @@ def test_trace_finalization_derives_tool_failures_without_inventing_task_outcome
     assert rows[0]["source_ref"] == TRACE + "#event-2"
     assert "INVALID_ARGUMENT" in rows[0]["reason"] and "private data" not in str(rows)
     assert rows[1]["reason"] == "BAD_REQUEST"
+    from contextlib import contextmanager
+    from fs.sql_adapter.feedback_store import SQLFeedbackStore
+
+    real_store = object.__new__(SQLFeedbackStore)
+    cur = MagicMock()
+    cur.fetchone.side_effect = [None, ("gen-new",), (1,)]
+    real_store._cursor = contextmanager(lambda ctx, **kw: (yield cur))
+    assert real_store.enqueue_trace_assessment(CTX, TRACE, generation="gen-old", register=outbox.register_once) is False
+    assert real_store.enqueue_trace_assessment(CTX, TRACE, generation="gen-new", register=outbox.register_once) is False
 
 
 @pytest.mark.parametrize("status, failed", [
@@ -229,5 +244,24 @@ def test_mcp_write_exposes_retryable_trace_status_when_feedback_enqueue_fails():
     assert perm["trace_error"]["retryable"] is False and "retry_action" not in perm["trace_error"]
     assert perm["trace_error"]["error_code"] == "trace_unsupported_dialect"
 
-    no_id = trace_capture_fields(TraceCaptureResult(False, batch_id="b", error_code="trace_finalization_unavailable", retryable=True))
+    no_id = trace_capture_fields(TraceCaptureResult(False, batch_id="b", error_code="trace_finalization_unavailable", retryable=True), reusable_request_id="")
     assert no_id["trace_status"] == "FAILED" and no_id["trace_error"]["retryable"] is False and "retry_action" not in no_id["trace_error"]
+
+    # Near-limit accepted MCP writes reserve enough space to retry verbatim with trace_request_id.
+    import json
+    from server.mcp_trace import max_trace_retry_id
+
+    near_text = "k" * 200
+    service._cfg.mcp_max_request_bytes = len(json.dumps({
+        "messages": [{"role": "user", "content": near_text}],
+        "session_id": "sess", "agent_id": None, "client_request_id": None,
+        "trace_request_id": max_trace_retry_id(None), "force_extract": False, "wait": False,
+    }, ensure_ascii=False, sort_keys=True).encode("utf-8"))
+    with pytest.raises(ValueError, match="mcp_max_request_bytes"):
+        write_memory(service, text=near_text + "x", session_id="sess", request_context=CTX)
+    outbox.register_once.side_effect = [OSError("queue down"), None]
+    service.add_session_trace = MagicMock(side_effect=add_trace)
+    near_first = write_memory(service, text=near_text, session_id="sess", request_context=CTX)
+    near_retry = write_memory(service, text=near_text, session_id="sess",
+                              trace_request_id=near_first["trace_error"]["trace_request_id"], request_context=CTX)
+    assert near_first["trace_status"] == "PENDING" and near_retry["trace_captured"] is True
