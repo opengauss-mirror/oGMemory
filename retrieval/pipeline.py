@@ -21,8 +21,15 @@ from contextvars import copy_context
 from dataclasses import replace
 from threading import Event
 
-from core.errors import AccessDeniedError, EmbeddingError, NodeBrokenError, NodeNotFoundError
-from core.errors import RetrievalError, RetrievalSearchError
+from core.errors import (
+    AccessDeniedError,
+    EmbeddingError,
+    NodeBrokenError,
+    NodeNotFoundError,
+    OperationDeadlineExceededError,
+    RetrievalError,
+    RetrievalSearchError,
+)
 from core.models import (
     LeafHit,
     RequestContext,
@@ -34,6 +41,7 @@ from core.models import (
     SeedResult,
     TypedQuery,
 )
+from core.operation_deadline import check_deadline
 from core.uri_parser import strip_l2_suffix
 from core.vector_math import cosine_similarity
 from retrieval.candidate_pool import candidate_top_k
@@ -49,10 +57,10 @@ from retrieval.graph_retriever import GraphRetrievalReport, OneHopRetriever
 from retrieval.hierarchical_searcher import HierarchicalSearcher
 from retrieval.hotness import blend_hotness
 from retrieval.identity import memory_identity, memory_unit_key
-from retrieval.query_planner import QueryPlanner, sanitize_query
-from retrieval.result_ranker import ResultRanker, _vec_to_leaf
-from retrieval.scene_stage import SceneRetrievalStage
 from retrieval.owner_scope import is_inaccessible_owner_space
+from retrieval.query_planner import QueryPlanner, sanitize_query
+from retrieval.result_ranker import ResultRanker, _vec_to_leaf, merge_memory_hits
+from retrieval.scene_stage import SceneRetrievalStage
 from retrieval.seed_retriever import RetrievalConfigError, SeedRetriever
 from retrieval.trace import RetrievalTrace, TraceTimer, search_phase
 from scene.retrieval import SceneRanker, SceneSearchSource, select_scene_evidence
@@ -139,6 +147,7 @@ class RetrievalPipeline:
         trace = RetrievalTrace()
 
         # Stage 1
+        check_deadline()
         typed_queries = self._run_planner(
             query, ctx, trace,
             top_k=top_k, categories=categories,
@@ -169,6 +178,7 @@ class RetrievalPipeline:
         scene_stage = (self._scene_stage.bind(ctx, typed_queries, trace)
                        if scene_enabled and self._scene_stage else None)
         for tq, sr in zip(typed_queries, all_seed_results):
+            check_deadline()
             reserve = None
             limit = candidate_top_k(self.cfg, tq.top_k, fallback_top_k=tq.top_k)
             if getattr(self._context_reader, "uses_dreaming", False) is True:
@@ -179,6 +189,7 @@ class RetrievalPipeline:
                 score_threshold=score_threshold,
             )
             if scene_stage is not None:
+                check_deadline()
                 is_visible = getattr(self._context_reader, "is_visible", None)
                 if callable(is_visible):
                     leaves = [hit for hit in leaves if is_visible(hit.uri, ctx)]
@@ -189,6 +200,7 @@ class RetrievalPipeline:
             all_leaf_hits.extend(leaves)
 
         if self.cfg.enable_graph_expansion and categories != ["session_summary"]:
+            check_deadline()
             memory_queries = [(tq, leaves, seed)
                               for (tq, leaves, _, _), seed in zip(query_results, all_seed_results)
                               if str(tq.context_type).upper() == "MEMORY"]
@@ -221,11 +233,13 @@ class RetrievalPipeline:
         # Stage 4
         # Direct mode must not reintroduce candidates rejected by its threshold.
         merged_seed = self._merge_seeds(all_seed_results) if self.cfg.expand_hierarchy and not dreaming else None
+        check_deadline()
         blocks = self._run_assembly(
             typed_queries, all_leaf_hits, merged_seed, trace, ctx,
             fill_content_for_top_k=fill_content_for_top_k,
             query_results=query_results if scene_stage is not None else None,
             final_top_k=final_top_k,
+            **({"rank_by_score": True} if (hints or {}).get("rank_memory_hits_by_score") else {}),
         )
 
         # Deterministic hits can contain stale index abstracts during source cleanup.
@@ -237,6 +251,7 @@ class RetrievalPipeline:
                     or "/memories/" in block.uri and (block.metadata.get("node_type") == "directory" or block.uri.endswith("/"))):
                 if self._context_reader is None:
                     continue
+                check_deadline()
                 try:
                     current = self._context_reader.read_authorized(block.uri, ctx)
                 except (NodeNotFoundError, AccessDeniedError):
@@ -591,7 +606,7 @@ class RetrievalPipeline:
                     result = search_prepared(self.seed_retriever, prepared_filters, tq, ctx, mode=mode, **options)
                 else:
                     result = self.seed_retriever.search(tq, ctx, mode=mode, **options)
-            except (RetrievalConfigError, RetrievalSearchError):
+            except (OperationDeadlineExceededError, RetrievalConfigError, RetrievalSearchError):
                 # Explicitly surfaced retrieval failures are distinct from
                 # a successful search with no matching memories.
                 raise
@@ -748,7 +763,7 @@ class RetrievalPipeline:
     def _run_assembly(
         self, typed_queries, leaf_hits, merged_seed, trace, ctx=None,
         fill_content_for_top_k=0, query_results=None,
-        final_top_k=None,
+        final_top_k=None, rank_by_score=False,
     ) -> list[RetrievedBlock]:
         with TraceTimer("assembly") as st:
             st.input_count = len(leaf_hits)
@@ -764,7 +779,7 @@ class RetrievalPipeline:
             def rank_key(block):
                 ranking_score = getattr(block, "ranking_score", None)
                 score = getattr(block, "score", 0.0)
-                return (ranking_score if ranking_score is not None else score, score)
+                return (ranking_score if not rank_by_score and ranking_score is not None else score, score)
 
             # Run assembly for each typed query (e.g., memory/skill/resource)
             # and deduplicate results by URI
@@ -776,6 +791,7 @@ class RetrievalPipeline:
                 inputs = list({(tq.text, tq.top_k): (tq, hits, seed, reserve)
                                for tq, hits, seed, reserve in inputs}.values())
             for tq, query_hits, query_seed, reserve in inputs:
+                check_deadline()
                 if query_results is not None and str(tq.context_type).upper() == "MEMORY":
                     # Scene candidates keep their per-query reserve. Graph
                     # additions still reach assembly without replacing them.
@@ -790,6 +806,7 @@ class RetrievalPipeline:
                         fill_content_for_top_k=fill_content_for_top_k,
                         context_reader=self._context_reader,
                         **({"direct_evidence_reserve": reserve} if reserve is not None else {}),
+                        **({"rank_by_score": True} if rank_by_score else {}),
                     )
                 except Exception as exc:
                     logger.error("[assembly] assemble failed: %s", exc, exc_info=True)
@@ -810,7 +827,7 @@ class RetrievalPipeline:
             final_limit = final_top_k if final_top_k is not None else max(
                 (getattr(tq, "top_k", 0) for tq in typed_queries), default=0,
             )
-            if final_limit > 0:
+            if final_limit > 0 and not rank_by_score:
                 graph_blocks = [b for b in all_blocks if b.metadata.get("retrieval_origin") == "graph_neighbor"]
                 all_blocks = [b for b in all_blocks if b.metadata.get("retrieval_origin") != "graph_neighbor"]
                 all_blocks.sort(key=rank_key, reverse=True)
@@ -827,6 +844,7 @@ class RetrievalPipeline:
             for block in all_blocks:
                 receipt = graph_receipts.get(strip_l2_suffix(block.uri))
                 if receipt is not None:
+                    check_deadline()
                     reader = getattr(self._context_reader, "read_authorized", None)
                     if not graph_snapshot_matches(block, receipt, ctx, reader, recheck_target=True):
                         trace.graph_expansion["final_snapshot_rejections"] = (
@@ -834,7 +852,7 @@ class RetrievalPipeline:
                         continue
                     block.metadata.update(receipt)
                 verified.append(block)
-            all_blocks = verified
+            all_blocks = merge_memory_hits(verified, final_limit) if rank_by_score and final_limit > 0 else verified
             st.output_count = len(all_blocks)
         trace.add_stage(st)
         return all_blocks

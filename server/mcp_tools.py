@@ -16,11 +16,11 @@ from urllib.parse import quote, unquote
 from billing.context import billing_scope, current_billing_context
 from billing.models import MeterKey, QuotaExceededError
 from core.errors import NodeNotFoundError
-from core.models import RetrievedBlock
+from core.models import RequestContext, RetrievedBlock, SearchMemoryResult
 from core.resource_identity import ResourceIdentityError, normalize_posix_relative_path
 from core.validation import validate_identity_segment
 from providers.token_tracker import request_usage_scope
-from retrieval.identity import memory_unit_key
+from retrieval.identity import canonical_uri, memory_unit_key
 from retrieval.result_ranker import is_temporal_query
 from server.mcp_resources import (
     MEMORY_TYPES,
@@ -47,6 +47,11 @@ from server.mcp_security import (
 )
 from server.mcp_trace import capture_write_trace
 from service.evidence_lifecycle import ensure_sources_active
+from service.memory_search import (
+    check_memory_search_quota,
+    record_memory_search,
+    search_candidate_limit,
+)
 from skills.artifact import canonical_skill_uri
 
 logger = logging.getLogger(__name__)
@@ -1132,29 +1137,11 @@ def search_tool_result_artifacts(
     return bounded
 
 
-def query_memory(
-    service: Any,
-    *,
-    query: str,
-    types: list[str] | None = None,
-    top_k: int = 5,
-    score_threshold: float | None = None,
-    use_scene: bool | None = None,
-    session_id: str | None = None,
-    agent_id: str | None = None,
-    transport_headers: dict[str, Any] | None = None,
-    allow_stdio_env_auth: bool = True,
-    resolved_identity: Any | None = None,
-    request_context: Any | None = None,
-) -> dict[str, Any]:
-    started = time.perf_counter()
+def _validate_memory_query(service, query, types, top_k, score_threshold, session_id, agent_id):
     if not (query or "").strip():
         raise ValueError("query must not be empty")
     if top_k < 1 or top_k > 20:
         raise ValueError("top_k must be between 1 and 20")
-
-    if use_scene is not None and not isinstance(use_scene, bool):
-        raise ValueError("use_scene must be boolean")
     requested_types = list(dict.fromkeys(types or MEMORY_TYPES))
     unknown = sorted(t for t in requested_types if t not in MEMORY_TYPES)
     if unknown:
@@ -1170,6 +1157,29 @@ def query_memory(
             "agent_id": agent_id,
         },
     )
+    return requested_types
+
+
+def query_memory(
+    service: Any,
+    *,
+    query: str,
+    types: list[str] | None = None,
+    top_k: int = 5,
+    score_threshold: float | None = None,
+    use_scene: bool | None = None,
+    session_id: str | None = None,
+    agent_id: str | None = None,
+    transport_headers: dict[str, Any] | None = None,
+    allow_stdio_env_auth: bool = True,
+    resolved_identity: Any | None = None,
+    request_context: Any | None = None,
+) -> dict[str, Any]:
+    if use_scene is not None and not isinstance(use_scene, bool):
+        raise ValueError("use_scene must be boolean")
+    requested_types = _validate_memory_query(
+        service, query, types, top_k, score_threshold, session_id, agent_id
+    )
 
     arguments = {"session_id": session_id, "agent_id": agent_id}
     ctx = request_context or build_mcp_context(
@@ -1179,28 +1189,58 @@ def query_memory(
         allow_stdio_env_auth=allow_stdio_env_auth,
         resolved_identity=resolved_identity,
     )
-    check_quota = getattr(service, "_billing_check_quota", None)
-    if callable(check_quota):
-        check_quota(ctx, MeterKey.OP_MEMORY_SEARCH)
-    active_billing = current_billing_context()
-    transport = active_billing.transport if active_billing else "mcp"
-    stage = "memory_query"
-    categories = list(dict.fromkeys(MEMORY_TYPES[t].internal_category for t in requested_types))
+    check_memory_search_quota(service, ctx)
+    result, hits = _query_memory_hits(
+        service, ctx, query, requested_types, top_k=top_k,
+        score_threshold=score_threshold, use_scene=use_scene, explicit_types=bool(types),
+        include_message_evidence=not types,
+    )
+    max_chars = _configured_max_response_chars(service)
+    response = _memory_query_response(
+        service,
+        request_id=result.request_id,
+        query=result.query or query,
+        hits=[_hit_to_public(hit) for hit in hits],
+        max_chars=max_chars,
+        partial=result.partial,
+    )
+    evidence = getattr(result, "message_evidence", None)
+    if evidence:
+        from retrieval.evidence.context import evidence_is_incomplete, fit_evidence_payload
+
+        if evidence["evidence"] or evidence_is_incomplete(evidence["diagnostics"]):
+            fitted = fit_evidence_payload(evidence, max_chars - len(json.dumps(response, ensure_ascii=False, default=str)))
+            if fitted is not None:
+                response["message_evidence"] = fitted
+            if fitted is None or len(fitted["evidence"]) < len(evidence["evidence"]):
+                response["truncated"] = True
+    record_memory_search(service, ctx, request_id=result.request_id, top_k=top_k, hit_count=len(hits))
+    return response
+
+
+def _query_memory_hits(
+    service: Any,
+    ctx: RequestContext,
+    query: str,
+    requested_types: list[str],
+    *,
+    top_k: int,
+    score_threshold: float | None,
+    use_scene: bool | None = None,
+    explicit_types: bool = False,
+    include_message_evidence: bool = False,
+) -> tuple[SearchMemoryResult, list[RetrievedBlock]]:
+    """Return typed hits before applying the response budget."""
+    started = time.perf_counter()
+    categories, directories = _memory_search_filters(service, requested_types, explicit_types)
     search_top_k = _internal_search_top_k(service, query, top_k)
-    use_agfs = getattr(getattr(service, "_cfg", None), "retrieval_mode", "default") == "vector_free"
-    type_filters = {}
-    if (use_agfs and types) or any(
-        spec.internal_category in categories and name not in requested_types
-        for name, spec in MEMORY_TYPES.items()
-    ):
-        type_filters["memory_directories"] = sorted({MEMORY_TYPES[t].directory for t in requested_types})
 
     try:
         from fs.sql_adapter.pool import psycopg2
         from fs.sql_adapter.session_mutation import active_session_guard
         for attempt in range(2):
             try:
-                with request_usage_scope(ctx), billing_scope(ctx, transport=transport, stage=stage):
+                with request_usage_scope(ctx), billing_scope(ctx, transport=_billing_transport(), stage="memory_query"):
                     result = service.get_read_api().search_memory(
                         query.strip(),
                         ctx,
@@ -1210,9 +1250,9 @@ def query_memory(
                         score_threshold=score_threshold,
                         include_debug=False,
                         fill_content_for_top_k=min(top_k, 3),
-                        **type_filters,
+                        **({"memory_directories": directories} if directories is not None else {}),
                         **({"use_scene": use_scene} if use_scene is not None else {}),
-                        **({"_include_message_evidence": not types}
+                        **({"_include_message_evidence": include_message_evidence}
                            if getattr(getattr(service, "_cfg", None), "evidence_enabled", False) is True else {}),
                     )
                 break
@@ -1249,38 +1289,19 @@ def query_memory(
         raise
 
     hits = []
+    public_types = []
     for hit in result.hits:
         try:
-            row = _hit_to_public(hit)
+            _, memory_type = _public_hit_locator(hit)
         except ValueError:
             continue
-        if requested_types and row["type"] not in requested_types:
+        if memory_type not in requested_types:
             continue
-        hits.append(row)
+        hits.append(hit)
+        public_types.append(memory_type)
         if len(hits) == top_k:
             break
 
-    payload = {
-        "request_id": result.request_id,
-        "query": result.query or query,
-        "hits": hits,
-        "untrusted_data_notice": UNTRUSTED_DATA_NOTICE,
-    }
-    if use_agfs or result.partial:
-        payload["retrieval"] = {"mode": "vector_free" if use_agfs else "default",
-                                "status": "partial" if result.partial else "complete"}
-    max_chars = _configured_max_response_chars(service)
-    response = _truncate_query_payload(payload, max_chars)
-    evidence = getattr(result, "message_evidence", None)
-    if evidence:
-        from retrieval.evidence.context import evidence_is_incomplete, fit_evidence_payload
-
-        if evidence["evidence"] or evidence_is_incomplete(evidence["diagnostics"]):
-            fitted = fit_evidence_payload(evidence, max_chars - len(json.dumps(response, ensure_ascii=False, default=str)))
-            if fitted is not None:
-                response["message_evidence"] = fitted
-            if fitted is None or len(fitted["evidence"]) < len(evidence["evidence"]):
-                response["truncated"] = True
     recorder = getattr(service, "record_retrieval_metric", None)
     if callable(recorder):
         try:
@@ -1288,26 +1309,25 @@ def query_memory(
                 ctx,
                 request_id=result.request_id,
                 duration_ms=(time.perf_counter() - started) * 1000,
-                scores=[float(hit.get("score") or 0) for hit in hits],
-                categories=[str(hit.get("type") or "unknown") for hit in hits],
+                scores=[float(hit.score or 0) for hit in hits],
+                categories=public_types,
                 rerank_used=bool(getattr(getattr(service, "_cfg", None), "retrieval_global_result_rerank_enabled", False)),
                 trace=result.trace.to_dict() if hasattr(result.trace, "to_dict") else None,
             )
         except Exception:
             logger.debug("retrieval monitoring record failed", exc_info=True)
-    record_operation = getattr(service, "_billing_record", None)
-    if callable(record_operation):
-        with billing_scope(ctx, transport=transport, stage=stage):
-            record_operation(
-                meter_key=MeterKey.OP_MEMORY_SEARCH,
-                stage=stage,
-                ctx=ctx,
-                input_units=1,
-                unit_name="query",
-                idempotency_key=f"search:{result.request_id}" if result.request_id else None,
-                metadata={"top_k": top_k, "hits": len(hits)},
-            )
-    return response
+    return result, hits
+
+
+def _memory_search_filters(service, requested_types, explicit_types):
+    categories = list(dict.fromkeys(MEMORY_TYPES[t].internal_category for t in requested_types))
+    directories = None
+    if (_vector_free_memory_query(service) and explicit_types) or any(
+        spec.internal_category in categories and name not in requested_types
+        for name, spec in MEMORY_TYPES.items()
+    ):
+        directories = sorted({MEMORY_TYPES[t].directory for t in requested_types})
+    return categories, directories
 
 
 def edit_file(
@@ -1757,18 +1777,25 @@ def _read_memory_node(uri, ctx, context_fs, memory_type, level, unit_key):
     return None, last_exc
 
 
-def _hit_to_public(hit: RetrievedBlock) -> dict[str, Any]:
+def _public_hit_locator(hit: RetrievedBlock) -> tuple[str, str]:
     external_uri = internal_to_external_uri(hit.uri, category=hit.category)
     parsed = parse_ogmemory_uri(external_uri)
+    return external_uri, parsed.memory_type or public_type_from_internal(hit.category, hit.uri)
+
+
+def _hit_to_public(hit: RetrievedBlock, *, include_context_uri: bool = False) -> dict[str, Any]:
+    external_uri, memory_type = _public_hit_locator(hit)
     row = {
         "uri": external_uri,
-        "type": parsed.memory_type or public_type_from_internal(hit.category, hit.uri),
+        "type": memory_type,
         "id": external_id_from_uri(external_uri),
         "score": hit.score,
         "abstract": hit.abstract,
         "has_content": hit.has_content or bool(hit.content_excerpt),
         **case_owner_fields(hit.uri),
     }
+    if include_context_uri:
+        row["context_uri"] = canonical_uri(hit.uri)
     if hit.overview:
         row["overview"] = hit.overview
     if hit.content_excerpt:
@@ -1788,8 +1815,7 @@ def _hit_to_public(hit: RetrievedBlock) -> dict[str, Any]:
 def _internal_search_top_k(service: Any, query: str, requested_top_k: int) -> int:
     if not is_temporal_query(query):
         return requested_top_k
-    max_top_k = getattr(getattr(service.get_read_api(), "_cfg", None), "max_top_k", 50)
-    return min(max_top_k, 50, max(requested_top_k * 3, 15))
+    return search_candidate_limit(service.get_read_api(), query, requested_top_k)
 
 
 def _bounded_grounding(sources: list, max_chars: int) -> tuple[list, int]:
@@ -1824,6 +1850,29 @@ def _truncate_payload(payload: dict[str, Any], max_chars: int) -> dict[str, Any]
             result[key] = value
     result["truncated"] = truncated
     return result
+
+
+def _vector_free_memory_query(service: Any) -> bool:
+    return getattr(getattr(service, "_cfg", None), "retrieval_mode", "default") == "vector_free"
+
+
+def _memory_query_response(
+    service: Any, *, request_id: str, query: str, hits: list[dict[str, Any]],
+    max_chars: int, partial: bool = False,
+) -> dict[str, Any]:
+    payload = {
+        "request_id": request_id,
+        "query": query,
+        "hits": hits,
+        "untrusted_data_notice": UNTRUSTED_DATA_NOTICE,
+    }
+    vector_free = _vector_free_memory_query(service)
+    if vector_free or partial:
+        payload["retrieval"] = {
+            "mode": "vector_free" if vector_free else "default",
+            "status": "partial" if partial else "complete",
+        }
+    return _truncate_query_payload(payload, max_chars)
 
 
 def _truncate_query_payload(payload: dict[str, Any], max_chars: int) -> dict[str, Any]:

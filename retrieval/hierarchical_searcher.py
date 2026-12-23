@@ -24,6 +24,7 @@ from core.models import (
     SeedResult,
     TypedQuery,
 )
+from core.operation_deadline import check_deadline
 from retrieval.hotness import hotness_score
 from retrieval.identity import memory_identity
 from retrieval.owner_scope import allowed_owner_space_filter
@@ -118,6 +119,7 @@ class HierarchicalSearcher:
             visited.add(current_uri)
 
             pre_filter_limit = max(limit * 2, 20)
+            check_deadline()
             children = self.vector_index.search_children(
                 parent_uri=current_uri,
                 query_vector=query_vector,

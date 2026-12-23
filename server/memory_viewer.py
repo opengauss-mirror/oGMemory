@@ -23,13 +23,19 @@ from server.mcp_resources import (
 )
 from server.mcp_security import is_not_found_or_not_visible_error
 from server.mcp_tools import (
+    _configured_max_response_chars,
+    _hit_to_public,
     _list_memory_node_entries_page,
     _memory_list_cursor,
     _memory_list_cursor_key,
     _memory_node_summary,
+    _memory_query_response,
+    _memory_search_filters,
+    _validate_memory_query,
     query_memory,
 )
 from service.evidence_lifecycle import ensure_sources_active
+from service.memory_search import search_agfs_account
 from skills.artifact import canonical_skill_uri
 
 _TASK_STEPS = {
@@ -224,7 +230,8 @@ def create_memory_viewer_blueprint(
             service = get_service()
             actor = build_context({})
             if service.get_auth_service().role_control_active() and _role(actor) in {Role.ROOT, Role.ADMIN}:
-                target = _admin_account_context(service, actor, request.args)
+                account_id = request.args.get("accountId", "").strip() or actor.account_id
+                target = _admin_account_context(service, actor, account_id)
                 admin = service.get_tenant_admin_service()
                 users = [str(row["user_id"]) for row in admin.list_users(actor, target.account_id)["users"]]
                 agents = [str(row["agent_id"]) for row in admin.list_agents(actor, target.account_id)["agents"]]
@@ -286,24 +293,7 @@ def create_memory_viewer_blueprint(
                 raise ValueError("request body must be an object")
             service = get_service()
             actor = build_context({})
-            target = _search_target_context(service, actor, build_context, params)
-            session_id = (
-                str(params.get("sessionId") or params.get("session_id") or "").strip() or None
-            )
-            if session_id:
-                target = replace(target, session_id=session_id)
-            return jsonify(
-                query_memory(
-                    service,
-                    query=params.get("query", ""),
-                    types=params.get("types"),
-                    top_k=_search_top_k(params.get("top_k")),
-                    score_threshold=params.get("score_threshold"),
-                    session_id=session_id,
-                    agent_id=target.agent_id,
-                    request_context=target,
-                )
-            )
+            return jsonify(_search_memories(service, actor, build_context, params))
         except Exception as exc:
             return error_response(exc)
 
@@ -768,14 +758,75 @@ def _admin_target_context(service, actor, params=None):
     )
 
 
-def _search_target_context(service, actor, build_context, params):
-    auth = service.get_auth_service()
-    if auth.role_control_active() and _role(actor) in {Role.ROOT, Role.ADMIN}:
-        if not str(params.get("userId", "")).strip() and not str(params.get("agentId", "")).strip():
-            return _admin_account_context(service, actor, params)
-        return _admin_target_context(service, actor, params)
+def _search_memories(service, actor, build_context, params):
+    options = {
+        "query": params.get("query", ""),
+        "types": params.get("types"),
+        "top_k": _search_top_k(params.get("top_k")),
+        "score_threshold": params.get("score_threshold"),
+        "session_id": str(params.get("sessionId") or params.get("session_id") or "").strip() or None,
+    }
     user_id = str(params.get("userId", "")).strip()
     agent_id = str(params.get("agentId", "")).strip()
+    if service.get_auth_service().role_control_active() and _role(actor) in {Role.ROOT, Role.ADMIN}:
+        account_id = str(params.get("accountId", "")).strip() or actor.account_id
+        if user_id or agent_id:
+            target = build_admin_target_context(
+                service, actor, account_id=account_id, user_id=user_id, agent_id=agent_id
+            )
+        elif getattr(service._cfg, "storage_backend", None) == "agfs":
+            return _search_admin_agfs_account(service, actor, account_id, options)
+        else:
+            target = _admin_account_context(service, actor, account_id)
+    else:
+        target = _search_member_context(build_context, user_id, agent_id)
+    if options["session_id"]:
+        target = replace(target, session_id=options["session_id"])
+    return query_memory(service, agent_id=target.agent_id, request_context=target, **options)
+
+
+def _search_admin_agfs_account(service, actor, account_id, options):
+    requested_types = _validate_memory_query(service, **options, agent_id=None)
+    categories, directories = _memory_search_filters(service, requested_types, bool(options["types"]))
+    result = search_agfs_account(
+        service,
+        actor,
+        account_id,
+        query=options["query"],
+        top_k=options["top_k"],
+        categories=categories,
+        memory_directories=directories,
+        score_threshold=options["score_threshold"],
+        session_id=options["session_id"],
+    )
+    hits = []
+    for hit in result.hits:
+        try:
+            row = _hit_to_public(hit, include_context_uri=True)
+        except ValueError:
+            continue
+        if row["type"] in requested_types:
+            hits.append(row)
+    return _memory_query_response(
+        service,
+        request_id=result.request_id,
+        query=result.query,
+        hits=hits,
+        max_chars=_configured_max_response_chars(service),
+        partial=result.partial,
+    )
+
+
+def _admin_account_scope(service, actor, account_id):
+    if _role(actor) != Role.ROOT and account_id != actor.account_id:
+        raise AuthorizationError("account access denied")
+    admin = service.get_tenant_admin_service()
+    users = admin.list_users(actor, account_id).get("users", [])
+    agents = admin.list_agents(actor, account_id).get("agents", [])
+    return users, agents
+
+
+def _search_member_context(build_context, user_id, agent_id):
     target = build_context({"agentId": agent_id})
     if user_id and user_id != target.user_id:
         raise AuthorizationError("user access denied")
@@ -794,13 +845,8 @@ def _search_target_context(service, actor, build_context, params):
     )
 
 
-def _admin_account_context(service, actor, params):
-    account_id = str(params.get("accountId", "")).strip() or actor.account_id
-    if _role(actor) != Role.ROOT and account_id != actor.account_id:
-        raise AuthorizationError("account access denied")
-    admin = service.get_tenant_admin_service()
-    users = admin.list_users(actor, account_id).get("users", [])
-    agents = admin.list_agents(actor, account_id).get("agents", [])
+def _admin_account_context(service, actor, account_id):
+    users, agents = _admin_account_scope(service, actor, account_id)
     visible = [f"user:{user['user_id']}" for user in users]
     visible.extend(f"agent:{agent['agent_id']}" for agent in agents)
     return RequestContext(

@@ -7,7 +7,6 @@ from core.lexical import LexicalHit
 from core.models import ContextNode, RequestContext, RetrievalConfig
 from retrieval.agfs_retriever import AGFSRetrieval
 
-
 _CTX = RequestContext("acme", "alice", "", "session", "trace")
 _ROOT = "ctx://acme/users/alice/memories"
 _ENTITIES = f"{_ROOT}/entities"
@@ -53,6 +52,46 @@ def test_fts_finds_selective_match_past_scan_budget():
         pipeline.fts.close(5)
 
 
+def test_agent_owner_search_skips_its_users_memory_directory():
+    fs = SearchFS()
+    user_uri = fs.add("user-locust", "rare locust")
+    agent_root = "ctx://acme/agents/a1/memories"
+    agent_uri = f"{agent_root}/entities/agent-locust"
+    fs.nodes[agent_uri] = replace(fs.nodes[user_uri], uri=agent_uri, owner_space="agent:a1")
+    scanned = []
+
+    def list_children(uri, ctx):
+        scanned.append(uri)
+        if uri == agent_root:
+            return [f"{agent_root}/entities"]
+        if uri == f"{agent_root}/entities":
+            return [agent_uri]
+        return []
+
+    fs.list_children_including_inactive = list_children
+    ctx = replace(_CTX, agent_id="a1", visible_owner_spaces=("agent:a1",))
+    result = AGFSRetrieval(fs, RetrievalConfig(), fts_enabled=False).run(
+        "locust", ctx, context_type="MEMORY"
+    )
+
+    assert _ROOT not in scanned
+    assert [hit.uri for hit in result.hits] == [agent_uri]
+
+
+def test_user_owner_does_not_scan_for_agent_only_skills(monkeypatch):
+    fs = SearchFS()
+
+    def list_children(*args):
+        pytest.fail("started a scan without a matching authorized owner")
+
+    monkeypatch.setattr(fs, "list_children_including_inactive", list_children)
+    ctx = replace(_CTX, visible_owner_spaces=("user:alice",))
+    result = AGFSRetrieval(fs, RetrievalConfig(), fts_enabled=False).run("locust", ctx, categories=["skill"])
+
+    assert not result.hits
+    assert not result.partial
+
+
 def test_fts_reports_partial_when_the_only_match_is_beyond_the_field_budget():
     class BoundedSearchFS(SearchFS):
         def read_search_node(self, uri, ctx, max_field_bytes):
@@ -95,6 +134,24 @@ def test_sqlite_bm25_ranks_matched_nodes_by_term_frequency():
     try:
         result = _warm(pipeline, "salamander")
         assert [hit.uri for hit in result.hits] == [frequent, first]
+    finally:
+        pipeline.fts.close(5)
+
+
+def test_sqlite_bm25_can_use_public_scores_when_merging_searches():
+    fs = SearchFS()
+    high_score = fs.add("salamander", "different animals " * 32)
+    bm25_first = fs.add("frequent", "salamander salamander salamander")
+    pipeline = AGFSRetrieval(fs, RetrievalConfig(), fts_ranker="sqlite_bm25")
+    try:
+        result = _warm(pipeline, "salamander")
+        assert [hit.uri for hit in result.hits] == [bm25_first, high_score]
+        assert result.hits[0].score < result.hits[1].score
+        result = pipeline.run(
+            "salamander", _CTX, context_type="MEMORY", final_top_k=1,
+            hints={"rank_memory_hits_by_score": True},
+        )
+        assert [hit.uri for hit in result.hits] == [high_score]
     finally:
         pipeline.fts.close(5)
 

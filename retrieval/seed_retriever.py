@@ -12,6 +12,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from core.enums import ContextType
+from core.errors import OperationDeadlineExceededError
 from core.interfaces import Embedder, VectorIndex
 from core.models import (
     RequestContext,
@@ -21,10 +22,12 @@ from core.models import (
     SeedResult,
     TypedQuery,
 )
+from core.operation_deadline import check_deadline, remaining_seconds
 from retrieval.candidate_pool import candidate_top_k
 from retrieval.identity import memory_identity
 from retrieval.owner_scope import (
     allowed_owner_space_filter,
+    canonical_owner_space,
     is_inaccessible_owner_space,
     visible_agent_ids,
 )
@@ -73,9 +76,16 @@ class SeedRetriever:
     def embed_query(self, text: str) -> list[float]:
         if self.config.hybrid_enabled and self.config.semantic_weight <= 0:
             return []
+        timeout = remaining_seconds()
         try:
+            if timeout is not None:
+                embed_with_timeout = getattr(self.embedder, "embed_texts_with_timeout", None)
+                if callable(embed_with_timeout):
+                    return embed_with_timeout([text], timeout_seconds=timeout)[0]
             return self.embedder.embed_texts([text])[0]
         except Exception as exc:
+            if timeout is not None:
+                check_deadline()
             logger.warning(
                 "SeedRetriever: embed failed for query (%s: %s); continuing with keyword retrieval",
                 type(exc).__name__, exc,
@@ -141,6 +151,7 @@ class SeedRetriever:
         mode: str = RetrieverMode.QUICK,
         query_vector: list[float] | None = None,
     ) -> SeedResult:
+        check_deadline()
         if is_inaccessible_owner_space(base_filters.get("owner_space")):
             return SeedResult(
                 starting_points=[],
@@ -163,6 +174,7 @@ class SeedRetriever:
             )
             if query_vector is None:
                 query_vector = self.embed_query(typed_query.text)
+            check_deadline()
             if query_vector:
                 global_results = self._global_vector_search(
                     query_vector, typed_query, base_filters
@@ -181,6 +193,7 @@ class SeedRetriever:
             not self.config.hybrid_enabled or self.config.lexical_weight > 0
         )
         lexical_warming = False
+        check_deadline()
         if self.bm25_index and lexical_enabled and (
             self.config.hybrid_enabled
             or getattr(self.bm25_index, "doc_count", 0) > 0
@@ -197,6 +210,7 @@ class SeedRetriever:
                             )
                         with search_phase("lexical_ready"):
                             ready = self.lexical_backfill.ensure_ready(ctx, owner_spaces)
+                        check_deadline()
                         if ready:
                             bm25_results = self._bm25_search(typed_query, ctx, base_filters)
                         elif self._allow_lexical_warming:
@@ -206,7 +220,7 @@ class SeedRetriever:
                             raise RetrievalConfigError("required lexical backfill is not ready")
                 else:
                     bm25_results = self._bm25_search(typed_query, ctx, base_filters)
-            except RetrievalConfigError:
+            except (OperationDeadlineExceededError, RetrievalConfigError):
                 # Misconfiguration must fail fast — silently degrading to
                 # vector-only results would hide a broken deployment forever.
                 # Operational failures (any other exception, including a
@@ -272,20 +286,23 @@ class SeedRetriever:
         # - ctx://{account}/agents/{agent}/memories/
         # - ctx://{account}/agents/{agent}/skills/
         account = ctx.account_id
+        visible = {canonical_owner_space(space) for space in ctx.visible_owner_spaces}
         agent_ids = visible_agent_ids(ctx)
-        if not agent_ids and ctx.agent_id:
+        if not agent_ids and ctx.agent_id and not visible:
             agent_ids = [ctx.agent_id]
+        user_roots = (
+            [f"ctx://{account}/users/{ctx.user_id}/memories/"]
+            if ctx.user_id and (not visible or ctx.user_space_name() in visible)
+            else []
+        )
         if not context_type:
-            roots = [
-                f"ctx://{account}/users/{ctx.user_id}/memories/",
-                f"ctx://{account}/resources/",
-            ]
+            roots = [*user_roots, f"ctx://{account}/resources/"]
             roots.extend(f"ctx://{account}/agents/{agent_id}/memories/" for agent_id in agent_ids)
             roots.extend(f"ctx://{account}/agents/{agent_id}/skills/" for agent_id in agent_ids)
             return roots
         ct = context_type.upper()
         if ct == ContextType.MEMORY.value:
-            roots = [f"ctx://{account}/users/{ctx.user_id}/memories/"]
+            roots = user_roots
             roots.extend(f"ctx://{account}/agents/{agent_id}/memories/" for agent_id in agent_ids)
             return roots
         if ct == ContextType.RESOURCE.value:

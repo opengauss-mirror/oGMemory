@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import logging
 import re
+from collections.abc import Iterable
 from dataclasses import dataclass
 from itertools import islice
 from typing import Protocol
@@ -24,11 +25,23 @@ from core.models import (
 )
 from retrieval.context_reader import ContextReader
 from retrieval.identity import memory_identity, memory_unit_key
-from retrieval.temporal import ISO_DATE as _ISO_DATE, date_tokens as _date_tokens
+from retrieval.temporal import ISO_DATE as _ISO_DATE
+from retrieval.temporal import date_tokens as _date_tokens
 from scene.retrieval import select_scene_evidence
 
 logger = logging.getLogger(__name__)
 _UNAVAILABLE_ERRORS = (AccessDeniedError, PermissionError, NodeNotFoundError, NodeBrokenError, FileNotFoundError)
+
+
+def merge_memory_hits(hits: Iterable[RetrievedBlock], top_k: int) -> list[RetrievedBlock]:
+    """Rank hits across searches by their best score per memory unit."""
+    best = {}
+    for hit in hits:
+        identity = memory_identity(hit.uri, hit.metadata)
+        if identity not in best or hit.score > best[identity].score:
+            best[identity] = hit
+    ranked = sorted(best, key=lambda identity: (-best[identity].score, identity))
+    return [best[identity] for identity in ranked[:top_k]]
 
 
 _TEMPORAL_KEYWORDS = re.compile(
@@ -212,6 +225,7 @@ class ResultRanker:
         fill_content_for_top_k: int = 0,
         context_reader=None,
         direct_evidence_reserve: float | None = None,
+        rank_by_score: bool = False,
     ) -> list[RetrievedBlock]:
         candidates = list(leaf_hits) if leaf_hits else []
 
@@ -230,7 +244,14 @@ class ResultRanker:
 
         graph_hits = [h for h in l2_only if h.metadata.get("retrieval_origin") == "graph_neighbor"]
         vector_hits = [h for h in l2_only if h.metadata.get("retrieval_origin") != "graph_neighbor"]
-        ranked = self._ranker.rank(typed_query, vector_hits)
+        if rank_by_score:
+            direct_evidence_reserve = None
+            ranked = [
+                RankedHit(hit, hit.score, f"retrieval score {hit.score:.4f}")
+                for hit in sorted(vector_hits, key=lambda hit: (-hit.score, memory_identity(hit.uri, hit.metadata)))
+            ]
+        else:
+            ranked = self._ranker.rank(typed_query, vector_hits)
         dreaming = isinstance(context_reader, ContextReader) and context_reader.uses_dreaming
         filled = None
         is_visible = getattr(context_reader, "is_visible", None)

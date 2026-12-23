@@ -4,11 +4,22 @@ from types import SimpleNamespace
 
 import pytest
 
+import core.operation_deadline as deadlines
 import server.app as app_module
 import server.memory_viewer as memory_viewer_module
+from billing.models import MeterKey
 from commit.code_resource_events import build_code_resource_write_event
-from core.models import ContextNode, OutboxEvent, RequestContext, Role
+from core.models import (
+    ContextNode,
+    OutboxEvent,
+    RequestContext,
+    RetrievedBlock,
+    Role,
+    SearchMemoryResult,
+)
+from retrieval.context_reader import ContextReader
 from server.auth import ResolvedIdentity
+from service.memory_search import ACCOUNT_SEARCH_TIMEOUT_SECONDS
 
 
 class _ContextFS:
@@ -912,6 +923,164 @@ def test_memory_viewer_search_allows_admin_account_scope(monkeypatch):
         "agent:agent-a",
         "agent:agent-b",
     )
+
+
+def test_memory_viewer_agfs_account_search_merges_authorized_owner_results(monkeypatch):
+    service = _AdminService()
+    service._cfg.storage_backend = "agfs"
+    reader = ContextReader(storage_backend="agfs")
+    alice = "ctx://acct/users/alice/memories/patterns/shared-slug"
+    bob = "ctx://acct/users/bob/memories/patterns/shared-slug"
+    agent = "ctx://acct/agents/agent-a/memories/patterns/agent-memory"
+    calls = []
+    matches = {
+        ("alice", ""): [(alice + "/content.md", 0.9, "fact"), (alice, 0.5, "second-fact")],
+        ("bob", ""): [(bob, 0.8, "fact")],
+        ("alice", "agent-a"): [(alice, 1.0, "fact"), (agent, 0.7, "")],
+        ("bob", "agent-b"): [],
+    }
+
+    def search(query, ctx, **options):
+        calls.append((ctx, options))
+        hits = []
+        for uri, score, unit_key in matches[ctx.user_id, ctx.agent_id]:
+            reader._check_acl(uri, ctx)
+            hits.append(RetrievedBlock(uri=uri, category="pattern", score=score, metadata={"unit_key": unit_key}))
+        return SearchMemoryResult(query=query, hits=hits)
+
+    service.get_read_api = lambda: SimpleNamespace(search_memory=search)
+    monkeypatch.setattr(app_module, "_service", service)
+    client = app_module.app.test_client()
+    headers = {"X-API-Key": "admin-key"}
+    payload = {"query": "shared slug", "top_k": 4, "types": ["pattern"],
+               "score_threshold": 0.2, "sessionId": "selected-session"}
+
+    forbidden = client.post("/api/v1/memory-viewer/search", json={**payload, "accountId": "other"}, headers=headers)
+    assert forbidden.status_code == 403
+    assert calls == []
+
+    response = client.post("/api/v1/memory-viewer/search", json=payload, headers=headers)
+    assert response.status_code == 200
+    rows = response.json["hits"]
+    assert [(row["context_uri"], row.get("unit_key"), row["score"]) for row in rows] == [
+        (alice, "fact", 0.9), (bob, "fact", 0.8), (agent, None, 0.7), (alice, "second-fact", 0.5)
+    ]
+    assert rows[0]["uri"] == rows[1]["uri"]
+    assert [(ctx.user_id, ctx.agent_id, ctx.visible_owner_spaces) for ctx, _ in calls] == [
+        ("alice", "", ("user:alice",)),
+        ("bob", "", ("user:bob",)),
+        ("alice", "agent-a", ("agent:agent-a",)),
+        ("bob", "agent-b", ("agent:agent-b",)),
+    ]
+    for ctx, options in calls:
+        assert ctx.account_id == "acct"
+        assert ctx.session_id == "selected-session"
+        assert options["categories"] == ["pattern"]
+        assert options["score_threshold"] == 0.2
+
+    limited = client.post("/api/v1/memory-viewer/search", json={**payload, "top_k": 2}, headers=headers)
+    assert limited.status_code == 200
+    assert limited.json["hits"] == rows[:2]
+
+
+def test_memory_viewer_ranks_account_results_before_applying_response_budget(monkeypatch):
+    service = _AdminService()
+    service._cfg.storage_backend = "agfs"
+    service._cfg.mcp_max_response_chars = 25
+    service._cfg.evidence_enabled = True
+    quota_checks = []
+    charges = []
+    service._billing_check_quota = lambda ctx, key: quota_checks.append((ctx, key))
+    service._billing_record = lambda **kwargs: charges.append(kwargs)
+
+    def search(query, ctx, **options):
+        assert options["_include_message_evidence"] is False
+        assert options["hints"] == {"rank_memory_hits_by_score": True}
+        if ctx.agent_id:
+            return SearchMemoryResult(query=query)
+        records = (
+            [("long", 0.4, "x" * 100), ("best", 0.9, "best")] if ctx.user_id == "alice"
+            else [("second", 0.8, "second")]
+        )
+        return SearchMemoryResult(query=query, hits=[
+            RetrievedBlock(
+                uri=f"ctx://acct/users/{ctx.user_id}/memories/entities/{name}",
+                category="entity", score=score, abstract=abstract,
+            )
+            for name, score, abstract in records
+        ])
+
+    service.get_read_api = lambda: SimpleNamespace(search_memory=search)
+    monkeypatch.setattr(app_module, "_service", service)
+    response = app_module.app.test_client().post(
+        "/api/v1/memory-viewer/search",
+        json={"query": "project", "top_k": 2},
+        headers={"X-API-Key": "admin-key"},
+    )
+
+    assert response.status_code == 200
+    assert [hit["id"] for hit in response.json["hits"]] == ["best", "second"]
+    assert response.json["truncated"] is False
+    [(billed_ctx, key)] = quota_checks
+    assert (billed_ctx.account_id, billed_ctx.user_id, key) == ("acct", "admin", MeterKey.OP_MEMORY_SEARCH)
+    [charge] = charges
+    assert charge["ctx"] == billed_ctx
+    assert charge["input_units"] == 1
+    assert charge["idempotency_key"] == f"search:{response.json['request_id']}"
+
+
+@pytest.mark.parametrize(
+    ("case", "expected_users", "expected_ids"),
+    [
+        ("partial", ["alice", "bob", "alice", "bob"], ["bob", "alice"]),
+        ("expired_between_targets", ["alice"], ["alice"]),
+        ("expired_in_target", ["alice", "bob"], ["alice"]),
+    ],
+)
+def test_memory_viewer_agfs_account_search_keeps_partial_hits(
+    monkeypatch, case, expected_users, expected_ids,
+):
+    service = _AdminService()
+    service._cfg.storage_backend = "agfs"
+    service._cfg.retrieval_mode = "vector_free"
+    clock = [100.0]
+    monkeypatch.setattr(deadlines, "monotonic", lambda: clock[0])
+    absolute_deadline = clock[0] + ACCOUNT_SEARCH_TIMEOUT_SECONDS
+    calls = []
+
+    def search(query, ctx, **options):
+        calls.append(ctx.user_id)
+        assert deadlines.current_deadline() == absolute_deadline
+        if ctx.agent_id:
+            return SearchMemoryResult(query=query)
+        if (case, ctx.user_id) == ("expired_in_target", "bob"):
+            clock[0] = absolute_deadline
+            deadlines.check_deadline()
+        if case == "expired_between_targets":
+            clock[0] = absolute_deadline
+        hit = RetrievedBlock(
+            uri=f"ctx://acct/users/{ctx.user_id}/memories/entities/{ctx.user_id}",
+            category="entity",
+            score=0.9 if ctx.user_id == "bob" else 0.8,
+        )
+        return SearchMemoryResult(
+            query=query, hits=[hit], partial=(case, ctx.user_id) == ("partial", "alice"),
+        )
+
+    service.get_read_api = lambda: SimpleNamespace(search_memory=search)
+    monkeypatch.setattr(app_module, "_service", service)
+    response = app_module.app.test_client().post(
+        "/api/v1/memory-viewer/search",
+        json={"query": "project", "accountId": "acct", "userId": " ", "agentId": " "},
+        headers={"X-API-Key": "admin-key"},
+    )
+
+    assert response.status_code == 200
+    assert response.json["retrieval"] == {"mode": "vector_free", "status": "partial"}
+    assert response.json["truncated"] is False
+    assert [hit["id"] for hit in response.json["hits"]] == expected_ids
+    assert calls == expected_users
+    assert deadlines.current_deadline() is None
 
 
 def test_memory_viewer_admin_hierarchy_and_targets(monkeypatch):

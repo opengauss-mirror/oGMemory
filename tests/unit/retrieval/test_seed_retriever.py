@@ -14,9 +14,17 @@ _root = Path(__file__).resolve().parents[3]
 if str(_root) not in sys.path:
     sys.path.insert(0, str(_root))
 
-from core.errors import RetrievalSearchError
+import core.operation_deadline as deadlines
+from core.errors import OperationDeadlineExceededError, RetrievalSearchError
 from core.lexical import LexicalHit
-from core.models import IndexRecord, RequestContext, RetrievalConfig, SeedHit, SeedResult, TypedQuery
+from core.models import (
+    IndexRecord,
+    RequestContext,
+    RetrievalConfig,
+    SeedHit,
+    SeedResult,
+    TypedQuery,
+)
 from providers.embedder.mock_embedder import MockEmbedder
 from providers.vector_index.in_memory_index import InMemoryVectorIndex
 from retrieval.seed_retriever import RetrievalConfigError, SeedRetriever
@@ -914,6 +922,39 @@ class TestDegradeOnEmbedFailure:
             pipeline._run_seed(tq, ctx, Mock(), mode="quick")
 
         assert raised.value is error
+
+
+def test_query_embedding_uses_remaining_operation_budget(monkeypatch, retriever):
+    clock = [100.0]
+    monkeypatch.setattr(deadlines, "monotonic", lambda: clock[0])
+    embed = Mock(return_value=[[0.5] * 8])
+    monkeypatch.setattr(retriever.embedder, "embed_texts_with_timeout", embed)
+
+    with deadlines.operation_deadline(10.0):
+        clock[0] += 3.0
+        assert retriever.embed_query("project") == [0.5] * 8
+        embed.assert_called_once_with(["project"], timeout_seconds=7.0)
+        clock[0] += 7.0
+        with pytest.raises(OperationDeadlineExceededError):
+            retriever.embed_query("project")
+        assert embed.call_count == 1
+
+
+def test_expired_vector_search_does_not_start_lexical_search(monkeypatch, retriever, tq, ctx):
+    clock = [100.0]
+    monkeypatch.setattr(deadlines, "monotonic", lambda: clock[0])
+    retriever.config.hybrid_enabled = True
+    retriever.bm25_index = Mock()
+    retriever.lexical_backfill = Mock()
+
+    def vector_search(*args):
+        clock[0] += 10.0
+        return []
+
+    monkeypatch.setattr(retriever, "_global_vector_search", vector_search)
+    with deadlines.operation_deadline(10.0), pytest.raises(OperationDeadlineExceededError):
+        retriever.search(tq, ctx, query_vector=[0.5] * 8)
+    retriever.lexical_backfill.ensure_ready.assert_not_called()
 
 
 def test_inaccessible_search_short_circuits(cfg, tq, ctx):
