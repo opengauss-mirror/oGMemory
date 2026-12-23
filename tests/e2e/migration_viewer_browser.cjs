@@ -118,6 +118,56 @@ test('canceling consecutive fragment changes restores the original draft entry',
   assert.equal(await dialog.count(), 0);
 });
 
+test('canceling browser back restores the draft URL after the forward history is replaced', async t => {
+  const page = await viewer(t, route => route.fulfill({json:status([])}), {}, '/memory-viewer/#migration');
+  await page.locator('.app-sidebar [data-view="spaces"]').click();
+  const name = page.getByRole('textbox', {name:'团队空间名称'});
+  await name.fill('未保存的空间');
+  await page.goBack();
+  const dialog = page.getByRole('dialog', {name:'放弃未保存的更改？'});
+  await dialog.waitFor();
+  await page.evaluate(() => { location.hash = 'dashboard'; });
+  await page.waitForFunction(() => location.hash === '#dashboard' && history.state?.viewerPosition === 1);
+  await dialog.getByRole('button', {name:'继续编辑'}).click();
+  await page.waitForURL('**/memory-viewer/#spaces');
+  assert.equal(await name.inputValue(), '未保存的空间');
+  await page.goBack();
+  await dialog.getByRole('button', {name:'放弃更改'}).click();
+  await page.waitForURL('**/memory-viewer/#migration');
+});
+
+for (const kind of ['import', 'recover']) {
+  test(`the viewer reloads memory after migration ${kind} succeeds`, async t => {
+    let finishJob;
+    const held = new Promise(resolve => { finishJob = resolve; });
+    t.after(() => finishJob());
+    const running = {id:'target-change',kind,status:'running',phase:'merging',created_at:time};
+    const complete = {...running,status:'succeeded',phase:'complete',updated_at:time+1,result:{}};
+    let completed = false;
+    const page = await viewer(t, async (route, endpoint) => {
+      if (endpoint === 'status') return route.fulfill({json:status([completed ? complete : running])});
+      assert.equal(endpoint, 'jobs/target-change');
+      await held;
+      completed = true;
+      return route.fulfill({json:complete});
+    }, {}, '/memory-viewer/');
+    const tree = page.locator('#hierarchy-tree');
+    await tree.getByText('tester', {exact:true}).waitFor();
+    await page.route(url => url.pathname === '/api/v1/memory-viewer/scope', route => {
+      return route.fulfill({json:{account_id:'test',user_id:completed ? 'updated-user' : 'tester',agents:[]}});
+    });
+    await Promise.all([
+      page.waitForRequest(request => new URL(request.url()).pathname === '/api/v1/migration/jobs/target-change',
+        {timeout:requestTimeout}),
+      page.getByRole('link', {name:'导入导出'}).click(),
+    ]);
+    await page.getByRole('button', {name:'记忆',exact:true}).click();
+    finishJob();
+    await tree.getByText('updated-user', {exact:true}).waitFor();
+    assert.equal(await tree.getByText('tester', {exact:true}).count(), 0);
+  });
+}
+
 test('a delayed migration login cannot clear a team space draft without confirmation', async t => {
   let releaseLogin;
   const pendingLogin = new Promise(resolve => { releaseLogin = resolve; });

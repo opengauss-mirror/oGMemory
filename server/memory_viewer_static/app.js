@@ -1497,6 +1497,7 @@ function resetRetrieval() {
 const migrationPath = '/memory-viewer/migration';
 const migrationFrame = $('#migration-frame');
 let migrationResizeObserver;
+let migrationTreeNeedsRefresh = false;
 
 function mountMigrationFrame() {
   if (!migrationFrame.hasAttribute('src')) migrationFrame.src = migrationPath + '?embedded=1';
@@ -1524,6 +1525,16 @@ migrationFrame.addEventListener('load', () => {
 window.addEventListener('message', event => {
   if (event.origin !== location.origin || event.source !== migrationFrame.contentWindow) return;
   const message = event.data;
+  if (message?.type === 'memory-migration:target-updated') {
+    state.directories.clear();
+    state.accountTrees.clear();
+    state.inventories.clear();
+    clearDetail();
+    // Knowledge uses its own scope; refresh the tree when leaving that view.
+    if (state.view === 'knowledge') migrationTreeNeedsRefresh = true;
+    else void loadTree();
+    return;
+  }
   if (message?.type !== 'memory-migration:login' || typeof message.apiKey !== 'string') return;
   const apiKey = message.apiKey.trim();
   const previousKey = message.previousKey || '';
@@ -1533,7 +1544,7 @@ window.addEventListener('message', event => {
 
 let viewHistoryPosition = history.state?.viewerPosition ?? 0;
 let browserHistoryPosition = viewHistoryPosition;
-let pendingHistoryNavigation = false;
+let pendingHistoryNavigation = null;
 
 function switchView(view, loadContent = true, fromHistory = false) {
   const migration = view === 'migration';
@@ -1548,7 +1559,8 @@ function switchView(view, loadContent = true, fromHistory = false) {
   if (leavingKnowledge) {
     setKnowledgeSetupRequired(false);
     const refreshDirectory = view !== 'tenants' && state.tenantDirectoryChanged;
-    if (refreshDirectory || !state.tree || (view === 'tenants' && !state.tenantScope)) {
+    if (refreshDirectory || migrationTreeNeedsRefresh || !state.tree || (view === 'tenants' && !state.tenantScope)) {
+      migrationTreeNeedsRefresh = false;
       if (refreshDirectory) state.tenantDirectoryChanged = false;
       loadTree();
       loadContent = false;
@@ -1951,7 +1963,10 @@ function hashView() {
 
 async function showHashView({ initial = false } = {}) {
   if (history.state?.viewerPosition === undefined) {
-    // Count native fragment entries even while the previous view is still active.
+    // A new fragment drops the forward entries after the browser's current position.
+    if (pendingHistoryNavigation && browserHistoryPosition < viewHistoryPosition) {
+      pendingHistoryNavigation.entryDiscarded = true;
+    }
     if (!initial) browserHistoryPosition += 1;
     history.replaceState({ ...history.state, viewerPosition: browserHistoryPosition }, '');
   } else browserHistoryPosition = history.state.viewerPosition;
@@ -1970,16 +1985,24 @@ async function showHashView({ initial = false } = {}) {
   }
 
   const previousPosition = viewHistoryPosition;
-  pendingHistoryNavigation = true;
+  const navigation = { entryDiscarded: false };
+  pendingHistoryNavigation = navigation;
   try {
     const shouldApply = () => state.view === 'spaces' && Boolean(hashView() && hashView() !== state.view);
     const accepted = await window.sharedSpaces.guardNavigation(() => {
       if (shouldApply()) switchView(hashView(), true, true);
     }, trigger, { shouldApply, followSession: true });
-    const distance = previousPosition - browserHistoryPosition;
-    if (!accepted && distance) history.go(distance);
+    if (!accepted && state.view === 'spaces') {
+      const distance = previousPosition - browserHistoryPosition;
+      if (navigation.entryDiscarded || (!distance && hashView() !== 'spaces')) {
+        viewHistoryPosition = browserHistoryPosition;
+        history.replaceState(history.state, '', '#spaces');
+      } else if (distance) {
+        history.go(distance);
+      }
+    }
   } finally {
-    pendingHistoryNavigation = false;
+    pendingHistoryNavigation = null;
   }
 }
 window.addEventListener('hashchange', () => showHashView());

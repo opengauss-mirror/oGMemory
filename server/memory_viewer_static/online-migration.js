@@ -8,6 +8,7 @@ let pendingSubmission = JSON.parse(sessionStorage.getItem('ogmemory-migration-pe
 const requestId = () => '10000000-1000-4000-8000-100000000000'.replace(/[018]/g, c => (Number(c) ^ crypto.getRandomValues(new Uint8Array(1))[0] & 15 >> Number(c) / 4).toString(16));
 let downloadEndpoint = '', archiveName = '', artifactId = null, preflightId = null, activeJob = null, requestBusy = false;
 let latestImportAt = 0, preflightAt = 0;
+let notifiedTargetChange = 0;
 let uncertain = false, pollGeneration = 0, statusRequest = 0, historySelection = 0;
 const phases = {queued:'等待执行', validating:'预检', snapshotting:'创建快照', exporting:'打包', preparing:'准备数据', resolving:'处理记忆冲突', restoring:'写入数据', reindexing:'构建索引', verifying:'校验结果', publishing:'恢复业务', draining:'暂停目标业务', backing_up:'备份原数据', planning:'检查合并条件', merging:'合并记忆', recovering:'恢复备份', complete:'完成', interrupted:'进程中断'};
 const kinds = {export:'导出', preflight:'预检', import:'导入', recover:'恢复'};
@@ -150,6 +151,15 @@ function observeImport(job) {
     expireStalePlan();
   }
 }
+function notifyTargetChange(data) {
+  if (!embedded || data.maintenance) return;
+  const completed = data.jobs.filter(job => ['import', 'recover'].includes(job.kind) && job.status === 'succeeded');
+  const changedAt = Math.max(Number(data.latest_successful_import_at) || 0,
+    ...completed.map(job => Number(job.updated_at ?? job.created_at) || 0));
+  if (changedAt <= notifiedTargetChange) return;
+  notifiedTargetChange = changedAt;
+  window.parent.postMessage({ type: 'memory-migration:target-updated' }, location.origin);
+}
 function applyPlan(job) {
   selectArchive(job.result.artifact_id, job.archive_name);
   preflightId = job.id; preflightAt = job.created_at || 0;
@@ -271,6 +281,7 @@ async function refresh({resume = true, showLatest = true, key, recheckGate = tru
     expireStalePlan();
   }
   data.jobs.forEach(observeImport);
+  notifyTargetChange(data);
   const trackedId = pendingSubmission?.job_id || pendingSubmission?.request_id;
   let tracked = data.jobs.find(job => job.id === trackedId);
   let owner = data.jobs.find(job => job.id === importGate);
