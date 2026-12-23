@@ -90,6 +90,7 @@ const state = {
   selectedSceneId: '',
   migrationRevision: 0, treeMigrationRevision: 0,
 };
+let activeTreeLoad = null;
 const apiKeyChannel = typeof BroadcastChannel === 'function'
   ? new BroadcastChannel(API_KEY_CHANNEL_NAME)
   : null;
@@ -295,7 +296,20 @@ async function loadTree(verifiedScope = null) {
   const requestId = ++state.treeRequestId;
   const accountRequestId = ++state.accountRequestId;
   const requestOptions = { headers: requestHeaders(), signal: AbortSignal.timeout(VIEWER_REQUEST_TIMEOUT_MS) };
-  resetRetrieval();
+  activeTreeLoad = { requestId, accountRequestId };
+  if (state.treeMigrationRevision !== migrationRevision) {
+    // Keep invalidated directories and scope options out of the UI until a full refresh succeeds.
+    renderAccounts([]);
+    clearSearchScopes();
+    state.directorySpecs.clear();
+    state.singletonSpecs.clear();
+    elements.treeRoot.textContent = '加载中…';
+    elements.treeCount.textContent = '';
+    elements.tree.innerHTML = '<div class="tree-empty">正在刷新目录…</div>';
+    elements.revealCurrent.disabled = true;
+  } else {
+    resetRetrieval();
+  }
   resetScenes();
   setLoading(true);
   if (state.view === 'spaces') window.sharedSpaces?.notify('正在连接并读取团队空间…');
@@ -354,6 +368,7 @@ async function loadTree(verifiedScope = null) {
       openSettings(state.apiKey ? 'API Key 无效，请重新填写。' : '');
     }
   } finally {
+    if (activeTreeLoad?.requestId === requestId) activeTreeLoad = null;
     if (requestId === state.treeRequestId) setLoading(false);
   }
 }
@@ -808,6 +823,8 @@ function subtreeCount(accountId, prefix) {
 function countLabel(count, unit = '记忆') { return count === null || count === undefined ? '' : `${count} ${unit}`; }
 
 function renderContextTree() {
+  // Navigation, search and late directory callbacks must not overwrite a refresh error.
+  if (state.treeMigrationRevision !== state.migrationRevision) return;
   const accountRoot = contextRoot();
   state.directorySpecs.clear();
   state.singletonSpecs.clear();
@@ -1558,10 +1575,10 @@ function switchView(view, loadContent = true, fromHistory = false) {
     window.knowledgeLibrary?.leave();
   }
   state.view = view;
+  const migrationInvalidatedTree = state.treeMigrationRevision !== state.migrationRevision;
   if (leavingKnowledge) {
     setKnowledgeSetupRequired(false);
     const refreshDirectory = view !== 'tenants' && state.tenantDirectoryChanged;
-    const migrationInvalidatedTree = state.treeMigrationRevision !== state.migrationRevision;
     if (refreshDirectory || migrationInvalidatedTree || !state.tree || (view === 'tenants' && !state.tenantScope)) {
       if (refreshDirectory) state.tenantDirectoryChanged = false;
       loadTree();
@@ -1569,6 +1586,14 @@ function switchView(view, loadContent = true, fromHistory = false) {
     } else {
       renderAccounts(state.tree.accounts || []);
     }
+  }
+  // A failed or interrupted migration refresh stays pending across navigation.
+  // Reuse an in-flight full tree request rather than fetching twice on a quick return.
+  if (loadContent && migrationInvalidatedTree && !['knowledge', 'migration', 'tenants', 'bot'].includes(view)) {
+    const loadingTree = activeTreeLoad?.requestId === state.treeRequestId
+      && activeTreeLoad.accountRequestId === state.accountRequestId;
+    if (!loadingTree) void loadTree();
+    loadContent = false;
   }
   const hash = `#${view}`;
   if (fromHistory) viewHistoryPosition = history.state?.viewerPosition ?? viewHistoryPosition;
@@ -1629,12 +1654,15 @@ function switchView(view, loadContent = true, fromHistory = false) {
     : '展开目录后查看摘要、概览、正文与元数据。';
   $('#memory-heading').textContent = skill ? 'Agent Skill' : '记忆';
   $('#memory-description').textContent = skill ? '按 Agent 浏览已生成或导入的 Skill。' : '浏览 ContextFS 目录与已加载的记忆节点。';
-  if (dashboard) { renderDashboard(); loadDashboardMetrics(); return; }
+  if (dashboard) {
+    if (!migrationInvalidatedTree) { renderDashboard(); loadDashboardMetrics(); }
+    return;
+  }
   if (retrieval) return;
-  if (monitoring) { loadMonitoring(); return; }
-  if (tasks) { loadTasks(); return; }
+  if (monitoring) { if (!migrationInvalidatedTree) loadMonitoring(); return; }
+  if (tasks) { if (!migrationInvalidatedTree) loadTasks(); return; }
   if (billing) { if (loadContent) window.billingPanel?.load(); return; }
-  if (scenes) { loadScenes(state.sceneOffset); return; }
+  if (scenes) { if (!migrationInvalidatedTree) loadScenes(state.sceneOffset); return; }
   if (view === 'skill') {
     const root = contextRoot();
     state.expanded.add(root);

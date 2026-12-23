@@ -238,6 +238,88 @@ test('returning from knowledge retries a migration refresh interrupted by that v
   assert.equal(refreshes, 2);
 });
 
+for (const refreshCase of ['scope', 'admin/tree', 'success', 'pending']) {
+  test('returning directly to memory handles migration refresh: ' + refreshCase, async t => {
+    const admin = refreshCase === 'admin/tree';
+    const failed = ['scope', 'admin/tree'].includes(refreshCase);
+    let importFinished = false;
+    const page = await viewer(t, (route, endpoint) => {
+      assert.equal(endpoint, 'status');
+      return route.fulfill({json:{...status([]),latest_successful_import_at:importFinished ? time : 0}});
+    }, {}, '/memory-viewer/');
+    const tree = page.locator('#hierarchy-tree');
+    await tree.getByText('tester', {exact:true}).waitFor();
+
+    let scopeReads = 0;
+    let adminReads = 0;
+    let releaseScope;
+    const pendingScope = new Promise(resolve => { releaseScope = resolve; });
+    t.after(() => releaseScope());
+    const error = {status:503,json:{error:'目录暂不可用'}};
+    const scopeUrl = url => url.pathname === '/api/v1/memory-viewer/scope';
+    await page.route(scopeUrl, async route => {
+      if (importFinished) {
+        scopeReads += 1;
+        if (refreshCase === 'scope' && scopeReads === 1) return route.fulfill(error);
+        if (refreshCase === 'pending' && scopeReads === 1) await pendingScope;
+      }
+      return route.fulfill({json:{account_id:'test',user_id:importFinished ? 'updated-user' : 'tester',
+        agents:[],admin_mode:admin,role:'ROOT'}});
+    });
+    await page.route(url => url.pathname === '/api/v1/memory-viewer/admin/tree', route => {
+      if (importFinished) {
+        adminReads += 1;
+        if (adminReads === 1) return route.fulfill(error);
+      }
+      const accounts = [{account_id:'test'}];
+      if (!importFinished) accounts.push({account_id:'old-account'});
+      return route.fulfill({json:{account_id:'test',accounts,
+        users:[{user_id:importFinished ? 'updated-user' : 'tester',agents:[]}],agents:[]}});
+    });
+    if (admin) {
+      await page.locator('#refresh-button').click();
+      await tree.getByText('old-account', {exact:true}).waitFor();
+    }
+    await page.getByRole('link', {name:'导入导出'}).click();
+    const panel = page.frameLocator('#migration-frame');
+    await panel.locator('#operations').waitFor();
+    await page.evaluate(() => {
+      document.body.dataset.migrationNotifications = '0';
+      window.addEventListener('message', event => {
+        if (event.data?.type === 'memory-migration:target-updated') {
+          document.body.dataset.migrationNotifications = String(+document.body.dataset.migrationNotifications + 1);
+        }
+      });
+    });
+
+    importFinished = true;
+    await Promise.all([
+      page.waitForRequest(request => scopeUrl(new URL(request.url())), {timeout:requestTimeout}),
+      panel.locator('#retry-status').click(),
+    ]);
+    if (failed) {
+      await tree.locator('.root-error', {hasText:'目录暂不可用'}).waitFor({state:'attached'});
+    } else if (refreshCase === 'success') {
+      await tree.getByText('updated-user', {exact:true}).waitFor({state:'attached'});
+    }
+    assert.equal(new URL(page.url()).hash, '#migration');
+
+    await page.getByRole('button', {name:'记忆',exact:true}).click();
+    if (refreshCase === 'pending') {
+      await tree.getByText('正在刷新目录…', {exact:true}).waitFor();
+      assert.equal(await tree.getByText('tester', {exact:true}).count(), 0);
+      releaseScope();
+    }
+    await tree.getByText('updated-user', {exact:true}).waitFor({timeout:requestTimeout});
+    assert.equal(await tree.getByText('tester', {exact:true}).count(), 0);
+    assert.equal(await tree.getByText('old-account', {exact:true}).count(), 0);
+    assert.equal(await tree.locator('.root-error').count(), 0);
+    assert.equal(scopeReads, failed ? 2 : 1);
+    assert.equal(adminReads, admin ? 2 : 0);
+    assert.equal(await page.locator('body').getAttribute('data-migration-notifications'), '1');
+  });
+}
+
 test('a delayed migration login cannot clear a team space draft without confirmation', async t => {
   let releaseLogin;
   const pendingLogin = new Promise(resolve => { releaseLogin = resolve; });
