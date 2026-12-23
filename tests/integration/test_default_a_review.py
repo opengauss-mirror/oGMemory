@@ -641,7 +641,7 @@ def test_policy_conversion_rejects_non_ascii_table_without_rewriting_schema(sche
 
 
 @pytest.mark.parametrize("legacy", [False, True], ids=["fresh", "upgrade"])
-def test_document_resource_chinese_filenames(schema_database, legacy):  # noqa: F811
+def test_document_resource_multibyte_fields(schema_database, legacy):  # noqa: F811
     from core.document_backend import DocumentRef
     from core.knowledge_base import KnowledgeBase
     from core.resource_models import DocumentResource
@@ -654,8 +654,8 @@ def test_document_resource_chinese_filenames(schema_database, legacy):  # noqa: 
     account = "document-name"
     base = KnowledgeBase(account, uuid4(), "Documents", "shared", None, "external/ragflow", uuid4().hex)
 
-    def ref(filename):
-        return DocumentRef(DocumentResource(account, uuid4(), filename, "text/plain"),
+    def ref(filename, media_type="text/plain"):
+        return DocumentRef(DocumentResource(account, uuid4(), filename, media_type),
                            base.backend, base.namespace, uuid4().hex)
 
     with tenant_scope(DBTenantScope(account, scope_mode="system_worker", worker_mode="tenant_purge")):
@@ -668,11 +668,14 @@ def test_document_resource_chinese_filenames(schema_database, legacy):  # noqa: 
             store.track_pending_upload(old_pending)
             with closing(psycopg2.connect(pool.connection_string)) as conn, conn, conn.cursor() as cur:
                 for table in ("document_resource_bindings", "document_resource_pending_uploads"):
-                    cur.execute(f"ALTER TABLE {table} ALTER COLUMN filename TYPE VARCHAR(255)")
+                    cur.execute(f"ALTER TABLE {table} ALTER COLUMN filename TYPE VARCHAR(255), "
+                                "ALTER COLUMN media_type TYPE VARCHAR(255)")
             store = SQLDocumentResourceStore(pool)
             assert store.get(account, old_bound.resource.resource_id).ref == old_bound
 
-        pending = ref("待" * 251 + ".txt")
+        prefix = "text/plain; title="
+        media_type = prefix + "文" * (255 - len(prefix))
+        pending = ref("待" * 251 + ".txt", media_type)
         store.track_pending_upload(pending)
         seen = []
 
@@ -684,7 +687,7 @@ def test_document_resource_chinese_filenames(schema_database, legacy):  # noqa: 
         assert pending in seen
         if legacy:
             assert old_pending in seen
-        bound = ref("文" * 251 + ".txt")
+        bound = ref("文" * 251 + ".txt", media_type)
         store.add(bound)
         assert store.get(account, bound.resource.resource_id).ref == bound
 
@@ -728,6 +731,16 @@ def test_tool_artifacts_without_agent_are_isolated(schema_database):  # noqa: F8
             pool.return_connection(conn)
 
     assert store.list("session", replace(no_agent, agent_id="/"))["artifacts"] == []
-    assert store.delete_session_artifacts("session", no_agent) == 1
+    older_id = "tr_" + "9" * 32
+    older = replace(ephemeral, artifact_id=older_id)
+    assert store.write(older, "no-agent output", no_agent) is False
+    first_page = store.list("session", no_agent, limit=1)
+    assert first_page["next_cursor"] == artifact_id
+    next_page = store.list("session", no_agent, limit=1, cursor=first_page["next_cursor"])
+    assert [row["artifact_id"] for row in next_page["artifacts"]] == [older_id]
+    with pytest.raises(ValueError, match="invalid cursor"):
+        store.list("session", with_agent, cursor=older_id)
+
+    assert store.delete_session_artifacts("session", no_agent) == 2
     assert store.list("session", no_agent)["artifacts"] == []
     assert store.read_all(artifact_id, "session", with_agent) == (agent_owned, "agent output")

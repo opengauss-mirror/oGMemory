@@ -74,6 +74,12 @@ class SQLDialect(ABC):
         """Upgrade an existing vector table before reinstalling its policy."""
         return None
 
+    def bounded_text_ddl(
+        self, cursor: Any, width: int, columns: tuple[tuple[str, str], ...],
+    ) -> tuple[str, str]:
+        """Return the column type and transactional upgrade for bounded text."""
+        return f"VARCHAR({width})", ""
+
     def prepare_schema(self, schema_sql: str) -> str:
         return schema_sql
 

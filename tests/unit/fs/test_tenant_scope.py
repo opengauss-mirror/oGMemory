@@ -1,5 +1,7 @@
 from unittest.mock import MagicMock
 
+import pytest
+
 from core.models import RequestContext
 from core.tenant_scope import DBTenantScope, current_tenant_scope, tenant_scope
 from fs.sql_adapter.opengauss_dialect import OpenGaussDialect
@@ -110,3 +112,18 @@ DO $install$ BEGIN
 EXCEPTION WHEN duplicate_object THEN NULL;
 END $install$;
 """
+
+
+@pytest.mark.parametrize(("table", "policy", "kind", "invalid"), [
+    ("demoé", "tenant", "table", "demoé"),
+    ("demo", "tenant$extra", "policy", "tenant$extra"),
+])
+def test_policy_generation_and_rewriting_share_identifier_validation(table, policy, kind, invalid):
+    from fs.sql_adapter.schema import match_create_policy
+    from fs.sql_adapter.tenant_rls import policy_sql
+
+    with pytest.raises(ValueError) as generation:
+        policy_sql(table, "true", policy=policy)
+    with pytest.raises(ValueError) as rewriting:
+        match_create_policy(f"CREATE POLICY {policy} ON {table} USING (true);")
+    assert str(generation.value) == str(rewriting.value) == f"Unsupported CREATE POLICY {kind} name {invalid!r}"

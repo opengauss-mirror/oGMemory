@@ -710,3 +710,20 @@ def test_policy_tokens_keep_offsets_through_inline_comments():
     rendered = OpenGaussDialect().prepare_schema(ddl)
     assert "CREATE /* separator */ POLICY Tenant ON /* ; */ Demo ;" in rendered
     assert "ALTER TABLE demo DROP CONSTRAINT IF EXISTS demo_tenant_write_guard" in rendered
+
+
+@pytest.mark.parametrize(("mode", "expected"), [("A", "NVARCHAR2(255)"), ("PG", "VARCHAR(255)")])
+def test_bounded_text_schema_only_migrates_requested_columns(mode, expected):
+    cursor = _Cursor()
+    cursor.fetchone = lambda: (mode,)
+    tables = ("document_resource_bindings", "document_resource_pending_uploads")
+    columns = tuple((table, column) for table in tables for column in ("filename", "media_type"))
+    assert resolve_sql_dialect("postgresql").bounded_text_ddl(cursor, 255, columns) == ("VARCHAR(255)", "")
+    type_sql, upgrade = OpenGaussDialect().bounded_text_ddl(cursor, 255, columns)
+    assert type_sql == expected
+    if mode == "A":
+        for table, column in columns:
+            assert f"('{table}','{column}',255)" in upgrade
+        assert "account_id" not in upgrade
+    else:
+        assert upgrade == ""

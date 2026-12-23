@@ -46,10 +46,19 @@ def _create_policy(table: str, policy: str, predicate: str) -> str:
     WITH CHECK ({predicate});"""
 
 
+# The rewriting paths construct unquoted SQL identifiers from these names.
+_POLICY_IDENTIFIER = re.compile(r"[A-Za-z_][A-Za-z_0-9]*")
+
+
+def validate_policy_identifier(name: str, kind: str) -> None:
+    """Validate a complete unquoted name before interpolating policy SQL."""
+    if not _POLICY_IDENTIFIER.fullmatch(name):
+        raise ValueError(f"Unsupported CREATE POLICY {kind} name {name!r}")
+
+
 def policy_sql(table: str, predicate: str, *, policy: str = "tenant_isolation") -> str:
-    for identifier in (table, policy):
-        if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", identifier):
-            raise ValueError("Invalid SQL policy identifier")
+    validate_policy_identifier(table, "table")
+    validate_policy_identifier(policy, "policy")
     return f"""
 ALTER TABLE {table} ENABLE ROW LEVEL SECURITY;
 ALTER TABLE {table} FORCE ROW LEVEL SECURITY;

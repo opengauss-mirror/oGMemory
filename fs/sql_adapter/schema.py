@@ -20,6 +20,8 @@ from fs.sql_adapter.pool import (
     sql_transaction_outcome,
 )
 
+from fs.sql_adapter.tenant_rls import validate_policy_identifier
+
 logger = logging.getLogger(__name__)
 ACTIVE_SESSION_SCHEMA_INIT_WAIT_SECONDS = 1.0
 
@@ -133,10 +135,6 @@ class PolicyTarget:
     end: int
 
 
-# The rewriting paths construct unquoted SQL identifiers from these names.
-_REWRITABLE_POLICY_NAME = re.compile(r"[A-Za-z_][A-Za-z_0-9]*")
-
-
 def match_create_policy(statement: str, standard_strings: bool = True) -> PolicyTarget | None:
     """Read the policy header and validate complete identifier tokens."""
     if "POLICY" not in statement.upper():
@@ -153,8 +151,7 @@ def match_create_policy(statement: str, standard_strings: bool = True) -> Policy
             raise ValueError(f"Missing CREATE POLICY {kind} name")
         start, end, _ = item
         name = statement[start:end]
-        if not _REWRITABLE_POLICY_NAME.fullmatch(name):
-            raise ValueError(f"Unsupported CREATE POLICY {kind} name {name!r}")
+        validate_policy_identifier(name, kind)
         return name.lower(), end
 
     create_start = None

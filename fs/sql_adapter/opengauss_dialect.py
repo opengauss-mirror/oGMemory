@@ -46,6 +46,10 @@ _TRIGGER = re.compile(
 )
 
 
+def _a_varchar_type(width: int) -> str:
+    return f"NVARCHAR2({width})"
+
+
 def _default_a_schema(schema_sql: str, standard_strings: bool = True) -> str:
     from fs.sql_adapter.schema import match_create_policy, postgres_static_statements, replace_sql_spans
 
@@ -74,7 +78,7 @@ def _default_a_schema(schema_sql: str, standard_strings: bool = True) -> str:
                 width = int(field[3])
                 key = (table, column)
                 widths[key] = max(widths.get(key, 0), width)
-                edits.append((offset + field.start(2), offset + field.end(2), f"NVARCHAR2({width})"))
+                edits.append((offset + field.start(2), offset + field.end(2), _a_varchar_type(width)))
             if field[4]:
                 if table == "billing_usage_rollups":
                     replacement = " NOT NULL"
@@ -248,9 +252,21 @@ class OpenGaussDialect(PostgreSQLDialect):
         sql = _guard_column_additions(sql, standard_strings)
         return sql + "\n" + _tenant_write_constraints(guards)
 
+    def _uses_a_character_width(self, cursor: Any) -> bool:
+        return self.validate_connection(cursor) == "A"
+
+    def bounded_text_ddl(
+        self, cursor: Any, width: int, columns: tuple[tuple[str, str], ...],
+    ) -> tuple[str, str]:
+        if not self._uses_a_character_width(cursor):
+            return super().bounded_text_ddl(cursor, width, columns)
+        return _a_varchar_type(width), column_upgrade_sql(
+            {column: width for column in columns}, set(),
+        )
+
     def schema_ddl(self, cursor: Any, schema_sql: str) -> str:
         standard_strings = self._standard_conforming_strings(cursor)
-        if self.validate_connection(cursor) == "A":
+        if self._uses_a_character_width(cursor):
             schema_sql = _default_a_schema(schema_sql, standard_strings)
         return self.prepare_schema(schema_sql, standard_strings=standard_strings)
 
