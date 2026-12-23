@@ -287,6 +287,9 @@ class SQLDialect(ABC):
     @abstractmethod
     def upsert_relation_edge(self, cursor: Any, values: tuple[Any, ...]) -> None: ...
 
+    def tool_result_agent_key(self, expression: str) -> str:
+        return expression
+
     @abstractmethod
     def insert_tool_result_artifact(self, cursor: Any, values: tuple[Any, ...]) -> bool: ...
 

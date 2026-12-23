@@ -13,6 +13,7 @@ from core.document_backend import DocumentRef
 from core.knowledge_base import KnowledgeBase
 from core.resource_models import DocumentResource
 from core.tenant_scope import account_fence_key, current_tenant_scope
+from fs.sql_adapter.column_upgrade import column_upgrade_sql
 from fs.sql_adapter.dialect import require_psycopg2_dialect
 from fs.sql_adapter.pool import PoolAdapterMixin, SharedConnectionPool, validate_runtime_role
 from fs.sql_adapter.schema import schema_initialization_cursor
@@ -21,6 +22,8 @@ from server.resource_rls import resource_policy_sql
 
 _SCHEMA_LOCK = int.from_bytes(b"ogmdocrs", "big", signed=True)
 _CLEANUP_SLOT = Lock()
+_FILENAME_LIMIT = 255
+_RESOURCE_TABLES = ("document_resource_bindings", "document_resource_pending_uploads")
 
 
 class DocumentResourceStoreError(RuntimeError):
@@ -52,12 +55,15 @@ class SQLDocumentResourceStore:
             conn, pool.sql_dialect, lock_key=_SCHEMA_LOCK,
         ) as cur:
             self.catalog.ensure_schema(cur)
-            cur.execute("""
+            dialect = pool.sql_dialect
+            character_width = dialect.name == "opengauss" and dialect.validate_connection(cur) == "A"
+            filename_type = f"{'NVARCHAR2' if character_width else 'VARCHAR'}({_FILENAME_LIMIT})"
+            cur.execute(f"""
                 CREATE TABLE IF NOT EXISTS document_resource_bindings (
                     account_id VARCHAR(128) NOT NULL,
                     knowledge_base_id VARCHAR(36) NOT NULL,
                     resource_id VARCHAR(36) NOT NULL,
-                    filename VARCHAR(255) NOT NULL,
+                    filename {filename_type} NOT NULL,
                     media_type VARCHAR(255) NOT NULL,
                     backend VARCHAR(64) NOT NULL DEFAULT 'external/ragflow',
                     dataset_id VARCHAR(128) NOT NULL,
@@ -69,12 +75,12 @@ class SQLDocumentResourceStore:
                         REFERENCES knowledge_bases(account_id, knowledge_base_id, backend, namespace)
                 )
             """)
-            cur.execute("""
+            cur.execute(f"""
                 CREATE TABLE IF NOT EXISTS document_resource_pending_uploads (
                     account_id VARCHAR(128) NOT NULL,
                     knowledge_base_id VARCHAR(36) NOT NULL,
                     resource_id VARCHAR(36) NOT NULL,
-                    filename VARCHAR(255) NOT NULL,
+                    filename {filename_type} NOT NULL,
                     media_type VARCHAR(255) NOT NULL,
                     backend VARCHAR(64) NOT NULL,
                     dataset_id VARCHAR(128) NOT NULL,
@@ -84,8 +90,12 @@ class SQLDocumentResourceStore:
                         REFERENCES knowledge_bases(account_id, knowledge_base_id, backend, namespace)
                 )
             """)
-            for table in ("document_resource_bindings", "document_resource_pending_uploads"):
+            for table in _RESOURCE_TABLES:
                 self._upgrade_resource_binding(cur, table, legacy_default_bases)
+            if character_width:
+                cur.execute(column_upgrade_sql(
+                    {(table, "filename"): _FILENAME_LIMIT for table in _RESOURCE_TABLES}, set(),
+                ))
             cur.execute("""
                 CREATE INDEX IF NOT EXISTS idx_document_resource_provider_id
                     ON document_resource_bindings (account_id, backend, dataset_id, document_id);

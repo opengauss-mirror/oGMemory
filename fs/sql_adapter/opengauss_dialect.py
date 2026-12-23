@@ -448,14 +448,18 @@ class OpenGaussDialect(PostgreSQLDialect):
             values,
         )
 
+    def tool_result_agent_key(self, expression: str) -> str:
+        return f"ogmemory_tool_result_agent_key({expression}::text)"
+
     def insert_tool_result_artifact(self, cursor: Any, values: tuple[Any, ...]) -> bool:
+        agent_key = self.tool_result_agent_key("%s")
         cursor.execute(
-            """
+            f"""
             MERGE INTO tool_result_artifacts target
             USING (
                 SELECT %s::varchar AS account_id, %s::varchar AS session_id,
                        %s::varchar AS owner_user_id,
-                       %s::varchar AS owner_agent_id,
+                       {agent_key}::varchar AS owner_agent_id,
                        %s::varchar AS artifact_id, %s::text AS output_text,
                        %s::jsonb AS metadata, %s::varchar AS content_sha256,
                        %s::timestamptz AS created_at

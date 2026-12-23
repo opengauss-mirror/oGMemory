@@ -78,6 +78,13 @@ class SQLToolResultArtifactStore(PoolAdapterMixin, ToolResultArtifactStore):
     def _metadata(raw) -> ArtifactMetadata:
         return ArtifactMetadata.from_dict(decode_json_value(raw, {}))
 
+    def _scope_sql(self) -> str:
+        agent_key = self.sql_dialect.tool_result_agent_key("%s")
+        return (
+            "account_id=%s AND session_id=%s AND owner_user_id=%s "
+            f"AND owner_agent_id={agent_key}"
+        )
+
     def write(self, metadata: ArtifactMetadata, output_text: str, ctx: RequestContext) -> bool:
         self.bind_context(ctx, session_id=metadata.session_id)
         require_session_owner(metadata.session_id, ctx)
@@ -111,10 +118,9 @@ class SQLToolResultArtifactStore(PoolAdapterMixin, ToolResultArtifactStore):
                 # INSERT waits for a concurrent unique-key winner. A new
                 # READ COMMITTED statement can then observe and verify it.
                 cur.execute(
-                    """
+                    f"""
                     SELECT metadata, output_text FROM tool_result_artifacts
-                    WHERE account_id=%s AND session_id=%s AND owner_user_id=%s
-                      AND owner_agent_id=%s AND artifact_id=%s
+                    WHERE {self._scope_sql()} AND artifact_id=%s
                     """,
                     (
                         ctx.account_id,
@@ -155,10 +161,9 @@ class SQLToolResultArtifactStore(PoolAdapterMixin, ToolResultArtifactStore):
             self.bind_context(conn, ctx)
             with conn.cursor() as cur:
                 cur.execute(
-                    """
+                    f"""
                     SELECT metadata, output_text FROM tool_result_artifacts
-                    WHERE account_id=%s AND session_id=%s AND owner_user_id=%s
-                      AND owner_agent_id=%s AND artifact_id=%s
+                    WHERE {self._scope_sql()} AND artifact_id=%s
                     """,
                     (ctx.account_id, session_id, ctx.user_id, ctx.agent_id, artifact_id),
                 )
@@ -194,10 +199,9 @@ class SQLToolResultArtifactStore(PoolAdapterMixin, ToolResultArtifactStore):
             self.bind_context(conn, ctx)
             with conn.cursor() as cur:
                 cur.execute(
-                    """
+                    f"""
                     SELECT metadata FROM tool_result_artifacts
-                    WHERE account_id=%s AND session_id=%s AND owner_user_id=%s
-                      AND owner_agent_id=%s AND artifact_id=%s
+                    WHERE {self._scope_sql()} AND artifact_id=%s
                     """,
                     (ctx.account_id, session_id, ctx.user_id, ctx.agent_id, artifact_id),
                 )
@@ -231,8 +235,7 @@ class SQLToolResultArtifactStore(PoolAdapterMixin, ToolResultArtifactStore):
                            {slice_expr},
                            {length_expr}
                     FROM tool_result_artifacts
-                    WHERE account_id=%s AND session_id=%s AND owner_user_id=%s
-                      AND owner_agent_id=%s AND artifact_id=%s
+                    WHERE {self._scope_sql()} AND artifact_id=%s
                     """,
                     (
                         # Up to three leading continuation bytes may be skipped
@@ -288,20 +291,18 @@ class SQLToolResultArtifactStore(PoolAdapterMixin, ToolResultArtifactStore):
             with conn.cursor() as cur:
                 if cursor is not None:
                     cur.execute(
-                        """
+                        f"""
                         SELECT 1 FROM tool_result_artifacts
-                        WHERE account_id=%s AND session_id=%s AND owner_user_id=%s
-                          AND owner_agent_id=%s AND artifact_id=%s
+                        WHERE {self._scope_sql()} AND artifact_id=%s
                         """,
                         (ctx.account_id, session_id, ctx.user_id, ctx.agent_id, cursor),
                     )
                     if cur.fetchone() is None:
                         raise ValueError("invalid cursor")
                 cur.execute(
-                    """
+                    f"""
                     SELECT artifact_id, metadata FROM tool_result_artifacts
-                    WHERE account_id=%s AND session_id=%s AND owner_user_id=%s
-                      AND owner_agent_id=%s AND (%s IS NULL OR artifact_id < %s)
+                    WHERE {self._scope_sql()} AND (%s IS NULL OR artifact_id < %s)
                     ORDER BY artifact_id DESC LIMIT %s
                     """,
                     (
@@ -342,10 +343,9 @@ class SQLToolResultArtifactStore(PoolAdapterMixin, ToolResultArtifactStore):
             self.bind_context(conn, ctx)
             with conn.cursor() as cur:
                 cur.execute(
-                    """
+                    f"""
                     DELETE FROM tool_result_artifacts
-                    WHERE account_id=%s AND session_id=%s AND owner_user_id=%s
-                      AND owner_agent_id=%s
+                    WHERE {self._scope_sql()}
                     """,
                     (ctx.account_id, session_id, ctx.user_id, ctx.agent_id),
                 )

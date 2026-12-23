@@ -638,3 +638,96 @@ def test_policy_conversion_rejects_non_ascii_table_without_rewriting_schema(sche
                     "JOIN pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname=%s "
                     "AND c.relname IN ('demo','demoé')", (namespace,))
         assert cur.fetchall() == []
+
+
+@pytest.mark.parametrize("legacy", [False, True], ids=["fresh", "upgrade"])
+def test_document_resource_chinese_filenames(schema_database, legacy):  # noqa: F811
+    from core.document_backend import DocumentRef
+    from core.knowledge_base import KnowledgeBase
+    from core.resource_models import DocumentResource
+    from core.tenant_scope import DBTenantScope, tenant_scope
+    from server.document_resource_store import SQLDocumentResourceStore
+
+    dialect, _, pool = schema_database
+    if dialect != "opengauss":
+        pytest.skip("requires default-A column semantics")
+    account = "document-name"
+    base = KnowledgeBase(account, uuid4(), "Documents", "shared", None, "external/ragflow", uuid4().hex)
+
+    def ref(filename):
+        return DocumentRef(DocumentResource(account, uuid4(), filename, "text/plain"),
+                           base.backend, base.namespace, uuid4().hex)
+
+    with tenant_scope(DBTenantScope(account, scope_mode="system_worker", worker_mode="tenant_purge")):
+        store = SQLDocumentResourceStore(pool)
+        store.catalog.add(base, {})
+        if legacy:
+            old_bound = ref("legacy-bound.txt")
+            old_pending = ref("legacy-pending.txt")
+            store.add(old_bound)
+            store.track_pending_upload(old_pending)
+            with closing(psycopg2.connect(pool.connection_string)) as conn, conn, conn.cursor() as cur:
+                for table in ("document_resource_bindings", "document_resource_pending_uploads"):
+                    cur.execute(f"ALTER TABLE {table} ALTER COLUMN filename TYPE VARCHAR(255)")
+            store = SQLDocumentResourceStore(pool)
+            assert store.get(account, old_bound.resource.resource_id).ref == old_bound
+
+        pending = ref("待" * 251 + ".txt")
+        store.track_pending_upload(pending)
+        seen = []
+
+        def collect(item):
+            seen.append(item)
+            return True
+
+        assert store.retry_pending_uploads(account, base.backend, base.namespace, collect)
+        assert pending in seen
+        if legacy:
+            assert old_pending in seen
+        bound = ref("文" * 251 + ".txt")
+        store.add(bound)
+        assert store.get(account, bound.resource.resource_id).ref == bound
+
+
+def test_tool_artifacts_without_agent_are_isolated(schema_database):  # noqa: F811
+    from features.tool_result_externalization.store_base import ArtifactNotVisibleError
+    from features.tool_result_externalization.store_sql import SQLToolResultArtifactStore
+    from tests.unit.features.test_tool_result_externalization import _metadata
+
+    _, _, pool = schema_database
+    store = SQLToolResultArtifactStore(pool=pool)
+    no_agent = RequestContext("acct", "user", "", "session", "trace")
+    with_agent = replace(no_agent, agent_id="agent")
+    artifact_id = "tr_" + "a" * 32
+    ephemeral = replace(_metadata(artifact_id, "no-agent output"), owner_agent_id="")
+    agent_owned = _metadata(artifact_id, "agent output")
+    assert store.write(ephemeral, "no-agent output", no_agent) is False
+    assert store.write(ephemeral, "no-agent output", no_agent) is True
+    with pytest.raises(ArtifactNotVisibleError):
+        store.read_all(artifact_id, "session", with_agent)
+    assert store.write(agent_owned, "agent output", with_agent) is False
+
+    for ctx, metadata, output in (
+        (no_agent, ephemeral, "no-agent output"),
+        (with_agent, agent_owned, "agent output"),
+    ):
+        assert store.read_all(artifact_id, "session", ctx) == (metadata, output)
+        assert store.read_metadata(artifact_id, "session", ctx) == metadata
+        assert store.read_range(artifact_id, "session", ctx, 0, 4)["content"] == output[:4]
+        assert [row["owner_agent_id"] for row in store.list("session", ctx)["artifacts"]] == [ctx.agent_id]
+
+        # Verify row-level authorization with no application owner WHERE clause.
+        conn = pool.get_connection()
+        try:
+            store.bind_context(conn, ctx)
+            with conn.cursor() as cur:
+                cur.execute("SELECT output_text FROM tool_result_artifacts")
+                assert cur.fetchall() == [(output,)]
+        finally:
+            conn.rollback()
+            pool.return_connection(conn)
+
+    assert store.list("session", replace(no_agent, agent_id="/"))["artifacts"] == []
+    assert store.delete_session_artifacts("session", no_agent) == 1
+    assert store.list("session", no_agent)["artifacts"] == []
+    assert store.read_all(artifact_id, "session", with_agent) == (agent_owned, "agent output")

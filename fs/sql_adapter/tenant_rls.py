@@ -22,7 +22,8 @@ ARCHIVE_PREDICATE = """account_id = current_setting('app.account_id', true)
 TOOL_RESULT_PREDICATE = """account_id = current_setting('app.account_id', true)
         AND (
             current_setting('app.scope_mode', true) IN ('tenant_admin', 'system_worker')
-            OR (coalesce(length(owner_user_id), 0) > 0 AND owner_agent_id = current_setting('app.agent_id', true)
+            OR (coalesce(length(owner_user_id), 0) > 0
+                AND COALESCE(owner_agent_id = ogmemory_tool_result_agent_key(current_setting('app.agent_id', true)), false)
                 AND ('user:' || owner_user_id) = ANY(
                 COALESCE(NULLIF(current_setting('app.owner_spaces', true), ''), '{}')::text[]))
         )"""

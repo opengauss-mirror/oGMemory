@@ -446,6 +446,14 @@ CREATE POLICY archive_evidence ON session_archives FOR SELECT
         AND coalesce(length(owner_user_id), 0) > 0 AND owner_user_id = current_setting('app.user_id', true)
         AND current_setting('app.worker_mode', true) = 'archive_evidence');
 
+-- Use a nonempty key in databases that treat empty text as NULL.
+-- "/" cannot be an Agent ID because identities are URI path segments.
+CREATE OR REPLACE FUNCTION ogmemory_tool_result_agent_key(text) RETURNS text AS $$
+    SELECT CASE WHEN $1 = '/' THEN NULL::text
+                WHEN length($1) > 0 THEN $1
+                ELSE COALESCE(''::text, '/'::text) END
+$$ LANGUAGE sql IMMUTABLE;
+
 -- Complete logical tool outputs externalized from ordinary memory messages.
 CREATE TABLE IF NOT EXISTS tool_result_artifacts (
     account_id       VARCHAR(128) NOT NULL,
@@ -469,14 +477,16 @@ DROP POLICY IF EXISTS tenant_isolation ON tool_result_artifacts;
         USING (account_id = current_setting('app.account_id', true)
             AND (
                 current_setting('app.scope_mode', true) IN ('tenant_admin', 'system_worker')
-                OR (coalesce(length(owner_user_id), 0) > 0 AND owner_agent_id = current_setting('app.agent_id', true)
+                OR (coalesce(length(owner_user_id), 0) > 0
+                    AND COALESCE(owner_agent_id = ogmemory_tool_result_agent_key(current_setting('app.agent_id', true)), false)
                     AND ('user:' || owner_user_id) = ANY(
                     COALESCE(NULLIF(current_setting('app.owner_spaces', true), ''), '{}')::text[]))
             ))
         WITH CHECK (account_id = current_setting('app.account_id', true)
             AND (
                 current_setting('app.scope_mode', true) IN ('tenant_admin', 'system_worker')
-                OR (coalesce(length(owner_user_id), 0) > 0 AND owner_agent_id = current_setting('app.agent_id', true)
+                OR (coalesce(length(owner_user_id), 0) > 0
+                    AND COALESCE(owner_agent_id = ogmemory_tool_result_agent_key(current_setting('app.agent_id', true)), false)
                     AND ('user:' || owner_user_id) = ANY(
                     COALESCE(NULLIF(current_setting('app.owner_spaces', true), ''), '{}')::text[]))
             ));
