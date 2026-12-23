@@ -99,10 +99,10 @@ def _render_policies(ddl, policies):
     edits = []
     found = set()
     for offset, code, _ in postgres_static_statements(ddl, True):
-        match = match_create_policy(code)
+        match = match_create_policy(ddl[offset:offset + len(code)])
         if match is None:
             continue
-        policy, table = (name.lower() for name in match.groups())
+        policy, table = match.policy, match.table
         expected = policies.get(table)
         if expected is None or policy != expected[0]:
             continue
@@ -110,7 +110,7 @@ def _render_policies(ddl, policies):
         if table in found or ddl[end:end + 1] != ";":
             raise ValueError(f"Expected one complete {policy} policy on {table}")
         found.add(table)
-        start = offset + match.start()
+        start = offset + match.start
         line_prefix = ddl[ddl.rfind("\n", 0, start) + 1:start]
         padding = line_prefix if not line_prefix.strip() else ""
         statement = _create_policy(table, policy, expected[1])

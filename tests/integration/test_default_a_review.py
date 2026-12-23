@@ -615,3 +615,26 @@ def test_concurrent_first_core_initialization_runs_ddl_once(monkeypatch):
     initialize()
     assert len(ddl_runs) == 1, f"core DDL ran on backend sessions {ddl_runs}"
     assert len(lock_keys) == 3 and lock_keys[0] == lock_keys[1] == lock_keys[2]
+
+
+def test_policy_conversion_rejects_non_ascii_table_without_rewriting_schema(schema_database):  # noqa: F811
+    dialect, namespace, pool = schema_database
+    if dialect != "opengauss":
+        pytest.skip("requires openGauss policy conversion")
+    sql_dialect = pool.sql_dialect
+    with closing(psycopg2.connect(pool.connection_string)) as conn, conn, conn.cursor() as cur:
+        cur.execute("SHOW sql_compatibility")
+        if cur.fetchone() != ("A",):
+            pytest.skip("requires A mode")
+        cur.execute("CREATE TABLE demo (allowed boolean); CREATE TABLE demoé (allowed boolean)")
+        policy = "CREATE POLICY verify_policy ON demoé USING (true) WITH CHECK (allowed);"
+        with pytest.raises(ValueError, match="Unsupported CREATE POLICY table name 'demoé'"):
+            sql_dialect.apply_schema(cur, policy)
+
+        cur.execute("SELECT tablename FROM pg_rlspolicies WHERE schemaname=%s AND policyname='verify_policy'",
+                    (namespace,))
+        assert cur.fetchall() == []
+        cur.execute("SELECT k.conname FROM pg_constraint k JOIN pg_class c ON c.oid=k.conrelid "
+                    "JOIN pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname=%s "
+                    "AND c.relname IN ('demo','demoé')", (namespace,))
+        assert cur.fetchall() == []

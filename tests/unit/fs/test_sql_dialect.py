@@ -677,3 +677,36 @@ def test_opengauss_policy_conversion_uses_scanned_policy_boundaries():
     assert "ADD CONSTRAINT demo_tenant_write_guard" in ddl
     assert "CHECK (note = 'SELECT;)' /* ) ; */) NOT VALID" in ddl
     assert "unrelated_tenant_write_guard" not in ddl
+
+
+@pytest.mark.parametrize(("policy", "table", "message"), [
+    ("tenant", "demoé", "table name 'demoé'"),
+    ("tenant", "demo\u0301", "table name 'demo\u0301'"),
+    ("tenant", "demo$archive", "table name 'demo$archive'"),
+    ("tenanté", "demo", "policy name 'tenanté'"),
+    ("tenant", '"demo"', """table name '"demo"'"""),
+    ("tenant", 'U&"demo"', """table name 'U&"demo"'"""),
+    ("tenant", "public.demo", "schema-qualified CREATE POLICY table name"),
+])
+def test_policy_rewriters_reject_unsupported_complete_identifiers(policy, table, message):
+    from fs.sql_adapter.tenant_rls import _render_policies
+
+    cursor = _Cursor()
+    cursor.fetchone = lambda: ("A",)
+    ddl = f"CREATE POLICY {policy} ON {table} USING (true) WITH CHECK (allowed);"
+    dialect = OpenGaussDialect()
+    for render in (
+        lambda: dialect.schema_ddl(cursor, ddl),
+        lambda: dialect.prepare_schema(ddl),
+        lambda: _render_policies(ddl, {"demo": ("tenant", "allowed")}),
+    ):
+        with pytest.raises(ValueError) as error:
+            render()
+        assert message in str(error.value)
+
+
+def test_policy_tokens_keep_offsets_through_inline_comments():
+    ddl = "CREATE /* separator */ POLICY Tenant ON /* ; */ Demo WITH CHECK (allowed);"
+    rendered = OpenGaussDialect().prepare_schema(ddl)
+    assert "CREATE /* separator */ POLICY Tenant ON /* ; */ Demo ;" in rendered
+    assert "ALTER TABLE demo DROP CONSTRAINT IF EXISTS demo_tenant_write_guard" in rendered

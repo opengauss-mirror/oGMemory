@@ -9,6 +9,7 @@ import logging
 import re
 import threading
 from contextlib import contextmanager, nullcontext
+from dataclasses import dataclass
 from pathlib import Path
 from time import monotonic
 
@@ -33,7 +34,7 @@ _MYSQL_END_MODIFIERS = frozenset({"IF", "LOOP", "WHILE", "REPEAT"})
 _PG_DOLLAR = re.compile(r"\$(?:[A-Za-z_\x80-\U0010ffff][A-Za-z0-9_\x80-\U0010ffff]*)?\$")
 _PG_WORD = re.compile(r"[A-Za-z_\x80-\U0010ffff][A-Za-z0-9_$\x80-\U0010ffff]*")
 _PG_LINE_END = re.compile(r"[\r\n]")
-_PG_STRING_PREFIX = ("'", "E'", "e'", "U&'", "u&'")
+_PG_QUOTED_PREFIX = ("'", "E'", "e'", "U&'", "u&'", 'U&"', 'u&"')
 _SQL_WHITESPACE = " \t\r\n\f\v"
 def postgres_literal_value(raw: str, mode: str, escape: str = "\\") -> str:
     if raw.startswith("$"):
@@ -79,7 +80,7 @@ def postgres_schema_tokens(sql: str, standard_conforming_strings: bool):
             continue
         continued = string_end is not None and sql[i] == "'" and bool(_PG_LINE_END.search(sql, string_end, i))
         string_end, pos = None, i
-        if sql[i] == '"' or sql.startswith(_PG_STRING_PREFIX, i):
+        if sql[i] == '"' or sql.startswith(_PG_QUOTED_PREFIX, i):
             if not continued:
                 i += 2 if sql[i] in "Uu" else int(sql[i] in "Ee")
                 mode = sql[pos:i].upper() or ("E" if sql[i] == "'" and not standard_conforming_strings else "")
@@ -124,15 +125,52 @@ def postgres_static_statements(sql: str, standard_strings: bool, offset: int = 0
         yield offset + start, "".join(code[start:]), bool(offset)
 
 
-_CREATE_POLICY = re.compile(
-    r"\bCREATE\s+POLICY\s+([a-z_][a-z_0-9]*)\s+ON\s+([a-z_][a-z_0-9]*)(?![\w$]|\s*\.)",
-    re.I | re.ASCII,
-)
+@dataclass(frozen=True)
+class PolicyTarget:
+    policy: str
+    table: str
+    start: int
+    end: int
 
 
-def match_create_policy(code: str):
-    """Match an unqualified CREATE POLICY in a scanned SQL statement."""
-    return _CREATE_POLICY.search(code)
+# The rewriting paths construct unquoted SQL identifiers from these names.
+_REWRITABLE_POLICY_NAME = re.compile(r"[A-Za-z_][A-Za-z_0-9]*")
+
+
+def match_create_policy(statement: str, standard_strings: bool = True) -> PolicyTarget | None:
+    """Read the policy header and validate complete identifier tokens."""
+    if "POLICY" not in statement.upper():
+        return None
+    tokens = (
+        (start, end, token)
+        for start, end, token, _, _ in postgres_schema_tokens(statement, standard_strings)
+        if token is not None
+    )
+
+    def identifier(kind):
+        item = next(tokens, None)
+        if item is None:
+            raise ValueError(f"Missing CREATE POLICY {kind} name")
+        start, end, _ = item
+        name = statement[start:end]
+        if not _REWRITABLE_POLICY_NAME.fullmatch(name):
+            raise ValueError(f"Unsupported CREATE POLICY {kind} name {name!r}")
+        return name.lower(), end
+
+    create_start = None
+    for start, _, token in tokens:
+        if create_start is not None and token == "POLICY":
+            policy, _ = identifier("policy")
+            on = next(tokens, None)
+            if on is None or on[2] != "ON":
+                raise ValueError("Expected ON after CREATE POLICY name")
+            table, end = identifier("table")
+            following = next(tokens, None)
+            if following is not None and following[2] == ".":
+                raise ValueError(f"Unsupported schema-qualified CREATE POLICY table name starting with {table!r}")
+            return PolicyTarget(policy, table, create_start, end)
+        create_start = start if token == "CREATE" else None
+    return None
 
 
 def replace_sql_spans(sql: str, edits: list[tuple[int, int, str]]) -> str:

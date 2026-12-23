@@ -57,8 +57,8 @@ def _default_a_schema(schema_sql: str, standard_strings: bool = True) -> str:
     triggers = []
     edits = []
     for offset, code, _ in postgres_static_statements(schema_sql, standard_strings):
-        if policy := match_create_policy(code):
-            policies.add((policy[2].lower(), policy[1].lower()))
+        if policy := match_create_policy(schema_sql[offset:offset + len(code)], standard_strings):
+            policies.add((policy.table, policy.policy))
         if trigger := _TRIGGER.search(code):
             triggers.extend((trigger[3].lower(), trigger[1], col.strip()) for col in trigger[2].split(","))
         if not (statement := _TABLE_DDL.search(code)):
@@ -151,8 +151,8 @@ def _strip_write_checks(schema_sql: str, standard_strings: bool):
     guards = {}
     edits = []
     for offset, code, _ in postgres_static_statements(schema_sql, standard_strings):
-        policy = match_create_policy(code)
-        if policy is None or not (check := _WITH_CHECK_RE.search(code, policy.end())):
+        policy = match_create_policy(schema_sql[offset:offset + len(code)], standard_strings)
+        if policy is None or not (check := _WITH_CHECK_RE.search(code, policy.end)):
             continue
         depth, end = 1, check.end()
         while depth and end < len(code):
@@ -160,7 +160,7 @@ def _strip_write_checks(schema_sql: str, standard_strings: bool):
             end += 1
         if depth:
             raise ValueError("Unbalanced policy WITH CHECK expression")
-        table = policy.group(2).lower()
+        table = policy.table
         if table not in {"knowledge_bases", "knowledge_base_members", "document_resource_bindings",
                          "document_resource_pending_uploads"} and not re.search(
             r"\bSELECT\b", code[check.end():end - 1], re.IGNORECASE
