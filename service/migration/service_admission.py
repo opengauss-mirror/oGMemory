@@ -9,6 +9,7 @@ from functools import partial, wraps
 from pathlib import PurePosixPath
 
 from core.agfs_layout import LEXICAL_OUTBOX_DIR
+from core.uri_parser import write_operation_path
 from service.migration.admission import Admission, Operation
 from service.migration.maintenance import MaintenanceError, OperationKind, SourceContentPaused
 
@@ -24,7 +25,7 @@ def _content_path(path, mount_prefix):
         tail = relative[2:]
         if tail and tail[0] in {'_system', '.outbox', '.outbox-done', LEXICAL_OUTBOX_DIR, 'traces', 'tool-results'}:
             return False
-        if len(tail) >= 4 and tail[0] in {'users', 'agents'} and tail[2:4] == ('memories', '.write_operations'):
+        if write_operation_path(tail):
             return False
         if len(tail) >= 3 and tail[0] == 'sessions' and tail[2] == 'stage_results':
             return False
