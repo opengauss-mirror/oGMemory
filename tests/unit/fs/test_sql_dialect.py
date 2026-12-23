@@ -755,22 +755,47 @@ def test_tool_artifact_insert_binds_names_independently_of_mapping_order(dialect
     dialect = resolve_sql_dialect(dialect_name)
     assert dialect.insert_tool_result_artifact(cursor, row) is True
     statement, args = cursor.statements[0]
-    columns = (
-        "account_id", "session_id", "owner_user_id", "owner_agent_id", "artifact_id",
-        "output_text", "metadata", "content_sha256", "created_at",
+    insert = re.search(
+        r"\bINSERT(?:\s+INTO\s+tool_result_artifacts)?\s*\(([^)]+)\)\s*"
+        r"VALUES\s*\((.*?)\)\s*(?:ON CONFLICT\b|$)",
+        statement,
+        re.DOTALL,
     )
-    assert tuple(re.findall(r"%\(([a-z_0-9]+)\)s", statement)) == columns
-    assert "%s" not in statement
-    assert tuple(args) == tuple(reversed(columns))
-    for name in columns:
-        if name not in {"metadata", "created_at"}:
-            assert args[name] == getattr(row, name)
-    if dialect_name == "mysql":
-        assert json.loads(args["metadata"]) == row.metadata
-        assert args["created_at"] == datetime(2026, 1, 2, 3, 4, 5)
-    else:
-        assert args["metadata"] is row.metadata
-        assert args["created_at"] == row.created_at
+    assert insert is not None
+    target_columns = [column.strip() for column in insert[1].split(",")]
+    values = [value.strip() for value in insert[2].split(",")]
+
     if dialect_name == "opengauss":
-        assert "MERGE INTO" in statement
+        source = re.search(r"\bUSING\s*\(\s*SELECT\s+(.*?)\)\s+source\b", statement, re.DOTALL)
+        assert source is not None
+        source_bindings = {}
+        for projection in source[1].split(","):
+            expression, alias = re.split(r"\s+AS\s+", projection.strip())
+            (parameter,) = re.findall(r"%\(([a-z_0-9]+)\)s", expression)
+            assert alias not in source_bindings
+            source_bindings[alias] = parameter
+        # Resolve each MERGE target through its VALUES reference and SELECT alias.
+        assert all(value.startswith("source.") for value in values)
+        bound_fields = [source_bindings[value.removeprefix("source.")] for value in values]
+        assert set(source_bindings.values()) == named_fields.keys()
+    else:
+        bound_fields = []
+        for value in values:
+            placeholder = re.fullmatch(r"%\(([a-z_0-9]+)\)s", value)
+            assert placeholder is not None
+            bound_fields.append(placeholder[1])
+
+    assert len(target_columns) == len(set(target_columns))
+    column_bindings = dict(zip(target_columns, bound_fields, strict=True))
+    assert column_bindings == {name: name for name in named_fields}
+    assert tuple(args) == tuple(reverse_order)
+    stored_values = {column: args[parameter] for column, parameter in column_bindings.items()}
+    expected_values = named_fields.copy()
+    if dialect_name == "mysql":
+        stored_values["metadata"] = json.loads(stored_values["metadata"])
+        expected_values["created_at"] = datetime(2026, 1, 2, 3, 4, 5)
+    else:
+        assert stored_values["metadata"] is row.metadata
+    assert stored_values == expected_values
+    if dialect_name == "opengauss":
         assert "ogmemory_tool_result_agent_key(%(owner_agent_id)s::text)::varchar AS owner_agent_id" in statement
