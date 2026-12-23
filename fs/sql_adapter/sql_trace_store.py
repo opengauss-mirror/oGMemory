@@ -292,6 +292,7 @@ class SQLTraceEventStore(PoolAdapterMixin):
         agent_id: str,
         session_id: str,
         stop_event_index: int,
+        expected_batch_id: str | None = None,
     ) -> dict:
         """Aggregate exactly one turn-end-bounded turn into ``trace_sessions``."""
         if not session_id or session_id == "unknown":
@@ -326,6 +327,8 @@ class SQLTraceEventStore(PoolAdapterMixin):
                     raise ValueError("turn-end event not found")
 
                 write_batch_id = stop_row[1]
+                if expected_batch_id and write_batch_id != expected_batch_id:
+                    raise ValueError("turn-end batch mismatch")
                 prev_stop_index = None
                 if not write_batch_id:
                     cur.execute(

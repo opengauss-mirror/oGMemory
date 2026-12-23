@@ -9,6 +9,7 @@ from dataclasses import dataclass
 from typing import Any
 from uuid import uuid4
 
+from billing.models import QuotaExceededError
 from core.models import RequestContext
 from core.tool_status import failure_code, tool_failed
 from skills.sanitizer import sanitize_trace_text
@@ -121,6 +122,9 @@ def message_events(messages: list[dict[str, Any]], *, observe=False) -> list[dic
     return events
 
 
+_RETRY_PREFIX = "tr1"
+
+
 @dataclass(frozen=True)
 class TraceCaptureResult:
     captured: bool
@@ -129,6 +133,30 @@ class TraceCaptureResult:
     stop_event_index: int | None = None
     error_code: str = ""
     retryable: bool = False
+
+
+def format_trace_retry_id(batch_id: str, request_id: str, stop_event_index: int | None = None) -> str:
+    """Bind a trace retry token to the original batch, request ID, and persisted turn-end index."""
+    stop = str(stop_event_index) if isinstance(stop_event_index, int) and stop_event_index > 0 else ""
+    return f"{_RETRY_PREFIX}:{batch_id}:{stop}:{request_id}"
+
+
+def parse_trace_retry_id(token: str) -> tuple[str, int | None, str]:
+    """Parse and validate a structured trace retry token."""
+    parts = token.split(":", 3)
+    if len(parts) != 4 or parts[0] != _RETRY_PREFIX:
+        raise ValueError("Invalid trace_request_id")
+    batch_id, stop_raw, request_id = parts[1], parts[2], parts[3]
+    if len(batch_id) != 64 or any(ch not in "0123456789abcdef" for ch in batch_id):
+        raise ValueError("Invalid trace_request_id")
+    if not request_id or request_id != request_id.strip() or len(request_id) > 128 or "\x00" in request_id:
+        raise ValueError("Invalid trace_request_id")
+    stop_index: int | None = None
+    if stop_raw:
+        if not stop_raw.isdigit() or int(stop_raw) <= 0:
+            raise ValueError("Invalid trace_request_id")
+        stop_index = int(stop_raw)
+    return batch_id, stop_index, request_id
 
 
 def trace_capture_fields(
@@ -168,62 +196,85 @@ def capture_write_trace_result(
     *,
     session_id: str,
     client_request_id: str | None = None,
+    expected_batch_id: str | None = None,
+    stop_event_index: int | None = None,
 ) -> TraceCaptureResult:
     """Persist an ordered, bounded write batch, finalize its turn, and keep structured failure details."""
     request_id = (client_request_id or "").strip() or uuid4().hex
     batch = ""
+    stored_stop_index = stop_event_index if isinstance(stop_event_index, int) and stop_event_index > 0 else None
     try:
         identity = [ctx.account_id, ctx.user_id, ctx.agent_id, session_id, request_id]
         batch = hashlib.sha256(
             json.dumps([identity, messages], ensure_ascii=False, sort_keys=True).encode()
         ).hexdigest()
-        observe = getattr(getattr(service, "_cfg", None), "feedback_observation_enabled", False) is True
-        events = message_events(messages, observe=observe)
-        assistant = ""
-        for event in events:
-            for field in ("prompt", "assistant_message", "reasoning", "tool_input", "tool_response", "content"):
-                if field not in event:
-                    continue
-                value = event[field]
-                content = sanitize_trace_text(value if isinstance(value, str) else json.dumps(value, ensure_ascii=False))
-                event[field] = content[:_CONTENT_CHARS]
-                if len(content) > _CONTENT_CHARS:
-                    event["truncated"] = True
-            if event.get("assistant_message"):
-                assistant = event["assistant_message"]
+        if expected_batch_id is not None and batch != expected_batch_id:
+            return TraceCaptureResult(
+                captured=False, batch_id=expected_batch_id, request_id=request_id,
+                error_code="trace_retry_batch_mismatch", retryable=False,
+            )
+        if stored_stop_index is None:
+            observe = getattr(getattr(service, "_cfg", None), "feedback_observation_enabled", False) is True
+            events = message_events(messages, observe=observe)
+            assistant = ""
+            for event in events:
+                for field in ("prompt", "assistant_message", "reasoning", "tool_input", "tool_response", "content"):
+                    if field not in event:
+                        continue
+                    value = event[field]
+                    content = sanitize_trace_text(value if isinstance(value, str) else json.dumps(value, ensure_ascii=False))
+                    event[field] = content[:_CONTENT_CHARS]
+                    if len(content) > _CONTENT_CHARS:
+                        event["truncated"] = True
+                if event.get("assistant_message"):
+                    assistant = event["assistant_message"]
 
-        end = {"event_type": "turn_end", "status": "ok", "boundary": "mcp_write"}
-        if assistant:
-            end["assistant_message"] = assistant
-        events.append(end)
-        for index, event in enumerate(events):
-            stored = _append(service, ctx, batch, index, event, session_id=session_id)
-            if not stored.get("ok"):
-                return TraceCaptureResult(
-                    captured=False, batch_id=batch, request_id=request_id,
-                    error_code=str(stored.get("error_code") or "trace_persistence_unavailable"),
-                    retryable=bool(stored.get("retryable", True)),
-                )
-        result = service.finalize_session_trace({
+            end = {"event_type": "turn_end", "status": "ok", "boundary": "mcp_write"}
+            if assistant:
+                end["assistant_message"] = assistant
+            events.append(end)
+            for index, event in enumerate(events):
+                stored = _append(service, ctx, batch, index, event, session_id=session_id)
+                if not stored.get("ok"):
+                    return TraceCaptureResult(
+                        captured=False, batch_id=batch, request_id=request_id,
+                        error_code=str(stored.get("error_code") or "trace_persistence_unavailable"),
+                        retryable=bool(stored.get("retryable", True)),
+                    )
+            stored_stop_index = stored["event_index"]
+        finalize_params: dict[str, Any] = {
             "_ctx": ctx,
             "sessionId": session_id,
-            "stopEventIndex": stored["event_index"],
-        })
+            "stopEventIndex": stored_stop_index,
+        }
+        if stop_event_index is not None:
+            finalize_params["writeBatchId"] = batch
+        result = service.finalize_session_trace(finalize_params)
         if not result.get("ok"):
             return TraceCaptureResult(
                 captured=False, batch_id=batch, request_id=request_id,
-                stop_event_index=stored.get("event_index"),
+                stop_event_index=stored_stop_index,
                 error_code=str(result.get("error_code") or "trace_finalization_unavailable"),
                 retryable=bool(result.get("retryable", True)),
             )
         return TraceCaptureResult(
             captured=True, batch_id=batch, request_id=request_id,
-            stop_event_index=stored.get("event_index"),
+            stop_event_index=stored_stop_index,
+        )
+    except QuotaExceededError as exc:
+        logger.warning("MCP write trace capture quota rejected: %s", type(exc).__name__)
+        code = str(getattr(exc, "error_code", None) or "QUOTA_EXCEEDED").strip().lower() or "quota_exceeded"
+        return TraceCaptureResult(
+            captured=False, batch_id=batch, request_id=request_id,
+            stop_event_index=stored_stop_index,
+            error_code=code,
+            retryable=getattr(exc, "http_status", None) == 429,
         )
     except Exception as exc:
         logger.warning("MCP write trace capture failed: %s", type(exc).__name__)
         return TraceCaptureResult(
             captured=False, batch_id=batch, request_id=request_id,
+            stop_event_index=stored_stop_index,
             error_code="trace_capture_failed",
             retryable=isinstance(exc, (TimeoutError, ConnectionError, OSError)),
         )

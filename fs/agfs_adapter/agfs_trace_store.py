@@ -928,6 +928,7 @@ class AGFSTraceEventStore:
         agent_id: str,
         session_id: str,
         stop_event_index: int,
+        expected_batch_id: str | None = None,
     ) -> dict:
         if not session_id or session_id == "unknown":
             raise ValueError("valid session_id is required")
@@ -961,6 +962,8 @@ class AGFSTraceEventStore:
             if stop is None:
                 raise ValueError("turn-end event not found")
             batch_id = stop["content"].get("write_batch_id", "")
+            if expected_batch_id and batch_id != expected_batch_id:
+                raise ValueError("turn-end batch mismatch")
             session_events = [
                 item for item in session_events
                 if item["content"].get("write_batch_id", "") == batch_id

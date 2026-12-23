@@ -45,7 +45,12 @@ from server.mcp_security import (
     raise_not_found_or_not_visible,
     with_untrusted_data_notice,
 )
-from server.mcp_trace import capture_write_trace_result, trace_capture_fields
+from server.mcp_trace import (
+    capture_write_trace_result,
+    format_trace_retry_id,
+    parse_trace_retry_id,
+    trace_capture_fields,
+)
 from server.recall_observation import RecallObservation
 from service.evidence_lifecycle import ensure_sources_active
 from skills.artifact import canonical_skill_uri
@@ -2421,11 +2426,15 @@ def write_memory(
     if session_id is None or not session_id.strip():
         raise ValueError("session_id is required for write_memory")
     retry_trace_id: str | None = None
+    retry_batch_id: str | None = None
+    retry_stop_index: int | None = None
+    retry_request_id: str | None = None
     if trace_request_id is not None:
-        if not isinstance(trace_request_id, str) or not trace_request_id.strip() or len(trace_request_id.strip()) > 128 or "\x00" in trace_request_id:
-            raise ValueError("trace_request_id must be a non-empty string up to 128 characters")
+        if not isinstance(trace_request_id, str) or not trace_request_id.strip() or len(trace_request_id.strip()) > 256 or "\x00" in trace_request_id:
+            raise ValueError("Invalid trace_request_id")
         retry_trace_id = trace_request_id.strip()
-        if client_request_id is not None and client_request_id.strip() and client_request_id.strip() != retry_trace_id:
+        retry_batch_id, retry_stop_index, retry_request_id = parse_trace_retry_id(retry_trace_id)
+        if client_request_id is not None and client_request_id.strip() and client_request_id.strip() != retry_request_id:
             raise ValueError("trace_request_id cannot differ from client_request_id")
     normalized_messages = _normalize_write_messages(text=text, messages=messages)
     _validate_request_size(service, {"messages": messages or normalized_messages})
@@ -2450,28 +2459,36 @@ def write_memory(
         allow_stdio_env_auth=allow_stdio_env_auth,
         resolved_identity=resolved_identity,
     )
-    if retry_trace_id is not None:
+    if retry_batch_id is not None:
         outcome = capture_write_trace_result(
             service, ctx, messages or normalized_messages,
-            session_id=session_id, client_request_id=retry_trace_id,
+            session_id=session_id,
+            client_request_id=retry_request_id,
+            expected_batch_id=retry_batch_id,
+            stop_event_index=retry_stop_index,
         )
         _record_mcp_write_audit(
             service, ctx, session_id=session_id, agent_id=agent_id,
-            client_request_id=retry_trace_id,
+            client_request_id=retry_request_id,
             result="success" if outcome.captured else "failed",
-            details={"status": "trace_retry", "trace_captured": outcome.captured},
+            details={"status": "trace_retry", "trace_captured": outcome.captured, "error_code": outcome.error_code},
+        )
+        next_retry_id = (
+            format_trace_retry_id(outcome.batch_id, outcome.request_id, outcome.stop_event_index)
+            if outcome.retryable and outcome.batch_id and outcome.request_id else None
         )
         return {
             "ok": outcome.captured,
-            "status": "trace_captured" if outcome.captured else ("trace_pending" if outcome.retryable else "trace_failed"),
-            "retryable": bool(not outcome.captured and outcome.retryable),
+            "status": "trace_captured" if outcome.captured else ("trace_pending" if next_retry_id else "trace_failed"),
+            "request_status": "COMPLETED" if outcome.captured else "FAILED",
+            "retryable": bool(not outcome.captured and next_retry_id),
             "session_id": session_id,
             "agent_id": agent_id or ctx.agent_id,
             "client_request_id": client_request_id,
             "submitted_messages": len(normalized_messages),
             "accepted_messages": 0,
             "stats": {},
-            **trace_capture_fields(outcome, reusable_request_id=retry_trace_id),
+            **trace_capture_fields(outcome, reusable_request_id=next_retry_id),
         }
     params: dict[str, Any] = {
         "sessionId": session_id,
@@ -2543,7 +2560,11 @@ def write_memory(
             service, ctx, messages or normalized_messages,
             session_id=session_id, client_request_id=trace_id,
         )
-        trace_fields = trace_capture_fields(outcome, reusable_request_id=outcome.request_id)
+        retry_id = (
+            format_trace_retry_id(outcome.batch_id, outcome.request_id, outcome.stop_event_index)
+            if outcome.retryable and outcome.batch_id and outcome.request_id else None
+        )
+        trace_fields = trace_capture_fields(outcome, reusable_request_id=retry_id)
     result = public_write_result(result)
     return {
         "ok": result.get("ok", accepted),

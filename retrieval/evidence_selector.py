@@ -245,6 +245,9 @@ def select_evidence(items, query, max_chars, *, embedder_factory=None, limits=LI
     """Select complete source spans within Compose's character budget."""
     entries, stats = [], {"embedding_text_count": 0, "embedding_input_bytes": 0,
                           "delivered_uris": [], "delivered_units": []}
+    for item in items:
+        if "_evidence_diagnostic" in item:
+            item["_evidence_diagnostic"]["output_truncated"] = False
     if max_chars <= 0:
         for item in items:
             item.get("_evidence_diagnostic", {}).update(reason="output_budget", output_truncated=True)

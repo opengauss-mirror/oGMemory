@@ -479,6 +479,13 @@ def test_compose_partial_passages_and_unknown_generation_never_learn(recall):
     node.overview, node.content, node.metadata, hits[0].metadata = "Short overview", "x" * 70000, {}, {}
     byte_clipped = store.records[service.compose(params)["retrieval_id"]]
     assert byte_clipped["truncated"] and byte_clipped["items"][0]["render_type"] == "overview"
+    from retrieval.evidence_selector import select_evidence
+    probe_item = {"uri": node.uri, "abstract": "A", "content": "word " * 50,
+                  "_feedback_source": hits[0], "_evidence_diagnostic": {"uri": node.uri, "reason": "ready"}}
+    select_evidence([probe_item], "word", 40)
+    frags = []
+    select_evidence([probe_item], "word", 2000, fragments=frags)
+    assert probe_item["_evidence_diagnostic"]["output_truncated"] is False and frags[0].output_truncated is False
 
 
 def test_latency_report_uses_paired_deltas_and_checks_each_manifest():

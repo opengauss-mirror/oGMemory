@@ -6182,8 +6182,11 @@ class MemoryService:
         # Step 5c: Build dynamic working set → user message (preserves KV cache)
         if self._graph_enabled():
             working_set = self.get_read_api().append_graph_supplement(
-                working_set,query,search_stats,ctx,budget_allocation,
-                lambda items, allocation: self._format_working_set(items, allocation, query=query),
+                working_set, query, search_stats, ctx, budget_allocation,
+                lambda items, allocation: self._format_working_set(
+                    [{k: v for k, v in item.items() if k != "_evidence_diagnostic"} for item in items],
+                    allocation, query=query,
+                ),
                 **({"observe": True} if observation else {}))
         if observation and "graph_supplement_delivery" in search_stats:
             graph = search_stats["graph_supplement_delivery"]
@@ -6805,13 +6808,17 @@ class MemoryService:
                 "retryable": True,
             }
         try:
-            finalized = store.finalize_session(
+            write_batch_id = str(params.get("writeBatchId") or "").strip() or None
+            finalize_kwargs: dict[str, Any] = dict(
                 account_id=ctx.account_id,
                 owner_space=ctx.user_space_name(),
                 agent_id=ctx.agent_id,
                 session_id=session_id,
                 stop_event_index=stop_event_index,
             )
+            if write_batch_id:
+                finalize_kwargs["expected_batch_id"] = write_batch_id
+            finalized = store.finalize_session(**finalize_kwargs)
             if (getattr(self._cfg, "feedback_observation_enabled", False) and self._use_sql
                     and ctx.agent_id and finalized.get("uri")):
                 from fs.sql_adapter.feedback_store import feedback_event

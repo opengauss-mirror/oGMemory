@@ -167,12 +167,19 @@ def test_feedback_may_only_reference_a_returned_item():
 
 
 def test_mcp_write_exposes_retryable_trace_status_when_feedback_enqueue_fails():
+    import anyio
+
+    from billing.models import QuotaDecision, QuotaExceededError
+    from server.mcp_server import create_mcp_server
     from server.mcp_tools import write_memory
     from server.mcp_trace import TraceCaptureResult, trace_capture_fields
 
     service, _ = service_with_store()
+    service._cfg.mcp_enable_write_tools = service._cfg.mcp_enable_delete_tools = True
+    service.get_auth_service = lambda: MagicMock(role_control_active=lambda: False)
+    service.build_context = lambda params, identity=None: CTX
     outbox = MagicMock()
-    outbox.register_once.side_effect = [OSError("queue down"), None]
+    outbox.register_once.side_effect = [OSError("queue down"), OSError("still down"), None]
     service._get_context_fs = MagicMock()
     service._get_outbox_store = lambda fs: outbox
     service.after_turn = MagicMock(return_value={"ok": True, "status": "accumulating"})
@@ -185,17 +192,36 @@ def test_mcp_write_exposes_retryable_trace_status_when_feedback_enqueue_fails():
 
     service.add_session_trace = MagicMock(side_effect=add_trace)
     service._get_trace_event_store().finalize_session.return_value = {"ok": True, "uri": TRACE}
+    mcp = create_mcp_server(service=service, config=service._cfg)
+    tools = {tool.name: tool.input_schema["properties"] for tool in anyio.run(mcp.list_tools)}
+    assert "trace_request_id" in tools["ogm_write_memory"] and "trace_request_id" not in tools["ogm_delete_memory"]
+    write_tool = mcp._tool_manager.get_tool("ogm_write_memory")
 
-    first = write_memory(service, text="Remember this.", session_id="sess", request_context=CTX)
-    assert first["ok"] is True and first["status"] == "accumulating" and first["retryable"] is False
+    first_res = write_tool.fn(text="Remember this.", session_id="sess")
+    first = first_res.structured_content
+    assert first_res.is_error is False and first["ok"] is True and first["status"] == "accumulating" and first["retryable"] is False
     assert first["trace_captured"] is False and first["trace_status"] == "PENDING"
     assert first["trace_error"]["retry_action"] == "retry_trace" and first["trace_error"]["retryable"] is True
     retry_id = first["trace_error"]["trace_request_id"]
 
-    retried = write_memory(service, text="Remember this.", session_id="sess", trace_request_id=retry_id, request_context=CTX)
-    assert retried["ok"] is True and retried["trace_captured"] is True and retried["trace_status"] == "CAPTURED"
-    assert "trace_error" not in retried and service.after_turn.call_count == 1 and len(stored_ids) == 2
+    # Quota exhausted on ingest must not block retrying finalization of an already-persisted batch.
+    quota_err = QuotaExceededError("trace quota exhausted", decision=QuotaDecision(action="reject", mode="enforce", http_status=402))
+    service.add_session_trace = MagicMock(side_effect=quota_err)
+    mismatch = write_tool.fn(text="Remember this. ", session_id="sess", trace_request_id=retry_id)
+    assert mismatch.is_error is True and mismatch.structured_content["trace_error"]["error_code"] == "trace_retry_batch_mismatch"
+    assert service.add_session_trace.call_count == 0 and service.after_turn.call_count == 1
+
+    still_down = write_tool.fn(text="Remember this.", session_id="sess", trace_request_id=retry_id)
+    assert still_down.is_error is True and still_down.structured_content["trace_status"] == "PENDING"
+
+    retried_res = write_tool.fn(text="Remember this.", session_id="sess", trace_request_id=retry_id)
+    retried = retried_res.structured_content
+    assert retried_res.is_error is False and retried["ok"] is True and retried["trace_captured"] is True and retried["trace_status"] == "CAPTURED"
+    assert "trace_error" not in retried and service.after_turn.call_count == 1 and service.add_session_trace.call_count == 0 and len(stored_ids) == 2
     assert outbox.register_once.call_args.args[0].event_type == "ASSESS_TRACE"
+
+    quota_fail = write_memory(service, text="New write.", session_id="sess", client_request_id="req-q", request_context=CTX)
+    assert quota_fail["trace_status"] == "FAILED" and quota_fail["trace_error"]["error_code"] == "quota_exceeded"
 
     service.add_session_trace = MagicMock(return_value={"ok": False, "error_code": "trace_unsupported_dialect", "retryable": False})
     perm = write_memory(service, text="Remember this.", session_id="sess", client_request_id="req-2", request_context=CTX)
