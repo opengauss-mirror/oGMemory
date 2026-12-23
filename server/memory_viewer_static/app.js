@@ -1640,7 +1640,13 @@ function navigateToView(view, trigger, { fromHistory = false } = {}) {
     switchView(view, false, fromHistory);
     return loadTree();
   }
-  if (state.view === 'spaces') return window.sharedSpaces.guardNavigation(() => switchView(view, true, fromHistory), trigger);
+  if (state.view === 'spaces') {
+    const position = history.state?.viewerPosition;
+    const hash = location.hash;
+    const shouldApply = () => state.view === 'spaces'
+      && history.state?.viewerPosition === position && location.hash === hash;
+    return window.sharedSpaces.guardNavigation(() => switchView(view, true, fromHistory), trigger, { shouldApply });
+  }
   return switchView(view, true, fromHistory);
 }
 
@@ -1969,7 +1975,7 @@ async function showHashView({ initial = false } = {}) {
     const shouldApply = () => state.view === 'spaces' && Boolean(hashView() && hashView() !== state.view);
     const accepted = await window.sharedSpaces.guardNavigation(() => {
       if (shouldApply()) switchView(hashView(), true, true);
-    }, trigger, { shouldApply });
+    }, trigger, { shouldApply, followSession: true });
     const distance = previousPosition - browserHistoryPosition;
     if (!accepted && distance) history.go(distance);
   } finally {

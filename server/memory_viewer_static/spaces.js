@@ -234,24 +234,33 @@ window.sharedSpaces = (() => {
   let draftConfirmation = Promise.resolve();
 
   function guardNavigation(action, trigger, options = {}) {
-    const session = spaceSession.signal;
-    const shouldApply = () => !session.aborted && options.shouldApply?.() !== false;
+    const requestedSession = spaceSession.signal;
     const next = draftConfirmation.then(async () => {
-      if (!shouldApply()) return false;
-      const { forms, otherDrafts } = changedEdits(options);
-      const { preserveMembers = false, currentOnly = false } = options;
-      if (!forms.length && !otherDrafts) { await action(); return true; }
-      const names = { create: '团队空间', members: '成员', source: '来源贡献', settings: '团队配置', rule: '规则', acl: '读取权限' };
-      const changed = [...new Set([...forms.map((form) => names[form.dataset.spaceForm]), ...(otherDrafts ? ['成员'] : [])])];
-      return confirmAction({ title: '放弃未保存的更改？', name: changed.join('、'),
-        impact: '这些更改尚未保存。放弃后将恢复已保存内容。', cancelText: '继续编辑', confirmText: '放弃更改' }, trigger, async () => {
-        if (!shouldApply()) return;
-        discardEdits(forms, { preserveMembers, currentOnly });
-        await action();
-      });
+      while (true) {
+        // Browser navigation survives an identity reset, unlike edits tied to the old session.
+        const session = options.followSession ? spaceSession.signal : requestedSession;
+        const shouldApply = () => !session.aborted && options.shouldApply?.() !== false;
+        if (!shouldApply()) return { accepted: false };
+        const { forms, otherDrafts } = changedEdits(options);
+        const { preserveMembers = false, currentOnly = false } = options;
+        if (!forms.length && !otherDrafts) return { accepted: true, completion: action() };
+        const names = { create: '团队空间', members: '成员', source: '来源贡献', settings: '团队配置', rule: '规则', acl: '读取权限' };
+        const changed = [...new Set([...forms.map((form) => names[form.dataset.spaceForm]), ...(otherDrafts ? ['成员'] : [])])];
+        const accepted = await confirmAction({ title: '放弃未保存的更改？', name: changed.join('、'),
+          impact: '这些更改尚未保存。放弃后将恢复已保存内容。', cancelText: '继续编辑', confirmText: '放弃更改' }, trigger, async () => {
+          if (!shouldApply()) return;
+          discardEdits(forms, { preserveMembers, currentOnly });
+          await action();
+        });
+        if (accepted || !options.followSession || !session.aborted) return { accepted };
+      }
     });
+    // Only wait for a draft decision. A clean action can finish in the background.
     draftConfirmation = next.catch(() => {});
-    return next;
+    return next.then(async ({ accepted, completion }) => {
+      await completion;
+      return accepted;
+    });
   }
 
   function confirmAction(details, trigger, action) {
