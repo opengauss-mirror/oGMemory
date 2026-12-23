@@ -2709,25 +2709,40 @@ class MemoryService:
                     projection_handler=self._refresh_write_outcomes)
                 self._extraction_retry.start_discovery(self._extraction_discovery)
 
-    def _extraction_recovery_account_ids(self):
+    def _extraction_recovery_account_ids(self, *, for_agfs_outbox=False):
         accounts = [self._default_account_id]
+        registered_ids = set()
+        scan_storage = not self._cfg.role_control_enabled
         if self._cfg.role_control_enabled:
-            registered = self.get_key_manager().get_accounts()
+            scan_storage = for_agfs_outbox and bool(self._cfg.root_api_key)
+            keys = self.get_key_manager()
+            registered = keys.get_accounts(strict=True) if for_agfs_outbox else keys.get_accounts()
+            registered_ids = {item["account_id"] for item in registered if item.get("account_id")}
             accounts = [item["account_id"] for item in registered
                         if item.get("account_id") and item.get("status", "active") == "active"]
-            if self._cfg.root_api_key and all(item["account_id"] != self._default_account_id for item in registered):
-                accounts.append(self._default_account_id)
-        else:
+            # Root requests can create AGFS events before the account is registered.
+            if self._cfg.root_api_key:
+                if self._default_account_id not in registered_ids:
+                    accounts.append(self._default_account_id)
+        if scan_storage:
             fs = self._get_context_fs()
             enumerate_accounts = getattr(type(fs), "recovery_account_ids", None)
             if enumerate_accounts is not None:
-                accounts.extend(enumerate_accounts(fs))
+                try:
+                    discovered = list(enumerate_accounts(fs))
+                except Exception as exc:
+                    if not (for_agfs_outbox and self._cfg.role_control_enabled):
+                        raise
+                    # Keep this poll's registry snapshot and apply tenant selection below.
+                    logger.warning("Failed to discover dynamic AGFS outbox accounts: %s", exc)
+                else:
+                    accounts.extend(account for account in discovered if account not in registered_ids)
         from core.tenant_selection import TenantSelection
         selection = TenantSelection.from_environment()
         return list(dict.fromkeys(account for account in accounts if selection.includes(account)))
 
     def _outbox_poll_accounts(self, store):
-        accounts = self._extraction_recovery_account_ids()
+        accounts = self._extraction_recovery_account_ids(for_agfs_outbox=not self._use_sql_metadata)
         pending_accounts = getattr(type(store), "pending_account_ids", None)
         if pending_accounts is not None:
             accounts.extend(pending_accounts(store))
@@ -3945,6 +3960,12 @@ class MemoryService:
                             account_ids = self._outbox_poll_accounts(outbox_store)
                         except Exception as exc:
                             logger.warning("Failed to list accounts for outbox scan: %s", exc)
+                            if not self._use_sql_metadata:
+                                # Never project AGFS events using the default or a stale account list.
+                                refresh_accounts = True
+                                if not self._outbox_stop.is_set():
+                                    self._outbox_wakeup.wait(wait_seconds)
+                                continue
                     try:
                         if getattr(fs, "dreaming_enabled", False) is True:
                             worker.sweep_dreaming(account_ids)
@@ -3960,6 +3981,8 @@ class MemoryService:
                         ))
                         # Drain further work after progress; wait when idle or backing off.
                         if progressed and not failed:
+                            if not self._use_sql_metadata and self._cfg.role_control_enabled:
+                                refresh_accounts = True
                             continue
                         future_delay = getattr(outbox_store, "future_pending_delay", None)
                         if not failed and callable(future_delay):

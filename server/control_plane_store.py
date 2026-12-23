@@ -26,6 +26,10 @@ class IdentityMutationBusyError(RuntimeError):
     pass
 
 
+class ControlPlaneDecodeError(ValueError):
+    """An existing control-plane file could not be decoded as JSON."""
+
+
 class ControlPlaneStore:
     """JSON-backed store for accounts, users, agents and audit logs.
 
@@ -297,14 +301,16 @@ class ControlPlaneStore:
                 pass  # A failed cleanup leaves an unlisted staging file.
             raise
 
-    def read_json(self, path: str, default: Any) -> Any:
+    def read_json(self, path: str, default: Any, *, strict: bool = False) -> Any:
         try:
-            raw = self._read_bytes(path)
+            raw = self._read_bytes(path, strict=True) if strict else self._read_bytes(path)
         except FileNotFoundError:
             return default
         try:
             return json.loads(raw.decode("utf-8"))
-        except Exception:
+        except Exception as exc:
+            if strict:
+                raise ControlPlaneDecodeError(path) from exc
             return default
 
     def write_json(self, path: str, data: Any) -> None:
@@ -317,12 +323,18 @@ class ControlPlaneStore:
         base = self._mount_prefix if self._mount_prefix else ""
         return "/".join([base.rstrip("/"), *parts]).replace("//", "/")
 
-    def _read_bytes(self, path: str) -> bytes:
+    def _read_bytes(self, path: str, *, strict: bool = False) -> bytes:
         if self._local_root is not None:
             return Path(path).read_bytes()
         try:
             raw = self._client.read(path)
         except Exception as exc:
+            if strict:
+                from fs.agfs_adapter.client import is_agfs_path_missing
+
+                if not is_agfs_path_missing(exc):
+                    raise
+                raise FileNotFoundError(path) from exc
             msg = str(exc).lower()
             if "not found" in msg or "no such file" in msg:
                 raise FileNotFoundError(path) from exc
