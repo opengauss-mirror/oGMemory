@@ -613,23 +613,14 @@ class PostgreSQLDialect(SQLDialect):
             INSERT INTO tool_result_artifacts
                 (account_id, session_id, owner_user_id, owner_agent_id,
                  artifact_id, output_text, metadata, content_sha256, created_at)
-            VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s)
+            VALUES (%(account_id)s, %(session_id)s, %(owner_user_id)s, %(owner_agent_id)s,
+                    %(artifact_id)s, %(output_text)s, %(metadata)s, %(content_sha256)s, %(created_at)s)
             ON CONFLICT
                 (account_id, session_id, owner_user_id, owner_agent_id, artifact_id)
             DO NOTHING
             RETURNING artifact_id
             """,
-            (
-                artifact.account_id,
-                artifact.session_id,
-                artifact.owner_user_id,
-                artifact.owner_agent_id,
-                artifact.artifact_id,
-                artifact.output_text,
-                artifact.metadata,
-                artifact.content_sha256,
-                artifact.created_at,
-            ),
+            artifact.sql_parameters(),
         )
         return cursor.fetchone() is not None
 

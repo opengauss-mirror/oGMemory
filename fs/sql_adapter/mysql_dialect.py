@@ -37,7 +37,7 @@ def _mysql_interval_expr(amount: int, unit: str) -> str:
     if (spec := _MYSQL_UNIT_MAP.get(str(unit).strip().casefold())) is None:
         raise ValueError(f"Unsupported SQL interval unit: {unit!r}")
     return f"INTERVAL {int(amount) * spec[1]} {spec[0]}"
-def _execute_insert_ignore_dup(cursor: Any, sql: str, params: tuple[Any, ...]) -> bool:
+def _execute_insert_ignore_dup(cursor: Any, sql: str, params: tuple[Any, ...] | dict[str, Any]) -> bool:
     try:
         cursor.execute(sql, params)
         return cursor.rowcount > 0
@@ -277,25 +277,19 @@ class MySQLDialect(SQLDialect):
     def insert_session_archive(self, cursor: Any, values: tuple[Any, ...]) -> None: _execute_insert_ignore_dup(cursor, "INSERT INTO session_archives (archive_id, session_id, account_id, abstract, overview, messages, metadata, created_at, owner_user_id, owner_agent_id) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)", (*values[:5], self._adapt_mysql_json(values[5]), self._adapt_mysql_json(values[6]), self.driver.adapt_timestamp(values[7]), *values[8:]))
     def upsert_relation_edge(self, cursor: Any, values: tuple[Any, ...]) -> None: cursor.execute("INSERT INTO relation_edges (from_uri, to_uri, relation_type, weight, reason, account_id) VALUES (%s, %s, %s, %s, %s, %s) ON DUPLICATE KEY UPDATE weight=%s, reason=%s, updated_at=NOW(6)", (*values, values[3], values[4]))
     def insert_tool_result_artifact(self, cursor: Any, artifact: ToolResultArtifactInsert) -> bool:
+        params = artifact.sql_parameters()
+        params["metadata"] = self._adapt_mysql_json(artifact.metadata)
+        params["created_at"] = self.driver.adapt_timestamp(artifact.created_at)
         return _execute_insert_ignore_dup(
             cursor,
             """
             INSERT INTO tool_result_artifacts
                 (account_id, session_id, owner_user_id, owner_agent_id,
                  artifact_id, output_text, metadata, content_sha256, created_at)
-            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
+            VALUES (%(account_id)s, %(session_id)s, %(owner_user_id)s, %(owner_agent_id)s,
+                    %(artifact_id)s, %(output_text)s, %(metadata)s, %(content_sha256)s, %(created_at)s)
             """,
-            (
-                artifact.account_id,
-                artifact.session_id,
-                artifact.owner_user_id,
-                artifact.owner_agent_id,
-                artifact.artifact_id,
-                artifact.output_text,
-                self._adapt_mysql_json(artifact.metadata),
-                artifact.content_sha256,
-                self.driver.adapt_timestamp(artifact.created_at),
-            ),
+            params,
         )
 
     def insert_audit_log(self, cursor: Any, values: tuple[Any, ...]) -> None: _execute_insert_ignore_dup(cursor, "INSERT INTO cp_audit_logs (log_id, account_id, actor, target, action, timestamp, result, trace_id, details) VALUES (%s, %s, %s, %s, %s, COALESCE(%s, NOW(6)), %s, %s, %s)", (*values[:5], self.driver.adapt_timestamp(values[5]), *values[6:8], self._adapt_mysql_json(values[8])))

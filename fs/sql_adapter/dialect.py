@@ -5,7 +5,7 @@ from __future__ import annotations
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, fields
 from typing import Any
 
 from fs.sql_adapter.driver import SQLDriver, get_sql_driver, infer_driver_name_from_dsn
@@ -51,6 +51,10 @@ class ToolResultArtifactInsert:
     content_sha256: str
     created_at: str
 
+
+    def sql_parameters(self) -> dict[str, Any]:
+        """Return a fresh bind mapping without copying driver-adapted values."""
+        return {field.name: getattr(self, field.name) for field in fields(self)}
 
 def supports_namespace_probe(driver: SQLDriver) -> bool:
     """The search_path probe and runtime DSN rewrite require psycopg2."""

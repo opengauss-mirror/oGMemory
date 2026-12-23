@@ -773,7 +773,12 @@ def test_sql_duplicate_write_does_not_depend_on_query_binding_order(monkeypatch)
     monkeypatch.setattr(store, "_artifact_scope", reordered_scope)
     assert store.write(metadata, payload, ctx) is True
     (_, write_args), (lookup, lookup_args) = connection.cursor_value.queries
-    assert write_args[:4] == (ctx.account_id, ctx.session_id, ctx.user_id, ctx.agent_id)
+    assert {name: write_args[name] for name in ("account_id", "session_id", "owner_user_id", "owner_agent_id")} == {
+        "account_id": ctx.account_id,
+        "session_id": ctx.session_id,
+        "owner_user_id": ctx.user_id,
+        "owner_agent_id": ctx.agent_id,
+    }
     assert "WHERE owner_agent_id=%s AND owner_user_id=%s" in lookup
     assert lookup_args == (ctx.agent_id, ctx.user_id, ctx.session_id, ctx.account_id, metadata.artifact_id)
 

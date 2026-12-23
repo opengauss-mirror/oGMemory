@@ -468,17 +468,17 @@ class OpenGaussDialect(PostgreSQLDialect):
         return f"ogmemory_tool_result_agent_key({expression}::text)"
 
     def insert_tool_result_artifact(self, cursor: Any, artifact: ToolResultArtifactInsert) -> bool:
-        agent_key = self.tool_result_agent_key("%s")
+        agent_key = self.tool_result_agent_key("%(owner_agent_id)s")
         cursor.execute(
             f"""
             MERGE INTO tool_result_artifacts target
             USING (
-                SELECT %s::varchar AS account_id, %s::varchar AS session_id,
-                       %s::varchar AS owner_user_id,
+                SELECT %(account_id)s::varchar AS account_id, %(session_id)s::varchar AS session_id,
+                       %(owner_user_id)s::varchar AS owner_user_id,
                        {agent_key}::varchar AS owner_agent_id,
-                       %s::varchar AS artifact_id, %s::text AS output_text,
-                       %s::jsonb AS metadata, %s::varchar AS content_sha256,
-                       %s::timestamptz AS created_at
+                       %(artifact_id)s::varchar AS artifact_id, %(output_text)s::text AS output_text,
+                       %(metadata)s::jsonb AS metadata, %(content_sha256)s::varchar AS content_sha256,
+                       %(created_at)s::timestamptz AS created_at
             ) source
             ON (target.account_id = source.account_id
                 AND target.session_id = source.session_id
@@ -493,17 +493,7 @@ class OpenGaussDialect(PostgreSQLDialect):
                  source.owner_agent_id, source.artifact_id, source.output_text,
                  source.metadata, source.content_sha256, source.created_at)
             """,
-            (
-                artifact.account_id,
-                artifact.session_id,
-                artifact.owner_user_id,
-                artifact.owner_agent_id,
-                artifact.artifact_id,
-                artifact.output_text,
-                artifact.metadata,
-                artifact.content_sha256,
-                artifact.created_at,
-            ),
+            artifact.sql_parameters(),
         )
         return cursor.rowcount > 0
 
