@@ -231,18 +231,27 @@ window.sharedSpaces = (() => {
     }
   }
 
-  async function guardNavigation(action, trigger, options = {}) {
-    const { forms, otherDrafts } = changedEdits(options);
-    const { preserveMembers = false, currentOnly = false } = options;
-    if (!forms.length && !otherDrafts) { await action(); return true; }
-    const names = { create: '团队空间', members: '成员', source: '来源贡献', settings: '团队配置', rule: '规则', acl: '读取权限' };
-    const changed = [...new Set([...forms.map((form) => names[form.dataset.spaceForm]), ...(otherDrafts ? ['成员'] : [])])];
-    return confirmAction({ title: '放弃未保存的更改？', name: changed.join('、'),
-      impact: '这些更改尚未保存。放弃后将恢复已保存内容。', cancelText: '继续编辑', confirmText: '放弃更改' }, trigger, async () => {
-      if (options.shouldApply?.() === false) return;
-      discardEdits(forms, { preserveMembers, currentOnly });
-      await action();
+  let draftConfirmation = Promise.resolve();
+
+  function guardNavigation(action, trigger, options = {}) {
+    const session = spaceSession.signal;
+    const shouldApply = () => !session.aborted && options.shouldApply?.() !== false;
+    const next = draftConfirmation.then(async () => {
+      if (!shouldApply()) return false;
+      const { forms, otherDrafts } = changedEdits(options);
+      const { preserveMembers = false, currentOnly = false } = options;
+      if (!forms.length && !otherDrafts) { await action(); return true; }
+      const names = { create: '团队空间', members: '成员', source: '来源贡献', settings: '团队配置', rule: '规则', acl: '读取权限' };
+      const changed = [...new Set([...forms.map((form) => names[form.dataset.spaceForm]), ...(otherDrafts ? ['成员'] : [])])];
+      return confirmAction({ title: '放弃未保存的更改？', name: changed.join('、'),
+        impact: '这些更改尚未保存。放弃后将恢复已保存内容。', cancelText: '继续编辑', confirmText: '放弃更改' }, trigger, async () => {
+        if (!shouldApply()) return;
+        discardEdits(forms, { preserveMembers, currentOnly });
+        await action();
+      });
     });
+    draftConfirmation = next.catch(() => {});
+    return next;
   }
 
   function confirmAction(details, trigger, action) {

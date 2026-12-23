@@ -1532,6 +1532,7 @@ window.addEventListener('message', event => {
 });
 
 let viewHistoryPosition = history.state?.viewerPosition ?? 0;
+let browserHistoryPosition = viewHistoryPosition;
 let pendingHistoryNavigation = false;
 
 function switchView(view, loadContent = true, fromHistory = false) {
@@ -1562,6 +1563,7 @@ function switchView(view, loadContent = true, fromHistory = false) {
   } else if (location.hash !== hash || history.state?.viewerPosition !== viewHistoryPosition) {
     history.replaceState({ ...history.state, viewerPosition: viewHistoryPosition }, '', hash);
   }
+  browserHistoryPosition = viewHistoryPosition;
   document.querySelectorAll('[data-view]').forEach((item) => {
     item.classList.toggle('active', item.dataset.view === view);
     if (!item.matches('.sidebar-link')) return;
@@ -1943,15 +1945,16 @@ function hashView() {
 
 async function showHashView({ initial = false } = {}) {
   if (history.state?.viewerPosition === undefined) {
-    // Native fragment navigation adds an entry without a viewer position.
-    history.replaceState({ ...history.state, viewerPosition: viewHistoryPosition + (initial ? 0 : 1) }, '');
-  }
+    // Count native fragment entries even while the previous view is still active.
+    if (!initial) browserHistoryPosition += 1;
+    history.replaceState({ ...history.state, viewerPosition: browserHistoryPosition }, '');
+  } else browserHistoryPosition = history.state.viewerPosition;
   if (pendingHistoryNavigation) return;
   const view = hashView();
   if (!view) return;
   if (initial) { switchView(view, view !== 'spaces' && view !== 'knowledge', true); return; }
   if (view === state.view) {
-    viewHistoryPosition = history.state.viewerPosition;
+    viewHistoryPosition = browserHistoryPosition;
     return;
   }
   const trigger = document.querySelector(`.sidebar-link[data-view="${state.view}"]`);
@@ -1963,17 +1966,22 @@ async function showHashView({ initial = false } = {}) {
   const previousPosition = viewHistoryPosition;
   pendingHistoryNavigation = true;
   try {
-    const shouldApply = () => Boolean(hashView() && hashView() !== state.view);
+    const shouldApply = () => state.view === 'spaces' && Boolean(hashView() && hashView() !== state.view);
     const accepted = await window.sharedSpaces.guardNavigation(() => {
       if (shouldApply()) switchView(hashView(), true, true);
     }, trigger, { shouldApply });
-    const distance = previousPosition - history.state.viewerPosition;
+    const distance = previousPosition - browserHistoryPosition;
     if (!accepted && distance) history.go(distance);
   } finally {
     pendingHistoryNavigation = false;
   }
 }
 window.addEventListener('hashchange', () => showHashView());
+window.addEventListener('popstate', event => {
+  if (event.state?.viewerPosition === undefined) return;
+  browserHistoryPosition = event.state.viewerPosition;
+  if (!pendingHistoryNavigation && hashView() === state.view) viewHistoryPosition = browserHistoryPosition;
+});
 $('#settings-button').addEventListener('click', () => openSettings());
 $('#settings-close').addEventListener('click', () => elements.settings.close());
 $('#api-key-visibility').addEventListener('click', () => setKeyVisibility(apiKeyInput.type === 'password'));
@@ -2056,8 +2064,9 @@ async function requestApiKeyUpdate(candidate) {
   }
   const pending = { candidate };
   const shouldApply = () => {
-    const { apiKey, previousKey } = pending.candidate;
-    return apiKey !== state.apiKey && (previousKey === undefined || previousKey === state.apiKey);
+    const { apiKey, previousKey, broadcast } = pending.candidate;
+    return apiKey !== state.apiKey && (previousKey === undefined || previousKey === state.apiKey)
+      && (!broadcast || ['spaces', 'migration'].includes(state.view));
   };
   const apply = () => {
     if (!shouldApply()) return;
