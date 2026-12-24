@@ -240,10 +240,7 @@ def create_memory_viewer_blueprint(
             actor = build_context({})
             if service.get_auth_service().role_control_active() and _role(actor) in {Role.ROOT, Role.ADMIN}:
                 account_id = request.args.get("accountId", "").strip() or actor.account_id
-                target = _admin_account_context(service, actor, account_id)
-                admin = service.get_tenant_admin_service()
-                users = [str(row["user_id"]) for row in admin.list_users(actor, target.account_id)["users"]]
-                agents = [str(row["agent_id"]) for row in admin.list_agents(actor, target.account_id)["agents"]]
+                target, users, agents = _admin_inventory_scope(service, actor, account_id)
             else:
                 target = actor
                 users = [actor.user_id]
@@ -786,7 +783,7 @@ def _search_memories(service, actor, build_context, params):
         elif getattr(service._cfg, "storage_backend", None) == "agfs":
             return _search_admin_agfs_account(service, actor, account_id, options)
         else:
-            target = _admin_account_context(service, actor, account_id)
+            target = _admin_search_context(service, actor, account_id)
             if not target.visible_owner_spaces:
                 if options["session_id"]:
                     target = replace(target, session_id=options["session_id"])
@@ -872,7 +869,25 @@ def _search_member_context(build_context, user_id, agent_id):
     )
 
 
-def _admin_account_context(service, actor, account_id):
+def _admin_inventory_scope(service, actor, account_id):
+    # Inventory counts are account administration, not memory retrieval. Use the
+    # same authorized directory snapshot for the context and the counted owners.
+    user_rows, agent_rows = _admin_account_scope(service, actor, account_id)
+    users = [str(row["user_id"]) for row in user_rows]
+    agents = [str(row["agent_id"]) for row in agent_rows]
+    context = replace(
+        actor,
+        account_id=account_id,
+        agent_id="",
+        visible_owner_spaces=tuple(
+            [f"user:{user_id}" for user_id in users]
+            + [f"agent:{agent_id}" for agent_id in agents]
+        ),
+    )
+    return context, users, agents
+
+
+def _admin_search_context(service, actor, account_id):
     users, agents = _admin_account_scope(service, actor, account_id)
     visible = [
         f"agent:{agent_id}" if agent_id else f"user:{user_id}"

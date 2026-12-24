@@ -808,6 +808,50 @@ def test_task_visibility_resolves_session_owner_from_event_payload():
     assert not memory_viewer_module._task_visible(event, ("user:bob",))
 
 
+@pytest.mark.parametrize("backend", ["sql", "agfs"])
+@pytest.mark.parametrize("public_type,category,directory,other_directory,other_category", [
+    ("pattern", "pattern", "patterns", "entities", "entity"),
+    ("tool_evidence", "tool", "tool_units", "tools", "tool"),
+])
+def test_web_search_passes_type_filters_before_candidate_limit(
+    monkeypatch, backend, public_type, category, directory, other_directory, other_category,
+):
+    service = _RBACService()
+    service._cfg.storage_backend = backend
+    service._cfg.retrieval_mode = "vector_free"
+    candidates = [
+        RetrievedBlock(
+            uri=f"ctx://acct/agents/agent-a/memories/{other_directory}/high",
+            category=other_category, score=0.99,
+        ),
+        RetrievedBlock(
+            uri=f"ctx://acct/agents/agent-a/memories/{directory}/target",
+            category=category, score=0.7,
+        ),
+    ]
+
+    def search(query, ctx, **options):
+        assert ctx.user_id == "alice"
+        assert options["categories"] == [category]
+        assert options["memory_directories"] == [directory]
+        filtered = [
+            hit for hit in candidates
+            if hit.category in options["categories"]
+            and hit.uri.split("/")[-2] in options["memory_directories"]
+        ]
+        return SearchMemoryResult(query=query, hits=filtered[:options["top_k"]])
+
+    service.get_read_api = lambda: SimpleNamespace(search_memory=search)
+    monkeypatch.setattr(app_module, "_service", service)
+    response = app_module.app.test_client().post(
+        "/api/v1/memory-viewer/search",
+        json={"query": "sample", "types": [public_type], "agentId": "agent-a", "top_k": 1},
+        headers={"X-API-Key": "member-key"},
+    )
+    assert response.status_code == 200
+    assert [hit["type"] for hit in response.json["hits"]] == [public_type]
+
+
 def test_memory_viewer_search_scopes_member_to_selected_agent(monkeypatch):
     captured = {}
 
@@ -1439,6 +1483,60 @@ def test_memory_viewer_inventory_matches_directories_and_account_scope(monkeypat
         headers={"X-API-Key": "admin-key"},
     )
     assert denied.status_code in {403, 404}
+
+
+@pytest.mark.parametrize("is_root", [False, True])
+def test_admin_inventory_retains_account_counts_when_agent_binding_changes(monkeypatch, is_root):
+    service = _RootService() if is_root else _AdminService()
+    service._cfg.storage_backend = "sql"
+    admin = service.get_tenant_admin_service()
+    agents = [{"agent_id": "agent-a", "owner_user_id": "alice"}]
+    directory_calls = []
+
+    def list_agents(ctx, account_id):
+        directory_calls.append(account_id)
+        return {"agents": agents}
+
+    admin.list_agents = list_agents
+    service.get_tenant_admin_service = lambda: admin
+    seen = []
+
+    def count_children(ctx):
+        assert ctx.account_id == "acct"
+        assert set(ctx.visible_owner_spaces) == {"user:alice", "user:bob", "agent:agent-a"}
+        return {"ctx://acct/agents/agent-a/memories/tools": 2}
+
+    def list_skills(ctx, *, limit=100, cursor=None, source=None):
+        assert ctx.account_id == "acct"
+        assert ctx.agent_id == "agent-a"
+        assert "agent:agent-a" in ctx.visible_owner_spaces
+        seen.append(ctx.agent_id)
+        return {"skills": [], "truncated": False}
+
+    service.context_fs = SimpleNamespace(count_memory_children=count_children)
+    service.list_published_skills = list_skills
+    monkeypatch.setattr(app_module, "_service", service)
+    client = app_module.app.test_client()
+    headers = {"X-API-Key": "root-key" if is_root else "admin-key"}
+    for owner in ("alice", None, "bob"):
+        agents[0]["owner_user_id"] = owner
+        response = client.get(
+            "/api/v1/memory-viewer/inventory", query_string={"accountId": "acct"}, headers=headers,
+        )
+        assert response.status_code == 200
+        data = response.get_json()
+        assert data["memories"] == 2
+        assert data["skills"] == 0
+        assert data["directories"]["ctx://acct/agents/agent-a/skills/generated"] == 0
+
+    assert seen == ["agent-a"] * 3
+    assert directory_calls == ["acct"] * 3
+    if not is_root:
+        response = client.get(
+            "/api/v1/memory-viewer/inventory", query_string={"accountId": "other"}, headers=headers,
+        )
+        assert response.status_code == 403
+        assert directory_calls == ["acct"] * 3
 
 
 def test_memory_viewer_inventory_scopes_public_user(monkeypatch):

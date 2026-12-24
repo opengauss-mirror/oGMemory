@@ -342,6 +342,29 @@ def test_query_memory_returns_external_uri_only():
     assert service.read_api.search_kwargs["top_k"] == 3
 
 
+def test_query_memory_explicit_type_filters_candidates_before_limit():
+    service = _FakeService()
+    candidates = [
+        RetrievedBlock(
+            uri="ctx://acct-1/users/alice/memories/entities/high",
+            category="entity", score=0.99,
+        ),
+        RetrievedBlock(
+            uri="ctx://acct-1/users/alice/memories/patterns/review",
+            category="pattern", score=0.70,
+        ),
+    ]
+
+    def search(query, ctx, **options):
+        assert options["categories"] == ["pattern"]
+        filtered = [hit for hit in candidates if hit.category in options["categories"]]
+        return SearchMemoryResult(query=query, hits=filtered[:options["top_k"]])
+
+    service.read_api.search_memory = search
+    response = query_memory(service, query="review", types=["pattern"], top_k=1)
+    assert [hit["id"] for hit in response["hits"]] == ["review"]
+
+
 def test_query_memory_metrics_and_response_reuse_public_locator(monkeypatch):
     from server import mcp_tools
 
