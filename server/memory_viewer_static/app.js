@@ -91,6 +91,7 @@ const state = {
   migrationRevision: 0, treeMigrationRevision: 0,
 };
 let activeTreeLoad = null;
+let migrationDirectoryError = '';
 const apiKeyChannel = typeof BroadcastChannel === 'function'
   ? new BroadcastChannel(API_KEY_CHANNEL_NAME)
   : null;
@@ -291,13 +292,86 @@ async function loadKnowledgeScope(verifiedScope) {
   }
 }
 
+function migrationTreeInvalidated() {
+  return state.treeMigrationRevision !== state.migrationRevision;
+}
+
+function viewNeedsDirectory(view = state.view) {
+  // Team spaces, tenant administration, knowledge and the bot own their scopes.
+  return ['memory', 'skill', 'retrieval', 'dashboard', 'monitoring', 'tasks', 'scenes', 'billing'].includes(view);
+}
+
+function renderDirectoryRefreshStatus() {
+  const status = $('#directory-refresh-status');
+  status.hidden = !migrationTreeInvalidated() || !viewNeedsDirectory();
+  status.dataset.state = migrationDirectoryError ? 'error' : 'pending';
+  const message = migrationDirectoryError
+    ? '目录刷新失败：' + migrationDirectoryError + '，请刷新重试。'
+    : '正在刷新记忆目录…';
+  if (status.textContent !== message) status.textContent = message;
+}
+
+// Returns true when the current view must wait for the directory. Navigation and
+// every manual refresh use this gate; valid in-flight requests are reused.
+function retryMigrationDirectory() {
+  if (!migrationTreeInvalidated() || !viewNeedsDirectory()) return false;
+  const loadingTree = activeTreeLoad?.requestId === state.treeRequestId
+    && activeTreeLoad.accountRequestId === state.accountRequestId;
+  if (!loadingTree) void loadTree();
+  return true;
+}
+
+function invalidateMigrationPanels() {
+  // Discard responses and UI from the previous migration generation, even if
+  // the corresponding view is currently hidden or has an in-flight request.
+  state.treeRequestId += 1;
+  state.accountRequestId += 1;
+  state.metricsRequestId += 1;
+  state.monitoringRequestId += 1;
+  state.tasksRequestId += 1;
+  clearSearchScopes();
+  resetScenes();
+  for (const id of ['dashboard-users', 'dashboard-agents', 'dashboard-memories', 'dashboard-skills']) {
+    $('#' + id).textContent = '—';
+  }
+  for (const field of document.querySelectorAll('.model-metrics-grid [id]')) field.textContent = '—';
+  $('#metrics-status').hidden = true;
+  $('#metrics-updated').textContent = '待刷新';
+  $('#metrics-scope').textContent = '当前账户的 LLM、Embedding 与 Decision Token 使用情况。';
+  $('#token-chart-data').hidden = true;
+  $('#token-chart-data .monitoring-table-scroll').replaceChildren();
+  $('#token-trend-chart').innerHTML = '<div class="metrics-empty">等待目录刷新…</div>';
+  state.monitoringData = null;
+  $('#monitoring-status').hidden = true;
+  $('#monitoring-updated').textContent = '';
+  $('#monitoring-summary').removeAttribute('data-status');
+  $('#monitoring-summary').replaceChildren();
+  $('#monitoring-tabs').replaceChildren();
+  elements.monitoringContent.replaceChildren();
+  $('#monitoring-refresh').disabled = false;
+  $('#monitoring-refresh').classList.remove('loading');
+  state.tasks = [];
+  state.tasksSnapshot = '';
+  state.selectedTaskId = '';
+  state.taskRetryEnabled = false;
+  const taskDialog = $('#task-detail-dialog');
+  if (taskDialog.open) taskDialog.close();
+  elements.tasksPanel.replaceChildren();
+  $('#tasks-pagination').hidden = true;
+  $('#tasks-refresh').disabled = false;
+  $('#tasks-refresh').classList.remove('loading');
+  window.billingPanel?.suspendDirectory?.();
+}
+
 async function loadTree(verifiedScope = null) {
   const migrationRevision = state.migrationRevision;
   const requestId = ++state.treeRequestId;
   const accountRequestId = ++state.accountRequestId;
   const requestOptions = { headers: requestHeaders(), signal: AbortSignal.timeout(VIEWER_REQUEST_TIMEOUT_MS) };
   activeTreeLoad = { requestId, accountRequestId };
-  if (state.treeMigrationRevision !== migrationRevision) {
+  if (migrationTreeInvalidated()) {
+    migrationDirectoryError = '';
+    renderDirectoryRefreshStatus();
     // Keep invalidated directories and scope options out of the UI until a full refresh succeeds.
     renderAccounts([]);
     clearSearchScopes();
@@ -332,7 +406,11 @@ async function loadTree(verifiedScope = null) {
     const tenantNav = $('[data-view="tenants"]');
     tenantNav.hidden = !adminMode;
     state.tree = body;
-    if (!tenantOnly) state.treeMigrationRevision = migrationRevision;
+    if (!tenantOnly) {
+      state.treeMigrationRevision = migrationRevision;
+      migrationDirectoryError = '';
+      renderDirectoryRefreshStatus();
+    }
     state.accountId = body.account_id || '';
     state.accountTrees.clear();
     state.inventories.clear();
@@ -361,6 +439,10 @@ async function loadTree(verifiedScope = null) {
   } catch (error) {
     if (requestId !== state.treeRequestId || accountRequestId !== state.accountRequestId) return;
     const message = error.name === 'TimeoutError' ? '连接超时，请检查服务状态后刷新。' : error.message;
+    if (migrationTreeInvalidated()) {
+      migrationDirectoryError = message;
+      renderDirectoryRefreshStatus();
+    }
     showTreeError(message);
     if (state.view === 'spaces') window.sharedSpaces?.notify(message, true);
     setConnection(false);
@@ -478,6 +560,7 @@ function renderAccounts(accounts, selectedAccount = state.accountId) {
 }
 
 async function loadTasks({ silent = false } = {}) {
+  if (migrationTreeInvalidated()) return;
   const refresh = $('#tasks-refresh');
   // 同 loadMonitoring：401 处理前核对请求发出时的凭据仍然有效。
   const credential = state.apiKey;
@@ -528,6 +611,7 @@ function filteredTasks() {
 }
 
 function renderTasks() {
+  if (migrationTreeInvalidated()) return;
   const tasks = filteredTasks();
   const pageSize = 20;
   const pageCount = Math.max(1, Math.ceil(tasks.length / pageSize));
@@ -698,6 +782,7 @@ function sceneTime(cluster) {
 }
 
 async function loadScenes(offset = 0) {
+  if (migrationTreeInvalidated()) return;
   const requestId = ++state.sceneRequestId;
   const accountRequestId = state.accountRequestId;
   const target = state.sceneScopes.get(elements.scenesScope.value);
@@ -824,7 +909,7 @@ function countLabel(count, unit = '记忆') { return count === null || count ===
 
 function renderContextTree() {
   // Navigation, search and late directory callbacks must not overwrite a refresh error.
-  if (state.treeMigrationRevision !== state.migrationRevision) return;
+  if (migrationTreeInvalidated()) return;
   const accountRoot = contextRoot();
   state.directorySpecs.clear();
   state.singletonSpecs.clear();
@@ -1152,6 +1237,7 @@ function renderMetadataInto(container, metadata) {
 }
 
 function renderDashboard() {
+  if (migrationTreeInvalidated()) return;
   const users = state.tree?.users || [];
   const agents = state.tree?.agents || users.flatMap((user) => user.agents || []);
   const inventory = state.inventories.get(state.accountId);
@@ -1161,6 +1247,7 @@ function renderDashboard() {
   $('#dashboard-skills').textContent = inventory?.skills ?? '—';
 }
 async function loadDashboardMetrics() {
+  if (migrationTreeInvalidated()) return;
   const requestId = ++state.metricsRequestId;
   const status = $('#metrics-status');
   const table = $('#token-chart-data');
@@ -1224,6 +1311,7 @@ function renderModelMetrics(metrics) {
 }
 
 async function loadMonitoring() {
+  if (migrationTreeInvalidated()) return;
   const requestId = ++state.monitoringRequestId;
   // 换 Key 后旧请求迟到的 401 不得推翻新凭据建立的连接：401 处理前核对
   // 请求发出时的凭据仍然有效。
@@ -1546,6 +1634,9 @@ window.addEventListener('message', event => {
   const message = event.data;
   if (message?.type === 'memory-migration:target-updated') {
     state.migrationRevision += 1;
+    migrationDirectoryError = '';
+    invalidateMigrationPanels();
+    renderDirectoryRefreshStatus();
     state.directories.clear();
     state.accountTrees.clear();
     state.inventories.clear();
@@ -1575,7 +1666,8 @@ function switchView(view, loadContent = true, fromHistory = false) {
     window.knowledgeLibrary?.leave();
   }
   state.view = view;
-  const migrationInvalidatedTree = state.treeMigrationRevision !== state.migrationRevision;
+  const migrationInvalidatedTree = migrationTreeInvalidated();
+  renderDirectoryRefreshStatus();
   if (leavingKnowledge) {
     setKnowledgeSetupRequired(false);
     const refreshDirectory = view !== 'tenants' && state.tenantDirectoryChanged;
@@ -1587,14 +1679,7 @@ function switchView(view, loadContent = true, fromHistory = false) {
       renderAccounts(state.tree.accounts || []);
     }
   }
-  // A failed or interrupted migration refresh stays pending across navigation.
-  // Reuse an in-flight full tree request rather than fetching twice on a quick return.
-  if (loadContent && migrationInvalidatedTree && !['knowledge', 'migration', 'tenants', 'bot'].includes(view)) {
-    const loadingTree = activeTreeLoad?.requestId === state.treeRequestId
-      && activeTreeLoad.accountRequestId === state.accountRequestId;
-    if (!loadingTree) void loadTree();
-    loadContent = false;
-  }
+  if (loadContent && retryMigrationDirectory()) loadContent = false;
   const hash = `#${view}`;
   if (fromHistory) viewHistoryPosition = history.state?.viewerPosition ?? viewHistoryPosition;
   if (location.hash !== hash && !fromHistory && (migration || wasMigration)) {
@@ -1875,7 +1960,9 @@ elements.monitoringContent.addEventListener('click', (event) => {
   renderMonitoring();
   $('#monitoring-tabs [aria-selected="true"]').focus({ preventScroll: true });
 });
-$('#monitoring-refresh').addEventListener('click', loadMonitoring);
+$('#monitoring-refresh').addEventListener('click', () => {
+  if (!retryMigrationDirectory()) loadMonitoring();
+});
 async function refreshSpaces() {
   setLoading(true);
   try {
@@ -1887,6 +1974,7 @@ elements.knowledgeSetupRetry.addEventListener('click', () => {
 });
 elements.refresh.addEventListener('click', () => {
   if (state.view === 'spaces') window.sharedSpaces.guardNavigation(refreshSpaces, elements.refresh);
+  else if (retryMigrationDirectory()) return;
   else if (state.view === 'bot') sendBotMessage('memorybot:refresh');
   // loadTree 成功后会在 dashboard 分支统一触发统计卡片与模型用量刷新，
   // 这里不再单独调用，避免 /metrics 每次刷新被请求两次。
@@ -1898,7 +1986,9 @@ elements.refresh.addEventListener('click', () => {
   else if (state.view === 'knowledge') loadKnowledgeScope();
   else loadTree();
 });
-$('#scenes-refresh').addEventListener('click', () => loadScenes(state.sceneOffset));
+$('#scenes-refresh').addEventListener('click', () => {
+  if (!retryMigrationDirectory()) loadScenes(state.sceneOffset);
+});
 elements.scenesScope.addEventListener('change', () => {
   state.selectedSceneId = '';
   loadScenes();
@@ -1923,7 +2013,9 @@ $('#scene-detail-members').addEventListener('click', event => {
   openDetail(member.dataset.memberUri, member.dataset.user, member.dataset.agent);
   showDetailOnNarrowScreen('#detail-panel');
 });
-$('#tasks-refresh').addEventListener('click', loadTasks);
+$('#tasks-refresh').addEventListener('click', () => {
+  if (!retryMigrationDirectory()) loadTasks();
+});
 ['#tasks-type', '#tasks-status'].forEach((selector) => $(selector).addEventListener('change', () => {
   state.tasksPage = 1;
   renderTasks();
@@ -2183,14 +2275,14 @@ document.addEventListener('DOMContentLoaded', () => {
 }, { once: true });
 setInterval(() => {
   // 后台标签页与未连接（含 401 弹设置）时不发周期请求，避免无效轮询。
-  if (state.view === 'monitoring' && !document.hidden && !$('#monitoring-refresh').disabled
+  if (state.view === 'monitoring' && !migrationTreeInvalidated() && !document.hidden && !$('#monitoring-refresh').disabled
       && elements.connection.classList.contains('online')) loadMonitoring();
 }, 15_000);
 setInterval(() => {
-  if (state.view === 'tasks' && !document.hidden && elements.connection.classList.contains('online')) loadTasks({ silent: true });
+  if (state.view === 'tasks' && !migrationTreeInvalidated() && !document.hidden && elements.connection.classList.contains('online')) loadTasks({ silent: true });
 }, 5_000);
 document.addEventListener('visibilitychange', () => {
   // 恢复可见的静默刷新与定时轮询共用连接态守卫：离线（如 401）后不再
   // 用失效凭据补发请求。
-  if (state.view === 'tasks' && !document.hidden && elements.connection.classList.contains('online')) loadTasks({ silent: true });
+  if (state.view === 'tasks' && !migrationTreeInvalidated() && !document.hidden && elements.connection.classList.contains('online')) loadTasks({ silent: true });
 });

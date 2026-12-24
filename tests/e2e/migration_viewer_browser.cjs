@@ -320,6 +320,199 @@ for (const refreshCase of ['scope', 'admin/tree', 'success', 'pending']) {
   });
 }
 
+for (const [view, refreshButton, endpoint, oldSelector, newValue] of [
+  ['dashboard', '#refresh-button', '/api/v1/memory-viewer/metrics', '#metrics-today-total', '222'],
+  ['monitoring', '#monitoring-refresh', '/api/v1/memory-viewer/monitoring', '#monitoring-summary', 'updated-account'],
+  ['tasks', '#tasks-refresh', '/api/v1/memory-viewer/tasks', '#tasks-panel', 'updated-task'],
+  ['scenes', '#scenes-refresh', '/api/v1/scenes', '#scenes-list', 'updated-scene'],
+  ['scenes', '#refresh-button', '/api/v1/scenes', '#scenes-list', 'updated-scene'],
+]) {
+  test('migration refresh failure is visible and recoverable: ' + view + ' / ' + refreshButton, async t => {
+    let importFinished = false;
+    let directoryReads = 0;
+    let contentReads = 0;
+    let holdNextMetrics = false;
+    let releaseMetrics, releaseDirectory, signalMetricsStarted;
+    const metricsStarted = new Promise(resolve => { signalMetricsStarted = resolve; });
+    const pendingMetrics = new Promise(resolve => { releaseMetrics = resolve; });
+    const pendingDirectory = new Promise(resolve => { releaseDirectory = resolve; });
+    t.after(() => { releaseMetrics(); releaseDirectory(); });
+    const page = await viewer(t, (route, endpoint) => {
+      assert.equal(endpoint, 'status');
+      return route.fulfill({json:{...status([]),latest_successful_import_at:importFinished ? time : 0}});
+    }, {}, '/memory-viewer/');
+    await page.locator('#hierarchy-tree').getByText('tester', {exact:true}).waitFor();
+    await page.evaluate(() => sessionStorage.setItem('ogmemory-viewer-api-key', 'test-key'));
+    const directoryUrl = url => url.pathname === '/api/v1/memory-viewer/scope';
+    await page.route(directoryUrl, async route => {
+      if (importFinished && ++directoryReads <= 2) {
+        return route.fulfill({status:503,json:{error:'目录暂不可用'}});
+      }
+      if (importFinished && directoryReads === 3) await pendingDirectory;
+      return route.fulfill({json:{account_id:'test',user_id:importFinished ? 'updated-user' : 'tester',agents:[]}});
+    });
+    await page.route(url => url.pathname === '/api/v1/memory-viewer/inventory', route => {
+      return route.fulfill({json:{directories:{},memories:importFinished ? 22 : 11,skills:importFinished ? 4 : 2}});
+    });
+    const oldValue = {dashboard:'111', monitoring:'old-account', tasks:'old-task', scenes:'old-scene'}[view];
+    await page.route(url => url.pathname === endpoint, async route => {
+      contentReads += 1;
+      if (view === 'dashboard' && holdNextMetrics) {
+        holdNextMetrics = false;
+        signalMetricsStarted();
+        await pendingMetrics;
+        return route.fulfill({json:{today:{total:999},series:[{date:'2026-12-23',llm_input:999}]}});
+      }
+      const value = importFinished ? newValue : oldValue;
+      if (view === 'dashboard') {
+        const tokens = Number(value);
+        return route.fulfill({json:{today:{total:tokens},series:[{date:'2026-12-23',llm_input:tokens}]}});
+      }
+      if (view === 'monitoring') {
+        return route.fulfill({json:{account_id:value,status:'ok',healthy:true,healthy_count:1,total_count:1,
+          components:[{id:'service',name:'服务',status:'ok'}]}});
+      }
+      if (view === 'tasks') {
+        return route.fulfill({json:{tasks:[{task_id:value,task_type:'memory_index',status:'pending'}]}});
+      }
+      return route.fulfill({json:{total:1,items:[{scene_id:'scene-id',cluster:{label:value,summary:'摘要',members:[]}}]}});
+    });
+    await page.reload();
+    await page.locator('#hierarchy-tree').getByText('tester', {exact:true}).waitFor();
+    await page.locator('.app-sidebar [data-view="' + view + '"]').click();
+    const panel = page.locator(oldSelector);
+    await panel.getByText(oldValue, {exact:view !== 'monitoring'}).waitFor({timeout:requestTimeout});
+    if (view === 'dashboard') {
+      holdNextMetrics = true;
+      await page.evaluate(() => {
+        const field = document.querySelector('#metrics-today-total');
+        document.body.dataset.lateMetricsRendered = 'false';
+        new MutationObserver(() => {
+          if (field.textContent.includes('999')) document.body.dataset.lateMetricsRendered = 'true';
+        }).observe(field, {childList:true,characterData:true,subtree:true});
+      });
+      await Promise.all([
+        page.waitForRequest(request => new URL(request.url()).pathname === endpoint, {timeout:requestTimeout}),
+        page.locator('#refresh-button').click(),
+      ]);
+      await metricsStarted;
+    }
+    const initialContentReads = contentReads;
+    await page.getByRole('link', {name:'导入导出'}).click();
+    const migration = page.frameLocator('#migration-frame');
+    await migration.locator('#operations').waitFor();
+    importFinished = true;
+    await migration.locator('#retry-status').click();
+    await page.locator('#hierarchy-tree .root-error').waitFor({state:'attached'});
+    assert.equal(directoryReads, 1);
+
+    await page.locator('.app-sidebar [data-view="' + view + '"]').click();
+    const notice = page.locator('#directory-refresh-status');
+    await notice.getByText('目录暂不可用', {exact:false}).waitFor({timeout:requestTimeout});
+    assert.equal(directoryReads, 2);
+    assert.equal(contentReads, initialContentReads);
+    assert.equal(await panel.getByText(oldValue, {exact:view !== 'monitoring'}).count(), 0);
+    if (view === 'dashboard') {
+      assert.equal(await page.locator('#dashboard-users').textContent(), '—');
+      assert.equal(await page.locator('#dashboard-memories').textContent(), '—');
+      assert.equal(await page.locator('#token-trend-chart svg').count(), 0);
+      assert.equal(await page.locator('#token-chart-data').isVisible(), false);
+    }
+
+    if (view === 'dashboard') {
+      const lateResponse = page.waitForResponse(response => new URL(response.url()).pathname === endpoint,
+        {timeout:requestTimeout});
+      releaseMetrics();
+      await (await lateResponse).finished();
+    }
+    await Promise.all([
+      page.waitForRequest(request => directoryUrl(new URL(request.url())), {timeout:requestTimeout}),
+      page.locator(refreshButton).click(),
+    ]);
+    await notice.getByText('正在刷新记忆目录…', {exact:true}).waitFor();
+    // The spinning header button is still actionable; bypass only Playwright's stability wait.
+    await page.locator(refreshButton).click({force:true});
+    releaseDirectory();
+    await panel.getByText(newValue, {exact:view !== 'monitoring'}).waitFor({timeout:requestTimeout});
+    await notice.waitFor({state:'hidden'});
+    assert.equal(directoryReads, 3);
+    assert.equal(await panel.getByText(oldValue, {exact:view !== 'monitoring'}).count(), 0);
+    if (view === 'dashboard') {
+      await page.locator('#dashboard-memories').getByText('22', {exact:true}).waitFor();
+      assert.equal(await page.locator('body').getAttribute('data-late-metrics-rendered'), 'false');
+    }
+  });
+}
+
+test('billing refresh uses the same directory recovery gate without showing old status', async t => {
+  let importFinished = false;
+  let directoryReads = 0;
+  const page = await viewer(t, (route, endpoint) => {
+    assert.equal(endpoint, 'status');
+    return route.fulfill({json:{...status([]),latest_successful_import_at:importFinished ? time : 0}});
+  }, {}, '/memory-viewer/');
+  await page.locator('#hierarchy-tree').getByText('tester', {exact:true}).waitFor();
+  await page.evaluate(() => sessionStorage.setItem('ogmemory-viewer-api-key', 'test-key'));
+  await page.route(url => url.pathname === '/api/v1/memory-viewer/scope', route => {
+    if (importFinished && ++directoryReads <= 2) return route.fulfill({status:503,json:{error:'目录暂不可用'}});
+    return route.fulfill({json:{account_id:'test',user_id:'tester',agents:[],role:'MEMBER',billing_enabled:false}});
+  });
+  await page.reload();
+  await page.locator('#hierarchy-tree').getByText('tester', {exact:true}).waitFor();
+  await page.locator('.app-sidebar [data-view="billing"]').click();
+  const disabled = page.locator('#billing-disabled');
+  await disabled.waitFor();
+  await page.getByRole('link', {name:'导入导出'}).click();
+  const migration = page.frameLocator('#migration-frame');
+  await migration.locator('#operations').waitFor();
+  importFinished = true;
+  await migration.locator('#retry-status').click();
+  await page.locator('#hierarchy-tree .root-error').waitFor({state:'attached'});
+  await page.locator('.app-sidebar [data-view="billing"]').click();
+  const notice = page.locator('#directory-refresh-status');
+  await notice.getByText('目录暂不可用', {exact:false}).waitFor({timeout:requestTimeout});
+  assert.equal(await disabled.isVisible(), false);
+  assert.equal(directoryReads, 2);
+  await page.locator('#billing-refresh').click();
+  await disabled.waitFor({timeout:requestTimeout});
+  await notice.waitFor({state:'hidden'});
+  assert.equal(directoryReads, 3);
+});
+
+test('independent team space view remains usable while the memory directory is invalidated', async t => {
+  let imported = false;
+  let directoryReads = 0;
+  const page = await viewer(t, (route, endpoint) => {
+    assert.equal(endpoint, 'status');
+    return route.fulfill({json:{...status([]),latest_successful_import_at:imported ? time : 0}});
+  }, {}, '/memory-viewer/');
+  const tree = page.locator('#hierarchy-tree');
+  await tree.getByText('tester', {exact:true}).waitFor();
+  await page.route(url => url.pathname === '/api/v1/memory-viewer/scope', route => {
+    directoryReads += 1;
+    if (directoryReads === 1) return route.fulfill({status:503,json:{error:'目录暂不可用'}});
+    return route.fulfill({json:{account_id:'test',user_id:'updated-user',agents:[]}});
+  });
+  await page.getByRole('link', {name:'导入导出'}).click();
+  const migration = page.frameLocator('#migration-frame');
+  await migration.locator('#operations').waitFor();
+  imported = true;
+  await migration.locator('#retry-status').click();
+  await tree.locator('.root-error').waitFor({state:'attached'});
+
+  await Promise.all([
+    page.waitForResponse(response => new URL(response.url()).pathname === '/management/spaces',
+      {timeout:requestTimeout}),
+    page.locator('.app-sidebar [data-view="spaces"]').click(),
+  ]);
+  await page.locator('#spaces-view').waitFor();
+  assert.equal(await page.locator('#directory-refresh-status').isVisible(), false);
+  assert.equal(directoryReads, 1);
+  await page.getByRole('button', {name:'记忆',exact:true}).click();
+  await tree.getByText('updated-user', {exact:true}).waitFor();
+  assert.equal(directoryReads, 2);
+});
+
 test('a delayed migration login cannot clear a team space draft without confirmation', async t => {
   let releaseLogin;
   const pendingLogin = new Promise(resolve => { releaseLogin = resolve; });

@@ -173,6 +173,8 @@ dialog::backdrop { background: rgba(0, 0, 0, 0.38); backdrop-filter: blur(3px); 
 .model-metrics-grid small { min-height: 30px; color: var(--quiet); font-size: 10px; line-height: 1.6; }
 .model-metrics-grid small b { color: var(--muted); font-weight: 650; font-variant-numeric: tabular-nums; }
 .model-metrics-grid code { overflow: hidden; padding-top: 11px; border-top: 1px solid var(--line); color: var(--muted); font-family: var(--font-mono); font-size: 10px; text-overflow: ellipsis; white-space: nowrap; }
+.directory-refresh-status { margin: 0 0 16px; padding: 11px 13px; border: 1px solid var(--line); border-radius: 9px; background: var(--surface-solid); color: var(--muted); font-size: 13px; }
+.directory-refresh-status[data-state="error"] { border-color: color-mix(in srgb, var(--red) 24%, var(--line)); background: color-mix(in srgb, var(--red) 6%, var(--surface-solid)); color: var(--red); }
 .metrics-status { margin-top: 14px; padding: 11px 13px; border: 1px solid color-mix(in srgb, var(--red) 24%, var(--line)); border-radius: 9px; background: color-mix(in srgb, var(--red) 6%, var(--surface-solid)); color: var(--red); font-size: 11px; }
 .token-trend-panel { padding: 18px; border: 1px solid var(--line); border-radius: 10px; }
 .token-trend-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 18px; }

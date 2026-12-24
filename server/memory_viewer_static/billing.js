@@ -620,6 +620,10 @@ window.billingPanel = (() => {
   }
 
   async function load(pageTarget) {
+    if (migrationTreeInvalidated()) {
+      retryMigrationDirectory();
+      return;
+    }
     reflectRoleVisibility();
     const currentId = ++reqId;
     const credential = state.apiKey;
@@ -722,6 +726,17 @@ window.billingPanel = (() => {
     }
   }
 
+  // Keep form drafts, but cancel and hide billing data belonging to the old directory.
+  function suspendDirectory() {
+    reqId += 1;
+    bodyEl.hidden = true;
+    disabledEl.hidden = true;
+    if (exportCsvBtn) exportCsvBtn.hidden = true;
+    if (exportJsonBtn) exportJsonBtn.hidden = true;
+    if (detailDialog?.open) detailDialog.close();
+    setStatus('');
+  }
+
   function reset() {
     reqId += 1;
     ledgerPage = 0;
@@ -812,5 +827,5 @@ window.billingPanel = (() => {
   $('#billing-usage-prev')?.addEventListener('click', () => load(usagePage - 1));
   $('#billing-usage-next')?.addEventListener('click', () => load(usagePage + 1));
 
-  return { load, reset, selectTab };
+  return { load, reset, selectTab, suspendDirectory };
 })();
