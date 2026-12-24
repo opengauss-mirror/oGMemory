@@ -355,11 +355,14 @@ function invalidateMigrationPanels() {
   state.selectedTaskId = '';
   state.taskRetryEnabled = false;
   const taskDialog = $('#task-detail-dialog');
+  const restoreTaskFocus = taskDialog.open && state.view === 'tasks' && !elements.tasksView.hidden;
   if (taskDialog.open) taskDialog.close();
   elements.tasksPanel.replaceChildren();
   $('#tasks-pagination').hidden = true;
-  $('#tasks-refresh').disabled = false;
-  $('#tasks-refresh').classList.remove('loading');
+  const tasksRefresh = $('#tasks-refresh');
+  tasksRefresh.disabled = false;
+  tasksRefresh.classList.remove('loading');
+  if (restoreTaskFocus) tasksRefresh.focus({ preventScroll: true });
   window.billingPanel?.suspendDirectory?.();
 }
 
@@ -407,6 +410,7 @@ async function loadTree(verifiedScope = null) {
     tenantNav.hidden = !adminMode;
     state.tree = body;
     if (!tenantOnly) {
+      state.tenantDirectoryChanged = false;
       state.treeMigrationRevision = migrationRevision;
       migrationDirectoryError = '';
       renderDirectoryRefreshStatus();
@@ -566,6 +570,7 @@ async function loadTasks({ silent = false } = {}) {
   const credential = state.apiKey;
   if (silent && (refresh.disabled || $('#task-detail-dialog').open)) return;
   const requestId = ++state.tasksRequestId;
+  const restoreRefreshFocus = !silent && document.activeElement === refresh;
   if (!silent) {
     refresh.classList.add('loading');
     refresh.disabled = true;
@@ -599,6 +604,8 @@ async function loadTasks({ silent = false } = {}) {
       if (!silent) {
         refresh.classList.remove('loading');
         refresh.disabled = false;
+        if (restoreRefreshFocus && state.view === 'tasks' && !elements.tasksView.hidden
+            && document.activeElement === document.body) refresh.focus({ preventScroll: true });
       }
     }
   }
@@ -1671,7 +1678,12 @@ function switchView(view, loadContent = true, fromHistory = false) {
   if (leavingKnowledge) {
     setKnowledgeSetupRequired(false);
     const refreshDirectory = view !== 'tenants' && state.tenantDirectoryChanged;
-    if (refreshDirectory || migrationInvalidatedTree || !state.tree || (view === 'tenants' && !state.tenantScope)) {
+    const needsTenantScope = view === 'tenants' && !state.tenantScope;
+    if (migrationInvalidatedTree && !needsTenantScope) {
+      // Drop the knowledge scope's options. The shared retry gate below decides
+      // whether this destination needs the memory directory at all.
+      renderAccounts([]);
+    } else if (refreshDirectory || !state.tree || needsTenantScope) {
       if (refreshDirectory) state.tenantDirectoryChanged = false;
       loadTree();
       loadContent = false;

@@ -470,6 +470,8 @@ window.billingPanel = (() => {
   const rateSave = $('#billing-rate-save');
   let editRules = new Map();
   let pendingEdit = null;
+  let suspendedRateDraft = null;
+  const draftFields = [rateMetric, rateLabel, rateExempt, rateBase, rateUnits, rateStep];
 
   function governanceFor(rule) {
     return rule.editable_governance === true
@@ -521,9 +523,43 @@ window.billingPanel = (() => {
         ...(rule.stages || []).map(stage => STAGES[stage] || stage),
       ].join(' · ')];
     }), '');
-    if (!editRules.size) return;
-    rateForm.hidden = false;
-    showRateRule();
+    const draft = suspendedRateDraft;
+    suspendedRateDraft = null;
+    const draftRule = draft && editRules.get(draft.ruleId);
+    const restoreDraft = draftRule && draftRule.version === draft.version;
+    if (editRules.size) {
+      rateForm.hidden = false;
+      if (restoreDraft) rateSelect.value = draft.ruleId;
+      showRateRule();
+    }
+    const validDraft = restoreDraft && draftFields.every((field, index) => {
+      const value = draft.values[index];
+      if (field.matches(':disabled')) return field.value === value;
+      if (field instanceof HTMLSelectElement) {
+        return Array.from(field.options).some((option) => option.value === value && !option.disabled);
+      }
+      return true;
+    });
+    if (validDraft) {
+      draftFields.forEach((field, index) => { field.value = draft.values[index]; });
+    } else if (draft) {
+      // A newer policy must be reviewed before applying an older draft.
+      setStatus('费率规则已变化，旧草稿未自动应用。原输入：' + draft.values.join(' / '), 'error');
+    }
+  }
+
+  function rememberRateDraft() {
+    const rule = editRules.get(rateSelect.value);
+    if (rateForm.hidden || !rule) return;
+    const values = draftFields.map((field) => field.value);
+    const governed = governanceFor(rule);
+    const original = [
+      rule.metric || rule.unit_name || '', governed?.label || '', String(Boolean(governed?.quota_exempt)),
+      String(rule.base_credits_decimal), String(rule.unit_step_decimal), String(rule.step_credits_decimal),
+    ];
+    if (values.some((value, index) => value !== original[index])) {
+      suspendedRateDraft = { ruleId: rateSelect.value, version: rule.version, values };
+    }
   }
 
   async function submitRate(ev) {
@@ -562,6 +598,7 @@ window.billingPanel = (() => {
         signal: AbortSignal.timeout(VIEWER_REQUEST_TIMEOUT_MS),
       });
       if (!isCurrent()) return;
+      suspendedRateDraft = null;
       policyCatalog = null;
       setStatus('已发布费率。');
       if (activeTab === 'pricing') await load();
@@ -659,15 +696,18 @@ window.billingPanel = (() => {
   }
 
   async function triggerExport(fmt) {
-    if (!isAdminOrRoot() || (isRoot() && $('#account-select').value !== currentAccount())) return;
+    if (migrationTreeInvalidated() || !isAdminOrRoot() || (isRoot() && $('#account-select').value !== currentAccount())) return;
     const scope = state.tenantScope;
     const account = currentAccount();
+    const revision = state.migrationRevision;
+    const isCurrent = () => scope === state.tenantScope && account === currentAccount()
+      && revision === state.migrationRevision;
     try {
       const url = apiUrl('/api/v1/billing/export', { ...periodParams(), format: fmt });
       const res = await fetch(url, { headers: requestHeaders(), signal: AbortSignal.timeout(VIEWER_REQUEST_TIMEOUT_MS) });
       if (!res.ok) throw new Error(`导出失败 (HTTP ${res.status})`);
       const blob = await res.blob();
-      if (scope !== state.tenantScope || account !== currentAccount()) return;
+      if (!isCurrent()) return;
       const dlUrl = URL.createObjectURL(blob);
       const a = document.createElement('a');
       a.href = dlUrl;
@@ -678,7 +718,7 @@ window.billingPanel = (() => {
       URL.revokeObjectURL(dlUrl);
       setStatus(`已导出 ${fmt.toUpperCase()} 账单。`);
     } catch (err) {
-      setStatus(err.message || '导出失败。', 'error');
+      if (isCurrent()) setStatus(err.message || '导出失败。', 'error');
     }
   }
 
@@ -726,43 +766,58 @@ window.billingPanel = (() => {
     }
   }
 
-  // Keep form drafts, but cancel and hide billing data belonging to the old directory.
-  function suspendDirectory() {
+  function clearReadState() {
     reqId += 1;
-    bodyEl.hidden = true;
-    disabledEl.hidden = true;
+    bodyEl.hidden = disabledEl.hidden = true;
     if (exportCsvBtn) exportCsvBtn.hidden = true;
     if (exportJsonBtn) exportJsonBtn.hidden = true;
     if (detailDialog?.open) detailDialog.close();
-    setStatus('');
-  }
 
-  function reset() {
-    reqId += 1;
+    currentTrend = periodEnd = null;
+    const fill = $('#billing-quota-fill');
+    fill.style.width = '0%';
+    fill.parentElement.hidden = true;
+    fill.parentElement.classList.remove('warn', 'exceeded');
+
+    resetUsagePaging();
+    usageEvents = [];
+    $('#billing-usage-page').textContent = '';
+    $('#billing-usage-prev').disabled = $('#billing-usage-next').disabled = true;
     ledgerPage = 0;
     ledgerCursors = [''];
     ledgerPager.hidden = true;
-    currentTrend = null;
-    pendingEdit = null;
-    rateSave.disabled = false;
-    renderPolicyEditor(null);
-    rateForm.reset();
-    rateSelect.replaceChildren();
-    rateMetric.replaceChildren();
-    $('#billing-rate-scope').replaceChildren();
-    bodyEl.hidden = true;
-    if (detailDialog?.open) detailDialog.close();
-    $('#billing-topup-form').reset();
+    ledgerPager.firstElementChild.textContent = '';
+    ledgerPrev.disabled = ledgerNext.disabled = true;
+
     const details = [
       'kpi-credits', 'kpi-events', 'kpi-quota', 'kpi-quota-meta', 'kpi-plan', 'kpi-policy', 'kpi-balance',
       'trend-chart', 'breakdown-wrap', 'usage-wrap', 'detail-fields', 'pricing-wrap', 'pricing-version',
       'wallet-plan', 'wallet-limit', 'wallet-balance', 'wallet-status', 'wallet-policy', 'ledger-wrap',
     ];
     for (const id of details) $('#billing-' + id).replaceChildren();
-    resetUsagePaging();
-    usageEvents = [];
     resetCatalog();
+    // Do not reveal a stale policy editor when another tab recovers first.
+    editRules = new Map();
+    rateForm.hidden = true;
+    rateSelect.replaceChildren();
+    rateMetric.replaceChildren();
+    $('#billing-rate-scope').replaceChildren();
+    $('#billing-rate-metric-help').replaceChildren();
     setStatus('');
+  }
+
+  function suspendDirectory() {
+    rememberRateDraft();
+    clearReadState();
+  }
+
+  function reset() {
+    clearReadState();
+    suspendedRateDraft = null;
+    pendingEdit = null;
+    rateSave.disabled = false;
+    rateForm.reset();
+    $('#billing-topup-form').reset();
   }
 
   tabButtons.forEach((btn) => {
