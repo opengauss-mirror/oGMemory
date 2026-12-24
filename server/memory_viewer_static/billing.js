@@ -471,6 +471,7 @@ window.billingPanel = (() => {
   let editRules = new Map();
   let pendingEdit = null;
   let suspendedRateDraft = null;
+  let rateDraftBaseline = null;
   const draftFields = [rateMetric, rateLabel, rateExempt, rateBase, rateUnits, rateStep];
 
   function governanceFor(rule) {
@@ -480,6 +481,7 @@ window.billingPanel = (() => {
   }
 
   function showRateRule() {
+    rateDraftBaseline = null;
     const rule = editRules.get(rateSelect.value);
     if (!rule) return;
     const metric = rule.metric || rule.unit_name || '';
@@ -504,9 +506,14 @@ window.billingPanel = (() => {
     rateBase.value = rule.base_credits_decimal;
     rateUnits.value = rule.unit_step_decimal;
     rateStep.value = rule.step_credits_decimal;
+    // Compare drafts against what was actually shown, not a catalog that may
+    // have been cleared or replaced while a refresh request is in flight.
+    rateDraftBaseline = { ruleId: rateSelect.value, version: rule.version,
+      values: draftFields.map((field) => field.value) };
   }
 
   function renderPolicyEditor(data) {
+    rateDraftBaseline = null;
     editRules = new Map();
     rateForm.hidden = true;
     if (!isRoot()) return;
@@ -532,8 +539,8 @@ window.billingPanel = (() => {
       if (restoreDraft) rateSelect.value = draft.ruleId;
       showRateRule();
     }
-    const validDraft = restoreDraft && draftFields.every((field, index) => {
-      const value = draft.values[index];
+    const validDraft = restoreDraft && draft.edits.every(({ index, value }) => {
+      const field = draftFields[index];
       if (field.matches(':disabled')) return field.value === value;
       if (field instanceof HTMLSelectElement) {
         return Array.from(field.options).some((option) => option.value === value && !option.disabled);
@@ -541,25 +548,21 @@ window.billingPanel = (() => {
       return true;
     });
     if (validDraft) {
-      draftFields.forEach((field, index) => { field.value = draft.values[index]; });
+      draft.edits.forEach(({ index, value }) => { draftFields[index].value = value; });
     } else if (draft) {
       // A newer policy must be reviewed before applying an older draft.
-      setStatus('费率规则已变化，旧草稿未自动应用。原输入：' + draft.values.join(' / '), 'error');
+      const values = draft.edits.map(({ value }) => value);
+      setStatus('费率规则已变化，旧草稿未自动应用。原输入：' + values.join(' / '), 'error');
     }
   }
 
   function rememberRateDraft() {
     const rule = editRules.get(rateSelect.value);
-    if (rateForm.hidden || !rule) return;
-    const values = draftFields.map((field) => field.value);
-    const governed = governanceFor(rule);
-    const original = [
-      rule.metric || rule.unit_name || '', governed?.label || '', String(Boolean(governed?.quota_exempt)),
-      String(rule.base_credits_decimal), String(rule.unit_step_decimal), String(rule.step_credits_decimal),
-    ];
-    if (values.some((value, index) => value !== original[index])) {
-      suspendedRateDraft = { ruleId: rateSelect.value, version: rule.version, values };
-    }
+    const baseline = rateDraftBaseline;
+    if (rateForm.hidden || !rule || !baseline || baseline.ruleId !== rateSelect.value || baseline.version !== rule.version) return;
+    const edits = draftFields.flatMap((field, index) => !field.matches(':disabled') && field.value !== baseline.values[index]
+      ? [{ index, value: field.value }] : []);
+    if (edits.length) suspendedRateDraft = { ruleId: baseline.ruleId, version: baseline.version, edits };
   }
 
   async function submitRate(ev) {
@@ -768,6 +771,7 @@ window.billingPanel = (() => {
 
   function clearReadState() {
     reqId += 1;
+    const restoreDetailFocus = detailDialog?.open && state.view === 'billing' && !$('#billing-view').hidden;
     bodyEl.hidden = disabledEl.hidden = true;
     if (exportCsvBtn) exportCsvBtn.hidden = true;
     if (exportJsonBtn) exportJsonBtn.hidden = true;
@@ -798,12 +802,15 @@ window.billingPanel = (() => {
     resetCatalog();
     // Do not reveal a stale policy editor when another tab recovers first.
     editRules = new Map();
+    rateDraftBaseline = null;
     rateForm.hidden = true;
     rateSelect.replaceChildren();
     rateMetric.replaceChildren();
     $('#billing-rate-scope').replaceChildren();
     $('#billing-rate-metric-help').replaceChildren();
     setStatus('');
+    const refresh = $('#billing-refresh');
+    if (restoreDetailFocus && !refresh.disabled) refresh.focus({ preventScroll: true });
   }
 
   function suspendDirectory() {
