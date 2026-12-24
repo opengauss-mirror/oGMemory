@@ -21,7 +21,6 @@ from core.resource_identity import ResourceIdentityError, normalize_posix_relati
 from core.validation import validate_identity_segment
 from providers.token_tracker import request_usage_scope
 from retrieval.identity import canonical_uri, memory_unit_key
-from retrieval.result_ranker import is_temporal_query
 from server.mcp_resources import (
     MEMORY_TYPES,
     case_owner_fields,
@@ -1189,9 +1188,10 @@ def query_memory(
         allow_stdio_env_auth=allow_stdio_env_auth,
         resolved_identity=resolved_identity,
     )
+    search_top_k = search_candidate_limit(service, query, top_k)
     check_memory_search_quota(service, ctx)
     result, hits = _query_memory_hits(
-        service, ctx, query, requested_types, top_k=top_k,
+        service, ctx, query, requested_types, top_k=top_k, search_top_k=search_top_k,
         score_threshold=score_threshold, use_scene=use_scene, explicit_types=bool(types),
         include_message_evidence=not types,
     )
@@ -1225,6 +1225,7 @@ def _query_memory_hits(
     requested_types: list[str],
     *,
     top_k: int,
+    search_top_k: int,
     score_threshold: float | None,
     use_scene: bool | None = None,
     explicit_types: bool = False,
@@ -1233,7 +1234,6 @@ def _query_memory_hits(
     """Return selected, publicly located hits before applying the response budget."""
     started = time.perf_counter()
     categories, directories = _memory_search_filters(service, requested_types, explicit_types)
-    search_top_k = _internal_search_top_k(service, query, top_k)
 
     try:
         from fs.sql_adapter.pool import psycopg2
@@ -1837,12 +1837,6 @@ def _hit_to_public(
         if value:
             row[field] = value
     return row
-
-
-def _internal_search_top_k(service: Any, query: str, requested_top_k: int) -> int:
-    if not is_temporal_query(query):
-        return requested_top_k
-    return search_candidate_limit(service.get_read_api(), query, requested_top_k)
 
 
 def _bounded_grounding(sources: list, max_chars: int) -> tuple[list, int]:

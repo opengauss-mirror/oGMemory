@@ -1174,6 +1174,53 @@ def test_admin_account_search_empty_registered_scope_is_complete_without_read(mo
 
 
 @pytest.mark.parametrize("backend", ["sql", "agfs"])
+@pytest.mark.parametrize("empty_scope", [False, True])
+@pytest.mark.parametrize("query,top_k,expected_status,expected_candidates", [
+    ("test", 10, 200, 10),
+    ("test", 15, 400, None),
+    ("When did Caroline join the support group?", 15, 200, 10),
+])
+def test_admin_account_search_respects_configured_candidate_limit(
+    monkeypatch, backend, empty_scope, query, top_k, expected_status, expected_candidates
+):
+    service = _AdminService()
+    service._cfg.storage_backend = backend
+    service._cfg.retrieval_mode = "vector_free"
+    service._cfg.retrieval_max_top_k = 10
+    admin = service.get_tenant_admin_service()
+    if empty_scope:
+        admin.list_users = lambda ctx, account_id: {"users": []}
+    service.get_tenant_admin_service = lambda: admin
+    quotas, charges, metrics, calls = [], [], [], []
+    service._billing_check_quota = lambda ctx, key: quotas.append(key)
+    service._billing_record = lambda **kw: charges.append(kw)
+    service.record_retrieval_metric = lambda ctx, **kw: metrics.append(kw)
+
+    def search(query, ctx, **options):
+        calls.append(options["top_k"])
+        return SearchMemoryResult(query=query)
+
+    def get_read_api():
+        if empty_scope or expected_status != 200:
+            pytest.fail("empty or invalid search must not initialize retrieval")
+        return SimpleNamespace(search_memory=search)
+
+    service.get_read_api = get_read_api
+    monkeypatch.setattr(app_module, "_service", service)
+    response = app_module.app.test_client().post(
+        "/api/v1/memory-viewer/search", json={"query": query, "top_k": top_k},
+        headers={"X-API-Key": "admin-key"},
+    )
+    assert response.status_code == expected_status
+    if expected_status == 400:
+        assert quotas == charges == metrics == calls == []
+    else:
+        assert len(quotas) == len(charges) == len(metrics) == 1
+        assert response.json["hits"] == []
+        assert calls == ([] if empty_scope else [expected_candidates] * (4 if backend == "agfs" else 1))
+
+
+@pytest.mark.parametrize("backend", ["sql", "agfs"])
 def test_member_shared_agent_search_preserves_real_user(monkeypatch, backend):
     service = _RBACService()
     service._cfg.storage_backend = backend

@@ -44,6 +44,7 @@ from service.memory_search import (
     check_memory_search_quota,
     record_memory_search,
     search_agfs_account,
+    search_candidate_limit,
 )
 from skills.artifact import canonical_skill_uri
 
@@ -798,6 +799,7 @@ def _search_memories(service, actor, build_context, params):
 def _empty_admin_account_search(service, ctx, options):
     """An empty authorized scope must not fall back to the actor's default scope."""
     _validate_memory_query(service, **options, agent_id=None)
+    search_candidate_limit(service, options["query"], options["top_k"])
     check_memory_search_quota(service, ctx)
     started = perf_counter()
     result = SearchMemoryResult(query=options["query"])
@@ -889,10 +891,7 @@ def _admin_inventory_scope(service, actor, account_id):
 
 def _admin_search_context(service, actor, account_id):
     users, agents = _admin_account_scope(service, actor, account_id)
-    visible = [
-        f"agent:{agent_id}" if agent_id else f"user:{user_id}"
-        for user_id, agent_id in account_owner_targets(users, agents)
-    ]
+    visible = [target.owner_space for target in account_owner_targets(users, agents)]
     return RequestContext(
         account_id=account_id,
         user_id=actor.user_id,

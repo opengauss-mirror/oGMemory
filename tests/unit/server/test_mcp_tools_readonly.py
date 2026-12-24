@@ -4,7 +4,7 @@ import json
 
 import pytest
 
-from core.errors import AccessDeniedError, NodeNotFoundError
+from core.errors import AccessDeniedError, NodeNotFoundError, ValidationError
 from core.models import (
     ContextNode,
     RequestContext,
@@ -1204,6 +1204,15 @@ def test_query_memory_temporal_overfetch_respects_configured_max_top_k():
     query_memory(service, query="When did Caroline join the support group?", top_k=20)
 
     assert service.read_api.search_kwargs["top_k"] == 20
+
+
+def test_query_memory_rejects_configured_limit_before_quota_or_retrieval():
+    service = _FakeService(cfg=OgMemConfig(retrieval_max_top_k=10))
+    service._billing_check_quota = lambda *args: pytest.fail("invalid request must not check quota")
+    service._billing_record = lambda **kw: pytest.fail("invalid request must not bill")
+    service.get_read_api = lambda: pytest.fail("invalid request must not initialize retrieval")
+    with pytest.raises(ValidationError, match="exceeds max 10"):
+        query_memory(service, query="Caroline support group notes", top_k=15)
 
 
 def test_query_memory_non_temporal_query_keeps_requested_top_k():

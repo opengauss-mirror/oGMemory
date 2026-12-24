@@ -1,11 +1,11 @@
 """Business operations for searching memory across authorized owners."""
 
-from dataclasses import replace
+from dataclasses import dataclass, replace
 
 from billing.context import billing_scope, current_billing_context
 from billing.models import MeterKey
-from core.errors import OperationDeadlineExceededError
-from core.models import RequestContext, Role, SearchMemoryResult
+from core.errors import OperationDeadlineExceededError, ValidationError
+from core.models import RequestContext, Role, SearchMemoryResult, agent_space_name, user_space_name
 from core.operation_deadline import check_deadline, operation_deadline
 from providers.token_tracker import request_usage_scope
 from retrieval.result_ranker import is_temporal_query, merge_memory_hits
@@ -35,11 +35,13 @@ def record_memory_search(service, ctx: RequestContext, *, request_id: str, top_k
             )
 
 
-def search_candidate_limit(read_api, query: str, top_k: int) -> int:
-    if not is_temporal_query(query):
-        return top_k
-    max_top_k = getattr(getattr(read_api, "_cfg", None), "max_top_k", 50)
-    return min(max_top_k, 50, max(top_k * 3, 15))
+def search_candidate_limit(service, query: str, top_k: int) -> int:
+    """Validate the effective candidate count without initializing retrieval."""
+    max_top_k = getattr(getattr(service, "_cfg", None), "retrieval_max_top_k", 50)
+    candidate_limit = min(max_top_k, 50, max(top_k * 3, 15)) if is_temporal_query(query) else top_k
+    if candidate_limit > max_top_k:
+        raise ValidationError("top_k", f"top_k={candidate_limit} exceeds max {max_top_k}")
+    return candidate_limit
 
 
 def account_search_context(actor: RequestContext, account_id: str, session_id: str | None = None) -> RequestContext:
@@ -65,6 +67,7 @@ def search_agfs_account(
     if role != Role.ROOT and (role != Role.ADMIN or account_id != actor.account_id):
         raise PermissionError("account access denied")
 
+    search_top_k = search_candidate_limit(service, query, top_k)
     billing_ctx = account_search_context(actor, account_id, session_id)
     check_memory_search_quota(service, billing_ctx)
     result = SearchMemoryResult(query=query)
@@ -81,7 +84,6 @@ def search_agfs_account(
             targets = tuple(_account_owner_contexts(billing_ctx, users, agents))
             if targets:
                 read_api = service.get_read_api()
-                search_top_k = search_candidate_limit(read_api, query, top_k)
                 for target in targets:
                     check_deadline()
                     with request_usage_scope(target), billing_scope(target, transport=transport, stage="memory_query"):
@@ -109,22 +111,32 @@ def search_agfs_account(
     return result
 
 
-def account_owner_targets(users, agents) -> tuple[tuple[str, str], ...]:
+@dataclass(frozen=True)
+class AccountOwnerTarget:
+    user_id: str
+    agent_id: str = ""
+
+    @property
+    def owner_space(self) -> str:
+        return agent_space_name(self.agent_id) if self.agent_id else user_space_name(self.user_id)
+
+
+def account_owner_targets(users, agents) -> tuple[AccountOwnerTarget, ...]:
     """Registered users and Agents with a registered owner in this account.
 
     Administrative owner traversal is distinct from a member's shared-Agent grants.
     """
     user_ids = {str(user["user_id"]) for user in users if user.get("user_id")}
-    targets = [(user_id, "") for user_id in sorted(user_ids)]
+    targets = [AccountOwnerTarget(user_id) for user_id in sorted(user_ids)]
     for agent in agents:
         user_id = str(agent.get("owner_user_id") or "")
         agent_id = str(agent.get("agent_id") or "")
         if user_id in user_ids and agent_id:
-            targets.append((user_id, agent_id))
+            targets.append(AccountOwnerTarget(user_id, agent_id))
     return tuple(targets)
 
 
 def _account_owner_contexts(actor, users, agents):
-    for user_id, agent_id in account_owner_targets(users, agents):
-        space = f"agent:{agent_id}" if agent_id else f"user:{user_id}"
-        yield replace(actor, user_id=user_id, agent_id=agent_id, visible_owner_spaces=(space,))
+    for target in account_owner_targets(users, agents):
+        yield replace(actor, user_id=target.user_id, agent_id=target.agent_id,
+                      visible_owner_spaces=(target.owner_space,))
