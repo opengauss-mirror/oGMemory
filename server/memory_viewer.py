@@ -6,6 +6,7 @@ import re
 from collections.abc import Callable
 from dataclasses import replace
 from pathlib import Path
+from time import perf_counter
 
 from flask import Blueprint, abort, jsonify, request, send_from_directory
 
@@ -25,18 +26,19 @@ from server.mcp_security import is_not_found_or_not_visible_error
 from server.mcp_tools import (
     _configured_max_response_chars,
     _hit_to_public,
-    _select_public_hits,
     _list_memory_node_entries_page,
     _memory_list_cursor,
     _memory_list_cursor_key,
     _memory_node_summary,
     _memory_query_response,
     _memory_search_filters,
+    _record_public_search_metric,
+    _select_public_hits,
     _validate_memory_query,
     query_memory,
 )
 from service.evidence_lifecycle import ensure_sources_active
-from service.memory_search import search_agfs_account
+from service.memory_search import account_search_context, search_agfs_account
 from skills.artifact import canonical_skill_uri
 
 _TASK_STEPS = {
@@ -789,18 +791,21 @@ def _search_memories(service, actor, build_context, params):
 def _search_admin_agfs_account(service, actor, account_id, options):
     requested_types = _validate_memory_query(service, **options, agent_id=None)
     categories, directories = _memory_search_filters(service, requested_types, bool(options["types"]))
-    result, selected = search_agfs_account(
+    started = perf_counter()
+    result = search_agfs_account(
         service,
         actor,
         account_id,
         query=options["query"],
         top_k=options["top_k"],
         categories=categories,
-        select_hits=lambda hits: _select_public_hits(hits, requested_types, options["top_k"]),
         memory_directories=directories,
         score_threshold=options["score_threshold"],
         session_id=options["session_id"],
     )
+    selected = _select_public_hits(result.hits, requested_types, options["top_k"])
+    metric_ctx = account_search_context(actor, account_id, options["session_id"])
+    _record_public_search_metric(service, metric_ctx, result, selected, started=started)
     hits = [
         _hit_to_public(item.hit, include_context_uri=True, locator=item.location)
         for item in selected

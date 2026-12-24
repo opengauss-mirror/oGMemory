@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import logging
 import re
-from collections.abc import Callable, Iterable
+from collections.abc import Iterable
 from dataclasses import dataclass
 from itertools import islice
 from typing import Protocol
@@ -28,17 +28,11 @@ from retrieval.context_reader import ContextReader
 from retrieval.identity import memory_identity, memory_unit_key
 from retrieval.temporal import ISO_DATE as _ISO_DATE
 from retrieval.temporal import date_tokens as _date_tokens
+from retrieval.visibility import visible_before_deadline
 from scene.retrieval import select_scene_evidence
 
 logger = logging.getLogger(__name__)
 _UNAVAILABLE_ERRORS = (AccessDeniedError, PermissionError, NodeNotFoundError, NodeBrokenError, FileNotFoundError)
-
-
-def _visible_before_deadline(is_visible: Callable[[str, RequestContext], bool], uri: str, ctx: RequestContext) -> bool:
-    check_deadline()
-    allowed = is_visible(uri, ctx)
-    check_deadline()
-    return allowed
 
 
 def merge_memory_hits(hits: Iterable[RetrievedBlock], top_k: int) -> list[RetrievedBlock]:
@@ -283,11 +277,11 @@ class ResultRanker:
                     ranked, typed_query.top_k, fill_content_for_top_k, context_reader, ctx,
                 )
             else:
-                visible = (item for item in ranked if _visible_before_deadline(is_visible, item.hit.uri, ctx))
+                visible = (item for item in ranked if visible_before_deadline(is_visible, item.hit.uri, ctx))
                 ranked = list(islice(visible, typed_query.top_k)) if (
                     direct_evidence_reserve is None and typed_query.top_k >= 0
                 ) else list(visible)
-            graph_hits = [hit for hit in graph_hits if _visible_before_deadline(is_visible, hit.uri, ctx)]
+            graph_hits = [hit for hit in graph_hits if visible_before_deadline(is_visible, hit.uri, ctx)]
         top = select_scene_evidence(
             ranked, typed_query.top_k, direct_evidence_reserve,
             lambda item: bool(item.hit.metadata.get("scene_expanded")),
@@ -402,12 +396,12 @@ class ResultRanker:
             for item, key in zip(batch, keys, strict=True):
                 block = bodies[key]
                 if (ResultRanker._has_snapshot(block, strict=dreaming, unit_key=key[1])
-                        or (not dreaming and _visible_before_deadline(reader.is_visible, item.hit.uri, ctx))):
+                        or (not dreaming and visible_before_deadline(reader.is_visible, item.hit.uri, ctx))):
                     visible.append(item)
                     filled[key] = block
         if not dreaming:
             remaining = (item for item in ranked[cursor:]
-                         if _visible_before_deadline(reader.is_visible, item.hit.uri, ctx))
+                         if visible_before_deadline(reader.is_visible, item.hit.uri, ctx))
             visible.extend(islice(remaining, top_k - len(visible)))
         return visible, filled
 

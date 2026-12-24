@@ -1016,6 +1016,34 @@ def test_memory_viewer_agfs_account_search_preserves_user_id_isolation(monkeypat
     ]
 
 
+def test_agfs_account_service_returns_domain_result_without_public_selection():
+    from service.memory_search import search_agfs_account
+
+    service = _AdminService()
+    service._cfg.storage_backend = "agfs"
+    actor = RequestContext(account_id="acct", user_id="admin", agent_id="", session_id="", trace_id="",
+                           role=Role.ADMIN, visible_owner_spaces=())
+    metrics = []
+    charges = []
+    service.record_retrieval_metric = lambda ctx, **kwargs: metrics.append(kwargs)
+    service._billing_record = lambda **kwargs: charges.append(kwargs)
+
+    def search(query, ctx, **options):
+        return SearchMemoryResult(query=query, hits=[
+            RetrievedBlock(uri=f"ctx://acct/users/{ctx.user_id}/memories/entities/sample",
+                           category="entity", score=0.8)
+        ]) if not ctx.agent_id else SearchMemoryResult(query=query)
+
+    service.get_read_api = lambda: SimpleNamespace(search_memory=search)
+    result = search_agfs_account(service, actor, "acct", query="sample", top_k=2, categories=["entity"])
+    assert isinstance(result, SearchMemoryResult)
+    assert len(result.hits) == 2
+    assert not metrics  # Public monitoring belongs to the gateway, not the service.
+    [charge] = charges
+    assert charge["metadata"] == {"top_k": 2, "hits": 2}
+    assert charge["ctx"] == actor
+
+
 def test_memory_viewer_agfs_account_metrics_use_public_result_types(monkeypatch):
     from server import mcp_tools, memory_viewer
 
@@ -1032,7 +1060,9 @@ def test_memory_viewer_agfs_account_metrics_use_public_result_types(monkeypatch)
     service = _AdminService()
     service._cfg.storage_backend = "agfs"
     metrics = []
-    service.record_retrieval_metric = lambda ctx, **kwargs: metrics.append(kwargs)
+    service.record_retrieval_metric = lambda ctx, **kwargs: metrics.append((ctx, kwargs))
+    monkeypatch.setattr(memory_viewer, "perf_counter", lambda: 10.0)
+    monkeypatch.setattr(mcp_tools.time, "perf_counter", lambda: 10.25)
 
     def search(query, ctx, **options):
         hits = []
@@ -1054,7 +1084,12 @@ def test_memory_viewer_agfs_account_metrics_use_public_result_types(monkeypatch)
     )
     assert response.status_code == 200
     assert [hit["type"] for hit in response.json["hits"]] == ["tool_memory", "tool_evidence"]
-    [metric] = metrics
+    [(metric_ctx, metric)] = metrics
+    assert (metric_ctx.account_id, metric_ctx.user_id, metric_ctx.agent_id, metric_ctx.visible_owner_spaces) == (
+        "acct", "admin", "", (),
+    )
+    assert metric["request_id"] == response.json["request_id"]
+    assert metric["duration_ms"] == 250
     assert metric["categories"] == ["tool_memory", "tool_evidence"]
     assert metric["scores"] == [0.9, 0.8]
     assert len(calls) == len(set(calls)) == 2
@@ -1124,6 +1159,10 @@ def test_memory_viewer_agfs_account_search_keeps_partial_hits(
     monkeypatch.setattr(deadlines, "monotonic", lambda: clock[0])
     absolute_deadline = clock[0] + ACCOUNT_SEARCH_TIMEOUT_SECONDS
     calls = []
+    metrics = []
+    charges = []
+    service.record_retrieval_metric = lambda ctx, **kwargs: metrics.append(kwargs)
+    service._billing_record = lambda **kwargs: charges.append(kwargs)
 
     def search(query, ctx, **options):
         calls.append(ctx.user_id)
@@ -1157,6 +1196,11 @@ def test_memory_viewer_agfs_account_search_keeps_partial_hits(
     assert response.json["truncated"] is False
     assert [hit["id"] for hit in response.json["hits"]] == expected_ids
     assert calls == expected_users
+    [metric] = metrics
+    [charge] = charges
+    assert metric["request_id"] == response.json["request_id"]
+    assert metric["scores"] == [row["score"] for row in response.json["hits"]]
+    assert charge["metadata"]["hits"] == len(expected_ids)
     assert deadlines.current_deadline() is None
 
 

@@ -10,7 +10,7 @@ import threading
 import time
 from collections import OrderedDict
 from collections.abc import Collection, Iterable, Mapping
-from typing import Any, Protocol
+from typing import Any, NamedTuple, Protocol
 from urllib.parse import quote, unquote
 
 from billing.context import billing_scope, current_billing_context
@@ -48,8 +48,6 @@ from server.mcp_security import (
 from server.mcp_trace import capture_write_trace
 from service.evidence_lifecycle import ensure_sources_active
 from service.memory_search import (
-    PublicHitLocation,
-    SelectedPublicHit,
     check_memory_search_quota,
     record_memory_search,
     search_candidate_limit,
@@ -1292,6 +1290,14 @@ def _query_memory_hits(
 
     hits = _select_public_hits(result.hits, requested_types, top_k)
 
+    _record_public_search_metric(service, ctx, result, hits, started=started, include_trace=True)
+    return result, hits
+
+
+def _record_public_search_metric(
+    service: Any, ctx: RequestContext, result: SearchMemoryResult, hits: list[SelectedPublicHit],
+    *, started: float, include_trace: bool = False,
+) -> None:
     recorder = getattr(service, "record_retrieval_metric", None)
     if callable(recorder):
         try:
@@ -1302,11 +1308,11 @@ def _query_memory_hits(
                 scores=[float(item.hit.score or 0) for item in hits],
                 categories=[item.location.memory_type for item in hits],
                 rerank_used=bool(getattr(getattr(service, "_cfg", None), "retrieval_global_result_rerank_enabled", False)),
-                trace=result.trace.to_dict() if hasattr(result.trace, "to_dict") else None,
+                **({"trace": result.trace.to_dict() if hasattr(result.trace, "to_dict") else None}
+                   if include_trace else {}),
             )
         except Exception:
             logger.debug("retrieval monitoring record failed", exc_info=True)
-    return result, hits
 
 
 def _memory_search_filters(service, requested_types, explicit_types):
@@ -1765,6 +1771,17 @@ def _read_memory_node(uri, ctx, context_fs, memory_type, level, unit_key):
                 raise
             last_exc = exc
     return None, last_exc
+
+
+class PublicHitLocation(NamedTuple):
+    uri: str
+    memory_type: str
+    memory_id: str
+
+
+class SelectedPublicHit(NamedTuple):
+    hit: RetrievedBlock
+    location: PublicHitLocation
 
 
 def _public_hit_locator(hit: RetrievedBlock) -> PublicHitLocation:

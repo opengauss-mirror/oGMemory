@@ -64,6 +64,7 @@ from retrieval.result_ranker import ResultRanker, _vec_to_leaf, merge_memory_hit
 from retrieval.scene_stage import SceneRetrievalStage
 from retrieval.seed_retriever import RetrievalConfigError, SeedRetriever
 from retrieval.trace import RetrievalTrace, TraceTimer, search_phase
+from retrieval.visibility import visible_before_deadline
 from scene.retrieval import SceneRanker, SceneSearchSource, select_scene_evidence
 
 logger = logging.getLogger(__name__)
@@ -193,13 +194,8 @@ class RetrievalPipeline:
                 check_deadline()
                 is_visible = getattr(self._context_reader, "is_visible", None)
                 if callable(is_visible):
-                    visible_leaves = []
-                    for hit in leaves:
-                        check_deadline()
-                        if is_visible(hit.uri, ctx):
-                            visible_leaves.append(hit)
+                    leaves = [hit for hit in leaves if visible_before_deadline(is_visible, hit.uri, ctx)]
                     check_deadline()
-                    leaves = visible_leaves
                 candidates = scene_stage.apply(leaves, tq, sr.query_vector, ctx, trace)
                 leaves, reserve = candidates.hits, candidates.direct_evidence_reserve
             seed = sr if self.cfg.expand_hierarchy and not dreaming else None

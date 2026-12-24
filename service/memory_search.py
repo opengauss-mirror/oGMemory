@@ -1,32 +1,16 @@
 """Business operations for searching memory across authorized owners."""
 
-import logging
-from collections.abc import Callable
 from dataclasses import replace
-from time import perf_counter
-from typing import NamedTuple
 
 from billing.context import billing_scope, current_billing_context
 from billing.models import MeterKey
 from core.errors import OperationDeadlineExceededError
-from core.models import RequestContext, RetrievedBlock, Role, SearchMemoryResult
+from core.models import RequestContext, Role, SearchMemoryResult
 from core.operation_deadline import check_deadline, operation_deadline
 from providers.token_tracker import request_usage_scope
 from retrieval.result_ranker import is_temporal_query, merge_memory_hits
 
 ACCOUNT_SEARCH_TIMEOUT_SECONDS = 10.0
-logger = logging.getLogger(__name__)
-
-
-class PublicHitLocation(NamedTuple):
-    uri: str
-    memory_type: str
-    memory_id: str
-
-
-class SelectedPublicHit(NamedTuple):
-    hit: RetrievedBlock
-    location: PublicHitLocation
 
 
 def check_memory_search_quota(service, ctx: RequestContext) -> None:
@@ -58,6 +42,12 @@ def search_candidate_limit(read_api, query: str, top_k: int) -> int:
     return min(max_top_k, 50, max(top_k * 3, 15))
 
 
+def account_search_context(actor: RequestContext, account_id: str, session_id: str | None = None) -> RequestContext:
+    """The actor-scoped account context used for billing and retrieval metrics."""
+    return replace(actor, account_id=account_id, agent_id="", session_id=session_id or actor.session_id,
+                   visible_owner_spaces=())
+
+
 def search_agfs_account(
     service,
     actor: RequestContext,
@@ -66,24 +56,19 @@ def search_agfs_account(
     query: str,
     top_k: int,
     categories: list[str],
-    select_hits: Callable[[list[RetrievedBlock]], list[SelectedPublicHit]],
     memory_directories: list[str] | None = None,
     score_threshold: float | None = None,
     session_id: str | None = None,
-) -> tuple[SearchMemoryResult, list[SelectedPublicHit]]:
+) -> SearchMemoryResult:
     """Search each authorized owner once, returning completed work at expiry."""
     role = Role(actor.role)
     if role != Role.ROOT and (role != Role.ADMIN or account_id != actor.account_id):
         raise PermissionError("account access denied")
 
-    billing_ctx = replace(
-        actor, account_id=account_id, agent_id="", session_id=session_id or actor.session_id,
-        visible_owner_spaces=(),
-    )
+    billing_ctx = account_search_context(actor, account_id, session_id)
     check_memory_search_quota(service, billing_ctx)
     result = SearchMemoryResult(query=query)
     owner_hits = []
-    started = perf_counter()
     active = current_billing_context()
     transport = active.transport if active else "http"
     try:
@@ -118,20 +103,8 @@ def search_agfs_account(
     except OperationDeadlineExceededError:
         result.partial = True
     result.hits = merge_memory_hits(owner_hits, top_k)
-    selected = select_hits(result.hits)
-    recorder = getattr(service, "record_retrieval_metric", None)
-    if callable(recorder):
-        try:
-            recorder(
-                billing_ctx, request_id=result.request_id, duration_ms=(perf_counter() - started) * 1000,
-                scores=[float(item.hit.score or 0) for item in selected],
-                categories=[item.location.memory_type for item in selected],
-                rerank_used=bool(getattr(getattr(service, "_cfg", None), "retrieval_global_result_rerank_enabled", False)),
-            )
-        except Exception:
-            logger.debug("account search metric recording failed", exc_info=True)
     record_memory_search(service, billing_ctx, request_id=result.request_id, top_k=top_k, hit_count=len(result.hits))
-    return result, selected
+    return result
 
 
 def _account_owner_contexts(actor, users, agents):
