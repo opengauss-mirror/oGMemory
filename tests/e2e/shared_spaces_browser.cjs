@@ -466,15 +466,20 @@ test('team text rules, backend privacy preservation, pagination, member drafts, 
     await click(`[data-space-action="edit-rule"][data-value="${ruleId}"]`);
     assert.equal(await page.$eval('[name="description"]', (element) => element.value), rule.spec.description);
     const maintenance = { retention_days: 90, archive_keep_days: 30, half_life_days: 90, min_age_days: 30, archive_threshold: 0.2 };
-    rule.spec = { instructions: '数据库排障经验定义', source_subjects: ['agent:ops-agent'], output_kind: 'experience', memory_types: ['case'],
+    const rawDescription = '  数据库排障经验定义\r\n  SQL  ';
+    rule.spec = { instructions: rawDescription, source_subjects: ['agent:ops-agent'], output_kind: 'experience', memory_types: ['case'],
       output_schema: { fields: [{ name: 'scenario', type: 'string', required: true }, { name: 'steps', type: 'string_array', required: true }] }, maintenance_policy: maintenance, privacy_policy: { redact_terms: ['张三', '客户A'] } };
     await click('[data-space-action="back-list"]');
     await click('[data-space-action="refresh-tab"]');
     await click(`[data-space-action="edit-rule"][data-value="${ruleId}"]`);
-    assert.equal(await page.$eval('[name="description"]', (element) => element.value), '数据库排障经验定义');
+    assert.equal(await page.$eval('[name="description"]', (element) => element.value), rawDescription.replace('\r\n', '\n'));
+    await fill('[data-space-form="rule"] [name="name"]', '数据库排障经验定义');
     await click('[data-space-form="rule"] [type="submit"]');
     await saved('规则已保存');
-    assert.deepEqual(rule.spec, { description: '数据库排障经验定义', source_subjects: ['agent:ops-agent'], output_kind: 'experience', memory_types: ['case'], maintenance_policy: maintenance,
+    const update = writes.findLast((entry) => entry.method === 'PUT' && entry.path.endsWith('/rules/' + ruleId));
+    assert.equal(update.body.name, '数据库排障经验定义');
+    assert.equal(update.body.spec.description, rawDescription);
+    assert.deepEqual(rule.spec, { description: rawDescription, source_subjects: ['agent:ops-agent'], output_kind: 'experience', memory_types: ['case'], maintenance_policy: maintenance,
       privacy_policy: { redact_terms: ['张三', '客户A'] } });
     assert.equal(rule.rule_rev, 2);
     await selectTab('content');
