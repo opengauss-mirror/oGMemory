@@ -8,9 +8,11 @@ import pytest
 from core.errors import OperationDeadlineExceededError
 from core.models import SearchMemoryResult
 from providers.decision import DecisionConfig, DecisionError, JevDecisionClient
+from providers.token_tracker import UsagePersistenceError
 from providers.unified_config import OgMemConfig
 from retrieval.decision_capacity import fits
 from retrieval.decision_reranker import rerank_evidence
+from retrieval.evidence_selector import FATAL_READ_ERRORS
 from server.memory_service import MemoryService
 
 
@@ -506,7 +508,7 @@ def test_prefetched_bodies_survive_vector_and_search_failures(compose_case, mode
     assert "decision_query_vector_available" not in result["stats"]
     expected_top_k = [5] if scenario == "prepare_double_sanitize" else [1, 5, 15]
     assert sorted(c.kwargs["top_k"] for c in api.search_memory.call_args_list) == expected_top_k
-    api.prepare_query_vector.assert_called_once_with(query)
+    api.prepare_query_vector.assert_called_once_with(query, fatal_errors=FATAL_READ_ERRORS)
     if model == "jev-1.14.0" and scenario != "vector_ok_search_fail":
         factory.assert_not_called()
         assert case.requests == [] and "decision_rerank" not in result["stats"]
@@ -976,3 +978,240 @@ def test_compose_graph_baseline_fatal_errors(compose_case, failure):
         assert formatted.call_count == embedder.embed_texts.call_count == 1
     assert [h.uri for h in topic.get_pending_injection()] == [case.blocks[3].uri]
     assert not topic.was_injected(case.blocks[3].uri)
+
+
+@pytest.mark.parametrize("error", [UsagePersistenceError("usage"), OperationDeadlineExceededError("deadline"), ValueError()])
+@pytest.mark.parametrize("enabled", [True, False])
+def test_query_fatal_policy(compose_case, error, enabled, monkeypatch):
+    from concurrent.futures import wait
+
+    from core.models import RetrievalConfig
+    from retrieval.seed_retriever import SeedRetriever
+    from service.api import ReadAPI
+
+    case = compose_case(enabled=enabled)
+    joined = Mock(wraps=wait)
+    monkeypatch.setattr("server.memory_service.wait", joined)
+    seed = SeedRetriever(Mock(), Mock(embed_texts=Mock(side_effect=error)), RetrievalConfig())
+    api = ReadAPI(SimpleNamespace(seed_retriever=seed))
+    case.api.prepare_query_vector.side_effect = api.prepare_query_vector
+    assert api.prepare_query_vector("query") == []
+    if enabled and not isinstance(error, ValueError):
+        with pytest.raises(type(error)) as caught:
+            case.svc.compose(case.params)
+        assert caught.value is error
+        case.api.search_memory.assert_not_called()
+        joined.assert_not_called()
+    else:
+        case.svc.compose(case.params)
+        assert [c.kwargs["query_vector"] for c in case.api.search_memory.call_args_list] == [[], []]
+        joined.assert_called_once()
+
+
+@pytest.mark.parametrize("injected", [False, True])
+def test_summary_fatal_read_preserves_topic_for_next_compose(compose_case, injected):
+    from pyagfs import AGFSClient
+    from requests import ReadTimeout
+
+    from core.models import RetrievalConfig, SeedHit
+    from core.operation_deadline import operation_deadline
+    from fs.agfs_adapter.agfs_context_fs import AGFSContextFS
+    from retrieval.context_reader import ContextReader
+    from retrieval.pipeline import RetrievalPipeline
+    from retrieval.query_planner import QueryPlanner
+    from retrieval.result_ranker import ResultRanker
+    from retrieval.seed_retriever import SeedRetriever
+    from service.api import ReadAPI
+
+    case = compose_case()
+    pending = case.blocks[3]
+    case.prefetch([pending])
+    topic = case.svc.get_session_manager().get_topic_buffer("session")
+    client = AGFSClient(api_base_url="http://example.invalid")
+    client.session = Mock()
+    timeout = ReadTimeout("summary")
+    client.session.get.side_effect = timeout
+    usage = UsagePersistenceError("usage")
+    if injected:
+        client.cat = Mock(side_effect=usage)
+    reader = ContextReader(AGFSContextFS(client, dreaming_enabled=True))
+    read = reader.ranking_projection
+    failures = []
+
+    def observe(*args, **kwargs):
+        try:
+            return read(*args, **kwargs)
+        except (OperationDeadlineExceededError, UsagePersistenceError) as exc:
+            failures.append(exc)
+            raise
+
+    reader.ranking_projection = observe
+    hit = SeedHit(uri="ctx://a/users/u/memories/session_summary/one",
+                  category="session_summary", level=2, score=0.9)
+
+    def search(query_vector, filters, top_k):
+        return [hit] if filters.get("category") == ["session_summary"] else []
+
+    cfg = RetrievalConfig(expand_hierarchy=False)
+    embedder = Mock(embed_texts=Mock(return_value=[[1.0]]))
+    seed = SeedRetriever(SimpleNamespace(search_by_vector=search), embedder, cfg)
+    pipe = RetrievalPipeline(QueryPlanner(cfg), seed, None, ResultRanker(cfg), cfg, context_reader=reader)
+    api = ReadAPI(pipe, reader, cfg)
+    native_search = case.api.search_memory.side_effect
+    case.api.prepare_query_vector.side_effect = api.prepare_query_vector
+    case.api.search_memory.side_effect = api.search_memory
+    expected = UsagePersistenceError if injected else OperationDeadlineExceededError
+    with operation_deadline(60), pytest.raises(expected) as caught:
+        case.svc.compose(case.params)
+    assert len(failures) == 1 and caught.value is failures[0]
+    if injected:
+        assert caught.value is usage
+    else:
+        assert caught.value.__cause__.__context__ is timeout
+        client.session.get.assert_called_once()
+    assert [h.uri for h in topic.get_pending_injection()] == [pending.uri]
+    assert not topic.was_injected(pending.uri)
+    case.api.search_memory.side_effect = native_search
+    case.blocks[3] = replace(pending, content_excerpt="Newly hydrated topic")
+    result = case.svc.compose(case.params)
+    assert "Newly hydrated topic" in result["retrievedEvidence"]
+    assert topic.was_injected(pending.uri)
+    embedder.embed_texts.reset_mock()
+    embedder.embed_texts.side_effect = UsagePersistenceError("usage")
+    assert not api.search_memory("query", case.params["_ctx"]).hits
+    assert embedder.embed_texts.called
+
+
+@pytest.mark.parametrize("main_fatal", [False, True])
+def test_main_failure_joins_running_fatal_summary(compose_case, monkeypatch, main_fatal):
+    from concurrent.futures import wait
+    from threading import Event
+
+    case = compose_case()
+    started, release, finished = Event(), Event(), Event()
+    main = OperationDeadlineExceededError("main") if main_fatal else ValueError("main")
+    summary = UsagePersistenceError("summary")
+
+    def search(**kwargs):
+        if kwargs.get("categories"):
+            started.set()
+            assert release.wait(5)
+            finished.set()
+            raise summary
+        assert started.wait(5)
+        raise main
+
+    def join(futures):
+        assert started.is_set()
+        release.set()
+        return wait(futures)
+
+    joined = Mock(wraps=join)
+    monkeypatch.setattr("server.memory_service.wait", joined)
+    case.api.search_memory.side_effect = search
+    expected = main if main_fatal else summary
+    with pytest.raises(type(expected)) as caught:
+        case.svc.compose(case.params)
+    joined.assert_called_once()
+    assert finished.is_set()
+    assert caught.value is expected
+    assert case.api.search_memory.call_count == 2
+
+
+@pytest.mark.parametrize("mode", ["sql", "vector_free"])
+@pytest.mark.parametrize("failure", ["main", "summary", "ordinary"])
+def test_serial_fatal_search(compose_case, mode, failure):
+    from threading import get_ident
+
+    from fs.sql_adapter.session_mutation import _ACTIVE, SQLSessionGuard
+
+    case = compose_case(model="multilingual", mode=mode)
+    ctx = case.params["_ctx"]
+    calls = []
+    error = UsagePersistenceError("serial")
+
+    def search(**kwargs):
+        calls.append((kwargs["top_k"], get_ident()))
+        if failure == "ordinary":
+            raise ValueError("main")
+        if failure == "main" or kwargs.get("categories"):
+            raise error
+        return SearchMemoryResult(hits=[])
+
+    case.api.search_memory.side_effect = search
+    guard = SQLSessionGuard(SimpleNamespace(closed=False), "dbname=test host=localhost", ctx, 7)
+    token = _ACTIVE.set(guard if mode == "sql" else None)
+    try:
+        if failure == "ordinary":
+            case.svc.compose(case.params)
+        else:
+            with pytest.raises(UsagePersistenceError) as caught:
+                case.svc.compose(case.params)
+            assert caught.value is error
+    finally:
+        _ACTIVE.reset(token)
+    assert calls == [(k, get_ident()) for k in ([15, 1] if failure == "summary" else [15])]
+    assert case.api.prepare_query_vector.call_count == int(mode == "sql")
+
+
+@pytest.mark.parametrize("mode", ["graph", "lexical", "vector_free"])
+@pytest.mark.parametrize("model", ["multilingual", "jev-1.14.0"])
+def test_summary_fatal_model_scope(compose_case, mode, model):
+    case = compose_case(mode=mode, model=model)
+    error = UsagePersistenceError("summary")
+
+    def search(**kwargs):
+        if kwargs.get("categories"):
+            raise error
+        return SearchMemoryResult(hits=[])
+
+    case.api.search_memory.side_effect = search
+    if model == "multilingual":
+        with pytest.raises(UsagePersistenceError) as caught:
+            case.svc.compose(case.params)
+        assert caught.value is error
+    else:
+        case.svc.compose(case.params)
+    assert case.api.search_memory.call_count == 2
+
+
+def test_decision_rerank_ready_requires_vector_availability(compose_case):
+    with pytest.raises(TypeError, match="query_vector_available"):
+        compose_case().svc._decision_rerank_ready()
+
+
+@pytest.mark.parametrize("initial", [True, False])
+def test_compose_keeps_initial_fatal_policy_when_decision_changes(compose_case, initial):
+    case = compose_case()
+    enabled = case.svc._decision_rerank_configured = Mock(side_effect=[initial, not initial])
+    error = UsagePersistenceError("query")
+    case.api.prepare_query_vector.side_effect = error
+
+    if initial:
+        with pytest.raises(UsagePersistenceError) as caught:
+            case.svc.compose(case.params)
+        assert caught.value is error
+        case.api.prepare_query_vector.assert_called_once_with("Find details", fatal_errors=FATAL_READ_ERRORS)
+    else:
+        assert not case.svc.compose(case.params)["retrievedEvidence"]
+        case.api.prepare_query_vector.assert_called_once_with("Find details", fatal_errors=())
+    enabled.assert_called_once_with()
+
+
+def test_summary_interrupt_joins_submitted_future(compose_case, monkeypatch):
+    from concurrent.futures import Future, wait
+
+    case, future, interrupt = compose_case(), Future(), KeyboardInterrupt()
+    future.result = Mock(side_effect=interrupt)
+    monkeypatch.setattr("server.memory_service.submit_joined_read", lambda pool, fs, fn: fs.append(future))
+
+    def join(futures):
+        assert futures == [future] and not future.done()
+        future.set_result(None)
+        return wait(futures)
+
+    monkeypatch.setattr("server.memory_service.wait", join)
+    with pytest.raises(KeyboardInterrupt) as caught:
+        case.svc.compose(case.params)
+    future.result.assert_called_once_with()
+    assert caught.value is interrupt and future.done()

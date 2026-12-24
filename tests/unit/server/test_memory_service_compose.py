@@ -205,7 +205,7 @@ def test_memory_service_adds_code_results_without_changing_compose_schema(monkey
     service = MemoryService(config=OgMemConfig(code_retrieval_enabled=True))
 
     class OrdinaryReadAPI:
-        def prepare_query_vector(self, query):
+        def prepare_query_vector(self, query, *, fatal_errors=()):
             return [1.0]
 
         def search_memory(self, **kwargs):
@@ -250,6 +250,7 @@ def test_memory_service_adds_code_results_without_changing_compose_schema(monkey
     items, summaries, stats = service._search_working_set(
         "Where is parse_config implemented?",
         _retrieval_ctx(),
+        fatal_errors=(),
     )
 
     assert summaries == []
@@ -279,7 +280,7 @@ def test_memory_service_code_failure_preserves_ordinary_working_set(monkeypatch)
     service = MemoryService(config=OgMemConfig(code_retrieval_enabled=True))
 
     class OrdinaryReadAPI:
-        def prepare_query_vector(self, query):
+        def prepare_query_vector(self, query, *, fatal_errors=()):
             return [1.0]
 
         def search_memory(self, **kwargs):
@@ -307,6 +308,7 @@ def test_memory_service_code_failure_preserves_ordinary_working_set(monkeypatch)
     items, _, stats = service._search_working_set(
         "Where is parse_config implemented?",
         _retrieval_ctx(),
+        fatal_errors=(),
     )
 
     assert [item["category"] for item in items] == ["profile"]
@@ -363,7 +365,7 @@ def test_search_working_set_preserves_legacy_skill_behavior_when_feature_disable
     )
     service.get_read_api = Mock(return_value=read_api)
 
-    items, summary_items, stats = service._search_working_set("query", _ctx())
+    items, summary_items, stats = service._search_working_set("query", _ctx(), fatal_errors=())
 
     assert [item["uri"] for item in items] == [
         "ctx://acct-test/agents/agent-test/skills/generated/review-code",
@@ -505,7 +507,7 @@ def test_enabled_sedimentation_defensively_excludes_generated_skills_but_keeps_m
     )
     service.get_read_api = Mock(return_value=read_api)
 
-    items, _, _ = service._search_working_set("query", _ctx())
+    items, _, _ = service._search_working_set("query", _ctx(), fatal_errors=())
 
     assert [item["uri"] for item in items] == [
         "ctx://acct-test/agents/agent-test/skills/generated/manual",
@@ -1205,7 +1207,7 @@ def test_compose_delivers_mixed_memories_and_confirms_each_tool_unit():
 
     service.get_read_api = Mock(return_value=SimpleNamespace(
         read_memory=reader.read, read_memories=reader.read_many, search_memory=search_memory,
-        prepare_query_vector=lambda query: [1.0],
+        prepare_query_vector=lambda query, **_: [1.0],
     ))
     service._read_profile = Mock(return_value="")
     service._collect_archives = Mock(return_value=([], []))
@@ -1795,7 +1797,7 @@ def test_compose_code_memory_only_default_and_false_keep_the_normal_path(code_me
 
     result = service.compose(params)
 
-    service._search_working_set.assert_called_once_with("ordinary memory question", ctx)
+    service._search_working_set.assert_called_once_with("ordinary memory question", ctx, fatal_errors=())
     service._get_code_retrieval_service.assert_not_called()
     assert result["stats"] == {"normal": True}
     assert "code_memory_only" not in result["stats"]
