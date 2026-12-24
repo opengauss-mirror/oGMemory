@@ -126,35 +126,79 @@ def test_trace_events_redelivery_recovers_finalize_under_quota_exhaustion(trace_
     assert recovered.status_code == 200 and recovered.get_json()["turn"]["ok"] is True
 
 
-@pytest.mark.parametrize("raw_id, expected_status", [(0, 400), ("0", 202), (None, 202)])
-def test_client_request_id_rejects_non_string_and_preserves_zero_string(trace_client, raw_id, expected_status):
+@pytest.mark.parametrize("extra, expected_status, write_status", [
+    ({"clientRequestId": 0}, 400, 400),
+    ({"clientRequestId": 0, "client_request_id": "valid-id"}, 400, 400),
+    ({"clientRequestId": "0"}, 202, 200),
+    ({}, 202, 200),
+])
+def test_client_request_id_rejects_non_string_and_preserves_zero_string(trace_client, extra, expected_status, write_status):
     client, _ = trace_client
     app_module._service._cfg.mcp_enable_write_tools = True
-    extra = {} if raw_id is None else {"clientRequestId": raw_id}
-    resp = _post_after_turn(client, f"s-id-{raw_id}", messages=[{"role": "user", "content": "Hello."}], **extra)
+    resp = _post_after_turn(client, "s-id", messages=[{"role": "user", "content": "Hello."}], **extra)
     assert resp.status_code == expected_status
     if expected_status == 400:
-        assert resp.get_json()["error_detail"]["code"] == "WRITE_INVALID_ARGUMENT"
-    w = client.post("/api/v1/memories/write", json={**_AFTER_TURN_BASE, "sessionId": f"w-{raw_id}", "text": "Hello.", **extra}, headers=_HEADERS)
-    assert w.status_code == (400 if raw_id == 0 else 200)
+        detail = resp.get_json()["error_detail"]
+        assert detail["code"] == "WRITE_INVALID_ARGUMENT" and detail["request_id"] == ""
+    w = client.post("/api/v1/memories/write", json={**_AFTER_TURN_BASE, "sessionId": "w-id", "text": "Hello.", **extra}, headers=_HEADERS)
+    assert w.status_code == write_status
 
 
 def test_rest_write_entrypoints_share_trace_retry_alias_validation(trace_client, monkeypatch):
+    from server.mcp_trace import format_trace_retry_id
+
     client, _ = trace_client
     svc = app_module._service
     svc._cfg.mcp_enable_write_tools = True
     msgs = [{"role": "user", "content": "Note."}]
+
     def post_write(sid, text="Note.", **kw):
         return client.post("/api/v1/memories/write", json={**_AFTER_TURN_BASE, "sessionId": sid, "text": text, **kw}, headers=_HEADERS)
-    for extra in ({"traceRequestId": ""}, {"traceRequestId": "tr1:a", "trace_request_id": "tr1:b"}):
-        assert _post_after_turn(client, "s-alias", messages=msgs, traceMessages=msgs, **extra).status_code == 400
-        assert post_write("s-alias", **extra).status_code == 400
+
     _fail_finalize_once(monkeypatch, svc, {"ok": False, "error_code": "trace_finalization_unavailable", "retryable": True})
     retry_id = post_write("s-wretry").get_json()["trace_error"]["trace_request_id"]
-    bad = post_write("s-wretry", "Changed.", traceRequestId=retry_id, trace_request_id=retry_id)
-    assert bad.status_code == 400 and bad.get_json()["trace_error"]["error_code"] == "trace_retry_batch_mismatch"
+    other_valid_id = format_trace_retry_id("b" * 64, "other-req", 1, "gen-1")
+    after_turn_spy = MagicMock(side_effect=AssertionError("after_turn should not run"))
+    capture_spy = MagicMock(side_effect=AssertionError("capture should not run"))
+    with monkeypatch.context() as mp:
+        mp.setattr(svc, "after_turn", after_turn_spy)
+        mp.setattr("server.mcp_trace.capture_write_trace_result", capture_spy)
+        mp.setattr("server.mcp_tools.capture_write_trace_result", capture_spy)
+        for extra, err_sub in (
+            ({"traceRequestId": ""}, "Invalid trace_request_id"),
+            ({"traceRequestId": retry_id, "trace_request_id": other_valid_id}, "Conflicting traceRequestId and trace_request_id"),
+        ):
+            r1 = _post_after_turn(client, "s-wretry", messages=msgs, traceMessages=msgs, **extra)
+            r2 = post_write("s-wretry", **extra)
+            assert r1.status_code == 400 and err_sub in str(r1.get_json())
+            assert r2.status_code == 400 and err_sub in str(r2.get_json())
+        assert after_turn_spy.call_count == 0 and capture_spy.call_count == 0
     ok = post_write("s-wretry", traceRequestId=retry_id, trace_request_id=retry_id)
     assert ok.status_code == 200 and ok.get_json()["trace_captured"] is True
+
+
+@pytest.mark.parametrize("text, finalize_patch, expected_status, expected_retryable, expected_code", [
+    ("Changed.", None, 400, False, "trace_retry_batch_mismatch"),
+    ("Note.", _quota_error(429), 429, True, "quota_exceeded"),
+    ("Note.", _quota_error(402), 402, False, "quota_exceeded"),
+    ("Note.", {"ok": False, "error_code": "trace_unsupported_dialect", "retryable": False}, 500, False, "trace_unsupported_dialect"),
+])
+def test_rest_write_memory_trace_retry_maps_http_statuses(
+    trace_client, monkeypatch, text, finalize_patch, expected_status, expected_retryable, expected_code,
+):
+    client, _ = trace_client
+    svc = app_module._service
+    svc._cfg.mcp_enable_write_tools = True
+    _fail_finalize_once(monkeypatch, svc, {"ok": False, "error_code": "trace_finalization_unavailable", "retryable": True})
+    first = client.post("/api/v1/memories/write", json={**_AFTER_TURN_BASE, "sessionId": "s-wmap", "text": "Note."}, headers=_HEADERS)
+    retry_id = first.get_json()["trace_error"]["trace_request_id"]
+    if isinstance(finalize_patch, Exception):
+        monkeypatch.setattr(svc, "finalize_session_trace", MagicMock(side_effect=finalize_patch))
+    elif finalize_patch is not None:
+        monkeypatch.setattr(svc, "finalize_session_trace", MagicMock(return_value=finalize_patch))
+    resp = client.post("/api/v1/memories/write", json={**_AFTER_TURN_BASE, "sessionId": "s-wmap", "text": text, "traceRequestId": retry_id}, headers=_HEADERS)
+    body = resp.get_json()
+    assert resp.status_code == expected_status and body["retryable"] is expected_retryable and body["trace_error"]["error_code"] == expected_code
 
 
 def test_delete_memory_normalizes_client_request_id_consistently_for_rest_and_mcp(trace_client, monkeypatch):

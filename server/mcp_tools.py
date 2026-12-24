@@ -47,6 +47,7 @@ from server.mcp_security import (
     with_untrusted_data_notice,
 )
 from server.mcp_trace import (
+    TraceCaptureResult,
     capture_write_trace_result,
     max_trace_retry_id,
     parse_trace_retry_request,
@@ -1873,19 +1874,19 @@ def _shrink_search_for_feedback_ids(
     payload: dict[str, Any],
     response: dict[str, Any],
     max_chars: int,
-    overhead_for: Callable[[Mapping[str, Any]], int],
+    total_chars_for: Callable[[Mapping[str, Any]], int],
 ) -> tuple[dict[str, Any] | None, set[int]]:
     kept: list[dict[str, Any]] = []
     candidate = {**response, "hits": kept, "truncated": True}
     clipped: set[int] = set()
     for orig_hit in payload["hits"]:
         kept.append(orig_hit)
-        if (excess := _mcp_response_chars(candidate) + overhead_for(candidate) - max_chars) <= 0:
+        if (excess := total_chars_for(candidate) - max_chars) <= 0:
             continue
         hit_text = _payload_text_chars(orig_hit)
         if hit_text > excess:
             kept[-1] = _truncate_query_payload({"hits": [orig_hit]}, hit_text - excess)["hits"][0]
-            if _mcp_response_chars(candidate) + overhead_for(candidate) <= max_chars:
+            if total_chars_for(candidate) <= max_chars:
                 clipped.add(len(kept) - 1)
                 break
         kept.pop()
@@ -1897,10 +1898,10 @@ def _shrink_read_for_feedback_ids(
     payload: dict[str, Any],
     response: dict[str, Any],
     max_chars: int,
-    overhead_for: Callable[[Mapping[str, Any]], int],
+    total_chars_for: Callable[[Mapping[str, Any]], int],
 ) -> tuple[dict[str, Any] | None, set[int] | None]:
     used = _payload_text_chars(response)
-    overflow = _mcp_response_chars(response) + overhead_for(response) - max_chars
+    overflow = total_chars_for(response) - max_chars
     return (_truncate_payload(payload, max(0, used - overflow)) if used > 0 else response), None
 
 
@@ -1923,18 +1924,17 @@ def _apply_feedback_id_budget(
     def _overhead(resp: Mapping[str, Any]) -> int:
         return observation.feedback_id_overhead(hit_count=hit_count_for(resp) if hit_count_for else 0)
 
-    overhead = _overhead(response)
-    base_len = _mcp_response_chars(response)
-    if base_len > max_chars or base_len + overhead <= max_chars:
-        return response, True, overhead
-    candidate, new_clipped = shrink(payload, response, max_chars, _overhead)
-    if candidate is not None:
-        cand_overhead = _overhead(candidate)
-        if _mcp_response_chars(candidate) + cand_overhead <= max_chars:
-            if new_clipped is not None:
-                observation.clipped_hits.clear()
-                observation.clipped_hits.update(new_clipped)
-            return candidate, True, cand_overhead
+    def _total(resp: Mapping[str, Any]) -> int:
+        return _mcp_response_chars(resp) + _overhead(resp)
+
+    if _mcp_response_chars(response) > max_chars or _total(response) <= max_chars:
+        return response, True, _overhead(response)
+    candidate, new_clipped = shrink(payload, response, max_chars, _total)
+    if candidate is not None and _total(candidate) <= max_chars:
+        if new_clipped is not None:
+            observation.clipped_hits.clear()
+            observation.clipped_hits.update(new_clipped)
+        return candidate, True, _overhead(candidate)
     return response, False, 0
 
 
@@ -2507,6 +2507,65 @@ def _validate_request_size(service: Any, payload: dict[str, Any]) -> None:
         raise ValueError(f"MCP request exceeds mcp_max_request_bytes ({max_bytes})")
 
 
+def _prepare_write_memory(
+    service: Any, *, text: str | None = None, messages: list[dict[str, Any]] | None = None,
+    session_id: str | None = None, agent_id: str | None = None, client_request_id: str | None = None,
+    trace_request_id: Any = None, force_extract: bool = False, wait: bool = False,
+    transport_headers: dict[str, Any] | None = None, allow_stdio_env_auth: bool = True,
+    resolved_identity: Any | None = None, request_context: Any | None = None,
+):
+    if session_id is None or not session_id.strip():
+        raise ValueError("session_id is required for write_memory")
+    client_request_id = normalize_client_request_id(client_request_id, max_length=128) or None
+    retry_target = (
+        parse_trace_retry_request(trace_request_id, client_request_id=client_request_id)
+        if trace_request_id is not None else None
+    )
+    normalized_messages = _normalize_write_messages(text=text, messages=messages)
+    reserved_trace_id = retry_target.token if retry_target is not None else max_trace_retry_id(client_request_id)
+    for candidate_messages in (messages or normalized_messages, normalized_messages):
+        _validate_request_size(service, {
+            "messages": candidate_messages, "session_id": session_id, "agent_id": agent_id,
+            "client_request_id": client_request_id, "trace_request_id": reserved_trace_id,
+            "force_extract": force_extract, "wait": wait,
+        })
+    ctx = request_context or build_mcp_context(
+        service, {"session_id": session_id, "agent_id": agent_id},
+        transport_headers=transport_headers, allow_stdio_env_auth=allow_stdio_env_auth,
+        resolved_identity=resolved_identity,
+    )
+    base_response = {
+        "session_id": session_id, "agent_id": agent_id or ctx.agent_id,
+        "client_request_id": client_request_id, "submitted_messages": len(normalized_messages),
+    }
+    return ctx, client_request_id, retry_target, normalized_messages, base_response
+
+
+def _run_write_trace_retry(
+    service: Any, ctx: Any, trace_messages: list[dict[str, Any]], *,
+    session_id: str, agent_id: str | None, retry_target: Any, base_response: dict[str, Any],
+) -> tuple[dict[str, Any], TraceCaptureResult]:
+    outcome = capture_write_trace_result(service, ctx, trace_messages, session_id=session_id, target=retry_target)
+    _record_mcp_write_audit(
+        service, ctx, session_id=session_id, agent_id=agent_id, client_request_id=retry_target.request_id,
+        result="success" if outcome.captured else "failed",
+        details={"status": "trace_retry", "trace_captured": outcome.captured, "error_code": outcome.error_code},
+    )
+    return {**trace_retry_outcome_fields(outcome), **base_response, "accepted_messages": 0, "stats": {}}, outcome
+
+
+def retry_write_memory_trace(service: Any, *, trace_request_id: Any, **kwargs: Any) -> tuple[dict[str, Any], TraceCaptureResult]:
+    """Execute a trace-only retry for write_memory and return both payload and raw TraceCaptureResult."""
+    ctx, _, retry_target, normalized_messages, base_response = _prepare_write_memory(
+        service, trace_request_id=trace_request_id, **kwargs,
+    )
+    return _run_write_trace_retry(
+        service, ctx, kwargs.get("messages") or normalized_messages,
+        session_id=kwargs["session_id"], agent_id=kwargs.get("agent_id"),
+        retry_target=retry_target, base_response=base_response,
+    )
+
+
 def write_memory(
     service: Any,
     *,
@@ -2523,57 +2582,18 @@ def write_memory(
     resolved_identity: Any | None = None,
     request_context: Any | None = None,
 ) -> dict[str, Any]:
-    if session_id is None or not session_id.strip():
-        raise ValueError("session_id is required for write_memory")
-    client_request_id = normalize_client_request_id(client_request_id, max_length=128) or None
-    retry_target = (
-        parse_trace_retry_request(trace_request_id, client_request_id=client_request_id)
-        if trace_request_id is not None
-        else None
+    ctx, client_request_id, retry_target, normalized_messages, base_response = _prepare_write_memory(
+        service, text=text, messages=messages, session_id=session_id, agent_id=agent_id,
+        client_request_id=client_request_id, trace_request_id=trace_request_id,
+        force_extract=force_extract, wait=wait, transport_headers=transport_headers,
+        allow_stdio_env_auth=allow_stdio_env_auth, resolved_identity=resolved_identity,
+        request_context=request_context,
     )
-    normalized_messages = _normalize_write_messages(text=text, messages=messages)
-    reserved_trace_id = retry_target.token if retry_target is not None else max_trace_retry_id(client_request_id)
-    for candidate_messages in (messages or normalized_messages, normalized_messages):
-        _validate_request_size(
-            service,
-            {
-                "messages": candidate_messages,
-                "session_id": session_id,
-                "agent_id": agent_id,
-                "client_request_id": client_request_id,
-                "trace_request_id": reserved_trace_id,
-                "force_extract": force_extract,
-                "wait": wait,
-            },
-        )
-
-    arguments = {"session_id": session_id, "agent_id": agent_id}
-    ctx = request_context or build_mcp_context(
-        service,
-        arguments,
-        transport_headers=transport_headers,
-        allow_stdio_env_auth=allow_stdio_env_auth,
-        resolved_identity=resolved_identity,
-    )
-    base_response = {
-        "session_id": session_id,
-        "agent_id": agent_id or ctx.agent_id,
-        "client_request_id": client_request_id,
-        "submitted_messages": len(normalized_messages),
-    }
     if retry_target is not None:
-        outcome = capture_write_trace_result(
+        return _run_write_trace_retry(
             service, ctx, messages or normalized_messages,
-            session_id=session_id,
-            target=retry_target,
-        )
-        _record_mcp_write_audit(
-            service, ctx, session_id=session_id, agent_id=agent_id,
-            client_request_id=retry_target.request_id,
-            result="success" if outcome.captured else "failed",
-            details={"status": "trace_retry", "trace_captured": outcome.captured, "error_code": outcome.error_code},
-        )
-        return {**trace_retry_outcome_fields(outcome), **base_response, "accepted_messages": 0, "stats": {}}
+            session_id=session_id, agent_id=agent_id, retry_target=retry_target, base_response=base_response,
+        )[0]
     params: dict[str, Any] = {
         "sessionId": session_id,
         "messages": normalized_messages,

@@ -1523,7 +1523,7 @@ def create_mcp_http_app(mcp: Any, service: MemoryService):
             result = await anyio.to_thread.run_sync(service.dispose, params)
             return JSONResponse(public_write_result(result), status_code=write_http_status(result))
         except Exception as exc:
-            fields = error_fields(exc, extract_client_request_id(params, strict=False))
+            fields = error_fields(exc, extract_client_request_id(params, max_length=128, strict=False))
             if fields["error_detail"]["code"] == "WRITE_INTERNAL_ERROR":
                 return _mcp_http_error_response(exc)
             result = normalize_write_result({"ok": False, "accepted": False, **fields},

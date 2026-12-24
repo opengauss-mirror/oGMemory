@@ -35,6 +35,7 @@ from core.write_contract import (
     extract_client_request_id,
     normalize_write_result,
     public_write_result,
+    select_client_request_id,
     write_http_status,
 )
 from features.tool_result_externalization.store_base import (
@@ -392,19 +393,11 @@ def _extract_trace_retry_id(params: dict):
     return primary if primary is not None else fallback
 
 
-def _raw_client_request_id(params: dict):
-    """Select the raw clientRequestId / client_request_id alias without coercing or trimming."""
-    primary = params.get("clientRequestId")
-    if primary is not None and (not isinstance(primary, str) or primary.strip()):
-        return primary
-    return params.get("client_request_id")
-
-
 def _lifecycle_error_response(exc: Exception, params: dict):
     if isinstance(exc, (QuotaExceededError, RequestEntityTooLarge)):
         return _error_response(exc)
     response, status = _error_response(exc)
-    fields = error_fields(exc, extract_client_request_id(params, strict=False))
+    fields = error_fields(exc, extract_client_request_id(params, max_length=128, strict=False))
     if fields["error_detail"]["code"] != "WRITE_INTERNAL_ERROR":
         status = fields["http_status"]
     result = normalize_write_result({**response.get_json(), **fields, "ok": False,
@@ -862,7 +855,8 @@ def handle_write_memory():
     """Submit user-provided text through the native extraction pipeline."""
 
     from server.mcp_resources import mcp_write_tools_enabled
-    from server.mcp_tools import write_memory
+    from server.mcp_tools import retry_write_memory_trace, write_memory
+    from server.mcp_trace import trace_retry_http_status
 
     try:
         params, ctx = _memory_tool_request()
@@ -870,18 +864,20 @@ def handle_write_memory():
         if not mcp_write_tools_enabled(service._cfg):
             raise PermissionError("memory write tools are disabled")
         raw_trace_retry = _extract_trace_retry_id(params)
-        result = write_memory(
-            service,
+        common = dict(
             text=params.get("text"),
             session_id=params.get("sessionId") or params.get("session_id"),
             agent_id=ctx.agent_id,
-            client_request_id=_raw_client_request_id(params),
-            trace_request_id=raw_trace_retry,
+            client_request_id=select_client_request_id(params),
             force_extract=_parse_boolean(params.get("force_extract"), "force_extract"),
             wait=_parse_boolean(params.get("wait"), "wait"),
             request_context=ctx,
         )
-        if raw_trace_retry is not None or (result.get("error_detail") or {}).get("code") == "MIGRATION_MAINTENANCE":
+        if raw_trace_retry is not None:
+            result, outcome = retry_write_memory_trace(service, trace_request_id=raw_trace_retry, **common)
+            return _lifecycle_result_response({**result, "http_status": trace_retry_http_status(outcome, result)})
+        result = write_memory(service, **common)
+        if (result.get("error_detail") or {}).get("code") == "MIGRATION_MAINTENANCE":
             return _lifecycle_result_response(result)
         return jsonify(result)
     except Exception as exc:
@@ -907,7 +903,7 @@ def handle_delete_memory():
                 reason=params.get("reason"),
                 session_id=params.get("sessionId") or params.get("session_id"),
                 agent_id=ctx.agent_id,
-                client_request_id=_raw_client_request_id(params),
+                client_request_id=select_client_request_id(params),
                 request_context=ctx,
             )
         )

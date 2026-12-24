@@ -197,21 +197,21 @@ def test_mcp_write_exposes_retryable_trace_status_when_feedback_enqueue_fails():
 
     first_res = call_write(text="Remember this.")
     first = first_res.structured_content
-    assert not first_res.is_error and first["ok"] and first["status"] == "accumulating" and not first["retryable"]
-    assert not first["trace_captured"] and first["trace_status"] == "PENDING"
-    assert first["trace_error"]["retry_action"] == "retry_trace" and first["trace_error"]["retryable"]
+    assert first_res.is_error is False and first["ok"] is True and first["status"] == "accumulating" and first["retryable"] is False
+    assert first["trace_captured"] is False and first["trace_status"] == "PENDING"
+    assert first["trace_error"]["retry_action"] == "retry_trace" and first["trace_error"]["retryable"] is True
     retry_id = first["trace_error"]["trace_request_id"]
 
     quota_err = QuotaExceededError("trace quota exhausted", decision=QuotaDecision(action="reject", mode="enforce", http_status=402))
     service.add_session_trace = MagicMock(side_effect=quota_err)
     mismatch = call_write(text="Remember this. ", trace_request_id=retry_id)
-    assert mismatch.is_error and mismatch.structured_content["trace_error"]["error_code"] == "trace_retry_batch_mismatch"
+    assert mismatch.is_error is True and mismatch.structured_content["trace_error"]["error_code"] == "trace_retry_batch_mismatch"
     assert service.add_session_trace.call_count == 0 and service.after_turn.call_count == 1
     still_down = call_write(text="Remember this.", trace_request_id=retry_id)
-    assert still_down.is_error and still_down.structured_content["trace_status"] == "PENDING"
+    assert still_down.is_error is True and still_down.structured_content["trace_status"] == "PENDING"
     retried_res = call_write(text="Remember this.", trace_request_id=retry_id)
     retried = retried_res.structured_content
-    assert not retried_res.is_error and retried["ok"] and retried["trace_captured"] and retried["trace_status"] == "CAPTURED"
+    assert retried_res.is_error is False and retried["ok"] is True and retried["trace_captured"] is True and retried["trace_status"] == "CAPTURED"
     assert "trace_error" not in retried and service.after_turn.call_count == 1 and service.add_session_trace.call_count == 0 and len(stored_ids) == 2
     assert outbox.register_once.call_args.args[0].event_type == "ASSESS_TRACE"
 
@@ -219,10 +219,10 @@ def test_mcp_write_exposes_retryable_trace_status_when_feedback_enqueue_fails():
     assert quota_fail["trace_status"] == "FAILED" and quota_fail["trace_error"]["error_code"] == "quota_exceeded"
     service.add_session_trace = MagicMock(return_value={"ok": False, "error_code": "trace_unsupported_dialect", "retryable": False})
     perm = write(text="Remember this.", client_request_id="req-2")
-    assert not perm["trace_captured"] and perm["trace_status"] == "FAILED" and not perm["trace_error"]["retryable"]
+    assert perm["trace_captured"] is False and perm["trace_status"] == "FAILED" and perm["trace_error"]["retryable"] is False
     assert "retry_action" not in perm["trace_error"] and perm["trace_error"]["error_code"] == "trace_unsupported_dialect"
     no_id = trace_capture_fields(TraceCaptureResult(False, batch_id="b", request_id="", error_code="trace_finalization_unavailable", retryable=True))
-    assert no_id["trace_status"] == "FAILED" and not no_id["trace_error"]["retryable"] and "retry_action" not in no_id["trace_error"]
+    assert no_id["trace_status"] == "FAILED" and no_id["trace_error"]["retryable"] is False and "retry_action" not in no_id["trace_error"]
 
     assert len(format_trace_retry_id("a" * 64, "c", 9_223_372_036_854_775_807, "b" * 32)) <= len(max_trace_retry_id("c"))
     near_text = "k" * 200
@@ -235,14 +235,14 @@ def test_mcp_write_exposes_retryable_trace_status_when_feedback_enqueue_fails():
     outbox.register_once.side_effect = [OSError("queue down"), None]
     service.add_session_trace = MagicMock(side_effect=add_trace)
     near_first = write(text=near_text)
-    assert near_first["trace_status"] == "PENDING" and write(text=near_text, trace_request_id=near_first["trace_error"]["trace_request_id"])["trace_captured"]
+    assert near_first["trace_status"] == "PENDING" and write(text=near_text, trace_request_id=near_first["trace_error"]["trace_request_id"])["trace_captured"] is True
 
     store.begin_observation.reset_mock()
     service._get_trace_event_store().finalize_session.side_effect = [RuntimeError("db down"), {"ok": True, "uri": TRACE, "feedback_session_generation": "gen-1"}]
     first_fin_fail = write(text="Before erase.")
     assert first_fin_fail["trace_status"] == "PENDING" and store.begin_observation.call_count == 1
     store.enqueue_trace_assessment.side_effect = lambda ctx, uri, *, generation, outbox: False
-    assert write(text="Before erase.", trace_request_id=first_fin_fail["trace_error"]["trace_request_id"])["trace_captured"] and store.begin_observation.call_count == 1
+    assert write(text="Before erase.", trace_request_id=first_fin_fail["trace_error"]["trace_request_id"])["trace_captured"] is True and store.begin_observation.call_count == 1
 
 
 def test_mcp_write_keeps_trace_retryable_when_initial_generation_lookup_fails():

@@ -264,7 +264,7 @@ def _guard_session_mutation(function):
             return {"ok": False, "status": "processing", "retryable": True,
                     "accepted": False, **error_fields(exc)}
         except WriteCompletionUnconfirmedError as exc:
-            proof = normalize_write_result(acknowledged or {}, extract_client_request_id(params, strict=False))
+            proof = normalize_write_result(acknowledged or {}, extract_client_request_id(params, max_length=128, strict=False))
             return {
                 "ok": False, "status": "needs_confirmation", "request_status": "NEEDS_CONFIRMATION",
                 "retryable": False, "error": str(exc), "accepted": proof["accepted"],
@@ -7510,7 +7510,7 @@ class MemoryService:
                 return {"ok": False, "status": "processing", "retryable": True,
                         "reason": "lifecycle_preparing",
                         **error_fields(SessionOperationInProgress(conflict_type="lifecycle_preparing", retryable=True),
-                                       extract_client_request_id(params, strict=False))}
+                                       extract_client_request_id(params, max_length=128, strict=False))}
             if lifecycle_kind(buf) is not None:
                 return {"ok": False, "status": "needs_confirmation", "retryable": False,
                         "error": "resume the pending lifecycle batch before after_turn"}
@@ -8472,7 +8472,7 @@ class MemoryService:
             buf.end_operation()
 
     def _lifecycle_usage_failure(self, exc, params, buf, ctx):
-        request_id = extract_client_request_id(params, strict=False)
+        request_id = extract_client_request_id(params, max_length=128, strict=False)
         batch = buf.runtime_extensions.get(EXTENSION_KEY, {}).get("batch", {})
         checkpointed = isinstance(batch, dict) and batch.get("owner") == recovery_owner(ctx)
         lifecycle = batch.get("lifecycle", {}) if checkpointed else {}

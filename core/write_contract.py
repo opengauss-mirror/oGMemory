@@ -178,6 +178,14 @@ def write_http_status(result):
     return 400 if result.get("ok") is False else 200
 
 
+def select_client_request_id(params):
+    """Select the effective raw clientRequestId / client_request_id alias without coercing or validating."""
+    primary = params.get("clientRequestId")
+    if primary is not None and (not isinstance(primary, str) or primary.strip()):
+        return primary
+    return params.get("client_request_id")
+
+
 def normalize_client_request_id(value, *, max_length: int | None = None) -> str:
     """Validate and trim a client_request_id string without coercing non-string inputs."""
     if value is None:
@@ -191,15 +199,14 @@ def normalize_client_request_id(value, *, max_length: int | None = None) -> str:
 
 
 def extract_client_request_id(params, *, max_length: int | None = None, strict: bool = True) -> str:
-    """Resolve clientRequestId / client_request_id consistently across HTTP, MCP, and service entrypoints."""
-    for key in ("clientRequestId", "client_request_id"):
-        raw = params.get(key)
-        if raw is None or (not strict and not isinstance(raw, str)):
-            continue
-        value = normalize_client_request_id(raw, max_length=max_length if strict else None)
-        if value:
-            return value
-    return ""
+    """Resolve the selected clientRequestId / client_request_id alias without falling back past an invalid value."""
+    raw = select_client_request_id(params)
+    if not strict:
+        try:
+            return normalize_client_request_id(raw, max_length=max_length)
+        except ValueError:
+            return ""
+    return normalize_client_request_id(raw, max_length=max_length)
 
 
 def write_request_contract(function):
