@@ -30,10 +30,10 @@ import httpx
 
 from core.errors import EmbeddingError
 from core.interfaces import Embedder
+from providers.embedding_send_guard import check_embedding_send, remap_embedding_send_indices
 from providers.token_tracker import (
     TokenTracker,
-    current_usage_account,
-    embedding_input_accounts,
+    current_usage_account, embedding_input_accounts,
     UsagePersistenceError,
     embedding_input_scope,
     embedding_usage_tokens,
@@ -151,6 +151,30 @@ def _embed_slot(deadline: float | None):
         yield
     finally:
         _EMBED_SEMAPHORE.release()
+
+
+class _PreflightError(Exception):
+    """Keep validator errors out of transport retries and failure accounting."""
+
+
+def _guarded_send(indices, prepare_send, what, deadline, on_failure):
+    try:
+        with _embed_slot(deadline):
+            send = prepare_send()
+
+            def attempt(remaining):
+                try:
+                    if check_embedding_send(indices):
+                        remaining = _remaining_seconds(deadline)
+                except Exception as exc:
+                    raise _PreflightError from exc
+                return send(remaining)
+
+            return _run_with_retry(attempt, what, deadline)
+    except Exception as exc:
+        if not isinstance(exc, _PreflightError):
+            on_failure()
+        raise
 
 
 def _run_with_retry(fn, what: str, deadline: float | None = None):
@@ -385,25 +409,22 @@ class OpenAIEmbedder(Embedder):
                         for orig in texts[start:start + len(batch)]
                     )
                     batch_weights = [max(1, len(t)) for t in batch] if batch_truncated else None
-                    with embedding_input_scope(range(start, start + len(batch)), weights=batch_weights):
-                        try:
+                    indices = range(start, start + len(batch))
+                    with embedding_input_scope(indices, weights=batch_weights):
+                        def prepare_send():
                             # Slot acquisition and every attempt are bounded
                             # by the caller's absolute deadline; the request
                             # timeout is recomputed per attempt (review item 6).
-                            with _embed_slot(deadline):
-                                client = self._embedding_client(
-                                    timeout_seconds=_remaining_seconds(deadline))
-                                response = _run_with_retry(
-                                    lambda remaining: client.embeddings.create(
-                                        input=batch, model=self._model,
-                                        **({} if remaining is None
-                                            else {"timeout": remaining}),
-                                    ),
-                                    "embeddings.create", deadline=deadline,
-                                )
-                        except Exception:
-                            self.token_tracker.record_failure('embedding', deadline=deadline)
-                            raise
+                            client = self._embedding_client(timeout_seconds=_remaining_seconds(deadline))
+                            return lambda remaining: client.embeddings.create(
+                                input=batch, model=self._model,
+                                **({} if remaining is None else {"timeout": remaining}),
+                            )
+
+                        response = _guarded_send(
+                            indices, prepare_send, "embeddings.create", deadline,
+                            lambda: self.token_tracker.record_failure('embedding', deadline=deadline),
+                        )
                         usage = getattr(response, "usage", None)
                         total_tokens = embedding_usage_tokens(usage)
                         estimated_tokens = (
@@ -423,6 +444,8 @@ class OpenAIEmbedder(Embedder):
                                 f"Embedding count mismatch: expected {len(batch)}, got {len(vectors)}"
                             )
                         embeddings.extend(vectors)
+        except _PreflightError as failure:
+            raise failure.__cause__
         except UsagePersistenceError:
             raise
         except Exception as e:
@@ -482,7 +505,11 @@ class OpenAIEmbedder(Embedder):
                     "input": [{"type": "text", "text": text}],
                     "dimensions": self._dimension,
                 }
-                try:
+                def on_failure():
+                    with embedding_input_scope([index]):
+                        self.token_tracker.record_failure('embedding', deadline=call_deadline)
+
+                def prepare_post():
                     def _do_post(remaining):
                         resp = client.post(
                             url, json=payload, headers=headers,
@@ -496,15 +523,11 @@ class OpenAIEmbedder(Embedder):
                         resp.raise_for_status()
                         return resp
 
-                    with _embed_slot(call_deadline):
-                        resp = _run_with_retry(
-                            _do_post, "embeddings.multimodal",
-                            deadline=call_deadline,
-                        )
-                except Exception:
-                    with embedding_input_scope([index]):
-                        self.token_tracker.record_failure('embedding', deadline=call_deadline)
-                    raise
+                    return _do_post
+
+                resp = _guarded_send(
+                    [index], prepare_post, "embeddings.multimodal", call_deadline, on_failure,
+                )
                 data = resp.json()
                 total_tokens = embedding_usage_tokens(data.get('usage'))
                 estimated_tokens = max(1, len(text) // 4) if total_tokens is None else None
@@ -606,7 +629,7 @@ class CachedOpenAIEmbedder(OpenAIEmbedder):
 
         # Fetch uncached texts from API
         if uncached_texts:
-            with embedding_input_scope(uncached_indices):
+            with embedding_input_scope(uncached_indices), remap_embedding_send_indices(uncached_indices):
                 new_embeddings = super().embed_texts(
                     uncached_texts,
                     timeout_seconds=None if deadline is None else deadline - time.monotonic(),
