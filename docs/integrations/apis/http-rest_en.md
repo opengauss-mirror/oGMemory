@@ -186,7 +186,7 @@ Accepts identity fields, `prompt`/`query`/`messages`, and optional `prefetchTopK
 | `traceMessages` | array | Normal write: No; Trace-only retry: Yes (non-empty) | — | Structured tool-call / execution trace messages (e.g., from Deep Agents middleware); must match the original batch verbatim in trace-only retry mode |
 | `prePromptMessageCount` | integer | No | `0` | Leading system/memory messages to skip |
 | `forceExtract` | boolean | No | `false` | Bypass `after_turn_threshold` and trigger immediate extraction |
-| `client_request_id` | string | No | Auto-generated | Idempotency and write-receipt tracking ID |
+| `client_request_id` / `clientRequestId` | string | No | — | Idempotency and write-receipt tracking ID |
 | `trace_request_id` / `traceRequestId` | string | No | — | Enable trace-only retry mode using `trace_error.trace_request_id` with matching identity fields and `traceMessages`, without repeating the memory write |
 
 Typical normal-write statuses: `accumulating` (buffered below threshold; not yet guaranteed searchable), `processing` (background extraction running; returns `extraction_run_id`), `completed` (includes `candidates_extracted`, `candidates_filtered`, `writes_completed`, `writes_skipped`, `writes_failed`). When `traceMessages` is supplied on an accepted write, the original write receipt and HTTP status are preserved alongside `trace_captured`/`trace_status`: `CAPTURED` on success, `PENDING` with `trace_error` (`retryable: true`, `retry_action: "retry_trace"`, `trace_batch_id`, `trace_request_id`, optional `stop_event_index`) on retryable failure, or `FAILED` (`trace_error.retryable: false`) on permanent failure.

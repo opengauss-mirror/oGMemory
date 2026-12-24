@@ -110,14 +110,19 @@ def submit(service, ctx, data, receipt=None, body=None):
     elif row["item_id"]:
         raise ValueError("Missing retrieval_id")
     if row["source_ref"]:
-        uri = row["source_ref"]
-        traces = service._get_trace_event_store()
-        if not (uri.startswith(f"ctx://{ctx.account_id}/traces/{ctx.session_id}/turns/")
-                and traces is not None and traces.dreaming_trace_is_visible(uri, ctx)):
+        if _resolve_trace_source(service, ctx, row["source_ref"], "inaccessible trace") is None:
             raise AccessDeniedError("feedback", ctx.account_id, "inaccessible trace")
     result = _save(store, ctx, row, "user")
     service._start_outbox_worker()
     return {"ok": True, "assessment_id": result["assessment_id"]}
+
+
+def _resolve_trace_source(service, ctx, uri, binding_error):
+    """Validate account/session trace URI binding before lazily loading the trace store."""
+    if not uri.startswith(f"ctx://{ctx.account_id}/traces/{ctx.session_id}/turns/"):
+        raise AccessDeniedError("feedback", ctx.account_id, binding_error)
+    traces = service._get_trace_event_store()
+    return traces if traces is not None and traces.dreaming_trace_is_visible(uri, ctx) else None
 
 
 def _save(store, ctx, row, tier, *, origin_event_id=""):
@@ -134,12 +139,10 @@ def process(service, event):
     expected = feedback_event(ctx, event.event_type, key)
     if event.event_type != "ASSESS_TRACE" or (event.uri, event.event_id) != (expected.uri, expected.event_id):
         raise AccessDeniedError("feedback", ctx.account_id, "invalid outbox binding")
-    store = service._get_feedback_store()
-    traces = service._get_trace_event_store()
-    if not key.startswith(f"ctx://{ctx.account_id}/traces/{ctx.session_id}/turns/"):
-        raise AccessDeniedError("feedback", ctx.account_id, "invalid trace binding")
-    if traces is None or not traces.dreaming_trace_is_visible(key, ctx):
+    traces = _resolve_trace_source(service, ctx, key, "invalid trace binding")
+    if traces is None:
         return
+    store = service._get_feedback_store()
     for page in iter_skill_trace_pages(traces, account_id=ctx.account_id, evidence_uri=key):
         for item in page["events"]:
             tool = item["event"]

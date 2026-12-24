@@ -1,5 +1,6 @@
 """Recall manifests reflect only the evidence the caller actually received."""
 
+from dataclasses import replace
 import json
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -9,7 +10,10 @@ import pytest
 from benchmarks.trace_feedback.scenario import recall_scenario
 from core.errors import AccessDeniedError, NodeBrokenError, NodeNotFoundError
 from core.models import RetrievedBlock
+from server.mcp_security import MCPVisibilityError
 from server.mcp_tools import query_memory, read_memory
+from service.api import ReadAPI
+from tests.unit.retrieval.graph_scenario import CTX as GRAPH_CTX, ROOT as GRAPH_ROOT, components, pipeline
 
 
 class Manifests:
@@ -66,10 +70,7 @@ def test_old_compose_and_storage_failure_never_issue_ids(recall, caplog):
     assert service.compose({**params, "include_feedback_ids": False}) == baseline
     assert len(store.records) == 1 and not next(iter(store.records.values()))["items"]
 
-    def broken(*args, **kwargs):
-        raise RuntimeError("do not log secrets")
-
-    store.save_manifest = broken
+    store.save_manifest = Mock(side_effect=RuntimeError("do not log secrets"))
     assert service.compose(params) == baseline
     assert "feedback_manifest_missing" in caplog.text and "do not log secrets" not in caplog.text
 
@@ -122,11 +123,8 @@ def test_compose_rechecks_returned_text_and_hides_denied_candidates(recall):
     (PermissionError, False), (PermissionError, True),
 ])
 def test_graph_supplement_has_returned_feedback_item(recall, error, fallback):
-    from service.api import ReadAPI
-    from tests.unit.retrieval.graph_scenario import CTX, ROOT, components, pipeline
-
     service, params, store, _, _ = recall
-    path = (ROOT + "seed", ROOT + "bridge", ROOT + "supplement")
+    path = (GRAPH_ROOT + "seed", GRAPH_ROOT + "bridge", GRAPH_ROOT + "supplement")
     fs, reader, graph, lane, embedder, (a, b, c) = components(uris=path)
     fs.nodes[c].content = "Supplemental fact"
 
@@ -146,7 +144,7 @@ def test_graph_supplement_has_returned_feedback_item(recall, error, fallback):
         lane.deliver = fail_after_denial
     service._cfg.graph_backend = "sql"
     service.get_read_api = lambda: ReadAPI(pipe, read_service=reader, config=pipe.cfg)
-    result = service.compose(dict(params, _ctx=CTX, query="fact"))
+    result = service.compose(dict(params, _ctx=GRAPH_CTX, query="fact"))
     manifest = store.records[result["retrieval_id"]]
     if error:
         assert manifest["denied_count"] == int(error is PermissionError)
@@ -159,7 +157,7 @@ def test_graph_supplement_has_returned_feedback_item(recall, error, fallback):
     assert [i["uri"] for i in items] == [a, b, c] and not manifest["truncated"]
     assert items[-1]["returned"] and items[-1]["item_id"] == result["items"][-1]["item_id"]
     fs.nodes[c].content = "Supplemental fact " * 5000
-    tight = store.records[service.compose(dict(params, _ctx=CTX, query="fact", tokenBudget=56000))["retrieval_id"]]
+    tight = store.records[service.compose(dict(params, _ctx=GRAPH_CTX, query="fact", tokenBudget=56000))["retrieval_id"]]
     assert tight["truncated"] and [i["uri"] for i in tight["items"]] == [a, b]
 
 
@@ -392,12 +390,8 @@ def test_mcp_candidate_filters_and_truncation_are_explained(recall):
     result = query_memory(service, **options)
     assert result["hits"][0]["abstract"] == hits[0].abstract and not result["hits"][0]["grounding"]
     assert [c["reason"] for c in store.records[result["retrieval_id"]]["candidates"]] == ["truncated", "type_filter"]
-    # Optional feedback IDs keep top-ranked short hits incrementally and omit IDs if even a zero-text read cannot fit.
-    from dataclasses import replace as _replace
-
     short_meta = {k: v for k, v in hits[0].metadata.items() if k != "grounding"}
-    short_hits = [_replace(hits[0], uri=f"{hits[0].uri}-{i}", abstract=f"Short {i}", metadata=dict(short_meta)) for i in range(4)]
-    hits[:] = short_hits
+    hits[:] = [replace(hits[0], uri=f"{hits[0].uri}-{i}", abstract=f"Short {i}", metadata=dict(short_meta)) for i in range(4)]
     service._cfg.mcp_max_response_chars = 10_000
     base_search = query_memory(service, query=params["query"], types=["tool_evidence"], top_k=4, request_context=params["_ctx"])
     assert len(base_search["hits"]) == 4
@@ -406,32 +400,28 @@ def test_mcp_candidate_filters_and_truncation_are_explained(recall):
                                   request_context=params["_ctx"], include_feedback_ids=True)
     assert len(bounded_search["hits"]) >= 1 and len(json.dumps(bounded_search, ensure_ascii=False)) <= service._cfg.mcp_max_response_chars
     assert store.records[bounded_search["retrieval_id"]]["truncated"] is True
-    node.metadata["structured_fields"]["units"][0]["content"] = "Export instructions " * 20
+
+
+@pytest.mark.parametrize("content, expect_ids", [("Export instructions " * 20, True), ("tiny", False)])
+def test_mcp_read_feedback_id_budget(recall, content, expect_ids):
+    service, params, store, node, _ = recall
+    node.metadata["structured_fields"]["units"][0]["content"] = content
+    read_args = dict(uri="ogmemory://memories/tool_evidence/export", unit_key="first", request_context=params["_ctx"])
     service._cfg.mcp_max_response_chars = 10_000
-    read_uri = "ogmemory://memories/tool_evidence/export"
-    base_read = read_memory(service, uri=read_uri, unit_key="first", request_context=params["_ctx"])
-    service._cfg.mcp_max_response_chars = len(json.dumps(base_read, ensure_ascii=False))
-    bounded_read = read_memory(service, uri=read_uri, unit_key="first", request_context=params["_ctx"], include_feedback_ids=True)
-    assert len(json.dumps(bounded_read, ensure_ascii=False)) <= service._cfg.mcp_max_response_chars
-    read_item, = store.records[bounded_read["retrieval_id"]]["items"]
-    assert store.records[bounded_read["retrieval_id"]]["truncated"] is True and read_item["body_chars"] == len(bounded_read["content"])
-    node.metadata["structured_fields"]["units"][0]["content"] = "tiny"
-    service._cfg.mcp_max_response_chars = 10_000
-    tiny_base = read_memory(service, uri=read_uri, unit_key="first", request_context=params["_ctx"])
-    before_manifests = len(store.records)
-    service._cfg.mcp_max_response_chars = len(json.dumps(tiny_base, ensure_ascii=False))
-    tiny_read = read_memory(service, uri=read_uri, unit_key="first", request_context=params["_ctx"], include_feedback_ids=True)
-    assert "retrieval_id" not in tiny_read and len(store.records) == before_manifests + 1
-    assert len(json.dumps(tiny_read, ensure_ascii=False)) <= service._cfg.mcp_max_response_chars
+    base = read_memory(service, **read_args)
+    before = len(store.records)
+    service._cfg.mcp_max_response_chars = len(json.dumps(base, ensure_ascii=False))
+    bounded = read_memory(service, **read_args, include_feedback_ids=True)
+    assert len(json.dumps(bounded, ensure_ascii=False)) <= service._cfg.mcp_max_response_chars
+    assert len(store.records) == before + 1 and ("retrieval_id" in bounded) is expect_ids
+    if expect_ids:
+        item, = store.records[bounded["retrieval_id"]]["items"]
+        assert store.records[bounded["retrieval_id"]]["truncated"] is True and item["body_chars"] == len(bounded["content"])
 
 
 def test_failed_search_preserves_error_and_records_no_query_or_body(recall):
     service, params, store, node, hits = recall
-
-    def timeout(*a, **kw):
-        raise TimeoutError("private exception")
-
-    service.get_read_api = lambda: SimpleNamespace(search_memory=timeout)
+    service.get_read_api = lambda: SimpleNamespace(search_memory=Mock(side_effect=TimeoutError("private exception")))
     with pytest.raises(TimeoutError):
         query_memory(service, query=params["query"], request_context=params["_ctx"])
     manifest, = store.records.values()
@@ -440,9 +430,6 @@ def test_failed_search_preserves_error_and_records_no_query_or_body(recall):
 
 
 def test_mcp_graph_denial_without_debug(recall):
-    from service.api import ReadAPI
-    from tests.unit.retrieval.graph_scenario import CTX, components, pipeline
-
     service, _, store, *_ = recall
     fs, reader, graph, lane, embedder, (a, b, _) = components()
     pipe = pipeline(reader, graph, lane, embedder, a)
@@ -454,21 +441,15 @@ def test_mcp_graph_denial_without_debug(recall):
             raise PermissionError
 
     fs.before_read = deny
-    result = query_memory(service, query="fact", request_context=CTX, include_feedback_ids=True)
+    result = query_memory(service, query="fact", request_context=GRAPH_CTX, include_feedback_ids=True)
     manifest = store.records[result["retrieval_id"]]
     assert manifest["denied_count"] and not any(manifest[k] for k in ("replay", "candidates", "query_hash"))
     assert manifest["items"][0]["item_id"] == result["hits"][0]["item_id"]
 
 
 def test_mcp_denial_retains_only_anonymous_count(recall):
-    from server.mcp_security import MCPVisibilityError
-
     service, params, store, node, hits = recall
-
-    def denied(*args):
-        raise PermissionError("private exception")
-
-    service._get_context_fs = lambda: SimpleNamespace(read_node=denied)
+    service._get_context_fs = lambda: SimpleNamespace(read_node=Mock(side_effect=PermissionError("private exception")))
     with pytest.raises(MCPVisibilityError):
         read_memory(service, uri="ogmemory://memories/tool_evidence/unavailable", unit_key="secret",
                     request_context=params["_ctx"])
@@ -478,8 +459,6 @@ def test_mcp_denial_retains_only_anonymous_count(recall):
 
 
 def test_prefetch_reference_does_not_cross_users_with_identical_session_ids(recall):
-    from dataclasses import replace
-
     service, params, store, _, hits = recall
     del hits[1:]
     assert service.prefetch(params)["prefetched"] == 1

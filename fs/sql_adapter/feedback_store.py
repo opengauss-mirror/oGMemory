@@ -596,17 +596,16 @@ class SQLFeedbackStore(PoolAdapterMixin):
         if not generation:
             return False
         _check_source_account(ctx, trace_uri)
+        is_sql_outbox = isinstance(outbox, SQLOutboxStore)
         with self._cursor(ctx) as cur:
-            if _has_revoked_source(cur, ctx, {digest(canonical_uri(trace_uri))}):
-                return False
-            if self._session_generation(cur, ctx) != generation:
+            if (
+                _has_revoked_source(cur, ctx, {digest(canonical_uri(trace_uri))})
+                or self._session_generation(cur, ctx) != generation
+            ):
                 return False
             event = feedback_event(ctx, "ASSESS_TRACE", trace_uri, generation=generation)
-            if isinstance(outbox, SQLOutboxStore):
-                outbox.register_once(event, ctx, cur=cur)
-            else:
-                outbox.register_once(event, ctx)
-        if isinstance(outbox, SQLOutboxStore):
+            outbox.register_once(event, ctx, cur=cur) if is_sql_outbox else outbox.register_once(event, ctx)
+        if is_sql_outbox:
             from commit.outbox_scope import record_persisted_event
 
             record_persisted_event(event.uri, event.event_id)
@@ -1206,18 +1205,8 @@ class SQLFeedbackStore(PoolAdapterMixin):
 
     @staticmethod
     def _erase_entry(cur, account, scope, seq):
-        cur.execute(
-            "DELETE FROM feedback_utility_history WHERE account_id=%s AND scope_id=%s AND seq=%s",
-            (account, scope, seq),
-        )
-        cur.execute(
-            "DELETE FROM feedback_dependencies WHERE account_id=%s AND scope_id=%s AND seq=%s",
-            (account, scope, seq),
-        )
-        cur.execute(
-            "DELETE FROM feedback_log WHERE account_id=%s AND scope_id=%s AND seq=%s",
-            (account, scope, seq),
-        )
+        for table in ("feedback_utility_history", "feedback_dependencies", "feedback_log"):
+            cur.execute(f"DELETE FROM {table} WHERE account_id=%s AND scope_id=%s AND seq=%s", (account, scope, seq))
 
     def _unbound_records(self, cur, ctx, scope, session, source_hash):
         # Empty run IDs do not form a task. Follow only delivery and revision edges.

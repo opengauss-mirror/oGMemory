@@ -299,14 +299,12 @@ class RecallObservation:
         message = self.replay.get("message", {})
         delivered = bool(message.get("joined") and self.message_text and evidence == working_text)
         if delivered:
-            if message["shortened_count"] or message["budget_skipped_count"]:
-                manifest["truncated"] = True
             message.update(returned=True, delivered_count=message["rendered_count"],
                            delivery_hash=_hash(self.message_text))
         if evidence == working_text and (
-            message.get("budget_skipped_count")
-            or message.get("render_skip_reason") == "character_budget"
-            or message.get("join_skip_reason") == "character_budget"
+            (delivered and message["shortened_count"])
+            or message.get("budget_skipped_count")
+            or "character_budget" in (message.get("render_skip_reason"), message.get("join_skip_reason"))
         ):
             manifest["truncated"] = True
         return delivered or (bool(transient) and returned)

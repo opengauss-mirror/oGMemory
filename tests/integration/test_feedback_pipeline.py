@@ -12,6 +12,7 @@ from core.models import RequestContext
 from index.outbox_worker import OutboxWorker
 from providers.unified_config import OgMemConfig
 from server.memory_service import MemoryService
+from server.recall_observation import RecallObservation
 from tests.feedback_samples import AT, CALL, CHAIN, RECEIPT, RESULT, RUN, prepare
 
 
@@ -80,15 +81,19 @@ def test_http_receipt_rating_replay_and_admin_erasure(runtime, monkeypatch):
         store.get_manifest(ctx, rid)
 
 
-def test_sealed_tool_failure_replay_is_idempotent(runtime):
-    service, ctx = runtime
-    for index, event in enumerate([{"event_type": "tool_failure", "error": {"code": "INVALID_ARGUMENT"}},
+def append_failed_turn(service, ctx, *, code="E_FAIL", prefix=""):
+    for index, event in enumerate([{"event_type": "tool_failure", "error": {"code": code}},
                                    {"event_type": "turn_end", "status": "ok"}]):
         saved = service.add_session_trace({"_ctx": ctx, "sessionId": ctx.session_id, "event": event,
-                                          "hookType": event["event_type"], "eventId": str(index)})
+                                          "hookType": event["event_type"], "eventId": f"{prefix}{index}"})
         assert saved["ok"], saved
+    return {"_ctx": ctx, "sessionId": ctx.session_id, "stopEventIndex": saved["event_index"]}
+
+
+def test_sealed_tool_failure_replay_is_idempotent(runtime):
+    service, ctx = runtime
+    params = append_failed_turn(service, ctx, code="INVALID_ARGUMENT")
     store = service._get_feedback_store()
-    params = {"_ctx": ctx, "sessionId": ctx.session_id, "stopEventIndex": saved["event_index"]}
     with patch("commit.sql_outbox_store.SQLOutboxStore.register_once", side_effect=OSError):
         failed = service.finalize_session_trace(params)
         assert not failed["ok"] and failed["retryable"]
@@ -125,7 +130,6 @@ def test_compose_checkpoint_and_feedback_connection_fail_independently(runtime, 
 
 def test_feedback_contention_skips_registration_and_save(runtime):
     from concurrent.futures import ThreadPoolExecutor
-    from server.recall_observation import RecallObservation
 
     service, ctx = runtime
     store = service._get_feedback_store()
@@ -137,8 +141,6 @@ def test_feedback_contention_skips_registration_and_save(runtime):
 
 
 def test_deleted_session_rejects_inflight_observation_even_after_reuse(runtime):
-    from server.recall_observation import RecallObservation
-
     service, ctx = runtime
     store = service._get_feedback_store()
     old = RecallObservation.start(service, ctx, "prefetch", "old", {})
@@ -146,10 +148,7 @@ def test_deleted_session_rejects_inflight_observation_even_after_reuse(runtime):
     with patch.object(store, "_records", side_effect=AssertionError("unbound recall read history")):
         assert RecallObservation.start(service, ctx, "prefetch", "new", {}).save({})
     assert old.save({}) is None and store.watermark(ctx) == 1
-    for index, event in enumerate([{"event_type": "tool_failure", "error": {"code": "E_FAIL"}},
-                                   {"event_type": "turn_end", "status": "ok"}]):
-        saved = service.add_session_trace({"_ctx": ctx, "sessionId": ctx.session_id, "event": event,
-                                          "hookType": event["event_type"], "eventId": f"del-{index}"})
+    params = append_failed_turn(service, ctx, prefix="del-")
     traces = service._get_trace_event_store()
     real_finalize = traces.finalize_session
 
@@ -158,16 +157,10 @@ def test_deleted_session_rejects_inflight_observation_even_after_reuse(runtime):
         store.delete_session(ctx, ctx.session_id)
         return res
 
-    params = {"_ctx": ctx, "sessionId": ctx.session_id, "stopEventIndex": saved["event_index"]}
     with patch.object(traces, "finalize_session", side_effect=finalize_then_erase):
         assert service.finalize_session_trace(params)["ok"]
     assert service.finalize_session_trace(params)["ok"]
-    # First finalization failure -> session deletion (before trace_sessions exists) -> retry must stay erased.
-    for index, event in enumerate([{"event_type": "tool_failure", "error": {"code": "E_FAIL"}},
-                                   {"event_type": "turn_end", "status": "ok"}]):
-        unsealed = service.add_session_trace({"_ctx": ctx, "sessionId": ctx.session_id, "event": event,
-                                              "hookType": event["event_type"], "eventId": f"unsealed-{index}"})
-    unsealed_params = {"_ctx": ctx, "sessionId": ctx.session_id, "stopEventIndex": unsealed["event_index"]}
+    unsealed_params = append_failed_turn(service, ctx, prefix="unsealed-")
     with patch.object(traces, "finalize_session", side_effect=RuntimeError("transient seal failure")):
         assert not service.finalize_session_trace(unsealed_params)["ok"]
     store.delete_session(ctx, ctx.session_id)

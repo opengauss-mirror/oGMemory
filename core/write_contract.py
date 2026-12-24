@@ -178,10 +178,24 @@ def write_http_status(result):
     return 400 if result.get("ok") is False else 200
 
 
+def extract_client_request_id(params, *, max_length: int | None = None) -> str:
+    """Resolve clientRequestId / client_request_id consistently across HTTP, MCP, and service entrypoints."""
+    for key in ("clientRequestId", "client_request_id"):
+        raw = params.get(key)
+        if raw is None:
+            continue
+        value = str(raw).strip()
+        if value:
+            if max_length is not None and len(value) > max_length:
+                raise ValueError(f"client_request_id must be at most {max_length} characters")
+            return value
+    return ""
+
+
 def write_request_contract(function):
     @wraps(function)
     def wrapped(self, params):
-        request_id = str(params.get("clientRequestId") or params.get("client_request_id") or "").strip()
+        request_id = extract_client_request_id(params)
         result = function(self, params)
         if "outbox_tracking_complete" in result:
             result = self._resolve_write_outcome(result)

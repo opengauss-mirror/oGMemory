@@ -124,7 +124,6 @@ def message_events(messages: list[dict[str, Any]], *, observe=False) -> list[dic
 
 _RETRY_PREFIX = "tr1"
 _MAX_BIGINT_INDEX = 9_223_372_036_854_775_807
-_AUTO = object()
 
 
 @dataclass(frozen=True)
@@ -156,8 +155,7 @@ def format_trace_retry_id(
 ) -> str:
     """Bind a trace retry token to the original batch, persisted turn-end index, generation, and request ID."""
     stop = str(stop_event_index) if isinstance(stop_event_index, int) and stop_event_index > 0 else ""
-    gen = (session_generation or "").strip()
-    return f"{_RETRY_PREFIX}:{batch_id}:{stop}:{gen}:{request_id}"
+    return f"{_RETRY_PREFIX}:{batch_id}:{stop}:{(session_generation or '').strip()}:{request_id}"
 
 
 def issue_trace_retry_id(outcome: TraceCaptureResult) -> str | None:
@@ -171,8 +169,7 @@ def issue_trace_retry_id(outcome: TraceCaptureResult) -> str | None:
 
 def max_trace_retry_id(client_request_id: str | None = None) -> str:
     """Upper-bound retry token shape reserved during initial request-size validation."""
-    request_token = (client_request_id or "").strip() or ("0" * 64)
-    return format_trace_retry_id("f" * 64, request_token, _MAX_BIGINT_INDEX, "f" * 32)
+    return format_trace_retry_id("f" * 64, (client_request_id or "").strip() or ("0" * 64), _MAX_BIGINT_INDEX, "f" * 32)
 
 
 def max_trace_retry_header_bytes(client_request_id: str | None = None) -> int:
@@ -185,38 +182,35 @@ def parse_trace_retry_id(token: str) -> TraceRetryTarget:
     parts = token.split(":", 4)
     if len(parts) != 5 or parts[0] != _RETRY_PREFIX:
         raise ValueError("Invalid trace_request_id")
-    batch_id, stop_raw, gen_raw, request_id = parts[1], parts[2], parts[3], parts[4]
-    if len(batch_id) != 64 or any(ch not in "0123456789abcdef" for ch in batch_id):
-        raise ValueError("Invalid trace_request_id")
-    if gen_raw and (len(gen_raw) > 32 or gen_raw != gen_raw.strip() or "\x00" in gen_raw):
-        raise ValueError("Invalid trace_request_id")
-    if not request_id or request_id != request_id.strip() or len(request_id) > 128 or "\x00" in request_id:
+    batch_id, stop_raw, gen_raw, request_id = parts[1:]
+
+    def _valid_part(value: str, limit: int, required: bool = False) -> bool:
+        return (bool(value) if required else True) and (
+            not value or (len(value) <= limit and value == value.strip() and "\x00" not in value)
+        )
+
+    if (
+        len(batch_id) != 64 or any(ch not in "0123456789abcdef" for ch in batch_id)
+        or not _valid_part(gen_raw, 32) or not _valid_part(request_id, 128, True)
+    ):
         raise ValueError("Invalid trace_request_id")
     stop_index: int | None = None
     if stop_raw:
         if not (stop_raw.isascii() and stop_raw.isdigit()) or not (0 < int(stop_raw) <= _MAX_BIGINT_INDEX):
             raise ValueError("Invalid trace_request_id")
         stop_index = int(stop_raw)
-    return TraceRetryTarget(
-        token=token, batch_id=batch_id, stop_event_index=stop_index,
-        request_id=request_id, session_generation=gen_raw,
-    )
+    return TraceRetryTarget(token=token, batch_id=batch_id, stop_event_index=stop_index,
+                            request_id=request_id, session_generation=gen_raw)
 
 
-def parse_trace_retry_request(
-    trace_request_id: Any,
-    *,
-    client_request_id: Any = None,
-) -> TraceRetryTarget:
+def parse_trace_retry_request(trace_request_id: Any, *, client_request_id: Any = None) -> TraceRetryTarget:
     """Validate a public trace_request_id argument and enforce agreement with client_request_id."""
-    if (
-        not isinstance(trace_request_id, str)
-        or not trace_request_id.strip()
-        or len(trace_request_id.strip()) > 256
-        or "\x00" in trace_request_id
-    ):
+    if not isinstance(trace_request_id, str) or "\x00" in trace_request_id:
         raise ValueError("Invalid trace_request_id")
-    target = parse_trace_retry_id(trace_request_id.strip())
+    raw = trace_request_id.strip()
+    if not raw or len(raw) > 256:
+        raise ValueError("Invalid trace_request_id")
+    target = parse_trace_retry_id(raw)
     if client_request_id is not None:
         raw_client = str(client_request_id).strip()
         if raw_client and raw_client != target.request_id:
@@ -224,16 +218,11 @@ def parse_trace_retry_request(
     return target
 
 
-def trace_capture_fields(
-    outcome: TraceCaptureResult,
-    *,
-    reusable_request_id: Any = _AUTO,
-) -> dict[str, Any]:
+def trace_capture_fields(outcome: TraceCaptureResult) -> dict[str, Any]:
     """Build consistent trace capture status fields without altering write receipts."""
     if outcome.captured:
         return {"trace_captured": True, "trace_status": "CAPTURED"}
-    resolved = issue_trace_retry_id(outcome) if reusable_request_id is _AUTO else reusable_request_id
-    retry_id = str(resolved or "").strip()
+    retry_id = str(issue_trace_retry_id(outcome) or "").strip()
     can_retry = bool(outcome.retryable and retry_id)
     error_code = outcome.error_code or "trace_capture_failed"
     error: dict[str, Any] = {
@@ -248,11 +237,7 @@ def trace_capture_fields(
         error["trace_request_id"] = retry_id
         if outcome.stop_event_index is not None:
             error["stop_event_index"] = outcome.stop_event_index
-    return {
-        "trace_captured": False,
-        "trace_status": "PENDING" if can_retry else "FAILED",
-        "trace_error": error,
-    }
+    return {"trace_captured": False, "trace_status": "PENDING" if can_retry else "FAILED", "trace_error": error}
 
 
 def trace_retry_outcome_fields(outcome: TraceCaptureResult) -> dict[str, Any]:
@@ -268,25 +253,24 @@ def trace_retry_outcome_fields(outcome: TraceCaptureResult) -> dict[str, Any]:
     }
 
 
+def trace_retry_http_status(outcome: TraceCaptureResult, status_fields: dict[str, Any]) -> int:
+    """Map a trace-only retry outcome to its HTTP status code."""
+    if outcome.captured:
+        return 200
+    if isinstance(outcome.http_status, int):
+        return outcome.http_status
+    if status_fields["retryable"]:
+        return 503
+    if outcome.error_code in {"trace_retry_batch_mismatch", "invalid_trace_boundary"}:
+        return 400
+    return 500
+
+
 def retry_write_trace_result(
-    service: Any,
-    ctx: RequestContext,
-    messages: list[dict[str, Any]],
-    *,
-    session_id: str,
-    target: TraceRetryTarget,
+    service: Any, ctx: RequestContext, messages: list[dict[str, Any]], *, session_id: str, target: TraceRetryTarget,
 ) -> TraceCaptureResult:
     """Bind a validated retry target back to its original trace batch without repeating memory writes."""
-    return capture_write_trace_result(
-        service,
-        ctx,
-        messages,
-        session_id=session_id,
-        client_request_id=target.request_id,
-        expected_batch_id=target.batch_id,
-        stop_event_index=target.stop_event_index,
-        session_generation=target.session_generation or None,
-    )
+    return capture_write_trace_result(service, ctx, messages, session_id=session_id, target=target)
 
 
 def capture_write_trace_result(
@@ -296,26 +280,32 @@ def capture_write_trace_result(
     *,
     session_id: str,
     client_request_id: str | None = None,
-    expected_batch_id: str | None = None,
-    stop_event_index: int | None = None,
-    session_generation: str | None = None,
+    target: TraceRetryTarget | None = None,
 ) -> TraceCaptureResult:
     """Persist an ordered, bounded write batch, finalize its turn, and keep structured failure details."""
-    request_id = (client_request_id or "").strip() or uuid4().hex
+    request_id = (target.request_id if target is not None else (client_request_id or "").strip()) or uuid4().hex
+    expected_batch_id = target.batch_id if target is not None else None
+    stop_event_index = target.stop_event_index if target is not None else None
     batch = ""
     stored_stop_index = stop_event_index if isinstance(stop_event_index, int) and stop_event_index > 0 else None
-    bound_gen = (session_generation or "").strip()
+    bound_gen = (target.session_generation if target is not None else "").strip()
+
+    def _result(captured: bool, **overrides: Any) -> TraceCaptureResult:
+        fields: dict[str, Any] = {
+            "batch_id": batch, "request_id": request_id,
+            "stop_event_index": stored_stop_index, "session_generation": bound_gen,
+        }
+        fields.update(overrides)
+        return TraceCaptureResult(captured=captured, **fields)
+
     try:
         identity = [ctx.account_id, ctx.user_id, ctx.agent_id, session_id, request_id]
         batch = hashlib.sha256(
             json.dumps([identity, messages], ensure_ascii=False, sort_keys=True).encode()
         ).hexdigest()
         if expected_batch_id is not None and batch != expected_batch_id:
-            return TraceCaptureResult(
-                captured=False, batch_id=expected_batch_id, request_id=request_id,
-                session_generation=bound_gen,
-                error_code="trace_retry_batch_mismatch", retryable=False,
-            )
+            return _result(False, batch_id=expected_batch_id, stop_event_index=None,
+                           error_code="trace_retry_batch_mismatch", retryable=False)
         if expected_batch_id is None and not bound_gen:
             begin_fn = getattr(service, "begin_trace_feedback_generation", None)
             if callable(begin_fn):
@@ -326,11 +316,9 @@ def capture_write_trace_result(
 
                     retryable = not isinstance(exc, (AccessDeniedError, ValueError))
                     logger.warning("MCP write trace generation lookup failed: %s", type(exc).__name__)
-                    return TraceCaptureResult(
-                        captured=False, batch_id=batch, request_id=request_id,
-                        error_code="trace_persistence_unavailable" if retryable else "trace_capture_failed",
-                        retryable=retryable,
-                    )
+                    return _result(False, stop_event_index=None,
+                                   error_code="trace_persistence_unavailable" if retryable else "trace_capture_failed",
+                                   retryable=retryable)
         if stored_stop_index is None:
             observe = getattr(getattr(service, "_cfg", None), "feedback_observation_enabled", False) is True
             events = message_events(messages, observe=observe)
@@ -346,94 +334,54 @@ def capture_write_trace_result(
                         event["truncated"] = True
                 if event.get("assistant_message"):
                     assistant = event["assistant_message"]
-
             end = {"event_type": "turn_end", "status": "ok", "boundary": "mcp_write"}
             if assistant:
                 end["assistant_message"] = assistant
             events.append(end)
             for index, event in enumerate(events):
-                stored = _append(
-                    service, ctx, batch, index, event, session_id=session_id,
-                    session_generation=bound_gen if event["event_type"] == "turn_end" else "",
-                )
+                stored = _append(service, ctx, batch, index, event, session_id=session_id,
+                                 session_generation=bound_gen if event["event_type"] == "turn_end" else "")
                 if not stored.get("ok"):
-                    return TraceCaptureResult(
-                        captured=False, batch_id=batch, request_id=request_id,
-                        session_generation=bound_gen,
-                        error_code=str(stored.get("error_code") or "trace_persistence_unavailable"),
-                        retryable=bool(stored.get("retryable", True)),
-                    )
+                    return _result(False, error_code=str(stored.get("error_code") or "trace_persistence_unavailable"),
+                                   retryable=bool(stored.get("retryable", True)))
             stored_stop_index = stored["event_index"]
-        finalize_params: dict[str, Any] = {
-            "_ctx": ctx,
-            "sessionId": session_id,
-            "stopEventIndex": stored_stop_index,
-        }
+        finalize_params: dict[str, Any] = {"_ctx": ctx, "sessionId": session_id, "stopEventIndex": stored_stop_index}
         if stop_event_index is not None:
             finalize_params["writeBatchId"] = batch
         if bound_gen:
             finalize_params["feedbackSessionGeneration"] = bound_gen
         result = service.finalize_session_trace(finalize_params)
         if not result.get("ok"):
-            return TraceCaptureResult(
-                captured=False, batch_id=batch, request_id=request_id,
-                stop_event_index=stored_stop_index,
-                session_generation=bound_gen,
-                error_code=str(result.get("error_code") or "trace_finalization_unavailable"),
-                retryable=bool(result.get("retryable", True)),
-            )
-        return TraceCaptureResult(
-            captured=True, batch_id=batch, request_id=request_id,
-            stop_event_index=stored_stop_index,
-            session_generation=bound_gen,
-        )
+            return _result(False, error_code=str(result.get("error_code") or "trace_finalization_unavailable"),
+                           retryable=bool(result.get("retryable", True)))
+        return _result(True)
     except QuotaExceededError as exc:
         logger.warning("MCP write trace capture quota rejected: %s", type(exc).__name__)
         code = str(getattr(exc, "error_code", None) or "QUOTA_EXCEEDED").strip().lower() or "quota_exceeded"
         http_status = getattr(exc, "http_status", None)
-        return TraceCaptureResult(
-            captured=False, batch_id=batch, request_id=request_id,
-            stop_event_index=stored_stop_index,
-            session_generation=bound_gen,
-            error_code=code,
-            retryable=http_status == 429,
-            http_status=http_status if isinstance(http_status, int) else None,
-        )
+        return _result(False, error_code=code, retryable=http_status == 429,
+                       http_status=http_status if isinstance(http_status, int) else None)
     except Exception as exc:
         logger.warning("MCP write trace capture failed: %s", type(exc).__name__)
-        return TraceCaptureResult(
-            captured=False, batch_id=batch, request_id=request_id,
-            stop_event_index=stored_stop_index,
-            session_generation=bound_gen,
-            error_code="trace_capture_failed",
-            retryable=isinstance(exc, (TimeoutError, ConnectionError, OSError)),
-        )
+        return _result(False, error_code="trace_capture_failed",
+                       retryable=isinstance(exc, (TimeoutError, ConnectionError, OSError)))
 
 
 def capture_write_trace(
-    service: Any,
-    ctx: RequestContext,
-    messages: list[dict[str, Any]],
-    *,
-    session_id: str,
-    client_request_id: str | None = None,
+    service: Any, ctx: RequestContext, messages: list[dict[str, Any]], *,
+    session_id: str, client_request_id: str | None = None,
 ) -> bool:
     """Persist an ordered, bounded write batch and finalize its turn."""
-    return capture_write_trace_result(
-        service, ctx, messages, session_id=session_id, client_request_id=client_request_id,
-    ).captured
+    return capture_write_trace_result(service, ctx, messages, session_id=session_id, client_request_id=client_request_id).captured
 
 
 def _append(
     service: Any, ctx: RequestContext, batch: str, index: int, event: dict[str, Any],
     *, session_id: str, session_generation: str = "",
 ) -> dict[str, Any]:
-    event_id = hashlib.sha256(f"mcp-write:{batch}:{index}".encode()).hexdigest()
     params: dict[str, Any] = {
-        "_ctx": ctx,
-        "sessionId": session_id,
-        "eventId": event_id,
-        "hookType": event["event_type"],
+        "_ctx": ctx, "sessionId": session_id, "hookType": event["event_type"],
+        "eventId": hashlib.sha256(f"mcp-write:{batch}:{index}".encode()).hexdigest(),
         "event": {**event, "write_batch_id": batch},
     }
     if session_generation:

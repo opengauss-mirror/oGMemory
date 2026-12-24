@@ -18,7 +18,7 @@ from billing.models import QuotaExceededError
 from commit.outbox_scope import capture_outbox_events
 from core.errors import LLMTransientError, MemoryCardFormatError
 from core.operation_deadline import operation_deadline
-from core.write_contract import error_fields
+from core.write_contract import error_fields, extract_client_request_id
 from fs.sql_adapter.session_mutation import SessionMutationBusyError
 from providers.token_tracker import request_usage_scope
 from providers.unified_config import DEFAULT_AGENT_TURN_WORKERS
@@ -80,7 +80,7 @@ def retry_failed_source(function):
         requested = params.get("retryInBackground", False)
         if type(requested) is not bool:
             raise ValueError("retryInBackground must be a boolean")
-        client_request_id = str(params.get("clientRequestId") or params.get("client_request_id") or "").strip()
+        client_request_id = extract_client_request_id(params)
         if requested and not client_request_id:
             raise ValueError("retryInBackground requires a stable clientRequestId")
         result = function(self, params)

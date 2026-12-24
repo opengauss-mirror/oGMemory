@@ -378,3 +378,31 @@ def test_opengauss_feedback_tables_keep_tenant_write_guards():
     }
     for name in tables:
         assert f"ADD CONSTRAINT {name}_tenant_write_guard" in ddl
+
+
+def test_outcomes_uses_feedback_dependencies_index():
+    from contextlib import contextmanager
+    from unittest.mock import MagicMock
+
+    from core.feedback import digest, feedback_scope
+    from fs.sql_adapter.feedback_store import SQLFeedbackStore
+    from retrieval.identity import canonical_uri
+
+    trace_uri = f"ctx://{CTX.account_id}/traces/{CTX.session_id}/turns/t1"
+    store = object.__new__(SQLFeedbackStore)
+    store._sql_dialect = "postgresql"
+    cur = MagicMock()
+    cur.fetchall.return_value = [
+        (RUN["run_id"], "run", RUN),
+        (RUN["run_id"], "binding", CHAIN),
+        (RUN["run_id"], "assessment", dict(RESULT, source_ref=trace_uri)),
+    ]
+    conn = MagicMock()
+    conn.cursor.side_effect = lambda: contextmanager(lambda: (yield cur))()
+    store._connection_transaction = lambda **kw: contextmanager(lambda: (yield conn))()
+    store.bind_tenant = lambda *a: None
+    assert store.outcomes(CTX, trace_uri) == {"first": "success"}
+    sql, args = cur.execute.call_args.args
+    scope_id = feedback_scope(CTX)
+    assert "FROM feedback_dependencies d JOIN feedback_log l" in sql
+    assert args == (CTX.account_id, scope_id, CTX.account_id, digest(canonical_uri(trace_uri)), scope_id, scope_id, trace_uri)

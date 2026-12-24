@@ -1297,36 +1297,8 @@ def query_memory(
         payload["retrieval"] = {"mode": "vector_free" if use_agfs else "default",
                                 "status": "partial" if result.partial else "complete"}
     max_chars = _configured_max_response_chars(service)
-    clipped = observation.clipped_hits if observation else None
-    response = _truncate_query_payload(payload, max_chars, clipped=clipped)
-
-    def _shrink_search(base_response: dict[str, Any]) -> dict[str, Any]:
-        kept: list[dict[str, Any]] = []
-        shell = {**base_response, "hits": kept, "truncated": True}
-        if clipped is not None:
-            clipped.clear()
-        if _mcp_response_chars(shell) + observation.feedback_id_overhead(hit_count=0) > max_chars:
-            return shell
-        for orig_hit in payload["hits"]:
-            kept.append(orig_hit)
-            trial = _mcp_response_chars(shell) + observation.feedback_id_overhead(hit_count=len(kept))
-            if trial <= max_chars:
-                continue
-            excess = trial - max_chars
-            hit_text = _payload_text_chars(orig_hit)
-            if hit_text > excess:
-                kept[-1] = _truncate_query_payload({**payload, "hits": [orig_hit]}, hit_text - excess)["hits"][0]
-                if _mcp_response_chars(shell) + observation.feedback_id_overhead(hit_count=len(kept)) <= max_chars:
-                    if clipped is not None:
-                        clipped.add(len(kept) - 1)
-                    break
-            kept.pop()
-            break
-        return shell
-
-    response, emit_feedback_ids, reserved_overhead = _apply_feedback_id_budget(
-        response, max_chars, observation, shrink=_shrink_search,
-    )
+    response = _truncate_query_payload(payload, max_chars, clipped=observation.clipped_hits if observation else None)
+    response, emit_feedback_ids, reserved_overhead = _apply_feedback_id_budget(payload, response, max_chars, observation)
     evidence = getattr(result, "message_evidence", None)
     if evidence:
         from retrieval.evidence.context import evidence_is_incomplete, fit_evidence_payload
@@ -1712,15 +1684,8 @@ def read_memory(
             payload["content"] = node.content
         if unit_key is not None or node.metadata.get("grounding"):
             payload["grounding"] = node.metadata["grounding"]
-        truncated_payload = _truncate_payload(payload, max_chars)
-
-        def _shrink_read(base_response: dict[str, Any]) -> dict[str, Any]:
-            overflow = _mcp_response_chars(base_response) + observation.feedback_id_overhead() - max_chars
-            used = _payload_text_chars(base_response)
-            return _truncate_payload(payload, max(0, used - overflow)) if used > 0 else base_response
-
         truncated_payload, emit_feedback_ids, _ = _apply_feedback_id_budget(
-            truncated_payload, max_chars, observation, shrink=_shrink_read,
+            payload, _truncate_payload(payload, max_chars), max_chars, observation,
         )
         response = record_retrieval_usage(service, ctx, truncated_payload,
                                           type=canonical_parsed.memory_type, level=level)
@@ -1896,29 +1861,49 @@ def _mcp_response_chars(payload: Mapping[str, Any]) -> int:
 
 
 def _apply_feedback_id_budget(
+    payload: dict[str, Any],
     response: dict[str, Any],
     max_chars: int,
     observation: RecallObservation | None,
-    *,
-    shrink: Callable[[dict[str, Any]], dict[str, Any]],
 ) -> tuple[dict[str, Any], bool, int]:
     """Reserve serialized space for optional feedback IDs; omit IDs if even a zero-text shell cannot fit."""
     if not (observation and observation.include_feedback_ids()):
         return response, True, 0
-    overhead_for = lambda resp: observation.feedback_id_overhead(hit_count=len(resp.get("hits", ())))
-    overhead = overhead_for(response)
+
+    def _overhead(resp: Mapping[str, Any]) -> int:
+        return observation.feedback_id_overhead(hit_count=len(resp.get("hits", ())))
+
+    def _total(resp: Mapping[str, Any]) -> int:
+        return _mcp_response_chars(resp) + _overhead(resp)
+
+    overhead = _overhead(response)
     base_len = _mcp_response_chars(response)
     if base_len > max_chars or base_len + overhead <= max_chars:
         return response, True, overhead
-    saved_clipped = set(observation.clipped_hits)
-    candidate = shrink(response)
-    cand_overhead = overhead_for(candidate)
-    fits = _mcp_response_chars(candidate) + cand_overhead <= max_chars
-    if fits and ("hits" not in response or candidate["hits"] or not response["hits"]):
-        return candidate, True, cand_overhead
-    observation.clipped_hits.clear()
-    observation.clipped_hits.update(saved_clipped)
-    return response, False, 0
+    if "hits" in response:
+        kept: list[dict[str, Any]] = []
+        candidate = {**response, "hits": kept, "truncated": True}
+        new_clipped: set[int] = set()
+        for orig_hit in payload["hits"]:
+            kept.append(orig_hit)
+            if (excess := _total(candidate) - max_chars) <= 0:
+                continue
+            hit_text = _payload_text_chars(orig_hit)
+            if hit_text > excess:
+                kept[-1] = _truncate_query_payload({"hits": [orig_hit]}, hit_text - excess)["hits"][0]
+                if _total(candidate) <= max_chars:
+                    new_clipped.add(len(kept) - 1)
+                    break
+            kept.pop()
+            break
+        if (kept or not response["hits"]) and _total(candidate) <= max_chars:
+            observation.clipped_hits.clear()
+            observation.clipped_hits.update(new_clipped)
+            return candidate, True, _overhead(candidate)
+        return response, False, 0
+    used = _payload_text_chars(response)
+    candidate = _truncate_payload(payload, max(0, used - (base_len + overhead - max_chars))) if used > 0 else response
+    return (candidate, True, _overhead(candidate)) if _total(candidate) <= max_chars else (response, False, 0)
 
 
 def _payload_text_chars(payload: Mapping[str, Any]) -> int:
@@ -2508,8 +2493,12 @@ def write_memory(
 ) -> dict[str, Any]:
     if session_id is None or not session_id.strip():
         raise ValueError("session_id is required for write_memory")
-    if client_request_id is not None and len(client_request_id.strip()) > 128:
-        raise ValueError("client_request_id must be at most 128 characters")
+    if client_request_id is not None:
+        if not isinstance(client_request_id, str):
+            raise ValueError("client_request_id must be a string")
+        client_request_id = client_request_id.strip() or None
+        if client_request_id and len(client_request_id) > 128:
+            raise ValueError("client_request_id must be at most 128 characters")
     retry_target = (
         parse_trace_retry_request(trace_request_id, client_request_id=client_request_id)
         if trace_request_id is not None
@@ -2539,6 +2528,12 @@ def write_memory(
         allow_stdio_env_auth=allow_stdio_env_auth,
         resolved_identity=resolved_identity,
     )
+    base_response = {
+        "session_id": session_id,
+        "agent_id": agent_id or ctx.agent_id,
+        "client_request_id": client_request_id,
+        "submitted_messages": len(normalized_messages),
+    }
     if retry_target is not None:
         outcome = retry_write_trace_result(
             service, ctx, messages or normalized_messages,
@@ -2551,15 +2546,7 @@ def write_memory(
             result="success" if outcome.captured else "failed",
             details={"status": "trace_retry", "trace_captured": outcome.captured, "error_code": outcome.error_code},
         )
-        return {
-            **trace_retry_outcome_fields(outcome),
-            "session_id": session_id,
-            "agent_id": agent_id or ctx.agent_id,
-            "client_request_id": client_request_id,
-            "submitted_messages": len(normalized_messages),
-            "accepted_messages": 0,
-            "stats": {},
-        }
+        return {**trace_retry_outcome_fields(outcome), **base_response, "accepted_messages": 0, "stats": {}}
     params: dict[str, Any] = {
         "sessionId": session_id,
         "messages": normalized_messages,
@@ -2636,10 +2623,7 @@ def write_memory(
         "ok": result.get("ok", accepted),
         "status": result.get("status", "accepted"),
         "retryable": bool(result.get("retryable", False)),
-        "session_id": session_id,
-        "agent_id": agent_id or ctx.agent_id,
-        "client_request_id": client_request_id,
-        "submitted_messages": len(normalized_messages),
+        **base_response,
         "accepted_messages": accepted_messages,
         "stats": _public_write_stats(result),
         **{key: result[key] for key in PUBLIC_FIELDS if key in result},

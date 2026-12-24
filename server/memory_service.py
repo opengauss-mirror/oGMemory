@@ -61,6 +61,7 @@ from core.write_contract import (
     OUTCOMES_KEY,
     PUBLIC_FIELDS,
     error_fields,
+    extract_client_request_id,
     needs_projection_refresh,
     normalize_write_result,
     projection_outcome,
@@ -193,7 +194,7 @@ def _after_turn_deadline(function):
         timeout = params["timeoutSeconds"]
         if timeout is None:
             raise ValueError("timeoutSeconds must be a positive finite number")
-        synchronous = bool(str(params.get("clientRequestId") or params.get("client_request_id") or "").strip())
+        synchronous = bool(extract_client_request_id(params))
         if not synchronous and not self._param_bool(params, "wait", "wait", default=False):
             raise ValueError("timeoutSeconds requires wait=true or clientRequestId")
         try:
@@ -201,7 +202,7 @@ def _after_turn_deadline(function):
                 return function(self, params)
         except OperationDeadlineExceededError as exc:
             return {"ok": False, "status": "failed", "retryable": True, "error": str(exc),
-                    **error_fields(exc, str(params.get("clientRequestId") or params.get("client_request_id") or ""))}
+                    **error_fields(exc, extract_client_request_id(params))}
     return bounded
 
 
@@ -238,7 +239,7 @@ def _guard_session_mutation(function):
                         and callable(getattr(guard, "identity_lock", None))):
                     from service.extraction_retry import background_retry_running
                     if (not background_retry_running() and (
-                            str(params.get("clientRequestId") or params.get("client_request_id") or "").strip()
+                            extract_client_request_id(params)
                             or self._param_bool(params, "wait", "wait", default=False))):
                         guard.wait_for_identity_lock = True
                 if guard is not None and function.__name__ == "commit_session_buffer":
@@ -263,8 +264,7 @@ def _guard_session_mutation(function):
             return {"ok": False, "status": "processing", "retryable": True,
                     "accepted": False, **error_fields(exc)}
         except WriteCompletionUnconfirmedError as exc:
-            request_id = str(params.get("clientRequestId") or params.get("client_request_id") or "").strip()
-            proof = normalize_write_result(acknowledged or {}, request_id)
+            proof = normalize_write_result(acknowledged or {}, extract_client_request_id(params))
             return {
                 "ok": False, "status": "needs_confirmation", "request_status": "NEEDS_CONFIRMATION",
                 "retryable": False, "error": str(exc), "accepted": proof["accepted"],
@@ -6724,26 +6724,27 @@ class MemoryService:
         try:
             lookup = getattr(store, "find_event", None)
             event_identity = dict(
-                event_id=event_id,
-                account_id=ctx.account_id,
-                owner_space=ctx.user_space_name(),
-                agent_id=ctx.agent_id,
-                session_id=session_id,
-                hook_type=hook_type,
+                event_id=event_id, account_id=ctx.account_id, owner_space=ctx.user_space_name(),
+                agent_id=ctx.agent_id, session_id=session_id, hook_type=hook_type,
             )
-            if hook_type in ("turn_end", "Stop") and callable(lookup):
-                existing = lookup(**event_identity)
-                if isinstance(existing, dict) and existing.get("ok") is True and "event_index" in existing:
-                    return existing
+            is_turn_end = hook_type in ("turn_end", "Stop")
+
+            def _find_existing():
+                if callable(lookup):
+                    hit = lookup(**event_identity)
+                    if isinstance(hit, dict) and hit.get("ok") is True and "event_index" in hit:
+                        return hit
+                return None
+
+            if is_turn_end and (existing := _find_existing()) is not None:
+                return existing
             try:
                 _service_billing_check_quota(self, ctx, MeterKey.OP_TRACE_INGEST)
             except QuotaExceededError:
-                if hook_type not in ("turn_end", "Stop") and callable(lookup):
-                    existing = lookup(**event_identity)
-                    if isinstance(existing, dict) and existing.get("ok") is True and "event_index" in existing:
-                        return existing
+                if not is_turn_end and (existing := _find_existing()) is not None:
+                    return existing
                 raise
-            if hook_type in ("turn_end", "Stop"):
+            if is_turn_end:
                 if (feedback_store := MemoryService._feedback_store_if_enabled(self, ctx)) is not None:
                     bound_gen = str(params.get("feedbackSessionGeneration") or "").strip() or (
                         feedback_store.begin_observation(replace(ctx, session_id=session_id), nowait=False)
@@ -6751,11 +6752,7 @@ class MemoryService:
                     event = {**event, "feedback_session_generation": bound_gen}
                 elif "feedback_session_generation" in event:
                     event = {k: v for k, v in event.items() if k != "feedback_session_generation"}
-            res = store.insert(
-                **event_identity,
-                content=event,
-                event_time=event_time,
-            )
+            res = store.insert(**event_identity, content=event, event_time=event_time)
             if isinstance(res, dict) and res.get("ok") and res.get("inserted", True):
                 _service_billing_record(
                     self,
@@ -6844,33 +6841,26 @@ class MemoryService:
                 "retryable": True,
             }
         try:
-            write_batch_id = str(params.get("writeBatchId") or "").strip() or None
             finalize_kwargs: dict[str, Any] = dict(
-                account_id=ctx.account_id,
-                owner_space=ctx.user_space_name(),
-                agent_id=ctx.agent_id,
-                session_id=session_id,
-                stop_event_index=stop_event_index,
+                account_id=ctx.account_id, owner_space=ctx.user_space_name(),
+                agent_id=ctx.agent_id, session_id=session_id, stop_event_index=stop_event_index,
             )
-            if write_batch_id:
+            if write_batch_id := str(params.get("writeBatchId") or "").strip():
                 finalize_kwargs["expected_batch_id"] = write_batch_id
             bound = replace(ctx, session_id=session_id)
             feedback_store = MemoryService._feedback_store_if_enabled(self, ctx)
-            explicit_generation = str(params.get("feedbackSessionGeneration") or "").strip() or None
             finalized = store.finalize_session(**finalize_kwargs)
-            persisted_generation = str(finalized.pop("feedback_session_generation", "") or "").strip() or None
-            generation = persisted_generation or explicit_generation
+            generation = (
+                str(finalized.pop("feedback_session_generation", "") or "").strip()
+                or str(params.get("feedbackSessionGeneration") or "").strip()
+                or None
+            )
             if feedback_store is not None and finalized.get("uri") and generation is not None:
                 try:
                     outbox = self._get_outbox_store(self._get_context_fs())
                     if outbox is None:
                         raise RuntimeError("feedback outbox unavailable")
-                    if feedback_store.enqueue_trace_assessment(
-                        bound,
-                        finalized["uri"],
-                        generation=generation,
-                        outbox=outbox,
-                    ):
+                    if feedback_store.enqueue_trace_assessment(bound, finalized["uri"], generation=generation, outbox=outbox):
                         self._start_outbox_worker()
                 except Exception as exc:
                     # The sealed turn and ASSESS_TRACE key are stable across finalization retries.
@@ -7398,7 +7388,7 @@ class MemoryService:
         from session.session_state import state_owner_spaces
 
         session_id = str(params.get("sessionId") or params.get("session_id") or "").strip()
-        request_id = str(params.get("clientRequestId") or params.get("client_request_id") or "").strip()
+        request_id = extract_client_request_id(params)
         if not session_id or not request_id or len(request_id) > 128:
             raise ValueError("session_id and client_request_id are required")
         ctx = params.get("_ctx") or self.build_context(params)
@@ -7480,13 +7470,9 @@ class MemoryService:
             return {"ok": False, "status": "needs_confirmation", "retryable": False,
                     "error": "durable extraction state unavailable: " + str(exc)}
 
-        client_request_id = str(
-            params.get("clientRequestId") or params.get("client_request_id") or ""
-        ).strip()
+        client_request_id = extract_client_request_id(params, max_length=128)
         if not client_request_id:
             return self._after_turn(params)
-        if len(client_request_id) > 128:
-            raise ValueError("client_request_id must be at most 128 characters")
 
         buf = self.get_session_manager().get_or_create(
             params.get("sessionId", "unknown"),
@@ -7552,7 +7538,7 @@ class MemoryService:
                 return {"ok": False, "status": "processing", "retryable": True,
                         "reason": "lifecycle_preparing",
                         **error_fields(SessionOperationInProgress(conflict_type="lifecycle_preparing", retryable=True),
-                                       str(params.get("clientRequestId") or params.get("client_request_id") or ""))}
+                                       extract_client_request_id(params))}
             if lifecycle_kind(buf) is not None:
                 return {"ok": False, "status": "needs_confirmation", "retryable": False,
                         "error": "resume the pending lifecycle batch before after_turn"}
@@ -7576,16 +7562,12 @@ class MemoryService:
             return {"ok": True}
 
         ctx = params.get("_ctx") or self.build_context(params)
-        client_request_id = str(
-            params.get("clientRequestId") or params.get("client_request_id") or ""
-        ).strip()
+        client_request_id = extract_client_request_id(params, max_length=128)
         async_capture = params.get("wait") is False and bool(client_request_id)
         automatic_card_identity = (self._cfg.card_format_enabled or self._cfg.node_processing_enabled) and not client_request_id
         if automatic_card_identity:
             client_request_id = "card-" + uuid4().hex
             params = {**params, "clientRequestId": client_request_id}
-        if len(client_request_id) > 128:
-            raise ValueError("client_request_id must be at most 128 characters")
         pre_prompt_count = _bounded_message_count(
             params.get("prePromptMessageCount", 0),
             len(messages),
@@ -8443,9 +8425,7 @@ class MemoryService:
                 session_id=session_id,
             )
         if self._tool_result_externalizer is None:
-            client_request_id = str(params.get("clientRequestId") or params.get("client_request_id") or "").strip()
-            if len(client_request_id) > 128:
-                raise ValueError("client_request_id must be at most 128 characters")
+            client_request_id = extract_client_request_id(params, max_length=128)
             buf = mgr.get_or_create(session_id, ctx=ctx)
             pending = buf.runtime_extensions.get("memory_extraction_recovery", {}).get("batch", {})
             if client_request_id and pending.get("client_request_id") == client_request_id:
@@ -8520,7 +8500,7 @@ class MemoryService:
             buf.end_operation()
 
     def _lifecycle_usage_failure(self, exc, params, buf, ctx):
-        request_id = str(params.get("clientRequestId") or params.get("client_request_id") or "")
+        request_id = extract_client_request_id(params)
         batch = buf.runtime_extensions.get(EXTENSION_KEY, {}).get("batch", {})
         checkpointed = isinstance(batch, dict) and batch.get("owner") == recovery_owner(ctx)
         lifecycle = batch.get("lifecycle", {}) if checkpointed else {}

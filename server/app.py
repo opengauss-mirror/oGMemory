@@ -32,6 +32,7 @@ from core.errors import AccessDeniedError, NodeNotFoundError, ValidationError
 from core.logging_config import configure_third_party_loggers
 from core.write_contract import (
     error_fields,
+    extract_client_request_id,
     normalize_write_result,
     public_write_result,
     write_http_status,
@@ -387,7 +388,7 @@ def _lifecycle_error_response(exc: Exception, params: dict):
     if isinstance(exc, (QuotaExceededError, RequestEntityTooLarge)):
         return _error_response(exc)
     response, status = _error_response(exc)
-    fields = error_fields(exc, str(params.get("clientRequestId") or params.get("client_request_id") or ""))
+    fields = error_fields(exc, extract_client_request_id(params))
     if fields["error_detail"]["code"] != "WRITE_INTERNAL_ERROR":
         status = fields["http_status"]
     result = normalize_write_result({**response.get_json(), **fields, "ok": False,
@@ -708,6 +709,7 @@ def handle_after_turn():
             parse_trace_retry_request,
             retry_write_trace_result,
             trace_capture_fields,
+            trace_retry_http_status,
             trace_retry_outcome_fields,
             validate_trace_messages,
         )
@@ -719,7 +721,7 @@ def handle_after_turn():
             if params.get("traceRequestId") is not None
             else params.get("trace_request_id")
         )
-        raw_client_id = str(params.get("clientRequestId") or params.get("client_request_id") or "").strip() or None
+        raw_client_id = extract_client_request_id(params) or None
         if raw_trace_retry is not None:
             retry_target = parse_trace_retry_request(
                 raw_trace_retry, client_request_id=raw_client_id,
@@ -731,15 +733,7 @@ def handle_after_turn():
                 target=retry_target,
             )
             status_fields = trace_retry_outcome_fields(outcome)
-            result = {
-                **status_fields,
-                "http_status": (
-                    200 if outcome.captured else
-                    outcome.http_status if isinstance(outcome.http_status, int) else
-                    503 if status_fields["retryable"] else
-                    400 if outcome.error_code in {"trace_retry_batch_mismatch", "invalid_trace_boundary"} else 500
-                ),
-            }
+            result = {**status_fields, "http_status": trace_retry_http_status(outcome, status_fields)}
         else:
             max_http_bytes = int(app.config.get("MAX_CONTENT_LENGTH") or _MAX_HTTP_BODY_BYTES)
             body_bytes = (
@@ -751,12 +745,10 @@ def handle_after_turn():
                 raise RequestEntityTooLarge()
             result = _get_service().after_turn(params)
             if trace_messages and _lifecycle_result_ok(result):
-                trace_request_id = str(
-                    raw_client_id or result.get("request_id") or ""
-                ).strip()
+                write_request_id = raw_client_id or str(result.get("request_id") or "").strip() or None
                 outcome = capture_write_trace_result(
                     _get_service(), ctx, trace_messages, session_id=ctx.session_id,
-                    client_request_id=trace_request_id or None,
+                    client_request_id=write_request_id,
                 )
                 result.update(trace_capture_fields(outcome))
         if rec.enabled:
@@ -875,7 +867,12 @@ def handle_write_memory():
             text=params.get("text"),
             session_id=params.get("sessionId") or params.get("session_id"),
             agent_id=ctx.agent_id,
-            client_request_id=params.get("client_request_id"),
+            client_request_id=extract_client_request_id(params) or None,
+            trace_request_id=(
+                params.get("traceRequestId")
+                if params.get("traceRequestId") is not None
+                else params.get("trace_request_id")
+            ),
             force_extract=_parse_boolean(params.get("force_extract"), "force_extract"),
             wait=_parse_boolean(params.get("wait"), "wait"),
             request_context=ctx,
@@ -906,7 +903,7 @@ def handle_delete_memory():
                 reason=params.get("reason"),
                 session_id=params.get("sessionId") or params.get("session_id"),
                 agent_id=ctx.agent_id,
-                client_request_id=params.get("client_request_id"),
+                client_request_id=extract_client_request_id(params) or None,
                 request_context=ctx,
             )
         )
