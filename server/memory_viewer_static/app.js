@@ -2275,14 +2275,14 @@ document.addEventListener('DOMContentLoaded', () => {
 }, { once: true });
 setInterval(() => {
   // 后台标签页与未连接（含 401 弹设置）时不发周期请求，避免无效轮询。
-  if (state.view === 'monitoring' && !migrationTreeInvalidated() && !document.hidden && !$('#monitoring-refresh').disabled
+  if (state.view === 'monitoring' && !document.hidden && !migrationTreeInvalidated() && !$('#monitoring-refresh').disabled
       && elements.connection.classList.contains('online')) loadMonitoring();
 }, 15_000);
 setInterval(() => {
-  if (state.view === 'tasks' && !migrationTreeInvalidated() && !document.hidden && elements.connection.classList.contains('online')) loadTasks({ silent: true });
+  if (state.view === 'tasks' && !document.hidden && !migrationTreeInvalidated() && elements.connection.classList.contains('online')) loadTasks({ silent: true });
 }, 5_000);
 document.addEventListener('visibilitychange', () => {
   // 恢复可见的静默刷新与定时轮询共用连接态守卫：离线（如 401）后不再
   // 用失效凭据补发请求。
-  if (state.view === 'tasks' && !migrationTreeInvalidated() && !document.hidden && elements.connection.classList.contains('online')) loadTasks({ silent: true });
+  if (state.view === 'tasks' && !document.hidden && !migrationTreeInvalidated() && elements.connection.classList.contains('online')) loadTasks({ silent: true });
 });
