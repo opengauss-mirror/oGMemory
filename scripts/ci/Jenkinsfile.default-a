@@ -1,0 +1,18 @@
+pipeline {
+    agent { label 'linux-arm64' }
+    environment { OGMEM_CI_RECEIPT_MATRIX = '1' }
+    stages {
+        stage('openGauss default A release validation') {
+            steps {
+                sh '''
+                    python3 -m venv .venv-default-a
+                    .venv-default-a/bin/python -m pip install -e '.[dev]'
+                    PYTHON="$WORKSPACE/.venv-default-a/bin/python" scripts/ci/test-default-a.sh
+                '''
+            }
+        }
+    }
+    post {
+        always { junit 'default-a*.xml' }
+    }
+}

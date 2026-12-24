@@ -23,6 +23,7 @@ from typing import Any
 from core.tenant_scope import current_tenant_scope
 from fs.sql_adapter.dialect import infer_sql_driver_for_dialect_or_dsn
 from fs.sql_adapter.driver import decode_json_value, decode_utc_timestamp
+from fs.sql_adapter.pagination import cursor_clause
 from fs.sql_adapter.pool import PoolAdapterMixin
 from server.audit import IdentityAuditContext, build_audit_log
 from server.control_plane_store import CODE_WORKSPACE_SYNC_BINDINGS_ROOT_ID
@@ -70,6 +71,15 @@ def _account_status_audit_context(context: IdentityAuditContext, account_id: str
         target=f"account:{account_id}",
         details=details,
     )
+
+
+_AGENT_TEXT_FIELDS = ("purpose", "provisioning_operation_id", "display_name", "description")
+
+
+def _agent_text(row: dict) -> dict:
+    for field in _AGENT_TEXT_FIELDS:
+        row[field] = row[field] or ""
+    return row
 
 
 class SQLControlPlaneStore(PoolAdapterMixin):
@@ -381,17 +391,28 @@ class SQLControlPlaneStore(PoolAdapterMixin):
             result[entity], result[entity]._snapshot = _RegistrySnapshot(result.get(entity, {})), snapshot
         return result
 
+    @staticmethod
+    def _page_filters(column, after, query):
+        lower_bound, values = cursor_clause(column, after)
+        clauses = [lower_bound] if lower_bound else []
+        params = list(values)
+        if query:
+            clauses.append(f"AND POSITION(LOWER(%s) IN LOWER({column}))>0")
+            params.append(query)
+        return " ".join(clauses), params
+
     def list_accounts_page(self, limit: int, after: str, query: str) -> list[dict]:
+        filters, params = self._page_filters("account_id", after, query)
         conn = self._get_connection()
         try:
             with conn.cursor() as cur:
                 cur.execute(
                     "SELECT a.account_id,a.status,a.created_at, "
                     "(SELECT COUNT(*) FROM cp_users u WHERE u.account_id=a.account_id AND u.status='active') "
-                    "FROM (SELECT account_id,status,created_at FROM cp_accounts WHERE account_id>%s "
-                    "AND POSITION(LOWER(%s) IN LOWER(account_id))>0 ORDER BY account_id LIMIT %s) a "
+                    "FROM (SELECT account_id,status,created_at FROM cp_accounts WHERE 1=1 "
+                    f"{filters} ORDER BY account_id LIMIT %s) a "
                     "ORDER BY a.account_id",
-                    (after, query, limit + 1),
+                    (*params, limit + 1),
                 )
                 fields = ("account_id", "status", "created_at", "user_count")
                 items = [dict(zip(fields, row, strict=True)) for row in cur.fetchall()]
@@ -411,7 +432,8 @@ class SQLControlPlaneStore(PoolAdapterMixin):
             "users": ("cp_users", "user_id", "user_id, role, status, created_at"),
             "agents": ("cp_agents", "agent_id", "agent_id, owner_user_id, status, created_at, purpose, provisioning_operation_id, display_name, description"),
         }[kind]
-        params = [account_id, after, query]
+        filters, values = self._page_filters(id_field, after, query)
+        params = [account_id, *values]
         owner_filter = ""
         if kind == "agents" and owner_user_id is not None:
             owner_filter = "AND owner_user_id=%s "
@@ -421,12 +443,15 @@ class SQLControlPlaneStore(PoolAdapterMixin):
             with conn.cursor() as cur:
                 cur.execute(
                     f"SELECT {fields} FROM {table} WHERE account_id=%s AND status='active' "
-                    f"AND {id_field}>%s AND POSITION(LOWER(%s) IN LOWER({id_field}))>0 "
+                    f"{filters} "
                     f"{owner_filter}ORDER BY {id_field} LIMIT %s",
                     (*params, limit + 1),
                 )
                 columns = fields.split(", ")
                 items = [dict(zip(columns, row, strict=True)) for row in cur.fetchall()]
+                if kind == "agents":
+                    for item in items:
+                        _agent_text(item)
                 if self.sql_dialect.name == "mysql":
                     for item in items:
                         if item.get("created_at") is not None:
@@ -482,6 +507,7 @@ class SQLControlPlaneStore(PoolAdapterMixin):
                         "UPDATE cp_accounts SET authz_rev=authz_rev+1 WHERE account_id=%s",
                         (account_id,),
                     )
+        _agent_text(agent)
         agent["created_at"] = self._format_iso(agent["created_at"])
         return agent
 
@@ -656,7 +682,7 @@ class SQLControlPlaneStore(PoolAdapterMixin):
                         return default
                     return {
                         "agents": {
-                            r[0]: {
+                            r[0]: _agent_text({
                                 "owner_user_id": r[1],
                                 "created_at": self._format_iso(r[2]),
                                 "status": r[3],
@@ -664,7 +690,7 @@ class SQLControlPlaneStore(PoolAdapterMixin):
                                 "provisioning_operation_id": r[5],
                                 "display_name": r[6],
                                 "description": r[7],
-                            }
+                            })
                             for r in rows
                         }
                     }
@@ -684,12 +710,12 @@ class SQLControlPlaneStore(PoolAdapterMixin):
                         "events": [
                             {
                                 "log_id": r[0],
-                                "actor": r[1],
-                                "target": r[2],
-                                "action": r[3],
+                                "actor": r[1] or "",
+                                "target": r[2] or "",
+                                "action": r[3] or "",
                                 "timestamp": self._format_iso(r[4]),
-                                "result": r[5],
-                                "trace_id": r[6],
+                                "result": r[5] or "",
+                                "trace_id": r[6] or "",
                                 "details": (
                                     decoded if isinstance((decoded := decode_json_value(r[7], {})), dict) else {}
                                 ),
@@ -747,14 +773,35 @@ class SQLControlPlaneStore(PoolAdapterMixin):
             "purpose": "", "provisioning_operation_id": "", "display_name": "", "description": "",
         }
         key_col = self._col("key")
-        def normalize(field, value, *, stored=False): return decode_utc_timestamp(value) if field == "created_at" else defaults[field] if not stored and value in (None, "") else value
+
+        def normalize(field, value, *, stored=False):
+            if field == "created_at":
+                return decode_utc_timestamp(value)
+            if stored and field in _AGENT_TEXT_FIELDS and value is None:
+                return ""
+            return defaults[field] if not stored and value in (None, "") else value
+
         for identity, info in current.items():
             before, normalized = previous.get(identity), {f: normalize(f, info.get(f)) for f in fields}
             pending = [f for f in fields if before is None or normalized[f] != normalize(f, before.get(f, defaults[f]), stored=True) != normalize(f, info.get(f, defaults[f]), stored=True)]
             if (explicit := update_field if context.target == f"{entity[:-1]}:{identity}" else None) or pending:
                 writes.append((identity, before, normalized, pending, explicit))
         batch = len(pending_ids := previous.keys() - current.keys()) + len(writes) > 1
-        def matches(identity, row): return row and (row[-1] == generations[identity] if entity == "accounts" else row[-1] == (expected_gen := generations.get(identity) or "") and (bool(expected_gen) or decode_utc_timestamp(row[-2]) == decode_utc_timestamp(previous[identity].get("created_at"))))
+
+        def matches(identity, row):
+            if not row:
+                return False
+            if entity == "accounts":
+                return row[-1] == generations[identity]
+            # Legacy generations are NULL on A and empty elsewhere. Both
+            # still require the creation time to match the snapshot.
+            expected = generations.get(identity) or ""
+            if (row[-1] or "") != expected:
+                return False
+            return bool(expected) or decode_utc_timestamp(row[-2]) == decode_utc_timestamp(
+                previous[identity].get("created_at")
+            )
+
         def missing(identity=None):
             if batch:
                 raise ValueError("conflicting registry snapshots" if identity is None else f"{entity[:-1]} no longer exists: {identity}")

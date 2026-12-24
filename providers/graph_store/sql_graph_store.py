@@ -128,7 +128,8 @@ class SQLGraphStore(PoolAdapterMixin, GraphStore):
                 with open(schema_path, "r") as f:
                     schema = f.read()
                 with conn.cursor() as cur:
-                    cur.execute(self.sql_dialect.prepare_schema(schema))
+                    self.sql_dialect.prepare_namespace(cur)
+                    self.sql_dialect.apply_schema(cur, schema)
                 conn.commit()
 
     # ------------------------------------------------------------------
@@ -486,17 +487,20 @@ class SQLGraphStore(PoolAdapterMixin, GraphStore):
         finally:
             self._return_connection(conn)
 
-    def _insert_edge(self, cur, edge, ctx):
-        self._check_access(edge.account_id, ctx)
-        # Lock and validate both endpoints in this transaction. A caller
-        # cannot manufacture an own-account edge to a foreign node.
-        endpoints = {str(UUID(edge.source_id)), str(UUID(edge.target_id))}
+    @staticmethod
+    def _lock_endpoints(cur, account_id, edges):
+        """Lock distinct endpoints in UUID order and verify tenant visibility."""
+        endpoints = {str(UUID(n)) for edge in edges for n in (edge.source_id, edge.target_id)}
         cur.execute(
             """SELECT node_id FROM graph_nodes WHERE account_id = %s
                AND node_id = ANY(%s::uuid[]) ORDER BY node_id FOR UPDATE""",
-            (ctx.account_id, list(endpoints)),
+            (account_id, list(endpoints)),
         )
-        if {str(row[0]) for row in cur.fetchall()} != endpoints:
+        return {str(row[0]) for row in cur.fetchall()} == endpoints
+
+    def _insert_edge(self, cur, edge, ctx):
+        self._check_access(edge.account_id, ctx)
+        if not self._lock_endpoints(cur, ctx.account_id, (edge,)):
             raise NodeNotFoundError("edge endpoint")
         # Endpoint locks serialize updates to the same edge/target. Read the
         # previous weight so retries and weight changes only apply their delta.
@@ -584,26 +588,28 @@ class SQLGraphStore(PoolAdapterMixin, GraphStore):
         if any(e.account_id != ctx.account_id or e.edge_type != GraphEdgeType.SAME_IDENTITY
                for e in edges):
             raise ValueError("identity edge batch has wrong account or type")
-        endpoints = {str(UUID(n)) for e in edges for n in (e.source_id, e.target_id)}
         conn = self._get_connection()
         try:
             self.bind_context(conn, ctx)
             with conn.cursor() as cur:
-                cur.execute(
-                    """SELECT node_id FROM graph_nodes
-                       WHERE account_id = %s AND node_id = ANY(%s::uuid[]) FOR KEY SHARE""",
-                    (ctx.account_id, list(endpoints)),
-                )
-                if {str(row[0]) for row in cur.fetchall()} != endpoints:
+                if not self._lock_endpoints(cur, ctx.account_id, edges):
                     raise ValueError("identity endpoint missing or outside account")
+                # All writers hold the endpoint locks. Keep the first edge for
+                # repeated pairs, including duplicates across batch pages.
+                pairs = {}
+                for edge in edges:
+                    pairs.setdefault((UUID(edge.source_id), UUID(edge.target_id)), edge)
                 inserted = execute_values(
                     cur,
                     """INSERT INTO graph_edges
                        (edge_id, source_id, target_id, edge_type, weight, properties, account_id)
-                       VALUES %s ON CONFLICT (source_id, target_id, edge_type) DO NOTHING
+                       SELECT v.* FROM (VALUES %s) AS v(id, src, dst, kind, weight, props, account)
+                       WHERE NOT EXISTS (SELECT 1 FROM graph_edges e
+                           WHERE e.source_id=v.src AND e.target_id=v.dst AND e.edge_type=v.kind)
                        RETURNING target_id""",
                     [(e.edge_id, e.source_id, e.target_id, e.edge_type.value,
-                      e.weight, Json(e.properties), ctx.account_id) for e in edges],
+                      e.weight, Json(e.properties), ctx.account_id) for e in pairs.values()],
+                    template="(%s::uuid,%s::uuid,%s::uuid,%s::varchar,%s::float8,%s::jsonb,%s::varchar)",
                     page_size=500, fetch=True,
                 )
                 targets = sorted({str(row[0]) for row in inserted})

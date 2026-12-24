@@ -758,6 +758,31 @@ def test_sql_concurrent_identical_write_reuses_winner(monkeypatch):
     assert connection.rollback_calls == 1
 
 
+def test_sql_duplicate_write_does_not_depend_on_query_binding_order(monkeypatch):
+    payload = "foundation payload"
+    metadata = _foundation_metadata(payload)
+    ctx = _ctx()
+    store, connection = _sql_write_store(monkeypatch, None, (metadata.to_dict(), payload))
+
+    def reordered_scope(request, session_id):
+        return (
+            "owner_agent_id=%s AND owner_user_id=%s AND session_id=%s AND account_id=%s",
+            (request.agent_id, request.user_id, session_id, request.account_id),
+        )
+
+    monkeypatch.setattr(store, "_artifact_scope", reordered_scope)
+    assert store.write(metadata, payload, ctx) is True
+    (_, write_args), (lookup, lookup_args) = connection.cursor_value.queries
+    assert {name: write_args[name] for name in ("account_id", "session_id", "owner_user_id", "owner_agent_id")} == {
+        "account_id": ctx.account_id,
+        "session_id": ctx.session_id,
+        "owner_user_id": ctx.user_id,
+        "owner_agent_id": ctx.agent_id,
+    }
+    assert "WHERE owner_agent_id=%s AND owner_user_id=%s" in lookup
+    assert lookup_args == (ctx.agent_id, ctx.user_id, ctx.session_id, ctx.account_id, metadata.artifact_id)
+
+
 def test_sql_concurrent_conflicting_write_is_not_overwritten(monkeypatch):
     payload = "foundation payload"
     metadata = _foundation_metadata(payload)

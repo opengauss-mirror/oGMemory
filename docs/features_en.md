@@ -557,7 +557,7 @@ Scene Memory links scattered memories belonging to the same event, release, or p
 
 ### Enabling & Runtime Flow
 
-Scene Memory runs on SQL ContextFS (PostgreSQL or openGauss in `PG` compatibility mode), reusing the main SQL pool to persist scene snapshots, worker leases, idempotent notification keys, and configuration history:
+Scene Memory runs on SQL ContextFS (PostgreSQL or [openGauss](OGMEMORY_ENV_en.md#opengauss-700-version-matrix--empty-db-acceptance)), reusing the main SQL pool to persist scene snapshots, worker leases, idempotent notification keys, and configuration history:
 
 ```yaml
 scene:
@@ -1070,7 +1070,7 @@ memoryBot supports **both `storage.backend: sql` AND `storage.backend: agfs` + v
 
 | Core Memory Deployment | Canonical Memory Body | Search Index | Bot Sessions, Schedules & Tasks | Bot Uploads & Artifacts |
 | --- | --- | --- | --- | --- |
-| `storage.backend: sql` | openGauss (`PG` compatibility mode) | Same openGauss DB | SQL tables in the same DB | AGFS HTTP mount via `bot.files` |
+| `storage.backend: sql` | [openGauss](OGMEMORY_ENV_en.md#opengauss-700-version-matrix--empty-db-acceptance) | Same openGauss DB | SQL tables in the same DB | AGFS HTTP mount via `bot.files` |
 | `storage.backend: agfs` | Existing AGFS mount | Configured `vector_db` (Chroma / Milvus / openGauss, etc.) | SQL tables via `storage.connection_string` | AGFS HTTP mount via `bot.files` |
 
 > AGFS file storage supports `plugins.localfs` (persistent directory or shared volume) or `plugins.s3fs` (S3-compatible object storage sharing the same bucket/prefix with `cache_enabled: false`). Even when canonical memory uses native AGFS, memoryBot reads/writes work files through `bot.files.base_url`.

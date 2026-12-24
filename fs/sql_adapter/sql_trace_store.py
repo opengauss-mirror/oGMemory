@@ -5,13 +5,13 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+from dataclasses import dataclass
 from datetime import UTC, datetime
 
 from core.errors import before_persistent_write
 from fs.sql_adapter.dialect import (
     SQLDialect,
     infer_sql_driver_for_dialect_or_dsn,
-    resolve_sql_dialect,
 )
 from fs.sql_adapter.driver import decode_json_value
 from fs.sql_adapter.pool import PoolAdapterMixin, sql_transaction_outcome
@@ -40,22 +40,38 @@ def _json_value(value):
     return Json(value)
 
 
-def _insert_trace_session_events(
-    cur,
-    *,
-    account_id: str,
-    evidence_uri: str,
-    owner_space: str,
-    agent_id: str,
-    session_id: str,
-    after_event_index: int,
-    stop_event_index: int,
-    write_batch_id: str = "",
-    dialect: SQLDialect | None = None,
-) -> int:
+def _trace_batch_expr(dialect: SQLDialect) -> str:
+    # A-mode JSON can yield a zero-length value even though the SQL literal '' is NULL.
+    value = dialect.json_extract_text("content", "write_batch_id")
+    return f"CASE WHEN length({value}) > 0 THEN {value} END"
+
+
+@dataclass(frozen=True, kw_only=True)
+class _TurnRange:
+    account_id: str
+    session_id: str
+    owner_space: str
+    agent_id: str
+    after_event_index: int
+    stop_event_index: int
+    write_batch_id: str | None = ""
+
+    def event_filter(self, dialect: SQLDialect) -> tuple[str, tuple]:
+        """Select the same turn for the preview, aggregate and full event stream."""
+        batch_expr = _trace_batch_expr(dialect)
+        predicate = f"""account_id = %s AND session_id = %s
+          AND owner_space = %s AND agent_id {dialect.null_safe_equal_operator} %s
+          AND event_index > %s AND event_index <= %s
+          AND ({batch_expr}) {dialect.null_safe_equal_operator} NULLIF(%s, '')"""
+        return predicate, (
+            self.account_id, self.session_id, self.owner_space, self.agent_id,
+            self.after_event_index, self.stop_event_index, self.write_batch_id,
+        )
+
+
+def _insert_trace_session_events(cur, *, turn: _TurnRange, evidence_uri: str, dialect: SQLDialect) -> int:
     """Project one complete turn into its indexed event stream."""
-    d = dialect or resolve_sql_dialect("postgresql")
-    batch_expr = d.json_extract_text("content", "write_batch_id")
+    predicate, params = turn.event_filter(dialect)
     cur.execute(
         f"""
         INSERT INTO trace_session_events
@@ -64,23 +80,10 @@ def _insert_trace_session_events(
                ROW_NUMBER() OVER (ORDER BY event_index),
                content
         FROM trace_events
-        WHERE account_id = %s AND session_id = %s
-          AND owner_space = %s AND agent_id = %s
-          AND event_index > %s AND event_index <= %s
-          AND COALESCE({batch_expr}, '') = %s
+        WHERE {predicate}
         ORDER BY event_index
         """,
-        (
-            account_id,
-            evidence_uri,
-            account_id,
-            session_id,
-            owner_space,
-            agent_id,
-            after_event_index,
-            stop_event_index,
-            write_batch_id,
-        ),
+        (turn.account_id, evidence_uri, *params),
     )
     return int(cur.rowcount)
 
@@ -300,16 +303,16 @@ class SQLTraceEventStore(PoolAdapterMixin):
             raise ValueError("stop_event_index must be positive")
 
         d = self.sql_dialect
-        batch_expr = d.json_extract_text("content", "write_batch_id")
+        batch_expr = _trace_batch_expr(d)
         with self._connection_transaction() as conn:
             self._bind_tenant(conn, account_id)
             with conn.cursor() as cur:
                 cur.execute(
                     f"""
-                    SELECT event_time, COALESCE({batch_expr}, '')
+                    SELECT event_time, {batch_expr}
                     FROM trace_events
                     WHERE account_id = %s AND session_id = %s
-                      AND owner_space = %s AND agent_id = %s
+                      AND owner_space = %s AND agent_id {d.null_safe_equal_operator} %s
                       AND event_index = %s
                       AND hook_type IN ('turn_end', 'Stop')
                     """,
@@ -333,9 +336,9 @@ class SQLTraceEventStore(PoolAdapterMixin):
                         SELECT MAX(event_index)
                         FROM trace_events
                         WHERE account_id = %s AND session_id = %s
-                          AND owner_space = %s AND agent_id = %s
+                          AND owner_space = %s AND agent_id {d.null_safe_equal_operator} %s
                           AND hook_type IN ('turn_end', 'Stop') AND event_index < %s
-                          AND COALESCE({batch_expr}, '') = ''
+                          AND ({batch_expr}) IS NULL
                         """,
                         (
                             account_id,
@@ -348,16 +351,16 @@ class SQLTraceEventStore(PoolAdapterMixin):
                     previous_row = cur.fetchone()
                     prev_stop_index = previous_row[0] if previous_row else None
 
-                events, total_event_count, started_at, ended_at = self._fetch_turn_events(
-                    cur,
-                    account_id,
-                    owner_space,
-                    agent_id,
-                    session_id,
-                    int(prev_stop_index or 0),
-                    stop_event_index,
-                    write_batch_id,
+                turn = _TurnRange(
+                    account_id=account_id,
+                    session_id=session_id,
+                    owner_space=owner_space,
+                    agent_id=agent_id,
+                    after_event_index=int(prev_stop_index or 0),
+                    stop_event_index=stop_event_index,
+                    write_batch_id=write_batch_id,
                 )
+                events, total_event_count, started_at, ended_at = self._fetch_turn_events(cur, turn)
                 if not events:
                     raise RuntimeError("turn-end-bounded trace turn is empty")
 
@@ -399,18 +402,7 @@ class SQLTraceEventStore(PoolAdapterMixin):
                     """,
                     (account_id, uri),
                 )
-                _insert_trace_session_events(
-                    cur,
-                    account_id=account_id,
-                    evidence_uri=uri,
-                    owner_space=owner_space,
-                    agent_id=agent_id,
-                    session_id=session_id,
-                    after_event_index=int(prev_stop_index or 0),
-                    stop_event_index=stop_event_index,
-                    write_batch_id=write_batch_id,
-                    dialect=d,
-                )
+                _insert_trace_session_events(cur, turn=turn, evidence_uri=uri, dialect=d)
 
         return {
             "ok": True,
@@ -502,7 +494,7 @@ class SQLTraceEventStore(PoolAdapterMixin):
             return [
                 {
                     "turn_id": row[0], "uri": row[1], "account_id": row[2],
-                    "owner_space": row[3], "agent_id": row[4], "session_id": row[5],
+                    "owner_space": row[3], "agent_id": row[4] or "", "session_id": row[5],
                     "metadata": m if isinstance(m := decode_json_value(row[6], {}), dict) else {},
                     "skill_attempts": int(row[7]),
                     "assessment": a if isinstance(a := decode_json_value(row[8], {}), dict) else {},
@@ -564,7 +556,7 @@ class SQLTraceEventStore(PoolAdapterMixin):
                 "uri": row[1],
                 "account_id": row[2],
                 "owner_space": row[3],
-                "agent_id": row[4],
+                "agent_id": row[4] or "",
                 "session_id": row[5],
                 "metadata": row[6] if isinstance(row[6], dict) else {},
                 "skill_attempts": int(row[7]),
@@ -584,7 +576,7 @@ class SQLTraceEventStore(PoolAdapterMixin):
                     (ctx.account_id, evidence_uri),
                 )
                 row = cur.fetchone()
-                return bool(row and row[1] == ctx.agent_id
+                return bool(row and (row[1] or "") == ctx.agent_id
                             and (not ctx.user_id or row[0] == ctx.user_space_name()))
         finally:
             conn.rollback()
@@ -654,17 +646,17 @@ class SQLTraceEventStore(PoolAdapterMixin):
                         decoded_content = decode_json_value(content_row[0], [])
                         events_list = decoded_content if isinstance(decoded_content, list) else []
                         last_item = events_list[-1] if events_list and isinstance(events_list[-1], dict) else {}
-                        projected_count = _insert_trace_session_events(
-                            cur,
+                        turn = _TurnRange(
                             account_id=account_id,
-                            evidence_uri=evidence_uri,
                             owner_space=content_row[1],
-                            agent_id=content_row[2],
+                            agent_id=content_row[2] or "",
                             session_id=content_row[3],
                             after_event_index=int(content_row[5]),
                             stop_event_index=int(content_row[4]),
                             write_batch_id=last_item.get("write_batch_id", ""),
-                            dialect=d,
+                        )
+                        projected_count = _insert_trace_session_events(
+                            cur, turn=turn, evidence_uri=evidence_uri, dialect=d
                         )
                         if projected_count != int(content_row[6]):
                             if d.capabilities.supports_native_arrays:
@@ -1125,7 +1117,7 @@ class SQLTraceEventStore(PoolAdapterMixin):
                     """
                     SELECT capability_key
                     FROM skill_candidates
-                    WHERE account_id = %s AND agent_id = %s
+                    WHERE account_id = %s AND agent_id IS NOT DISTINCT FROM %s
                       AND capability_key IS NOT NULL
                       AND state IN ('assessed', 'processing')
                       AND COALESCE(assessment, '{}'::jsonb)
@@ -1149,7 +1141,7 @@ class SQLTraceEventStore(PoolAdapterMixin):
                     SELECT EXISTS (
                         SELECT 1
                         FROM skill_candidates
-                        WHERE account_id = %s AND agent_id = %s
+                        WHERE account_id = %s AND agent_id IS NOT DISTINCT FROM %s
                           AND capability_key IS NOT NULL
                           AND state = 'processing'
                           AND lease_until > NOW()
@@ -1160,7 +1152,7 @@ class SQLTraceEventStore(PoolAdapterMixin):
                 if bool((cur.fetchone() or (False,))[0]):
                     return []
                 eligible = """
-                    c.account_id = %s AND c.agent_id = %s
+                    c.account_id = %s AND c.agent_id IS NOT DISTINCT FROM %s
                     AND c.capability_key = %s
                     AND c.next_attempt_at <= NOW()
                     AND (
@@ -1193,7 +1185,7 @@ class SQLTraceEventStore(PoolAdapterMixin):
                         """
                         SELECT EXISTS (
                             SELECT 1 FROM skill_candidates
-                            WHERE account_id = %s AND agent_id = %s
+                            WHERE account_id = %s AND agent_id IS NOT DISTINCT FROM %s
                               AND capability_key = %s
                               AND state = 'processing' AND lease_until <= NOW()
                               AND COALESCE(assessment, '{}'::jsonb) ? 'staged_publication'
@@ -1863,7 +1855,7 @@ class SQLTraceEventStore(PoolAdapterMixin):
             self._return_connection(conn)
         return [
             {
-                "agent_id": row[0],
+                "agent_id": row[0] or "",
                 "capability_key": row[1],
                 "evidence_count": int(row[2]),
                 "distinct_session_count": int(row[3]),
@@ -2226,7 +2218,7 @@ class SQLTraceEventStore(PoolAdapterMixin):
                     JOIN skill_candidate_evidence e
                       ON e.account_id = c.account_id
                      AND e.candidate_id = c.candidate_id
-                    WHERE c.account_id = %s AND c.agent_id = %s
+                    WHERE c.account_id = %s AND c.agent_id IS NOT DISTINCT FROM %s
                       AND c.state = ANY(%s)
                     GROUP BY c.capability_key, c.state
                     ORDER BY MAX(c.updated_at) DESC
@@ -2440,35 +2432,16 @@ class SQLTraceEventStore(PoolAdapterMixin):
         return changed
 
     def _fetch_turn_events(
-        self,
-        cur,
-        account_id: str,
-        owner_space: str,
-        agent_id: str,
-        session_id: str,
-        previous_stop_index: int,
-        stop_event_index: int,
-        write_batch_id: str = "",
+        self, cur, turn: _TurnRange,
     ) -> tuple[list[dict], int, datetime | None, datetime | None]:
-        batch_expr = self.sql_dialect.json_extract_text("content", "write_batch_id")
+        predicate, params = turn.event_filter(self.sql_dialect)
         cur.execute(
             f"""
             SELECT COUNT(*), MIN(event_time), MAX(event_time)
             FROM trace_events
-            WHERE account_id = %s AND session_id = %s
-              AND owner_space = %s AND agent_id = %s
-              AND event_index > %s AND event_index <= %s
-              AND COALESCE({batch_expr}, '') = %s
+            WHERE {predicate}
             """,
-            (
-                account_id,
-                session_id,
-                owner_space,
-                agent_id,
-                previous_stop_index,
-                stop_event_index,
-                write_batch_id,
-            ),
+            params,
         )
         aggregate = cur.fetchone() or (0, None, None)
         total_event_count = int(aggregate[0] or 0)
@@ -2479,22 +2452,11 @@ class SQLTraceEventStore(PoolAdapterMixin):
                 f"""
                 SELECT event_index, hook_type, event_time, content, abstract
                 FROM trace_events
-                WHERE account_id = %s AND session_id = %s
-                  AND owner_space = %s AND agent_id = %s
-                  AND event_index > %s AND event_index <= %s
-                  AND COALESCE({batch_expr}, '') = %s
+                WHERE {predicate}
                 ORDER BY event_index
                 LIMIT 1
                 """,
-                (
-                    account_id,
-                    session_id,
-                    owner_space,
-                    agent_id,
-                    previous_stop_index,
-                    stop_event_index,
-                    write_batch_id,
-                ),
+                params,
             )
             first_row = cur.fetchone()
             suffix_limit -= 1
@@ -2502,23 +2464,11 @@ class SQLTraceEventStore(PoolAdapterMixin):
             f"""
             SELECT event_index, hook_type, event_time, content, abstract
             FROM trace_events
-            WHERE account_id = %s AND session_id = %s
-              AND owner_space = %s AND agent_id = %s
-              AND event_index > %s AND event_index <= %s
-              AND COALESCE({batch_expr}, '') = %s
+            WHERE {predicate}
             ORDER BY event_index DESC
             LIMIT %s
             """,
-            (
-                account_id,
-                session_id,
-                owner_space,
-                agent_id,
-                previous_stop_index,
-                stop_event_index,
-                write_batch_id,
-                suffix_limit,
-            ),
+            (*params, suffix_limit),
         )
         rows = list(cur.fetchall())
         rows.reverse()

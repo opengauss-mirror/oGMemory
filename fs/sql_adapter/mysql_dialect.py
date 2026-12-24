@@ -9,7 +9,7 @@ from contextlib import contextmanager, suppress
 from pathlib import Path
 from typing import Any
 
-from fs.sql_adapter.dialect import MYSQL, DialectCapabilities, SQLDialect
+from fs.sql_adapter.dialect import MYSQL, DialectCapabilities, SQLDialect, SchemaTarget, ToolResultArtifactInsert
 from fs.sql_adapter.driver import _close_quietly, decode_json_value
 from fs.sql_adapter.pool import mark_connection_unusable
 from fs.sql_adapter.schema import ACTIVE_SESSION_SCHEMA_INIT_WAIT_SECONDS, apply_mysql_schema
@@ -37,7 +37,7 @@ def _mysql_interval_expr(amount: int, unit: str) -> str:
     if (spec := _MYSQL_UNIT_MAP.get(str(unit).strip().casefold())) is None:
         raise ValueError(f"Unsupported SQL interval unit: {unit!r}")
     return f"INTERVAL {int(amount) * spec[1]} {spec[0]}"
-def _execute_insert_ignore_dup(cursor: Any, sql: str, params: tuple[Any, ...]) -> bool:
+def _execute_insert_ignore_dup(cursor: Any, sql: str, params: tuple[Any, ...] | dict[str, Any]) -> bool:
     try:
         cursor.execute(sql, params)
         return cursor.rowcount > 0
@@ -49,6 +49,7 @@ class SchemaLockTimeoutError(TimeoutError, RuntimeError):
     """Timed out waiting for a MySQL named schema lock."""
 class MySQLDialect(SQLDialect):
     """Complete MySQL 8.0.17+ dialect implementation using PyMySQL."""
+    null_safe_equal_operator = "<=>"
     name, driver_name, migration_admin_query, supports_batch_claim, lock_timeout_parameter = MYSQL, "pymysql", None, False, None
     capabilities = DialectCapabilities(False, False, False, False, False, False, False, False, _XACT_LOCK_SLOT_COUNT, None)
     def _adapt_mysql_json(self, value: Any) -> Any: return value if value is None or isinstance(value, str) else self.driver.adapt_json(getattr(value, "adapted", value))
@@ -119,13 +120,22 @@ class MySQLDialect(SQLDialect):
             cp_ddl = _MYSQL_SCHEMA_SQL.split("-- BEGIN CONTROL PLANE", 1)[1].split("-- END CONTROL PLANE", 1)[0]
             self._run_locked_ddl(cur, "ogmem:cp_schema_init", _XACT_LOCKS_DDL + cp_ddl)
         conn.commit()
-    def schema_target(self, conn: Any, raw: Any, *, in_transaction: bool) -> tuple[Any, ...] | None:
+    def schema_target(self, conn: Any, raw: Any, *, in_transaction: bool) -> SchemaTarget | None:
         del in_transaction
         with conn.cursor() as cur:
             row = self._fetch_one(cur, "SELECT @@hostname, @@port, DATABASE(), CURRENT_USER()")
         if not row or len(row) != 4 or not row[2] or not row[3]:
             return None
-        return (self.name, ("unix", us, int(row[1] or 0)) if isinstance(us := getattr(raw, "unix_socket", None), str) and us else ("tcp", str(row[0] or getattr(raw, "host", "")), int(row[1]) if row[1] not in (None, "") else int(getattr(raw, "port", 3306))), str(row[2]), str(row[3]))
+        host, port, database, role = row
+        socket = getattr(raw, "unix_socket", None)
+        if isinstance(socket, str) and socket:
+            endpoint = ("unix", socket, int(port or 0))
+        else:
+            number = int(port) if port not in (None, "") else int(getattr(raw, "port", 3306))
+            endpoint = ("tcp", str(host or getattr(raw, "host", "")), number)
+        key = (self.name, endpoint, str(database), str(role))
+        return SchemaTarget(key, key)
+
     def validate_connection(self, cursor: Any) -> None:
         if not (version := str(row[0] if (row := self._fetch_one(cursor, "SELECT VERSION()")) else "").strip()):
             raise RuntimeError("MySQL server version could not be determined")
@@ -266,7 +276,22 @@ class MySQLDialect(SQLDialect):
     def table_exists(self, cursor: Any, table_name: str) -> bool: return self._fetch_one(cursor, "SELECT 1 FROM information_schema.tables WHERE table_schema = DATABASE() AND table_name = %s LIMIT 1", (table_name,)) is not None
     def insert_session_archive(self, cursor: Any, values: tuple[Any, ...]) -> None: _execute_insert_ignore_dup(cursor, "INSERT INTO session_archives (archive_id, session_id, account_id, abstract, overview, messages, metadata, created_at, owner_user_id, owner_agent_id) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)", (*values[:5], self._adapt_mysql_json(values[5]), self._adapt_mysql_json(values[6]), self.driver.adapt_timestamp(values[7]), *values[8:]))
     def upsert_relation_edge(self, cursor: Any, values: tuple[Any, ...]) -> None: cursor.execute("INSERT INTO relation_edges (from_uri, to_uri, relation_type, weight, reason, account_id) VALUES (%s, %s, %s, %s, %s, %s) ON DUPLICATE KEY UPDATE weight=%s, reason=%s, updated_at=NOW(6)", (*values, values[3], values[4]))
-    def insert_tool_result_artifact(self, cursor: Any, values: tuple[Any, ...]) -> bool: return _execute_insert_ignore_dup(cursor, "INSERT INTO tool_result_artifacts (account_id, session_id, owner_user_id, owner_agent_id, artifact_id, output_text, metadata, content_sha256, created_at) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)", (*values[:6], self._adapt_mysql_json(values[6]), values[7], self.driver.adapt_timestamp(values[8])))
+    def insert_tool_result_artifact(self, cursor: Any, artifact: ToolResultArtifactInsert) -> bool:
+        params = artifact.sql_parameters()
+        params["metadata"] = self._adapt_mysql_json(artifact.metadata)
+        params["created_at"] = self.driver.adapt_timestamp(artifact.created_at)
+        return _execute_insert_ignore_dup(
+            cursor,
+            """
+            INSERT INTO tool_result_artifacts
+                (account_id, session_id, owner_user_id, owner_agent_id,
+                 artifact_id, output_text, metadata, content_sha256, created_at)
+            VALUES (%(account_id)s, %(session_id)s, %(owner_user_id)s, %(owner_agent_id)s,
+                    %(artifact_id)s, %(output_text)s, %(metadata)s, %(content_sha256)s, %(created_at)s)
+            """,
+            params,
+        )
+
     def insert_audit_log(self, cursor: Any, values: tuple[Any, ...]) -> None: _execute_insert_ignore_dup(cursor, "INSERT INTO cp_audit_logs (log_id, account_id, actor, target, action, timestamp, result, trace_id, details) VALUES (%s, %s, %s, %s, %s, COALESCE(%s, NOW(6)), %s, %s, %s)", (*values[:5], self.driver.adapt_timestamp(values[5]), *values[6:8], self._adapt_mysql_json(values[8])))
     def insert_trace_event(self, cursor: Any, values: tuple[Any, ...]) -> tuple[bool, Any | None]:
         n = (*values[:7], self.driver.adapt_timestamp(values[7]), self._adapt_mysql_json(values[8]), *values[9:])

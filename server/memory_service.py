@@ -6709,7 +6709,7 @@ class MemoryService:
                     raise SessionMutationBusyError("session mutation dialect discovery unavailable") from exc
                 raise
             with SQLContextFS.configured_session_mutation_lock(
-                self._cfg.sql_connection_string, ctx, dialect=pool.sql_dialect.name,
+                pool.connection_string, ctx, dialect=pool.sql_dialect.name,
                 slots=pool.session_mutation_slots, timeout_seconds=max(0, deadline - time.monotonic()),
             ) as guard:
                 try:

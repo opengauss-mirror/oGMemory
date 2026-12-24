@@ -15,11 +15,14 @@ from core.resource_models import DocumentResource
 from core.tenant_scope import account_fence_key, current_tenant_scope
 from fs.sql_adapter.dialect import require_psycopg2_dialect
 from fs.sql_adapter.pool import PoolAdapterMixin, SharedConnectionPool, validate_runtime_role
+from fs.sql_adapter.schema import schema_initialization_cursor
 from server.knowledge_base_repository import KnowledgeBaseRepository, knowledge_base_lock_id
 from server.resource_rls import resource_policy_sql
 
 _SCHEMA_LOCK = int.from_bytes(b"ogmdocrs", "big", signed=True)
 _CLEANUP_SLOT = Lock()
+_RESOURCE_TEXT_LIMIT = 255
+_RESOURCE_TABLES = ("document_resource_bindings", "document_resource_pending_uploads")
 
 
 class DocumentResourceStoreError(RuntimeError):
@@ -47,16 +50,21 @@ class SQLDocumentResourceStore:
             "knowledge_base_connection", default=None
         )
         self.catalog = KnowledgeBaseRepository(self._transaction)
-        with pool.schema_connection() as conn, conn.cursor() as cur:
-            cur.execute("SELECT pg_advisory_xact_lock(%s)", (_SCHEMA_LOCK,))
-            self.catalog.ensure_schema(cur)
-            cur.execute("""
+        with pool.schema_connection() as conn, conn, schema_initialization_cursor(
+            conn, pool.sql_dialect, lock_key=_SCHEMA_LOCK,
+        ) as cur:
+            dialect = pool.sql_dialect
+            self.catalog.ensure_schema(cur, dialect)
+            text_type, text_upgrade = dialect.bounded_text_ddl(cur, _RESOURCE_TEXT_LIMIT, tuple(
+                (table, column) for table in _RESOURCE_TABLES for column in ("filename", "media_type")
+            ))
+            cur.execute(f"""
                 CREATE TABLE IF NOT EXISTS document_resource_bindings (
                     account_id VARCHAR(128) NOT NULL,
                     knowledge_base_id VARCHAR(36) NOT NULL,
                     resource_id VARCHAR(36) NOT NULL,
-                    filename VARCHAR(255) NOT NULL,
-                    media_type VARCHAR(255) NOT NULL,
+                    filename {text_type} NOT NULL,
+                    media_type {text_type} NOT NULL,
                     backend VARCHAR(64) NOT NULL DEFAULT 'external/ragflow',
                     dataset_id VARCHAR(128) NOT NULL,
                     document_id VARCHAR(128) NOT NULL,
@@ -67,13 +75,13 @@ class SQLDocumentResourceStore:
                         REFERENCES knowledge_bases(account_id, knowledge_base_id, backend, namespace)
                 )
             """)
-            cur.execute("""
+            cur.execute(f"""
                 CREATE TABLE IF NOT EXISTS document_resource_pending_uploads (
                     account_id VARCHAR(128) NOT NULL,
                     knowledge_base_id VARCHAR(36) NOT NULL,
                     resource_id VARCHAR(36) NOT NULL,
-                    filename VARCHAR(255) NOT NULL,
-                    media_type VARCHAR(255) NOT NULL,
+                    filename {text_type} NOT NULL,
+                    media_type {text_type} NOT NULL,
                     backend VARCHAR(64) NOT NULL,
                     dataset_id VARCHAR(128) NOT NULL,
                     document_id VARCHAR(128) NOT NULL,
@@ -82,8 +90,10 @@ class SQLDocumentResourceStore:
                         REFERENCES knowledge_bases(account_id, knowledge_base_id, backend, namespace)
                 )
             """)
-            for table in ("document_resource_bindings", "document_resource_pending_uploads"):
+            for table in _RESOURCE_TABLES:
                 self._upgrade_resource_binding(cur, table, legacy_default_bases)
+            if text_upgrade:
+                cur.execute(text_upgrade)
             cur.execute("""
                 CREATE INDEX IF NOT EXISTS idx_document_resource_provider_id
                     ON document_resource_bindings (account_id, backend, dataset_id, document_id);
@@ -95,7 +105,6 @@ class SQLDocumentResourceStore:
                     WHERE knowledge_base_id IS NULL;
             """)
             cur.execute(resource_policy_sql(pool.sql_dialect.name))
-            conn.commit()
 
     @staticmethod
     def _upgrade_resource_binding(cur: Any, table: str, legacy_defaults: tuple[KnowledgeBase, ...]) -> None:

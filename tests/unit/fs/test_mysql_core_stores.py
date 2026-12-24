@@ -359,7 +359,9 @@ def test_mysql_tool_result_artifact_store_without_psycopg2(monkeypatch):
 
     assert store.write(meta, payload, ctx) is False
     assert "INSERT INTO tool_result_artifacts" in cur.executed[0][0]
-    assert isinstance(cur.executed[0][1][6], str) and isinstance(cur.executed[0][1][8], datetime) and cur.executed[0][1][8].tzinfo is None
+    write_params = cur.executed[0][1]
+    assert json.loads(write_params["metadata"]) == meta.to_dict()
+    assert isinstance(write_params["created_at"], datetime) and write_params["created_at"].tzinfo is None
     assert not any("SET LOCAL" in sql for sql, _ in cur.executed)
 
     got_meta, got_text = store.read_all(meta.artifact_id, "s1", ctx)

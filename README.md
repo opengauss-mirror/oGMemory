@@ -329,7 +329,7 @@ This paired OpenClaw CE evaluation measured weighted task success of 70.00% with
 ### Prerequisites
 
 - **Python 3.11+**
-- **An existing openGauss database in PG compatibility mode** for the default local setup
+- An existing [openGauss](docs/OGMEMORY_ENV_en.md#opengauss-700-version-matrix--empty-db-acceptance) database for the default local setup
 - **PostgreSQL** with [pgvector](https://github.com/pgvector/pgvector) extension (for PostgreSQL mode)
 - **LLM and embedding endpoints** with credentials and a matching embedding dimension
 - **Docker** (optional, for containerized deployment)

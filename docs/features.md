@@ -559,7 +559,7 @@ graph:
 
 ### 启用与运行机制
 
-场景记忆基于 SQL ContextFS（支持 PostgreSQL 与 `PG` 兼容模式的 openGauss），复用主连接池持久化场景快照、任务租约、通知去重键和配置历史：
+场景记忆基于 SQL ContextFS（支持 PostgreSQL 与 [openGauss](OGMEMORY_ENV.md#opengauss-700-版本兼容性与空库验收)），复用主连接池持久化场景快照、任务租约、通知去重键和配置历史：
 
 ```yaml
 scene:
@@ -1071,7 +1071,7 @@ memoryBot 同时支持 **`storage.backend: sql`** 与 **`storage.backend: agfs` 
 
 | 记忆后端模式 | 记忆正文 | 检索索引 | Bot 会话、计划与任务状态 | Bot 上传与成果文件 |
 | --- | --- | --- | --- | --- |
-| `storage.backend: sql` | openGauss（PG 兼容模式） | 同库 openGauss | 同库 SQL 表 | `bot.files` 指定的 AGFS HTTP 挂载 |
+| `storage.backend: sql` | [openGauss](OGMEMORY_ENV.md#opengauss-700-版本兼容性与空库验收) | 同库 openGauss | 同库 SQL 表 | `bot.files` 指定的 AGFS HTTP 挂载 |
 | `storage.backend: agfs` | 沿用现有 AGFS 挂载 | 沿用 `vector_db`（Chroma / Milvus / openGauss 等） | `storage.connection_string` 指定的 SQL 表 | `bot.files` 指定的 AGFS HTTP 挂载 |
 
 > AGFS 挂载文件支持 `plugins.localfs`（持久目录或共享卷）或 `plugins.s3fs`（对象存储，各 AGFS 实例指向同一桶/前缀并设置 `cache_enabled: false`）。即使核心记忆使用原生 AGFS 模式，memoryBot 工作文件仍通过 `bot.files.base_url` 的 HTTP 地址读写。

@@ -269,10 +269,10 @@ def _step4_database(args) -> tuple[dict, dict]:
             if sql_dialect == "opengauss":
                 if not check_opengauss_compatibility(conn_str):
                     db["ready"] = False
-                    print(fail("Cannot validate openGauss PG compatibility; local setup cannot continue"))
-                    print(info("Use a database created with: CREATE DATABASE ogmemory DBCOMPATIBILITY 'PG';"))
+                    print(fail("Cannot validate openGauss SQL compatibility; local setup cannot continue"))
+                    print(info("Use a database created with: CREATE DATABASE ogmemory OWNER <application_role>;"))
                     return vdb, db
-                print(ok("openGauss PG compatibility verified"))
+                print(ok("openGauss SQL compatibility verified"))
         else:
             db["reachable"] = False
             print(warn(f"{sql_dialect} not reachable — ensure it is running"))

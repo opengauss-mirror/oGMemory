@@ -2,6 +2,7 @@
 
 import json
 import os
+from contextlib import closing
 from dataclasses import replace
 from datetime import UTC, datetime
 from uuid import uuid4
@@ -23,6 +24,8 @@ from session.session_manager import SessionManager
 from session.session_state import SessionState
 from session.sql_archive_store import SQLSessionArchiveStore
 
+pytestmark = pytest.mark.integration
+
 
 @pytest.fixture(params=["postgresql", "opengauss"])
 def schema_database(request):
@@ -35,7 +38,9 @@ def schema_database(request):
     control.autocommit = True
     with control.cursor() as cursor:
         cursor.execute(sql.SQL("CREATE SCHEMA {}").format(sql.Identifier(name)))
-    isolated_dsn = psycopg2.extensions.make_dsn(dsn, options=f"-c search_path={name}")
+    # PostgreSQL installs pgvector in public. Keep test objects in the disposable schema.
+    path = f"{name},public" if dialect == "postgresql" else name
+    isolated_dsn = psycopg2.extensions.make_dsn(dsn, options=f"-c search_path={path}")
     prior_ensured = set(schema_module._schema_ensured)
     schema_module._schema_ensured.clear()
     pool = SharedConnectionPool(isolated_dsn, pool_size=1, dialect=dialect)
@@ -71,16 +76,26 @@ def owner_columns(pool, schema_name):
         pool.return_connection(conn)
 
 
-def assert_owner_columns(columns):
+def is_default_a(pool):
+    if pool.dialect != "opengauss":
+        return False
+    with closing(psycopg2.connect(pool.connection_string)) as conn, conn.cursor() as cur:
+        return pool.sql_dialect.validate_connection(cur) == "A"
+
+
+def assert_owner_columns(columns, pool):
     assert [row[0] for row in columns] == ["owner_agent_id", "owner_user_id"]
-    assert all(row[1:4] == ("character varying", 128, "NO") and "''" in row[4] for row in columns)
+    if is_default_a(pool):
+        assert all(row[1:4] == ("nvarchar2", 128, "YES") for row in columns)
+    else:
+        assert all(row[1:4] == ("character varying", 128, "NO") and "''" in row[4] for row in columns)
 
 
 def test_new_schema_and_reapplication_keep_owner_column_contract(schema_database):
     dialect, name, pool = schema_database
     SQLContextFS(pool=pool)
     first = owner_columns(pool, name)
-    assert_owner_columns(first)
+    assert_owner_columns(first, pool)
     reapply_schema(pool, dialect)
     assert owner_columns(pool, name) == first
 
@@ -99,14 +114,14 @@ def test_legacy_archive_upgrade_preserves_rows_and_adds_both_owners(schema_datab
                 "PRIMARY KEY (account_id, session_id, archive_id))"
             )
             cursor.execute(
-                "INSERT INTO session_archives (archive_id,session_id,account_id,abstract,messages) "
-                "VALUES ('legacy-archive','legacy-session','legacy-account','keep-me','[]')"
+                "INSERT INTO session_archives (archive_id,session_id,account_id,abstract,overview,messages) "
+                "VALUES ('legacy-archive','legacy-session','legacy-account','keep-me','legacy overview','[]')"
             )
         conn.commit()
     finally:
         pool.return_connection(conn)
     SQLSessionArchiveStore(pool=pool)
-    assert_owner_columns(owner_columns(pool, name))
+    assert_owner_columns(owner_columns(pool, name), pool)
     reapply_schema(pool, dialect)
     conn = pool.get_connection()
     try:
@@ -116,10 +131,74 @@ def test_legacy_archive_upgrade_preserves_rows_and_adds_both_owners(schema_datab
                 "SELECT abstract, owner_user_id, owner_agent_id FROM session_archives "
                 "WHERE archive_id='legacy-archive'"
             )
-            assert cursor.fetchone() == ("keep-me", "", "")
+            empty = None if is_default_a(pool) else ""
+            assert cursor.fetchone() == ("keep-me", empty, empty)
     finally:
         conn.rollback()
         pool.return_connection(conn)
+
+
+    store = SQLSessionArchiveStore(pool=pool)
+    ctx = RequestContext("legacy-account", "reader", "agent", "legacy-session", "trace")
+    assert store.get_session_owner(ctx.session_id, ctx) is None
+    assert store.delete_session_archives(ctx.session_id, ctx) == 0
+    assert store.delete_session_archives(ctx.session_id, replace(ctx, role="ADMIN")) == 1
+
+
+def test_legacy_user_key_survives_schema_upgrade(schema_database):
+    from server.sql_control_plane_store import SQLControlPlaneStore
+
+    dialect, _, pool = schema_database
+    store = SQLControlPlaneStore(pool=pool)
+    path = store.users_path("acct")
+    store.write_json(path, {"users": {"reader": {"key": "test-value", "created_at": "2026-01-01"}}})
+    reapply_schema(pool, dialect)
+    assert store.read_json(path, {})["users"]["reader"]["key"] == "test-value"
+
+
+def test_empty_fields_and_character_limit(schema_database):
+    from core.models import RelationEdge
+    from fs.sql_adapter.sql_trace_store import SQLTraceEventStore
+    from providers.relation_store.sql_relation_store import SQLRelationStore
+    from server.sql_control_plane_store import SQLControlPlaneStore
+
+    _, _, pool = schema_database
+    ctx = RequestContext("text-test", "reader", "agent", "session", "trace")
+    fs = SQLContextFS(pool=pool)
+    prefix = "ctx://text-test/users/reader/memories/entities/"
+    uri = prefix + "中" * (512 - len(prefix))
+    node = ContextNode(uri, "MEMORY", "entity", 2, "user:reader", "", "", "")
+    fs.write_node(node, ctx)
+    assert fs.read_node(uri, ctx).overview == ""
+    with pytest.raises(psycopg2.errors.StringDataRightTruncation):
+        fs.write_node(replace(node, uri=uri + "多"), ctx)
+
+    target = prefix + "target"
+    fs.write_node(replace(node, uri=target), ctx)
+    edges = SQLRelationStore(pool=pool, edge_projection_profile_id="text-test")
+    edge = RelationEdge(uri, target, "extends", 1.0, "")
+    edges.upsert_edges([edge], ctx)
+    edges.upsert_edges([edge], ctx)
+    assert edges.get_one_hop(uri, ctx)[0].reason == ""
+
+    archive = SQLSessionArchiveStore(pool=pool)
+    for archive_id in ("visible", "merged"):
+        assert archive.write_archive(ctx.session_id, "", "", [], ctx, archive_id=archive_id).success
+    assert archive.mark_archive_merged(ctx.session_id, "merged", ctx, "visible")
+    since = datetime(2000, 1, 1, tzinfo=UTC)
+    for entries in (archive.list_archives(ctx.session_id, ctx), archive.list_archives_since(since, ctx)):
+        assert [(entry.archive_id, entry.abstract) for entry in entries] == [("visible", "")]
+    assert archive.read_archive_by_id("visible", ctx).archive_id == "visible"
+    assert archive.read_archive_by_id("visible", replace(ctx, agent_id="other")) is None
+    assert archive.read_archive_by_id("visible", replace(ctx, user_id="other")) is None
+
+    trace = SQLTraceEventStore(pool=pool)
+    assert trace.insert(event_id="empty-event", account_id=ctx.account_id, owner_space="user:reader",
+                        agent_id="agent", session_id="session", hook_type="event", content={})["inserted"]
+    audit = SQLControlPlaneStore(pool=pool)
+    path = audit.audit_logs_path(ctx.account_id)
+    audit.write_json(path, {"events": [{"log_id": "empty-log", "timestamp": since.isoformat()}]})
+    assert audit.read_json(path, {})["events"][0]["actor"] == ""
 
 
 def test_unrelated_ddl_failure_is_not_acknowledged_as_schema_success(schema_database):
