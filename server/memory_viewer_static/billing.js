@@ -551,8 +551,12 @@ window.billingPanel = (() => {
       draft.edits.forEach(({ index, value }) => { draftFields[index].value = value; });
     } else if (draft) {
       // A newer policy must be reviewed before applying an older draft.
-      const values = draft.edits.map(({ value }) => value);
-      setStatus('费率规则已变化，旧草稿未自动应用。原输入：' + values.join(' / '), 'error');
+      const values = draft.edits.map(({ index, value }) => {
+        const field = draftFields[index];
+        const label = field.labels?.[0]?.textContent.trim() || field.id;
+        return label + '：' + (value === '' ? '（空）' : value);
+      });
+      setStatus('费率规则已变化，旧草稿未自动应用。原输入：' + values.join('；'), 'error');
     }
   }
 

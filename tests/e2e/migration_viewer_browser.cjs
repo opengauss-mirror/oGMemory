@@ -37,6 +37,68 @@ async function viewer(t, api, options = {}, start = '/memory-viewer/migration?em
   return page;
 }
 
+function pausedMigration(t, id, kind = 'import') {
+  let release, completed = false;
+  const held = new Promise(resolve => { release = resolve; });
+  t.after(() => release());
+  const running = {id,kind,status:'running',phase:'merging',created_at:time};
+  const complete = {...running,status:'succeeded',phase:'complete',updated_at:time+1,result:{}};
+  const endpoint = 'jobs/' + id;
+  return {
+    get completed() { return completed; },
+    release,
+    async api(route, requestedEndpoint) {
+      if (requestedEndpoint === 'status') return route.fulfill({json:status([completed ? complete : running])});
+      assert.equal(requestedEndpoint, endpoint);
+      await held;
+      completed = true;
+      return route.fulfill({json:complete});
+    },
+    async open(page) {
+      await Promise.all([
+        page.waitForRequest(request => request.method() === 'GET'
+          && new URL(request.url()).pathname === '/api/v1/migration/' + endpoint, {timeout:requestTimeout}),
+        page.getByRole('link', {name:'导入导出'}).click(),
+      ]);
+    },
+  };
+}
+
+// Arm only after the previous view has rendered, immediately before its refresh.
+// The intercepted request, not its ordinal or path alone, identifies the held response.
+async function pauseNextRequest(t, page, matchUrl, reply) {
+  let release, capture;
+  const held = new Promise(resolve => { release = resolve; });
+  const captured = new Promise(resolve => { capture = resolve; });
+  t.after(() => release());
+  await page.route(matchUrl, async route => {
+    capture(route.request());
+    await held;
+    return reply(route);
+  }, {times:1});
+  return {
+    release,
+    async captureDuring(action) {
+      let timer;
+      const timeout = new Promise((_, reject) => {
+        timer = setTimeout(() => reject(new Error('Timed out waiting for paused request')), requestTimeout);
+      });
+      try {
+        const [request] = await Promise.all([Promise.race([captured, timeout]), action()]);
+        assert.equal(request.method(), 'GET');
+        return request;
+      } finally {
+        clearTimeout(timer);
+      }
+    },
+    async releaseAndWait(request) {
+      const response = page.waitForResponse(response => response.request() === request, {timeout:requestTimeout});
+      release();
+      await (await response).finished();
+    },
+  };
+}
+
 async function submitRootLogin(page, panel) {
   await panel.locator('#root-key').fill('root-key');
   await Promise.all([
@@ -138,31 +200,16 @@ test('canceling browser back restores the draft URL after the forward history is
 
 for (const kind of ['import', 'recover']) {
   test(`the viewer reloads memory after migration ${kind} succeeds`, async t => {
-    let finishJob;
-    const held = new Promise(resolve => { finishJob = resolve; });
-    t.after(() => finishJob());
-    const running = {id:'target-change',kind,status:'running',phase:'merging',created_at:time};
-    const complete = {...running,status:'succeeded',phase:'complete',updated_at:time+1,result:{}};
-    let completed = false;
-    const page = await viewer(t, async (route, endpoint) => {
-      if (endpoint === 'status') return route.fulfill({json:status([completed ? complete : running])});
-      assert.equal(endpoint, 'jobs/target-change');
-      await held;
-      completed = true;
-      return route.fulfill({json:complete});
-    }, {}, '/memory-viewer/');
+    const migration = pausedMigration(t, 'target-change', kind);
+    const page = await viewer(t, migration.api, {}, '/memory-viewer/');
     const tree = page.locator('#hierarchy-tree');
     await tree.getByText('tester', {exact:true}).waitFor();
     await page.route(url => url.pathname === '/api/v1/memory-viewer/scope', route => {
-      return route.fulfill({json:{account_id:'test',user_id:completed ? 'updated-user' : 'tester',agents:[]}});
+      return route.fulfill({json:{account_id:'test',user_id:migration.completed ? 'updated-user' : 'tester',agents:[]}});
     });
-    await Promise.all([
-      page.waitForRequest(request => new URL(request.url()).pathname === '/api/v1/migration/jobs/target-change',
-        {timeout:requestTimeout}),
-      page.getByRole('link', {name:'导入导出'}).click(),
-    ]);
+    await migration.open(page);
     await page.getByRole('button', {name:'记忆',exact:true}).click();
-    finishJob();
+    migration.release();
     await tree.getByText('updated-user', {exact:true}).waitFor();
     assert.equal(await tree.getByText('tester', {exact:true}).count(), 0);
   });
@@ -446,38 +493,23 @@ for (const [view, refreshButton, endpoint, oldSelector, newValue] of [
 
 for (const directoryFailure of [true, false]) {
   test('migration closes task details and restores keyboard focus to task refresh / failed=' + directoryFailure, async t => {
-    let finishJob;
-    let completed = false;
-    const held = new Promise(resolve => { finishJob = resolve; });
-    t.after(() => finishJob());
-    const running = {id:'target-change',kind:'import',status:'running',phase:'merging',created_at:time};
-    const complete = {...running,status:'succeeded',phase:'complete',updated_at:time+1,result:{}};
-    const page = await viewer(t, async (route, endpoint) => {
-      if (endpoint === 'status') return route.fulfill({json:status([running])});
-      assert.equal(endpoint, 'jobs/target-change');
-      await held;
-      completed = true;
-      return route.fulfill({json:complete});
-    }, {}, '/memory-viewer/');
+    const migration = pausedMigration(t, 'target-change');
+    const page = await viewer(t, migration.api, {}, '/memory-viewer/');
     await page.locator('#hierarchy-tree').getByText('tester', {exact:true}).waitFor();
     await page.evaluate(() => sessionStorage.setItem('ogmemory-viewer-api-key', 'test-key'));
     await page.reload();
     await page.locator('#hierarchy-tree').getByText('tester', {exact:true}).waitFor();
     await page.route(url => url.pathname === '/api/v1/memory-viewer/tasks', route =>
-      route.fulfill({json:{tasks:[{task_id:completed ? 'new-task' : 'old-task',task_type:'memory_index',status:'pending'}]}}));
+      route.fulfill({json:{tasks:[{task_id:migration.completed ? 'new-task' : 'old-task',task_type:'memory_index',status:'pending'}]}}));
     await page.route(url => url.pathname === '/api/v1/memory-viewer/scope', route =>
       route.fulfill(directoryFailure ? {status:503,json:{error:'目录暂不可用'}}
         : {json:{account_id:'test',user_id:'tester',agents:[]}}));
-    await Promise.all([
-      page.waitForRequest(request => new URL(request.url()).pathname === '/api/v1/migration/jobs/target-change',
-        {timeout:requestTimeout}),
-      page.getByRole('link', {name:'导入导出'}).click(),
-    ]);
+    await migration.open(page);
     await page.locator('.app-sidebar [data-view="tasks"]').click();
     await page.getByRole('button', {name:'old-task'}).click();
     const dialog = page.locator('#task-detail-dialog');
     await dialog.waitFor();
-    finishJob();
+    migration.release();
     await dialog.waitFor({state:'hidden'});
     if (directoryFailure) await page.locator('#directory-refresh-status').getByText('目录暂不可用', {exact:false}).waitFor();
     else await page.getByRole('button', {name:'new-task'}).waitFor();
@@ -488,23 +520,13 @@ for (const directoryFailure of [true, false]) {
 
 for (const focusCase of ['success', 'failed', 'no-dialog', 'hidden-view']) {
   test('migration restores focus only when closing a visible billing detail / ' + focusCase, async t => {
-    let finishJob, completed = false;
-    const held = new Promise(resolve => { finishJob = resolve; });
-    t.after(() => finishJob());
-    const running = {id:'billing-target-change',kind:'import',status:'running',phase:'merging',created_at:time};
-    const complete = {...running,status:'succeeded',phase:'complete',updated_at:time+1,result:{}};
-    const page = await viewer(t, async (route, endpoint) => {
-      if (endpoint === 'status') return route.fulfill({json:status([running])});
-      assert.equal(endpoint, 'jobs/billing-target-change');
-      await held;
-      completed = true;
-      return route.fulfill({json:complete});
-    }, {}, '/memory-viewer/');
+    const migration = pausedMigration(t, 'billing-target-change');
+    const page = await viewer(t, migration.api, {}, '/memory-viewer/');
     await page.locator('#hierarchy-tree').getByText('tester', {exact:true}).waitFor();
     await page.evaluate(() => sessionStorage.setItem('ogmemory-viewer-api-key', 'test-key'));
     await page.route(url => url.pathname === '/api/v1/memory-viewer/scope', route => {
-      if (completed && focusCase === 'failed') return route.fulfill({status:503,json:{error:'目录暂不可用'}});
-      return route.fulfill({json:{account_id:'test',user_id:completed ? 'updated-user' : 'tester',
+      if (migration.completed && focusCase === 'failed') return route.fulfill({status:503,json:{error:'目录暂不可用'}});
+      return route.fulfill({json:{account_id:'test',user_id:migration.completed ? 'updated-user' : 'tester',
         agents:[],role:'ROOT',role_control_active:true,billing_enabled:true}});
     });
     const apiEndpoint = endpoint => url => url.pathname === '/api/v1/billing/' + endpoint;
@@ -514,16 +536,12 @@ for (const focusCase of ['success', 'failed', 'no-dialog', 'hidden-view']) {
     await page.route(apiEndpoint('usage'), route => {
       const raw = new URL(route.request().url()).searchParams.get('granularity') === 'raw';
       if (!raw) return route.fulfill({json:{total_credits:10,series:[]}});
-      const name = completed ? 'new-user' : 'old-user';
+      const name = migration.completed ? 'new-user' : 'old-user';
       return route.fulfill({json:{events:[{event_id:name,user_id:name,meter_key:'op.memory.search'}]}});
     });
     await page.reload();
     await page.locator('#hierarchy-tree').getByText('tester', {exact:true}).waitFor();
-    await Promise.all([
-      page.waitForRequest(request => new URL(request.url()).pathname === '/api/v1/migration/jobs/billing-target-change',
-        {timeout:requestTimeout}),
-      page.getByRole('link', {name:'导入导出'}).click(),
-    ]);
+    await migration.open(page);
     await page.locator('.app-sidebar [data-view="billing"]').click();
     await page.locator('#billing-kpi-credits').getByText('10.0 Credits').waitFor();
     await page.locator('#billing-tab-usage').click();
@@ -542,7 +560,7 @@ for (const focusCase of ['success', 'failed', 'no-dialog', 'hidden-view']) {
       await page.locator('#billing-view').waitFor({state:'hidden'});
       assert(await dialog.isVisible());
     }
-    finishJob();
+    migration.release();
     await dialog.waitFor({state:'hidden'});
     if (focusCase === 'failed') {
       await page.locator('#directory-refresh-status').getByText('目录暂不可用', {exact:false}).waitFor();
@@ -567,30 +585,15 @@ for (const edited of [false, true]) {
   for (const versionChanged of [false, true]) {
     test('suspended rate draft tracks only actual edits while catalog refresh is pending / edited=' + edited
         + ' / version changed=' + versionChanged, async t => {
-      let finishJob, completed = false;
-      const held = new Promise(resolve => { finishJob = resolve; });
-      let releaseCatalog, catalogReads = 0;
-      const pendingCatalog = new Promise(resolve => { releaseCatalog = resolve; });
-      t.after(() => { finishJob(); releaseCatalog(); });
-      const running = {id:'rate-target-change',kind:'import',status:'running',phase:'merging',created_at:time};
-      const complete = {...running,status:'succeeded',phase:'complete',updated_at:time+1,result:{}};
-      const page = await viewer(t, async (route, endpoint) => {
-        if (endpoint === 'status') return route.fulfill({json:status([running])});
-        assert.equal(endpoint, 'jobs/rate-target-change');
-        await held;
-        completed = true;
-        return route.fulfill({json:complete});
-      }, {}, '/memory-viewer/');
+      const migration = pausedMigration(t, 'rate-target-change');
+      const page = await viewer(t, migration.api, {}, '/memory-viewer/');
       await page.locator('#hierarchy-tree').getByText('tester', {exact:true}).waitFor();
       await page.evaluate(() => sessionStorage.setItem('ogmemory-viewer-api-key', 'test-key'));
       await page.route(url => url.pathname === '/api/v1/memory-viewer/scope', route =>
         route.fulfill({json:{account_id:'test',user_id:'tester',agents:[],role:'ROOT',
           role_control_active:true,billing_enabled:true}}));
       const apiEndpoint = endpoint => url => url.pathname === '/api/v1/billing/' + endpoint;
-      await page.route(apiEndpoint('pricing'), async route => {
-        catalogReads += 1;
-        const old = !completed;
-        if (catalogReads === 3) await pendingCatalog;
+      const pricingData = old => {
         const capability = {id:'op.memory.search',label:old ? 'old label' : 'new label',
           quota_exempt:!old};
         const version = !old && versionChanged ? 2 : 1;
@@ -599,18 +602,16 @@ for (const edited of [false, true]) {
           metric:'calls',editable_metrics:['calls','chars'],base_credits_decimal:'1',
           unit_step_decimal:old ? '1' : '2',step_credits_decimal:'1',
           formula:old ? 'old-rule' : 'fresh-rule'};
-        return route.fulfill({json:{rate_card_version:version,rules:[rule],capabilities:[capability]}});
-      });
+        return {rate_card_version:version,rules:[rule],capabilities:[capability]};
+      };
+      await page.route(apiEndpoint('pricing'), route =>
+        route.fulfill({json:pricingData(!migration.completed)}));
       await page.route(apiEndpoint('summary'), route => route.fulfill({json:{breakdown:[]}}));
       await page.route(apiEndpoint('usage'), route => route.fulfill({json:{total_credits:10,series:[]}}));
       await page.route(apiEndpoint('quota'), route => route.fulfill({json:{}}));
       await page.reload();
       await page.locator('#hierarchy-tree').getByText('tester', {exact:true}).waitFor();
-      await Promise.all([
-        page.waitForRequest(request => new URL(request.url()).pathname === '/api/v1/migration/jobs/rate-target-change',
-          {timeout:requestTimeout}),
-        page.getByRole('link', {name:'导入导出'}).click(),
-      ]);
+      await migration.open(page);
       await page.locator('.app-sidebar [data-view="billing"]').click();
       await page.locator('#billing-kpi-credits').getByText('10.0 Credits').waitFor();
       await page.locator('#billing-tab-pricing').click();
@@ -618,32 +619,34 @@ for (const edited of [false, true]) {
       await pricing.getByText('old-rule').waitFor();
       assert.equal(await page.locator('#billing-rate-label').inputValue(), 'old label');
       assert.equal(await page.locator('#billing-rate-exempt').inputValue(), 'false');
-      if (edited) await page.locator('#billing-rate-base').fill('42');
+      if (edited) {
+        await page.locator('#billing-rate-base').fill('42');
+        await page.locator('#billing-rate-step-price').fill('42');
+      }
 
-      // Refresh clears the catalog cache while leaving the prior displayed rule and edits intact.
-      await Promise.all([
-        page.waitForRequest(request => apiEndpoint('pricing')(new URL(request.url())), {timeout:requestTimeout}),
-        page.locator('#billing-refresh').click(),
-      ]);
-      finishJob();
-      let lateCatalog;
+      // Refresh clears the catalog cache while leaving the old displayed rule and edits intact.
+      const catalog = await pauseNextRequest(t, page, apiEndpoint('pricing'),
+        route => route.fulfill({json:pricingData(true)}));
       try {
+        const oldRequest = await catalog.captureDuring(() => page.locator('#billing-refresh').click());
+        migration.release();
         await pricing.getByText('fresh-rule').waitFor({timeout:requestTimeout});
-        assert.equal(catalogReads, 4);
         assert.equal(await page.locator('#billing-rate-label').inputValue(), 'new label');
         assert.equal(await page.locator('#billing-rate-exempt').inputValue(), 'true');
         assert.equal(await page.locator('#billing-rate-step-units').inputValue(), '2');
         assert.equal(await page.locator('#billing-rate-base').inputValue(), edited && !versionChanged ? '42' : '1');
+        assert.equal(await page.locator('#billing-rate-step-price').inputValue(), edited && !versionChanged ? '42' : '1');
         const statusText = await page.locator('#billing-status').textContent();
-        if (edited && versionChanged) assert.match(statusText, /旧草稿未自动应用.*42/);
-        else assert.doesNotMatch(statusText, /旧草稿未自动应用/);
-        lateCatalog = page.waitForResponse(response => apiEndpoint('pricing')(new URL(response.url())), {timeout:requestTimeout});
+        if (edited && versionChanged) {
+          assert.match(statusText, /旧草稿未自动应用.*基础 Credits：42.*每步 Credits：42/);
+        } else {
+          assert.doesNotMatch(statusText, /旧草稿未自动应用/);
+        }
+        await catalog.releaseAndWait(oldRequest);
       } finally {
-        releaseCatalog();
+        catalog.release();
       }
       // The held pre-migration refresh must not replace the new defaults.
-      const response = await lateCatalog;
-      await response.finished();
       await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
       assert.equal(await page.locator('#billing-rate-label').inputValue(), 'new label');
     });
@@ -784,7 +787,7 @@ for (const metricStillValid of [true, false]) {
     } else {
       assert.equal(await page.locator('#billing-rate-base').inputValue(), '1');
       assert.equal(await page.locator('#billing-rate-metric').inputValue(), 'calls');
-      assert.match(await page.locator('#billing-status').textContent(), /旧草稿未自动应用.*chars.*42/);
+      assert.match(await page.locator('#billing-status').textContent(), /旧草稿未自动应用.*计量指标：chars.*基础 Credits：42/);
     }
     await tab('usage').click();
     await usage.getByText('fresh-first-user').waitFor();
@@ -797,11 +800,6 @@ for (const metricStillValid of [true, false]) {
 
 test('late billing read and export from an invalidated directory cannot restore old data', async t => {
   let imported = false;
-  let releaseUsage, releaseExport;
-  const pendingUsage = new Promise(resolve => { releaseUsage = resolve; });
-  const pendingExport = new Promise(resolve => { releaseExport = resolve; });
-  t.after(() => { releaseUsage(); releaseExport(); });
-  let usageReads = 0;
   let directoryReads = 0;
   let downloads = 0;
   const page = await viewer(t, (route, endpoint) => {
@@ -820,62 +818,54 @@ test('late billing read and export from an invalidated directory cannot restore 
   await page.route(apiEndpoint('pricing'), route => route.fulfill({json:{rules:[]}}));
   await page.route(apiEndpoint('summary'), route => route.fulfill({json:{breakdown:[]}}));
   await page.route(apiEndpoint('quota'), route => route.fulfill({json:{}}));
-  await page.route(apiEndpoint('usage'), async route => {
-    const raw = new URL(route.request().url()).searchParams.get('granularity') === 'raw';
-    if (!raw) return route.fulfill({json:{total_credits:10,series:[]}});
-    usageReads += 1;
-    let name = imported ? 'new-user' : 'old-user';
-    if (usageReads === 2) {
-      await pendingUsage;
-      name = 'late-user';
-    }
-    return route.fulfill({json:{events:[{event_id:name,user_id:name,meter_key:'op.memory.search'}]}});
-  });
-  await page.route(apiEndpoint('export'), async route => {
-    await pendingExport;
-    return route.fulfill({status:200,contentType:'text/csv',body:'user,credits\nold-user,10'});
+  const usageData = name => ({events:[{event_id:name,user_id:name,meter_key:'op.memory.search'}]});
+  const rawUsage = url => apiEndpoint('usage')(url) && url.searchParams.get('granularity') === 'raw';
+  await page.route(apiEndpoint('usage'), route => {
+    const raw = rawUsage(new URL(route.request().url()));
+    return route.fulfill({json:raw ? usageData(imported ? 'new-user' : 'old-user') : {total_credits:10,series:[]}});
   });
   await page.reload();
   await page.locator('#hierarchy-tree').getByText('tester', {exact:true}).waitFor();
   await page.locator('.app-sidebar [data-view="billing"]').click();
   await page.locator('#billing-kpi-credits').getByText('10.0 Credits').waitFor();
-  await Promise.all([
-    page.waitForRequest(request => apiEndpoint('export')(new URL(request.url()))),
-    page.locator('#billing-export-csv').click(),
-  ]);
-  await page.locator('#billing-tab-usage').click();
-  const usage = page.locator('#billing-usage-wrap');
-  await usage.getByText('old-user').waitFor();
-  await Promise.all([
-    page.waitForRequest(request => apiEndpoint('usage')(new URL(request.url()))),
-    page.locator('#billing-refresh').click(),
-  ]);
-
-  await page.getByRole('link', {name:'导入导出'}).click();
-  const migration = page.frameLocator('#migration-frame');
-  await migration.locator('#operations').waitFor();
-  imported = true;
-  await migration.locator('#retry-status').click();
-  await page.locator('#hierarchy-tree .root-error').waitFor({state:'attached'});
-  assert.equal(await usage.locator('tr').count(), 0);
-  await page.evaluate(() => {
-    const field = document.querySelector('#billing-usage-wrap');
-    document.body.dataset.lateBillingRendered = 'false';
-    new MutationObserver(() => {
-      if (field.textContent.includes('late-user')) document.body.dataset.lateBillingRendered = 'true';
-    }).observe(field, {childList:true,characterData:true,subtree:true});
-  });
-  const lateUsage = page.waitForResponse(response => apiEndpoint('usage')(new URL(response.url())));
-  const lateExport = page.waitForResponse(response => apiEndpoint('export')(new URL(response.url())));
-  releaseUsage();
-  releaseExport();
-  await Promise.all([lateUsage, lateExport]);
-  await page.locator('.app-sidebar [data-view="billing"]').click();
-  await usage.getByText('new-user').waitFor();
-  assert.equal(await page.locator('body').getAttribute('data-late-billing-rendered'), 'false');
-  assert.equal(await usage.getByText('late-user').count(), 0);
-  assert.equal(downloads, 0);
-  assert.equal(directoryReads, 2);
+  const exportRead = await pauseNextRequest(t, page, apiEndpoint('export'),
+    route => route.fulfill({status:200,contentType:'text/csv',body:'user,credits\nold-user,10'}));
+  try {
+    const exportRequest = await exportRead.captureDuring(() => page.locator('#billing-export-csv').click());
+    await page.locator('#billing-tab-usage').click();
+    const usage = page.locator('#billing-usage-wrap');
+    await usage.getByText('old-user').waitFor();
+    const usageRead = await pauseNextRequest(t, page, rawUsage,
+      route => route.fulfill({json:usageData('late-user')}));
+    try {
+      const usageRequest = await usageRead.captureDuring(() => page.locator('#billing-refresh').click());
+      await page.getByRole('link', {name:'导入导出'}).click();
+      const migration = page.frameLocator('#migration-frame');
+      await migration.locator('#operations').waitFor();
+      imported = true;
+      await migration.locator('#retry-status').click();
+      await page.locator('#hierarchy-tree .root-error').waitFor({state:'attached'});
+      assert.equal(await usage.locator('tr').count(), 0);
+      await page.evaluate(() => {
+        const field = document.querySelector('#billing-usage-wrap');
+        document.body.dataset.lateBillingRendered = 'false';
+        new MutationObserver(() => {
+          if (field.textContent.includes('late-user')) document.body.dataset.lateBillingRendered = 'true';
+        }).observe(field, {childList:true,characterData:true,subtree:true});
+      });
+      await Promise.all([usageRead.releaseAndWait(usageRequest), exportRead.releaseAndWait(exportRequest)]);
+      await page.locator('.app-sidebar [data-view="billing"]').click();
+      await usage.getByText('new-user').waitFor();
+      assert.equal(await page.locator('body').getAttribute('data-late-billing-rendered'), 'false');
+      assert.equal(await usage.getByText('late-user').count(), 0);
+      assert.equal(downloads, 0);
+      assert.equal(directoryReads, 2);
+    } finally {
+      usageRead.release();
+    }
+  } finally {
+    exportRead.release();
+  }
 });
 
 test('billing refresh uses the same directory recovery gate without showing old status', async t => {
