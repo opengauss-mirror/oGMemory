@@ -55,7 +55,7 @@ billing:
 
 | `billing.storage_backend` | 账本 | 存储计量 |
 | --- | --- | --- |
-| `sql` | 使用 openGauss（PG 兼容模式）或 PostgreSQL 的 `billing_*` 表。客户侧账本由服务绑定 `app.account_id` 执行行级隔离。 | 根据实际 SQL、AGFS 或混合存储扫描。 |
+| `sql` | 使用 [openGauss](../OGMEMORY_ENV.md#opengauss-700-版本兼容性与空库验收)或 PostgreSQL 的 `billing_*` 表。客户侧账本由服务绑定 `app.account_id` 执行行级隔离。 | 根据实际 SQL、AGFS 或混合存储扫描。 |
 | `agfs` | 需要 AGFS 的 LocalFS 挂载。账本和配置写入 `<mount>/.ogmemory/billing-store`，租户目录名由账户标识派生。 | 根据实际存储扫描。 |
 | `auto`（默认） | 纯 SQL 存储使用 openGauss/PostgreSQL 驱动时选择 SQL 账本。纯 AGFS、混合存储或 MySQL 使用 AGFS 账本，仍需 LocalFS 挂载。 | 混合部署扫描 SQL 记忆数据和 AGFS 轨迹。 |
 

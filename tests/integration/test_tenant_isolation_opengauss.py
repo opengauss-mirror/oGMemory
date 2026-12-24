@@ -247,3 +247,48 @@ def test_lexical_schema_validation_accepts_inaccessible_leading_search_path(gran
     finally:
         exec_sql(DSNS["ogmem_owner"], f"DROP SCHEMA IF EXISTS {shared} CASCADE")
         exec_sql(DSNS["pr494_admin"], f"DROP SCHEMA IF EXISTS {hidden} CASCADE")
+
+
+@pytest.mark.parametrize("path_order", ["planned", "shadowed", "implicit"])
+def test_runtime_plan_matches_preflight_pool_and_lexical(path_order):
+    from types import SimpleNamespace
+    from fs.sql_adapter.resource_identity import validate_sql_role_targets
+    from providers.lexical_index.native_sql_index import OpenGaussLexicalIndex
+
+    name = "planned_" + uuid4().hex[:10]
+    owner = make_dsn(DSNS["ogmem_owner"], options=f"-c search_path={name},public")
+    path = f"public,{name}" if path_order == "shadowed" else f"{name},public"
+    def runtime(role):
+        dsn = DSNS[role]
+        return dsn if path_order == "implicit" else make_dsn(dsn, options=f"-c search_path={path}")
+
+    app, worker = runtime("ogmem_app"), runtime("ogmem_worker")
+    config = SimpleNamespace(sql_dialect="opengauss", sql_schema_connection_string=owner,
+                             sql_connection_string=app, sql_worker_connection_string=worker)
+    options = dict(connection_string=app, schema_connection_string=owner)
+    exec_sql(owner, sql.SQL("CREATE SCHEMA {}").format(sql.Identifier(name)))
+    try:
+        if path_order == "shadowed":
+            with pytest.raises(ValueError, match="same database and schema"):
+                validate_sql_role_targets(config)
+            with pytest.raises(ValueError, match="search_path"):
+                SharedConnectionPool(**options, dialect="opengauss")
+            with pytest.raises(ValueError, match="same database and schema"):
+                OpenGaussLexicalIndex(**options)
+            return
+        validate_sql_role_targets(config)
+        # Unlisted roles cannot rely on an upcoming USAGE grant.
+        excluded = (ROLES["ogmem_worker"],)
+        with pytest.raises(ValueError, match="search_path"):
+            SharedConnectionPool(**options, dialect="opengauss", schema_grant_roles=excluded)
+        with pytest.raises(ValueError, match="same database and schema"):
+            OpenGaussLexicalIndex(**options, schema_grant_roles=excluded)
+        pool = SharedConnectionPool(**options, dialect="opengauss")
+        try:
+            with closing(OpenGaussLexicalIndex(**options, table_name="runtime_plan")) as index:
+                assert index.health()["available"]
+            assert exec_sql(pool.connection_string, "SELECT current_schema()") == [(name,)]
+        finally:
+            pool.close_all()
+    finally:
+        exec_sql(owner, sql.SQL("DROP SCHEMA {} CASCADE").format(sql.Identifier(name)))

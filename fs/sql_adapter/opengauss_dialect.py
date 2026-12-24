@@ -5,64 +5,173 @@ from __future__ import annotations
 import json
 import re
 from collections.abc import Callable
+from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
-from fs.sql_adapter.dialect import OPENGAUSS, DialectCapabilities
+from fs.sql_adapter.column_upgrade import column_upgrade_sql
+from fs.sql_adapter.dialect import OPENGAUSS, DialectCapabilities, ToolResultArtifactInsert
 from fs.sql_adapter.postgresql_dialect import PostgreSQLDialect
 
-_POLICY_TABLE_RE = re.compile(r"CREATE POLICY\s+\w+\s+ON\s+(\w+)", re.IGNORECASE)
+_EMPTY_UPGRADE = Path(__file__).with_name("opengauss_empty_text_upgrade.sql").read_text(encoding="utf-8")
+# Authorization fields and rollup primary keys must never lose their constraints.
+_OPTIONAL_TEXT = {
+    "context_nodes": {"content", "abstract", "overview"},
+    "relation_edges": {"reason"},
+    "edge_projection_jobs": {"reason", "target_text"},
+    "bot_identity": {"display_name", "description"},
+    "space_rule_runtime": {"source_after"},
+    "session_archives": {"owner_user_id", "owner_agent_id", "abstract", "overview"},
+    "cp_users": {"identity_gen"},
+    "cp_agents": {"identity_gen", "purpose", "provisioning_operation_id", "display_name", "description"},
+    "cp_audit_logs": {"actor", "target", "action", "result", "trace_id"},
+    "trace_events": {"abstract", "overview"},
+    "trace_sessions": {"abstract", "overview"},
+    "billing_credit_events": {"user_id", "agent_id", "session_id", "trace_id"},
+    "billing_internal_cost_events": {"user_id", "agent_id", "session_id", "trace_id", "provider", "model"},
+    "billing_account_subscriptions": {"webhook_url"},
+    "billing_credit_ledger": {"ref_type", "ref_id", "note"},
+}
+
+
+_TABLE_DDL = re.compile(r"\b(?:(CREATE)\s+TABLE(?:\s+IF\s+NOT\s+EXISTS)?|ALTER\s+TABLE)\s+(\w+)", re.I)
+_COLUMN = re.compile(
+    r"(?:[(,]|\bADD\s+COLUMN(?:\s+IF\s+NOT\s+EXISTS)?|\bALTER\s+COLUMN)\s*"
+    r"(\w+)\s+(?:TYPE\s+)?(VARCHAR\s*\(\s*(\d+)\s*\)|TEXT\b)"
+    r"(\s+NOT\s+NULL\s+DEFAULT\s+'')?", re.I,
+)
+_LIKE_TABLE = re.compile(r"\bLIKE\s+(\w+)\s+INCLUDING\b", re.I)
+_TRIGGER = re.compile(
+    r"\bCREATE\s+TRIGGER\s+(\w+)\s+.*?\bUPDATE\s+OF\s+(\w+(?:\s*,\s*\w+)*)\s+ON\s+(\w+)", re.I | re.S,
+)
+
+
+def _a_varchar_type(width: int) -> str:
+    return f"NVARCHAR2({width})"
+
+
+def _default_a_schema(schema_sql: str, standard_strings: bool = True) -> str:
+    from fs.sql_adapter.schema import match_create_policy, postgres_static_statements, replace_sql_spans
+
+    nullable = set()
+    created = set()
+    widths = {}
+    inherited = {}
+    policies = set()
+    triggers = []
+    edits = []
+    for offset, code, _ in postgres_static_statements(schema_sql, standard_strings):
+        if policy := match_create_policy(schema_sql[offset:offset + len(code)], standard_strings):
+            policies.add((policy.table, policy.policy))
+        if trigger := _TRIGGER.search(code):
+            triggers.extend((trigger[3].lower(), trigger[1], col.strip()) for col in trigger[2].split(","))
+        if not (statement := _TABLE_DDL.search(code)):
+            continue
+        table = statement[2].lower()
+        if statement[1]:
+            created.add(table)
+            if parent := _LIKE_TABLE.search(code):
+                inherited[table] = parent[1].lower()
+        for field in _COLUMN.finditer(code, statement.end()):
+            column = field[1].lower()
+            if field[3]:
+                width = int(field[3])
+                key = (table, column)
+                widths[key] = max(widths.get(key, 0), width)
+                edits.append((offset + field.start(2), offset + field.end(2), _a_varchar_type(width)))
+            if field[4]:
+                if table == "billing_usage_rollups":
+                    replacement = " NOT NULL"
+                elif column in _OPTIONAL_TEXT.get(table, ()):
+                    nullable.add((table, column))
+                    replacement = " DEFAULT NULL"
+                else:
+                    continue
+                edits.append((offset + field.start(4), offset + field.end(4), replacement))
+
+    sql = replace_sql_spans(schema_sql, edits)
+    for child, parent in inherited.items():
+        for (table, column), width in list(widths.items()):
+            if table == parent:
+                widths.setdefault((child, column), width)
+    # Ignore ALTER-only references to tables owned by other schema modules.
+    targets = {key: width for key, width in widths.items() if key[0] in created}
+    sql = column_upgrade_sql(
+        targets, {item for item in policies if item[0] in created},
+        triggers=tuple(item for item in triggers if item[0] in created),
+    ) + sql
+    # Trace events, sessions and derived candidates can belong to a user without an agent.
+    # These columns have no DEFAULT clause, including in historical schemas.
+    for table in created & {"trace_events", "trace_sessions", "skill_candidates"}:
+        nullable.add((table, "agent_id"))
+    if nullable:
+        columns = ", ".join(f"('{table}', '{col}')" for table, col in sorted(nullable))
+        sql += "\n" + _EMPTY_UPGRADE.replace("__EMPTY_TEXT_COLUMNS__", columns)
+    return sql
+
+
 _WITH_CHECK_RE = re.compile(r"\bWITH\s+CHECK\s*\(", re.IGNORECASE)
 
 
 _ADD_COLUMN_RE = re.compile(
-    r"^ALTER TABLE (\w+) ADD COLUMN IF NOT EXISTS (\w+) ([^;]+);",
-    re.MULTILINE,
+    r"\bALTER\s+TABLE\s+(\w+)\s+ADD\s+COLUMN\s+IF\s+NOT\s+EXISTS\s+(\w+)\s+", re.I,
 )
 
 
-def _add_column_if_missing(match: re.Match[str]) -> str:
-    table, column, definition = match.groups()
-    return f"""DO $$ BEGIN
+def _guard_column_additions(sql: str, standard_strings: bool) -> str:
+    from fs.sql_adapter.schema import postgres_static_statements, replace_sql_spans
+
+    edits = []
+    for offset, code, nested in postgres_static_statements(sql, standard_strings):
+        if match := _ADD_COLUMN_RE.search(code):
+            end = offset + len(code)
+            definition = sql[offset + match.end():end]
+            block = _add_column_if_missing(*match.groups(), definition)
+            if not nested:
+                tag = "$add_column$"
+                while tag in definition:
+                    tag = tag[:-1] + "_$"
+                block = f"DO {tag} {block} {tag}"
+            edits.append((offset + match.start(), end, block))
+    return replace_sql_spans(sql, edits)
+
+
+def _add_column_if_missing(table, column, definition):
+    return f"""BEGIN
     LOCK TABLE {table} IN ACCESS EXCLUSIVE MODE;
     IF NOT EXISTS (
         SELECT 1 FROM pg_catalog.pg_attribute
-        WHERE attrelid = '{table}'::regclass AND attname = '{column}'
+        WHERE attrelid = '{table.lower()}'::regclass AND attname = '{column.lower()}'
             AND attnum > 0 AND NOT attisdropped
     ) THEN
         ALTER TABLE {table} ADD COLUMN {column} {definition};
     END IF;
-END $$;"""
+END"""
 
-def _strip_write_checks(schema_sql: str):
+
+def _strip_write_checks(schema_sql: str, standard_strings: bool):
+    from fs.sql_adapter.schema import match_create_policy, postgres_static_statements, replace_sql_spans
+
     guards = {}
-    fragments = []
-    previous = 0
-    for match in _WITH_CHECK_RE.finditer(schema_sql):
-        depth, quoted, end = 1, False, match.end()
-        while depth and end < len(schema_sql):
-            char = schema_sql[end]
-            if char == "'":
-                if quoted and end + 1 < len(schema_sql) and schema_sql[end + 1] == "'":
-                    end += 2
-                    continue
-                quoted = not quoted
-            elif not quoted:
-                depth += (char == "(") - (char == ")")
+    edits = []
+    for offset, code, _ in postgres_static_statements(schema_sql, standard_strings):
+        policy = match_create_policy(schema_sql[offset:offset + len(code)], standard_strings)
+        if policy is None or not (check := _WITH_CHECK_RE.search(code, policy.end)):
+            continue
+        depth, end = 1, check.end()
+        while depth and end < len(code):
+            depth += (code[end] == "(") - (code[end] == ")")
             end += 1
         if depth:
             raise ValueError("Unbalanced policy WITH CHECK expression")
-        predicate = schema_sql[match.end():end - 1]
-        policies = list(_POLICY_TABLE_RE.finditer(schema_sql[:match.start()]))
-        if policies and not re.search(r"\bSELECT\b", predicate, re.IGNORECASE):
-            table = policies[-1].group(1)
-            if table not in {"knowledge_bases", "knowledge_base_members", "document_resource_bindings",
-                             "document_resource_pending_uploads"}:
-                guards[table] = predicate
-        fragments.append(schema_sql[previous:match.start()])
-        previous = end
-    fragments.append(schema_sql[previous:])
-    return "".join(fragments), guards
+        table = policy.table
+        if table not in {"knowledge_bases", "knowledge_base_members", "document_resource_bindings",
+                         "document_resource_pending_uploads"} and not re.search(
+            r"\bSELECT\b", code[check.end():end - 1], re.IGNORECASE
+        ):
+            guards[table] = schema_sql[offset + check.end():offset + end - 1]
+        edits.append((offset + check.start(), offset + end, ""))
+    return replace_sql_spans(schema_sql, edits), guards
 
 
 def _tenant_write_constraints(guards: dict[str, str]) -> str:
@@ -91,34 +200,87 @@ class OpenGaussDialect(PostgreSQLDialect):
     # statements waiting for locks, without requiring an administrative role.
     lock_timeout_parameter = None
 
-    def _prepare_control_plane_ddl(self, ddl: str) -> str:
-        return re.sub(
-            r"(ALTER TABLE \w+ ADD COLUMN) IF NOT EXISTS ([^;]+);",
-            r"DO $$ BEGIN \1 \2; EXCEPTION WHEN duplicate_column THEN NULL; END $$;",
-            ddl,
-        )
-
     def ensure_extraction_work_account(self, cursor: Any, account_id: str) -> None:
         cursor.execute("INSERT INTO extraction_work_accounts (account_id) VALUES (%s) "
                        "ON DUPLICATE KEY UPDATE NOTHING", (account_id,))
 
-    def prepare_schema(self, schema_sql: str) -> str:
+    # The default "$user",public search path automatically selects a schema
+    # owned by the login. Preserve explicitly configured paths and existing tables.
+    # The read-only startup probe and DDL must make the same choice on a fresh database.
+    _CREATE_OWNER_SCHEMA = """current_setting('sql_compatibility') IN ('A', 'PG')
+        AND current_schema() = 'public'
+        AND replace(current_setting('search_path'), ' ', '') = '"$user",public'
+        AND NOT EXISTS (
+            SELECT 1 FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+            WHERE n.nspname = 'public' AND c.relkind IN ('r','v','m','f')
+        )"""
+
+    def namespace_query(self) -> str:
+        return f"SELECT CASE WHEN {self._CREATE_OWNER_SCHEMA} THEN current_user ELSE current_schema() END"
+
+    def prepare_namespace(self, cursor: Any) -> None:
+        cursor.execute(f"""
+            DO $$ BEGIN
+                IF {self._CREATE_OWNER_SCHEMA} THEN
+                    EXECUTE 'CREATE SCHEMA AUTHORIZATION ' || quote_ident(current_user);
+                END IF;
+            EXCEPTION WHEN duplicate_schema OR unique_violation THEN NULL;
+            END $$;
+        """)
+
+    def upgrade_vector_table(self, cursor: Any, table: str, uri_columns: tuple[str, ...]) -> None:
+        super().upgrade_vector_table(cursor, table, uri_columns)
+        # A stores an empty L0 summary as NULL. Preserve the same
+        # logical text on reads, including rows created before upgrade.
+        cursor.execute(f"""
+            DO $vector$ BEGIN
+                IF current_setting('sql_compatibility') = 'A' AND EXISTS (
+                    SELECT 1 FROM information_schema.columns WHERE table_schema=current_schema()
+                    AND table_name='{table.lower()}' AND column_name='text' AND is_nullable='NO'
+                ) THEN
+                    ALTER TABLE {table} ALTER COLUMN text DROP NOT NULL;
+                END IF;
+            END $vector$;
+        """)
+
+    def prepare_schema(self, schema_sql: str, *, standard_strings: bool = True) -> str:
         sql = re.sub(
             r"current_setting\(('app\.[^']+'),\s*true\)",
             r"current_setting(\1)", schema_sql,
         )
-        sql, guards = _strip_write_checks(sql)
-        sql = _ADD_COLUMN_RE.sub(_add_column_if_missing, sql)
+        sql, guards = _strip_write_checks(sql, standard_strings)
+        sql = _guard_column_additions(sql, standard_strings)
         return sql + "\n" + _tenant_write_constraints(guards)
 
-    def validate_connection(self, cursor: Any) -> None:
+    def _uses_a_character_width(self, cursor: Any) -> bool:
+        return self.validate_connection(cursor) == "A"
+
+    def bounded_text_ddl(
+        self, cursor: Any, width: int, columns: tuple[tuple[str, str], ...],
+    ) -> tuple[str, str]:
+        if not self._uses_a_character_width(cursor):
+            return super().bounded_text_ddl(cursor, width, columns)
+        return _a_varchar_type(width), column_upgrade_sql(
+            {column: width for column in columns}, set(),
+        )
+
+    def schema_ddl(self, cursor: Any, schema_sql: str) -> str:
+        standard_strings = self._standard_conforming_strings(cursor)
+        if self._uses_a_character_width(cursor):
+            schema_sql = _default_a_schema(schema_sql, standard_strings)
+        return self.prepare_schema(schema_sql, standard_strings=standard_strings)
+
+    @staticmethod
+    def validate_connection(cursor: Any) -> str:
         cursor.execute("SHOW sql_compatibility")
         row = cursor.fetchone()
         compatibility = str(row[0] if row else "").strip().upper()
-        if compatibility != "PG":
+        if compatibility not in {"A", "PG"}:
             raise RuntimeError(
-                "openGauss SQL storage requires a database created with DBCOMPATIBILITY 'PG'"
+                f"Unsupported openGauss mode: {compatibility}. SQL storage supports A and PG"
             )
+
+        return compatibility
 
     def ensure_workspace_root(self, cursor: Any, account_id: str, root_id: str) -> None:
         cursor.execute(
@@ -302,17 +464,21 @@ class OpenGaussDialect(PostgreSQLDialect):
             values,
         )
 
-    def insert_tool_result_artifact(self, cursor: Any, values: tuple[Any, ...]) -> bool:
+    def tool_result_agent_key(self, expression: str) -> str:
+        return f"ogmemory_tool_result_agent_key({expression}::text)"
+
+    def insert_tool_result_artifact(self, cursor: Any, artifact: ToolResultArtifactInsert) -> bool:
+        agent_key = self.tool_result_agent_key("%(owner_agent_id)s")
         cursor.execute(
-            """
+            f"""
             MERGE INTO tool_result_artifacts target
             USING (
-                SELECT %s::varchar AS account_id, %s::varchar AS session_id,
-                       %s::varchar AS owner_user_id,
-                       %s::varchar AS owner_agent_id,
-                       %s::varchar AS artifact_id, %s::text AS output_text,
-                       %s::jsonb AS metadata, %s::varchar AS content_sha256,
-                       %s::timestamptz AS created_at
+                SELECT %(account_id)s::varchar AS account_id, %(session_id)s::varchar AS session_id,
+                       %(owner_user_id)s::varchar AS owner_user_id,
+                       {agent_key}::varchar AS owner_agent_id,
+                       %(artifact_id)s::varchar AS artifact_id, %(output_text)s::text AS output_text,
+                       %(metadata)s::jsonb AS metadata, %(content_sha256)s::varchar AS content_sha256,
+                       %(created_at)s::timestamptz AS created_at
             ) source
             ON (target.account_id = source.account_id
                 AND target.session_id = source.session_id
@@ -327,7 +493,7 @@ class OpenGaussDialect(PostgreSQLDialect):
                  source.owner_agent_id, source.artifact_id, source.output_text,
                  source.metadata, source.content_sha256, source.created_at)
             """,
-            values,
+            artifact.sql_parameters(),
         )
         return cursor.rowcount > 0
 
@@ -624,13 +790,15 @@ class OpenGaussDialect(PostgreSQLDialect):
         ) > 0
 
     def upsert_billing_usage_rollup(self, cursor: Any, values: tuple[Any, ...]) -> None:
+        # Control characters cannot occur in tenant identities. Only A-mode
+        # empty identities become SQL NULL. Both live and rebuilt deltas use this MERGE.
         self._execute_billing_merge(
             cursor,
             """
             MERGE INTO billing_usage_rollups target
             USING (
                 SELECT %s::timestamptz AS bucket_start, %s::varchar AS granularity, %s::varchar AS account_id,
-                       %s::varchar AS user_id, %s::varchar AS agent_id, %s::varchar AS stage,
+                       coalesce(%s::varchar, chr(1)) AS user_id, coalesce(%s::varchar, chr(1)) AS agent_id, %s::varchar AS stage,
                        %s::varchar AS meter_key, %s::bigint AS event_count, %s::bigint AS total_input_units,
                        %s::bigint AS total_milli_credits, %s::bigint AS internal_cost_micros
             ) source ON (

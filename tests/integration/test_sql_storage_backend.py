@@ -21,6 +21,7 @@ from providers.embedder.mock_embedder import MockEmbedder
 from providers.llm import MockLLM
 from providers.relation_store.sql_relation_store import SQLRelationStore
 from providers.unified_config import OgMemConfig
+from core.tenant_scope import DBTenantScope
 from providers.vector_index import OpenGaussVectorIndex
 from server.mcp_resources import (
     external_to_internal_uri_candidates,
@@ -36,6 +37,7 @@ except ImportError:  # pragma: no cover - fixture skips when missing
     psycopg2 = None
 
 
+_TEST_SQL_DIALECT = os.getenv("TEST_SQL_DIALECT", "postgresql")
 pytestmark = pytest.mark.integration
 
 
@@ -164,6 +166,7 @@ def cleanup_sql_account(sql_dsn, sql_account):
     conn = psycopg2.connect(sql_dsn)
     try:
         with conn.cursor() as cur:
+            SQLContextFS.bind_scope(conn, DBTenantScope(sql_account, "system_worker"))
             for table in ("relation_edges", "outbox_events", "context_nodes", "session_archives"):
                 cur.execute(f"DELETE FROM {table} WHERE account_id = %s", (sql_account,))
         conn.commit()
@@ -193,9 +196,12 @@ def test_sql_session_archive_roundtrip(sql_dsn, sql_ctx, cleanup_sql_account):
     cfg = OgMemConfig(
         provider="mock",
         after_turn_threshold=1,
+        extraction_mode="eager",
+        dual_pass_enabled=False,
         vector_db_type="memory",
         storage_backend="sql",
         sql_connection_string=sql_dsn,
+        sql_dialect=_TEST_SQL_DIALECT,
         account_id=sql_ctx.account_id,
         user_id=sql_ctx.user_id,
         agent_id=sql_ctx.agent_id,
@@ -205,6 +211,7 @@ def test_sql_session_archive_roundtrip(sql_dsn, sql_ctx, cleanup_sql_account):
         result = service.after_turn(
             {
                 "sessionId": sql_ctx.session_id,
+                "_ctx": sql_ctx,
                 "messages": [
                     {"role": "user", "content": "Remember that I prefer pour-over coffee."},
                     {"role": "assistant", "content": "Stored."},
@@ -217,7 +224,7 @@ def test_sql_session_archive_roundtrip(sql_dsn, sql_ctx, cleanup_sql_account):
         assert result["ok"] is True
         assert result["status"] == "completed"
 
-        store = SQLSessionArchiveStore(connection_string=sql_dsn)
+        store = SQLSessionArchiveStore(connection_string=sql_dsn, dialect=_TEST_SQL_DIALECT)
         archives = store.list_archives(sql_ctx.session_id, sql_ctx)
         assert len(archives) == 1
         assert archives[0].archive_id
@@ -229,8 +236,8 @@ def test_sql_session_archive_roundtrip(sql_dsn, sql_ctx, cleanup_sql_account):
 
 
 def test_sql_context_fs_roundtrip_via_write_api(sql_dsn, sql_ctx, cleanup_sql_account):
-    fs = SQLContextFS(connection_string=sql_dsn)
-    outbox = SQLOutboxStore(connection_string=sql_dsn, fs=fs)
+    fs = SQLContextFS(connection_string=sql_dsn, dialect=_TEST_SQL_DIALECT)
+    outbox = SQLOutboxStore(connection_string=sql_dsn, fs=fs, dialect=fs.sql_dialect)
     api = MemoryWriteAPI(fs=fs, llm=MockLLM(), outbox_store=outbox)
 
     result = api.write_memory(
@@ -262,7 +269,7 @@ def test_sql_context_fs_roundtrip_via_write_api(sql_dsn, sql_ctx, cleanup_sql_ac
 def test_sql_memory_uri_write_read_delete(
     sql_dsn, sql_ctx, cleanup_sql_account, directory, category, slug,
 ):
-    fs = SQLContextFS(connection_string=sql_dsn)
+    fs = SQLContextFS(connection_string=sql_dsn, dialect=_TEST_SQL_DIALECT)
     uri = f"ctx://{sql_ctx.account_id}/users/{sql_ctx.user_id}/memories/{directory}/{slug}"
     fs.write_node(
         ContextNode(
@@ -285,7 +292,7 @@ def test_sql_memory_uri_write_read_delete(
 
 
 def test_sql_relation_store_roundtrip(sql_dsn, sql_ctx, cleanup_sql_account):
-    store = SQLRelationStore(connection_string=sql_dsn)
+    store = SQLRelationStore(connection_string=sql_dsn, dialect=_TEST_SQL_DIALECT)
     source_uri = f"ctx://{sql_ctx.account_id}/users/{sql_ctx.user_id}/memories/profile"
     target_uri = f"ctx://{sql_ctx.account_id}/users/{sql_ctx.user_id}/memories/entities/coffee"
 
@@ -324,6 +331,7 @@ def test_sql_pgvector_roundtrip_via_memory_service(
         opengauss_table_name="vector_index",
         storage_backend="sql",
         sql_connection_string=sql_dsn,
+        sql_dialect=_TEST_SQL_DIALECT,
         account_id=sql_ctx.account_id,
         user_id=sql_ctx.user_id,
         agent_id=sql_ctx.agent_id,
@@ -412,8 +420,8 @@ def test_write_node_with_outbox_is_atomic(
 ):
     """Business write and outbox registration must be atomic:
     when outbox INSERT fails, context_nodes INSERT must also roll back."""
-    fs = SQLContextFS(connection_string=sql_dsn)
-    outbox = SQLOutboxStore(connection_string=sql_dsn, fs=fs)
+    fs = SQLContextFS(connection_string=sql_dsn, dialect=_TEST_SQL_DIALECT)
+    outbox = SQLOutboxStore(connection_string=sql_dsn, fs=fs, dialect=fs.sql_dialect)
 
     uri = f"ctx://{sql_ctx.account_id}/users/{sql_ctx.user_id}/memories/profile"
     node = ContextNode(
@@ -449,7 +457,7 @@ def test_optimistic_lock_prevents_concurrent_lost_update(
 ):
     """Two threads writing with the same expected_version: exactly one
     succeeds, the other gets ConcurrentModificationError."""
-    fs = SQLContextFS(connection_string=sql_dsn)
+    fs = SQLContextFS(connection_string=sql_dsn, dialect=_TEST_SQL_DIALECT)
 
     uri = f"ctx://{sql_ctx.account_id}/users/{sql_ctx.user_id}/memories/profile"
 
@@ -515,8 +523,8 @@ def test_move_node_end_to_end_consistency(
 ):
     """move_node on real PG: relation_edges migrate, no dangling edges,
     outbox has no PENDING/PROCESSING events for old URI."""
-    fs = SQLContextFS(connection_string=sql_dsn)
-    relations = SQLRelationStore(connection_string=sql_dsn)
+    fs = SQLContextFS(connection_string=sql_dsn, dialect=_TEST_SQL_DIALECT)
+    relations = SQLRelationStore(connection_string=sql_dsn, dialect=_TEST_SQL_DIALECT)
 
     old_uri = (
         f"ctx://{sql_ctx.account_id}/users/{sql_ctx.user_id}"
@@ -591,6 +599,7 @@ def test_move_node_end_to_end_consistency(
     #    vectors back to old URI).
     conn = psycopg2.connect(sql_dsn)
     try:
+        SQLContextFS.bind_context(conn, sql_ctx)
         with conn.cursor() as cur:
             cur.execute(
                 "SELECT event_type FROM outbox_events "
@@ -617,8 +626,8 @@ def test_move_node_relations_jsonb_rewrite(
     cast, PostgreSQL cannot infer the polymorphic type for the untyped
     parameter and raises 'could not determine polymorphic type'.
     """
-    fs = SQLContextFS(connection_string=sql_dsn)
-    relations = SQLRelationStore(connection_string=sql_dsn)
+    fs = SQLContextFS(connection_string=sql_dsn, dialect=_TEST_SQL_DIALECT)
+    relations = SQLRelationStore(connection_string=sql_dsn, dialect=_TEST_SQL_DIALECT)
 
     acct = sql_ctx.account_id
     space = sql_ctx.user_space_name()
@@ -668,6 +677,7 @@ def test_move_node_relations_jsonb_rewrite(
         ),
         sql_ctx,
     )
+    fs.write_node(ContextNode(child_old, "MEMORY", "entity", 0, space, "child", "child", "child"), sql_ctx)
     # Third-party node referencing old_uri/child_old in both from_uri AND
     # to_uri to exercise the to_uri rewrite branch of the JSONB UPDATE.
     fs.write_node(
@@ -755,6 +765,7 @@ def test_move_node_relations_jsonb_rewrite(
     #    would affect 0 rows and never actually clear the edge.
     conn = psycopg2.connect(sql_dsn)
     try:
+        SQLContextFS.bind_context(conn, sql_ctx)
         with conn.cursor() as cur:
             cur.execute(
                 "SET LOCAL app.account_id = %s", (acct,)

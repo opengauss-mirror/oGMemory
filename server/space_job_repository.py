@@ -15,6 +15,7 @@ from core.models import ContextNode, IndexRecord
 from core.shared_space_content import PURGED_BODY, PURGED_NODE_STATUS, PURGED_STATE
 from index.index_record_builder import build_index_records, set_shared_projection
 from server.space_locks import lock_space_account
+from fs.sql_adapter.pagination import cursor_clause
 from server.space_privacy import has_redaction_marker, normalize_topic, redact_item
 from server.space_rules import digest as fingerprint
 from server.space_rules import source_grantor_predicate
@@ -225,8 +226,10 @@ class SpaceJobRepository:
     def _job_sources(self, cur, job, max_sources=100, lock=False, uris=None, after="", unprocessed=False):
         spec = job["snapshot"]["rule"]["spec"]
         subjects = spec.get("source_subjects")
+        page_sql, page_args = cursor_clause("n.uri", after)
         cur.execute(f"""SELECT b.binding_id,b.grant_rev,n.uri,n.version AS content_rev,n.content,
-                n.abstract,n.metadata,n.owner_space,n.category
+                n.abstract,n.metadata,n.owner_space,n.category,
+                ogmemory_source_epoch(n.metadata->>'shared_source_epoch') AS epoch
             FROM space_source_bindings b JOIN space_members m USING(account_id,space_id,principal)
             JOIN context_nodes n ON n.account_id=b.account_id AND n.owner_space=b.principal
             LEFT JOIN cp_users u ON u.account_id=m.account_id AND u.user_id=m.user_id
@@ -237,22 +240,22 @@ class SpaceJobRepository:
               AND (%s IS NULL OR b.principal=ANY(%s)) AND n.category=ANY(%s) AND b.memory_types ? n.category
               AND n.status='ACTIVE' AND ((u.status='active') OR (a.status='active' AND au.status='active'))
               AND grantor.status='active' AND {source_grantor_predicate('b.principal', 'a.owner_user_id')}
-              AND (%s IS NULL OR n.uri=ANY(%s)) AND n.uri>%s
+              AND (%s IS NULL OR n.uri=ANY(%s)){page_sql}
               AND (%s=FALSE OR NOT EXISTS (
                   SELECT 1 FROM space_item_sources x JOIN space_items i USING(account_id,space_id,item_id)
                   WHERE x.account_id=b.account_id AND x.space_id=b.space_id AND x.binding_id=b.binding_id
                     AND x.source_uri=n.uri AND x.grant_rev=b.grant_rev AND x.source_content_rev=n.version
-                    AND x.source_epoch=COALESCE(n.metadata->>'shared_source_epoch','')
+                    AND ogmemory_source_epoch(x.source_epoch)=ogmemory_source_epoch(n.metadata->>'shared_source_epoch')
                     AND i.rule_id=%s AND COALESCE(i.checked_rule_rev,i.rule_rev)=%s))
             ORDER BY n.uri LIMIT %s""" + (" FOR SHARE OF n" if lock else ""),
-            (job["account_id"], job["space_id"], subjects, subjects, spec["memory_types"], uris, uris, after,
+            (job["account_id"], job["space_id"], subjects, subjects, spec["memory_types"], uris, uris, *page_args,
              unprocessed, job["rule_id"], job["rule_rev"], max_sources))
         sources = [dict(row) for row in cur.fetchall()]
         if getattr(self, "content_store", None) is not None:
             sources = self.content_store.load_content(sources)
         for source in sources:
+            source["content"] = source["content"] or ""
             source["sha256"] = hashlib.sha256(source["content"].encode()).hexdigest()
-            source["epoch"] = source["metadata"].get("shared_source_epoch", "")
         return sources
 
     def job_snapshot(self, job, max_sources=100):
@@ -260,7 +263,7 @@ class SpaceJobRepository:
         with self.transaction(account, space) as cur:
             cur.execute("SELECT source_after FROM space_rule_runtime WHERE account_id=%s AND space_id=%s AND rule_id=%s",
                         (account, space, job["rule_id"]))
-            after = cur.fetchone()["source_after"]
+            after = cur.fetchone()["source_after"] or ""
             # Stale provenance is repaired in bounded target batches before advancing the source scan.
             cur.execute(f"""SELECT DISTINCT i.item_id FROM space_items i
                 JOIN space_item_sources x USING(account_id,space_id,item_id)
@@ -277,7 +280,7 @@ class SpaceJobRepository:
                        OR grantor.status IS DISTINCT FROM 'active'
                        OR {source_grantor_predicate('b.principal', 'a.owner_user_id')} IS NOT TRUE
                        OR n.uri IS NULL OR n.status<>'ACTIVE' OR n.version<>x.source_content_rev
-                       OR COALESCE(n.metadata->>'shared_source_epoch','')<>x.source_epoch)
+                       OR ogmemory_source_epoch(n.metadata->>'shared_source_epoch')<>ogmemory_source_epoch(x.source_epoch))
                 ORDER BY i.item_id LIMIT 100""", (account, space, job["rule_id"], job["rule_rev"]))
             stale_ids = [row["item_id"] for row in cur.fetchall()]
             repair = bool(stale_ids)
@@ -315,7 +318,7 @@ class SpaceJobRepository:
                 WHERE i.account_id=%s AND i.space_id=%s AND i.item_id=ANY(%s) ORDER BY i.item_id""",
                 (account, space, selected_ids))
             items = [dict(row) for row in cur.fetchall()]
-            cur.execute("""SELECT item_id,source_uri,grant_rev,source_content_rev,source_hash,rtrim(source_epoch) AS source_epoch
+            cur.execute("""SELECT item_id,source_uri,grant_rev,source_content_rev,source_hash,ogmemory_source_epoch(source_epoch) AS source_epoch
                 FROM space_item_sources WHERE account_id=%s AND space_id=%s AND item_id=ANY(%s)""",
                 (account, space, selected_ids))
             contributions = cur.fetchall()

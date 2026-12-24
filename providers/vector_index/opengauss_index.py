@@ -281,10 +281,11 @@ class OpenGaussVectorIndex(PoolAdapterMixin, VectorIndex):
                     conn.rollback()
                     logger.debug("CREATE EXTENSION vector unavailable: %s", exc)
             with conn.cursor() as cur:
+                self.sql_dialect.prepare_namespace(cur)
                 cur.execute(f"""
                     CREATE TABLE IF NOT EXISTS {tbl} (
                         id            VARCHAR(16) PRIMARY KEY,
-                        uri           VARCHAR(512) NOT NULL,
+                        uri           TEXT NOT NULL,
                         level         INTEGER NOT NULL,
                         text          TEXT NOT NULL,
                         embedding     vector({dim}) NOT NULL,
@@ -292,7 +293,7 @@ class OpenGaussVectorIndex(PoolAdapterMixin, VectorIndex):
                         metadata      JSONB NOT NULL DEFAULT '{{}}',
                         account_id    VARCHAR(128) NOT NULL,
                         owner_space   VARCHAR(128) NOT NULL,
-                        node_uri      VARCHAR(512),
+                        node_uri      TEXT,
                         record_kind   VARCHAR(32) DEFAULT 'node_content',
                         node_status   VARCHAR(16) DEFAULT 'active',
                         space_id      UUID,
@@ -308,7 +309,7 @@ class OpenGaussVectorIndex(PoolAdapterMixin, VectorIndex):
                 for col, col_type in [
                     ("account_id", "VARCHAR(128)"),
                     ("owner_space", "VARCHAR(128)"),
-                    ("node_uri",    "VARCHAR(512)"),
+                    ("node_uri",    "TEXT"),
                     ("node_id",     "UUID"),
                     ("record_kind", "VARCHAR(32) DEFAULT 'node_content'"),
                     ("node_status", "VARCHAR(16) DEFAULT 'active'"),
@@ -322,6 +323,8 @@ class OpenGaussVectorIndex(PoolAdapterMixin, VectorIndex):
                             f"ALTER TABLE {tbl} ADD COLUMN IF NOT EXISTS {col} {col_type};"
                         )
                     )
+
+                self.sql_dialect.upgrade_vector_table(cur, tbl, ("uri", "node_uri"))
 
                 from fs.sql_adapter.tenant_rls import owner_policy_sql
                 cur.execute(self.sql_dialect.prepare_schema(owner_policy_sql(tbl, legacy_owner_aliases=True)))
@@ -883,7 +886,7 @@ class OpenGaussVectorIndex(PoolAdapterMixin, VectorIndex):
             id=str(row["id"]),
             uri=str(row["uri"]),
             level=int(row["level"]),
-            text=str(row["text"]),
+            text=row["text"] or "",
             filters=filt,
             metadata=meta,
         )
@@ -1182,7 +1185,7 @@ class OpenGaussVectorIndex(PoolAdapterMixin, VectorIndex):
             context_type=meta.get("context_type", ""),
             category=meta.get("category", ""),
             owner_space=owner,
-            abstract=meta.get("abstract", row.get("text", "")[:200]),
+            abstract=meta.get("abstract", (row.get("text") or "")[:200]),
             has_overview=meta.get("has_overview", False),
             has_content=meta.get("has_content", False),
             active_count=meta.get("active_count", 0),

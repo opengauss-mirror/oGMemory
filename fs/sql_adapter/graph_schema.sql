@@ -53,12 +53,15 @@ CREATE TABLE IF NOT EXISTS graph_nodes (
 );
 
 DO $$ BEGIN
-    ALTER TABLE graph_nodes ADD COLUMN owner_space VARCHAR(256) NOT NULL DEFAULT '';
+    ALTER TABLE graph_nodes ADD COLUMN owner_space VARCHAR(256);
     UPDATE graph_nodes
-       SET owner_space = COALESCE(NULLIF(metadata->>'owner_space', ''), properties->>'owner_space', '')
-     WHERE COALESCE(NULLIF(metadata->>'owner_space', ''), properties->>'owner_space', '')
-           ~ '^(user|agent|space):.+';
-    ALTER TABLE graph_nodes ALTER COLUMN owner_space DROP DEFAULT;
+       SET owner_space = CASE WHEN length(metadata->>'owner_space') > 0
+                              THEN metadata->>'owner_space' ELSE properties->>'owner_space' END;
+    IF EXISTS (SELECT 1 FROM graph_nodes WHERE owner_space IS NULL
+               OR owner_space !~ '^(user|agent|space):.+') THEN
+        RAISE EXCEPTION 'Cannot migrate graph_nodes without a valid owner_space';
+    END IF;
+    ALTER TABLE graph_nodes ALTER COLUMN owner_space SET NOT NULL;
 EXCEPTION WHEN duplicate_column THEN NULL;
 END $$;
 
@@ -70,7 +73,7 @@ CREATE INDEX IF NOT EXISTS idx_graph_nodes_status ON graph_nodes(status);
 CREATE INDEX IF NOT EXISTS idx_graph_nodes_account_id ON graph_nodes(account_id);
 CREATE INDEX IF NOT EXISTS idx_graph_nodes_pagerank ON graph_nodes(pagerank DESC);
 CREATE INDEX IF NOT EXISTS idx_graph_nodes_topic ON graph_nodes(topic)
-    WHERE topic != '';
+    WHERE length(topic) > 0;
 CREATE INDEX IF NOT EXISTS idx_graph_nodes_updated_at ON graph_nodes(updated_at DESC);
 
 -- Graph Edges Table
@@ -194,7 +197,7 @@ BEGIN
     SELECT
         ge.target_id,
         ge.edge_id,
-        ge.edge_type,
+        ge.edge_type::varchar,
         ge.weight,
         'outgoing'::VARCHAR(10)
     FROM graph_edges ge
@@ -210,7 +213,7 @@ BEGIN
     SELECT
         ge.source_id,
         ge.edge_id,
-        ge.edge_type,
+        ge.edge_type::varchar,
         ge.weight,
         'incoming'::VARCHAR(10)
     FROM graph_edges ge
@@ -284,13 +287,13 @@ CREATE POLICY tenant_isolation ON graph_nodes
     USING (account_id = current_setting('app.account_id', true)
         AND (
             current_setting('app.scope_mode', true) IN ('tenant_admin', 'system_worker')
-            OR (owner_space <> '' AND owner_space = ANY(
+            OR (COALESCE(length(owner_space), 0) > 0 AND owner_space = ANY(
                 COALESCE(NULLIF(current_setting('app.owner_spaces', true), ''), '{}')::text[]))
         ))
     WITH CHECK (account_id = current_setting('app.account_id', true)
         AND (
             current_setting('app.scope_mode', true) IN ('tenant_admin', 'system_worker')
-            OR (owner_space <> '' AND owner_space = ANY(
+            OR (COALESCE(length(owner_space), 0) > 0 AND owner_space = ANY(
                 COALESCE(NULLIF(current_setting('app.owner_spaces', true), ''), '{}')::text[]))
         ));
 
@@ -310,11 +313,7 @@ CREATE OR REPLACE FUNCTION graph_edge_endpoints_visible(
 $$ LANGUAGE sql STABLE SECURITY INVOKER;
 
 CREATE POLICY tenant_isolation ON graph_edges
-    USING (
-        account_id = current_setting('app.account_id', true)
-        AND graph_edge_endpoints_visible(account_id, source_id, target_id)
-    )
-    WITH CHECK (
-        account_id = current_setting('app.account_id', true)
-        AND graph_edge_endpoints_visible(account_id, source_id, target_id)
-    );
+    USING (account_id = current_setting('app.account_id', true)
+        AND graph_edge_endpoints_visible(account_id, source_id, target_id))
+    WITH CHECK (account_id = current_setting('app.account_id', true)
+        AND graph_edge_endpoints_visible(account_id, source_id, target_id));

@@ -6,6 +6,7 @@ import json
 from datetime import UTC, datetime
 from types import SimpleNamespace
 from unittest.mock import MagicMock, Mock
+from uuid import UUID
 
 import pytest
 
@@ -79,16 +80,17 @@ def test_mysql_audit_index_upgrade(control_plane_only):
     cur.fetchall.return_value = ()
     target = [] if control_plane_only else [None]
     cur.fetchone.side_effect = [
-        *target, ("8.0.46",), (1,), None, (1,),
-        *target, ("8.0.46",), (1,), (1,), (1,),
+        *target, ("8.0.46",), (1,), None, None, (1,), *target, ("8.0.46",), (1,), (1,), (1,), (1,),
     ]
     store._ensure_table(control_plane_only=control_plane_only)
     store._ensure_table(control_plane_only=control_plane_only)
     steps = ("GET_LOCK", "CREATE TABLE IF NOT EXISTS cp_audit_logs", "information_schema.statistics",
              "CREATE INDEX idx_cp_audit", "RELEASE_LOCK")
-    lock, init, lookup, create, release, lock2, init2, repeat, release2 = [
+    lock, init, lookup, create, lookup_rev, create_rev, release, lock2, init2, repeat, repeat_rev, release2 = [
         call for call in cur.execute.call_args_list if any(step in call.args[0] for step in steps)
     ]
+    assert lookup_rev == repeat_rev and lookup_rev.args[1] == ("idx_cp_audit_account_lifecycle_rev",) and "KEY idx_cp_audit_account_lifecycle_rev (account_id, lifecycle_rev)" in init.args[0]
+    assert create_rev.args[0] == "CREATE INDEX idx_cp_audit_account_lifecycle_rev ON cp_audit_logs (account_id, lifecycle_rev)"
     assert lock == lock2 and "GET_LOCK" in lock.args[0]
     assert init == init2 and "cp_audit_logs" in init.args[0]
     assert release == release2 and "RELEASE_LOCK" in release.args[0]
@@ -100,14 +102,15 @@ def test_mysql_audit_index_upgrade(control_plane_only):
 def test_mysql_control_plane_quotes_key_locks_timestamps_and_pages(monkeypatch):
     store, conn, cur = _mysql_cp_store(monkeypatch)
 
-    cur.fetchone.side_effect = [(1,), None]
+    cur.fetchone.side_effect = [(1,), None, (1,), (0,)]
     store.create_account_with_admin("acct-1", "admin", "secret-key")
     sqls = [c.args[0] for c in cur.execute.call_args_list]
     assert any("ogmem_xact_locks" in s for s in sqls)
     assert any("`key`" in s and "INSERT INTO cp_users" in s for s in sqls)
     account, admin, audit = [c.args[1] for c in cur.execute.call_args_list if c.args[0].startswith("INSERT INTO cp_")]
-    assert audit[4] == "account_created" and json.loads(audit[-1]) == {"admin_user_id": "admin"}
-    assert isinstance(account[-1], datetime) and account[-1] == admin[-1]
+    assert audit[4] == "account_created" and json.loads(audit[-1]) == {"admin_user_id": "admin", "admin_identity_gen": admin[-1]}
+    assert isinstance(account[-1], datetime) and account[-1] == admin[-2]
+    assert str(UUID(admin[-1])) == admin[-1]
     assert not any("pg_advisory_xact_lock" in s for s in sqls)
 
     cur.execute.reset_mock()
@@ -152,30 +155,31 @@ def test_mysql_control_plane_quotes_key_locks_timestamps_and_pages(monkeypatch):
     reg_conn.close.assert_called_once()
 
 
-def test_mysql_control_plane_write_json_null_ts_rowcount_fk_and_cp_only_schema(monkeypatch):
+@pytest.mark.parametrize("key", ["k1", "rotated"])
+def test_mysql_control_plane_write_json_null_ts_rowcount_fk_and_cp_only_schema(monkeypatch, key):
     store, _, cur = _mysql_cp_store(monkeypatch)
 
     # write_json: insert with missing created_at uses COALESCE(%s, NOW(6)) & quotes `key`;
     # rowcount=0 on MySQL user update falls back to SELECT 1 instead of false missing-user error!
-    store._snapshots.values = {
-        store.users_path("acct-1"): {
-            "users": {"u1": {"role": "admin", "key": "k1", "status": "active", "created_at": "2026-06-01T12:00:00+00:00"}}
-        }
-    }
+    cur.fetchone.return_value, cur.fetchall.side_effect = (0, 0), [[("u1", "admin", "k1", datetime(2026, 6, 1, 12), "active", "")], [("u2", None, "gen")], [("u2", datetime(2026, 6, 2))]]
+    data = store.read_json(path := store.users_path("acct-1"), {})
+    assert all("cp_audit_logs" not in call.args[0] for call in cur.execute.call_args_list)
     cur.rowcount = 0
-    cur.fetchone.side_effect = [(1,), (1,), None]  # lock, u1 rowcount=0 fallback SELECT 1, u2 existing check
-    store.write_json(
-        store.users_path("acct-1"),
+    cur.fetchone.side_effect = [(1,), (0, 0), *([("k1", datetime(2026, 6, 1, 12), ""), (1,)] if key == "rotated" else []), None, (0,), (1,)]
+    changes, = (
         {
             "users": {
-                "u1": {"role": "admin", "key": "k1", "status": "active", "created_at": "2026-06-01T12:00:00Z"},
+                "u1": {"role": "admin", "key": key, "status": "active", "created_at": "2026-06-01T12:00:00Z"},
                 "u2": {"role": "user", "key": "k2", "status": "active"},
             }
         },
     )
+    data["users"].update(changes["users"])
+    store.write_json(path, data)
     w_sqls = [c.args[0] for c in cur.execute.call_args_list]
     assert any("INSERT INTO cp_users" in s and "`key`" in s and "COALESCE(%s, NOW(6))" in s for s in w_sqls)
-    assert any("SELECT 1 FROM cp_users WHERE user_id=%s" in s for s in w_sqls)
+    assert [c.args[1] for c in cur.execute.call_args_list if c.args[0].startswith("UPDATE cp_users")] == ([[key, "u1", "acct-1"]] if key == "rotated" else [])
+    assert any("SELECT 1 FROM cp_users WHERE user_id=%s" in s for s in w_sqls) == (key == "rotated")
 
     # audit_logs insert without timestamp uses COALESCE(%s, NOW(6))
     cur.execute.reset_mock()
@@ -188,7 +192,7 @@ def test_mysql_control_plane_write_json_null_ts_rowcount_fk_and_cp_only_schema(m
     cp_cur.__exit__.return_value = False
     cp_conn = SimpleNamespace(open=True, server_status=0, ping=lambda reconnect=False: None, get_autocommit=lambda: False, cursor=lambda: cp_cur, commit=Mock(), rollback=Mock())
     cp_cur.connection = cp_conn
-    cp_cur.fetchone.side_effect = [("8.0.46",), (1,), (1,), (1,)]
+    cp_cur.fetchone.side_effect = [("8.0.46",), (1,), (1,), (1,), (1,)]
     cp_cur.fetchall.return_value = ()
     resolve_sql_dialect("mysql").apply_control_plane_schema(cp_conn, "")
     cp_sqls = [c.args[0] for c in cp_cur.execute.call_args_list]

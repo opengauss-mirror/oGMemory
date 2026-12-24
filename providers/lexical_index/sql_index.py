@@ -6,6 +6,7 @@ import hashlib
 import json
 import re
 import threading
+import time
 import uuid
 from collections.abc import Iterable, Sequence
 from contextlib import contextmanager
@@ -15,6 +16,7 @@ from typing import Any
 from core.default_lexical_analyzer import DefaultLexicalAnalyzer
 from core.errors import before_persistent_write
 from core.lexical import (
+    DEFAULT_MAX_DOCUMENT_CHARS,
     DEFAULT_MAX_QUERY_TERMS,
     LEXICAL_METADATA_VERSION,
     LEXICAL_MIGRATION_READ_METHODS,
@@ -29,9 +31,11 @@ from fs.sql_adapter.pool import (
     PoolAdapterMixin,
     grant_schema_access,
     pooled_sql_transaction,
+    resolve_owner_namespace,
     validate_runtime_role,
 )
 from fs.sql_adapter.postgresql_dialect import PostgreSQLDialect
+from fs.sql_adapter.resource_identity import RuntimeSchema, runtime_grant_roles
 from providers.lexical_index.connection_pool import LexicalConnectionPool
 from providers.tenant_index import active_account, bind_index_scope, index_scope
 from retrieval.owner_scope import expand_owner_space_aliases
@@ -84,7 +88,6 @@ DEFAULT_POOL_SIZE = 5
 DEFAULT_TABLE_NAME = "lexical_index"
 DEFAULT_MAX_WRITE_BATCH_SIZE = 1000
 DEFAULT_REBUILD_LEASE_SECONDS = 3600
-DEFAULT_MAX_DOCUMENT_CHARS = 262_144
 MAX_WRITE_BATCH_SIZE = 5000
 MAX_QUERY_TERMS = 256
 MAX_DOCUMENT_CHARS = 1_048_576
@@ -183,6 +186,11 @@ class SQLNativeProjectionStore:
         self._closed = False
         self._closing = False
         self._close_lock = threading.Lock()
+        self._owner_namespace = resolve_owner_namespace(
+            self._schema_dialect, schema_connection_string, time.monotonic() + (connect_timeout_seconds or 10)
+        )
+        if pool is None:
+            connection_string = RuntimeSchema(self._owner_namespace, schema_grant_roles or None).dsn(connection_string)
         self._shared_pool = pool or LexicalConnectionPool(
             connection_string,
             pool_size=pool_size,
@@ -293,6 +301,9 @@ class SQLNativeProjectionStore:
         except Exception as exc:
             self._last_error = type(exc).__name__
             raise
+
+    def delete_for_account(self, record_ids: Sequence[str], *, account_id: str) -> None:
+        self.delete(record_ids, account_id=account_id)
 
     def delete(self, record_ids: Sequence[str], *, account_id: str = "") -> None:
         ids = tuple(dict.fromkeys(str(record_id) for record_id in record_ids if record_id))
@@ -686,25 +697,24 @@ class SQLNativeProjectionStore:
             return ok
 
     def _connection_target(self, conn, *, grant_target_schema="", grant_roles=()):
-        from fs.sql_adapter.resource_identity import sql_database_target
-
         try:
-            return sql_database_target(
-                conn, grant_target_schema=grant_target_schema, grant_roles=grant_roles,
-            )[:2]
+            namespace = getattr(self, "_owner_namespace", None) if grant_target_schema else None
+            plan = RuntimeSchema(namespace, grant_roles)
+            return plan.target(conn, existing_schema=grant_target_schema)[:2]
         finally:
             self._rollback_preserving(conn)
 
     def _ensure_schema(self) -> None:
         with self._schema_connection() as conn:
             if getattr(self, "_schema_connection_string", None):
-                schema_target = self._connection_target(conn)
+                database, current = self._connection_target(conn)
+                schema_target = (database, self._owner_namespace or current)
                 runtime_conn = self._borrow_unscoped()
                 try:
+                    if self._owner_namespace:
+                        self._schema_grant_roles = runtime_grant_roles(runtime_conn, self._schema_grant_roles)
                     runtime_target = self._connection_target(
-                        runtime_conn,
-                        grant_target_schema=schema_target[1],
-                        grant_roles=tuple(getattr(self, "_schema_grant_roles", ())),
+                        runtime_conn, grant_target_schema=schema_target[1], grant_roles=self._schema_grant_roles,
                     )
                 finally:
                     self._return(runtime_conn)
@@ -718,6 +728,7 @@ class SQLNativeProjectionStore:
     def _create_schema(self, conn) -> None:
         try:
             with conn.cursor() as cur:
+                self._schema_dialect.prepare_namespace(cur)
                 _acquire_schema_lock(cur, self._table)
                 cur.execute(
                     """
@@ -839,6 +850,14 @@ class SQLNativeProjectionStore:
                         PRIMARY KEY(rebuild_id, record_id)
                     )
                     """
+                )
+                # Deletion looks up staged records across all rebuilds by record_id.
+                record_index = f"idx_{self._table}_rebuild_record"
+                if len(record_index) > 63:
+                    suffix = hashlib.sha256(self._table.lower().encode()).hexdigest()[:16]
+                    record_index = f"idx_rebuild_record_{suffix}"
+                cur.execute(
+                    f"CREATE INDEX IF NOT EXISTS {record_index} ON {self._rebuild_docs_table}(record_id)"
                 )
                 cur.execute(
                     self._schema_dialect.prepare_schema(
@@ -1650,7 +1669,7 @@ class SQLNativeProjectionStore:
                 conn = self._shared_pool.open_connection(self._schema_connection_string)
             try:
                 yield conn
-                grant_schema_access(conn, self._schema_grant_roles)
+                grant_schema_access(conn, self._schema_grant_roles, expected_schema=self._owner_namespace)
             finally:
                 conn.close()
         else:

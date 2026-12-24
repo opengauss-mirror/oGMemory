@@ -44,6 +44,7 @@ from core.resource_identity import (
 from core.tenant_scope import current_tenant_scope
 from fs.access_control import check_uri_access
 from fs.sql_adapter.outbox_receipt import projection_receipt_sql
+from fs.sql_adapter.pagination import cursor_clause
 from fs.sql_adapter.pool import PoolAdapterMixin, SharedConnectionPool
 from fs.sql_adapter.relation_endpoints import lock_relation_endpoints
 from fs.sql_adapter.tenant_fence import account_fence_scope, try_session_account_fence
@@ -411,8 +412,8 @@ class SQLContextFS(PoolAdapterMixin):
                     f"SELECT uri FROM context_nodes WHERE account_id = %s AND category = 'history' "
                     f"AND status = 'ACTIVE' AND {d.json_extract_text('metadata', 'archive_id')} = %s "
                     f"AND {d.json_extract_text('metadata', 'owner_user_id')} = %s "
-                    f"AND (%s = '' OR {d.json_extract_text('metadata', 'owner_agent_id')} = %s) LIMIT 2",
-                    (ctx.account_id, archive_id, ctx.user_id, ctx.agent_id, ctx.agent_id),
+                    f"AND (%s OR {d.json_extract_text('metadata', 'owner_agent_id')} = %s) LIMIT 2",
+                    (ctx.account_id, archive_id, ctx.user_id, not ctx.agent_id, ctx.agent_id),
                 )
                 rows = cur.fetchall()
             return rows[0][0] if len(rows) == 1 else None
@@ -427,11 +428,12 @@ class SQLContextFS(PoolAdapterMixin):
         try:
             self.bind_tenant(conn, account_id)
             with conn.cursor() as cur, self.sql_dialect.statement_timeout(cur, 30000):
+                page_filter, page_args = cursor_clause("uri", cursor)
                 cur.execute(
                     "SELECT uri, owner_space, metadata, version, updated_at FROM context_nodes "
-                    "WHERE account_id=%s AND category='state' AND status='ACTIVE' AND uri>%s "
-                    "ORDER BY uri LIMIT %s",
-                    (account_id, cursor or "", limit),
+                    "WHERE account_id=%s AND category='state' AND status='ACTIVE' "
+                    f"{page_filter} ORDER BY uri LIMIT %s",
+                    (account_id, *page_args, limit),
                 )
                 rows = [{"uri": row[0], "owner_space": row[1],
                          "metadata": json.loads(row[2]) if isinstance(row[2], str) else row[2],
@@ -969,11 +971,12 @@ class SQLContextFS(PoolAdapterMixin):
                 self.bind_tenant(conn, account_id)
                 with conn.cursor() as cur:
                     cat_sql, cat_params = self.sql_dialect.in_clause("category", categories)
+                    page_filter, page_args = cursor_clause("uri", after_uri)
                     cur.execute(
                         _READ_NODE_SQL + f" AND status='ACTIVE' AND {cat_sql} "
                         "AND (owner_space LIKE 'user:%%' OR owner_space LIKE 'agent:%%') "
-                        "AND uri>%s ORDER BY uri LIMIT %s",
-                        (account_id, *cat_params, after_uri, page_size),
+                        f"{page_filter} ORDER BY uri LIMIT %s",
+                        (account_id, *cat_params, *page_args, page_size),
                     )
                     rows = cur.fetchall()
             finally:
@@ -1467,7 +1470,7 @@ class SQLContextFS(PoolAdapterMixin):
                     SELECT uri, context_type, category, level, owner_space,
                            {abstract_expr}, {overview_expr}, {content_expr},
                            metadata, status, created_at, updated_at, version,
-                           COALESCE(content <> '', false) AS has_content
+                           COALESCE(length(content), 0) > 0 AS has_content
                     FROM context_nodes
                     WHERE uri = %s
                     """,
@@ -1920,9 +1923,10 @@ class SQLContextFS(PoolAdapterMixin):
 
         columns = (
             "uri, context_type, category, level, owner_space, abstract, metadata, created_at, updated_at, version, "
-            "COALESCE(content <> '', false) AS has_content"
+            "COALESCE(length(content), 0) > 0 AS has_content"
             if include_summaries else "uri"
         )
+        page_filter, page_args = cursor_clause("uri", after_uri)
         with self._node_read_cursor(ctx) as cur:
             cur.execute(
                 f"""
@@ -1933,7 +1937,7 @@ class SQLContextFS(PoolAdapterMixin):
                   AND account_id = %s
                   AND (%s IS NULL OR owner_space = %s)
                   AND status = 'ACTIVE'
-                  AND (%s IS NULL OR uri > %s)
+                  {page_filter}
                   AND POSITION('/' IN SUBSTRING(uri FROM %s)) = 0
                 ORDER BY uri
                 LIMIT %s
@@ -1945,8 +1949,7 @@ class SQLContextFS(PoolAdapterMixin):
                     account_id,
                     owner_space,
                     owner_space,
-                    after_uri,
-                    after_uri,
+                    *page_args,
                     len(prefix) + 1,
                     limit,
                 ),
@@ -2088,6 +2091,7 @@ class SQLContextFS(PoolAdapterMixin):
                     # --- 5b) Emit DELETE_CONTEXT for old URIs.
                     #
                     # Build ids using the canonical IndexRecord.generate_id().
+                    from core.lexical import lexical_text_digest
                     from core.models import IndexRecord as _IndexRecord
 
                     def _record_id(uri: str, level: int) -> str:
@@ -2136,7 +2140,7 @@ class SQLContextFS(PoolAdapterMixin):
                     # canonical revisions. Keep the move path's existing L1.
                     cur.execute(
                         "SELECT uri, abstract, overview, content, "
-                        "owner_space, category, context_type, metadata, version "
+                        "owner_space, category, context_type, metadata, version, created_at "
                         "FROM context_nodes "
                         f"WHERE account_id = %s AND (uri = %s OR uri LIKE %s ESCAPE '!') AND {moved_in_sql}",
                         (account_id, to_uri, to_like, *moved_in_params),
@@ -2144,12 +2148,12 @@ class SQLContextFS(PoolAdapterMixin):
                     moved_rows = [row for row in cur.fetchall() if row[0] in new_versions]
 
                     for row in moved_rows:
-                        r_uri, r_abstract, r_overview, r_content, r_owner, r_cat, r_ct, metadata, version = row
+                        (r_uri, r_abstract, r_overview, r_content, r_owner, r_cat, r_ct,
+                         raw_metadata, version, created_at) = row
                         from index.index_record_builder import build_index_records
-                        metadata = dict(self.sql_dialect.driver.decode_json(metadata, {}) or {})
-                        metadata.pop("_expected_version", None)
-                        metadata.pop("expected_version", None)
-                        metadata["version"] = version
+                        metadata = committed_node_metadata(
+                            self.sql_dialect.driver.decode_json(raw_metadata, {}), created_at, version
+                        )
                         node = ContextNode(uri=r_uri, context_type=r_ct, category=r_cat, level=2,
                             owner_space=r_owner, abstract=r_abstract or "", overview=r_overview or "",
                             content=r_content or "", metadata=metadata)
@@ -2157,7 +2161,12 @@ class SQLContextFS(PoolAdapterMixin):
                         if r_overview and built and not any(record.level == 1 for record in built):
                             built.append(_IndexRecord(id=_record_id(r_uri, 1), uri=r_uri, level=1,
                                 text=r_overview, filters=dict(built[0].filters),
-                                metadata={**built[0].metadata, "level":"overview", "record_kind":"node_overview"}))
+                                metadata={
+                                    **built[0].metadata,
+                                    "level": "overview",
+                                    "record_kind": "node_overview",
+                                    "overview_digest": lexical_text_digest(r_overview),
+                                }))
                         from dataclasses import asdict
                         records = [asdict(record) for record in built]
 

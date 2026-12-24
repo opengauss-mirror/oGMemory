@@ -1,14 +1,21 @@
 """Small durable state machine for migration maintenance coordination."""
+import asyncio
+import logging
 import os
 import sqlite3
+import threading
 import time
 import uuid
+from collections import deque
 from contextlib import contextmanager
 from enum import Enum, auto
 from pathlib import Path
 
 from core.errors import MaintenanceError, SourceContentPaused
 from service.migration.file_lock import exclusive_file
+
+
+logger = logging.getLogger(__name__)
 
 
 class OperationKind(Enum):
@@ -49,6 +56,8 @@ class ResourceClosePending(MaintenanceError):
 class MaintenanceStore:
     """Persist the maintenance gate shared by service processes."""
     def __init__(self, path, instance_id):
+        self._finished_operations = deque()
+        self._finished_operations_lock = threading.Lock()
         self.path = Path(path)
         self.path.parent.mkdir(parents=True, exist_ok=True)
         # Status readers share a committed snapshot with in-flight progress writes.
@@ -140,8 +149,63 @@ class MaintenanceStore:
                 raise MaintenanceError("operation has ended")
 
     def finish_operation(self, token):
-        with self._transaction() as db:
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            loop = None
+        if loop is None:
+            self._retry_finish_operation(token)
+            return
+        # Keep the usual immediate release, but never wait for a competing
+        # SQLite writer on the event loop.
+        try:
+            self._delete_operation(token, timeout=0)
+        except sqlite3.OperationalError as exc:
+            if not sqlite_lock_contended(exc):
+                raise
+            self._defer_finish_operation(token)
+
+    def _delete_operation(self, token, *, timeout=5):
+        with self._transaction(timeout=timeout) as db:
             db.execute("DELETE FROM operations WHERE token=?", (token,))
+
+    def _retry_finish_operation(self, token):
+        # A stale permit from a live participant would block maintenance.
+        while True:
+            try:
+                self._delete_operation(token)
+                return
+            except sqlite3.OperationalError as exc:
+                if not sqlite_lock_contended(exc):
+                    raise
+                time.sleep(.02)
+
+    def _defer_finish_operation(self, token):
+        with self._finished_operations_lock:
+            self._finished_operations.append(token)
+            # The current token stays queued until its attempt completes, so
+            # one worker handles all pending releases for this store.
+            if len(self._finished_operations) == 1:
+                worker = threading.Thread(target=self._drain_finished_operations,
+                                          name="migration-permit-release", daemon=True)
+                try:
+                    worker.start()
+                except RuntimeError:
+                    self._finished_operations.pop()
+                    raise
+
+    def _drain_finished_operations(self):
+        while True:
+            with self._finished_operations_lock:
+                token = self._finished_operations[0]
+            try:
+                self._retry_finish_operation(token)
+            except sqlite3.Error:
+                logger.exception("Failed to clear a settled migration operation")
+            with self._finished_operations_lock:
+                self._finished_operations.popleft()
+                if not self._finished_operations:
+                    return
 
     def has_other_operations(self, participant, token, *, timeout):
         with self._connection(timeout=timeout) as db:

@@ -1,8 +1,11 @@
 from types import SimpleNamespace
 from unittest.mock import Mock
+
 import pytest
 
+from core.errors import OperationDeadlineExceededError
 from core.models import ContextNode, RequestContext, RetrievedBlock
+from providers.token_tracker import UsagePersistenceError
 from retrieval.context_reader import ContextReader
 from retrieval.evidence_selector import EvidenceLimits, hydrate_evidence, select_evidence
 
@@ -236,3 +239,109 @@ def test_hydration_authority_and_scene(metadata, context_type, scene, stored_sce
     assert hydrated[0]["metadata"] == expected
     assert hydrated[0]["context_type"] == (context_type or "RESOURCE")
     assert (original, stored) == before
+
+
+LONG_TEXT = "甲" + "a" * 61 + "b" * 512 + "z" * 64
+TWO_BLOCK_LIMITS = EvidenceLimits(max_block_bytes=64, max_blocks=2)
+
+
+def hydrated_sources(rows):
+    items = [{"uri": uri, "metadata": {"unit_key": key}} for uri, key in rows]
+
+    def read(uri, ctx, *, unit_key=""):
+        category, content, overview = rows[uri, unit_key]
+        return SimpleNamespace(abstract="A", category=category, content_excerpt=content, overview=overview)
+
+    items, stats = hydrate_evidence(items, read, None)
+    return items, {(s["uri"], s.get("unit_key", "")): s for s in stats["sources"]}
+
+
+TOUCHING = "".join(
+    c * (n - 1) + "\n" for c, n in zip("aaaazaaa", [62, 64, 64, 32, 64, 64, 64, 64], strict=True)
+)
+
+
+@pytest.mark.parametrize("content, budget, ranges, query, prefix", [
+    pytest.param(LONG_TEXT, 318, [[0, 142], [494, 638]], "zz", "", id="318-both-expanded-exact-fit"),
+    pytest.param(LONG_TEXT, 317, [[0, 62], [494, 638]], "zz", "", id="317-one-short-shrink-second-window"),
+    pytest.param(LONG_TEXT, 237, [[0, 62], [494, 638]], "zz", "", id="237-shrunk-block-plus-separator-exact-fit"),
+    pytest.param(LONG_TEXT, 236, [[494, 638]], "zz", "", id="236-one-short-drop-second-block"),
+    pytest.param(LONG_TEXT.replace("b" * 512, "b" * 128), 237, [[110, 254]], "zz", "", id="237-reject-overlapping-expansion-before-shrinking"),
+    pytest.param(LONG_TEXT, 74, [], "zz", "", id="74-one-short-no-block-fits"),
+    pytest.param(LONG_TEXT, 75, [[0, 62]], "zz", "", id="75-skip-oversized-hit-fit-first-block"),
+    pytest.param(LONG_TEXT, 80, [[0, 62]], "xx", "", id="80-tied-scores-prefer-source-order"),
+    pytest.param(TOUCHING, 398, [[0, 142], [142, 366]], "zz", "", id="398-touching-windows-both-fit"),
+    pytest.param("# H\n" + "a" * 200, 20, [[0, 4]], "xx", "# H\n", id="20-heading-prefix-exact-fit"),
+    pytest.param("# H\n" + "a" * 200, 19, [], "xx", "# H\n", id="19-one-short-heading-prefix-does-not-fit"),
+])
+def test_native_passage_budget_and_order(content, budget, ranges, query, prefix):
+    items, sources = hydrated_sources({("mem://u", ""): ("memory", content, "")})
+    header = "- [memory] A\n  URI: mem://u"
+    limit = len(header) + 1 + budget
+    text, stats = select_evidence(items, query, limit, limits=TWO_BLOCK_LIMITS)
+    body = "\n\n".join(f"{prefix}[chars {a}:{b}]\n{content[a:b]}" for a, b in ranges)
+    assert text == header + ("\n" + body if body else "")
+    assert (stats["output_chars"], stats["output_bytes"]) == (len(text), len(text.encode()))
+    assert stats["ranking"] == "lexical"
+    assert stats["delivered_uris"] == (["mem://u"] if ranges else [])
+    source = sources["mem://u", ""]
+    assert source["selected_ranges"] == ranges
+    assert source["reason"] == ("selected_passages" if ranges else "output_budget")
+    assert source["delivered_chars"] == sum(b - a for a, b in ranges)
+    assert source["delivered_bytes"] == len(body.encode())
+
+
+@pytest.mark.parametrize("error", [OperationDeadlineExceededError, UsagePersistenceError])
+def test_native_embedding_propagates_fatal_error(error):
+    items, _ = hydrated_sources({("mem://u", ""): ("memory", LONG_TEXT, "")})
+    embedder = Mock()
+    failure = error("failed")
+    embedder.embed_texts.side_effect = failure
+    with pytest.raises(error) as caught:
+        select_evidence(items, "zz", 318, embedder_factory=lambda: embedder, limits=TWO_BLOCK_LIMITS)
+    assert caught.value is failure
+
+
+@pytest.mark.parametrize("error", [None, ValueError])
+def test_native_unit_receipts_and_embedding_fallback(error):
+    uri = "mem://u"
+    items, sources = hydrated_sources({
+        (uri, "K1"): ("memory", LONG_TEXT, ""),
+        (uri, "K2"): ("memory", "k", ""),
+        (uri, ""): ("memory", "w", ""),
+        ("mem://s", ""): ("skill", "hidden", "s"),
+        ("mem://o", ""): ("memory", "", "o"),
+        ("mem://b", ""): ("memory", "b", ""),
+        ("mem://h", ""): ("memory", "", ""),
+    })
+    embedder = Mock()
+    embedder.embed_texts.side_effect = error("failed") if error else None
+    embedder.embed_texts.return_value = [[1], [-1], [1]]
+    text, stats = select_evidence(items, "zz", 861, embedder_factory=lambda: embedder, limits=TWO_BLOCK_LIMITS)
+    embedder.embed_texts.assert_called_once_with(["zz", "\n" + "z" * 63, "\n甲" + "a" * 60])
+    assert (stats["embedding_text_count"], stats["embedding_input_bytes"]) == (3, 130)
+    assert stats["ranking"] == ("lexical" if error else "semantic")
+    assert stats["delivered_uris"] == [uri, uri, uri, "mem://s", "mem://o", "mem://b", "mem://h"]
+    assert stats["delivered_units"] == [{"uri": uri, "unit_key": k} for k in ("K1", "K2")]
+    start, end = (574, 638) if error else (0, 62)
+    span = f"[chars {start}:{end}]\n{LONG_TEXT[start:end]}"
+    assert text == "\n\n".join([
+        f"- [memory] A\n  URI: mem://u\n  unit_key: K1\n{span}",
+        "- [memory] A\n  URI: mem://u\n  unit_key: K2\nk",
+        "- [memory] A\n  URI: mem://u\nw",
+        "- [skill] A\n  URI: mem://s\ns",
+        "- [memory] A\n  URI: mem://o\no",
+        "- [memory] A\n  URI: mem://b\nb",
+        "- [memory] A\n  URI: mem://h",
+    ])
+    assert (stats["output_chars"], stats["output_bytes"]) == (len(text), len(text.encode("utf-8")))
+    assert len(sources) == 7
+    assert sources["mem://s", ""]["source_field"] == "overview"
+    for identity, source in sources.items():
+        expected = ("full_content", [[0, 1]], 1, 1)
+        if identity == (uri, "K1"):
+            expected = ("selected_passages", [[start, end]], end - start, len(span.encode()))
+        elif identity[0] in ("mem://o", "mem://h"):
+            expected = ("summary_only", [], 0, int(identity[0] == "mem://o"))
+        assert (source["reason"], source["selected_ranges"], source["delivered_chars"],
+                source["delivered_bytes"]) == expected

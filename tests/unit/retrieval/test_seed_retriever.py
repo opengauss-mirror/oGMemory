@@ -14,11 +14,12 @@ _root = Path(__file__).resolve().parents[3]
 if str(_root) not in sys.path:
     sys.path.insert(0, str(_root))
 
+from core.errors import RetrievalSearchError
 from core.lexical import LexicalHit
 from core.models import IndexRecord, RequestContext, RetrievalConfig, SeedHit, SeedResult, TypedQuery
 from providers.embedder.mock_embedder import MockEmbedder
 from providers.vector_index.in_memory_index import InMemoryVectorIndex
-from retrieval.seed_retriever import SeedRetriever
+from retrieval.seed_retriever import RetrievalConfigError, SeedRetriever
 
 
 def _make_ctx():
@@ -884,6 +885,7 @@ class TestDegradeOnEmbedFailure:
                 raise RuntimeError("total outage")
 
         pipeline = RetrievalPipeline.__new__(RetrievalPipeline)
+        pipeline.seed_retriever = ExplodingRetriever()
         trace = Mock()
 
         result = pipeline._run_seed(tq, ctx, trace, mode="quick")
@@ -897,27 +899,21 @@ class TestDegradeOnEmbedFailure:
             hit.uri in result.root_uris for hit in result.starting_points
         )
 
-    def test_pipeline_run_seed_propagates_config_error(self, cfg, ctx, tq):
-        """Config errors surface from the public pipeline instead of being
-        degraded to an empty seed ("no memories")."""
-        from unittest.mock import Mock
-
-        import pytest
+    @pytest.mark.parametrize("error", [
+        RetrievalConfigError("hybrid mode requires a lexical backfill coordinator"),
+        RetrievalSearchError("Chroma could not resolve persisted vector IDs"),
+    ])
+    def test_pipeline_run_seed_propagates_explicit_retrieval_failure(self, tq, ctx, error):
         from retrieval.pipeline import RetrievalPipeline
-        from retrieval.seed_retriever import RetrievalConfigError
-
-        class MisconfiguredRetriever:
-            def search(self, tq, ctx, mode="quick", **_kwargs):
-                raise RetrievalConfigError(
-                    "hybrid mode requires a lexical backfill coordinator"
-                )
 
         pipeline = RetrievalPipeline.__new__(RetrievalPipeline)
-        pipeline.seed_retriever = MisconfiguredRetriever()
-        trace = Mock()
+        pipeline.seed_retriever = Mock()
+        pipeline.seed_retriever.search.side_effect = error
 
-        with pytest.raises(RetrievalConfigError, match="backfill coordinator"):
-            pipeline._run_seed(tq, ctx, trace, mode="quick")
+        with pytest.raises(type(error)) as raised:
+            pipeline._run_seed(tq, ctx, Mock(), mode="quick")
+
+        assert raised.value is error
 
 
 def test_inaccessible_search_short_circuits(cfg, tq, ctx):

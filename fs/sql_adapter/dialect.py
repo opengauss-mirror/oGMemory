@@ -5,7 +5,7 @@ from __future__ import annotations
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, fields
 from typing import Any
 
 from fs.sql_adapter.driver import SQLDriver, get_sql_driver, infer_driver_name_from_dsn
@@ -31,9 +31,40 @@ class DialectCapabilities:
     lock_timeout_parameter: str | None = "lock_timeout"
 
 
+@dataclass(frozen=True)
+class SchemaTarget:
+    """Identify the namespace to lock and the installed schema to cache."""
+
+    lock_key: tuple[Any, ...]
+    cache_key: tuple[Any, ...] | None
+
+
+@dataclass(frozen=True, kw_only=True)
+class ToolResultArtifactInsert:
+    account_id: str
+    session_id: str
+    owner_user_id: str
+    owner_agent_id: str
+    artifact_id: str
+    output_text: str
+    metadata: Any
+    content_sha256: str
+    created_at: str
+
+
+    def sql_parameters(self) -> dict[str, Any]:
+        """Return a fresh bind mapping without copying driver-adapted values."""
+        return {field.name: getattr(self, field.name) for field in fields(self)}
+
+def supports_namespace_probe(driver: SQLDriver) -> bool:
+    """The search_path probe and runtime DSN rewrite require psycopg2."""
+    return driver.name == "psycopg2"
+
+
 class SQLDialect(ABC):
     """Own database-specific SQL syntax, locking, schema, and DML strategies."""
 
+    null_safe_equal_operator = "IS NOT DISTINCT FROM"
     name: str
     driver_name: str = "psycopg2"
     capabilities: DialectCapabilities = DialectCapabilities()
@@ -49,19 +80,48 @@ class SQLDialect(ABC):
     # Connection, tenant, timeout, and locking lifecycle
     # ------------------------------------------------------------------
 
+    def namespace_query(self) -> str | None:
+        """For psycopg2 only, predict the schema selected by prepare_namespace without DDL."""
+        return None
+
+    def prepare_namespace(self, cursor: Any) -> None:
+        return None
+
+    def upgrade_vector_table(self, cursor: Any, table: str, uri_columns: tuple[str, ...]) -> None:
+        """Upgrade an existing vector table before reinstalling its policy."""
+        return None
+
+    def bounded_text_ddl(
+        self, cursor: Any, width: int, columns: tuple[tuple[str, str], ...],
+    ) -> tuple[str, str]:
+        """Return the column type and transactional upgrade for bounded text."""
+        return f"VARCHAR({width})", ""
+
     def prepare_schema(self, schema_sql: str) -> str:
         return schema_sql
 
-    def apply_schema(self, cursor: Any, schema_sql: str) -> None:
-        from fs.sql_adapter.schema import split_postgres_schema_statements
+    def schema_ddl(self, cursor: Any, schema_sql: str) -> str:
+        """Render the complete DDL for this connection, including migrations."""
+        return self.prepare_schema(schema_sql)
 
+    def apply_schema(self, cursor: Any, schema_sql: str) -> None:
+        self.execute_schema_ddl(cursor, self.schema_ddl(cursor, schema_sql))
+
+    @staticmethod
+    def _standard_conforming_strings(cursor: Any) -> bool:
         conn = getattr(cursor, "connection", None)
         status = getattr(conn, "get_parameter_status", None)
         if status is None:
             status = getattr(getattr(conn, "info", None), "parameter_status", None)
         setting = status("standard_conforming_strings") if callable(status) else None
+        return setting != "off"
+
+    def execute_schema_ddl(self, cursor: Any, ddl: str) -> None:
+        """Execute an already rendered schema, respecting driver statement boundaries."""
+        from fs.sql_adapter.schema import split_postgres_schema_statements
+
         for statement in split_postgres_schema_statements(
-            self.prepare_schema(schema_sql), standard_conforming_strings=setting != "off"
+            ddl, standard_conforming_strings=self._standard_conforming_strings(cursor)
         ):
             cursor.execute(statement)
 
@@ -71,7 +131,7 @@ class SQLDialect(ABC):
     @abstractmethod
     def schema_target(
         self, conn: Any, raw: Any, *, in_transaction: bool
-    ) -> tuple[Any, ...] | None: ...
+    ) -> SchemaTarget | None: ...
 
     def validate_connection(self, cursor: Any) -> None:
         return None
@@ -250,8 +310,11 @@ class SQLDialect(ABC):
     @abstractmethod
     def upsert_relation_edge(self, cursor: Any, values: tuple[Any, ...]) -> None: ...
 
+    def tool_result_agent_key(self, expression: str) -> str:
+        return expression
+
     @abstractmethod
-    def insert_tool_result_artifact(self, cursor: Any, values: tuple[Any, ...]) -> bool: ...
+    def insert_tool_result_artifact(self, cursor: Any, artifact: ToolResultArtifactInsert) -> bool: ...
 
     @abstractmethod
     def insert_audit_log(self, cursor: Any, values: tuple[Any, ...]) -> None: ...

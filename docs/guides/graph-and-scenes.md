@@ -14,7 +14,7 @@ oGMemory 内置两类图谱能力与一套场景聚类运行时，适用场景�
 | --- | --- | --- | --- |
 | **SQL 语义关系图（`SemanticContextGraph`）** | 在不改动主召回排序、零检索期 LLM 调用的前提下，沿有向语义边（依赖、归属、支持、冲突）执行 1 跳及受保护 2 跳扩展补充 | `storage.backend: sql` + 共享向量库 | `graph.backend: sql`（自动参与 `/compose` 与检索） |
 | **异构图记忆（`MemoryGraph`）** | 管理 `RawNode → ExtractedNode → MemoryNode` 三层多模态实体与增量 PageRank 溯源 | `SQLGraphStore`（生产） / `MemoryGraphStore`（本地） | `GraphService`（实操见 [多模态抽取指南](multimodal-and-m3.md)） |
-| **场景记忆（Scene Memory）** | 将同一项目、发布或活动分散在多轮对话与多条记忆中的事实聚合为带时间边界的结构化场景，支持自动聚类与手动编排 | SQL ContextFS（PostgreSQL / openGauss PG 兼容模式） | `/api/v1/scenes/*`、`/memory-viewer/#scenes` |
+| **场景记忆（Scene Memory）** | 将同一项目、发布或活动分散在多轮对话与多条记忆中的事实聚合为带时间边界的结构化场景，支持自动聚类与手动编排 | SQL ContextFS（PostgreSQL / [openGauss](../OGMEMORY_ENV.md#opengauss-700-版本兼容性与空库验收)） | `/api/v1/scenes/*`、`/memory-viewer/#scenes` |
 
 ---
 

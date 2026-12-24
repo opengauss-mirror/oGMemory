@@ -11,6 +11,7 @@ from core.dreaming_evidence import timestamp
 from core.models import IndexRecord
 
 LEXICAL_METADATA_VERSION = 2
+DEFAULT_MAX_DOCUMENT_CHARS = 262_144
 
 
 def agfs_l0_text(abstract: str, overview: str) -> str:
@@ -40,9 +41,24 @@ def vector_hit_metadata(metadata: dict, level: int, text: str | None) -> dict:
     return result
 
 
+BM25_SCORE_FIELDS = (
+    "_bm25_raw_score",
+    "_bm25_content_digest",
+    "_bm25_projected_digest",
+    "_bm25_scored_uri",
+)
+
+
+def clear_bm25_score(metadata: dict) -> None:
+    for key in BM25_SCORE_FIELDS:
+        metadata.pop(key, None)
+
+
 def lexical_document_metadata(record: LexicalRecord, content: str) -> dict:
     source = record.text or ""
     metadata = vector_hit_metadata(record.metadata or {}, record.level, source)
+    # Scores describe one query. Only document evidence survives reindexing.
+    clear_bm25_score(metadata)
     metadata.update(uri=record.uri, level=record.level, text_digest=lexical_text_digest(content))
     if len(content) < len(source):
         prefix = {0: "l0_prefix_digest", 1: "overview_prefix_digest", 2: "content_prefix_digest"}
@@ -130,7 +146,7 @@ class LexicalAnalyzer(Protocol):
 
 LEXICAL_MIGRATION_READ_METHODS = frozenset({'dirty_generations', 'health', 'ready_scopes', 'search'})
 LEXICAL_MIGRATION_RUNTIME_WRITES = frozenset({
-    'abort_rebuild', 'begin_rebuild', 'delete', 'delete_scope', 'mark_all_scopes_dirty',
+    'abort_rebuild', 'begin_rebuild', 'delete', 'delete_for_account', 'delete_scope', 'mark_all_scopes_dirty',
     'mark_scopes_dirty', 'replace_scopes', 'upsert_many',
 })
 
@@ -220,10 +236,23 @@ class HybridLexicalIndex(LexicalIndex, LexicalCheckpointStore, Protocol):
     """Exact lexical capability set required by hybrid retrieval."""
 
 
+@runtime_checkable
+class AccountScopedLexicalDelete(Protocol):
+    def delete_for_account(self, record_ids: Sequence[str], *, account_id: str) -> None: ...
+
+
+def delete_lexical_records(index: LexicalIndex, record_ids: Sequence[str], account_id: str) -> None:
+    if isinstance(index, AccountScopedLexicalDelete):
+        index.delete_for_account(record_ids, account_id=account_id)
+    else:
+        index.delete(record_ids)
+
+
 def purge_lexical_account(index: LexicalIndex, account_id: str) -> int:
     purge = getattr(index, "delete_account_data", None)
     if callable(purge):
-        return purge(account_id)
+        count: int = purge(account_id)
+        return count
     return index.delete_scope(account_id=account_id)
 
 

@@ -170,7 +170,7 @@ def test_mysql_trace_claim_checkpoint_renew_assess_reject_terminal_and_slice9_gu
     assert store.count_skill_work_accounts() == 3
 
     # Existing MySQL DB migration widens legacy VARCHAR(128) trace owner_space columns to VARCHAR(191).
-    mig_cur = _RecordingCursor(rows=[(1,), (("trace_events",), ("trace_sessions",)), (1,), (1,)])
+    mig_cur = _RecordingCursor(rows=[(1,), (("trace_events",), ("trace_sessions",)), (1,), (1,), (1,)])
     MySQLDialect().apply_schema(mig_cur, "")
     alters = [s for s, _ in mig_cur.executed if s.startswith("ALTER TABLE ")]
     assert any("ALTER TABLE trace_events MODIFY COLUMN owner_space VARCHAR(191)" in s for s in alters)

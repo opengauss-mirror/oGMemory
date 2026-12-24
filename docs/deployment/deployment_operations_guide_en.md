@@ -185,15 +185,13 @@ server {
 
 ### 4.1 SQL Database Backup & Restore
 
-**openGauss**:
+**openGauss** ([openGauss version matrix](../OGMEMORY_ENV_en.md#opengauss-700-version-matrix--empty-db-acceptance)):
 
 ```bash
 # Logical backup (custom archive format)
 gs_dump -U gaussdb -h 127.0.0.1 -p 15432 -F c -f "ogmemory_$(date +%F).dump" ogmemory
 
-# Restore into a fresh PG-compatible database
-gsql -U gaussdb -h 127.0.0.1 -p 15432 -d postgres \
-  -c "CREATE DATABASE ogmemory_restore TEMPLATE template0 ENCODING 'UTF8' DBCOMPATIBILITY 'PG';"
+# Create ogmemory_restore in the same mode as the source before restoring.
 gs_restore -U gaussdb -h 127.0.0.1 -p 15432 -d ogmemory_restore "ogmemory_$(date +%F).dump"
 ```
 

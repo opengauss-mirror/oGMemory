@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from uuid import uuid4
 
@@ -187,16 +188,16 @@ class SQLEdgeProjectionStore(PoolAdapterMixin):
                 candidates = [
                     AcceptedEdgeProjectionInput(
                         edge_id=row[0], source_uri=row[1], target_uri=row[2], relation=row[3],
-                        reason=row[4], target_text=row[5], source_revision=row[6],
+                        reason=row[4] or "", target_text=row[5] or "", source_revision=row[6],
                         target_revision=row[7],
                     )
                     for row in rows
                 ]
-                rows = rows[:len(bounded_projection_batch(candidates))]
+                batch = bounded_projection_batch(candidates)
                 token = uuid4().hex
-                self._claimed_accounts.update((row[0], account_id) for row in rows)
-                self._claimed_tokens.update((row[0], token) for row in rows)
-                ids = [row[0] for row in rows]
+                self._claimed_accounts.update((item.edge_id, account_id) for item in batch)
+                self._claimed_tokens.update((item.edge_id, token) for item in batch)
+                ids = [item.edge_id for item in batch]
                 if ids:
                     in_sql, in_params = self._dialect_adapter().in_clause("edge_id", ids)
                     cur.execute(
@@ -208,14 +209,7 @@ class SQLEdgeProjectionStore(PoolAdapterMixin):
                         """,
                         (token, account_id, *in_params),
                     )
-        return [
-            AcceptedEdgeProjectionInput(
-                edge_id=row[0], source_uri=row[1], target_uri=row[2], relation=row[3],
-                reason=row[4], target_text=row[5], source_revision=row[6], target_revision=row[7],
-                claim_token=token,
-            )
-            for row in rows
-        ]
+        return [replace(item, claim_token=token) for item in batch]
 
     def mark_failed(self, edge_ids: list[str], error: str, *, claims=None) -> None:
         if not edge_ids:

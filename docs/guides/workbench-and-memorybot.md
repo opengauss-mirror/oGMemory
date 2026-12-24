@@ -100,7 +100,7 @@ memoryBot 同时兼容 `storage.backend: sql` 与 `storage.backend: agfs` 两种
 
 | 记忆后端模式 | 记忆正文 | 检索索引 | Bot 会话、计划与任务状态 | Bot 上传与成果文件 |
 | --- | --- | --- | --- | --- |
-| `storage.backend: sql` | openGauss（PG 兼容模式） | 同库 openGauss | 同库 SQL 表 | `bot.files` 指定的 AGFS HTTP 挂载 |
+| `storage.backend: sql` | [openGauss](../OGMEMORY_ENV.md#opengauss-700-版本兼容性与空库验收) | 同库 openGauss | 同库 SQL 表 | `bot.files` 指定的 AGFS HTTP 挂载 |
 | `storage.backend: agfs` | 沿用现有 AGFS 挂载 | 沿用 `vector_db`（Chroma / Milvus / openGauss 等） | `storage.connection_string` 指定的 SQL 表 | `bot.files` 指定的 AGFS HTTP 挂载 |
 
 > `bot.files` 底层支持 `localfs`（持久化目录或共享卷）与 `s3fs`（对象存储，各 AGFS 实例指向同一桶/前缀并设 `cache_enabled: false`）。即使核心记忆采用 Native AGFS，memoryBot 工作文件仍统一经由 `bot.files.base_url` 的 HTTP 接口读写。

@@ -53,7 +53,7 @@ ogmem migration --base-url http://target:8090 recover <中断的导入任务ID> 
 1. 在需要运行离线迁移服务的机器上，完成在途写入、归档及落盘，并停止所有业务 HTTP、MCP、管理网关和独立后台任务（包括 `IndexService` 与 `ogmem bot worker`）。离线导出需要停源端服务，离线导入需要停目标端服务。
 2. 准备空目标业务存储和持久化向量库，配置目标模型。AGFS 目标的节点、归档路径每个组件最多 255 UTF-8 字节，预检及导入前会强制校验。已有向量表或 collection 的维度须与目标 Embedding 模型一致；`memory` 向量后端不能作为导入目标。
 3. 配置目标端身份和访问权限。迁移保留账号、用户和 Agent 标识，不复制凭证或连接配置。
-4. SQL 全实例迁移使用可绕过租户 RLS 的管理员账号：PostgreSQL `superuser` 或 openGauss `SYSADMIN`。openGauss 目标库必须使用 `DBCOMPATIBILITY 'PG'` 与 `ENCODING 'UTF8'`。
+4. SQL 全实例迁移使用可绕过租户 RLS 的管理员账号：PostgreSQL `superuser` 或 openGauss `SYSADMIN`。目标库要求见[openGauss 版本矩阵](../OGMEMORY_ENV.md#opengauss-700-版本兼容性与空库验收)。
 
 迁移包只包含生成快照时的数据。若需要完整切换业务，请在最终快照开始前停止源端业务写入，直到目标校验及客户端切换完成。
 

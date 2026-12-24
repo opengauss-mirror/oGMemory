@@ -708,7 +708,7 @@ class TestContextManager:
 @pytest.mark.parametrize(
     ("dialect", "first_statement"),
     [
-        ("opengauss", "CREATE TABLE IF NOT EXISTS vector_index"),
+        ("opengauss", "DO $$ BEGIN"),
         ("postgresql", "CREATE EXTENSION IF NOT EXISTS vector"),
     ],
 )
@@ -728,6 +728,9 @@ def test_shared_pool_dialect_selects_vector_bootstrap(monkeypatch, dialect, firs
     assert index.sql_dialect.name == dialect
     assert index._shared_pool is pool
     assert cursor.executed_sql[0].strip().startswith(first_statement)
+    if dialect == "opengauss":
+        assert "CREATE SCHEMA AUTHORIZATION" in cursor.executed_sql[0]
+        assert "CREATE TABLE IF NOT EXISTS vector_index" in cursor.executed_sql[1]
     assert any("embedding     vector(3)" in sql for sql in cursor.executed_sql)
     assert any("USING hnsw (embedding vector_cosine_ops)" in sql for sql in cursor.executed_sql)
     assert connection.committed

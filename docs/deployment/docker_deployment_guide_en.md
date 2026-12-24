@@ -15,7 +15,7 @@
 | Docker Compose | Plugin v2.20+ (if using Compose) |
 | Architecture | `Dockerfile.standalone` and `Dockerfile.compose` can be built on Linux `arm64` or `amd64`; official prebuilt openGauss and Compose images target ARM64 |
 | Build Context | **Must be the repository root** containing **both `agfs/` and `cache_runtime/`** (`agfs/go.mod` uses `replace ../cache_runtime` for the shared cache runtime) |
-| Databases | External or Compose-managed openGauss (`DBCOMPATIBILITY 'PG'`), PostgreSQL 16 (with `pgvector`), or external Milvus 2.6 |
+| Databases | External or Compose-managed [openGauss](../OGMEMORY_ENV_en.md#opengauss-700-version-matrix--empty-db-acceptance), PostgreSQL 16 (with `pgvector`), or external Milvus 2.6 |
 
 ---
 
@@ -133,7 +133,7 @@ chmod 750 /srv/ogmemory/agfs-data /srv/ogmemory/openclaw-home
 
 ### 5.2 Scenario A: SQL Storage + openGauss Vector DB (Recommended, `standalone-no-agfs`)
 
-Ensure `ogmemory.yaml` specifies `storage.backend: sql`, `storage.dialect: opengauss`, and `vector_db.type: opengauss` (with an openGauss database created with `DBCOMPATIBILITY 'PG'`), and pass credentials via environment variables:
+Ensure `ogmemory.yaml` specifies `storage.backend: sql`, `storage.dialect: opengauss`, and `vector_db.type: opengauss` (see the [openGauss version matrix](../OGMEMORY_ENV_en.md#opengauss-700-version-matrix--empty-db-acceptance)), and pass credentials via environment variables:
 
 ```bash
 docker run -d \

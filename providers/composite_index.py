@@ -15,6 +15,7 @@ from core.interfaces import VectorIndex
 from core.lexical import (
     HybridLexicalIndex,
     LexicalIndex,
+    delete_lexical_records,
     lexical_record_from_index_record,
     lexical_scopes_from_index_records,
     purge_lexical_account,
@@ -120,12 +121,12 @@ class CompositeProjectionWriter:
                         ids_by_account.setdefault(record.filters["account_id"], []).append(record.id)
                     for account, ids in sorted(ids_by_account.items()):
                         with tenant_scope(DBTenantScope(account, "system_worker")):
-                            self._best_effort_lexical_delete(ids)
+                            self._best_effort_lexical_delete(ids, account)
                     raise
 
-    def _best_effort_lexical_delete(self, record_ids: list[str]) -> None:
+    def _best_effort_lexical_delete(self, record_ids: list[str], account: str) -> None:
         try:
-            self.lexical_index.delete(record_ids)
+            delete_lexical_records(self.lexical_index, record_ids, account)
         except Exception:
             self._best_effort_callback(self._on_scope_unknown_failed)
 
@@ -137,7 +138,7 @@ class CompositeProjectionWriter:
             if self.vector_index is not None:
                 self.vector_index.delete(ids, account_id=account)
             try:
-                self.lexical_index.delete(ids)
+                delete_lexical_records(self.lexical_index, ids, account)
             except Exception:
                 self._best_effort_callback(self._on_scope_unknown_failed)
                 raise

@@ -17,6 +17,7 @@ from typing import Any
 from core.default_lexical_analyzer import DefaultLexicalAnalyzer
 from core.errors import OperationDeadlineExceededError
 from core.lexical import (
+    DEFAULT_MAX_DOCUMENT_CHARS,
     DEFAULT_MAX_QUERY_TERMS,
     LEXICAL_METADATA_VERSION,
     LEXICAL_MIGRATION_READ_METHODS,
@@ -95,6 +96,7 @@ _SCHEMA = """
         context_type TEXT, category TEXT, level INTEGER NOT NULL, memory_directory TEXT,
         metadata TEXT NOT NULL, terms TEXT NOT NULL, PRIMARY KEY(rebuild_id,record_id)
     );
+    CREATE INDEX IF NOT EXISTS staged_document_record ON staged_documents(record_id,account_id);
 """
 
 
@@ -121,7 +123,7 @@ class SQLiteLexicalIndex:
         *,
         max_query_terms: int = DEFAULT_MAX_QUERY_TERMS,
         max_query_chars: int = 32768,
-        max_document_chars: int = 262144,
+        max_document_chars: int = DEFAULT_MAX_DOCUMENT_CHARS,
         query_timeout_ms: int = 5000,
     ) -> None:
         if not path or path == ":memory:":
@@ -235,17 +237,40 @@ class SQLiteLexicalIndex:
                 self._touch_accounts(db, (r.account_id for r in records), self._next_generation(db))
                 db.executemany(_UPSERT, documents)
 
-    def delete(self, record_ids: Sequence[str]) -> None:
-        if record_ids:
-            with self._write() as db:
-                check_projection_owner()
-                generation = self._next_generation(db)
-                db.execute(
-                    "UPDATE projection_state SET records_deleted=? WHERE id=1", (generation,)
-                )
+    def delete_for_account(self, record_ids: Sequence[str], *, account_id: str) -> None:
+        self.delete(record_ids, account_id=account_id)
+
+    def delete(self, record_ids: Sequence[str], *, account_id: str = "") -> None:
+        if not record_ids:
+            return
+        with self._write() as db:
+            check_projection_owner()
+            generation = self._next_generation(db)
+            if account_id:
+                self._touch_accounts(db, (account_id,), generation)
                 db.executemany(
-                    "DELETE FROM documents WHERE record_id=?", ((key,) for key in record_ids)
+                    "DELETE FROM documents WHERE record_id=? AND account_id=?",
+                    ((key, account_id) for key in record_ids),
                 )
+                return
+
+            accounts: set[str] = set()
+            missed = False
+            for key in dict.fromkeys(record_ids):
+                owners = db.execute(
+                    "SELECT account_id FROM documents WHERE record_id=? "
+                    "UNION ALL SELECT account_id FROM staged_documents WHERE record_id=?",
+                    (key, key),
+                ).fetchall()
+                if not owners:
+                    missed = True
+                else:
+                    accounts.update(row[0] for row in owners)
+                    db.execute("DELETE FROM documents WHERE record_id=?", (key,))
+            if missed:
+                db.execute("UPDATE projection_state SET records_deleted=? WHERE id=1", (generation,))
+            else:
+                self._touch_accounts(db, accounts, generation)
 
     def delete_scope(self, *, account_id: str, owner_space: str | None = None) -> int:
         if not account_id:

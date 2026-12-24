@@ -18,8 +18,11 @@ def test_standalone_bootstrap_uses_selected_dialect(monkeypatch, dialect):
     statements = connection.cursor.return_value.__enter__.return_value.execute.call_args_list
     first = statements[0].args[0].strip()
     assert index.sql_dialect.name == dialect
-    expected = "CREATE TABLE" if dialect == "opengauss" else "CREATE EXTENSION"
-    assert first.startswith(expected)
+    if dialect == "opengauss":
+        assert "CREATE SCHEMA AUTHORIZATION" in first
+    else:
+        assert first.startswith("CREATE EXTENSION")
+    assert statements[1].args[0].strip().startswith("CREATE TABLE")
 
 
 def test_provider_factory_defaults_to_opengauss(monkeypatch):
