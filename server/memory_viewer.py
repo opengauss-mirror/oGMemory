@@ -11,7 +11,7 @@ from time import perf_counter
 from flask import Blueprint, abort, jsonify, request, send_from_directory
 
 from core.errors import NodeNotFoundError
-from core.models import RequestContext, Role
+from core.models import RequestContext, Role, SearchMemoryResult
 from fs.sql_adapter.sql_context_fs import parse_uri
 from server.auth import AuthorizationError, ControlPlaneDisabledError, build_admin_target_context
 from server.mcp_resources import (
@@ -38,7 +38,13 @@ from server.mcp_tools import (
     query_memory,
 )
 from service.evidence_lifecycle import ensure_sources_active
-from service.memory_search import account_search_context, search_agfs_account
+from service.memory_search import (
+    account_owner_targets,
+    account_search_context,
+    check_memory_search_quota,
+    record_memory_search,
+    search_agfs_account,
+)
 from skills.artifact import canonical_skill_uri
 
 _TASK_STEPS = {
@@ -781,11 +787,29 @@ def _search_memories(service, actor, build_context, params):
             return _search_admin_agfs_account(service, actor, account_id, options)
         else:
             target = _admin_account_context(service, actor, account_id)
+            if not target.visible_owner_spaces:
+                if options["session_id"]:
+                    target = replace(target, session_id=options["session_id"])
+                return _empty_admin_account_search(service, target, options)
     else:
         target = _search_member_context(build_context, user_id, agent_id)
     if options["session_id"]:
         target = replace(target, session_id=options["session_id"])
     return query_memory(service, agent_id=target.agent_id, request_context=target, **options)
+
+
+def _empty_admin_account_search(service, ctx, options):
+    """An empty authorized scope must not fall back to the actor's default scope."""
+    _validate_memory_query(service, **options, agent_id=None)
+    check_memory_search_quota(service, ctx)
+    started = perf_counter()
+    result = SearchMemoryResult(query=options["query"])
+    _record_public_search_metric(service, ctx, result, [], started=started, include_trace=True)
+    record_memory_search(service, ctx, request_id=result.request_id, top_k=options["top_k"], hit_count=0)
+    return _memory_query_response(
+        service, request_id=result.request_id, query=result.query, hits=[],
+        max_chars=_configured_max_response_chars(service),
+    )
 
 
 def _search_admin_agfs_account(service, actor, account_id, options):
@@ -850,8 +874,10 @@ def _search_member_context(build_context, user_id, agent_id):
 
 def _admin_account_context(service, actor, account_id):
     users, agents = _admin_account_scope(service, actor, account_id)
-    visible = [f"user:{user['user_id']}" for user in users]
-    visible.extend(f"agent:{agent['agent_id']}" for agent in agents)
+    visible = [
+        f"agent:{agent_id}" if agent_id else f"user:{user_id}"
+        for user_id, agent_id in account_owner_targets(users, agents)
+    ]
     return RequestContext(
         account_id=account_id,
         user_id=actor.user_id,

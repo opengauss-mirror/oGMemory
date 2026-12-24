@@ -1016,6 +1016,143 @@ def test_memory_viewer_agfs_account_search_preserves_user_id_isolation(monkeypat
     ]
 
 
+@pytest.mark.parametrize("backend", ["sql", "agfs"])
+@pytest.mark.parametrize("is_root", [False, True])
+def test_admin_account_search_resolves_owned_agents_for_both_backends(monkeypatch, backend, is_root):
+    service = _RootService() if is_root else _AdminService()
+    service._cfg.storage_backend = backend
+    service._cfg.retrieval_mode = "vector_free"
+    service._cfg.agent_shared_mode = "user"
+    service._cfg.agent_shared_list = ["unbound"]
+    admin = service.get_tenant_admin_service()
+    agents = [
+        {"agent_id": "changing", "owner_user_id": "alice"},
+        {"agent_id": "unbound"},
+        {"agent_id": "unknown", "owner_user_id": "missing"},
+        {"agent_id": "other-account", "owner_user_id": "other-user"},
+    ]
+    admin.list_agents = lambda ctx, account_id: {"agents": agents}
+    service.get_tenant_admin_service = lambda: admin
+    read = ContextReader(storage_backend=backend)
+    calls, metrics, charges, quotas = [], [], [], []
+
+    def search(query, ctx, **options):
+        calls.append((ctx.user_id, ctx.agent_id, ctx.visible_owner_spaces))
+        hits = []
+        for space in ctx.visible_owner_spaces:
+            kind, owner = space.split(":", 1)
+            uri = f"ctx://acct/{kind}s/{owner}/memories/patterns/{owner}"
+            read._check_acl(uri, ctx)
+            hits.append(RetrievedBlock(uri=uri, category="pattern", score=0.9))
+        return SearchMemoryResult(query=query, hits=hits)
+
+    service.get_read_api = lambda: SimpleNamespace(search_memory=search)
+    service.record_retrieval_metric = lambda ctx, **kw: metrics.append((ctx, kw))
+    service._billing_record = lambda **kw: charges.append(kw)
+    service._billing_check_quota = lambda ctx, key: quotas.append((ctx, key))
+    monkeypatch.setattr(app_module, "_service", service)
+    client = app_module.app.test_client()
+    headers = {"X-API-Key": "root-key" if is_root else "admin-key"}
+    endpoint = "/api/v1/memory-viewer/search"
+    payload = {"query": "test", "accountId": "acct", "types": ["pattern"], "top_k": 10}
+    actor = "root" if is_root else "admin"
+
+    if not is_root:
+        response = client.post(endpoint, json={**payload, "accountId": "other"}, headers=headers)
+        assert response.status_code == 403
+        assert calls == metrics == charges == quotas == []
+
+    for owner in ("alice", None, "bob"):
+        agents[0]["owner_user_id"] = owner
+        calls.clear()
+        metrics.clear()
+        charges.clear()
+        quotas.clear()
+        response = client.post(endpoint, json=payload, headers=headers)
+        assert response.status_code == 200
+        expected = {"alice", "bob"} | ({"changing"} if owner else set())
+        assert {hit["id"] for hit in response.json["hits"]} == expected
+        assert response.json["retrieval"]["status"] == "complete"
+        if backend == "agfs":
+            scopes = [("alice", "", ("user:alice",)), ("bob", "", ("user:bob",))]
+            if owner:
+                scopes.append((owner, "changing", ("agent:changing",)))
+        else:
+            scopes = [(actor, "", ("user:alice", "user:bob") + (("agent:changing",) if owner else ()))]
+        assert calls == scopes
+        [(metric_ctx, metric)] = metrics
+        [(quota_ctx, meter)] = quotas
+        [charge] = charges
+        assert metric_ctx.user_id == quota_ctx.user_id == charge["ctx"].user_id == actor
+        assert metric_ctx.account_id == quota_ctx.account_id == charge["ctx"].account_id == "acct"
+        assert meter == MeterKey.OP_MEMORY_SEARCH
+        assert charge["input_units"] == 1
+        assert charge["metadata"]["hits"] == len(expected)
+        assert metric["request_id"] == response.json["request_id"]
+        assert len(metric["scores"]) == len(expected)
+
+    calls.clear()
+    metrics.clear()
+    charges.clear()
+    quotas.clear()
+    for agent in ("unbound", "unknown", "other-account"):
+        response = client.post(endpoint, json={**payload, "userId": "alice", "agentId": agent}, headers=headers)
+        assert response.status_code == 404
+    response = client.post(endpoint, json={**payload, "agentId": "unbound"}, headers=headers)
+    assert response.status_code == 400
+    assert calls == metrics == charges == quotas == []
+
+
+@pytest.mark.parametrize("backend", ["sql", "agfs"])
+def test_admin_account_search_empty_registered_scope_is_complete_without_read(monkeypatch, backend):
+    service = _AdminService()
+    service._cfg.storage_backend = backend
+    service._cfg.retrieval_mode = "vector_free"
+    admin = service.get_tenant_admin_service()
+    admin.list_users = lambda ctx, account_id: {"users": []}
+    service.get_tenant_admin_service = lambda: admin
+    service.get_read_api = lambda: pytest.fail("empty scope must never fall back to actor or any Agent")
+    quotas, charges, metrics = [], [], []
+    service._billing_check_quota = lambda ctx, key: quotas.append((ctx, key))
+    service._billing_record = lambda **kw: charges.append(kw)
+    service.record_retrieval_metric = lambda ctx, **kw: metrics.append(kw)
+    monkeypatch.setattr(app_module, "_service", service)
+    response = app_module.app.test_client().post(
+        "/api/v1/memory-viewer/search", json={"query": "test"},
+        headers={"X-API-Key": "admin-key"},
+    )
+    assert response.status_code == 200
+    assert response.json["hits"] == []
+    assert response.json["retrieval"]["status"] == "complete"
+    assert len(quotas) == len(charges) == len(metrics) == 1
+    assert charges[0]["metadata"]["hits"] == 0
+    assert metrics[0]["scores"] == []
+
+
+@pytest.mark.parametrize("backend", ["sql", "agfs"])
+def test_member_shared_agent_search_preserves_real_user(monkeypatch, backend):
+    service = _RBACService()
+    service._cfg.storage_backend = backend
+    calls = []
+
+    def search(query, ctx, **options):
+        calls.append((ctx.user_id, ctx.agent_id, ctx.visible_owner_spaces))
+        uri = "ctx://acct/agents/agent-b/memories/patterns/shared"
+        ContextReader(storage_backend=backend)._check_acl(uri, ctx)
+        return SearchMemoryResult(query=query, hits=[RetrievedBlock(uri=uri, category="pattern", score=0.9)])
+
+    service.get_read_api = lambda: SimpleNamespace(search_memory=search)
+    monkeypatch.setattr(app_module, "_service", service)
+    response = app_module.app.test_client().post(
+        "/api/v1/memory-viewer/search",
+        json={"query": "test", "agentId": "agent-b", "types": ["pattern"]},
+        headers={"X-API-Key": "member-key"},
+    )
+    assert response.status_code == 200
+    assert [hit["id"] for hit in response.json["hits"]] == ["shared"]
+    assert calls == [("alice", "agent-b", ("user:alice", "agent:agent-b"))]
+
+
 def test_agfs_account_service_returns_domain_result_without_public_selection():
     from service.memory_search import search_agfs_account
 

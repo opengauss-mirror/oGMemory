@@ -78,28 +78,30 @@ def search_agfs_account(
             check_deadline()
             agents = admin.list_agents(actor, account_id).get("agents", [])
             check_deadline()
-            read_api = service.get_read_api()
-            search_top_k = search_candidate_limit(read_api, query, top_k)
-            for target in _account_owner_contexts(billing_ctx, users, agents):
-                check_deadline()
-                with request_usage_scope(target), billing_scope(target, transport=transport, stage="memory_query"):
-                    scoped = read_api.search_memory(
-                        query.strip(),
-                        target,
-                        top_k=search_top_k,
-                        final_top_k=top_k,
-                        categories=categories,
-                        memory_directories=memory_directories,
-                        score_threshold=score_threshold,
-                        fill_content_for_top_k=min(top_k, 3),
-                        hints={"rank_memory_hits_by_score": True},
-                        _include_message_evidence=False,
-                    )
-                result.partial |= scoped.partial
-                owner_kind, _, owner_id = target.visible_owner_spaces[0].partition(":")
-                prefix = f"ctx://{account_id}/{owner_kind}s/{owner_id}/"
-                owner_hits.extend(hit for hit in scoped.hits if hit.uri.startswith(prefix))
-                check_deadline()
+            targets = tuple(_account_owner_contexts(billing_ctx, users, agents))
+            if targets:
+                read_api = service.get_read_api()
+                search_top_k = search_candidate_limit(read_api, query, top_k)
+                for target in targets:
+                    check_deadline()
+                    with request_usage_scope(target), billing_scope(target, transport=transport, stage="memory_query"):
+                        scoped = read_api.search_memory(
+                            query.strip(),
+                            target,
+                            top_k=search_top_k,
+                            final_top_k=top_k,
+                            categories=categories,
+                            memory_directories=memory_directories,
+                            score_threshold=score_threshold,
+                            fill_content_for_top_k=min(top_k, 3),
+                            hints={"rank_memory_hits_by_score": True},
+                            _include_message_evidence=False,
+                        )
+                    result.partial |= scoped.partial
+                    owner_kind, _, owner_id = target.visible_owner_spaces[0].partition(":")
+                    prefix = f"ctx://{account_id}/{owner_kind}s/{owner_id}/"
+                    owner_hits.extend(hit for hit in scoped.hits if hit.uri.startswith(prefix))
+                    check_deadline()
     except OperationDeadlineExceededError:
         result.partial = True
     result.hits = merge_memory_hits(owner_hits, top_k)
@@ -107,14 +109,22 @@ def search_agfs_account(
     return result
 
 
-def _account_owner_contexts(actor, users, agents):
-    user_ids = {str(user["user_id"]) for user in users}
-    for user_id in sorted(user_ids):
-        yield replace(actor, user_id=user_id, visible_owner_spaces=(f"user:{user_id}",))
+def account_owner_targets(users, agents) -> tuple[tuple[str, str], ...]:
+    """Registered users and Agents with a registered owner in this account.
+
+    Administrative owner traversal is distinct from a member's shared-Agent grants.
+    """
+    user_ids = {str(user["user_id"]) for user in users if user.get("user_id")}
+    targets = [(user_id, "") for user_id in sorted(user_ids)]
     for agent in agents:
         user_id = str(agent.get("owner_user_id") or "")
-        if user_id in user_ids:
-            agent_id = str(agent["agent_id"])
-            yield replace(
-                actor, user_id=user_id, agent_id=agent_id, visible_owner_spaces=(f"agent:{agent_id}",)
-            )
+        agent_id = str(agent.get("agent_id") or "")
+        if user_id in user_ids and agent_id:
+            targets.append((user_id, agent_id))
+    return tuple(targets)
+
+
+def _account_owner_contexts(actor, users, agents):
+    for user_id, agent_id in account_owner_targets(users, agents):
+        space = f"agent:{agent_id}" if agent_id else f"user:{user_id}"
+        yield replace(actor, user_id=user_id, agent_id=agent_id, visible_owner_spaces=(space,))
