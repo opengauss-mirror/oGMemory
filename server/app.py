@@ -384,11 +384,27 @@ def _lifecycle_result_response(result: dict):
     return response, _lifecycle_result_status(result)
 
 
+def _extract_trace_retry_id(params: dict):
+    """Resolve traceRequestId / trace_request_id consistently across REST write entrypoints."""
+    primary, fallback = params.get("traceRequestId"), params.get("trace_request_id")
+    if primary is not None and fallback is not None and primary != fallback:
+        raise ValueError("Conflicting traceRequestId and trace_request_id")
+    return primary if primary is not None else fallback
+
+
+def _raw_client_request_id(params: dict):
+    """Select the raw clientRequestId / client_request_id alias without coercing or trimming."""
+    primary = params.get("clientRequestId")
+    if primary is not None and (not isinstance(primary, str) or primary.strip()):
+        return primary
+    return params.get("client_request_id")
+
+
 def _lifecycle_error_response(exc: Exception, params: dict):
     if isinstance(exc, (QuotaExceededError, RequestEntityTooLarge)):
         return _error_response(exc)
     response, status = _error_response(exc)
-    fields = error_fields(exc, extract_client_request_id(params))
+    fields = error_fields(exc, extract_client_request_id(params, strict=False))
     if fields["error_detail"]["code"] != "WRITE_INTERNAL_ERROR":
         status = fields["http_status"]
     result = normalize_write_result({**response.get_json(), **fields, "ok": False,
@@ -707,7 +723,6 @@ def handle_after_turn():
             capture_write_trace_result,
             max_trace_retry_header_bytes,
             parse_trace_retry_request,
-            retry_write_trace_result,
             trace_capture_fields,
             trace_retry_http_status,
             trace_retry_outcome_fields,
@@ -716,19 +731,15 @@ def handle_after_turn():
         trace_messages = params.get("traceMessages")
         if trace_messages is not None:
             validate_trace_messages(trace_messages)
-        raw_trace_retry = (
-            params.get("traceRequestId")
-            if params.get("traceRequestId") is not None
-            else params.get("trace_request_id")
-        )
-        raw_client_id = extract_client_request_id(params) or None
+        raw_trace_retry = _extract_trace_retry_id(params)
+        raw_client_id = extract_client_request_id(params, max_length=128) or None
         if raw_trace_retry is not None:
             retry_target = parse_trace_retry_request(
                 raw_trace_retry, client_request_id=raw_client_id,
             )
             if not trace_messages:
                 raise ValueError("traceMessages is required for trace_request_id")
-            outcome = retry_write_trace_result(
+            outcome = capture_write_trace_result(
                 _get_service(), ctx, trace_messages, session_id=ctx.session_id,
                 target=retry_target,
             )
@@ -736,11 +747,7 @@ def handle_after_turn():
             result = {**status_fields, "http_status": trace_retry_http_status(outcome, status_fields)}
         else:
             max_http_bytes = int(app.config.get("MAX_CONTENT_LENGTH") or _MAX_HTTP_BODY_BYTES)
-            body_bytes = (
-                request.content_length
-                if request.content_length is not None
-                else len(request.get_data(cache=True))
-            )
+            body_bytes = request.content_length if request.content_length is not None else len(request.get_data(cache=True))
             if trace_messages and body_bytes + max_trace_retry_header_bytes(raw_client_id) > max_http_bytes:
                 raise RequestEntityTooLarge()
             result = _get_service().after_turn(params)
@@ -862,22 +869,19 @@ def handle_write_memory():
         service = _get_service()
         if not mcp_write_tools_enabled(service._cfg):
             raise PermissionError("memory write tools are disabled")
+        raw_trace_retry = _extract_trace_retry_id(params)
         result = write_memory(
             service,
             text=params.get("text"),
             session_id=params.get("sessionId") or params.get("session_id"),
             agent_id=ctx.agent_id,
-            client_request_id=extract_client_request_id(params) or None,
-            trace_request_id=(
-                params.get("traceRequestId")
-                if params.get("traceRequestId") is not None
-                else params.get("trace_request_id")
-            ),
+            client_request_id=_raw_client_request_id(params),
+            trace_request_id=raw_trace_retry,
             force_extract=_parse_boolean(params.get("force_extract"), "force_extract"),
             wait=_parse_boolean(params.get("wait"), "wait"),
             request_context=ctx,
         )
-        if (result.get("error_detail") or {}).get("code") == "MIGRATION_MAINTENANCE":
+        if raw_trace_retry is not None or (result.get("error_detail") or {}).get("code") == "MIGRATION_MAINTENANCE":
             return _lifecycle_result_response(result)
         return jsonify(result)
     except Exception as exc:
@@ -903,7 +907,7 @@ def handle_delete_memory():
                 reason=params.get("reason"),
                 session_id=params.get("sessionId") or params.get("session_id"),
                 agent_id=ctx.agent_id,
-                client_request_id=extract_client_request_id(params) or None,
+                client_request_id=_raw_client_request_id(params),
                 request_context=ctx,
             )
         )

@@ -72,14 +72,12 @@ def measure(service, params, store, operation, enabled, pair):
             raise ValueError(f"{operation} missing persisted retrieval")
         row.update(store.timing)
         verify_counts(operation, row["candidates"], row["items"])
-        if operation == "compose":
-            result.pop("items")
-        elif operation == "mcp_search":
+        if operation == "mcp_search":
             for hit in result["hits"]:
                 hit.pop("item_id")
         else:
-            result.pop("item_id")
-            result.pop("request_id")
+            for key in (("items",) if operation == "compose" else ("item_id", "request_id")):
+                result.pop(key)
     elif store.timing or "retrieval_id" in result:
         raise ValueError("Disabled observation produced a manifest")
     row["residual_ms"] = row["total_ms"] - row["save_ms"]
@@ -98,8 +96,8 @@ def run(out, dsn, count, warmup):
             revision=7, query="private export query", content="Private instructions",
         )
         ctx = params["_ctx"]
-        params.pop("run_id")
-        params.pop("attempt_id")
+        for key in ("run_id", "attempt_id"):
+            params.pop(key)
         summary = dict(started_at=datetime.now(UTC).isoformat(), platform=platform.platform(),
                        python=platform.python_version(), account_id=ctx.account_id, concurrency=1,
                        paired_requests=count, warmup=warmup, results={}, task_binding="omitted")
@@ -107,13 +105,11 @@ def run(out, dsn, count, warmup):
             for operation in EXPECTED:
                 rows = []
                 for pair in range(-warmup, count):
-                    key = uuid4().hex
-                    args = dict(params, _ctx=replace(ctx, trace_id=key))
+                    args = dict(params, _ctx=replace(ctx, trace_id=uuid4().hex))
                     measurements, results = {}, {}
                     for enabled in (bool(pair % 2), not bool(pair % 2)):
-                        row, result = measure(service, args, store, operation, enabled, pair)
-                        measurements[enabled], results[enabled] = row, result
-                        log.write(json.dumps(row) + "\n")
+                        measurements[enabled], results[enabled] = measure(service, args, store, operation, enabled, pair)
+                        log.write(json.dumps(measurements[enabled]) + "\n")
                     if results[False] != results[True]:
                         raise ValueError(f"{operation} changed recall output in pair {pair}")
                     if pair >= 0:

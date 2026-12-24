@@ -1213,11 +1213,11 @@ class SQLFeedbackStore(PoolAdapterMixin):
         args = (ctx.account_id, scope)
         select = ("SELECT seq,kind,payload FROM feedback_log WHERE account_id=%s "
                   "AND scope_id=%s AND run_id='' AND ")
+        by_dep = select + "seq IN (SELECT seq FROM feedback_dependencies WHERE account_id=%s AND ref_key=%s)"
         if session is not None:
             cur.execute(select + "owner_space=%s AND session_id=%s", (*args, ctx.user_space_name(), session))
         else:
-            cur.execute(select + "seq IN (SELECT seq FROM feedback_dependencies "
-                        "WHERE account_id=%s AND ref_key=%s)", (*args, ctx.account_id, source_hash))
+            cur.execute(by_dep, (*args, ctx.account_id, source_hash))
         pending = list(cur.fetchall())
         touched = {seq for seq, _, _ in pending}
         records = {}
@@ -1238,9 +1238,7 @@ class SQLFeedbackStore(PoolAdapterMixin):
                 if row["supersedes_id"]:
                     cur.execute(select + "entry_key=%s", (*args, _entry_key(kind, row["supersedes_id"], "")))
                     pending.extend(cur.fetchall())
-                cur.execute(select + "seq IN (SELECT seq FROM feedback_dependencies "
-                            "WHERE account_id=%s AND ref_key=%s)",
-                            (*args, ctx.account_id, _entry_key(kind, row["assessment_id"], "")))
+                cur.execute(by_dep, (*args, ctx.account_id, _entry_key(kind, row["assessment_id"], "")))
             else:
                 continue
             pending.extend(cur.fetchall())
@@ -1349,34 +1347,22 @@ class SQLFeedbackStore(PoolAdapterMixin):
         with self._user_erasure_cursor(ctx, if_present=True) as cur:
             if cur is None:
                 return
+            scope_args = (ctx.account_id, ctx.user_space_name(), session_id)
+            where = "WHERE account_id=%s AND owner_space=%s AND session_id=%s"
             if self.sql_dialect.table_exists(cur, "feedback_sessions"):
-                cur.execute(
-                    "DELETE FROM feedback_sessions WHERE account_id=%s AND owner_space=%s AND session_id=%s",
-                    (ctx.account_id, ctx.user_space_name(), session_id),
-                )
+                cur.execute(f"DELETE FROM feedback_sessions {where}", scope_args)
             if (
                 self.sql_dialect.table_exists(cur, "trace_sessions")
                 and self.sql_dialect.table_exists(cur, "feedback_revocations")
             ):
-                cur.execute(
-                    "SELECT DISTINCT agent_id, uri FROM trace_sessions "
-                    "WHERE account_id=%s AND owner_space=%s AND session_id=%s",
-                    (ctx.account_id, ctx.user_space_name(), session_id),
-                )
+                cur.execute(f"SELECT DISTINCT agent_id, uri FROM trace_sessions {where}", scope_args)
                 for agent_id, trace_uri in cur.fetchall():
                     if agent_id and trace_uri:
-                        _record_revocation(
-                            cur, replace(ctx, agent_id=agent_id, session_id=session_id),
-                            trace_uri, session_id=session_id,
-                        )
+                        _record_revocation(cur, replace(ctx, agent_id=agent_id, session_id=session_id),
+                                           trace_uri, session_id=session_id)
             _erase_events(cur, self.sql_dialect, ctx.account_id, ctx.user_id, session=session_id)
-            cur.execute(
-                "SELECT DISTINCT scope_id,run_id,agent_id FROM feedback_log WHERE account_id=%s AND owner_space=%s "
-                "AND session_id=%s",
-                (ctx.account_id, ctx.user_space_name(), session_id),
-            )
-            affected = cur.fetchall()
-            if affected:
+            cur.execute(f"SELECT DISTINCT scope_id,run_id,agent_id FROM feedback_log {where}", scope_args)
+            if affected := cur.fetchall():
                 self._redact_runs(cur, ctx, affected, session=session_id)
 
     def delete_user(self, ctx):

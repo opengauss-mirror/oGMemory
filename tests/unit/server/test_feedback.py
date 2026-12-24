@@ -1,4 +1,3 @@
-from contextlib import contextmanager
 from dataclasses import replace
 from functools import partial
 import json
@@ -8,11 +7,12 @@ import anyio
 import pytest
 
 from billing.models import QuotaDecision, QuotaExceededError
+from commit.dreaming_agent_evidence import _proofs
 from core.errors import AccessDeniedError
 from core.models import RequestContext
 from core.tool_status import failure_code
-from extraction.agent_memory import AgentMemoryExtractor, agent_source_body, project_trace
-from fs.sql_adapter.feedback_store import SQLFeedbackStore, feedback_event
+from extraction.agent_memory import AgentMemoryExtractor, AgentMemoryPartialError, agent_source_body, project_trace
+from fs.sql_adapter.feedback_store import feedback_event
 from index.outbox_worker import OutboxWorker
 from providers.unified_config import OgMemConfig
 from server.mcp_server import create_mcp_server
@@ -30,21 +30,19 @@ TASK = dict(event_id="e1", subject_type="task", subject_id="run", run_id="run",
 def service_with_store():
     service = MemoryService(config=OgMemConfig(storage_backend="sql", sql_connection_string="postgresql://unused/test",
                                              feedback_observation_enabled=True, index_workers=0))
-    store = MagicMock()
-    store.get_manifest.return_value = {"run_id": "run", "items": [{"item_id": "a"}]}
-    store.save_assessment.side_effect = lambda ctx, assessment, **kwargs: assessment
-    store.begin_observation.return_value = "gen-1"
-    store.enqueue_trace_assessment.side_effect = lambda ctx, uri, *, generation, outbox: (
-        outbox.register_once(feedback_event(ctx, "ASSESS_TRACE", uri, generation=generation), ctx) or True
+    store = MagicMock(
+        get_manifest=MagicMock(return_value={"run_id": "run", "items": [{"item_id": "a"}]}),
+        save_assessment=MagicMock(side_effect=lambda ctx, assessment, **kw: assessment),
+        begin_observation=MagicMock(return_value="gen-1"),
+        enqueue_trace_assessment=MagicMock(side_effect=lambda ctx, uri, *, generation, outbox: (
+            outbox.register_once(feedback_event(ctx, "ASSESS_TRACE", uri, generation=generation), ctx) or True
+        )),
     )
     outbox = MagicMock()
-    service._get_feedback_store = lambda: store
-    service._get_context_fs = MagicMock()
-    service._get_outbox_store = lambda fs: outbox
-    service._get_trace_event_store = MagicMock()
-    service._get_trace_event_store.return_value.finalize_session.return_value = {
-        "ok": True, "uri": TRACE, "feedback_session_generation": "gen-1",
-    }
+    service._get_feedback_store, service._get_context_fs, service._get_outbox_store = (lambda: store), MagicMock(), (lambda fs: outbox)
+    service._get_trace_event_store = MagicMock(return_value=MagicMock(
+        finalize_session=MagicMock(return_value={"ok": True, "uri": TRACE, "feedback_session_generation": "gen-1"}),
+    ))
     return service, store, outbox
 
 
@@ -108,21 +106,6 @@ def test_trace_finalization_derives_tool_failures_without_inventing_task_outcome
     assert rows[0]["source_ref"] == TRACE + "#event-2"
     assert "INVALID_ARGUMENT" in rows[0]["reason"] and "private data" not in str(rows)
     assert rows[1]["reason"] == "BAD_REQUEST"
-    real_store = object.__new__(SQLFeedbackStore)
-    real_store._sql_dialect = "postgresql"
-    cur = MagicMock(fetchall=MagicMock(return_value=[]))
-    cur.fetchone.side_effect = [None, ("gen-new",), (1,), ("ok",), ("ok",), ("ok",), ("ok",)]
-    conn = MagicMock()
-    conn.cursor.side_effect = lambda: contextmanager(lambda: (yield cur))()
-    real_store._connection_transaction = lambda **kw: contextmanager(lambda: (yield conn))()
-    real_store.bind_tenant = lambda *a: None
-    assert real_store.enqueue_trace_assessment(CTX, TRACE, generation="gen-old", outbox=outbox) is False
-    assert real_store.enqueue_trace_assessment(CTX, TRACE, generation="gen-new", outbox=outbox) is False
-    assert real_store.enqueue_trace_assessment(CTX, TRACE, generation="", outbox=outbox) is False
-    no_agent_ctx = replace(CTX, agent_id="", role="ROOT")
-    real_store.delete_session(no_agent_ctx, "missing-sess")
-    with pytest.raises(AccessDeniedError):
-        real_store.save_assessment(no_agent_ctx, TASK)
     traces.finalize_session.return_value = {"ok": True, "uri": TRACE}
     store.enqueue_trace_assessment.reset_mock()
     assert service.finalize_session_trace(params)["ok"] and store.enqueue_trace_assessment.call_count == 0
@@ -153,33 +136,25 @@ def test_tool_status_consistent_across_trace_inputs(status, failed):
     ("error", "failure", "success"), ("ok", "success", "unknown"),
 ])
 def test_outcome_context_is_not_citable_and_preserves_old_source_hash(status, verdict, expected):
-    events = [{"ordinal": 1, "event": {"event_type": "turn_end", "status": status,
-                                        "assistant_message": "attempted export"}}]
-    from commit.dreaming_agent_evidence import _proofs
-    from extraction.agent_memory import AgentMemoryPartialError
-
+    events = [{"ordinal": 1, "event": {"event_type": "turn_end", "status": status, "assistant_message": "attempted export"}}]
     source = project_trace(events)["experience"][0]
-    assert "status" not in source
-    assert agent_source_body(source) == '{"assistant_message": "attempted export"}'
-    llm = MagicMock()
+    assert "status" not in source and agent_source_body(source) == '{"assistant_message": "attempted export"}'
     change = dict(routing_key="export", key="export", title="Export", content="Use the verified export.",
                   grounding=[{"source_id": "first_attempt_outcome"}], corrections=[], removals=[])
-    llm.complete_with_tools.return_value = [{"tool": "maintain_agent_memory", "input": {"changes": [change]}}]
+    llm = MagicMock(complete_with_tools=MagicMock(return_value=[{"tool": "maintain_agent_memory", "input": {"changes": [change]}}]))
     proof = dict(run_id="run", attempt_id="a", model_call_id="call", submission_ref="request",
                  tool_call_id="tool", dispatch_id="d", target_receipt_id="target", business_attempt=1,
                  assessment_id="valid", source_ref=TRACE, source_tier="verifier", verifier_version="v1", verdict=verdict)
     final = dict(proof, attempt_id="b", model_call_id="c2", submission_ref="retry", business_attempt=2,
                  tool_call_id="t2", dispatch_id="d2", target_receipt_id="r2", assessment_id="f", verdict=expected)
     if verdict == "failure":
-        del proof["verifier_version"]
+        proof.pop("verifier_version")
         proof.update(source_tier="tool", rule_version="target_rejected-v1")
-    outcomes = {"first": proof, "final": final if expected != "unknown" else "success"}
-    extractor = AgentMemoryExtractor(MagicMock(), llm, outcomes=outcomes)
+    extractor = AgentMemoryExtractor(MagicMock(), llm, outcomes={"first": proof, "final": final if expected != "unknown" else "success"})
     old = "f6dca50067b3703c1b279a50246f2a48f3d1c4404d266b6619a6787a6095b44b"
     ref, = extractor._evidence(TRACE, events)[3]
     node = MagicMock(uri="ctx://acct/agents/agent", category="experience", metadata={"provenance_ids": [TRACE]})
-    unit = {"grounding": [dict(ref, content_hash=old, resource_version=old, quote="attempted export")]}
-    assert list(_proofs(node, unit, lambda uri: events, {}))
+    assert list(_proofs(node, {"grounding": [dict(ref, content_hash=old, resource_version=old, quote="attempted export")]}, lambda _: events, {}))
     with pytest.raises(AgentMemoryPartialError, match="first_attempt_outcome"):
         extractor.extract_candidates(TRACE, events, CTX)
     prompt = llm.complete_with_tools.call_args.args[0]
@@ -222,62 +197,52 @@ def test_mcp_write_exposes_retryable_trace_status_when_feedback_enqueue_fails():
 
     first_res = call_write(text="Remember this.")
     first = first_res.structured_content
-    assert first_res.is_error is False and first["ok"] is True and first["status"] == "accumulating" and first["retryable"] is False
-    assert first["trace_captured"] is False and first["trace_status"] == "PENDING"
-    assert first["trace_error"]["retry_action"] == "retry_trace" and first["trace_error"]["retryable"] is True
+    assert not first_res.is_error and first["ok"] and first["status"] == "accumulating" and not first["retryable"]
+    assert not first["trace_captured"] and first["trace_status"] == "PENDING"
+    assert first["trace_error"]["retry_action"] == "retry_trace" and first["trace_error"]["retryable"]
     retry_id = first["trace_error"]["trace_request_id"]
 
     quota_err = QuotaExceededError("trace quota exhausted", decision=QuotaDecision(action="reject", mode="enforce", http_status=402))
     service.add_session_trace = MagicMock(side_effect=quota_err)
     mismatch = call_write(text="Remember this. ", trace_request_id=retry_id)
-    assert mismatch.is_error is True and mismatch.structured_content["trace_error"]["error_code"] == "trace_retry_batch_mismatch"
+    assert mismatch.is_error and mismatch.structured_content["trace_error"]["error_code"] == "trace_retry_batch_mismatch"
     assert service.add_session_trace.call_count == 0 and service.after_turn.call_count == 1
-
     still_down = call_write(text="Remember this.", trace_request_id=retry_id)
-    assert still_down.is_error is True and still_down.structured_content["trace_status"] == "PENDING"
-
+    assert still_down.is_error and still_down.structured_content["trace_status"] == "PENDING"
     retried_res = call_write(text="Remember this.", trace_request_id=retry_id)
     retried = retried_res.structured_content
-    assert retried_res.is_error is False and retried["ok"] is True and retried["trace_captured"] is True and retried["trace_status"] == "CAPTURED"
+    assert not retried_res.is_error and retried["ok"] and retried["trace_captured"] and retried["trace_status"] == "CAPTURED"
     assert "trace_error" not in retried and service.after_turn.call_count == 1 and service.add_session_trace.call_count == 0 and len(stored_ids) == 2
     assert outbox.register_once.call_args.args[0].event_type == "ASSESS_TRACE"
 
     quota_fail = write(text="New write.", client_request_id="req-q")
     assert quota_fail["trace_status"] == "FAILED" and quota_fail["trace_error"]["error_code"] == "quota_exceeded"
-
     service.add_session_trace = MagicMock(return_value={"ok": False, "error_code": "trace_unsupported_dialect", "retryable": False})
     perm = write(text="Remember this.", client_request_id="req-2")
-    assert perm["trace_captured"] is False and perm["trace_status"] == "FAILED"
-    assert perm["trace_error"]["retryable"] is False and "retry_action" not in perm["trace_error"]
-    assert perm["trace_error"]["error_code"] == "trace_unsupported_dialect"
-
+    assert not perm["trace_captured"] and perm["trace_status"] == "FAILED" and not perm["trace_error"]["retryable"]
+    assert "retry_action" not in perm["trace_error"] and perm["trace_error"]["error_code"] == "trace_unsupported_dialect"
     no_id = trace_capture_fields(TraceCaptureResult(False, batch_id="b", request_id="", error_code="trace_finalization_unavailable", retryable=True))
-    assert no_id["trace_status"] == "FAILED" and no_id["trace_error"]["retryable"] is False and "retry_action" not in no_id["trace_error"]
+    assert no_id["trace_status"] == "FAILED" and not no_id["trace_error"]["retryable"] and "retry_action" not in no_id["trace_error"]
 
     assert len(format_trace_retry_id("a" * 64, "c", 9_223_372_036_854_775_807, "b" * 32)) <= len(max_trace_retry_id("c"))
     near_text = "k" * 200
     service._cfg.mcp_max_request_bytes = len(json.dumps({
-        "messages": [{"role": "user", "content": near_text}],
-        "session_id": "sess", "agent_id": None, "client_request_id": None,
-        "trace_request_id": max_trace_retry_id(None), "force_extract": False, "wait": False,
+        "messages": [{"role": "user", "content": near_text}], "session_id": "sess", "agent_id": None,
+        "client_request_id": None, "trace_request_id": max_trace_retry_id(None), "force_extract": False, "wait": False,
     }, ensure_ascii=False, sort_keys=True).encode("utf-8"))
     with pytest.raises(ValueError, match="mcp_max_request_bytes"):
         write(text=near_text + "x")
     outbox.register_once.side_effect = [OSError("queue down"), None]
     service.add_session_trace = MagicMock(side_effect=add_trace)
     near_first = write(text=near_text)
-    near_retry = write(text=near_text, trace_request_id=near_first["trace_error"]["trace_request_id"])
-    assert near_first["trace_status"] == "PENDING" and near_retry["trace_captured"] is True
+    assert near_first["trace_status"] == "PENDING" and write(text=near_text, trace_request_id=near_first["trace_error"]["trace_request_id"])["trace_captured"]
 
     store.begin_observation.reset_mock()
-    service._get_trace_event_store().finalize_session.side_effect = [
-        RuntimeError("db down"), {"ok": True, "uri": TRACE, "feedback_session_generation": "gen-1"},
-    ]
+    service._get_trace_event_store().finalize_session.side_effect = [RuntimeError("db down"), {"ok": True, "uri": TRACE, "feedback_session_generation": "gen-1"}]
     first_fin_fail = write(text="Before erase.")
     assert first_fin_fail["trace_status"] == "PENDING" and store.begin_observation.call_count == 1
     store.enqueue_trace_assessment.side_effect = lambda ctx, uri, *, generation, outbox: False
-    after_erase = write(text="Before erase.", trace_request_id=first_fin_fail["trace_error"]["trace_request_id"])
-    assert after_erase["trace_captured"] is True and store.begin_observation.call_count == 1
+    assert write(text="Before erase.", trace_request_id=first_fin_fail["trace_error"]["trace_request_id"])["trace_captured"] and store.begin_observation.call_count == 1
 
 
 def test_mcp_write_keeps_trace_retryable_when_initial_generation_lookup_fails():

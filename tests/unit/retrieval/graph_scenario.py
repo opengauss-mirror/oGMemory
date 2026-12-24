@@ -19,9 +19,7 @@ ROOT = "ctx://acct/users/user/memories/entities/"
 
 class MemoryFS:
     def __init__(self, nodes):
-        self.nodes = nodes
-        self.before_read = None
-        self.reads = {}
+        self.nodes, self.before_read, self.reads = nodes, None, {}
 
     def read_node(self, uri, ctx):
         self.reads[uri] = self.reads.get(uri, 0) + 1
@@ -32,8 +30,7 @@ class MemoryFS:
         return deepcopy(self.nodes[uri])
 
     def exists(self, uri, ctx):
-        node = self.nodes.get(uri)
-        return node is not None and node.metadata.get("status", "active") == "active"
+        return (n := self.nodes.get(uri)) is not None and n.metadata.get("status", "active") == "active"
 
 
 def node(uri, *, context_type="MEMORY", version=1):
@@ -73,12 +70,9 @@ def components(*, uris=None, skill_bridge=False, before_edge_return=None):
     relations.get_traversal_neighbors.side_effect = lambda uri, ctx, **kwargs: [
         dict(e) for e in rows if uri in (e["source_uri"], e["target_uri"])]
     service = GraphService(None, relation_reader=relations)
-    embedder = Mock()
-    embedder.embed_texts.return_value = [[1., 0.]]
+    embedder = Mock(embed_texts=Mock(return_value=[[1., 0.]]))
     graph = OneHopRetriever(service, embedder=embedder, embedding_profile=PROFILE)
-    index = Mock(spec=["get_record"])
-    index.get_record.return_value = None
-    lane = GraphSupplement(service, reader, index, embedder, PROFILE)
+    lane = GraphSupplement(service, reader, Mock(spec=["get_record"], get_record=Mock(return_value=None)), embedder, PROFILE)
     return fs, reader, graph, lane, embedder, (a, b, c)
 
 
@@ -87,15 +81,8 @@ def pipeline(reader, graph, lane, embedder, anchor, *, before_assembly=None):
     assembly = ResultRanker(cfg)
     if before_assembly:
         original = assembly.assemble
-
-        def assemble(*args, **kwargs):
-            before_assembly()
-            return original(*args, **kwargs)
-
-        assembly.assemble = assemble
-    seed = Mock()
-    seed.embedder = embedder
-    seed.search.return_value = SeedResult(query_vector=[1., 0.])
+        assembly.assemble = lambda *a, **kw: (before_assembly(), original(*a, **kw))[1]
+    seed = Mock(embedder=embedder, search=Mock(return_value=SeedResult(query_vector=[1., 0.])))
     result = RetrievalPipeline(Mock(), seed, None, assembly, cfg, context_reader=reader,
                                graph_retriever=graph, graph_supplement=lane)
     result._run_planner = Mock(return_value=[TypedQuery("fact", "MEMORY", [], top_k=5)])

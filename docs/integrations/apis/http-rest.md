@@ -235,8 +235,8 @@ curl -fsS "$BASE/api/v1/admin/accounts/acct-1/roles" \
 | --- | --- | --- |
 | `POST` | `/api/v1/memories/query` | 语义检索原生 `ogmemory://` 记忆（参数：`query`、`types`、`top_k`[默认 5]、`score_threshold`、`use_scene`/`useScene`、`sessionId`/`session_id`） |
 | `POST` | `/api/v1/memories/read` | 读取单条或集合 `ogmemory://` URI（参数：`uri`、`level`[`all`/`abstract`/`overview`/`content`]、`max_chars`[默认 12000]、`unit_key`、`owner_scope`、`owner_agent_id`） |
-| `POST` | `/api/v1/memories/write` | 提交原始 `text` 进入原生抽取流水线（须服务端开启 `mcp_write_tools_enabled`；支持 `client_request_id`、`force_extract`、`wait`） |
-| `POST` | `/api/v1/memories/delete` | 软归档单条 `ogmemory://` 记忆 URI（须服务端开启 `mcp_delete_tools_enabled`；支持 `reason`、`client_request_id`） |
+| `POST` | `/api/v1/memories/write` | 提交原始 `text` 进入原生抽取流水线（须服务端开启 `mcp_write_tools_enabled`；支持 `client_request_id`/`clientRequestId`、`trace_request_id`/`traceRequestId`、`force_extract`、`wait`） |
+| `POST` | `/api/v1/memories/delete` | 软归档单条 `ogmemory://` 记忆 URI（须服务端开启 `mcp_delete_tools_enabled`；支持 `reason`、`client_request_id`/`clientRequestId`） |
 | `GET` | `/api/v1/sessions/<session_id>/write-requests` | 查询当前会话的写入回执列表 |
 | `GET` | `/api/v1/sessions/<session_id>/write-requests/<path:client_request_id>` | 查询指定 `client_request_id` 的源提交、语义抽取与投影落盘状态 |
 

@@ -194,15 +194,15 @@ def _after_turn_deadline(function):
         timeout = params["timeoutSeconds"]
         if timeout is None:
             raise ValueError("timeoutSeconds must be a positive finite number")
-        synchronous = bool(extract_client_request_id(params))
-        if not synchronous and not self._param_bool(params, "wait", "wait", default=False):
+        request_id = extract_client_request_id(params)
+        if not request_id and not self._param_bool(params, "wait", "wait", default=False):
             raise ValueError("timeoutSeconds requires wait=true or clientRequestId")
         try:
             with operation_deadline(timeout):
                 return function(self, params)
         except OperationDeadlineExceededError as exc:
             return {"ok": False, "status": "failed", "retryable": True, "error": str(exc),
-                    **error_fields(exc, extract_client_request_id(params))}
+                    **error_fields(exc, request_id)}
     return bounded
 
 
@@ -264,7 +264,7 @@ def _guard_session_mutation(function):
             return {"ok": False, "status": "processing", "retryable": True,
                     "accepted": False, **error_fields(exc)}
         except WriteCompletionUnconfirmedError as exc:
-            proof = normalize_write_result(acknowledged or {}, extract_client_request_id(params))
+            proof = normalize_write_result(acknowledged or {}, extract_client_request_id(params, strict=False))
             return {
                 "ok": False, "status": "needs_confirmation", "request_status": "NEEDS_CONFIRMATION",
                 "retryable": False, "error": str(exc), "accepted": proof["accepted"],
@@ -6188,30 +6188,12 @@ class MemoryService:
                     allocation, query=query,
                 ),
                 **({"observe": True} if observation else {}))
-        if observation and "graph_supplement_delivery" in search_stats:
-            graph = search_stats["graph_supplement_delivery"]
-            selection = (search_stats.get("graph_expansion") or {}).get("two_hop_supplement") or {}
-            rejected = graph.get("rejected_additions", ())
-            if ("whole_node_exceeds_unused_budget" in rejected
-                    or ("no_unused_native_budget" in rejected and bool(selection.get("selected")))):
-                observation.budget_dropped = True
-            for stage in (selection, graph):
-                for reason, count in stage.get("read_failures", {}).items():
-                    observation.failures.extend([reason] * count)
-            if "access_denied" not in observation.failures:
-                observation.replay["graph_supplement"] = graph
-                observation.replay["graph_selected"] = [
-                    {k: row[k] for k in ("uri", "revision", "body_sha256", "hop", "path") if k in row}
-                    for row in selection.get("selected", [])
-                ]
+        if observation:
+            observation.record_graph_supplement(search_stats)
         working_set_msg = ""
         working_budget, message_context = budget_allocation, ""
         available_tokens = budget_allocation.get("working_set", 0)
-        if observation:
-            diagnostics = observation.replay["message"] = dict(
-                budget=budget_allocation.get("working_set"), has_working_set=bool(working_set),
-                retrieval="skipped", render="skipped", used_tokens=0, joined=False, returned=False,
-                renderer="message-context-v1", recomputable=False, missing_reason="no_message_snapshot")
+        diagnostics = observation.start_message(budget_allocation.get("working_set"), bool(working_set)) if observation else None
         if available_tokens > 0:
             try:
                 message_evidence = self._retrieve_message_evidence(
@@ -6230,14 +6212,7 @@ class MemoryService:
                     if max_chars > 0:
                         context = render_evidence_context(message_evidence, max_chars=max_chars)
                         if observation:
-                            diagnostics["render"] = "rendered" if context.text else "empty"
-                            diagnostics.update(
-                                rendered_count=len(context.blocks),
-                                shortened_count=len(context.diagnostics["shortened_unit_ids"]),
-                                budget_skipped_count=sum(group["reason"] == "character_budget"
-                                                         for group in context.diagnostics["skipped_groups"]),
-                            )
-                            observation.message_text = context.text
+                            observation.record_message_render(context)
                         if context.text:
                             message_context = heading + context.text
                             used_tokens = (len(message_context) + 5) // 4
@@ -6259,10 +6234,7 @@ class MemoryService:
                 **({"observation": observation} if observation else {}),
             )
             if observation:
-                observation.replay["working_set"] = "rendered" if working_set_msg else "empty"
-                observation.replay["selection"] = {k: delivery_stats[k] for k in (
-                    "ranking", "embedding_error", "embedding_input_bytes", "passage_count",
-                    "output_budget_chars", "output_chars") if k in delivery_stats}
+                observation.record_working_set(working_set_msg, delivery_stats)
         except (OperationDeadlineExceededError, UsagePersistenceError):
             raise
         except Exception as exc:
@@ -7538,7 +7510,7 @@ class MemoryService:
                 return {"ok": False, "status": "processing", "retryable": True,
                         "reason": "lifecycle_preparing",
                         **error_fields(SessionOperationInProgress(conflict_type="lifecycle_preparing", retryable=True),
-                                       extract_client_request_id(params))}
+                                       extract_client_request_id(params, strict=False))}
             if lifecycle_kind(buf) is not None:
                 return {"ok": False, "status": "needs_confirmation", "retryable": False,
                         "error": "resume the pending lifecycle batch before after_turn"}
@@ -8500,7 +8472,7 @@ class MemoryService:
             buf.end_operation()
 
     def _lifecycle_usage_failure(self, exc, params, buf, ctx):
-        request_id = extract_client_request_id(params)
+        request_id = extract_client_request_id(params, strict=False)
         batch = buf.runtime_extensions.get(EXTENSION_KEY, {}).get("batch", {})
         checkpointed = isinstance(batch, dict) and batch.get("owner") == recovery_owner(ctx)
         lifecycle = batch.get("lifecycle", {}) if checkpointed else {}

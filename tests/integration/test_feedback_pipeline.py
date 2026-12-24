@@ -1,11 +1,13 @@
 """Exercise the actual SQL queue, trace finalizer, HTTP feedback and account erasure."""
 
+from concurrent.futures import ThreadPoolExecutor
 import os
 from unittest.mock import patch
 from uuid import uuid4
 
 import pytest
 
+from benchmarks.trace_feedback.scenario import recall_scenario
 import server.app as http
 from core.errors import AccessDeniedError
 from core.models import RequestContext
@@ -129,8 +131,6 @@ def test_compose_checkpoint_and_feedback_connection_fail_independently(runtime, 
 
 
 def test_feedback_contention_skips_registration_and_save(runtime):
-    from concurrent.futures import ThreadPoolExecutor
-
     service, ctx = runtime
     store = service._get_feedback_store()
     pending = RecallObservation.start(service, ctx, "prefetch", "", {})
@@ -151,13 +151,7 @@ def test_deleted_session_rejects_inflight_observation_even_after_reuse(runtime):
     params = append_failed_turn(service, ctx, prefix="del-")
     traces = service._get_trace_event_store()
     real_finalize = traces.finalize_session
-
-    def finalize_then_erase(**kw):
-        res = real_finalize(**kw)
-        store.delete_session(ctx, ctx.session_id)
-        return res
-
-    with patch.object(traces, "finalize_session", side_effect=finalize_then_erase):
+    with patch.object(traces, "finalize_session", side_effect=lambda **kw: (res := real_finalize(**kw), store.delete_session(ctx, ctx.session_id), res)[2]):
         assert service.finalize_session_trace(params)["ok"]
     assert service.finalize_session_trace(params)["ok"]
     unsealed_params = append_failed_turn(service, ctx, prefix="unsealed-")
@@ -169,8 +163,6 @@ def test_deleted_session_rejects_inflight_observation_even_after_reuse(runtime):
 
 
 def test_compose_to_frozen_unit_and_retraction(runtime):
-    from benchmarks.trace_feedback.scenario import recall_scenario
-
     service, ctx = runtime
     store = service._get_feedback_store()
     host, params, _, node, _ = recall_scenario(
@@ -189,13 +181,14 @@ def test_compose_to_frozen_unit_and_retraction(runtime):
         store.save_binding(ctx, dict(CHAIN, calls=[dict(CALL, items=[[rid, iid]])]))
         store.save_assessment(ctx, RESULT)
         assert not store.utilities(ctx, as_of=AT)
-        receipt = dict(RECEIPT, retrieval_id=rid, item_id=iid, fragment_hash=item["fragment_hash"],
-                       ranges=item["ranges"])
-        service.submit_feedback({"_ctx": ctx, "receipt": receipt})
-        drain(service, ctx)
+
+        def submit_receipt(payload):
+            service.submit_feedback({"_ctx": ctx, "receipt": payload})
+            drain(service, ctx)
+
+        receipt = dict(RECEIPT, retrieval_id=rid, item_id=iid, fragment_hash=item["fragment_hash"], ranges=item["ranges"])
+        submit_receipt(receipt)
         assert store.utilities(ctx, as_of=AT)[0]["successes"] == 1
         del receipt["ranges"], receipt["fragment_hash"]
-        receipt.update(event_id="undo", exposure="unknown", supersedes_id="receipt")
-        service.submit_feedback({"_ctx": ctx, "receipt": receipt})
-        drain(service, ctx)
+        submit_receipt(receipt | dict(event_id="undo", exposure="unknown", supersedes_id="receipt"))
         assert not store.utilities(ctx, as_of=AT)

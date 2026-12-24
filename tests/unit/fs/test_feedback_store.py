@@ -381,28 +381,37 @@ def test_opengauss_feedback_tables_keep_tenant_write_guards():
 
 
 def test_outcomes_uses_feedback_dependencies_index():
-    from contextlib import contextmanager
-    from unittest.mock import MagicMock
-
     from core.feedback import digest, feedback_scope
-    from fs.sql_adapter.feedback_store import SQLFeedbackStore
     from retrieval.identity import canonical_uri
+    from tests.feedback_samples import fake_sql_feedback_store
 
     trace_uri = f"ctx://{CTX.account_id}/traces/{CTX.session_id}/turns/t1"
-    store = object.__new__(SQLFeedbackStore)
-    store._sql_dialect = "postgresql"
-    cur = MagicMock()
-    cur.fetchall.return_value = [
+    store, cur = fake_sql_feedback_store(fetchall=[
         (RUN["run_id"], "run", RUN),
         (RUN["run_id"], "binding", CHAIN),
         (RUN["run_id"], "assessment", dict(RESULT, source_ref=trace_uri)),
-    ]
-    conn = MagicMock()
-    conn.cursor.side_effect = lambda: contextmanager(lambda: (yield cur))()
-    store._connection_transaction = lambda **kw: contextmanager(lambda: (yield conn))()
-    store.bind_tenant = lambda *a: None
+    ])
     assert store.outcomes(CTX, trace_uri) == {"first": "success"}
     sql, args = cur.execute.call_args.args
     scope_id = feedback_scope(CTX)
     assert "FROM feedback_dependencies d JOIN feedback_log l" in sql
     assert args == (CTX.account_id, scope_id, CTX.account_id, digest(canonical_uri(trace_uri)), scope_id, scope_id, trace_uri)
+
+
+def test_enqueue_trace_assessment_and_user_erasure_guards():
+    from dataclasses import replace
+    from unittest.mock import MagicMock
+
+    from core.errors import AccessDeniedError
+    from tests.feedback_samples import ASSESSMENT, fake_sql_feedback_store
+
+    trace_uri = f"ctx://{CTX.account_id}/traces/{CTX.session_id}/turns/t1"
+    store, _ = fake_sql_feedback_store(fetchone=[None, ("gen-new",), (1,), ("ok",), ("ok",), ("ok",), ("ok",)])
+    outbox = MagicMock()
+    assert store.enqueue_trace_assessment(CTX, trace_uri, generation="gen-old", outbox=outbox) is False
+    assert store.enqueue_trace_assessment(CTX, trace_uri, generation="gen-new", outbox=outbox) is False
+    assert store.enqueue_trace_assessment(CTX, trace_uri, generation="", outbox=outbox) is False
+    no_agent_ctx = replace(CTX, agent_id="", role="ROOT")
+    store.delete_session(no_agent_ctx, "missing-sess")
+    with pytest.raises(AccessDeniedError):
+        store.save_assessment(no_agent_ctx, ASSESSMENT)

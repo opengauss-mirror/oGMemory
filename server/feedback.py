@@ -3,11 +3,10 @@
 import json
 from contextlib import contextmanager
 from contextvars import ContextVar
-from datetime import datetime
 from hashlib import sha256
 
 from core.errors import AccessDeniedError
-from core.feedback import feedback_scope
+from core.feedback import feedback_scope, is_clean_text, timestamp
 from core.models import RequestContext
 from core.tool_status import failure_code
 from fs.trace_contract import iter_skill_trace_pages
@@ -48,8 +47,7 @@ def _receipt(store, ctx, data, body):
     if not isinstance(data, dict) or data.keys() - _RECEIPT_FIELDS or not _RECEIPT_IDS <= data.keys():
         raise ValueError("Invalid receipt fields")
     for key in data.keys() - {"ranges", "step_seq"}:
-        value = data[key]
-        if not isinstance(value, str) or not value or value != value.strip() or len(value) > 128 or "\x00" in value:
+        if not is_clean_text(data[key], required=True):
             raise ValueError("Invalid receipt identifier")
     if "step_seq" in data and (type(data["step_seq"]) is not int or data["step_seq"] <= 0):
         raise ValueError("Invalid receipt step")
@@ -82,16 +80,15 @@ def submit(service, ctx, data, receipt=None, body=None):
         raise ValueError("Unsupported feedback fields")
     row = {key: data.get(key, "") for key in _FIELDS}
     for key, value in row.items():
-        limit = 512 if key in {"source_ref", "reason"} else 128
-        if not isinstance(value, str) or len(value) > limit or "\x00" in value or value != value.strip():
+        if not is_clean_text(value, max_length=512 if key in {"source_ref", "reason"} else 128):
             raise ValueError(f"Invalid feedback field: {key}")
     kind = row["subject_type"]
     if (kind not in {"task", "step", "item"} or not row["event_id"] or not row["subject_id"]
             or row["verdict"] not in (_LABELS if kind == "item" else _RESULTS)
             or (row["verdict"] == "retracted" and not row["supersedes_id"])):
         raise ValueError("Invalid feedback subject or verdict")
-    if row["observed_at"] and datetime.fromisoformat(row["observed_at"]).tzinfo is None:
-        raise ValueError("observed_at must include timezone")
+    if row["observed_at"]:
+        timestamp(row["observed_at"])
     if kind == "task":
         if (row["phase"] not in {"first", "final"} or row["subject_id"] != row["run_id"]
                 or row["item_id"]):
@@ -152,6 +149,5 @@ def process(service, event):
             ref = f"{key}#event-{item['ordinal']}"
             step = _identity(key, tool.get("tool_use_id") or item["ordinal"])
             row = dict(event_id=_identity(ref), subject_type="step", subject_id=step,
-                       verdict="failure", reason=code, source_ref=ref, phase="",
-                       run_id="", retrieval_id="", item_id="", observed_at="", supersedes_id="")
+                       verdict="failure", reason=code, source_ref=ref)
             _save(store, ctx, row, "tool", origin_event_id=event.event_id)

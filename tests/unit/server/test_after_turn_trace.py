@@ -124,3 +124,53 @@ def test_trace_events_redelivery_recovers_finalize_under_quota_exhaustion(trace_
     monkeypatch.setattr("server.memory_service._service_billing_check_quota", MagicMock(side_effect=_quota_error(402)))
     recovered = client.post("/api/v1/trace/events", json=ev, headers=_HEADERS)
     assert recovered.status_code == 200 and recovered.get_json()["turn"]["ok"] is True
+
+
+@pytest.mark.parametrize("raw_id, expected_status", [(0, 400), ("0", 202), (None, 202)])
+def test_client_request_id_rejects_non_string_and_preserves_zero_string(trace_client, raw_id, expected_status):
+    client, _ = trace_client
+    app_module._service._cfg.mcp_enable_write_tools = True
+    extra = {} if raw_id is None else {"clientRequestId": raw_id}
+    resp = _post_after_turn(client, f"s-id-{raw_id}", messages=[{"role": "user", "content": "Hello."}], **extra)
+    assert resp.status_code == expected_status
+    if expected_status == 400:
+        assert resp.get_json()["error_detail"]["code"] == "WRITE_INVALID_ARGUMENT"
+    w = client.post("/api/v1/memories/write", json={**_AFTER_TURN_BASE, "sessionId": f"w-{raw_id}", "text": "Hello.", **extra}, headers=_HEADERS)
+    assert w.status_code == (400 if raw_id == 0 else 200)
+
+
+def test_rest_write_entrypoints_share_trace_retry_alias_validation(trace_client, monkeypatch):
+    client, _ = trace_client
+    svc = app_module._service
+    svc._cfg.mcp_enable_write_tools = True
+    msgs = [{"role": "user", "content": "Note."}]
+    def post_write(sid, text="Note.", **kw):
+        return client.post("/api/v1/memories/write", json={**_AFTER_TURN_BASE, "sessionId": sid, "text": text, **kw}, headers=_HEADERS)
+    for extra in ({"traceRequestId": ""}, {"traceRequestId": "tr1:a", "trace_request_id": "tr1:b"}):
+        assert _post_after_turn(client, "s-alias", messages=msgs, traceMessages=msgs, **extra).status_code == 400
+        assert post_write("s-alias", **extra).status_code == 400
+    _fail_finalize_once(monkeypatch, svc, {"ok": False, "error_code": "trace_finalization_unavailable", "retryable": True})
+    retry_id = post_write("s-wretry").get_json()["trace_error"]["trace_request_id"]
+    bad = post_write("s-wretry", "Changed.", traceRequestId=retry_id, trace_request_id=retry_id)
+    assert bad.status_code == 400 and bad.get_json()["trace_error"]["error_code"] == "trace_retry_batch_mismatch"
+    ok = post_write("s-wretry", traceRequestId=retry_id, trace_request_id=retry_id)
+    assert ok.status_code == 200 and ok.get_json()["trace_captured"] is True
+
+
+def test_delete_memory_normalizes_client_request_id_consistently_for_rest_and_mcp(trace_client, monkeypatch):
+    from server.mcp_tools import delete_memory
+
+    client, _ = trace_client
+    svc = app_module._service
+    svc._cfg.mcp_enable_delete_tools = True
+    uri = "ogmemory://memories/event/evt-1"
+    seen_audit, seen_billing = [], []
+    monkeypatch.setattr(svc, "forget_memory", lambda internal_uri, ctx, **kw: seen_audit.append(kw["client_request_id"]) or {"ok": True, "deleted": True})
+    monkeypatch.setattr("server.mcp_tools._mcp_billing_record", lambda *a, **kw: seen_billing.append(kw["idempotency_key"]))
+    assert client.post("/api/v1/memories/delete", json={**_AFTER_TURN_BASE, "sessionId": "s-del", "uri": uri, "clientRequestId": 0}, headers=_HEADERS).status_code == 400
+    rest = client.post("/api/v1/memories/delete", json={**_AFTER_TURN_BASE, "sessionId": "s-del", "uri": uri, "clientRequestId": "  req-del  "}, headers=_HEADERS)
+    assert rest.status_code == 200 and rest.get_json()["client_request_id"] == "req-del"
+    ctx = svc.build_context({**_AFTER_TURN_BASE, "sessionId": "s-del"})
+    mcp = delete_memory(svc, uri=uri, session_id="s-del", agent_id="agent", client_request_id="  req-del  ", request_context=ctx)
+    assert mcp["client_request_id"] == "req-del" and seen_audit == ["req-del", "req-del"]
+    assert len(seen_billing) == 2 and seen_billing[0] == seen_billing[1] and seen_billing[0] is not None

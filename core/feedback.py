@@ -622,14 +622,18 @@ def outcome_proof(row, run, binding, task_end):
         ):
             return None
         request = dispatch
-    proof = {k: row[k] for k in ("run_id", "assessment_id", "source_ref", "source_tier", "verdict")}
-    proof.update({k: request[k] for k in _REQUEST})
-    proof.update({k: dispatch[k] for k in _DISPATCH})
-    if row["source_tier"] == "tool":
-        proof["rule_version"] = _REJECTION_RULE
-    else:
-        proof["verifier_version"] = row["verifier_version"]
+    proof = {
+        **{k: row[k] for k in ("run_id", "assessment_id", "source_ref", "source_tier", "verdict")},
+        **{k: request[k] for k in _REQUEST},
+        **{k: dispatch[k] for k in _DISPATCH},
+        **({"rule_version": _REJECTION_RULE} if row["source_tier"] == "tool" else {"verifier_version": row["verifier_version"]}),
+    }
     return proof if valid_outcome(proof, row["source_ref"], row["phase"]) else None
+
+
+def is_clean_text(value, *, max_length: int = 128, required: bool = False) -> bool:
+    """Validate a bounded single-token or plain text identifier without outer whitespace or NUL bytes."""
+    return isinstance(value, str) and (bool(value) or not required) and len(value) <= max_length and value == value.strip() and "\x00" not in value
 
 
 _SIGNATURE = ("task_signature", "signature_method", "signature_version", "signature_input_ref")

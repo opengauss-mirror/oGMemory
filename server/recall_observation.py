@@ -6,14 +6,15 @@ import hashlib
 import json
 import logging
 from collections import Counter
+from dataclasses import asdict
 from datetime import UTC, datetime
 from threading import Lock
 from uuid import uuid4
 
 from core.dreaming_evidence import node_created_at
 from core.errors import AccessDeniedError
-from core.feedback import digest, feedback_scope
-from retrieval.evidence_selector import RenderedFragment
+from core.feedback import digest, feedback_scope, is_clean_text
+from retrieval.evidence_selector import LIMITS, RenderedFragment
 from retrieval.identity import canonical_uri, memory_identity, memory_unit_key
 from server.feedback import current_host
 
@@ -59,14 +60,20 @@ def _unit_version(source, item, ctx):
             item["change_type"] = "correction"
 
 
+def _base_item(uri, category, rank, body, ranges, kind, *, unit_key="", returned=True, rendered=True, **extra):
+    return dict(item_id=uuid4().hex, uri=uri, category=category, unit_key=unit_key, rank=rank, selected=True,
+                rendered=rendered, returned=returned, body_chars=len(body), fragment_hash=_hash(body),
+                ranges=ranges, render_type=kind, exposure="unknown", **extra)
+
+
 def _item(source, rank, body, ranges, kind, *, returned=True, rendered=True):
     meta = source.metadata or {}
-    return dict(item_id=uuid4().hex, uri=canonical_uri(source.uri), category=source.category,
-                owner_space=source.owner_space, unit_key=memory_unit_key(meta),
-                node_created_at=node_created_at(meta), unit_revision=meta.get("unit_revision"),
-                agent_memory_version=meta.get("agent_memory_version"),
-                rank=rank, selected=True, rendered=rendered, returned=returned,
-                body_chars=len(body), fragment_hash=_hash(body), ranges=ranges, render_type=kind, exposure="unknown")
+    return _base_item(
+        canonical_uri(source.uri), source.category, rank, body, ranges, kind,
+        unit_key=memory_unit_key(meta), returned=returned, rendered=rendered,
+        owner_space=source.owner_space, node_created_at=node_created_at(meta),
+        unit_revision=meta.get("unit_revision"), agent_memory_version=meta.get("agent_memory_version"),
+    )
 
 
 def _delivery(source, ctx, rank, body, ranges, kind, **flags):
@@ -106,23 +113,58 @@ class RecallObservation:
         self.store, self.ctx, self.channel = store, ctx, channel
         self.generation = store.begin_observation(ctx)
         self.query, self.params = query, params
-        self.branches = []
-        self.search_exclusions = {}
-        self.clipped_hits = set()
+        self.branches, self.failures, self.sources, self.reads = [], [], [], []
+        self.code_entries, self.decision_input, self.decision_output = [], [], []
         self.fragments: list[RenderedFragment] = []
-        self.prefetched = {}
-        self.failures = []
-        self.sources = []
-        self.score_gap = set()
-        self.code_entries = []
+        self.search_exclusions, self.prefetched = {}, {}
+        self.clipped_hits, self.score_gap = set(), set()
         self.message_input = self.message_text = None
-        self.working_text = ""
-        self.budget = 0
-        self.budget_dropped = False
+        self.working_text, self.budget, self.budget_dropped = "", 0, False
         self.replay = {"snapshot_available": False, "missing_reason": "no_retained_snapshot"}
-        self.reads = []
-        self.decision_input = []
-        self.decision_output = []
+
+    def record_graph_supplement(self, search_stats):
+        if "graph_supplement_delivery" not in search_stats:
+            return
+        graph = search_stats["graph_supplement_delivery"]
+        selection = (search_stats.get("graph_expansion") or {}).get("two_hop_supplement") or {}
+        rejected = graph.get("rejected_additions", ())
+        if ("whole_node_exceeds_unused_budget" in rejected
+                or ("no_unused_native_budget" in rejected and bool(selection.get("selected")))):
+            self.budget_dropped = True
+        for stage in (selection, graph):
+            for reason, count in stage.get("read_failures", {}).items():
+                self.failures.extend([reason] * count)
+        if "access_denied" not in self.failures:
+            self.replay["graph_supplement"] = graph
+            self.replay["graph_selected"] = [
+                {k: row[k] for k in ("uri", "revision", "body_sha256", "hop", "path") if k in row}
+                for row in selection.get("selected", [])
+            ]
+
+    def start_message(self, available_tokens, has_working_set):
+        diagnostics = self.replay["message"] = dict(
+            budget=available_tokens, has_working_set=has_working_set,
+            retrieval="skipped", render="skipped", used_tokens=0, joined=False, returned=False,
+            renderer="message-context-v1", recomputable=False, missing_reason="no_message_snapshot")
+        return diagnostics
+
+    def record_message_render(self, context):
+        self.replay["message"].update(
+            render="rendered" if context.text else "empty",
+            rendered_count=len(context.blocks),
+            shortened_count=len(context.diagnostics["shortened_unit_ids"]),
+            budget_skipped_count=sum(g["reason"] == "character_budget" for g in context.diagnostics["skipped_groups"]),
+        )
+        self.message_text = context.text
+
+    def record_working_set(self, working_set_msg, delivery_stats):
+        self.replay["working_set"] = "rendered" if working_set_msg else "empty"
+        self.replay["selection"] = {
+            k: delivery_stats[k] for k in (
+                "ranking", "embedding_error", "embedding_input_bytes",
+                "passage_count", "output_budget_chars", "output_chars",
+            ) if k in delivery_stats
+        }
 
     def hydrated(self, lane, items, hydrated, stats):
         # Selection overwrites the reason on the shared diagnostics.
@@ -130,10 +172,6 @@ class RecallObservation:
         self.reads.append((lane, items, hydrated, [dict(row) for row in stats["sources"]]))
 
     def _read_history(self):
-        from dataclasses import asdict
-
-        from retrieval.evidence_selector import LIMITS
-
         self.replay["limits"] = asdict(LIMITS)
         for lane, items, hydrated, entries in self.reads:
             slots = {memory_identity(e["uri"], e): (i, e) for i, e in enumerate(entries, 1)}
@@ -155,12 +193,12 @@ class RecallObservation:
                     row.update(unit_revision=(block.metadata or {}).get("unit_revision"),
                                body_hash=_hash(block.content_excerpt or ""))
                 history.append(row)
-
-        def order(items):
-            return [dict(uri=i["uri"], unit_key=memory_unit_key(i.get("metadata")),
-                         input_hash=digest(i.get("abstract"), i.get("overview"), i.get("content")))
-                    for i in items]
-        self.replay.update(decision_input=order(self.decision_input), decision_output=order(self.decision_output))
+        for name in ("decision_input", "decision_output"):
+            self.replay[name] = [
+                dict(uri=i["uri"], unit_key=memory_unit_key(i.get("metadata")),
+                     input_hash=digest(i.get("abstract"), i.get("overview"), i.get("content")))
+                for i in getattr(self, name)
+            ]
 
     def search(self, result, name, limit):
         denied = getattr(result, "_feedback_denied", 0)
@@ -223,11 +261,13 @@ class RecallObservation:
                     **{k: source[k] for k in ("content_bytes", "selected_ranges", "delivered_bytes") if k in source},
                 ))
 
-    def _compose(self, manifest, response, working_text, budget):
+    def _compose(self, manifest, response):
+        working_text, budget = self.working_text, self.budget
         manifest["budget_chars"] = budget
-        evidence = response.get("retrievedEvidence", "")
-        response_matches = self.replay.get("working_set") != "failed" and evidence == working_text
-        rendered = bool(working_text) and self.replay.get("working_set") != "failed"
+        evidence_matches = response.get("retrievedEvidence", "") == working_text
+        ws_ok = self.replay.get("working_set") != "failed"
+        response_matches = ws_ok and evidence_matches
+        rendered = bool(working_text) and ws_ok
         returned = rendered and response_matches
         transient = 0
         for rank, (entry, original, body, kind) in enumerate(self.code_entries, 1):
@@ -240,30 +280,23 @@ class RecallObservation:
             meta = entry.get("metadata") or {}
             generation = meta.get("chunk_key") or meta.get("resource_version") or meta.get("version")
             chunk_hash = meta.get("chunk_hash")
-            content_hash = f"sha256:{chunk_hash}" if chunk_hash else ""
-            if not content_hash and entry.get("content"):
-                content_hash = _hash(original)
-            manifest["items"].append(dict(
-                item_id=uuid4().hex, uri=entry["uri"], category="code", unit_key="",
-                rank=rank, selected=True, rendered=rendered, returned=returned,
-                content_generation=str(generation or chunk_hash or ""),
-                content_hash=content_hash, fragment_hash=_hash(body), body_chars=len(body),
-                ranges=[[0, len(body)]] if body else [], budget_chars=budget, exposure="unknown",
-                render_type=kind))
+            content_hash = f"sha256:{chunk_hash}" if chunk_hash else (_hash(original) if entry.get("content") else "")
+            manifest["items"].append(_base_item(
+                entry["uri"], "code", rank, body, [[0, len(body)]] if body else [], kind,
+                rendered=rendered, returned=returned, budget_chars=budget,
+                content_generation=str(generation or chunk_hash or ""), content_hash=content_hash,
+            ))
         if transient or any(not item.get("persisted", True) for item in self.decision_input):
             # Decision and graph snapshots may contain transient code identities.
             replay = manifest["replay"]
-            replay.pop("decision_input", None)
-            replay.pop("decision_output", None)
+            for key in ("decision_input", "decision_output"):
+                replay.pop(key, None)
             if "decision" in replay:
                 stats = replay["decision"]
-                summary = {k: stats[k] for k in ("request_count", "candidate_count", "fallback",
-                                                 "error_type", "status_code")
-                           if k in stats and stats[k] is not None}
-                if stats.get("skipped") or (stats.get("request_count") == 0 and not stats.get("fallback")):
-                    summary["skipped"] = True
-                else:
-                    summary.update(recomputable=False, missing_reason="transient_code")
+                summary = {k: stats[k] for k in ("request_count", "candidate_count", "fallback", "error_type", "status_code")
+                           if stats.get(k) is not None}
+                summary.update({"skipped": True} if stats.get("skipped") or (stats.get("request_count") == 0 and not stats.get("fallback"))
+                               else {"recomputable": False, "missing_reason": "transient_code"})
                 replay["decision"] = summary
             if "graph_supplement" in replay:
                 replay["graph_supplement"] = dict(recomputable=False, missing_reason="transient_code")
@@ -279,32 +312,25 @@ class RecallObservation:
             included = offset >= 0
             if included:
                 cursor = offset + len(fragment.rendered)
-            row = _delivery(source, self.ctx, rank, body,
-                            [[0, len(body)]] if body else [], kind,
+            row = _delivery(source, self.ctx, rank, body, [[0, len(body)]] if body else [], kind,
                             rendered=included, returned=included and response_matches)
-            if response_matches and (
-                fragment.byte_truncated or fragment.output_truncated or (working_text and not included)
-            ):
+            if response_matches and (fragment.byte_truncated or fragment.output_truncated or (working_text and not included)):
                 manifest["truncated"] = True
             row["budget_chars"] = fragment.budget_chars
-            key = memory_identity(source.uri, source.metadata)
-            if key in self.prefetched:
+            if (key := memory_identity(source.uri, source.metadata)) in self.prefetched:
                 row["source_retrieval_id"] = self.prefetched[key]
             manifest["items"].append(row)
-        if response_matches and (
-            self.budget_dropped
-            or any(row.get("byte_limit_reason") or row.get("output_truncated") for row in self.sources)
-        ):
-            manifest["truncated"] = True
         message = self.replay.get("message", {})
-        delivered = bool(message.get("joined") and self.message_text and evidence == working_text)
+        delivered = bool(message.get("joined") and self.message_text and evidence_matches)
         if delivered:
-            message.update(returned=True, delivered_count=message["rendered_count"],
-                           delivery_hash=_hash(self.message_text))
-        if evidence == working_text and (
-            (delivered and message["shortened_count"])
-            or message.get("budget_skipped_count")
-            or "character_budget" in (message.get("render_skip_reason"), message.get("join_skip_reason"))
+            message.update(returned=True, delivered_count=message["rendered_count"], delivery_hash=_hash(self.message_text))
+        if (
+            (response_matches and (self.budget_dropped or any(r.get("byte_limit_reason") or r.get("output_truncated") for r in self.sources)))
+            or (evidence_matches and (
+                (delivered and message["shortened_count"])
+                or message.get("budget_skipped_count")
+                or "character_budget" in (message.get("render_skip_reason"), message.get("join_skip_reason"))
+            ))
         ):
             manifest["truncated"] = True
         return delivered or (bool(transient) and returned)
@@ -375,27 +401,53 @@ class RecallObservation:
         """Exact serialized character overhead reserved when optional feedback IDs will be appended."""
         if not self.include_feedback_ids():
             return 0
-        extra = {"retrieval_id": "0" * 32}
-        if self.channel == "mcp_read":
-            extra["request_id"] = self.ctx.trace_id
-            extra["item_id"] = "0" * 32
+        extra = {"retrieval_id": "0" * 32} | (
+            {"request_id": self.ctx.trace_id, "item_id": "0" * 32} if self.channel == "mcp_read" else {}
+        )
         overhead = len(json.dumps(extra, ensure_ascii=False))
         if self.channel == "mcp_search" and hit_count > 0:
             overhead += hit_count * len(json.dumps({"item_id": "0" * 32}, ensure_ascii=False))
         return overhead
 
+    def _bind_host(self, manifest, response):
+        host = current_host(self.store, self.ctx, manifest["run_id"])
+        if not host or manifest["denied_count"]:
+            return
+        run, next_sequence, snapshot = host
+        manifest.update({k: snapshot[k] for k in ("release_view", "index_generation", "statistics_version") if k in snapshot})
+        if snapshot.get("snapshot_ref"):
+            self.replay.update(snapshot_available=True, snapshot_ref=snapshot["snapshot_ref"])
+            self.replay.pop("missing_reason")
+            message = self.replay.get("message")
+            if message and self.message_input is not None:
+                # Bind ordered offsets to the retained input, never copy message text.
+                message.update(snapshot_ref=snapshot["snapshot_ref"], input_hash=digest(self.message_input.to_dict()),
+                               result_order=[digest(u) for u in self.message_input.evidence])
+                if self.message_text is not None:
+                    message["output_hash"] = _hash(self.message_text)
+                for stage in ("input", "output"):
+                    ref, expected = snapshot.get(f"message_{stage}_ref"), snapshot.get(f"message_{stage}_hash")
+                    if isinstance(ref, str) and ref.strip() and expected and expected == message.get(f"{stage}_hash"):
+                        message[f"{stage}_ref"] = ref
+                if "input_ref" in message and "output_ref" in message:
+                    message["recomputable"] = True
+                    message.pop("missing_reason")
+        manifest.update({k: run[k] for k in ("client_id", "task_signature", "signature_method",
+                                             "signature_version", "signature_input_ref")})
+        if response is not None and self.channel != "prefetch":
+            manifest.update(completed_seq=next_sequence(), completed_at=datetime.now(UTC).isoformat(),
+                            delivery_ref=manifest["retrieval_id"])
+
     def save(self, response, *, budget=0, public_hits=(), node=None, emit_ids=True):
         """Issue references only after durable save. Observation errors cannot affect recall."""
         try:
             manifest = self._manifest()
-            for field in ("run_id", "attempt_id"):
-                value = manifest[field]
-                if not isinstance(value, str) or len(value) > 128 or value != value.strip() or "\x00" in value:
-                    raise ValueError("Invalid task reference")
+            if any(not is_clean_text(manifest[f]) for f in ("run_id", "attempt_id")):
+                raise ValueError("Invalid task reference")
             self._candidates(manifest)
             other_returned = False
             if self.channel == "compose":
-                other_returned = self._compose(manifest, response, self.working_text, self.budget)
+                other_returned = self._compose(manifest, response)
             elif self.channel == "mcp_search" and response is not None:
                 other_returned = self._search(manifest, response, public_hits, budget)
             elif self.channel == "mcp_read" and response is not None:
@@ -404,36 +456,7 @@ class RecallObservation:
             if response is not None:
                 # A transport cannot confirm a response it cannot encode.
                 json.dumps(response, ensure_ascii=False, allow_nan=False).encode("utf-8")
-            host = current_host(self.store, self.ctx, manifest["run_id"])
-            if host and not manifest["denied_count"]:
-                run, next_sequence, snapshot = host
-                manifest.update({k: snapshot[k] for k in ("release_view", "index_generation", "statistics_version")
-                                 if k in snapshot})
-                if snapshot.get("snapshot_ref"):
-                    self.replay.update(snapshot_available=True, snapshot_ref=snapshot["snapshot_ref"])
-                    self.replay.pop("missing_reason")
-                    message = self.replay.get("message")
-                    if message and self.message_input is not None:
-                        # Bind ordered offsets to the retained input, never copy message text.
-                        message.update(snapshot_ref=snapshot["snapshot_ref"],
-                                       input_hash=digest(self.message_input.to_dict()),
-                                       result_order=[digest(u) for u in self.message_input.evidence])
-                        if self.message_text is not None:
-                            message["output_hash"] = _hash(self.message_text)
-                        for stage in ("input", "output"):
-                            ref = snapshot.get(f"message_{stage}_ref")
-                            expected = snapshot.get(f"message_{stage}_hash")
-                            if (isinstance(ref, str) and ref.strip() and expected
-                                    and expected == message.get(stage + "_hash")):
-                                message[stage + "_ref"] = ref
-                        if "input_ref" in message and "output_ref" in message:
-                            message.update(recomputable=True)
-                            message.pop("missing_reason")
-                manifest.update({k: run[k] for k in ("client_id", "task_signature", "signature_method",
-                                                     "signature_version", "signature_input_ref")})
-                if response is not None and self.channel != "prefetch":
-                    manifest.update(completed_seq=next_sequence(), completed_at=datetime.now(UTC).isoformat(),
-                                    delivery_ref=manifest["retrieval_id"])
+            self._bind_host(manifest, response)
             self.store.save_manifest(self.ctx, manifest, generation=self.generation)
             if response is not None and emit_ids and self.include_feedback_ids():
                 response["retrieval_id"] = manifest["retrieval_id"]

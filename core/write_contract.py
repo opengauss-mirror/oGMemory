@@ -178,16 +178,26 @@ def write_http_status(result):
     return 400 if result.get("ok") is False else 200
 
 
-def extract_client_request_id(params, *, max_length: int | None = None) -> str:
+def normalize_client_request_id(value, *, max_length: int | None = None) -> str:
+    """Validate and trim a client_request_id string without coercing non-string inputs."""
+    if value is None:
+        return ""
+    if not isinstance(value, str):
+        raise ValueError("client_request_id must be a string")
+    normalized = value.strip()
+    if max_length is not None and len(normalized) > max_length:
+        raise ValueError(f"client_request_id must be at most {max_length} characters")
+    return normalized
+
+
+def extract_client_request_id(params, *, max_length: int | None = None, strict: bool = True) -> str:
     """Resolve clientRequestId / client_request_id consistently across HTTP, MCP, and service entrypoints."""
     for key in ("clientRequestId", "client_request_id"):
         raw = params.get(key)
-        if raw is None:
+        if raw is None or (not strict and not isinstance(raw, str)):
             continue
-        value = str(raw).strip()
+        value = normalize_client_request_id(raw, max_length=max_length if strict else None)
         if value:
-            if max_length is not None and len(value) > max_length:
-                raise ValueError(f"client_request_id must be at most {max_length} characters")
             return value
     return ""
 

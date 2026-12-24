@@ -138,3 +138,21 @@ def prepare(store, ctx, **changes):
     store.save_manifest(ctx, delivery)
     store.save_binding(ctx, CHAIN)
     return delivery
+
+
+def fake_sql_feedback_store(*, fetchone=None, fetchall=()):
+    from contextlib import contextmanager
+    from unittest.mock import MagicMock
+
+    from fs.sql_adapter.feedback_store import SQLFeedbackStore
+
+    store = object.__new__(SQLFeedbackStore)
+    store._sql_dialect = "postgresql"
+    cur = MagicMock(fetchall=MagicMock(return_value=list(fetchall)))
+    if fetchone is not None:
+        cur.fetchone.side_effect = list(fetchone)
+    conn = MagicMock()
+    conn.cursor.side_effect = lambda: contextmanager(lambda: (yield cur))()
+    store._connection_transaction = lambda **kw: contextmanager(lambda: (yield conn))()
+    store.bind_tenant = lambda *a: None
+    return store, cur

@@ -212,8 +212,8 @@ Non-blocking release of in-memory session state (`{"disposed": true, "flushed": 
 | --- | --- | --- |
 | `POST` | `/api/v1/memories/query` | Semantic memory search returning `ogmemory://` hits (`query`, `types`, `top_k`[default 5], `score_threshold`, `use_scene`/`useScene`, `sessionId`/`session_id`) |
 | `POST` | `/api/v1/memories/read` | Read one `ogmemory://` item or collection (`uri`, `level`[`all`/`abstract`/`overview`/`content`], `max_chars`[default 12000], `unit_key`, `owner_scope`, `owner_agent_id`) |
-| `POST` | `/api/v1/memories/write` | Submit raw `text` to the native extraction pipeline (requires `mcp_write_tools_enabled`; supports `client_request_id`, `force_extract`, `wait`) |
-| `POST` | `/api/v1/memories/delete` | Soft-archive one explicit `ogmemory://` URI (requires `mcp_delete_tools_enabled`; supports `reason`, `client_request_id`) |
+| `POST` | `/api/v1/memories/write` | Submit raw `text` to the native extraction pipeline (requires `mcp_write_tools_enabled`; supports `client_request_id`/`clientRequestId`, `trace_request_id`/`traceRequestId`, `force_extract`, `wait`) |
+| `POST` | `/api/v1/memories/delete` | Soft-archive one explicit `ogmemory://` URI (requires `mcp_delete_tools_enabled`; supports `reason`, `client_request_id`/`clientRequestId`) |
 | `GET` | `/api/v1/sessions/<session_id>/write-requests` | List write receipts for a session |
 | `GET` | `/api/v1/sessions/<session_id>/write-requests/<path:client_request_id>` | Query durable source, semantic extraction, and projection status for a `client_request_id` |
 
