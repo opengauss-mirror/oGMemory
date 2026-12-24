@@ -22,8 +22,9 @@ from core.models import (
     SeedResult,
     TypedQuery,
 )
-from core.operation_deadline import check_deadline, remaining_seconds
+from core.operation_deadline import check_deadline
 from retrieval.candidate_pool import candidate_top_k
+from retrieval.embedding import embed_texts_with_deadline
 from retrieval.identity import memory_identity
 from retrieval.owner_scope import (
     allowed_owner_space_filter,
@@ -76,16 +77,12 @@ class SeedRetriever:
     def embed_query(self, text: str) -> list[float]:
         if self.config.hybrid_enabled and self.config.semantic_weight <= 0:
             return []
-        timeout = remaining_seconds()
         try:
-            if timeout is not None:
-                embed_with_timeout = getattr(self.embedder, "embed_texts_with_timeout", None)
-                if callable(embed_with_timeout):
-                    return embed_with_timeout([text], timeout_seconds=timeout)[0]
-            return self.embedder.embed_texts([text])[0]
+            return embed_texts_with_deadline(self.embedder, [text])[0]
+        except OperationDeadlineExceededError:
+            raise
         except Exception as exc:
-            if timeout is not None:
-                check_deadline()
+            check_deadline()
             logger.warning(
                 "SeedRetriever: embed failed for query (%s: %s); continuing with keyword retrieval",
                 type(exc).__name__, exc,

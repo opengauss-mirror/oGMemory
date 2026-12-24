@@ -1017,6 +1017,18 @@ def test_memory_viewer_agfs_account_search_preserves_user_id_isolation(monkeypat
 
 
 def test_memory_viewer_agfs_account_metrics_use_public_result_types(monkeypatch):
+    from server import mcp_tools, memory_viewer
+
+    calls = []
+    locator = mcp_tools._public_hit_locator
+
+    def record_locator(hit):
+        calls.append(hit.uri)
+        return locator(hit)
+
+    monkeypatch.setattr(mcp_tools, "_public_hit_locator", record_locator)
+    if hasattr(memory_viewer, "_public_hit_locator"):
+        monkeypatch.setattr(memory_viewer, "_public_hit_locator", record_locator)
     service = _AdminService()
     service._cfg.storage_backend = "agfs"
     metrics = []
@@ -1045,6 +1057,7 @@ def test_memory_viewer_agfs_account_metrics_use_public_result_types(monkeypatch)
     [metric] = metrics
     assert metric["categories"] == ["tool_memory", "tool_evidence"]
     assert metric["scores"] == [0.9, 0.8]
+    assert len(calls) == len(set(calls)) == 2
 
 
 def test_memory_viewer_ranks_account_results_before_applying_response_budget(monkeypatch):

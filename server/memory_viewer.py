@@ -25,7 +25,7 @@ from server.mcp_security import is_not_found_or_not_visible_error
 from server.mcp_tools import (
     _configured_max_response_chars,
     _hit_to_public,
-    _public_hit_locator,
+    _select_public_hits,
     _list_memory_node_entries_page,
     _memory_list_cursor,
     _memory_list_cursor_key,
@@ -789,33 +789,22 @@ def _search_memories(service, actor, build_context, params):
 def _search_admin_agfs_account(service, actor, account_id, options):
     requested_types = _validate_memory_query(service, **options, agent_id=None)
     categories, directories = _memory_search_filters(service, requested_types, bool(options["types"]))
-    def metric_category(hit):
-        try:
-            _, memory_type = _public_hit_locator(hit)
-        except ValueError:
-            return None
-        return memory_type if memory_type in requested_types else None
-
-    result = search_agfs_account(
+    result, selected = search_agfs_account(
         service,
         actor,
         account_id,
         query=options["query"],
         top_k=options["top_k"],
         categories=categories,
-        metric_category=metric_category,
+        select_hits=lambda hits: _select_public_hits(hits, requested_types, options["top_k"]),
         memory_directories=directories,
         score_threshold=options["score_threshold"],
         session_id=options["session_id"],
     )
-    hits = []
-    for hit in result.hits:
-        try:
-            row = _hit_to_public(hit, include_context_uri=True)
-        except ValueError:
-            continue
-        if row["type"] in requested_types:
-            hits.append(row)
+    hits = [
+        _hit_to_public(item.hit, include_context_uri=True, locator=item.location)
+        for item in selected
+    ]
     return _memory_query_response(
         service,
         request_id=result.request_id,

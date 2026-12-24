@@ -9,7 +9,7 @@ import re
 import threading
 import time
 from collections import OrderedDict
-from collections.abc import Mapping
+from collections.abc import Collection, Iterable, Mapping
 from typing import Any, Protocol
 from urllib.parse import quote, unquote
 
@@ -48,6 +48,8 @@ from server.mcp_security import (
 from server.mcp_trace import capture_write_trace
 from service.evidence_lifecycle import ensure_sources_active
 from service.memory_search import (
+    PublicHitLocation,
+    SelectedPublicHit,
     check_memory_search_quota,
     record_memory_search,
     search_candidate_limit,
@@ -1200,7 +1202,7 @@ def query_memory(
         service,
         request_id=result.request_id,
         query=result.query or query,
-        hits=[_hit_to_public(hit) for hit in hits],
+        hits=[_hit_to_public(item.hit, locator=item.location) for item in hits],
         max_chars=max_chars,
         partial=result.partial,
     )
@@ -1229,8 +1231,8 @@ def _query_memory_hits(
     use_scene: bool | None = None,
     explicit_types: bool = False,
     include_message_evidence: bool = False,
-) -> tuple[SearchMemoryResult, list[RetrievedBlock]]:
-    """Return typed hits before applying the response budget."""
+) -> tuple[SearchMemoryResult, list[SelectedPublicHit]]:
+    """Return selected, publicly located hits before applying the response budget."""
     started = time.perf_counter()
     categories, directories = _memory_search_filters(service, requested_types, explicit_types)
     search_top_k = _internal_search_top_k(service, query, top_k)
@@ -1288,19 +1290,7 @@ def _query_memory_hits(
         raise_not_found_or_not_visible(exc)
         raise
 
-    hits = []
-    public_types = []
-    for hit in result.hits:
-        try:
-            _, memory_type = _public_hit_locator(hit)
-        except ValueError:
-            continue
-        if memory_type not in requested_types:
-            continue
-        hits.append(hit)
-        public_types.append(memory_type)
-        if len(hits) == top_k:
-            break
+    hits = _select_public_hits(result.hits, requested_types, top_k)
 
     recorder = getattr(service, "record_retrieval_metric", None)
     if callable(recorder):
@@ -1309,8 +1299,8 @@ def _query_memory_hits(
                 ctx,
                 request_id=result.request_id,
                 duration_ms=(time.perf_counter() - started) * 1000,
-                scores=[float(hit.score or 0) for hit in hits],
-                categories=public_types,
+                scores=[float(item.hit.score or 0) for item in hits],
+                categories=[item.location.memory_type for item in hits],
                 rerank_used=bool(getattr(getattr(service, "_cfg", None), "retrieval_global_result_rerank_enabled", False)),
                 trace=result.trace.to_dict() if hasattr(result.trace, "to_dict") else None,
             )
@@ -1777,18 +1767,38 @@ def _read_memory_node(uri, ctx, context_fs, memory_type, level, unit_key):
     return None, last_exc
 
 
-def _public_hit_locator(hit: RetrievedBlock) -> tuple[str, str]:
+def _public_hit_locator(hit: RetrievedBlock) -> PublicHitLocation:
     external_uri = internal_to_external_uri(hit.uri, category=hit.category)
     parsed = parse_ogmemory_uri(external_uri)
-    return external_uri, parsed.memory_type or public_type_from_internal(hit.category, hit.uri)
+    memory_type = parsed.memory_type or public_type_from_internal(hit.category, hit.uri)
+    return PublicHitLocation(external_uri, memory_type, parsed.memory_id or "")
 
 
-def _hit_to_public(hit: RetrievedBlock, *, include_context_uri: bool = False) -> dict[str, Any]:
-    external_uri, memory_type = _public_hit_locator(hit)
+def _select_public_hits(
+    hits: Iterable[RetrievedBlock], requested_types: Collection[str], top_k: int
+) -> list[SelectedPublicHit]:
+    selected = []
+    for hit in hits:
+        try:
+            location = _public_hit_locator(hit)
+        except ValueError:
+            continue
+        if location.memory_type not in requested_types:
+            continue
+        selected.append(SelectedPublicHit(hit, location))
+        if len(selected) == top_k:
+            break
+    return selected
+
+
+def _hit_to_public(
+    hit: RetrievedBlock, *, include_context_uri: bool = False, locator: PublicHitLocation | None = None
+) -> dict[str, Any]:
+    external_uri, memory_type, memory_id = locator if locator is not None else _public_hit_locator(hit)
     row = {
         "uri": external_uri,
         "type": memory_type,
-        "id": external_id_from_uri(external_uri),
+        "id": memory_id,
         "score": hit.score,
         "abstract": hit.abstract,
         "has_content": hit.has_content or bool(hit.content_excerpt),

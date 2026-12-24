@@ -468,3 +468,31 @@ def test_authorized_scene_excludes_model_requests(setup, dreaming, fill_top_k, s
     assert {h["content"] for h in hydrated} == {setup.direct.content, setup.related.content}
     related = next(h for h in hydrated if h["uri"] == setup.related.uri)
     assert related["metadata"]["scene_expanded"] is True
+
+
+def test_scene_candidate_visibility_stops_at_shared_deadline(setup, monkeypatch):
+    from core.errors import OperationDeadlineExceededError
+    from core.operation_deadline import operation_deadline_at
+
+    now = [1.0]
+    monkeypatch.setattr("core.operation_deadline.monotonic", lambda: now[0])
+    leaves = [LeafHit(setup.direct.uri, 0.9, 2), LeafHit(setup.related.uri, 0.8, 2)]
+    monkeypatch.setattr(setup.pipeline, "_run_planner", lambda *args, **kwargs: [
+        TypedQuery("test", "MEMORY", [], top_k=2)
+    ])
+    monkeypatch.setattr(setup.pipeline, "_run_seeds", lambda *args, **kwargs: [SeedResult()])
+    monkeypatch.setattr(setup.pipeline, "_run_expand", lambda *args, **kwargs: leaves)
+    monkeypatch.setattr(setup.pipeline, "_scene_stage", SimpleNamespace(
+        bind=lambda *args: SimpleNamespace(apply=lambda *args: pytest.fail("expired scene stage ran"))
+    ))
+    checked = []
+
+    def is_visible(uri, ctx):
+        checked.append(uri)
+        now[0] = 3.0
+        return True
+
+    monkeypatch.setattr(setup.pipeline._context_reader, "is_visible", is_visible)
+    with operation_deadline_at(2.0), pytest.raises(OperationDeadlineExceededError):
+        search(setup, use_scene=True)
+    assert checked == [setup.direct.uri]

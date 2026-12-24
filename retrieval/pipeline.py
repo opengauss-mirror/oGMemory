@@ -41,7 +41,7 @@ from core.models import (
     SeedResult,
     TypedQuery,
 )
-from core.operation_deadline import check_deadline, remaining_seconds
+from core.operation_deadline import check_deadline
 from core.uri_parser import strip_l2_suffix
 from core.vector_math import cosine_similarity
 from retrieval.candidate_pool import candidate_top_k
@@ -53,6 +53,7 @@ from retrieval.edge_retrieval_contract import (
     graph_snapshot_matches,
     matches_context_type,
 )
+from retrieval.embedding import embed_texts_with_deadline
 from retrieval.graph_retriever import GraphRetrievalReport, OneHopRetriever
 from retrieval.hierarchical_searcher import HierarchicalSearcher
 from retrieval.hotness import blend_hotness
@@ -192,7 +193,13 @@ class RetrievalPipeline:
                 check_deadline()
                 is_visible = getattr(self._context_reader, "is_visible", None)
                 if callable(is_visible):
-                    leaves = [hit for hit in leaves if is_visible(hit.uri, ctx)]
+                    visible_leaves = []
+                    for hit in leaves:
+                        check_deadline()
+                        if is_visible(hit.uri, ctx):
+                            visible_leaves.append(hit)
+                    check_deadline()
+                    leaves = visible_leaves
                 candidates = scene_stage.apply(leaves, tq, sr.query_vector, ctx, trace)
                 leaves, reserve = candidates.hits, candidates.direct_evidence_reserve
             seed = sr if self.cfg.expand_hierarchy and not dreaming else None
@@ -735,14 +742,7 @@ class RetrievalPipeline:
                 scored = []
                 if query_vector and (not hybrid or self.cfg.semantic_weight > 0):
                     texts = [bodies[id(hit)].content_excerpt for hit in pool]
-                    timeout = remaining_seconds()
-                    embedder = self.seed_retriever.embedder
-                    embed_with_timeout = getattr(embedder, "embed_texts_with_timeout", None)
-                    if timeout is not None and callable(embed_with_timeout):
-                        vectors = embed_with_timeout(texts, timeout_seconds=timeout)
-                    else:
-                        vectors = embedder.embed_texts(texts)
-                    check_deadline()
+                    vectors = embed_texts_with_deadline(self.seed_retriever.embedder, texts)
                     scored = [(hit, cosine_similarity(query_vector, vector, strict_dimensions=True))
                               for hit, vector in zip(pool, vectors, strict=True)]
                 if hybrid:

@@ -8,6 +8,7 @@ import logging
 from typing import Final
 
 from core.interfaces import Embedder
+from core.operation_deadline import check_deadline, operation_deadline, remaining_seconds
 from providers.token_tracker import TokenTracker, embedding_input_scope, embedding_usage_tokens
 
 logger = logging.getLogger(__name__)
@@ -61,11 +62,13 @@ class VolcengineEmbedder(Embedder):
 
         results: list[list[float]] = []
         for index, text in enumerate(texts):
+            timeout = remaining_seconds()
             try:
                 response = self._client.multimodal_embeddings.create(
                     input=[{"type": "text", "text": text}],
                     model=self._model_name,
                     dimensions=self._dimension,
+                    **({"timeout": timeout} if timeout is not None else {}),
                 )
             except Exception:
                 with embedding_input_scope([index]):
@@ -87,7 +90,12 @@ class VolcengineEmbedder(Embedder):
                 results.append(data[0].embedding)
             else:
                 raise ValueError(f"Unexpected embedding response for text: {text[:50]}")
+            check_deadline()
         return results
+
+    def embed_texts_with_timeout(self, texts: list[str], *, timeout_seconds: float) -> list[list[float]]:
+        with operation_deadline(timeout_seconds):
+            return self.embed_texts(texts)
 
     @property
     def dimension(self) -> int:

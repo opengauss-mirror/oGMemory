@@ -342,6 +342,25 @@ def test_query_memory_returns_external_uri_only():
     assert service.read_api.search_kwargs["top_k"] == 3
 
 
+def test_query_memory_metrics_and_response_reuse_public_locator(monkeypatch):
+    from server import mcp_tools
+
+    service = _FakeService()
+    calls = []
+    metrics = []
+    locate = mcp_tools._public_hit_locator
+
+    def counted(hit):
+        calls.append(hit.uri)
+        return locate(hit)
+
+    monkeypatch.setattr(mcp_tools, "_public_hit_locator", counted)
+    service.record_retrieval_metric = lambda ctx, **kwargs: metrics.append(kwargs)
+    response = query_memory(service, query="testing", types=["preference"], top_k=3)
+    assert len(calls) == len(response["hits"]) == 1
+    assert metrics[0]["categories"] == [response["hits"][0]["type"]]
+
+
 def test_list_memories_returns_first_page_in_native_summary_shape():
     payload = list_memories(_CollectionService())
 
