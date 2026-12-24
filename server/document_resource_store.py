@@ -53,8 +53,8 @@ class SQLDocumentResourceStore:
         with pool.schema_connection() as conn, conn, schema_initialization_cursor(
             conn, pool.sql_dialect, lock_key=_SCHEMA_LOCK,
         ) as cur:
-            self.catalog.ensure_schema(cur)
             dialect = pool.sql_dialect
+            self.catalog.ensure_schema(cur, dialect)
             text_type, text_upgrade = dialect.bounded_text_ddl(cur, _RESOURCE_TEXT_LIMIT, tuple(
                 (table, column) for table in _RESOURCE_TABLES for column in ("filename", "media_type")
             ))

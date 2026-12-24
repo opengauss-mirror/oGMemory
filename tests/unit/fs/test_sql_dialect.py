@@ -729,6 +729,34 @@ def test_bounded_text_schema_only_migrates_requested_columns(mode, expected):
         assert upgrade == ""
 
 
+@pytest.mark.parametrize(("dialect_name", "mode", "expected"), [
+    ("postgresql", None, "VARCHAR(128)"),
+    ("opengauss", "PG", "VARCHAR(128)"),
+    ("opengauss", "A", "NVARCHAR2(128)"),
+])
+def test_knowledge_base_name_ddl_and_upgrade(dialect_name, mode, expected):
+    from contextlib import nullcontext
+    from server.knowledge_base_repository import KnowledgeBaseRepository
+
+    cursor = _Cursor()
+    cursor.fetchone = lambda: (mode,)
+    repository = KnowledgeBaseRepository(lambda: nullcontext(cursor))
+    repository.ensure_schema(cursor, resolve_sql_dialect(dialect_name))
+
+    statements = [sql for sql, _ in cursor.statements]
+    create = next(sql for sql in statements if "CREATE TABLE IF NOT EXISTS knowledge_bases (" in sql)
+    assert f"name {expected} NOT NULL" in create
+    assert "account_id VARCHAR(128) NOT NULL" in create
+    upgrades = [sql for sql in statements if "DO $width$" in sql]
+    if mode == "A":
+        [upgrade] = upgrades
+        assert "('knowledge_bases','name',128)" in upgrade
+        assert "('knowledge_bases','account_id'," not in upgrade
+        assert statements.index(upgrade) > statements.index(create)
+    else:
+        assert not upgrades
+
+
 @pytest.mark.parametrize("dialect_name", ["postgresql", "opengauss", "mysql"])
 def test_tool_artifact_insert_binds_names_independently_of_mapping_order(dialect_name, monkeypatch):
     import json

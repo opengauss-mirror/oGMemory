@@ -692,6 +692,80 @@ def test_document_resource_multibyte_fields(schema_database, legacy):  # noqa: F
         assert store.get(account, bound.resource.resource_id).ref == bound
 
 
+@pytest.mark.parametrize("legacy", [False, True])
+def test_knowledge_base_multibyte_name_via_api(schema_database, legacy, tmp_path, monkeypatch):  # noqa: F811
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+
+    from flask import Flask
+
+    from core.knowledge_base import KnowledgeBase
+    from core.tenant_scope import DBTenantScope, tenant_scope
+    from providers.unified_config import ExternalKnowledgeBaseConfig, KnowledgeBaseConfig, OgMemConfig
+    from server.api_keys import APIKeyManager
+    from server.control_plane_store import ControlPlaneStore
+    from server.document_resource_api import create_document_resource_blueprint
+    from server.document_resource_runtime import DocumentResourceRuntime
+    from server.document_resource_store import SQLDocumentResourceStore
+    from tests.integration.test_sql_schema_owner_upgrade import is_default_a
+
+    _, schema_name, pool = schema_database
+    account = "kb-name-test"
+    config = OgMemConfig(
+        role_control_enabled=True,
+        root_api_key="fixture-root",
+        knowledge_base=KnowledgeBaseConfig(
+            mode="external",
+            external=ExternalKnowledgeBaseConfig("ragflow", "https://fixture.invalid", "fixture-key", {}),
+        ),
+    )
+    control = ControlPlaneStore(mount_prefix="", local_root=str(tmp_path))
+    key = APIKeyManager(control).create_account(account, "admin")
+    old_base = None
+    if legacy:
+        store = SQLDocumentResourceStore(pool)
+        old_base = KnowledgeBase(account, uuid4(), "Existing library", "shared", None,
+                                 "external/ragflow", uuid4().hex)
+        with tenant_scope(DBTenantScope(account, scope_mode="system_worker", worker_mode="tenant_purge")):
+            store.catalog.add(old_base, {})
+        with closing(psycopg2.connect(pool.connection_string)) as conn, conn, conn.cursor() as cur:
+            cur.execute("ALTER TABLE knowledge_bases ALTER COLUMN name TYPE VARCHAR(128)")
+
+    runtime = DocumentResourceRuntime(config, pool, control)
+    # Only provider dataset provisioning is mocked; HTTP, auth, validation and SQL catalog remain real.
+    monkeypatch.setattr(runtime, "_adapter", lambda: nullcontext(SimpleNamespace(create_dataset=lambda name: name)))
+    app = Flask(__name__)
+    app.testing = True
+    app.register_blueprint(create_document_resource_blueprint(lambda: runtime, lambda exc: pytest.fail(str(exc))))
+    client = app.test_client()
+    headers = {"X-API-Key": key}
+    endpoint = "/api/v1/knowledge-bases"
+    initial = "文" * 128
+    updated = "库" * 128
+    created = client.post(endpoint, headers=headers, json={"name": initial, "visibility": "shared"})
+    assert created.status_code == 201, created.get_json()
+    assert created.get_json()["name"] == initial
+    identifier = created.get_json()["id"]
+    renamed = client.patch(f"{endpoint}/{identifier}", headers=headers, json={"name": updated})
+    assert renamed.status_code == 200, renamed.get_json()
+    assert renamed.get_json()["name"] == updated
+    # Reopen schema initialization to verify idempotence and persisted legacy/new rows.
+    reopened = SQLDocumentResourceStore(pool)
+    with tenant_scope(DBTenantScope(account, scope_mode="system_worker", worker_mode="tenant_purge")):
+        names = {str(base.id): base.name for base, _ in reopened.catalog.list(account)}
+    assert names[identifier] == updated
+    if old_base is not None:
+        assert names[str(old_base.id)] == old_base.name
+
+    with closing(psycopg2.connect(pool.connection_string)) as conn, conn.cursor() as cur:
+        cur.execute(
+            "SELECT data_type, character_maximum_length, is_nullable FROM information_schema.columns "
+            "WHERE table_schema=%s AND table_name='knowledge_bases' AND column_name='name'",
+            (schema_name,),
+        )
+        assert cur.fetchone() == ("nvarchar2" if is_default_a(pool) else "character varying", 128, "NO")
+
+
 def test_tool_artifacts_without_agent_are_isolated(schema_database):  # noqa: F811
     from features.tool_result_externalization.store_base import ArtifactNotVisibleError
     from features.tool_result_externalization.store_sql import SQLToolResultArtifactStore
