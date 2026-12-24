@@ -340,23 +340,25 @@ def select_evidence(items, query, max_chars, *, embedder_factory=None, limits=LI
             body = content
             ranges = [[0, len(content)]]
         elif content:
-            selected = []
+            accepted = []
             eligible = [block for block in blocks if (index, block.start) in scores]
             for block in sorted(eligible, key=lambda block: -scores[index, block.start]):
                 start = max(0, block.start - 80)
                 end = min(len(content), block.end + 80)
-                if any(start < old_end and end > old_start for old_start, old_end in ranges):
+                if any(start < old_end and end > old_start for old_start, old_end, _ in accepted):
                     continue
                 passage = _render_passage(content, block, start, end)
-                if len(passage) + (len(EVIDENCE_BREAK) if selected else 0) > body_budget:
+                separator = len(EVIDENCE_BREAK) if accepted else 0
+                if len(passage) + separator > body_budget:
                     start, end = block.start, block.end
                     passage = _render_passage(content, block, start, end)
-                cost = len(passage) + (len(EVIDENCE_BREAK) if selected else 0)
+                cost = len(passage) + separator
                 if cost <= body_budget:
-                    selected.append((start, passage))
-                    ranges.append([start, end])
+                    accepted.append((start, end, passage))
                     body_budget -= cost
-            body = EVIDENCE_BREAK.join(text for _, text in sorted(selected))
+            accepted.sort()
+            body = EVIDENCE_BREAK.join(text for _, _, text in accepted)
+            ranges = [[start, end] for start, end, _ in accepted]
         else:
             body = (item.get("overview") or "")[:body_budget]
         rendered = header + (HEADER_BREAK + body if body else "")
