@@ -5,10 +5,52 @@ via the multimodal embeddings endpoint.
 """
 
 import logging
+from contextvars import ContextVar
+from dataclasses import dataclass
 from typing import Final
 
+import httpx
+
+from core.errors import OperationDeadlineExceededError
 from core.interfaces import Embedder
+from core.operation_deadline import check_deadline, remaining_seconds
+from providers import token_tracker
+from providers.embedding_send_guard import EmbeddingSendRefusedError, check_embedding_send
 from providers.token_tracker import TokenTracker, embedding_input_scope, embedding_usage_tokens
+
+_ABORTS = (EmbeddingSendRefusedError, OperationDeadlineExceededError, token_tracker.UsagePersistenceError)
+
+
+def _load_ark_exceptions(sdk):
+    def resolve(name):
+        cls = getattr(sdk, name, None)
+        if cls is None:
+            cls = getattr(getattr(sdk, "_exceptions", None), name, None)
+        if not isinstance(cls, type) or not issubclass(cls, BaseException):
+            raise ImportError(f"Unsupported volcenginesdkarkruntime exception layout: {name}")
+        return cls
+
+    return resolve("ArkAPIStatusError"), resolve("ArkAPITimeoutError")
+
+
+def _is_timeout_error(error: BaseException, *, status_errors, timeout_errors) -> bool:
+    seen: set[int] = set()
+    while error is not None and id(error) not in seen:
+        seen.add(id(error))
+        if isinstance(error, status_errors):
+            return False
+        if isinstance(error, timeout_errors):
+            return True
+        error = error.__cause__
+    return False
+
+@dataclass
+class _Send:
+    index: int
+    abort: Exception | None = None
+
+
+_send: ContextVar[_Send] = ContextVar("ark_embedding_send")
 
 logger = logging.getLogger(__name__)
 
@@ -41,14 +83,48 @@ class VolcengineEmbedder(Embedder):
 
         self._model_name = model
         self._dimension = dimension
-        self._client = volcenginesdkarkruntime.Ark(
-            api_key=api_key,
-            base_url=base_url,
+        status, timeout = _load_ark_exceptions(volcenginesdkarkruntime)
+        self._status_errors = (httpx.HTTPStatusError, status)
+        self._timeout_errors = (TimeoutError, httpx.TimeoutException, timeout)
+        self._http_client = httpx.Client(
+            follow_redirects=False, event_hooks={"request": [self._before_request]},
         )
+        try:
+            self._client = volcenginesdkarkruntime.Ark(
+                api_key=api_key, base_url=base_url, http_client=self._http_client,
+            )
+        except Exception:
+            try:
+                self.close()
+            except Exception:
+                logger.warning("HTTP client cleanup failed after Ark init error", exc_info=True)
+            raise
         self.token_tracker = TokenTracker(model=self._model_name, provider="volcengine")
         logger.info(
             "VolcengineEmbedder loaded: model=%s, dim=%d", model, dimension,
         )
+
+    @staticmethod
+    def _before_request(request: httpx.Request) -> None:
+        state = _send.get()
+        if state.abort is not None:
+            raise state.abort
+        try:
+            check_deadline()
+            check_embedding_send([state.index])
+            rem = remaining_seconds()
+            if rem is not None:
+                timeout = dict(request.extensions.get("timeout") or {})
+                for phase in ("connect", "read", "write", "pool"):
+                    orig = timeout.get(phase)
+                    timeout[phase] = rem if orig is None else min(orig, rem)
+                request.extensions["timeout"] = timeout
+        except _ABORTS as exc:
+            state.abort = exc
+            raise
+
+    def close(self) -> None:
+        self._http_client.close()
 
     def embed_texts(self, texts: list[str]) -> list[list[float]]:
         """Embed a batch of texts via Ark multimodal embeddings API.
@@ -61,16 +137,30 @@ class VolcengineEmbedder(Embedder):
 
         results: list[list[float]] = []
         for index, text in enumerate(texts):
+            state = _Send(index)
+            token = _send.set(state)
             try:
                 response = self._client.multimodal_embeddings.create(
                     input=[{"type": "text", "text": text}],
                     model=self._model_name,
                     dimensions=self._dimension,
                 )
-            except Exception:
+            except _ABORTS:
+                raise
+            except Exception as exc:
+                if state.abort is not None:
+                    raise state.abort
+                if isinstance(exc.__cause__, _ABORTS):
+                    raise exc.__cause__
+                if _is_timeout_error(
+                    exc, status_errors=self._status_errors, timeout_errors=self._timeout_errors
+                ):
+                    check_deadline()
                 with embedding_input_scope([index]):
                     self.token_tracker.record_failure('embedding')
                 raise
+            finally:
+                _send.reset(token)
             usage = getattr(response, 'usage', None)
             total = embedding_usage_tokens(usage)
             estimated_tokens = max(1, len(text) // 4) if total is None else None
