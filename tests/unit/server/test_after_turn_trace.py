@@ -218,3 +218,18 @@ def test_delete_memory_normalizes_client_request_id_consistently_for_rest_and_mc
     mcp = delete_memory(svc, uri=uri, session_id="s-del", agent_id="agent", client_request_id="  req-del  ", request_context=ctx)
     assert mcp["client_request_id"] == "req-del" and seen_audit == ["req-del", "req-del"]
     assert len(seen_billing) == 2 and seen_billing[0] == seen_billing[1] and seen_billing[0] is not None
+
+
+@pytest.mark.parametrize("token", [None, "", "   "])
+def test_retry_write_memory_trace_rejects_empty_or_none_token_without_capturing(trace_client, monkeypatch, token):
+    from server.mcp_tools import retry_write_memory_trace
+
+    svc = app_module._service
+    capture_spy = MagicMock(side_effect=AssertionError("capture should not run on empty token"))
+    after_turn_spy = MagicMock(side_effect=AssertionError("after_turn should not run on empty token"))
+    monkeypatch.setattr("server.mcp_tools.capture_write_trace_result", capture_spy)
+    monkeypatch.setattr(svc, "after_turn", after_turn_spy)
+    ctx = svc.build_context({**_AFTER_TURN_BASE, "sessionId": "s-empty"})
+    with pytest.raises(ValueError, match="Invalid trace_request_id"):
+        retry_write_memory_trace(svc, trace_request_id=token, session_id="s-empty", text="Note.", request_context=ctx)
+    assert capture_spy.call_count == 0 and after_turn_spy.call_count == 0

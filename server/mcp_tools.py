@@ -19,7 +19,7 @@ from core.errors import NodeNotFoundError
 from core.models import RetrievedBlock
 from core.resource_identity import ResourceIdentityError, normalize_posix_relative_path
 from core.validation import validate_identity_segment
-from core.write_contract import normalize_client_request_id
+from core.write_contract import CLIENT_REQUEST_ID_MAX_LENGTH, normalize_client_request_id
 from providers.token_tracker import request_usage_scope
 from retrieval.identity import memory_unit_key
 from retrieval.result_ranker import is_temporal_query
@@ -48,6 +48,7 @@ from server.mcp_security import (
 )
 from server.mcp_trace import (
     TraceCaptureResult,
+    TraceRetryTarget,
     capture_write_trace_result,
     max_trace_retry_id,
     parse_trace_retry_request,
@@ -1723,7 +1724,7 @@ def delete_memory(
         raise ValueError("delete_memory requires a single ogmemory://memories/{type}/{id} URI")
     if parsed.memory_type == "skill":
         raise ValueError("generated skills cannot be deleted through ogm_delete_memory")
-    client_request_id = normalize_client_request_id(client_request_id, max_length=128) or None
+    client_request_id = normalize_client_request_id(client_request_id, max_length=CLIENT_REQUEST_ID_MAX_LENGTH) or None
     _validate_request_size(
         service,
         {
@@ -2516,7 +2517,7 @@ def _prepare_write_memory(
 ):
     if session_id is None or not session_id.strip():
         raise ValueError("session_id is required for write_memory")
-    client_request_id = normalize_client_request_id(client_request_id, max_length=128) or None
+    client_request_id = normalize_client_request_id(client_request_id, max_length=CLIENT_REQUEST_ID_MAX_LENGTH) or None
     retry_target = (
         parse_trace_retry_request(trace_request_id, client_request_id=client_request_id)
         if trace_request_id is not None else None
@@ -2543,7 +2544,7 @@ def _prepare_write_memory(
 
 def _run_write_trace_retry(
     service: Any, ctx: Any, trace_messages: list[dict[str, Any]], *,
-    session_id: str, agent_id: str | None, retry_target: Any, base_response: dict[str, Any],
+    session_id: str, agent_id: str | None, retry_target: TraceRetryTarget, base_response: dict[str, Any],
 ) -> tuple[dict[str, Any], TraceCaptureResult]:
     outcome = capture_write_trace_result(service, ctx, trace_messages, session_id=session_id, target=retry_target)
     _record_mcp_write_audit(
@@ -2555,10 +2556,14 @@ def _run_write_trace_retry(
 
 
 def retry_write_memory_trace(service: Any, *, trace_request_id: Any, **kwargs: Any) -> tuple[dict[str, Any], TraceCaptureResult]:
-    """Execute a trace-only retry for write_memory and return both payload and raw TraceCaptureResult."""
+    """Validate and execute a trace-only retry for write_memory, returning payload and raw TraceCaptureResult."""
+    if trace_request_id is None:
+        raise ValueError("Invalid trace_request_id")
     ctx, _, retry_target, normalized_messages, base_response = _prepare_write_memory(
         service, trace_request_id=trace_request_id, **kwargs,
     )
+    if retry_target is None:
+        raise ValueError("Invalid trace_request_id")
     return _run_write_trace_retry(
         service, ctx, kwargs.get("messages") or normalized_messages,
         session_id=kwargs["session_id"], agent_id=kwargs.get("agent_id"),
@@ -2582,18 +2587,15 @@ def write_memory(
     resolved_identity: Any | None = None,
     request_context: Any | None = None,
 ) -> dict[str, Any]:
-    ctx, client_request_id, retry_target, normalized_messages, base_response = _prepare_write_memory(
-        service, text=text, messages=messages, session_id=session_id, agent_id=agent_id,
-        client_request_id=client_request_id, trace_request_id=trace_request_id,
-        force_extract=force_extract, wait=wait, transport_headers=transport_headers,
-        allow_stdio_env_auth=allow_stdio_env_auth, resolved_identity=resolved_identity,
-        request_context=request_context,
+    write_kwargs: dict[str, Any] = dict(
+        text=text, messages=messages, session_id=session_id, agent_id=agent_id,
+        client_request_id=client_request_id, force_extract=force_extract, wait=wait,
+        transport_headers=transport_headers, allow_stdio_env_auth=allow_stdio_env_auth,
+        resolved_identity=resolved_identity, request_context=request_context,
     )
-    if retry_target is not None:
-        return _run_write_trace_retry(
-            service, ctx, messages or normalized_messages,
-            session_id=session_id, agent_id=agent_id, retry_target=retry_target, base_response=base_response,
-        )[0]
+    if trace_request_id is not None:
+        return retry_write_memory_trace(service, trace_request_id=trace_request_id, **write_kwargs)[0]
+    ctx, client_request_id, _, normalized_messages, base_response = _prepare_write_memory(service, **write_kwargs)
     params: dict[str, Any] = {
         "sessionId": session_id,
         "messages": normalized_messages,

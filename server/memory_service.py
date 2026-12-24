@@ -58,6 +58,7 @@ from core.models import (
 from core.operation_deadline import check_deadline, operation_deadline
 from core.resource_identity import ResourceIdentityError, normalize_posix_relative_path
 from core.write_contract import (
+    CLIENT_REQUEST_ID_MAX_LENGTH,
     OUTCOMES_KEY,
     PUBLIC_FIELDS,
     error_fields,
@@ -65,6 +66,7 @@ from core.write_contract import (
     needs_projection_refresh,
     normalize_write_result,
     projection_outcome,
+    safe_client_request_id,
     store_outcome,
     write_request_contract,
 )
@@ -264,7 +266,7 @@ def _guard_session_mutation(function):
             return {"ok": False, "status": "processing", "retryable": True,
                     "accepted": False, **error_fields(exc)}
         except WriteCompletionUnconfirmedError as exc:
-            proof = normalize_write_result(acknowledged or {}, extract_client_request_id(params, max_length=128, strict=False))
+            proof = normalize_write_result(acknowledged or {}, safe_client_request_id(params))
             return {
                 "ok": False, "status": "needs_confirmation", "request_status": "NEEDS_CONFIRMATION",
                 "retryable": False, "error": str(exc), "accepted": proof["accepted"],
@@ -7361,7 +7363,7 @@ class MemoryService:
 
         session_id = str(params.get("sessionId") or params.get("session_id") or "").strip()
         request_id = extract_client_request_id(params)
-        if not session_id or not request_id or len(request_id) > 128:
+        if not session_id or not request_id or len(request_id) > CLIENT_REQUEST_ID_MAX_LENGTH:
             raise ValueError("session_id and client_request_id are required")
         ctx = params.get("_ctx") or self.build_context(params)
         if ctx.session_id != session_id:
@@ -7442,7 +7444,7 @@ class MemoryService:
             return {"ok": False, "status": "needs_confirmation", "retryable": False,
                     "error": "durable extraction state unavailable: " + str(exc)}
 
-        client_request_id = extract_client_request_id(params, max_length=128)
+        client_request_id = extract_client_request_id(params, max_length=CLIENT_REQUEST_ID_MAX_LENGTH)
         if not client_request_id:
             return self._after_turn(params)
 
@@ -7510,7 +7512,7 @@ class MemoryService:
                 return {"ok": False, "status": "processing", "retryable": True,
                         "reason": "lifecycle_preparing",
                         **error_fields(SessionOperationInProgress(conflict_type="lifecycle_preparing", retryable=True),
-                                       extract_client_request_id(params, max_length=128, strict=False))}
+                                       safe_client_request_id(params))}
             if lifecycle_kind(buf) is not None:
                 return {"ok": False, "status": "needs_confirmation", "retryable": False,
                         "error": "resume the pending lifecycle batch before after_turn"}
@@ -7534,7 +7536,7 @@ class MemoryService:
             return {"ok": True}
 
         ctx = params.get("_ctx") or self.build_context(params)
-        client_request_id = extract_client_request_id(params, max_length=128)
+        client_request_id = extract_client_request_id(params, max_length=CLIENT_REQUEST_ID_MAX_LENGTH)
         async_capture = params.get("wait") is False and bool(client_request_id)
         automatic_card_identity = (self._cfg.card_format_enabled or self._cfg.node_processing_enabled) and not client_request_id
         if automatic_card_identity:
@@ -8397,7 +8399,7 @@ class MemoryService:
                 session_id=session_id,
             )
         if self._tool_result_externalizer is None:
-            client_request_id = extract_client_request_id(params, max_length=128)
+            client_request_id = extract_client_request_id(params, max_length=CLIENT_REQUEST_ID_MAX_LENGTH)
             buf = mgr.get_or_create(session_id, ctx=ctx)
             pending = buf.runtime_extensions.get("memory_extraction_recovery", {}).get("batch", {})
             if client_request_id and pending.get("client_request_id") == client_request_id:
@@ -8472,7 +8474,7 @@ class MemoryService:
             buf.end_operation()
 
     def _lifecycle_usage_failure(self, exc, params, buf, ctx):
-        request_id = extract_client_request_id(params, max_length=128, strict=False)
+        request_id = safe_client_request_id(params)
         batch = buf.runtime_extensions.get(EXTENSION_KEY, {}).get("batch", {})
         checkpointed = isinstance(batch, dict) and batch.get("owner") == recovery_owner(ctx)
         lifecycle = batch.get("lifecycle", {}) if checkpointed else {}

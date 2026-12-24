@@ -14,7 +14,7 @@ from core.errors import AccessDeniedError
 from core.feedback import is_clean_text
 from core.models import RequestContext
 from core.tool_status import failure_code, tool_failed
-from core.write_contract import normalize_client_request_id
+from core.write_contract import CLIENT_REQUEST_ID_MAX_LENGTH, normalize_client_request_id
 from skills.sanitizer import sanitize_trace_text
 
 logger = logging.getLogger(__name__)
@@ -181,7 +181,8 @@ def parse_trace_retry_request(trace_request_id: Any, *, client_request_id: Any =
     batch_id, stop_raw, gen_raw, request_id = parts[1:]
     if (
         len(batch_id) != 64 or any(ch not in "0123456789abcdef" for ch in batch_id)
-        or not is_clean_text(gen_raw, max_length=32) or not is_clean_text(request_id, required=True)
+        or not is_clean_text(gen_raw, max_length=32)
+        or not is_clean_text(request_id, max_length=CLIENT_REQUEST_ID_MAX_LENGTH, required=True)
     ):
         raise ValueError("Invalid trace_request_id")
     stop_index: int | None = None

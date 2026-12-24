@@ -26,11 +26,12 @@ from pydantic import (
 from billing.context import billing_scope
 from billing.models import QuotaExceededError
 from core.write_contract import (
+    CLIENT_REQUEST_ID_MAX_LENGTH,
     error_fields,
-    extract_client_request_id,
     normalize_client_request_id,
     normalize_write_result,
     public_write_result,
+    safe_client_request_id,
     write_http_status,
 )
 from features.tool_result_externalization.store_base import (
@@ -1167,7 +1168,7 @@ def create_mcp_server(
             """
 
             validate_write_arguments(_raw_tool_arguments())
-            normalized_client_id = normalize_client_request_id(client_request_id, max_length=128) or None
+            normalized_client_id = normalize_client_request_id(client_request_id, max_length=CLIENT_REQUEST_ID_MAX_LENGTH) or None
             if trace_request_id is None and (http_bytes := request_bytes_from_mcp_context(ctx)) is not None:
                 from server.mcp_trace import max_trace_retry_header_bytes
 
@@ -1523,7 +1524,7 @@ def create_mcp_http_app(mcp: Any, service: MemoryService):
             result = await anyio.to_thread.run_sync(service.dispose, params)
             return JSONResponse(public_write_result(result), status_code=write_http_status(result))
         except Exception as exc:
-            fields = error_fields(exc, extract_client_request_id(params, max_length=128, strict=False))
+            fields = error_fields(exc, safe_client_request_id(params))
             if fields["error_detail"]["code"] == "WRITE_INTERNAL_ERROR":
                 return _mcp_http_error_response(exc)
             result = normalize_write_result({"ok": False, "accepted": False, **fields},

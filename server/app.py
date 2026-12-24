@@ -31,10 +31,12 @@ from billing.models import MeterKey, QuotaExceededError
 from core.errors import AccessDeniedError, NodeNotFoundError, ValidationError
 from core.logging_config import configure_third_party_loggers
 from core.write_contract import (
+    CLIENT_REQUEST_ID_MAX_LENGTH,
     error_fields,
     extract_client_request_id,
     normalize_write_result,
     public_write_result,
+    safe_client_request_id,
     select_client_request_id,
     write_http_status,
 )
@@ -397,7 +399,7 @@ def _lifecycle_error_response(exc: Exception, params: dict):
     if isinstance(exc, (QuotaExceededError, RequestEntityTooLarge)):
         return _error_response(exc)
     response, status = _error_response(exc)
-    fields = error_fields(exc, extract_client_request_id(params, max_length=128, strict=False))
+    fields = error_fields(exc, safe_client_request_id(params))
     if fields["error_detail"]["code"] != "WRITE_INTERNAL_ERROR":
         status = fields["http_status"]
     result = normalize_write_result({**response.get_json(), **fields, "ok": False,
@@ -725,7 +727,7 @@ def handle_after_turn():
         if trace_messages is not None:
             validate_trace_messages(trace_messages)
         raw_trace_retry = _extract_trace_retry_id(params)
-        raw_client_id = extract_client_request_id(params, max_length=128) or None
+        raw_client_id = extract_client_request_id(params, max_length=CLIENT_REQUEST_ID_MAX_LENGTH) or None
         if raw_trace_retry is not None:
             retry_target = parse_trace_retry_request(
                 raw_trace_retry, client_request_id=raw_client_id,
