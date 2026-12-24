@@ -1474,14 +1474,14 @@ class ReadAPI:
         self._cfg = config or RetrievalConfig()
         self._message_evidence_provider = message_evidence_provider
 
-    def prepare_query_vector(self, query: str) -> list[float]:
+    def prepare_query_vector(self, query: str, *, fatal_errors: tuple[type[BaseException], ...] = ()) -> list[float]:
         """Prepare one semantic vector for related searches in a request."""
         from retrieval.query_planner import sanitize_query
 
         text = sanitize_query(query or "")
         if not text:
             raise CoreValidationError("query", "query must not be empty")
-        return self._pipeline.seed_retriever.embed_query(text)
+        return self._pipeline.seed_retriever.embed_query(text, fatal_errors=fatal_errors)
 
     def append_graph_supplement(self, items, query, stats, ctx, budget, formatter):
         supplement = getattr(self._pipeline,"_graph_supplement",None)

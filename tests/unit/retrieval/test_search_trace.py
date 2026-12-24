@@ -278,7 +278,7 @@ def test_partial_seed_submission_joins_started_worker(monkeypatch):
         joining.set()
         return wait(futures)
 
-    retriever = pipeline.RetrievalPipeline(None, SimpleNamespace(embed_query=lambda text: [1.0]), None, None)
+    retriever = pipeline.RetrievalPipeline(None, SimpleNamespace(embed_query=lambda text, **_: [1.0]), None, None)
     monkeypatch.setattr(retriever, "_run_seed", seed)
     monkeypatch.setattr(pipeline, "_SEED_POOL", SimpleNamespace(submit=submit))
     monkeypatch.setattr(pipeline, "wait", join)
