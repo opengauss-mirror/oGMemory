@@ -731,7 +731,19 @@ def test_compose_preserves_native_skill_rendering_and_byte_admission(compose_cas
         assert delivery["admitted_content_bytes"] == admitted
         assert sum(len(r["questions"]) for r in case.requests) == count
     case.svc._cfg.retrieval_decision_rerank_enabled = False
-    assert case.svc.compose(case.params)["retrievedEvidence"] == result["retrievedEvidence"]
+    sent = len(case.requests)
+    assert case.api.read_memory.call_count == len(case.blocks)
+    native = case.svc.compose(case.params)
+    assert case.api.read_memory.call_count == 2 * len(case.blocks)
+    assert native["retrievedEvidence"] == result["retrievedEvidence"]
+    assert len(case.requests) == sent
+    if not skill:
+        uri = f"ctx://a/resources/{cleared}"
+        for response in (native, result):
+            delivery = response["stats"]["evidence_delivery"]
+            source = next(s for s in delivery["sources"] if s["uri"] == uri)
+            assert source["reason"] == reason and source["selected_ranges"] == []
+            assert uri in response["retrievedEvidence"] and uri in delivery["delivered_uris"]
 
 
 @pytest.mark.parametrize(

@@ -1344,8 +1344,12 @@ def test_compose_delivers_pending_body_after_budget_or_storage_recovers(conditio
         assert [hit.uri for hit in topic.get_pending_injection()] == [uri]
         source = first["stats"]["evidence_delivery"]["sources"][0]
         assert source["reason"] == ("read_failed" if condition == "read_failure" else "output_budget")
+        assert uri not in first["stats"]["evidence_delivery"].get("delivered_uris", [])
+        if condition == "body_budget":
+            assert first["retrievedEvidence"].partition("\n\n")[2] == f"- [entity] {node.abstract}\n  URI: {uri}"
         fs.read_node.side_effect = None
         second = service.compose(params)
+        assert uri in second["stats"]["evidence_delivery"]["delivered_uris"]
         assert content in second["retrievedEvidence"]
     assert topic.was_injected(uri) is True
     assert topic.get_pending_injection() is None
