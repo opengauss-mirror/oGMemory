@@ -150,6 +150,10 @@ window.sharedSpaces = (() => {
     const lines = [];
     for (const form of edits.forms) {
       if (form.dataset.spaceForm === 'members') continue;
+      if (form.dataset.spaceForm === 'acl') {
+        lines.push('团队空间：' + model.space?.space_id + '（' + (model.space?.name || '') + '）');
+        lines.push('团队记忆：' + model.item?.item_id + '（' + (model.item?.title || model.item?.abstract || '团队记忆') + '）');
+      }
       const values = savingSnapshots.has(form) ? JSON.parse(savingSnapshots.get(form)) : [...new FormData(form)];
       for (const [name, value] of values) {
         const field = form.elements.namedItem(name);
@@ -325,11 +329,18 @@ window.sharedSpaces = (() => {
         if (!forms.length && !otherDrafts) return { accepted: true, completion: action() };
         const names = { create: '团队空间', members: '成员', source: '来源贡献', settings: '团队配置', rule: '规则', acl: '读取权限' };
         const changed = [...new Set([...forms.map((form) => names[form.dataset.spaceForm]), ...(otherDrafts ? ['成员'] : [])])];
+        const staleKeep = migrationTargetReady ? '保留后可查看、复制草稿' : '保留后，待目标业务开放方可查看、复制草稿';
+        const staleDiscard = {
+          refresh: '放弃后读取最新团队空间',
+          leave: '放弃后离开团队空间',
+          identity: '放弃后切换身份',
+        }[options.draftAction] || '放弃后继续当前操作';
         const accepted = await confirmAction({ title: '放弃未保存的更改？', name: changed.join('、'),
-          impact: migrationStale ? '这些更改尚未保存。保留后可查看、复制草稿；放弃后读取最新团队空间。' : '这些更改尚未保存。放弃后将恢复已保存内容。',
+          impact: migrationStale ? '这些更改尚未保存。' + staleKeep + '；' + staleDiscard + '。' : '这些更改尚未保存。放弃后将恢复已保存内容。',
           cancelText: migrationStale ? '保留草稿' : '继续编辑', confirmText: '放弃更改' }, trigger, async () => {
           if (!shouldApply()) return;
           discardEdits(forms, { preserveMembers, currentOnly });
+          if (migrationStale) showDraftCopy(changedEdits());
           await action();
         });
         if (accepted || !options.followSession || !session.aborted) return { accepted };

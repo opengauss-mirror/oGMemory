@@ -845,7 +845,7 @@ for (const beforeMigration of [false, true, 'pricing']) test('billing topup relo
   }
 });
 
-test('historical billing tabs reveal no pre-migration read results when refresh fails', async t => {
+for (const identityChange of [false, true]) test('historical billing tabs clear stale read state / identity=' + identityChange, async t => {
   const migration = pausedMigration(t, 'billing-history');
   const page = await viewer(t, migration.api, {}, '/memory-viewer/');
   await page.locator('#hierarchy-tree').getByText('tester', {exact:true}).waitFor();
@@ -858,10 +858,12 @@ test('historical billing tabs reveal no pre-migration read results when refresh 
     sub_operation:'*',version:1,unit_label:'次',metric:'calls',editable_metrics:['calls'],
     base_credits_decimal:'1',unit_step_decimal:'1',step_credits_decimal:'1',formula:'old-rate'};
   const cursors = [];
-  await page.route(apiEndpoint('pricing'), route => migration.completed
+  let switched = false;
+  const stale = () => migration.completed || switched;
+  await page.route(apiEndpoint('pricing'), route => stale()
     ? route.fulfill({status:503,json:{error:'pricing failed'}})
     : route.fulfill({json:{rules:[rule]}}));
-  await page.route(apiEndpoint('summary'), route => migration.completed
+  await page.route(apiEndpoint('summary'), route => stale()
     ? route.fulfill({status:503,json:{error:'summary failed'}})
     : route.fulfill({json:{breakdown:[]}}));
   await page.route(apiEndpoint('quota'), route => route.fulfill({json:{limit_credits:100,usage_pct:42}}));
@@ -869,12 +871,12 @@ test('historical billing tabs reveal no pre-migration read results when refresh 
     const params = new URL(route.request().url()).searchParams;
     if (params.get('granularity') !== 'raw') return route.fulfill({json:{total_credits:10,series:[]}});
     cursors.push(params.get('cursor'));
-    return migration.completed ? route.fulfill({status:503,json:{error:'usage failed'}})
+    return stale() ? route.fulfill({status:503,json:{error:'usage failed'}})
       : route.fulfill({json:{next_cursor:'old-cursor',events:[{event_id:'old-event',user_id:'old-user',meter_key:'op.memory.search'}]}});
   });
   await page.route(apiEndpoint('ledger'), route => {
     const params = new URL(route.request().url()).searchParams;
-    if (migration.completed) {
+    if (stale()) {
       assert.equal(params.get('cursor'), null);
       return route.fulfill({status:503,json:{error:'wallet failed'}});
     }
@@ -898,11 +900,32 @@ test('historical billing tabs reveal no pre-migration read results when refresh 
   await page.locator('#billing-ledger-wrap').getByText('old-ledger-entry').waitFor();
   await page.locator('#billing-ledger-wrap + .billing-pager').getByRole('button', {name:'下一页'}).click();
   await page.locator('#billing-ledger-wrap + .billing-pager').getByText('第 2 页').waitFor();
+  await page.locator('#billing-topup-amount').fill('123');
   await page.locator('#billing-tab-pricing').click();
   await page.locator('#billing-pricing-wrap').getByText('old-rate').waitFor();
   await page.locator('#billing-rate-base').fill('42');
   const scopeResponse = page.waitForResponse(res => new URL(res.url()).pathname === '/api/v1/memory-viewer/scope',
     {timeout:requestTimeout});
+  if (identityChange) {
+    switched = true;
+    await page.evaluate(() => {
+      const sender = new BroadcastChannel('ogmemory-viewer-api-key-sync');
+      sender.postMessage({type:'update',apiKey:'other-key'});
+      sender.close();
+    });
+    await (await scopeResponse).finished();
+    await page.locator('#billing-status').getByText('pricing failed').waitFor();
+    assert.equal(await page.locator('#billing-usage-page').textContent(), '');
+    assert(await page.locator('#billing-usage-prev').isDisabled());
+    assert(await page.locator('#billing-usage-next').isDisabled());
+    const ledgerPager = page.locator('#billing-ledger-wrap + .billing-pager');
+    assert.equal(await ledgerPager.locator('span').textContent(), '');
+    assert(await ledgerPager.getByRole('button', {name:'上一页',includeHidden:true}).isDisabled());
+    assert(await ledgerPager.getByRole('button', {name:'下一页',includeHidden:true}).isDisabled());
+    assert.equal(await page.locator('#billing-topup-amount').inputValue(), '');
+    assert.notEqual(await page.locator('#billing-rate-base').inputValue(), '42');
+    return;
+  }
   migration.release();
   await (await scopeResponse).finished();
   await page.locator('#directory-refresh-status').waitFor({state:'hidden'});
@@ -1142,6 +1165,65 @@ for (const dirty of [false, true]) {
     assert(freshReads >= 3);
   });
 }
+
+for (const initiallyReady of [false, true]) test('stale ACL draft identifies team and memory and describes refresh versus leave / ready=' + initiallyReady, async t => {
+  const migration = pausedMigration(t, 'acl-target', 'import', initiallyReady);
+  let gateOpen = initiallyReady;
+  const page = await viewer(t, (route, endpoint) => {
+    if (endpoint === 'status' && migration.completed && !gateOpen)
+      return route.fulfill({status:503,json:{error:'状态暂不可用'}});
+    return migration.api(route, endpoint);
+  }, {}, '/memory-viewer/');
+  await page.locator('#hierarchy-tree').getByText('tester', {exact:true}).waitFor();
+  await page.route(url => url.pathname.startsWith('/management/spaces'), route => {
+    const url = new URL(route.request().url());
+    const space = {space_id:'team-id',name:'同名团队',owner_user_id:'tester',
+      authz_rev:1,members:[{principal:'user:tester',role:'owner'},{principal:'user:reader',role:'member'}]};
+    if (url.pathname.endsWith('/permissions')) return route.fulfill({json:{capabilities:{manage_acl:true}}});
+    if (url.pathname.endsWith('/items')) return route.fulfill({json:{items:[
+      {item_id:'memory-id',title:'同名记忆',content:'test',acl_mode:'inherit',readers:[]},
+    ]}});
+    return route.fulfill({json:url.searchParams.has('space_id') ? {space} : {items:[space]}});
+  });
+  await migration.open(page);
+  await page.locator('.app-sidebar [data-view="spaces"]').click();
+  await page.getByRole('button', {name:'查看详情'}).click();
+  await page.locator('[data-space-action="edit-acl"]').click();
+  const acl = page.locator('[data-space-form="acl"]');
+  await acl.locator('[name="acl_mode"]').selectOption('restricted');
+  migration.release();
+  await page.locator('#space-message').getByText('未保存的更改已保留', {exact:false}).waitFor();
+  const leave = page.getByRole('button', {name:'记忆',exact:true});
+  const dialog = page.getByRole('dialog', {name:'放弃未保存的更改？'});
+  const impact = dialog.locator('#space-delete-impact');
+  if (!initiallyReady) {
+    await page.locator('.app-sidebar [data-view="spaces"]').click();
+    assert.equal(await dialog.count(), 0);
+    assert.equal(await acl.locator('[name="acl_mode"]').inputValue(), 'restricted');
+    await leave.click();
+    await impact.getByText('待目标业务开放方可查看、复制草稿；放弃后离开团队空间', {exact:false}).waitFor();
+    assert.equal(await page.locator('#space-draft-copy').count(), 0);
+    await dialog.getByRole('button', {name:'保留草稿'}).click();
+    gateOpen = true;
+    await page.frameLocator('#migration-frame').locator('#retry-status').evaluate(button => button.click());
+  }
+  const copy = page.locator('#space-draft-copy textarea');
+  await copy.waitFor();
+  assert.match(await copy.inputValue(), /团队空间：team-id（同名团队）/);
+  assert.match(await copy.inputValue(), /团队记忆：memory-id（同名记忆）/);
+  assert.match(await copy.inputValue(), /读取方式：restricted/);
+  await leave.click();
+  await impact.getByText('保留后可查看、复制草稿；放弃后离开团队空间', {exact:false}).waitFor();
+  await dialog.getByRole('button', {name:'保留草稿'}).click();
+  await page.locator('.app-sidebar [data-view="spaces"]').click();
+  await impact.getByText('保留后可查看、复制草稿；放弃后读取最新团队空间', {exact:false}).waitFor();
+  await dialog.getByRole('button', {name:'保留草稿'}).click();
+  await page.locator('#refresh-button').click();
+  await impact.getByText('保留后可查看、复制草稿；放弃后读取最新团队空间', {exact:false}).waitFor();
+  await dialog.getByRole('button', {name:'放弃更改'}).click();
+  await page.getByRole('button', {name:'查看详情'}).waitFor();
+  assert.equal(await copy.count(), 0);
+});
 
 for (const failAt of ['list', 'detail', 'tab']) test('team refresh preserves concrete read failure and safe navigation / ' + failAt, async t => {
   const migration = pausedMigration(t, 'team-partial-' + failAt);

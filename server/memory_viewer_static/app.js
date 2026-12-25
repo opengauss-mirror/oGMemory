@@ -1801,11 +1801,12 @@ function navigateToView(view, trigger, { fromHistory = false } = {}) {
     return loadTree();
   }
   if (state.view === 'spaces') {
+    if (view === 'spaces' && !migrationTargetReady) return switchView(view, true, fromHistory);
     const position = history.state?.viewerPosition;
     const hash = location.hash;
     const shouldApply = () => state.view === 'spaces'
       && history.state?.viewerPosition === position && location.hash === hash;
-    return window.sharedSpaces.guardNavigation(() => switchView(view, true, fromHistory), trigger, { shouldApply });
+    return window.sharedSpaces.guardNavigation(() => switchView(view, true, fromHistory), trigger, { shouldApply, draftAction: view === 'spaces' ? 'refresh' : 'leave' });
   }
   return switchView(view, true, fromHistory);
 }
@@ -2008,7 +2009,7 @@ elements.knowledgeSetupRetry.addEventListener('click', () => {
 elements.refresh.addEventListener('click', () => {
   if (state.view === 'spaces') {
     if (!migrationTargetReady) void refreshSpaces();
-    else window.sharedSpaces.guardNavigation(refreshSpaces, elements.refresh);
+    else window.sharedSpaces.guardNavigation(refreshSpaces, elements.refresh, { draftAction: 'refresh' });
   }
   else if (retryMigrationDirectory()) return;
   else if (state.view === 'bot') sendBotMessage('memorybot:refresh');
@@ -2149,7 +2150,7 @@ async function showHashView({ initial = false } = {}) {
     const shouldApply = () => state.view === 'spaces' && Boolean(hashView() && hashView() !== state.view);
     const accepted = await window.sharedSpaces.guardNavigation(() => {
       if (shouldApply()) switchView(hashView(), true, true);
-    }, trigger, { shouldApply, followSession: true });
+    }, trigger, { shouldApply, followSession: true, draftAction: 'leave' });
     if (!accepted && state.view === 'spaces') {
       const distance = previousPosition - browserHistoryPosition;
       if (navigation.entryDiscarded || (!distance && hashView() !== 'spaces')) {
@@ -2219,7 +2220,7 @@ $('#settings-form').addEventListener('submit', async (event) => {
       loadCurrentScope(scope);
     };
     if (state.view === 'spaces' && candidate !== state.apiKey) {
-      await window.sharedSpaces.guardNavigation(applySettings, event.submitter);
+      await window.sharedSpaces.guardNavigation(applySettings, event.submitter, { draftAction: 'identity' });
     } else applySettings();
   } catch (error) {
     if (!elements.settings.open || controller.signal.aborted) return;
@@ -2267,7 +2268,7 @@ async function requestApiKeyUpdate(candidate) {
   if (state.view !== 'spaces') { apply(); return; }
   pendingApiKeyUpdate = pending;
   try {
-    await window.sharedSpaces.guardNavigation(apply, document.activeElement, { shouldApply });
+    await window.sharedSpaces.guardNavigation(apply, document.activeElement, { shouldApply, draftAction: 'identity' });
   } finally {
     pendingApiKeyUpdate = null;
   }

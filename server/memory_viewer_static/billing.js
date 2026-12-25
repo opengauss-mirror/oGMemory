@@ -807,10 +807,7 @@ window.billingPanel = (() => {
     directorySuspension = null;
     loadedTab = carriedTab = null;
     reqId += 1;
-    ledgerPage = 0;
-    ledgerCursors = [''];
-    ledgerPager.hidden = true;
-    currentTrend = null;
+    for (const tab of Object.keys(panels)) markTabStale(tab);
     pendingEdit = null;
     rateSave.disabled = false;
     renderPolicyEditor(null);
@@ -821,14 +818,6 @@ window.billingPanel = (() => {
     bodyEl.hidden = true;
     if (detailDialog?.open) detailDialog.close();
     $('#billing-topup-form').reset();
-    const details = [
-      'kpi-credits', 'kpi-events', 'kpi-quota', 'kpi-quota-meta', 'kpi-plan', 'kpi-policy', 'kpi-balance',
-      'trend-chart', 'breakdown-wrap', 'usage-wrap', 'detail-fields', 'pricing-wrap', 'pricing-version',
-      'wallet-plan', 'wallet-limit', 'wallet-balance', 'wallet-status', 'wallet-policy', 'ledger-wrap',
-    ];
-    for (const id of details) $('#billing-' + id).replaceChildren();
-    resetUsagePaging();
-    usageEvents = [];
     resetCatalog();
     setStatus('');
   }
