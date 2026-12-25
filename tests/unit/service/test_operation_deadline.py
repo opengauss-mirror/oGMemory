@@ -366,7 +366,7 @@ def test_after_turn_deadline_keeps_source_and_releases_claim(clock):
         deadline.check_deadline()
     service._chunk_and_extract = Mock(side_effect=extract)
     result = service.after_turn({"sessionId": "session", "clientRequestId": "request-1", "_ctx": ctx,
-                                 "timeoutSeconds": 1, "messages": [{"role": "user", "content": "fact " * 80}]})
+                                 "timeoutSeconds": 1, "wait": True, "messages": [{"role": "user", "content": "fact " * 80}]})
     assert result["ok"] is False and result["retryable"] is True
     assert result["error"] == "Operation deadline exceeded"
     buf = mgr.get_or_create("session", ctx=ctx)

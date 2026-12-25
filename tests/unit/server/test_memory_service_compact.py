@@ -438,6 +438,7 @@ def test_after_turn_no_extractable_archive_failure_rewinds_watermark(service: Me
     result = service.after_turn({
         "sessionId": "sess-compact",
         "messages": [{"role": "assistant", "content": "assistant only content"}],
+        "wait": True,
         "_ctx": ctx,
     })
 
