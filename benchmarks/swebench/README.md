@@ -143,7 +143,7 @@ export SWE_EMBEDDING_MODEL='实际向量模型名称'
 | evaluation | 官方镜像命名空间、标签、项目安装超时 setup_timeout_seconds、评分超时 timeout_seconds |
 | ogmemory | openGauss 镜像 opengauss_image、启动超时、Embedding 配置、输出过滤开关 |
 
-示例使用 `swr.cn-north-4.myhuaweicloud.com/kunpeng-ai/opengauss-lite:7.0.0lts`。数据库镜像须支持执行机架构；与统一使用 amd64 的题目镜像分别选择。替换镜像时须保留 `GS_PASSWORD`、`GS_DB`、`GS_USERNAME` 初始化接口，以及容器中的 `omm` 用户和 `gsql` 命令；初始化结束后主进程应为 `gaussdb`。脚本等待初始化完成及 TCP 连接成功后，以 `omm` 创建 `swebench` 数据库，指定 `OWNER swebench DBCOMPATIBILITY 'PG'`，再校验 `version()` 确实为 openGauss、`SHOW sql_compatibility` 为 PG。PG 是 openGauss 的 SQL 兼容模式，并不表示运行 PostgreSQL；初始化命令中的 `postgres` 只是 openGauss 自带的维护数据库名。无需手工建库。
+示例使用 `swr.cn-north-4.myhuaweicloud.com/kunpeng-ai/opengauss-lite:7.0.0lts`。数据库镜像须支持执行机架构；与统一使用 amd64 的题目镜像分别选择。替换镜像时须保留 `GS_PASSWORD`、`GS_DB`、`GS_USERNAME` 初始化接口，以及容器中的 `omm` 用户和 `gsql` 命令；初始化结束后主进程应为 `gaussdb`。脚本等待初始化完成及 TCP 连接成功后，以 `omm` 创建 `swebench` 数据库，指定 `OWNER swebench`，使用数据库默认兼容模式，并将引擎版本和实际模式记录在 `database.json`。无需手工建库。
 
 数据库使用每次随机生成的复杂密码，凭据写入权限为 0600 的 `private/opengauss.env` 和服务配置；数据库端口只映射到宿主机 127.0.0.1 的随机端口。默认启动超时 300 秒，可用 `ogmemory.startup_timeout_seconds` 调整。旧配置的 `postgres_image` 应替换为 `opengauss_image`，并使用新的 work_dir 重新执行，不能续跑旧 PostgreSQL 实验。
 
@@ -208,7 +208,7 @@ work/
     │   ├── setup.sh、setup.log、setup.json # 挂载后项目安装与生成文件记录
     │   ├── produced.patch
     │   ├── result.json
-    │   ├── database.json         # SQL 方案的 openGauss 版本、PG 模式和镜像 ID
+    │   ├── database.json         # SQL 方案的 openGauss 版本、实际兼容模式和镜像 ID
     │   ├── private/              # 临时服务密钥、配置、独立 Claude 目录
     │   └── evaluation/           # 提交补丁、官方日志、validation.json
     └── report.md、tasks.csv、summary.csv、summary.json

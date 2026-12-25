@@ -15,8 +15,21 @@ class APIKeyManager:
     def __init__(self, store: ControlPlaneStore):
         self._store = store
 
-    def get_accounts(self) -> list[dict]:
-        payload = self._store.read_json(self._store.global_accounts_path(), {"accounts": {}})
+    def get_accounts(self, *, strict: bool = False) -> list[dict]:
+        path = self._store.global_accounts_path()
+        if strict:
+            payload = self._store.read_json(path, {"accounts": {}}, strict=True)
+            if not isinstance(payload, dict) or not isinstance(payload.get("accounts"), dict):
+                raise ValueError("Invalid account registry: expected an accounts object")
+            for account_id, meta in payload["accounts"].items():
+                if not account_id.strip() or not isinstance(meta, dict):
+                    raise ValueError("Invalid account registry entry")
+                if meta.get("account_id", account_id) != account_id:
+                    raise ValueError("Conflicting account ID in registry")
+                if meta.get("status", "active") not in ("active", "suspended", "deleting"):
+                    raise ValueError("Invalid account status in registry")
+        else:
+            payload = self._store.read_json(path, {"accounts": {}})
         accounts = payload.get("accounts", {})
         return [
             {"account_id": account_id, **meta}

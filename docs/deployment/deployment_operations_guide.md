@@ -185,15 +185,13 @@ server {
 
 ### 4.1 SQL 数据库备份与恢复
 
-**openGauss**：
+**openGauss**（[openGauss 版本矩阵](../OGMEMORY_ENV.md#opengauss-700-版本兼容性与空库验收)）：
 
 ```bash
 # 逻辑备份（custom 格式）
 gs_dump -U gaussdb -h 127.0.0.1 -p 15432 -F c -f "ogmemory_$(date +%F).dump" ogmemory
 
-# 恢复到预先创建的 PG 兼容空库
-gsql -U gaussdb -h 127.0.0.1 -p 15432 -d postgres \
-  -c "CREATE DATABASE ogmemory_restore TEMPLATE template0 ENCODING 'UTF8' DBCOMPATIBILITY 'PG';"
+# 先按源库的兼容模式创建 ogmemory_restore 空库，再执行恢复。
 gs_restore -U gaussdb -h 127.0.0.1 -p 15432 -d ogmemory_restore "ogmemory_$(date +%F).dump"
 ```
 

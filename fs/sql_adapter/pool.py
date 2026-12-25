@@ -27,6 +27,7 @@ from fs.sql_adapter.dialect import (
     infer_sql_driver_for_dialect_or_dsn,
     normalize_sql_dialect,
     resolve_sql_dialect,
+    supports_namespace_probe,
 )
 from fs.sql_adapter.dialect import (
     dialect_from_server_version as _dialect_from_server_version,
@@ -172,7 +173,8 @@ def _schema_lease(conn, driver, release, discard):
             reusable = False
         (release if reusable else discard)(conn)
 
-def grant_schema_access(conn, roles):
+
+def grant_schema_access(conn, roles, *, expected_schema=None):
     """Grant initialized tables and sequences to the configured runtime roles."""
     if not roles:
         return
@@ -180,6 +182,8 @@ def grant_schema_access(conn, roles):
     with conn.cursor() as cur:
         cur.execute("SELECT current_schema()")
         schema, = cur.fetchone()
+        if expected_schema and schema != expected_schema:
+            raise ValueError("openGauss owner search_path changed during schema initialization")
         namespace = sql.Identifier(schema)
         identities = sql.SQL(", ").join(sql.Identifier(role) for role in roles)
         for statement in (
@@ -452,6 +456,20 @@ def resolve_connection_dialect(value, connection_string, connect_timeout_seconds
             return dialect_from_server_version(cursor.fetchone()[0], driver_name="psycopg2")
 
 
+def resolve_owner_namespace(dialect, owner_dsn, deadline, *, schema_pool=None) -> str | None:
+    """Plan the first DDL namespace before opening any runtime connections."""
+    if not supports_namespace_probe(dialect.driver):
+        return None
+    query = dialect.namespace_query() if owner_dsn else None
+    if not query:
+        return getattr(schema_pool, "_owner_namespace", None)
+
+    from fs.sql_adapter.resource_identity import probe_owner_namespace
+
+    with _deadline_connection(owner_dsn, deadline) as conn:
+        return probe_owner_namespace(conn, query, deadline=deadline)
+
+
 class SharedConnectionPool:
     """Process-level, thread-safe psycopg2 connection pool.
 
@@ -497,13 +515,28 @@ class SharedConnectionPool:
         else:
             driver.require_available("SharedConnectionPool")
         self._connection_string = connection_string
+        limit = time.monotonic() + connect_timeout_seconds
+        deadline = limit if deadline is None else min(limit, deadline)
         self._dialect = resolve_connection_dialect(
             dialect, connection_string, connect_timeout_seconds, deadline=deadline
         )
         self._driver = self._dialect.driver
         self._connect_timeout_seconds = connect_timeout_seconds
         self._schema_connection_string = schema_connection_string
+        self._owner_namespace = resolve_owner_namespace(
+            self._dialect, schema_connection_string, deadline, schema_pool=schema_pool
+        )
         self._schema_grant_roles = tuple(schema_grant_roles)
+        if self._owner_namespace:
+            from fs.sql_adapter.resource_identity import RuntimeSchema
+
+            roles = (self._schema_grant_roles or None) if schema_connection_string else schema_pool._schema_grant_roles
+            plan = RuntimeSchema(self._owner_namespace, roles)
+            self._connection_string = plan.dsn(connection_string)
+            if self._connection_string == connection_string or roles is not None:
+                with _deadline_connection(self._connection_string, deadline) as conn:
+                    if plan.target(conn, deadline=deadline)[1] != self._owner_namespace:
+                        raise ValueError("openGauss runtime search_path differs from the owner schema")
         self._schema_pool = schema_pool
         self.enforce_db_isolation = enforce_db_isolation
         self._pool_size = pool_size
@@ -628,10 +661,8 @@ class SharedConnectionPool:
             if grant_runtime_access and not roles:
                 with pooled_sql_transaction(self.get_connection, self.return_connection,
                                             self.discard_connection, write=False) as runtime:
-                    with runtime.cursor() as cur:
-                        cur.execute("SELECT current_user")
-                        role, = cur.fetchone()
-                        roles = (role,)
+                    from fs.sql_adapter.resource_identity import runtime_grant_roles
+                    roles = runtime_grant_roles(runtime, roles)
             with before_persistent_write():
                 conn = self._driver.connect(
                     self._schema_connection_string, connect_timeout=self._connect_timeout_seconds,
@@ -639,7 +670,7 @@ class SharedConnectionPool:
             try:
                 yield conn
                 if grant_runtime_access:
-                    grant_schema_access(conn, roles)
+                    grant_schema_access(conn, roles, expected_schema=self._owner_namespace)
                 else:
                     conn.commit()
             finally:

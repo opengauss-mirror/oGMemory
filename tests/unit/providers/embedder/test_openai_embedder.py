@@ -3,13 +3,19 @@
 from __future__ import annotations
 
 import logging
+import threading
+from concurrent.futures import ThreadPoolExecutor, wait
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import MagicMock, Mock
 
+import httpx
 import pytest
 
 import providers.embedder as embedder_package
 import providers.embedder.openai_embedder as openai_embedder_module
+from core.errors import OperationDeadlineExceededError
+from providers import embedding_send_guard as guard
+from providers import token_tracker as tracker
 
 # Lazy import OpenAIEmbedder
 OpenAIEmbedder, CachedOpenAIEmbedder = None, None
@@ -693,3 +699,145 @@ def test_cached_embedding_usage_timeout_stops_misses(fake_client, texts):
     if len(texts) > 1:
         assert len(store.record_many.call_args.args[0]) == 2
     fake_client.embeddings.create.assert_not_called()
+
+
+def test_send_guard_nested_mapping_and_reset():
+    seen = []
+    with _source_guard(seen, set()):
+        with guard.remap_embedding_send_indices([4, 7]):
+            with guard.remap_embedding_send_indices([1, 0]):
+                guard.check_embedding_send([0, 1])
+                for invalid in (-1, 2):
+                    with pytest.raises(guard.EmbeddingSendRefusedError):
+                        guard.check_embedding_send([invalid])
+            guard.check_embedding_send([0])
+        guard.check_embedding_send([1])
+    guard.check_embedding_send([2])
+    assert seen == [[7, 4], [4], [1]]
+    mapping = guard.remap_embedding_send_indices([3])
+    with guard.embedding_send_guard(seen.append), mapping:
+        guard.check_embedding_send([0])
+    assert seen[-1] == [3]
+
+
+def _guarded_client(fake_client, monkeypatch, multimodal=False, batch_size=1, *, cached=False):
+    cls = openai_embedder_module.CachedOpenAIEmbedder if cached else openai_embedder_module.OpenAIEmbedder
+    embedder = cls(api_key="test", dimension=1, batch_size=batch_size, multimodal=multimodal)
+    embedder.token_tracker = Mock(wraps=embedder.token_tracker)
+    fake_client.with_options.return_value = fake_client
+    send = fake_client.embeddings.create
+    send.return_value = _embedding_response([[0.1]])
+    if multimodal:
+        client = MagicMock()
+        monkeypatch.setattr(httpx, "Client", client)
+        send = client.return_value.__enter__.return_value.post
+        send.return_value.json.return_value = {"data": {"embedding": [0.1]}}
+    return embedder, send
+
+
+@pytest.mark.parametrize("multimodal", [False, True])
+@pytest.mark.parametrize("error,prior", [
+    (guard.EmbeddingSendRefusedError, None),
+    (OperationDeadlineExceededError, "success"),
+    (tracker.UsagePersistenceError, None),
+    (httpx.ConnectError, "429"),
+])
+def test_send_guard_before_each_attempt(fake_client, monkeypatch, multimodal, error, prior):
+    embedder, send = _guarded_client(fake_client, monkeypatch, multimodal, 1)
+    monkeypatch.setenv("OGMEM_EMBED_BASE_DELAY", "0")
+    monkeypatch.setenv("OGMEM_EMBED_RETRIES", "2")
+    if prior == "429":
+        response = httpx.Response(429, request=httpx.Request("POST", "https://example.test"))
+        send.side_effect = httpx.HTTPStatusError("busy", request=response.request, response=response)
+    failure = error("revoked")
+    validate = Mock(side_effect=failure if prior is None else [None, failure])
+    with guard.embedding_send_guard(validate), pytest.raises(error) as caught:
+        embedder.embed_texts(["first", "later"])
+    assert caught.value is failure
+    checks = [list(call.args[0]) for call in validate.call_args_list]
+    assert checks == {None: [[0]], "success": [[0], [1]], "429": [[0], [0]]}[prior]
+    assert send.call_count == int(prior is not None)
+    assert embedder.token_tracker.record_embed.call_count == int(prior == "success")
+    embedder.token_tracker.record_failure.assert_not_called()
+
+
+def _source_guard(checks, revoked):
+    def validate(indices):
+        checks.append(list(indices))
+        if revoked.intersection(indices):
+            raise guard.EmbeddingSendRefusedError()
+
+    return guard.embedding_send_guard(validate)
+
+
+@pytest.mark.parametrize("multimodal", [False, True])
+def test_send_guard_queued_revocation(fake_client, monkeypatch, multimodal):
+    embedder, send = _guarded_client(fake_client, monkeypatch, multimodal, 2)
+    capacity = 2
+    monkeypatch.setattr(openai_embedder_module, "_EMBED_SEMAPHORE", threading.BoundedSemaphore(capacity))
+    full, release = threading.Barrier(capacity + 1, timeout=5), threading.Semaphore(0)
+    started, revoked = threading.Event(), set()
+    checks = []
+
+    def hold(*args, **kwargs):
+        full.wait()
+        assert release.acquire(timeout=10)
+        return send.return_value
+
+    def queued():
+        with _source_guard(checks, revoked):
+            started.set()
+            embedder.embed_texts(["first", "second"], timeout_seconds=5)
+
+    send.side_effect = hold
+    with ThreadPoolExecutor(capacity + 1) as pool:
+        holders = pool.map(lambda _: embedder.embed_texts(["hold"], timeout_seconds=5), range(capacity))
+        try:
+            full.wait()
+            send.side_effect = None
+            pending = pool.submit(queued)
+            assert started.wait(5)
+            assert not wait([pending], timeout=0.1).done and not checks
+            revoked.add(0 if multimodal else 1)
+            release.release()
+            with pytest.raises(guard.EmbeddingSendRefusedError):
+                pending.result(timeout=5)
+            assert checks == ([[0]] if multimodal else [[0, 1]])
+            assert send.call_count == capacity
+            embedder.token_tracker.record_failure.assert_not_called()
+            assert embedder.embed_texts(["next"], timeout_seconds=5) == [[0.1]]
+        finally:
+            release.release(capacity)
+        assert list(holders) == [[[0.1]]] * capacity
+
+
+@pytest.mark.parametrize("refuse", [False, True])
+@tracker.usage_scope("a", "user:u")
+def test_cached_send_guard_restores_original_positions(fake_client, monkeypatch, refuse):
+    embedder, send = _guarded_client(fake_client, monkeypatch, cached=True)
+    embedder.embed_texts(["query", "hit"])
+    send.reset_mock()
+    seen = []
+    texts = ["query", "same", "hit", "same"]
+    with _source_guard(seen, {3} if refuse else set()):
+        if refuse:
+            with pytest.raises(guard.EmbeddingSendRefusedError):
+                embedder.embed_texts(texts)
+        else:
+            assert embedder.embed_texts(texts) == [[0.1]] * 4
+        guard.check_embedding_send([0])
+    assert seen == [[1], [3], [0]]
+    assert [call.kwargs["input"] for call in send.call_args_list] == [["same"]] * (2 - refuse)
+    assert embedder.embed_texts(["other"]) == [[0.1]]
+    assert seen == [[1], [3], [0]]
+
+
+def test_send_guard_consumes_remaining_budget(fake_client, monkeypatch):
+    embedder, send = _guarded_client(fake_client, monkeypatch)
+    clock = SimpleNamespace(now=0.0)
+    monkeypatch.setattr(openai_embedder_module.time, "monotonic", lambda: clock.now)
+    budget_guard = guard.embedding_send_guard(lambda _: setattr(clock, "now", 2.0))
+    with budget_guard, pytest.raises(TimeoutError):
+        embedder.embed_texts(["first"], timeout_seconds=1.0)
+    send.assert_not_called()
+    embedder.token_tracker.record_failure.assert_not_called()

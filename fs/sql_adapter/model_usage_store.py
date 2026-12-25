@@ -38,6 +38,7 @@ class SQLModelUsageStore:
             driver.require_available("SQLModelUsageStore")
         with pool.schema_connection() as conn:
             with conn.cursor() as cur:
+                dialect.prepare_namespace(cur)
                 if dialect.table_exists(cur, "model_usage_events"):
                     conn.rollback()
                     return

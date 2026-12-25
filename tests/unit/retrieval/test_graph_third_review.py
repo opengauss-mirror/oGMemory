@@ -282,8 +282,8 @@ def test_compose_rehydration_does_not_mix_old_edge_score_with_new_endpoint(chang
     service.get_read_api = Mock(return_value=api)
     original_search = service._search_working_set
 
-    def find_then_update(query, ctx):
-        result = original_search(query, ctx)
+    def find_then_update(query, ctx, **kwargs):
+        result = original_search(query, ctx, **kwargs)
         assert b in [item["uri"] for item in result[0]]
         uri = a if change.startswith("source") else b
         if change == "target_type":

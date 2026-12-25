@@ -9,12 +9,13 @@ from typing import Any
 from uuid import UUID
 
 from core.knowledge_base import KnowledgeBase, KnowledgeBaseGrant
+from fs.sql_adapter.dialect import SQLDialect
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS knowledge_bases (
     account_id VARCHAR(128) NOT NULL,
     knowledge_base_id VARCHAR(36) NOT NULL,
-    name VARCHAR(128) NOT NULL,
+    name {name_type} NOT NULL,
     visibility VARCHAR(8) NOT NULL,
     owner_user_id VARCHAR(128),
     owner_user_generation VARCHAR(64),
@@ -51,8 +52,11 @@ class KnowledgeBaseRepository:
     def __init__(self, transaction: Callable[[], AbstractContextManager[Any]]) -> None:
         self._transaction = transaction
 
-    def ensure_schema(self, cur: Any) -> None:
-        cur.execute(_SCHEMA)
+    def ensure_schema(self, cur: Any, dialect: SQLDialect) -> None:
+        name_type, name_upgrade = dialect.bounded_text_ddl(cur, 128, (("knowledge_bases", "name"),))
+        cur.execute(_SCHEMA.format(name_type=name_type))
+        if name_upgrade:
+            cur.execute(name_upgrade)
 
     def ensure_default(self, base: KnowledgeBase) -> None:
         with self._transaction() as cur:

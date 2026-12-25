@@ -1076,3 +1076,21 @@ def test_public_search_rejects_external_filters_and_prepared_checks_context(user
     with pytest.raises(ValueError, match="do not match query context"):
         retriever._search_prepared({}, skill, ctx)
     index.search_by_vector.assert_not_called()
+
+def test_bounded_embedding_preserves_fatal_error_policy(index_with_data, cfg, monkeypatch):
+    from providers.embedding_send_guard import EmbeddingSendRefusedError
+
+    monkeypatch.setattr(deadlines, "monotonic", lambda: 1.0)
+    embedder = Mock()
+    fatal = EmbeddingSendRefusedError("refused")
+    embedder.embed_texts_with_timeout.side_effect = fatal
+    retriever = SeedRetriever(index_with_data, embedder, cfg)
+    with deadlines.operation_deadline_at(4.0), pytest.raises(EmbeddingSendRefusedError) as caught:
+        retriever.embed_query("query", fatal_errors=(EmbeddingSendRefusedError,))
+    assert caught.value is fatal
+    embedder.embed_texts_with_timeout.assert_called_once_with(["query"], timeout_seconds=3.0)
+    embedder.embed_texts.assert_not_called()
+
+    embedder.embed_texts_with_timeout.side_effect = OperationDeadlineExceededError("expired")
+    with deadlines.operation_deadline_at(4.0), pytest.raises(OperationDeadlineExceededError):
+        retriever.embed_query("query", fatal_errors=(EmbeddingSendRefusedError,))

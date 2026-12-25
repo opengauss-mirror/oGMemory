@@ -19,7 +19,7 @@ def test_compose_queries_share_one_vector_and_request_context():
     scope.set("request-1")
     ctx = RequestContext(account_id="account", user_id="user", agent_id="agent", session_id="session", trace_id="trace")
 
-    def embed_query(text):
+    def embed_query(text, *, fatal_errors=()):
         prepared.append(text)
         return vector
 
@@ -38,7 +38,7 @@ def test_compose_queries_share_one_vector_and_request_context():
     api = ReadAPI(SimpleNamespace(seed_retriever=SimpleNamespace(embed_query=embed_query), run=run))
     service = MemoryService(config=OgMemConfig())
     service.get_read_api = lambda: api
-    items, summaries, stats = service._search_working_set("  Remember my preferences  ", ctx)
+    items, summaries, stats = service._search_working_set("  Remember my preferences  ", ctx, fatal_errors=())
 
     assert prepared == ["Remember my preferences"]
     assert sorted(call["top_k"] for call in calls) == [1, 15]
@@ -65,7 +65,7 @@ def test_compose_keeps_agfs_searches_and_reports_partial_summary():
     api = ReadAPI(SimpleNamespace(run=run))
     service = MemoryService(config=OgMemConfig(retrieval_mode="vector_free"))
     service.get_read_api = lambda: api
-    items, summaries, stats = service._search_working_set("Remember my preferences", ctx)
+    items, summaries, stats = service._search_working_set("Remember my preferences", ctx, fatal_errors=())
 
     assert calls == [(15, None, get_ident()), (1, ["session_summary"], get_ident())]
     assert [item["category"] for item in items] == ["preference"]
@@ -108,7 +108,7 @@ def test_compose_preserves_sql_session_thread_ownership():
     service.get_read_api = lambda: ReadAPI(pipe, config=cfg)
     token = _ACTIVE.set(guard)
     try:
-        items, summaries, _ = service._search_working_set("Remember my preferences", ctx)
+        items, summaries, _ = service._search_working_set("Remember my preferences", ctx, fatal_errors=())
         guard.check_context(ctx)
     finally:
         _ACTIVE.reset(token)

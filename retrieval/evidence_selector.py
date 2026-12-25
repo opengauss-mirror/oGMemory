@@ -4,7 +4,10 @@ from __future__ import annotations
 
 import math
 import re
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, fields, replace
+from enum import Enum
+from functools import partial
+from typing import Any
 
 from core.errors import OperationDeadlineExceededError
 from providers.token_tracker import UsagePersistenceError
@@ -149,6 +152,24 @@ class _Passage:
     heading: str
 
 
+@dataclass(frozen=True)
+class _ScoredPassage:
+    input_index: int
+    passage: _Passage
+    text: str
+    lexical_overlap: float
+
+
+@dataclass(frozen=True)
+class _EvidencePlan:
+    input_index: int
+    item: dict[str, Any]
+    header: str
+    content: str
+    blocks: list[_Passage]
+    minimum_budget: int
+
+
 def _passages(content: str, limits: EvidenceLimits) -> list[_Passage]:
     """Group nearby lines, preserving headings and original character offsets."""
     passages = []
@@ -223,156 +244,268 @@ evidence_heading = _heading
 render_passage = _render_passage
 
 
+class DeliveryStatus(Enum):
+    FULL_CONTENT = ("full_content", True)
+    SELECTED_PASSAGES = ("selected_passages", True)
+    SUMMARY_ONLY = ("summary_only", True)
+    HEADING_ONLY = ("heading_only", True)
+    HEADING_ONLY_REJECTED = ("heading_only_rejected", False)
+    HEADING_ONLY_BUDGET = ("heading_only_budget", False)
+    OUTPUT_BUDGET = ("output_budget", False)
+    CANDIDATE_LIMIT = ("candidate_limit", False)
+
+    def __init__(self, reason: str, counts_as_delivered: bool) -> None:
+        self.reason = reason
+        self.counts_as_delivered = counts_as_delivered
+
+
+@dataclass(frozen=True)
+class EvidenceEntry:
+    input_index: int
+    delivery_status: DeliveryStatus
+    text: str | None = None
+
+
+@dataclass(frozen=True)
+class _DeliveryDiagnostic:
+    native_ranking: str | None = None
+    selected_ranges: list[list[int]] | None = None
+    delivered_chars: int | None = None
+    delivered_bytes: int | None = None
+    delivery_reason: str | None = None
+    source_field: str | None = None
+    reason: str | None = None
+
+    @classmethod
+    def for_delivery(cls, delivery_status: DeliveryStatus, *, native_ranking: str = "unscored",
+                     selected_ranges: list[list[int]] | None = None, delivered_bytes: int = 0,
+                     reason: str | None = None) -> _DeliveryDiagnostic:
+        if reason is None and delivery_status is DeliveryStatus.OUTPUT_BUDGET:
+            reason = delivery_status.reason
+        ranges = [] if selected_ranges is None else selected_ranges
+        return cls(native_ranking, ranges, sum(end - start for start, end in ranges),
+                   delivered_bytes, delivery_status.reason, reason=reason)
+
+
+def _reset_delivery_diagnostic(item, index: int) -> None:
+    entry = item.get("_evidence_diagnostic", {})
+    read_reason = entry.setdefault("read_reason", entry.get("reason"))
+    for field in fields(_DeliveryDiagnostic):
+        entry.pop(field.name, None)
+    if read_reason is not None:
+        entry["reason"] = read_reason
+    entry["input_index"] = index
+
+
+def _write_delivery_diagnostic(item, diagnostic: _DeliveryDiagnostic, *, preserve_read_reason: bool = False) -> None:
+    entry = item.get("_evidence_diagnostic", {})
+    for field in fields(_DeliveryDiagnostic):
+        if preserve_read_reason and field.name == "reason":
+            continue
+        if (value := getattr(diagnostic, field.name)) is not None:
+            entry[field.name] = value
+
+
+def record_delivery(item, index, status, text=None, *, preserve_read_reason=True, reset=True, **kwargs):
+    if reset:
+        _reset_delivery_diagnostic(item, index)
+    _write_delivery_diagnostic(item, _DeliveryDiagnostic.for_delivery(status, **kwargs),
+                               preserve_read_reason=preserve_read_reason)
+    return EvidenceEntry(index, status, text)
+
+
 def select_evidence(items, query, max_chars, *, embedder_factory=None, limits=LIMITS):
     """Select complete source spans within Compose's character budget."""
-    entries, stats = [], {"embedding_text_count": 0, "embedding_input_bytes": 0,
-                          "delivered_uris": [], "delivered_units": []}
+    entries, stats = select_evidence_entries(
+        enumerate(items), query, max_chars, embedder_factory=embedder_factory, limits=limits, preserve_read_reason=False,
+    )
+    return assemble_evidence(items, entries, max_chars, stats)
+
+
+def assemble_evidence(items, entries, max_chars, stats):
+    entries = sorted(entries, key=lambda entry: entry.input_index)
+    text = EVIDENCE_BREAK.join(entry.text for entry in entries if entry.text is not None)
+    uris, units = [], []
+    for entry in entries:
+        if entry.text is None or not entry.delivery_status.counts_as_delivered:
+            continue
+        item = items[entry.input_index]
+        uri, key = memory_identity(item.get("uri", ""), item.get("metadata"))
+        uris.append(uri)
+        if key:
+            units.append({"uri": uri, "unit_key": key})
+    return text, {**stats, "delivered_uris": uris, "delivered_units": units,
+            "output_bytes": _size(text), "output_chars": len(text),
+            "output_budget_chars": max(0, max_chars), "estimated_tokens": math.ceil(len(text) / 4)}
+
+
+def select_evidence_entries(indexed_items, query, max_chars, *, embedder_factory, limits,
+                             preserve_read_reason: bool = True):
+    indexed_items = list(indexed_items)
+    record = partial(record_delivery, preserve_read_reason=preserve_read_reason, reset=False)
+    entries, stats = [], {"embedding_text_count": 0, "embedding_input_bytes": 0}
+    for input_index, item in indexed_items:
+        _reset_delivery_diagnostic(item, input_index)
     if max_chars <= 0:
-        for item in items:
-            item.get("_evidence_diagnostic", {}).update(reason="output_budget")
-        return "", {**stats, "output_chars": 0, "output_bytes": 0,
-                    "output_budget_chars": 0, "estimated_tokens": 0}
+        for input_index, item in indexed_items:
+            entries.append(record(item, input_index, DeliveryStatus.OUTPUT_BUDGET))
+        return entries, stats
+    for input_index, item in indexed_items[limits.max_candidates:]:
+        entries.append(record(item, input_index, DeliveryStatus.CANDIDATE_LIMIT))
     query = _clip(query, limits.max_query_bytes)
-    query_terms = _terms(query)
     remaining = max(0, max_chars)
     plans = []
-    candidates = []
     admitted = []
-    for item in items[:limits.max_candidates]:
-        if len(_heading(item)) + len(HEADER_BREAK) <= max_chars:
-            admitted.append(item)
-        else:
-            item.get("_evidence_diagnostic", {}).update(reason="output_budget")
-    items = admitted
-    for index, item in enumerate(items):
+    for input_index, item in indexed_items[:limits.max_candidates]:
+        if len(_heading(item)) + len(HEADER_BREAK) > max_chars:
+            entries.append(record(item, input_index, DeliveryStatus.OUTPUT_BUDGET))
+            continue
         if item.get("category") == "skill" and item.get("overview"):
-            items[index] = {**item, "content": item["overview"]}
-            item.get("_evidence_diagnostic", {}).update(source_field="overview")
+            item = {**item, "content": item["overview"]}
+            _write_delivery_diagnostic(item, _DeliveryDiagnostic(source_field="overview"))
+        admitted.append((input_index, item))
     full_chars = sum(
         len(_heading(item)) + (len(HEADER_BREAK) + len(item.get("content") or item.get("overview") or "")
                               if item.get("content") or item.get("overview") else 0)
-        for item in items
-    ) + max(0, len(items) - 1) * len(EVIDENCE_BREAK)
+        for _, item in admitted
+    ) + max(0, len(admitted) - 1) * len(EVIDENCE_BREAK)
     all_fit = full_chars <= max_chars
-    minimums = []
-    for index, item in enumerate(items):
+    for index, (input_index, item) in enumerate(admitted):
         header = _heading(item)
         content = item.get("content") or ""
         separator_chars = len(EVIDENCE_BREAK) if index else 0
         # Rendering spends at most each entry's share, so later shares can only grow.
-        allowance = max(0, max_chars // len(items) - len(header) - separator_chars - len(HEADER_BREAK))
+        allowance = max(0, max_chars // len(admitted) - len(header) - separator_chars - len(HEADER_BREAK))
         block_limits = replace(
             limits, max_block_bytes=max(64, min(limits.max_block_bytes, allowance // 2)),
         )
         blocks = _passages(content, block_limits) if not all_fit and content else []
-        plans.append((item, header, content, blocks))
         body_cost = min(64, len(item.get("overview") or ""))
         if content:
             body_cost = min(len(content), min(
                 (len(_render_passage(content, b, b.start, b.end)) for b in blocks), default=len(content)))
-        minimums.append(len(header) + separator_chars + len(HEADER_BREAK) + body_cost)
-        for block in blocks:
-            text = block.heading + "\n" + content[block.start:block.end]
-            overlap = len(query_terms & _terms(text)) / max(1, len(query_terms))
-            candidates.append((index, block, text, overlap))
+        minimum_budget = len(header) + separator_chars + len(HEADER_BREAK) + body_cost
+        plans.append(_EvidencePlan(input_index, item, header, content, blocks, minimum_budget))
     # Admit a ranked prefix with room for complete, already prepared source spans.
-    while not all_fit and len(plans) > 1 and max(minimums) > max_chars // len(plans):
-        item, header, content, _ = plans.pop()
-        minimums.pop()
+    while (not all_fit and len(plans) > 1
+           and max(plan.minimum_budget for plan in plans) > max_chars // len(plans)):
+        plan = plans.pop()
+        item, header, content = plan.item, plan.header, plan.content
         body = content or item.get("overview") or ""
         full_chars -= len(header) + (len(HEADER_BREAK) + len(body) if body else 0) + len(EVIDENCE_BREAK)
         all_fit = full_chars <= max_chars
-        item.get("_evidence_diagnostic", {}).update(reason="output_budget")
-    candidates = [c for c in candidates if c[0] < len(plans)] if not all_fit else []
+        entries.append(record(item, plan.input_index, DeliveryStatus.OUTPUT_BUDGET))
+    candidates, rankings = [], {}
+    if not all_fit:
+        query_terms = _terms(query)
+        for plan in plans:
+            if not plan.blocks:
+                continue
+            for block in plan.blocks:
+                text = block.heading + "\n" + plan.content[block.start:block.end]
+                overlap = len(query_terms & _terms(text)) / max(1, len(query_terms))
+                candidates.append(_ScoredPassage(plan.input_index, block, text, overlap))
+            rankings[plan.input_index] = "lexical"
     if len(candidates) > limits.max_blocks:
-        ranked = sorted(candidates, key=lambda candidate: -candidate[3])
+        ranked = sorted(candidates, key=lambda candidate: -candidate.lexical_overlap)
         focused = ranked[:limits.max_blocks // 2]
         rest = [candidate for candidate in candidates if candidate not in focused]
         count = limits.max_blocks - len(focused)
         candidates = focused + [rest[index * len(rest) // count] for index in range(count)]
-    scores = {(index, block.start): overlap for index, block, _, overlap in candidates}
+    scores = {(c.input_index, c.passage.start): c.lexical_overlap for c in candidates}
     if candidates and query and embedder_factory:
-        ranked = sorted(candidates, key=lambda candidate: -candidate[3])
+        ranked = sorted(candidates, key=lambda candidate: -candidate.lexical_overlap)
         focused = ranked[:limits.max_embedding_blocks // 2]
         rest = [candidate for candidate in candidates if candidate not in focused]
         count = min(len(rest), limits.max_embedding_blocks - len(focused))
         ranked = focused + [rest[index * len(rest) // count] for index in range(count)]
         semantic_candidates, used_bytes = [], _size(query)
         for candidate in ranked:
-            text = _clip(candidate[2], limits.max_block_bytes)
+            text = _clip(candidate.text, limits.max_block_bytes)
             if len(semantic_candidates) >= limits.max_embedding_blocks:
                 break
             if used_bytes + _size(text) > limits.max_embedding_bytes:
                 break
-            semantic_candidates.append((*candidate[:2], text, candidate[3]))
+            semantic_candidates.append(replace(candidate, text=text))
             used_bytes += _size(text)
         try:
             embedder = embedder_factory()
-            texts = [query] + [candidate[2] for candidate in semantic_candidates]
+            texts = [query] + [candidate.text for candidate in semantic_candidates]
             stats.update(embedding_text_count=len(texts), embedding_input_bytes=used_bytes)
             vectors = embedder.embed_texts(texts)
             if len(vectors) != len(texts):
                 raise ValueError("embedding_count")
             semantic_scores = {key: overlap * 0.1 for key, overlap in scores.items()}
             for candidate, vector in zip(semantic_candidates, vectors[1:]):
-                index, block, _, overlap = candidate
                 similarity = max(-1.0, min(1.0, _cosine(vectors[0], vector)))
-                semantic_scores[index, block.start] = (similarity + 1.0) * 0.45 + overlap * 0.1
+                semantic_scores[candidate.input_index, candidate.passage.start] = (
+                    (similarity + 1.0) * 0.45 + candidate.lexical_overlap * 0.1
+                )
             scores = semantic_scores
             stats["ranking"] = "semantic"
+            path = "semantic"
         except (OperationDeadlineExceededError, UsagePersistenceError):
             raise
         except Exception as exc:
             stats.update(ranking="lexical", embedding_error=type(exc).__name__)
+            path = "semantic_fallback"
+        for candidate in semantic_candidates:
+            rankings[candidate.input_index] = path
     else:
         stats["ranking"] = "lexical" if candidates else "full_content"
     stats["passage_count"] = len(candidates)
-    for index, (item, header, content, blocks) in enumerate(plans):
-        entry = item.get("_evidence_diagnostic", {})
+    for index, plan in enumerate(plans):
+        item, header, content = plan.item, plan.header, plan.content
         allowance = remaining if all_fit else remaining // (len(plans) - index)
-        separator_chars = len(EVIDENCE_BREAK) if entries else 0
+        separator_chars = len(EVIDENCE_BREAK) if any(entry.text is not None for entry in entries) else 0
         body_budget = allowance - len(header) - separator_chars - len(HEADER_BREAK)
         if body_budget < 0:
-            entry["reason"] = "output_budget"
+            entries.append(record(item, plan.input_index, DeliveryStatus.OUTPUT_BUDGET))
             continue
         ranges = []
         if content and len(content) <= body_budget:
             body = content
             ranges = [[0, len(content)]]
         elif content:
-            selected = []
-            eligible = [block for block in blocks if (index, block.start) in scores]
-            for block in sorted(eligible, key=lambda block: -scores[index, block.start]):
+            accepted = []
+            eligible = [block for block in plan.blocks if (plan.input_index, block.start) in scores]
+            for block in sorted(eligible, key=lambda block: -scores[plan.input_index, block.start]):
                 start = max(0, block.start - 80)
                 end = min(len(content), block.end + 80)
-                if any(start < old_end and end > old_start for old_start, old_end in ranges):
+                if any(start < old_end and end > old_start for old_start, old_end, _ in accepted):
                     continue
                 passage = _render_passage(content, block, start, end)
-                if len(passage) + (len(EVIDENCE_BREAK) if selected else 0) > body_budget:
+                separator = len(EVIDENCE_BREAK) if accepted else 0
+                if len(passage) + separator > body_budget:
                     start, end = block.start, block.end
                     passage = _render_passage(content, block, start, end)
-                cost = len(passage) + (len(EVIDENCE_BREAK) if selected else 0)
+                cost = len(passage) + separator
                 if cost <= body_budget:
-                    selected.append((start, passage))
-                    ranges.append([start, end])
+                    accepted.append((start, end, passage))
                     body_budget -= cost
-            body = EVIDENCE_BREAK.join(text for _, text in sorted(selected))
+            accepted.sort()
+            body = EVIDENCE_BREAK.join(text for _, _, text in accepted)
+            ranges = [[start, end] for start, end, _ in accepted]
         else:
             body = (item.get("overview") or "")[:body_budget]
         rendered = header + (HEADER_BREAK + body if body else "")
         remaining -= len(rendered) + separator_chars
-        entry.update(selected_ranges=sorted(ranges), delivered_bytes=_size(body),
-                     delivered_chars=sum(end - start for start, end in ranges))
+        content_status = None
         if content:
-            entry["reason"] = "full_content" if ranges == [[0, len(content)]] else "selected_passages" if ranges else "output_budget"
-        entries.append(rendered)
-        if body or not (content or item.get("overview")):
-            stats["delivered_uris"].append(canonical_uri(item.get("uri", "")))
-            unit_key = memory_unit_key(item.get("metadata"))
-            if unit_key:
-                stats["delivered_units"].append({"uri": canonical_uri(item.get("uri", "")),
-                                                 "unit_key": unit_key})
-    text = EVIDENCE_BREAK.join(entries)
-    stats.update(output_bytes=_size(text), output_chars=len(text),
-                 output_budget_chars=max(0, max_chars), estimated_tokens=math.ceil(len(text) / 4))
-    return text, stats
+            if ranges == [[0, len(content)]]:
+                content_status = DeliveryStatus.FULL_CONTENT
+            elif ranges:
+                content_status = DeliveryStatus.SELECTED_PASSAGES
+            else:
+                content_status = DeliveryStatus.OUTPUT_BUDGET
+        if body:
+            delivery_status = content_status or DeliveryStatus.SUMMARY_ONLY
+        elif content or item.get("overview"):
+            delivery_status = DeliveryStatus.HEADING_ONLY_BUDGET
+        else:
+            delivery_status = DeliveryStatus.HEADING_ONLY
+        entries.append(record(
+            item, plan.input_index, delivery_status, rendered, native_ranking=rankings.get(plan.input_index, "unscored"),
+            selected_ranges=ranges, delivered_bytes=_size(body), reason=content_status.reason if content_status else None,
+        ))
+    return entries, stats

@@ -127,6 +127,10 @@ def test_mysql_schema_columns_and_innodb_key_limits():
         return out
 
     pg_cols, my_cols = _extract_cols(_PG_SCHEMA), _extract_cols(_MYSQL_SCHEMA)
+    # KEY also starts an index declaration, so check the credential column explicitly.
+    for schema in (_PG_SCHEMA, _MYSQL_SCHEMA):
+        users = schema.split("CREATE TABLE IF NOT EXISTS cp_users (", 1)[1].split(";", 1)[0]
+        assert re.search(r"^\s*`?key`?\s+VARCHAR\(64\)\s+NOT NULL", users, re.M | re.I)
     for table, expected in pg_cols.items():
         if not _requires_mysql_parity(table):
             continue

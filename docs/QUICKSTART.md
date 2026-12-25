@@ -10,7 +10,7 @@ Get oGMemory running locally in minutes, verify cross-session memory recall over
 
 - **Python 3.11+**
 - **Database**:
-  - **openGauss** (recommended default) with a PG-compatible UTF-8 database (`CREATE DATABASE ogmemory TEMPLATE template0 ENCODING 'UTF8' DBCOMPATIBILITY 'PG';`). openGauss **7.0.0-RC3 / 7.0.0 LTS** additionally enables native BM25 hybrid retrieval; see the [openGauss version matrix](OGMEMORY_ENV_en.md#opengauss-700-version-matrix--empty-db-acceptance).
+  - **openGauss** (recommended). See the [openGauss version matrix](OGMEMORY_ENV_en.md#opengauss-700-version-matrix--empty-db-acceptance) for database creation, supported modes and native BM25 requirements.
   - Or **PostgreSQL 15+** with the `pgvector` extension (`CREATE EXTENSION IF NOT EXISTS vector;`).
 - **Model Endpoints**: An OpenAI-compatible LLM endpoint and an Embedding endpoint (with `vector_db.dimension` matching your embedding model's output dimension).
 - **Optional**: Docker (for containerized deployment) or a standalone AGFS server (if using `storage.backend: agfs`).

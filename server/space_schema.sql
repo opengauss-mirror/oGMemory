@@ -331,7 +331,13 @@ END $$;
 
 CREATE INDEX IF NOT EXISTS idx_space_content_text ON context_nodes USING GIN (to_tsvector('simple',abstract||' '||content)) WHERE owner_space LIKE 'space:%';
 
-ALTER TABLE space_item_sources ADD COLUMN IF NOT EXISTS source_epoch CHAR(32) NOT NULL DEFAULT '';
+-- Historical rows can have missing JSON keys, empty strings or padded CHARs.
+CREATE OR REPLACE FUNCTION ogmemory_source_epoch(text) RETURNS text AS $$
+    SELECT CASE WHEN length(rtrim($1)) > 0 THEN rtrim($1) ELSE 'legacy' END
+$$ LANGUAGE sql IMMUTABLE;
+
+ALTER TABLE space_item_sources ADD COLUMN IF NOT EXISTS source_epoch CHAR(32) NOT NULL DEFAULT ogmemory_source_epoch(NULL::text);
+ALTER TABLE space_item_sources ALTER COLUMN source_epoch SET DEFAULT ogmemory_source_epoch(NULL::text);
 ALTER TABLE space_items ADD COLUMN IF NOT EXISTS checked_rule_rev BIGINT;
 ALTER TABLE space_items ADD COLUMN IF NOT EXISTS repair_archived BOOLEAN NOT NULL DEFAULT FALSE;
 
@@ -341,7 +347,7 @@ DECLARE
 BEGIN
     IF NEW.uri ~ '^ctx://[^/]+/(users|agents)/[^/]+/memories/' THEN
         IF TG_OP = 'UPDATE' THEN
-            source_epoch := NULLIF(OLD.metadata->>'shared_source_epoch','');
+            source_epoch := NULLIF(ogmemory_source_epoch(OLD.metadata->>'shared_source_epoch'), ogmemory_source_epoch(NULL::text));
             NEW.version := GREATEST(NEW.version, OLD.version);
             IF (NEW.uri, NEW.status, NEW.content, NEW.abstract, NEW.overview) IS DISTINCT FROM
                (OLD.uri, OLD.status, OLD.content, OLD.abstract, OLD.overview)
@@ -398,6 +404,7 @@ DROP TRIGGER IF EXISTS ogmemory_queue_agfs_cleanup ON context_nodes;
 CREATE TRIGGER ogmemory_queue_agfs_cleanup AFTER DELETE OR UPDATE OF metadata ON context_nodes
 FOR EACH ROW EXECUTE PROCEDURE ogmemory_queue_agfs_cleanup();
 
+-- A missing scan cursor means start at the first source. A mode stores it as NULL.
 ALTER TABLE space_rule_runtime ADD COLUMN IF NOT EXISTS source_after TEXT NOT NULL DEFAULT '';
 CREATE INDEX IF NOT EXISTS idx_jobs_completed_sources
 ON space_jobs(account_id,space_id,rule_id,rule_rev,(result->>'source_fingerprint'))
@@ -412,12 +419,13 @@ ALTER TABLE space_rule_runtime ADD COLUMN IF NOT EXISTS repair_pending BOOLEAN N
 CREATE TABLE IF NOT EXISTS space_rule_pending (
     account_id VARCHAR(128) NOT NULL, space_id VARCHAR(64) NOT NULL, rule_id VARCHAR(64) NOT NULL,
     uri VARCHAR(512) NOT NULL, first_seen TIMESTAMPTZ NOT NULL DEFAULT NOW(), seq BIGINT NOT NULL DEFAULT 0,
-    source_epoch VARCHAR(64) NOT NULL DEFAULT '',
+    source_epoch VARCHAR(64) NOT NULL DEFAULT ogmemory_source_epoch(NULL::text),
     PRIMARY KEY(account_id,space_id,rule_id,uri),
     FOREIGN KEY(account_id,space_id,rule_id) REFERENCES space_rules(account_id,space_id,rule_id) ON DELETE CASCADE
 );
-ALTER TABLE space_rule_pending ADD COLUMN IF NOT EXISTS source_epoch VARCHAR(64) NOT NULL DEFAULT '';
+ALTER TABLE space_rule_pending ADD COLUMN IF NOT EXISTS source_epoch VARCHAR(64) NOT NULL DEFAULT ogmemory_source_epoch(NULL::text);
 CREATE INDEX IF NOT EXISTS idx_space_pending_age ON space_rule_pending(account_id,space_id,rule_id,first_seen,uri);
+ALTER TABLE space_rule_pending ALTER COLUMN source_epoch SET DEFAULT ogmemory_source_epoch(NULL::text);
 ALTER TABLE space_rule_pending ENABLE ROW LEVEL SECURITY;
 ALTER TABLE space_rule_pending FORCE ROW LEVEL SECURITY;
 DO $$ BEGIN
@@ -429,13 +437,14 @@ END $$;
 CREATE TABLE IF NOT EXISTS space_rule_consumed (
     account_id VARCHAR(128) NOT NULL, space_id VARCHAR(64) NOT NULL, rule_id VARCHAR(64) NOT NULL,
     uri VARCHAR(512) NOT NULL, rule_rev BIGINT NOT NULL, binding_id VARCHAR(64) NOT NULL,
-    grant_rev BIGINT NOT NULL, source_content_rev INTEGER NOT NULL, source_epoch VARCHAR(64) NOT NULL DEFAULT '',
+    grant_rev BIGINT NOT NULL, source_content_rev INTEGER NOT NULL, source_epoch VARCHAR(64) NOT NULL DEFAULT ogmemory_source_epoch(NULL::text),
     seq BIGINT NOT NULL DEFAULT 0,
     PRIMARY KEY(account_id,space_id,rule_id,uri),
     FOREIGN KEY(account_id,space_id,rule_id) REFERENCES space_rules(account_id,space_id,rule_id) ON DELETE CASCADE
 );
 ALTER TABLE space_rule_consumed ALTER COLUMN rule_rev TYPE BIGINT;
 ALTER TABLE space_rule_consumed ALTER COLUMN grant_rev TYPE BIGINT;
+ALTER TABLE space_rule_consumed ALTER COLUMN source_epoch SET DEFAULT ogmemory_source_epoch(NULL::text);
 ALTER TABLE space_rule_consumed ENABLE ROW LEVEL SECURITY;
 ALTER TABLE space_rule_consumed FORCE ROW LEVEL SECURITY;
 DO $$ BEGIN

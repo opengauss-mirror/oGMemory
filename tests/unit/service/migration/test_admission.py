@@ -810,7 +810,7 @@ def test_pipeline_workers_share_read_permit(admission, running_loop):
 
     pipeline = RetrievalPipeline(
         planner=SimpleNamespace(plan=lambda *a, **kw: queries),
-        seed_retriever=SimpleNamespace(embed_query=lambda text: [1.0], search=seed),
+        seed_retriever=SimpleNamespace(embed_query=lambda text, **_: [1.0], search=seed),
         hierarchical_searcher=None,
         assembly=SimpleNamespace(assemble=lambda *a, **kw: []),
         config=RetrievalConfig(expand_hierarchy=False, enable_graph_expansion=True),
@@ -856,11 +856,11 @@ def test_working_set_summary_submission_fails_after_enqueue(admission, monkeypat
     service = memory_service.MemoryService.__new__(memory_service.MemoryService)
     service._admission = admission
     service._cfg = SimpleNamespace(retrieval_decision_rerank_enabled=False, skill_sedimentation_enabled=False)
-    api = SimpleNamespace(prepare_query_vector=lambda q: None, search_memory=Mock())
+    api = SimpleNamespace(prepare_query_vector=lambda q, **_: None, search_memory=Mock())
     service.get_read_api = lambda: api
     with ThreadPoolExecutor(1) as workers:
         with admission.scope():
-            service._search_working_set("query", RequestContext("acct", "u1", "a1", "s1", "t1"))
+            service._search_working_set("query", RequestContext("acct", "u1", "a1", "s1", "t1"), fatal_errors=())
         assert queued[0].result(timeout=5) is None
     api.search_memory.assert_not_called()
 
@@ -885,7 +885,7 @@ def test_working_set_summary_and_nested_seeds_share_read_permit(admission):
         planner=SimpleNamespace(plan=lambda *a, **kw: [
             TypedQuery(text, "MEMORY", ["session_summary"]) for text in ("first", "second")
         ]),
-        seed_retriever=SimpleNamespace(embed_query=lambda text: [1.0], search=seed),
+        seed_retriever=SimpleNamespace(embed_query=lambda text, **_: [1.0], search=seed),
         hierarchical_searcher=None,
         assembly=SimpleNamespace(assemble=lambda *a, **kw: []),
         bind_joined_read=admission.bind_joined_read,
@@ -902,10 +902,10 @@ def test_working_set_summary_and_nested_seeds_share_read_permit(admission):
     service = MemoryService.__new__(MemoryService)
     service._admission = admission
     service._cfg = SimpleNamespace(retrieval_decision_rerank_enabled=False, skill_sedimentation_enabled=False)
-    service.get_read_api = lambda: SimpleNamespace(prepare_query_vector=lambda q: None, search_memory=search_memory)
+    service.get_read_api = lambda: SimpleNamespace(prepare_query_vector=lambda q, **_: None, search_memory=search_memory)
     with patch.object(admission.store, "admit", wraps=admission.store.admit) as admit:
         with admission.scope():
-            service._search_working_set("query", RequestContext("acct", "u1", "a1", "s1", "t1"))
+            service._search_working_set("query", RequestContext("acct", "u1", "a1", "s1", "t1"), fatal_errors=())
         assert threads["main"] == get_ident()
         assert threads["summary"] != threads["main"]
         assert all(threads[name] != threads["summary"] for name in ("first", "second"))

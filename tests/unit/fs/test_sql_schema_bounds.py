@@ -6,6 +6,7 @@ from unittest.mock import MagicMock, Mock, call
 import pytest
 
 from fs.sql_adapter import pool, schema, session_mutation, sql_context_fs, sql_trace_store
+from fs.sql_adapter.dialect import SchemaTarget
 from fs.sql_adapter.driver import Psycopg2Driver
 from fs.sql_adapter.mysql_dialect import SchemaLockTimeoutError
 from providers.relation_store.sql_relation_store import SQLRelationStore
@@ -139,9 +140,11 @@ class TestSchemaStores:
         assert pytest.raises(OSError, store, "mysql://localhost/test", dialect="mysql").value is failure and discard.call_args_list == [call(conn)]
 @pytest.fixture
 def target(monkeypatch):
-    for name, value in (("_schema_ensured", set()), ("_schema_locks", {}), ("_schema_target", lambda *a, **kw: ("sql", "bounded"))):
-        monkeypatch.setattr(schema, name, value)
-    return schema._schema_target()
+    key = ("sql", "bounded")
+    monkeypatch.setattr(schema, "_schema_ensured", set())
+    monkeypatch.setattr(schema, "_schema_locks", {})
+    monkeypatch.setattr(schema, "_schema_target", lambda *args, **kwargs: SchemaTarget(key, key))
+    return key
 class TestSchemaPool:
     @pytest.mark.parametrize("prefix", ["", "_"])
     def test_schema_pool_discards_failed_restore(self, prefix):

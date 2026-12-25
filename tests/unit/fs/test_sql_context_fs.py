@@ -1003,8 +1003,8 @@ class TestSQLContextFSListChildren:
         sql, params = cursor.execute.call_args.args
         assert " ".join(sql.split()).startswith("SELECT uri FROM context_nodes")
         assert "status = 'ACTIVE'" in sql and "ORDER BY uri" in sql
-        assert "AND (%s IS NULL OR uri > %s)" in sql and "POSITION('/' IN SUBSTRING" in sql
-        assert params[3:] == ("acme", "user:alice", "user:alice", after_uri, after_uri, len(directory) + 2, 1)
+        assert "AND uri > %s" in sql and "POSITION('/' IN SUBSTRING" in sql
+        assert params[3:] == ("acme", "user:alice", "user:alice", after_uri, len(directory) + 2, 1)
 
         with pytest.raises(AccessDeniedError):
             fs.list_node_uris_page(directory, _ctx(account_id="other"), limit=1)

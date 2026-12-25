@@ -85,7 +85,12 @@ from retrieval.code_retrieval import (
     format_code_evidence_entries,
 )
 from retrieval.context_reader import ContextReader
-from retrieval.evidence_selector import canonical_uri, hydrate_evidence, select_evidence
+from retrieval.evidence_selector import (
+    FATAL_READ_ERRORS,
+    canonical_uri,
+    hydrate_evidence,
+    select_evidence,
+)
 from retrieval.hierarchical_searcher import HierarchicalSearcher
 from retrieval.identity import memory_identity, memory_unit_key
 from retrieval.pipeline import RetrievalPipeline, submit_joined_read
@@ -2709,25 +2714,40 @@ class MemoryService:
                     projection_handler=self._refresh_write_outcomes)
                 self._extraction_retry.start_discovery(self._extraction_discovery)
 
-    def _extraction_recovery_account_ids(self):
+    def _extraction_recovery_account_ids(self, *, for_agfs_outbox=False):
         accounts = [self._default_account_id]
+        registered_ids = set()
+        scan_storage = not self._cfg.role_control_enabled
         if self._cfg.role_control_enabled:
-            registered = self.get_key_manager().get_accounts()
+            scan_storage = for_agfs_outbox and bool(self._cfg.root_api_key)
+            keys = self.get_key_manager()
+            registered = keys.get_accounts(strict=True) if for_agfs_outbox else keys.get_accounts()
+            registered_ids = {item["account_id"] for item in registered if item.get("account_id")}
             accounts = [item["account_id"] for item in registered
                         if item.get("account_id") and item.get("status", "active") == "active"]
-            if self._cfg.root_api_key and all(item["account_id"] != self._default_account_id for item in registered):
-                accounts.append(self._default_account_id)
-        else:
+            # Root requests can create AGFS events before the account is registered.
+            if self._cfg.root_api_key:
+                if self._default_account_id not in registered_ids:
+                    accounts.append(self._default_account_id)
+        if scan_storage:
             fs = self._get_context_fs()
             enumerate_accounts = getattr(type(fs), "recovery_account_ids", None)
             if enumerate_accounts is not None:
-                accounts.extend(enumerate_accounts(fs))
+                try:
+                    discovered = list(enumerate_accounts(fs))
+                except Exception as exc:
+                    if not (for_agfs_outbox and self._cfg.role_control_enabled):
+                        raise
+                    # Keep this poll's registry snapshot and apply tenant selection below.
+                    logger.warning("Failed to discover dynamic AGFS outbox accounts: %s", exc)
+                else:
+                    accounts.extend(account for account in discovered if account not in registered_ids)
         from core.tenant_selection import TenantSelection
         selection = TenantSelection.from_environment()
         return list(dict.fromkeys(account for account in accounts if selection.includes(account)))
 
     def _outbox_poll_accounts(self, store):
-        accounts = self._extraction_recovery_account_ids()
+        accounts = self._extraction_recovery_account_ids(for_agfs_outbox=not self._use_sql_metadata)
         pending_accounts = getattr(type(store), "pending_account_ids", None)
         if pending_accounts is not None:
             accounts.extend(pending_accounts(store))
@@ -3082,7 +3102,13 @@ class MemoryService:
             return [], []
 
 
-    def _search_working_set(self, query: str, ctx: RequestContext) -> tuple[list[dict], list[dict], dict]:
+    def _search_working_set(
+        self,
+        query: str,
+        ctx: RequestContext,
+        *,
+        fatal_errors: tuple[type[BaseException], ...],
+    ) -> tuple[list[dict], list[dict], dict]:
         """Search memory and historical summaries using the configured retrieval pipeline.
 
         All categories → structured items for retrievedEvidence.
@@ -3094,12 +3120,16 @@ class MemoryService:
         summary_items = []
         stats: dict = {}
         summary_futures = []
+        fallback_exc = None
         try:
             from fs.sql_adapter.session_mutation import active_session_guard
 
             read_api = self.get_read_api()
             agfs_retrieval = self._agfs_retrieval_enabled
-            query_vector = None if agfs_retrieval else read_api.prepare_query_vector(query)
+            query_vector = (
+                None if agfs_retrieval
+                else read_api.prepare_query_vector(query, fatal_errors=fatal_errors)
+            )
             if self._cfg.retrieval_decision_rerank_enabled:
                 stats["decision_query_vector_available"] = bool(query_vector)
             graph_kwargs = dict(include_debug=True,collect_graph_supplement=True) if self._graph_enabled() else {}
@@ -3206,10 +3236,26 @@ class MemoryService:
                         len(summary_items),
                         summary_items[0]["score"] if summary_items else 0,
                     )
+            except fatal_errors:
+                raise
             except Exception as exc:
                 logger.debug("L0 summary search failed: %s", exc)
+        except fatal_errors:
+            raise
         except Exception as exc:
-            logger.warning("Working set search failed: %s", exc)
+            fallback_exc = exc
+        finally:
+            if summary_futures:
+                wait(summary_futures)
+
+        if fallback_exc is not None:
+            if fatal_errors:
+                for fut in summary_futures:
+                    if not fut.cancelled():
+                        error = fut.exception()
+                        if isinstance(error, fatal_errors):
+                            raise error
+            logger.warning("Working set search failed: %s", fallback_exc)
             return (
                 [],
                 [],
@@ -3219,9 +3265,6 @@ class MemoryService:
                     )
                 },
             )
-        finally:
-            if summary_futures:
-                wait(summary_futures)
         return items, summary_items, stats
 
     def _search_without_generated_skills(
@@ -3945,6 +3988,12 @@ class MemoryService:
                             account_ids = self._outbox_poll_accounts(outbox_store)
                         except Exception as exc:
                             logger.warning("Failed to list accounts for outbox scan: %s", exc)
+                            if not self._use_sql_metadata:
+                                # Never project AGFS events using the default or a stale account list.
+                                refresh_accounts = True
+                                if not self._outbox_stop.is_set():
+                                    self._outbox_wakeup.wait(wait_seconds)
+                                continue
                     try:
                         if getattr(fs, "dreaming_enabled", False) is True:
                             worker.sweep_dreaming(account_ids)
@@ -3960,6 +4009,8 @@ class MemoryService:
                         ))
                         # Drain further work after progress; wait when idle or backing off.
                         if progressed and not failed:
+                            if not self._use_sql_metadata and self._cfg.role_control_enabled:
+                                refresh_accounts = True
                             continue
                         future_delay = getattr(outbox_store, "future_pending_delay", None)
                         if not failed and callable(future_delay):
@@ -4189,20 +4240,30 @@ class MemoryService:
             self._decision_client = self._bind_model_usage(JevDecisionClient(config))
         return self._decision_client
 
-    def _rerank_decision_evidence(self, query, working_set, *, query_vector_available=False):
-        if not self._cfg.retrieval_decision_rerank_enabled:
-            return working_set, None
+    def _decision_rerank_configured(self) -> bool:
+        """Whether static configuration permits decision rerank before query-vector lookup."""
         config = self._cfg.decision
-        if (
-            config is not None
-            and config.supports_retrieval_capacity()
-            and (
-                self._graph_enabled()
-                or self._agfs_retrieval_enabled
-                or (self._cfg.retrieval_hybrid_enabled and self._cfg.retrieval_semantic_weight <= 0)
-                or not query_vector_available
-            )
-        ):
+        if not self._cfg.retrieval_decision_rerank_enabled or config is None:
+            return False
+        if not config.supports_retrieval_capacity():
+            return True
+        return not (
+            self._graph_enabled()
+            or self._agfs_retrieval_enabled
+            or (self._cfg.retrieval_hybrid_enabled and self._cfg.retrieval_semantic_weight <= 0)
+        )
+
+    def _fatal_read_errors(self) -> tuple[type[BaseException], ...]:
+        return FATAL_READ_ERRORS if self._decision_rerank_configured() else ()
+
+    def _decision_rerank_ready(self, *, query_vector_available: bool) -> bool:
+        """Whether decision rerank should run given actual query-vector availability."""
+        if not self._decision_rerank_configured():
+            return False
+        return not (self._cfg.decision.supports_retrieval_capacity() and not query_vector_available)
+
+    def _rerank_decision_evidence(self, query, working_set, *, query_vector_available=False):
+        if not self._decision_rerank_ready(query_vector_available=query_vector_available):
             return working_set, None
         client = self.get_decision_client()
         if client is None:
@@ -5978,9 +6039,14 @@ class MemoryService:
         working_set = []
         summary_items = []
         search_stats: dict = {}
+        fatal_errors = self._fatal_read_errors()
         try:
-            working_set, summary_items, search_stats = self._search_working_set(query, ctx)
+            working_set, summary_items, search_stats = self._search_working_set(
+                query, ctx, fatal_errors=fatal_errors
+            )
             working_set.extend(summary_items)
+        except fatal_errors:
+            raise
         except Exception as exc:
             logger.warning("assemble working set search failed: %s", exc)
 
@@ -6686,7 +6752,7 @@ class MemoryService:
                     raise SessionMutationBusyError("session mutation dialect discovery unavailable") from exc
                 raise
             with SQLContextFS.configured_session_mutation_lock(
-                self._cfg.sql_connection_string, ctx, dialect=pool.sql_dialect.name,
+                pool.connection_string, ctx, dialect=pool.sql_dialect.name,
                 slots=pool.session_mutation_slots, timeout_seconds=max(0, deadline - time.monotonic()),
             ) as guard:
                 try:

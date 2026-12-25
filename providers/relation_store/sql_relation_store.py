@@ -244,7 +244,7 @@ class SQLRelationStore(PoolAdapterMixin):
                     to_uri=r[1],
                     relation_type=r[2],
                     weight=float(r[3]),
-                    reason=r[4],
+                    reason=r[4] or "",
                 )
                 for r in rows
             ]
@@ -428,14 +428,14 @@ class SQLRelationStore(PoolAdapterMixin):
         if endpoints is None:
             raise ValueError("Cannot project an edge with missing endpoints")
         source_rev, target_rev, target_text = endpoints
-        signature = (edge.reason, target_text, source_rev, target_rev, self._edge_projection_representation,
+        signature = (edge.reason or "", target_text or "", source_rev, target_rev, self._edge_projection_representation,
                      self._edge_projection_profile_id)
         cur.execute("""SELECT reason,target_text,source_revision,target_revision,
                               representation_version,embedding_profile
                        FROM edge_projection_jobs WHERE account_id=%s AND edge_id=%s FOR UPDATE""",
                     (ctx.account_id, edge_id))
         old = cur.fetchone()
-        changed = old is None or tuple(old) != signature
+        changed = old is None or (old[0] or "", old[1] or "", *old[2:]) != signature
         if old is None:
             cur.execute(f"""INSERT INTO edge_projection_jobs
                 (account_id,edge_id,source_uri,target_uri,relation_type,reason,target_text,
@@ -544,7 +544,7 @@ class SQLRelationStore(PoolAdapterMixin):
                     to_uri=r[1],
                     relation_type=r[2],
                     weight=float(r[3]),
-                    reason=r[4],
+                    reason=r[4] or "",
                 )
                 for r in rows
             ]

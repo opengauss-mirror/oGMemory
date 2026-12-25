@@ -15,7 +15,7 @@
 | Docker Compose | 插件版 2.20+（仅使用 Compose 时需要） |
 | 平台架构 | `Dockerfile.standalone` 与 `Dockerfile.compose` 支持 Linux `arm64` / `amd64` 自建；官方预构建 openGauss 与 Compose 镜像面向 ARM64 |
 | 构建上下文 | **必须从仓库根目录构建**，且上下文中同时包含 `agfs/` 与 `cache_runtime/`（`agfs/go.mod` 通过 `replace ../cache_runtime` 引用统一缓存运行时） |
-| 数据库依赖 | 外部或 Compose 托管的 openGauss（`DBCOMPATIBILITY 'PG'`）、PostgreSQL 16（含 `pgvector`）或外部 Milvus 2.6 |
+| 数据库依赖 | 外部或 Compose 托管的 [openGauss](../OGMEMORY_ENV.md#opengauss-700-版本兼容性与空库验收)、PostgreSQL 16（含 `pgvector`）或外部 Milvus 2.6 |
 
 ---
 
@@ -133,7 +133,7 @@ chmod 750 /srv/ogmemory/agfs-data /srv/ogmemory/openclaw-home
 
 ### 5.2 场景 A：SQL 主存储 + openGauss 向量库（推荐，`standalone-no-agfs`）
 
-确保 `ogmemory.yaml` 中 `storage.backend: sql`、`storage.dialect: opengauss`、`vector_db.type: opengauss`（openGauss 库须启用 `DBCOMPATIBILITY 'PG'`），通过环境变量注入凭据：
+确保 `ogmemory.yaml` 中 `storage.backend: sql`、`storage.dialect: opengauss`、`vector_db.type: opengauss`（建库要求见[openGauss 版本矩阵](../OGMEMORY_ENV.md#opengauss-700-版本兼容性与空库验收)），通过环境变量注入凭据：
 
 ```bash
 docker run -d \

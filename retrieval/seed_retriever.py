@@ -22,7 +22,7 @@ from core.models import (
     SeedResult,
     TypedQuery,
 )
-from core.operation_deadline import check_deadline
+from core.operation_deadline import check_deadline, current_deadline
 from retrieval.candidate_pool import candidate_top_k
 from retrieval.embedding import embed_texts_with_deadline
 from retrieval.identity import memory_identity
@@ -74,14 +74,19 @@ class SeedRetriever:
         self.lexical_backfill = lexical_backfill
         self._allow_lexical_warming = allow_lexical_warming
 
-    def embed_query(self, text: str) -> list[float]:
+    def embed_query(self, text: str, *, fatal_errors: tuple[type[BaseException], ...] = ()) -> list[float]:
         if self.config.hybrid_enabled and self.config.semantic_weight <= 0:
             return []
         try:
             return embed_texts_with_deadline(self.embedder, [text])[0]
-        except OperationDeadlineExceededError:
+        except fatal_errors:
             raise
         except Exception as exc:
+            # A caller-owned deadline is always fatal. Without a caller
+            # deadline, preserve ordinary retrieval's keyword fallback unless
+            # the caller explicitly designated the provider error as fatal.
+            if isinstance(exc, OperationDeadlineExceededError) and current_deadline() is not None:
+                raise
             check_deadline()
             logger.warning(
                 "SeedRetriever: embed failed for query (%s: %s); continuing with keyword retrieval",

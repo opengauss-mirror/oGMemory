@@ -9,7 +9,8 @@ from contextlib import contextmanager
 from typing import Any
 from uuid import uuid4
 
-from fs.sql_adapter.dialect import POSTGRESQL, DialectCapabilities, SQLDialect
+from fs.sql_adapter.column_upgrade import column_upgrade_sql
+from fs.sql_adapter.dialect import POSTGRESQL, DialectCapabilities, SQLDialect, SchemaTarget, ToolResultArtifactInsert, supports_namespace_probe
 from fs.sql_adapter.outbox_receipt import PROJECTION_RECEIPT_SQL
 
 _CONTROL_PLANE_LOCK_KEY = 0x4F474D454D435041
@@ -54,21 +55,29 @@ class PostgreSQLDialect(SQLDialect):
     # Connection, schema, tenant, timeout, and locking lifecycle
     # ------------------------------------------------------------------
 
+    def upgrade_vector_table(self, cursor: Any, table: str, uri_columns: tuple[str, ...]) -> None:
+        # Projection URIs include suffixes such as /content.md beyond the node limit.
+        cursor.execute(column_upgrade_sql(
+            {(table, column): None for column in uri_columns}, {(table, "tenant_isolation")}
+        ))
+
     def _prepare_control_plane_ddl(self, ddl: str) -> str:
         return ddl
 
     def apply_control_plane_schema(self, conn: Any, schema_sql: str) -> None:
         ddl = schema_sql.split("-- BEGIN CONTROL PLANE", 1)[1].split("-- END CONTROL PLANE", 1)[0]
-        ddl = self._prepare_control_plane_ddl(ddl)
-        with conn.cursor() as cur:
-            self.validate_connection(cur)
-            self.acquire_xact_lock(cur, _CONTROL_PLANE_LOCK_KEY)
-            cur.execute(ddl)
+        from fs.sql_adapter.schema import schema_initialization_cursor
+
+        with schema_initialization_cursor(conn, self, lock_key=_CONTROL_PLANE_LOCK_KEY) as cur:
+            ddl = self._prepare_control_plane_ddl(ddl)
+            self.apply_schema(cur, ddl)
         conn.commit()
 
     def schema_target(
         self, conn: Any, raw: Any, *, in_transaction: bool
-    ) -> tuple[Any, ...] | None:
+    ) -> SchemaTarget | None:
+        query = self.namespace_query() if supports_namespace_probe(self.driver) else None
+        planned_column = f", ({query})" if query else ""
         savepoint = "schema_lookup_" + uuid4().hex if in_transaction else None
         with conn.cursor() as cur:
             if savepoint:
@@ -79,10 +88,11 @@ class PostgreSQLDialect(SQLDialect):
                     "pg_catalog.current_database(), "
                     "(SELECT oid FROM pg_catalog.pg_database WHERE datname=pg_catalog.current_database()), "
                     "current_user, pg_catalog.current_schema(), pg_catalog.current_schemas(true)"
+                    + planned_column
                 )
                 row = cur.fetchone()
                 namespaces = {}
-                if row and len(row) == 7 and isinstance(row[6], (list, tuple)):
+                if row and len(row) == (8 if query else 7) and isinstance(row[6], (list, tuple)):
                     cur.execute(
                         "SELECT nspname, oid FROM pg_catalog.pg_namespace "
                         "WHERE nspname = ANY(pg_catalog.current_schemas(true))"
@@ -96,14 +106,16 @@ class PostgreSQLDialect(SQLDialect):
             else:
                 if savepoint:
                     cur.execute(f"RELEASE SAVEPOINT {savepoint}")
-        if not row or len(row) != 7:
+        if not row or len(row) != (8 if query else 7):
             return None
-        address, port, database, database_oid, role, schema, search_path = row
+        address, port, database, database_oid, role, schema, search_path = row[:7]
+        namespace = row[7] if query else schema
         if (
             not database
             or not database_oid
             or not role
             or not schema
+            or not namespace
             or not isinstance(search_path, (list, tuple))
         ):
             return None
@@ -116,8 +128,12 @@ class PostgreSQLDialect(SQLDialect):
             if info is None or not info.host or not info.host.startswith(("/", "@")) or not info.port:
                 return None
             endpoint = ("unix", info.host, info.port)
+        lock_key = (self.name, endpoint, database, database_oid, namespace)
+        if namespace != schema:
+            return SchemaTarget(lock_key, cache_key=None)
         resolved_path = tuple((name, namespaces[name]) for name in search_path)
-        return self.name, endpoint, database, database_oid, role, schema, resolved_path
+        cache_key = (self.name, endpoint, database, database_oid, role, schema, resolved_path)
+        return SchemaTarget(lock_key, cache_key)
 
     def is_connection_alive(self, conn: Any) -> bool:
         if self.driver.is_closed(conn):
@@ -591,19 +607,20 @@ class PostgreSQLDialect(SQLDialect):
             values,
         )
 
-    def insert_tool_result_artifact(self, cursor: Any, values: tuple[Any, ...]) -> bool:
+    def insert_tool_result_artifact(self, cursor: Any, artifact: ToolResultArtifactInsert) -> bool:
         cursor.execute(
             """
             INSERT INTO tool_result_artifacts
                 (account_id, session_id, owner_user_id, owner_agent_id,
                  artifact_id, output_text, metadata, content_sha256, created_at)
-            VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s)
+            VALUES (%(account_id)s, %(session_id)s, %(owner_user_id)s, %(owner_agent_id)s,
+                    %(artifact_id)s, %(output_text)s, %(metadata)s, %(content_sha256)s, %(created_at)s)
             ON CONFLICT
                 (account_id, session_id, owner_user_id, owner_agent_id, artifact_id)
             DO NOTHING
             RETURNING artifact_id
             """,
-            values,
+            artifact.sql_parameters(),
         )
         return cursor.fetchone() is not None
 

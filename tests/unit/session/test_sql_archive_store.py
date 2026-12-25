@@ -545,9 +545,9 @@ def test_admin_session_cleanup_includes_ownerless_legacy_rows(mock_store):
 
     sql = cur.execute.call_args.args[0]
     params = cur.execute.call_args.args[1]
-    assert "COALESCE(owner_user_id, '') = ''" in sql
-    assert "COALESCE(owner_agent_id, '') = ''" in sql
-    assert params == ("acct-test", "sess1", "test_user", "test_agent")
+    assert "NULLIF(owner_user_id, '') IS NULL" in sql
+    assert "NULLIF(owner_agent_id, '') IS NULL" in sql
+    assert params == ("acct-test", "sess1", "test_user", "test_agent", True)
     conn.commit.assert_called_once()
 
 
@@ -558,17 +558,15 @@ def test_member_session_cleanup_excludes_ownerless_legacy_rows(mock_store):
 
     assert store.delete_session_archives("sess1", ctx) == 1
 
-    sql = cur.execute.call_args.args[0]
-    assert "COALESCE(owner_user_id" not in sql
     assert cur.execute.call_args.args[1] == (
-        "acct-test", "sess1", "test_user", "test_agent",
+        "acct-test", "sess1", "test_user", "test_agent", False,
     )
 
 
 def test_session_owner_lookup_allows_legacy_rows_but_rejects_conflicts(mock_store):
     store, _conn, cur = mock_store
     ctx = _ctx(account_id="acct-test", role=Role.ADMIN)
-    cur.fetchall.return_value = [("", ""), ("test_user", "test_agent")]
+    cur.fetchall.return_value = [(None, None), ("", ""), ("test_user", "test_agent")]
 
     assert store.get_session_owner("sess1", ctx) == ("test_user", "test_agent")
 

@@ -48,6 +48,7 @@ class TenantPurgeService:
             worker_role, = cur.fetchone()
         with pool.schema_connection() as conn, conn.cursor() as cur:
             cur.execute("SELECT pg_advisory_xact_lock(%s)", (0x4F474D5055524745,))
+            pool.sql_dialect.prepare_namespace(cur)
             cur.execute("""CREATE TABLE IF NOT EXISTS tenant_purge_jobs (
                 account_id VARCHAR(128) PRIMARY KEY,
                 job_id VARCHAR(36) NOT NULL UNIQUE,
