@@ -2408,8 +2408,7 @@ def write_memory(
         params["retryInBackground"] = True
     if force_extract:
         params["forceExtract"] = True
-    if wait:
-        params["wait"] = True
+    params["wait"] = bool(wait)
 
     try:
         with billing_scope(
