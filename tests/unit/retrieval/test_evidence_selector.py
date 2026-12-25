@@ -348,9 +348,14 @@ def test_native_unit_receipts_and_embedding_fallback(error):
 
 
 def _hydrate_native(entries, limits=EvidenceLimits()):
-    read = Mock(side_effect=[SimpleNamespace(content_excerpt=item.get("content", ""),
-                                            overview=item.get("overview"), abstract=item.get("abstract"))
-                             for item in entries])
+    read = Mock(side_effect=[
+        RetrievedBlock(
+            item["uri"], category=item.get("category", "memory"), abstract=item.get("abstract"),
+            overview=item.get("overview"), content_excerpt=item.get("content", ""),
+            metadata=item.get("metadata") or {},
+        )
+        for item in entries
+    ])
     items, reads = hydrate_evidence(entries, read, _ctx(), limits)
     return items, {(s["uri"], s.get("unit_key", "")): s for s in reads["sources"]}
 
