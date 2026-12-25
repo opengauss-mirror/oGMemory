@@ -551,10 +551,10 @@ window.billingPanel = (() => {
       draft.edits.forEach(({ index, value }) => { draftFields[index].value = value; });
     } else if (draft) {
       // A newer policy must be reviewed before applying an older draft.
-      const values = draft.edits.map(({ index, value }) => {
+      const values = draft.edits.map(({ index, value, displayValue }) => {
         const field = draftFields[index];
         const label = field.labels?.[0]?.textContent.trim() || field.id;
-        return label + '：' + (value === '' ? '（空）' : value);
+        return label + '：' + (value === '' ? '（空）' : displayValue);
       });
       setStatus('费率规则已变化，旧草稿未自动应用。原输入：' + values.join('；'), 'error');
     }
@@ -565,7 +565,8 @@ window.billingPanel = (() => {
     const baseline = rateDraftBaseline;
     if (rateForm.hidden || !rule || !baseline || baseline.ruleId !== rateSelect.value || baseline.version !== rule.version) return;
     const edits = draftFields.flatMap((field, index) => !field.matches(':disabled') && field.value !== baseline.values[index]
-      ? [{ index, value: field.value }] : []);
+      ? [{ index, value: field.value, displayValue: field instanceof HTMLSelectElement
+        ? field.selectedOptions[0]?.label ?? field.value : field.value }] : []);
     if (edits.length) suspendedRateDraft = { ruleId: baseline.ruleId, version: baseline.version, edits };
   }
 

@@ -327,7 +327,7 @@ async function refresh({resume = true, showLatest = true, key, recheckGate = tru
   }
   if (deferred) el('connection').textContent += ' 原请求已保留。维护结束后请刷新任务状态。';
   activeJob = running?.id || null;
-  if (tracked && tracked.status !== 'running') finishJob(tracked);
+  if (tracked && tracked.status !== 'running') finishJob(tracked, {targetReady:!maintenanceTask});
   if (!running && importGate && showLatest && selectionAtStart === historySelection) {
     if (owner?.kind === 'import') showJob(owner);
     else {
@@ -425,10 +425,14 @@ function presentJob(job, {selectPreflight, submittedArtifact}) {
   if (job.kind === 'preflight' && selectPreflight) applyPlan(job);
   else if (job.kind === 'import') el('phase').textContent = '导入与校验完成';
 }
-function finishJob(job) {
+function finishJob(job, {targetReady = false} = {}) {
   const submittedHere = job.id === (pendingSubmission?.job_id || pendingSubmission?.request_id);
   if (submittedHere) ++historySelection;
   presentJob(job, {selectPreflight:submittedHere, submittedArtifact:pendingSubmission?.artifact_id});
+  // A successful target receipt is published after its maintenance gate opens.
+  // Invalidate the host before the independent status request can fail or time out.
+  if (targetReady && job.status === 'succeeded' && ['import', 'recover'].includes(job.kind))
+    notifyTargetChange({jobs:[job], maintenance:job.maintenance});
   if (submittedHere) {
     if (job.kind === 'import') {
       clearPlan();
@@ -447,7 +451,7 @@ async function watch(id) {
     if (generation !== pollGeneration) return;
     if (job.status !== 'running') {
       activeJob = null;
-      finishJob(job);
+      finishJob(job, {targetReady:true});
       await refresh({showLatest:false}); controls(); return;
     }
     if (job.maintenance?.id === maintenanceTask && job.maintenance?.data_phase === 'restored')

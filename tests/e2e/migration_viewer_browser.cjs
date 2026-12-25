@@ -215,6 +215,51 @@ for (const kind of ['import', 'recover']) {
   });
 }
 
+for (const kind of ['import', 'recover']) {
+  test('a successful ' + kind + ' invalidates the viewer even when the status refresh fails', async t => {
+    const migration = pausedMigration(t, 'status-failure', kind);
+    let failStatus = true, refreshedScopes = 0;
+    const page = await viewer(t, (route, endpoint) => {
+      if (endpoint === 'status' && migration.completed && failStatus)
+        return route.fulfill({status:503,json:{error:'状态暂不可用'}});
+      return migration.api(route, endpoint);
+    }, {}, '/memory-viewer/');
+    const tree = page.locator('#hierarchy-tree');
+    await tree.getByText('tester', {exact:true}).waitFor();
+    await page.evaluate(() => {
+      document.body.dataset.migrationNotifications = '0';
+      window.addEventListener('message', event => {
+        if (event.data?.type === 'memory-migration:target-updated')
+          document.body.dataset.migrationNotifications = String(+document.body.dataset.migrationNotifications + 1);
+        if (event.data?.type === 'test:status-recovered') document.body.dataset.statusRecovered = 'true';
+      });
+    });
+    await page.route(url => url.pathname === '/api/v1/memory-viewer/scope', route => {
+      if (migration.completed) refreshedScopes++;
+      return route.fulfill({json:{account_id:'test',user_id:migration.completed ? 'updated-user' : 'tester',agents:[]}});
+    });
+    await migration.open(page);
+    await page.getByRole('button', {name:'记忆',exact:true}).click();
+    migration.release();
+    const panel = page.frameLocator('#migration-frame');
+    await panel.locator('#error').getByText('状态暂不可用', {exact:false}).waitFor({state:'attached'});
+    await tree.getByText('updated-user', {exact:true}).waitFor({timeout:requestTimeout});
+    assert.equal(await tree.getByText('tester', {exact:true}).count(), 0);
+    assert.equal(refreshedScopes, 1);
+
+    await page.getByRole('link', {name:'导入导出'}).click();
+    failStatus = false;
+    await panel.locator('#retry-status').click();
+    await panel.locator('#history button').getByText('成功', {exact:false}).waitFor();
+    await panel.locator('#history button').evaluate(() => {
+      window.parent.postMessage({type:'test:status-recovered'}, location.origin);
+    });
+    await page.locator('body[data-status-recovered=true]').waitFor({state:'attached'});
+    assert.equal(await page.locator('body').getAttribute('data-migration-notifications'), '1');
+    assert.equal(refreshedScopes, 1);
+  });
+}
+
 test('a durable import and its final receipt notify the viewer only once', async t => {
   let jobs = [];
   const page = await viewer(t, async (route, endpoint) => {
@@ -622,6 +667,7 @@ for (const edited of [false, true]) {
       if (edited) {
         await page.locator('#billing-rate-base').fill('42');
         await page.locator('#billing-rate-step-price').fill('42');
+        if (versionChanged) await page.locator('#billing-rate-exempt').selectOption('true');
       }
 
       // Refresh clears the catalog cache while leaving the old displayed rule and edits intact.
@@ -638,7 +684,8 @@ for (const edited of [false, true]) {
         assert.equal(await page.locator('#billing-rate-step-price').inputValue(), edited && !versionChanged ? '42' : '1');
         const statusText = await page.locator('#billing-status').textContent();
         if (edited && versionChanged) {
-          assert.match(statusText, /旧草稿未自动应用.*基础 Credits：42.*每步 Credits：42/);
+          assert.match(statusText, /旧草稿未自动应用.*配额控制：豁免配额限制（用量仍计费）.*基础 Credits：42.*每步 Credits：42/);
+          assert.doesNotMatch(statusText, /配额控制：true/);
         } else {
           assert.doesNotMatch(statusText, /旧草稿未自动应用/);
         }
