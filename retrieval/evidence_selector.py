@@ -16,6 +16,11 @@ from retrieval.identity import canonical_uri, memory_identity, memory_unit_key
 FATAL_READ_ERRORS = (OperationDeadlineExceededError, UsagePersistenceError)
 
 
+def has_evidence_field_value(block) -> bool:
+    """Return True when any evidence field is present, intentionally treating '' as provided."""
+    return any(getattr(block, field, None) is not None for field in ("abstract", "overview", "content_excerpt"))
+
+
 @dataclass(frozen=True)
 class EvidenceLimits:
     max_candidates: int = 15
@@ -96,7 +101,7 @@ def hydrate_evidence(items, read_memory, ctx, limits=LIMITS, *, read_many=None):
             entry["reason"] = "read_failed"
             entry["error_kind"] = type(exc).__name__
             continue
-        if all(getattr(block, field, None) is None for field in ("abstract", "overview", "content_excerpt")):
+        if not has_evidence_field_value(block):
             entry["reason"] = "read_failed"
             continue
         # compose performs another canonical read after search. A graph score
@@ -364,6 +369,9 @@ def select_evidence_entries(indexed_items, query, max_chars, *, embedder_factory
     def full_cost(item, header):
         return len(header) + header_break(item) + len(item.get("content") or item.get("overview") or "")
 
+    def total_full_chars(pairs):
+        return sum(full_cost(item, header) for item, header in pairs) + max(0, len(pairs) - 1) * len(EVIDENCE_BREAK)
+
     for input_index, item in indexed_items[:limits.max_candidates]:
         if len(_heading(item)) + header_break(item) > max_chars:
             entries.append(record(item, input_index, DeliveryStatus.OUTPUT_BUDGET))
@@ -372,10 +380,7 @@ def select_evidence_entries(indexed_items, query, max_chars, *, embedder_factory
             item = {**item, "content": item["overview"]}
             _write_delivery_diagnostic(item, _DeliveryDiagnostic(source_field="overview"))
         admitted.append((input_index, item))
-    full_chars = sum(
-        full_cost(item, _heading(item))
-        for _, item in admitted
-    ) + max(0, len(admitted) - 1) * len(EVIDENCE_BREAK)
+    full_chars = total_full_chars([(item, _heading(item)) for _, item in admitted])
     all_fit = full_chars <= max_chars
     for index, (input_index, item) in enumerate(admitted):
         header = _heading(item)
@@ -401,10 +406,10 @@ def select_evidence_entries(indexed_items, query, max_chars, *, embedder_factory
         full_chars -= full_cost(item, header) + len(EVIDENCE_BREAK)
         all_fit = full_chars <= max_chars
         entries.append(record(item, plan.input_index, DeliveryStatus.OUTPUT_BUDGET))
-    candidates, rankings = [], {}
-    if not all_fit:
+    def sample_lexical(active_plans):
+        candidates, rankings = [], {}
         query_terms = _terms(query)
-        for plan in plans:
+        for plan in active_plans:
             if not plan.blocks:
                 continue
             for block in plan.blocks:
@@ -412,13 +417,15 @@ def select_evidence_entries(indexed_items, query, max_chars, *, embedder_factory
                 overlap = len(query_terms & _terms(text)) / max(1, len(query_terms))
                 candidates.append(_ScoredPassage(plan.input_index, block, text, overlap))
             rankings[plan.input_index] = "lexical"
-    if len(candidates) > limits.max_blocks:
-        ranked = sorted(candidates, key=lambda candidate: -candidate.lexical_overlap)
-        focused = ranked[:limits.max_blocks // 2]
-        rest = [candidate for candidate in candidates if candidate not in focused]
-        count = limits.max_blocks - len(focused)
-        candidates = focused + [rest[index * len(rest) // count] for index in range(count)]
-    scores = {(c.input_index, c.passage.start): c.lexical_overlap for c in candidates}
+        if len(candidates) > limits.max_blocks:
+            ranked = sorted(candidates, key=lambda candidate: -candidate.lexical_overlap)
+            focused = ranked[:limits.max_blocks // 2]
+            rest = [candidate for candidate in candidates if candidate not in focused]
+            count = limits.max_blocks - len(focused)
+            candidates = focused + [rest[index * len(rest) // count] for index in range(count)]
+        return candidates, rankings, {(c.input_index, c.passage.start): c.lexical_overlap for c in candidates}
+
+    candidates, rankings, scores = ([], {}, {}) if all_fit else sample_lexical(plans)
     if candidates and query and embedder_factory:
         ranked = sorted(candidates, key=lambda candidate: -candidate.lexical_overlap)
         focused = ranked[:limits.max_embedding_blocks // 2]

@@ -1,4 +1,5 @@
 from dataclasses import replace
+from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
@@ -8,6 +9,7 @@ from core.models import RequestContext, RetrievedBlock
 from providers.token_tracker import UsagePersistenceError
 from retrieval.context_reader import ContextReader
 from retrieval.decision_sources import invalid_passage_sources, passage_snapshot
+from retrieval.evidence_selector import has_evidence_field_value
 from service.api import ReadAPI
 
 CTX = RequestContext("acct", "user", "agent", "session", "trace")
@@ -41,6 +43,21 @@ def test_recheck_uses_original_requests_and_compares_authorized_targets_and_back
     assert invalid_passage_sources(snapshots, read_many, CTX) == {target, background}
 
 
+@pytest.mark.parametrize("field", ["abstract", "overview"])
+def test_summary_snapshot_checks_exact_uri_and_overview_without_body(field):
+    key, alias = ("ctx://acct/note", None), ("ctx://acct/alias", None)
+    block = RetrievedBlock(key[0], **{field: "summary"})
+    snapshot = passage_snapshot(block)
+    assert snapshot is not None and snapshot.content == ""
+    assert invalid_passage_sources({key: snapshot, alias: snapshot}, Mock(return_value={key: block, alias: block}), CTX) == set()
+    malformed = replace(block, metadata=["malformed"])
+    assert passage_snapshot(malformed) is passage_snapshot(replace(block, metadata=[])) is None
+    for changed in (replace(block, overview="new"), replace(block, uri=key[0] + "/content.md"), malformed):
+        read = Mock(return_value={key: changed, alias: block})
+        assert invalid_passage_sources({key: snapshot, alias: snapshot}, read, CTX) == {key}
+    assert passage_snapshot(RetrievedBlock(key[0])) is passage_snapshot(replace(block, category="tool")) is None
+
+
 def test_revoked_access_invalidates_an_unchanged_body():
     block = RetrievedBlock("ctx://other/note", content_excerpt="body")
     fs = Mock()
@@ -67,6 +84,29 @@ def test_missing_or_failed_batch_invalidates_all_inputs(result):
     key = ("ctx://acct/note", None)
     snapshot = passage_snapshot(RetrievedBlock(key[0], content_excerpt="body"))
     assert invalid_passage_sources({key: snapshot}, Mock(side_effect=[result]), CTX) == {key}
+
+
+def test_batch_read_mapping_get_oserror_invalidates_all_inputs():
+    safe_key, other_key = ("ctx://acct/safe", None), ("ctx://acct/other", None)
+    safe, other = RetrievedBlock(safe_key[0], content_excerpt="safe"), RetrievedBlock(other_key[0], content_excerpt="other")
+    snapshots = {safe_key: passage_snapshot(safe), other_key: passage_snapshot(other)}
+    assert invalid_passage_sources(snapshots, Mock(return_value={safe_key: safe, other_key: other}), CTX) == set()
+    get_mock = Mock(side_effect=OSError("map get failed"))
+    bad_map = type("BadReadMap", (dict,), {"get": get_mock})()
+    read_many = Mock(return_value=bad_map)
+    assert invalid_passage_sources(snapshots, read_many, CTX) == {safe_key, other_key}
+    read_many.assert_called_once_with([safe_key, other_key], CTX)
+    get_mock.assert_called_once()
+
+
+@pytest.mark.parametrize("error", [UsagePersistenceError("ledger"), OperationDeadlineExceededError("deadline")])
+def test_batch_read_mapping_get_fatal_error_propagates(error):
+    key = ("ctx://acct/safe", None)
+    snapshot = passage_snapshot(RetrievedBlock(key[0], content_excerpt="safe"))
+    bad_map = type("BadReadMap", (dict,), {"get": Mock(side_effect=error)})()
+    with pytest.raises(type(error)) as caught:
+        invalid_passage_sources({key: snapshot}, Mock(return_value=bad_map), CTX)
+    assert caught.value is error
 
 
 @pytest.mark.parametrize("error", [UsagePersistenceError("ledger"), OperationDeadlineExceededError("deadline")])
@@ -108,3 +148,13 @@ def test_whole_node_tracks_unit_revisions_without_body_changes(category, version
     before = passage_snapshot(block)
     meta["agent_memory"] = {"units": {"batch": {"revision": 2}}}
     assert before is not None and passage_snapshot(block) != before
+
+
+@pytest.mark.parametrize("field", ["abstract", "overview", "content_excerpt"])
+def test_has_evidence_field_value_and_snapshot_guards(field):
+    empty, plain = RetrievedBlock("ctx://acct/note", **{field: ""}), SimpleNamespace(**{field: ""})
+    assert has_evidence_field_value(empty) and has_evidence_field_value(plain)
+    assert not has_evidence_field_value(RetrievedBlock("ctx://acct/note"))
+    assert not has_evidence_field_value(SimpleNamespace())
+    assert passage_snapshot(empty) is not None
+    assert passage_snapshot(plain) is passage_snapshot(replace(empty, metadata=["bad"])) is None
