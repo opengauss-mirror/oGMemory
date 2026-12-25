@@ -140,12 +140,45 @@ window.sharedSpaces = (() => {
     for (const section of root.querySelectorAll('.space-heading, .space-layout')) section.inert = value;
   };
 
+  function clearDraftCopy() {
+    $('#space-draft-copy')?.remove();
+  }
+
+  function showDraftCopy(edits) {
+    clearDraftCopy();
+    if (!migrationTargetReady || (!edits.forms.length && !edits.otherDrafts)) return;
+    const lines = [];
+    for (const form of edits.forms) {
+      if (form.dataset.spaceForm === 'members') continue;
+      const values = savingSnapshots.has(form) ? JSON.parse(savingSnapshots.get(form)) : [...new FormData(form)];
+      for (const [name, value] of values) {
+        const field = form.elements.namedItem(name);
+        lines.push((field?.dataset?.fieldLabel || name) + '：' + value);
+      }
+    }
+    for (const [id, draft] of model.drafts) {
+      lines.push('团队空间：' + id);
+      for (const member of draft.members) lines.push(member.principal + '：' + member.role);
+    }
+    const label = document.createElement('label');
+    label.id = 'space-draft-copy';
+    label.className = 'space-form';
+    label.textContent = '未保存草稿（仅供查看、复制；刷新后请重新录入）';
+    const copy = document.createElement('textarea');
+    copy.readOnly = true;
+    copy.rows = 4;
+    copy.value = lines.join('\n');
+    label.append(copy);
+    $('#space-message').after(label);
+  }
+
   function staleNotice() {
     const edits = changedEdits();
     const draft = edits.forms.length || edits.otherDrafts;
     message(draft
       ? '迁移后团队空间数据已失效。未保存的更改已保留；请在目标业务开放后点击刷新，并确认放弃更改。'
       : '迁移后团队空间数据待刷新，请在目标业务开放后点击刷新。', true);
+    showDraftCopy(edits);
   }
 
   function suspendMigration() {
@@ -164,6 +197,7 @@ window.sharedSpaces = (() => {
   }
 
   function clearMigrationReadState() {
+    clearDraftCopy();
     const id = model.space?.space_id;
     Object.assign(model, { spaces: [], space: id ? { space_id: id, name: id } : null,
       scope: {}, page: {}, pagers: {}, members: [], rule: null, source: null, searchActive: false });
@@ -292,7 +326,8 @@ window.sharedSpaces = (() => {
         const names = { create: '团队空间', members: '成员', source: '来源贡献', settings: '团队配置', rule: '规则', acl: '读取权限' };
         const changed = [...new Set([...forms.map((form) => names[form.dataset.spaceForm]), ...(otherDrafts ? ['成员'] : [])])];
         const accepted = await confirmAction({ title: '放弃未保存的更改？', name: changed.join('、'),
-          impact: '这些更改尚未保存。放弃后将恢复已保存内容。', cancelText: '继续编辑', confirmText: '放弃更改' }, trigger, async () => {
+          impact: migrationStale ? '这些更改尚未保存。保留后可查看、复制草稿；放弃后读取最新团队空间。' : '这些更改尚未保存。放弃后将恢复已保存内容。',
+          cancelText: migrationStale ? '保留草稿' : '继续编辑', confirmText: '放弃更改' }, trigger, async () => {
           if (!shouldApply()) return;
           discardEdits(forms, { preserveMembers, currentOnly });
           await action();
@@ -394,6 +429,7 @@ window.sharedSpaces = (() => {
   }
 
   function reset() {
+    clearDraftCopy();
     migrationGeneration += 1;
     migrationLoad = null;
     migrationStale = !migrationTargetReady;
@@ -425,11 +461,17 @@ window.sharedSpaces = (() => {
       clearMigrationReadState();
       migrationStale = false;
       migrationLoad = (async () => {
+        let listReady = false;
         try {
-          const result = await load();
+          model.epoch += 1;
+          pager('space', true);
+          const result = await loadSpaces(0, true, () => { listReady = true; });
           if (generation !== migrationGeneration) return false;
-          if (result) setMigrationInert(false);
-          else { migrationStale = true; clearMigrationReadState(); staleNotice(); }
+          // A fresh list is safe even if the selected detail or tab failed.
+          // Keep the specific read error and permit switching/retry instead
+          // of clearing fresh navigation and presenting a stale-gate notice.
+          if (listReady) setMigrationInert(false);
+          else { migrationStale = true; clearMigrationReadState(); }
           return result;
         } finally {
           if (generation === migrationGeneration) migrationLoad = null;
@@ -442,7 +484,7 @@ window.sharedSpaces = (() => {
     return loadSpaces(0, true);
   }
 
-  async function loadSpaces(index, selectSpace = false) {
+  async function loadSpaces(index, selectSpace = false, onListReady) {
     const sequence = ++model.listSequence;
     const epoch = model.epoch;
     const state = pager('space');
@@ -453,6 +495,7 @@ window.sharedSpaces = (() => {
       if (sequence !== model.listSequence) return;
       model.spaces = page.items || [];
       receivePage('space', index, page);
+      onListReady?.();
       setConnection(true);
       renderSpaces();
       if (selectSpace && epoch === model.epoch) {

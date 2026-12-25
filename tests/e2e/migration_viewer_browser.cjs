@@ -664,7 +664,7 @@ for (const focusCase of ['success', 'failed', 'no-dialog', 'hidden-view']) {
   });
 }
 
-for (const submitting of [false, true]) test('migration protects same-scope billing editor / submitted=' + submitting, async t => {
+for (const submitting of [false, true, 'before', 'conflict']) test('migration protects same-scope billing editor / submitted=' + submitting, async t => {
   const migration = pausedMigration(t, 'rate-target-change', 'import', false);
   let gateOpen = false, pricingReads = 0;
   const page = await viewer(t, (route, endpoint) => {
@@ -708,7 +708,7 @@ for (const submitting of [false, true]) test('migration protects same-scope bill
       await heldWrite;
       rule.version = 2;
       rule.base_credits_decimal = '42';
-      return route.fulfill({json:{}});
+      return submitting === 'conflict' ? route.fulfill({status:409,json:{error:'版本冲突'}}) : route.fulfill({json:{}});
     });
     await Promise.all([
       page.waitForRequest(req => req.method() === 'PUT' && new URL(req.url()).pathname === '/api/v1/admin/billing/policy',
@@ -716,12 +716,19 @@ for (const submitting of [false, true]) test('migration protects same-scope bill
       page.locator('#billing-rate-save').click(),
     ]);
   }
+  const beforeMigration = submitting === 'before' || submitting === 'conflict';
+  let pendingReload, reloadRequest;
+  if (beforeMigration) {
+    pendingReload = await pauseNextRequest(t, page, apiEndpoint('pricing'),
+      route => route.fulfill({json:{rate_card_version:1,rules:[{...rule,formula:'late-rate'}],capabilities:[capability]}}));
+    reloadRequest = await pendingReload.captureDuring(() => releaseWrite());
+  }
   migration.release();
   await page.locator('#directory-refresh-status').getByText('目标业务尚未确认开放', {exact:false}).waitFor();
   assert.equal(await page.locator('#billing-body').isVisible(), false);
   await page.locator('#billing-refresh').click();
   assert.equal(pricingReads, before);
-  if (submitting) {
+  if (submitting && !beforeMigration) {
     const response = page.waitForResponse(res => res.request().method() === 'PUT'
       && new URL(res.url()).pathname === '/api/v1/admin/billing/policy', {timeout:requestTimeout});
     releaseWrite();
@@ -735,10 +742,15 @@ for (const submitting of [false, true]) test('migration protects same-scope bill
   await page.frameLocator('#migration-frame').locator('#retry-status').evaluate(button => button.click());
   await pricing.getByText('stable-rule').waitFor();
   assert.equal(await page.locator('#billing-rate-base').inputValue(), '42');
-  assert.equal(pricingReads, before + Number(submitting));
+  assert.equal(pricingReads, before + Number(Boolean(submitting)));
+  if (pendingReload) {
+    await pendingReload.releaseAndWait(reloadRequest);
+    await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+    assert.equal(await pricing.getByText('late-rate').count(), 0);
+  }
 });
 
-test('billing topup completed during migration suspension refreshes verified wallet once', async t => {
+for (const beforeMigration of [false, true, 'pricing']) test('billing topup reload survives migration / before=' + beforeMigration, async t => {
   const migration = pausedMigration(t, 'wallet-target', 'import', false);
   let gateOpen = false, walletReads = 0, balance = 10;
   const page = await viewer(t, (route, endpoint) => {
@@ -752,7 +764,14 @@ test('billing topup completed during migration suspension refreshes verified wal
     route.fulfill({json:{account_id:'test',user_id:'tester',agents:[],role:'ROOT',
       role_control_active:true,billing_enabled:true}}));
   const apiEndpoint = endpoint => url => url.pathname === '/api/v1/billing/' + endpoint;
-  await page.route(apiEndpoint('pricing'), route => route.fulfill({json:{rules:[]}}));
+  let pricingReads = 0;
+  const rule = {editable:true,rate_card_id:'test-card',meter_key:'op.memory.search',billing_mode:'*',
+    sub_operation:'*',version:1,unit_label:'次',metric:'calls',editable_metrics:['calls'],
+    base_credits_decimal:'1',unit_step_decimal:'1',step_credits_decimal:'1',formula:'stable-rate'};
+  await page.route(apiEndpoint('pricing'), route => {
+    pricingReads++;
+    return route.fulfill({json:{rules:[rule]}});
+  });
   await page.route(apiEndpoint('summary'), route => route.fulfill({json:{breakdown:[]}}));
   await page.route(apiEndpoint('usage'), route => route.fulfill({json:{total_credits:10,series:[]}}));
   await page.route(apiEndpoint('quota'), route => route.fulfill({json:{}}));
@@ -785,20 +804,131 @@ test('billing topup completed during migration suspension refreshes verified wal
       {timeout:requestTimeout}),
     page.locator('#billing-topup-submit').click(),
   ]);
+  let pendingReload, reloadRequest;
+  if (beforeMigration === true) {
+    pendingReload = await pauseNextRequest(t, page, apiEndpoint('ledger'),
+      route => route.fulfill({json:{quota:{balance_credits:11},ledger:{entries:[]}}}));
+    reloadRequest = await pendingReload.captureDuring(() => releaseWrite());
+  }
+  if (beforeMigration === 'pricing') {
+    await page.locator('#billing-tab-pricing').click();
+    await page.locator('#billing-pricing-wrap').getByText('stable-rate').waitFor();
+    await page.locator('#billing-rate-base').fill('42');
+  }
+  const beforePricing = pricingReads;
   migration.release();
   await page.locator('#directory-refresh-status').getByText('目标业务尚未确认开放', {exact:false}).waitFor();
-  const response = page.waitForResponse(res => res.request().method() === 'POST'
-    && new URL(res.url()).pathname === path, {timeout:requestTimeout});
-  releaseWrite();
-  await (await response).finished();
+  if (beforeMigration !== true) {
+    const response = page.waitForResponse(res => res.request().method() === 'POST'
+      && new URL(res.url()).pathname === path, {timeout:requestTimeout});
+    releaseWrite();
+    await (await response).finished();
+  }
   await page.waitForFunction(() => document.querySelector('#billing-status').textContent.includes('已为 test 入账'));
   assert.equal(await page.locator('#billing-status').isVisible(), false);
   assert.equal(walletReads, before);
   gateOpen = true;
   await page.frameLocator('#migration-frame').locator('#retry-status').evaluate(button => button.click());
+  if (beforeMigration === 'pricing') {
+    await page.locator('#billing-pricing-wrap').getByText('stable-rate').waitFor();
+    assert.equal(await page.locator('#billing-rate-base').inputValue(), '42');
+    assert.equal(pricingReads, beforePricing);
+    await page.locator('#billing-tab-wallet').click();
+  }
   await wallet.getByText('15.000 Credits').waitFor();
   assert.equal(walletReads, before + 1);
   assert.equal(await page.locator('#billing-topup-amount').inputValue(), '');
+  if (pendingReload) {
+    await pendingReload.releaseAndWait(reloadRequest);
+    await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+    assert.equal(await wallet.textContent(), '15.000 Credits');
+  }
+});
+
+test('historical billing tabs reveal no pre-migration read results when refresh fails', async t => {
+  const migration = pausedMigration(t, 'billing-history');
+  const page = await viewer(t, migration.api, {}, '/memory-viewer/');
+  await page.locator('#hierarchy-tree').getByText('tester', {exact:true}).waitFor();
+  await page.evaluate(() => sessionStorage.setItem('ogmemory-viewer-api-key', 'test-key'));
+  await page.route(url => url.pathname === '/api/v1/memory-viewer/scope', route =>
+    route.fulfill({json:{account_id:'test',user_id:'tester',agents:[],role:'ROOT',
+      role_control_active:true,billing_enabled:true}}));
+  const apiEndpoint = endpoint => url => url.pathname === '/api/v1/billing/' + endpoint;
+  const rule = {editable:true,rate_card_id:'test-card',meter_key:'op.memory.search',billing_mode:'*',
+    sub_operation:'*',version:1,unit_label:'次',metric:'calls',editable_metrics:['calls'],
+    base_credits_decimal:'1',unit_step_decimal:'1',step_credits_decimal:'1',formula:'old-rate'};
+  const cursors = [];
+  await page.route(apiEndpoint('pricing'), route => migration.completed
+    ? route.fulfill({status:503,json:{error:'pricing failed'}})
+    : route.fulfill({json:{rules:[rule]}}));
+  await page.route(apiEndpoint('summary'), route => migration.completed
+    ? route.fulfill({status:503,json:{error:'summary failed'}})
+    : route.fulfill({json:{breakdown:[]}}));
+  await page.route(apiEndpoint('quota'), route => route.fulfill({json:{limit_credits:100,usage_pct:42}}));
+  await page.route(apiEndpoint('usage'), route => {
+    const params = new URL(route.request().url()).searchParams;
+    if (params.get('granularity') !== 'raw') return route.fulfill({json:{total_credits:10,series:[]}});
+    cursors.push(params.get('cursor'));
+    return migration.completed ? route.fulfill({status:503,json:{error:'usage failed'}})
+      : route.fulfill({json:{next_cursor:'old-cursor',events:[{event_id:'old-event',user_id:'old-user',meter_key:'op.memory.search'}]}});
+  });
+  await page.route(apiEndpoint('ledger'), route => {
+    const params = new URL(route.request().url()).searchParams;
+    if (migration.completed) {
+      assert.equal(params.get('cursor'), null);
+      return route.fulfill({status:503,json:{error:'wallet failed'}});
+    }
+    return route.fulfill({json:{quota:{balance_credits:10},ledger:{truncated:true,next_cursor:'old-ledger',
+      entries:[{entry_type:'topup',note:'old-ledger-entry'}]}}});
+  });
+  await page.reload();
+  await page.locator('#hierarchy-tree').getByText('tester', {exact:true}).waitFor();
+  await migration.open(page);
+  await page.locator('.app-sidebar [data-view="billing"]').click();
+  await page.locator('#billing-kpi-credits').getByText('10.0 Credits').waitFor();
+  await page.locator('#billing-tab-usage').click();
+  const usage = page.locator('#billing-usage-wrap');
+  await usage.getByText('old-user').waitFor();
+  await page.locator('#billing-usage-next').click();
+  await page.locator('#billing-usage-page').getByText('第 2 页').waitFor();
+  await usage.getByRole('button').click();
+  await page.locator('#billing-detail-dialog').waitFor();
+  await page.keyboard.press('Escape');
+  await page.locator('#billing-tab-wallet').click();
+  await page.locator('#billing-ledger-wrap').getByText('old-ledger-entry').waitFor();
+  await page.locator('#billing-ledger-wrap + .billing-pager').getByRole('button', {name:'下一页'}).click();
+  await page.locator('#billing-ledger-wrap + .billing-pager').getByText('第 2 页').waitFor();
+  await page.locator('#billing-tab-pricing').click();
+  await page.locator('#billing-pricing-wrap').getByText('old-rate').waitFor();
+  await page.locator('#billing-rate-base').fill('42');
+  const scopeResponse = page.waitForResponse(res => new URL(res.url()).pathname === '/api/v1/memory-viewer/scope',
+    {timeout:requestTimeout});
+  migration.release();
+  await (await scopeResponse).finished();
+  await page.locator('#directory-refresh-status').waitFor({state:'hidden'});
+  await page.locator('#billing-body').waitFor();
+  assert.equal(await page.locator('#billing-rate-base').inputValue(), '42');
+  await page.locator('#billing-tab-usage').click();
+  await page.locator('#billing-status').getByText('usage failed').waitFor();
+  assert.equal(await usage.getByText('old-user').count(), 0);
+  assert.deepEqual(cursors, [null,'old-cursor',null]);
+  assert.equal(await page.locator('#billing-detail-fields').textContent(), '');
+  assert.equal(await page.locator('#billing-usage-page').textContent(), '');
+  assert(await page.locator('#billing-usage-next').isDisabled());
+  await page.locator('#billing-tab-wallet').click();
+  await page.locator('#billing-status').getByText('wallet failed').waitFor();
+  assert.equal(await page.locator('#billing-wallet-balance').textContent(), '');
+  assert.equal(await page.locator('#billing-ledger-wrap').textContent(), '');
+  assert.equal(await page.locator('#billing-ledger-wrap + .billing-pager').isVisible(), false);
+  await page.locator('#billing-tab-overview').click();
+  await page.locator('#billing-status').getByText('summary failed').waitFor();
+  assert.equal(await page.locator('#billing-kpi-credits').textContent(), '');
+  assert.equal(await page.locator('#billing-quota-fill').evaluate(el => el.parentElement.hidden), true);
+  await page.locator('#billing-tab-pricing').click();
+  await page.locator('#billing-status').getByText('pricing failed').waitFor();
+  assert.equal(await page.locator('#billing-pricing-wrap').textContent(), '');
+  assert.equal(await page.locator('#billing-rate-form').isVisible(), false);
+  assert.equal(await page.locator('#billing-rate-base').inputValue(), '42');
 });
 
 test('late billing read and export from an invalidated directory cannot restore old data', async t => {
@@ -990,19 +1120,72 @@ for (const dirty of [false, true]) {
       gateOpen = true;
       await page.frameLocator('#migration-frame').locator('#retry-status').evaluate(button => button.click());
       await page.waitForFunction(() => migrationTargetReady);
+      const draftCopy = page.locator('#space-draft-copy textarea');
+      await draftCopy.waitFor();
+      assert.match(await draftCopy.inputValue(), /user:old-member：manager/);
+      assert(await draftCopy.evaluate(el => el.readOnly));
+      await draftCopy.focus();
+      assert(await draftCopy.evaluate(el => document.activeElement === el));
+      assert(await page.locator('.space-layout').evaluate(el => el.inert));
       await page.locator('#refresh-button').click();
-      await page.getByRole('button', {name:'继续编辑'}).click();
+      await page.getByRole('button', {name:'保留草稿'}).click();
+      assert.match(await draftCopy.inputValue(), /user:old-member：manager/);
       assert.equal(freshReads, 0);
       await page.locator('#refresh-button').click();
       await page.getByRole('button', {name:'放弃更改'}).click();
     }
     await header.getByText('New Team').waitFor();
+    assert.equal(await page.locator('#space-draft-copy').count(), 0);
     await page.locator('#space-members').getByText('new-member', {exact:false}).waitFor();
     assert.equal(await page.locator('#space-members').getByText('old-member', {exact:false}).count(), 0);
     assert.equal(await page.locator('#space-picker').locator('option:checked').textContent(), 'New Team');
     assert(freshReads >= 3);
   });
 }
+
+for (const failAt of ['list', 'detail', 'tab']) test('team refresh preserves concrete read failure and safe navigation / ' + failAt, async t => {
+  const migration = pausedMigration(t, 'team-partial-' + failAt);
+  const page = await viewer(t, migration.api, {}, '/memory-viewer/');
+  await page.locator('#hierarchy-tree').getByText('tester', {exact:true}).waitFor();
+  let fail = true;
+  await page.route(url => url.pathname.startsWith('/management/spaces'), route => {
+    const url = new URL(route.request().url());
+    const fresh = migration.completed;
+    const space = {space_id:'team',name:fresh ? 'New Team' : 'Old Team',owner_user_id:'tester',members:[],sources:[]};
+    const other = {...space,space_id:'other',name:'Other Team'};
+    const id = url.searchParams.get('space_id');
+    const kind = url.pathname === '/management/spaces' ? (id ? 'detail' : 'list')
+      : url.pathname.endsWith('/items') ? 'tab' : 'other';
+    if (fresh && fail && kind === failAt && id !== 'other' && !url.pathname.includes('/other/'))
+      return route.fulfill({status:503,json:{error:'具体读取失败-' + failAt}});
+    if (url.pathname.endsWith('/permissions')) return route.fulfill({json:{capabilities:{}}});
+    if (url.pathname !== '/management/spaces') return route.fulfill({json:{items:[]}});
+    return route.fulfill({json:id ? {space:id === 'other' ? other : space} : {items:[space,other]}});
+  });
+  await migration.open(page);
+  await page.locator('.app-sidebar [data-view="spaces"]').click();
+  await page.locator('#space-header').getByText('Old Team').waitFor();
+  await page.locator('#space-body .space-cards').waitFor();
+  migration.release();
+  await page.locator('#space-message').getByText('具体读取失败-' + failAt).waitFor();
+  if (failAt === 'list') {
+    assert(await page.locator('.space-layout').evaluate(el => el.inert));
+    fail = false;
+    await page.locator('#refresh-button').click();
+    await page.locator('#space-header').getByText('New Team').waitFor();
+  } else {
+    const picker = page.locator('#space-picker');
+    await page.waitForFunction(() => !document.querySelector('.space-layout').inert);
+    assert.equal(await page.locator('#space-message').textContent(), '具体读取失败-' + failAt);
+    if (failAt === 'tab') {
+      await page.locator('#space-tab-members').click();
+      await page.locator('#space-members').waitFor();
+    }
+    await picker.selectOption('other');
+    await page.locator('#space-header').getByText('Other Team').waitFor();
+  }
+  assert.equal(await page.locator('#space-header').getByText('Old Team').count(), 0);
+});
 
 test('a delayed migration login cannot clear a team space draft without confirmation', async t => {
   let releaseLogin;
