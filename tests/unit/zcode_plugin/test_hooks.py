@@ -286,7 +286,7 @@ def test_trace_redacts_cli_tokens_before_persistence(tmp_path):
 
 
 def test_plugin_bundles_shared_redaction_rules():
-    expected = ROOT / "skills/trace_redaction_rules.json"
+    expected = ROOT / "core/trace_redaction_rules.json"
     bundled = SCRIPTS / expected.name
     assert json.loads(bundled.read_text(encoding="utf-8")) == json.loads(expected.read_text(encoding="utf-8"))
 

@@ -36,7 +36,7 @@ def recall_scenario(account_id, store, *, scores, revision, query, content):
     service._get_context_fs = lambda: fs
     service.get_read_api = lambda: SimpleNamespace(
         read_memory=reader.read, read_memories=reader.read_many, search_memory=search_memory,
-        prepare_query_vector=lambda query: [1.0])
+        prepare_query_vector=lambda query, **kwargs: [1.0])
     service._read_profile = lambda ctx: ""
     service._collect_archives = lambda *args: ([], [])
     service._get_session_state = lambda *args, **kwargs: SessionWindowState()

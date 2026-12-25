@@ -120,6 +120,7 @@ class RecallObservation:
         self.clipped_hits, self.score_gap = set(), set()
         self.message_input = self.message_text = None
         self.working_text, self.budget, self.budget_dropped = "", 0, False
+        self._message: dict | None = None
         self.replay = {"snapshot_available": False, "missing_reason": "no_retained_snapshot"}
 
     def record_graph_supplement(self, search_stats):
@@ -142,20 +143,51 @@ class RecallObservation:
             ]
 
     def start_message(self, available_tokens, has_working_set):
-        diagnostics = self.replay["message"] = dict(
+        self._message = self.replay["message"] = dict(
             budget=available_tokens, has_working_set=has_working_set,
             retrieval="skipped", render="skipped", used_tokens=0, joined=False, returned=False,
             renderer="message-context-v1", recomputable=False, missing_reason="no_message_snapshot")
-        return diagnostics
 
-    def record_message_render(self, context):
-        self.replay["message"].update(
+    def record_message_retrieval(self, message_evidence, *, status=None):
+        if self._message is None:
+            return
+        if status is not None:
+            self._message["retrieval"] = status
+        if message_evidence is not None:
+            self.message_input = message_evidence
+            self._message["retrieval"] = "found" if message_evidence.evidence else "empty"
+
+    def record_message_budget(self, max_chars, heading):
+        if self._message is None:
+            return
+        self._message.update(max_chars=max_chars, heading=heading)
+        if max_chars <= 0:
+            self._message["render_skip_reason"] = "character_budget"
+
+    def record_message_render(self, context, *, used_tokens=0):
+        if self._message is None:
+            return
+        self._message.update(
             render="rendered" if context.text else "empty",
             rendered_count=len(context.blocks),
             shortened_count=len(context.diagnostics["shortened_unit_ids"]),
             budget_skipped_count=sum(g["reason"] == "character_budget" for g in context.diagnostics["skipped_groups"]),
         )
+        if used_tokens:
+            self._message["used_tokens"] = used_tokens
         self.message_text = context.text
+
+    def record_message_render_failed(self):
+        if self._message is not None:
+            self._message["render"] = "failed"
+
+    def record_message_join(self, *, joined: bool):
+        if self._message is None:
+            return
+        if joined:
+            self._message["joined"] = True
+        else:
+            self._message["join_skip_reason"] = "character_budget"
 
     def record_working_set(self, working_set_msg, delivery_stats):
         self.replay["working_set"] = "rendered" if working_set_msg else "empty"
@@ -165,6 +197,14 @@ class RecallObservation:
                 "passage_count", "output_budget_chars", "output_chars",
             ) if k in delivery_stats
         }
+
+    def record_working_set_failed(self, exc):
+        self.replay["working_set"] = "failed"
+        self.failure(exc)
+
+    def finish_compose(self, working_set_msg):
+        self.working_text = working_set_msg
+        self.replay["assembly"] = "fallback"
 
     def hydrated(self, lane, items, hydrated, stats):
         # Selection overwrites the reason on the shared diagnostics.
@@ -397,17 +437,26 @@ class RecallObservation:
     def include_feedback_ids(self) -> bool:
         return self.params.get("include_feedback_ids") is True or self.params.get("includeFeedbackIds") is True
 
-    def feedback_id_overhead(self, *, hit_count: int = 0) -> int:
-        """Exact serialized character overhead reserved when optional feedback IDs will be appended."""
-        if not self.include_feedback_ids():
-            return 0
-        extra = {"retrieval_id": "0" * 32} | (
-            {"request_id": self.ctx.trace_id, "item_id": "0" * 32} if self.channel == "mcp_read" else {}
-        )
-        overhead = len(json.dumps(extra, ensure_ascii=False))
-        if self.channel == "mcp_search" and hit_count > 0:
-            overhead += hit_count * len(json.dumps({"item_id": "0" * 32}, ensure_ascii=False))
-        return overhead
+    def _attach_mcp_feedback_ids(self, target, retrieval_id, item_ids):
+        target["retrieval_id"] = retrieval_id
+        if self.channel == "mcp_search":
+            for row, item_id in zip(target["hits"], item_ids):
+                row["item_id"] = item_id
+        elif self.channel == "mcp_read":
+            target["request_id"] = self.ctx.trace_id
+            target["item_id"] = item_ids[0]
+
+    def with_placeholder_feedback_ids(self, response):
+        """Assemble a candidate MCP response with equal-length placeholder IDs for budget sizing."""
+        placeholder = "0" * 32
+        candidate = dict(response)
+        if self.channel == "mcp_search":
+            candidate["hits"] = [dict(row) for row in response["hits"]]
+            item_ids = [placeholder] * len(candidate["hits"])
+        else:
+            item_ids = [placeholder]
+        self._attach_mcp_feedback_ids(candidate, placeholder, item_ids)
+        return candidate
 
     def _bind_host(self, manifest, response):
         host = current_host(self.store, self.ctx, manifest["run_id"])
@@ -459,16 +508,14 @@ class RecallObservation:
             self._bind_host(manifest, response)
             self.store.save_manifest(self.ctx, manifest, generation=self.generation)
             if response is not None and emit_ids and self.include_feedback_ids():
-                response["retrieval_id"] = manifest["retrieval_id"]
                 if self.channel == "compose":
+                    response["retrieval_id"] = manifest["retrieval_id"]
                     response["items"] = [{k: item[k] for k in ("item_id", "uri", "unit_key", "fragment_hash")}
                                          for item in manifest["items"] if item["returned"]]
-                elif self.channel == "mcp_search":
-                    for row, item in zip(response["hits"], manifest["items"]):
-                        row["item_id"] = item["item_id"]
-                elif self.channel == "mcp_read":
-                    response["request_id"] = self.ctx.trace_id
-                    response["item_id"] = manifest["items"][0]["item_id"]
+                else:
+                    self._attach_mcp_feedback_ids(
+                        response, manifest["retrieval_id"], [item["item_id"] for item in manifest["items"]],
+                    )
             return manifest["retrieval_id"]
         except Exception as exc:
             self._missing(self.channel, exc)

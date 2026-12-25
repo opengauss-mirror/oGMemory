@@ -47,7 +47,7 @@ def failure_code(event):
         error = value.get("error")
         code = value.get("error_code") or (error.get("code") if isinstance(error, dict) else None)
         if code != "tool_failure" and _is_error_code(code) and re.fullmatch(r"[A-Za-z0-9_.-]{1,64}", str(code)):
-            from skills.sanitizer import sanitize_trace_text
+            from core.trace_redaction import sanitize_trace_text
 
             return str(code) if sanitize_trace_text(str(code)) == str(code) else "tool_failure"
     return "tool_failure"

@@ -1301,8 +1301,7 @@ def query_memory(
     max_chars = _configured_max_response_chars(service)
     response = _truncate_query_payload(payload, max_chars, clipped=observation.clipped_hits if observation else None)
     response, emit_feedback_ids, reserved_overhead = _apply_feedback_id_budget(
-        payload, response, max_chars, observation,
-        shrink=_shrink_search_for_feedback_ids, hit_count_for=_search_hit_count,
+        payload, response, max_chars, observation, shrink=_shrink_search_for_feedback_ids,
     )
     evidence = getattr(result, "message_evidence", None)
     if evidence:
@@ -1867,10 +1866,6 @@ def _mcp_response_chars(payload: Mapping[str, Any]) -> int:
     return len(json.dumps(payload, ensure_ascii=False, default=str))
 
 
-def _search_hit_count(resp: Mapping[str, Any]) -> int:
-    return len(resp["hits"])
-
-
 def _shrink_search_for_feedback_ids(
     payload: dict[str, Any],
     response: dict[str, Any],
@@ -1916,26 +1911,24 @@ def _apply_feedback_id_budget(
         [dict[str, Any], dict[str, Any], int, Callable[[Mapping[str, Any]], int]],
         tuple[dict[str, Any] | None, set[int] | None],
     ],
-    hit_count_for: Callable[[Mapping[str, Any]], int] | None = None,
 ) -> tuple[dict[str, Any], bool, int]:
     """Reserve serialized space for optional feedback IDs; omit IDs if the shrink strategy cannot fit."""
     if not (observation and observation.include_feedback_ids()):
         return response, True, 0
 
-    def _overhead(resp: Mapping[str, Any]) -> int:
-        return observation.feedback_id_overhead(hit_count=hit_count_for(resp) if hit_count_for else 0)
-
     def _total(resp: Mapping[str, Any]) -> int:
-        return _mcp_response_chars(resp) + _overhead(resp)
+        return _mcp_response_chars(observation.with_placeholder_feedback_ids(resp))
 
-    if _mcp_response_chars(response) > max_chars or _total(response) <= max_chars:
-        return response, True, _overhead(response)
+    base_len = _mcp_response_chars(response)
+    initial_total = _total(response)
+    if base_len > max_chars or initial_total <= max_chars:
+        return response, True, initial_total - base_len
     candidate, new_clipped = shrink(payload, response, max_chars, _total)
-    if candidate is not None and _total(candidate) <= max_chars:
+    if candidate is not None and (cand_total := _total(candidate)) <= max_chars:
         if new_clipped is not None:
             observation.clipped_hits.clear()
             observation.clipped_hits.update(new_clipped)
-        return candidate, True, _overhead(candidate)
+        return candidate, True, cand_total - _mcp_response_chars(candidate)
     return response, False, 0
 
 

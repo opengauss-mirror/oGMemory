@@ -70,11 +70,13 @@ class SeedRetriever:
         self.lexical_backfill = lexical_backfill
         self._allow_lexical_warming = allow_lexical_warming
 
-    def embed_query(self, text: str) -> list[float]:
+    def embed_query(self, text: str, *, fatal_errors: tuple[type[BaseException], ...] = ()) -> list[float]:
         if self.config.hybrid_enabled and self.config.semantic_weight <= 0:
             return []
         try:
             return self.embedder.embed_texts([text])[0]
+        except fatal_errors:
+            raise
         except Exception as exc:
             logger.warning(
                 "SeedRetriever: embed failed for query (%s: %s); continuing with keyword retrieval",

@@ -128,6 +128,7 @@ def test_trace_events_redelivery_recovers_finalize_under_quota_exhaustion(trace_
 
 @pytest.mark.parametrize("extra, expected_status, write_status", [
     ({"clientRequestId": 0}, 400, 400),
+    ({"clientRequestId": "req\x001"}, 400, 400),
     ({"clientRequestId": 0, "client_request_id": "valid-id"}, 400, 400),
     ({"clientRequestId": "0"}, 202, 200),
     ({}, 202, 200),
@@ -233,3 +234,18 @@ def test_retry_write_memory_trace_rejects_empty_or_none_token_without_capturing(
     with pytest.raises(ValueError, match="Invalid trace_request_id"):
         retry_write_memory_trace(svc, trace_request_id=token, session_id="s-empty", text="Note.", request_context=ctx)
     assert capture_spy.call_count == 0 and after_turn_spy.call_count == 0
+
+
+def test_server_issued_trace_retry_token_round_trips_verbatim(trace_client, monkeypatch):
+    from server.mcp_trace import parse_trace_retry_request
+
+    client, _ = trace_client
+    svc = app_module._service
+    msgs = [{"role": "user", "content": "Note."}]
+    _fail_finalize_once(monkeypatch, svc, {"ok": False, "error_code": "trace_finalization_unavailable", "retryable": True})
+    first = _post_after_turn(client, "s-rt", messages=msgs, traceMessages=msgs, clientRequestId="req:42")
+    retry_id = first.get_json()["trace_error"]["trace_request_id"]
+    parsed = parse_trace_retry_request(retry_id, client_request_id="req:42")
+    assert parsed.token == retry_id and parsed.request_id == "req:42"
+    retried = _post_after_turn(client, "s-rt", traceMessages=msgs, clientRequestId="req:42", traceRequestId=retry_id)
+    assert retried.status_code == 200 and retried.get_json()["trace_captured"] is True

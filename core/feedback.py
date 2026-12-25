@@ -554,7 +554,7 @@ def task_evidence(row, run, binding, *, task_end: TaskEndResolution = TaskEndRes
 
 def valid_outcome(proof, trace_uri, phase):
     """One allowlist for choosing evidence and admitting it to the extraction prompt."""
-    from skills.sanitizer import sanitize_trace_text
+    from core.trace_redaction import sanitize_trace_text
 
     if not isinstance(proof, dict) or proof.get("source_ref") != trace_uri:
         return False

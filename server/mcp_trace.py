@@ -14,8 +14,8 @@ from core.errors import AccessDeniedError
 from core.feedback import is_clean_text
 from core.models import RequestContext
 from core.tool_status import failure_code, tool_failed
+from core.trace_redaction import sanitize_trace_text
 from core.write_contract import CLIENT_REQUEST_ID_MAX_LENGTH, normalize_client_request_id
-from skills.sanitizer import sanitize_trace_text
 
 logger = logging.getLogger(__name__)
 _CONTENT_CHARS = 10_000
@@ -179,10 +179,14 @@ def parse_trace_retry_request(trace_request_id: Any, *, client_request_id: Any =
     if not token or len(token) > 256 or len(parts) != 5 or parts[0] != _RETRY_PREFIX:
         raise ValueError("Invalid trace_request_id")
     batch_id, stop_raw, gen_raw, request_id = parts[1:]
+    try:
+        normalized_req = normalize_client_request_id(request_id, max_length=CLIENT_REQUEST_ID_MAX_LENGTH)
+    except ValueError as exc:
+        raise ValueError("Invalid trace_request_id") from exc
     if (
         len(batch_id) != 64 or any(ch not in "0123456789abcdef" for ch in batch_id)
         or not is_clean_text(gen_raw, max_length=32)
-        or not is_clean_text(request_id, max_length=CLIENT_REQUEST_ID_MAX_LENGTH, required=True)
+        or not normalized_req or normalized_req != request_id
     ):
         raise ValueError("Invalid trace_request_id")
     stop_index: int | None = None
@@ -201,9 +205,13 @@ def trace_capture_fields(outcome: TraceCaptureResult) -> dict[str, Any]:
     """Build consistent trace capture status fields without altering write receipts."""
     if outcome.captured:
         return {"trace_captured": True, "trace_status": "CAPTURED"}
+    try:
+        retry_request_id = normalize_client_request_id(outcome.request_id, max_length=CLIENT_REQUEST_ID_MAX_LENGTH)
+    except ValueError:
+        retry_request_id = ""
     retry_id = (
-        format_trace_retry_id(outcome.batch_id, outcome.request_id, outcome.stop_event_index, outcome.session_generation)
-        if outcome.retryable and outcome.batch_id and outcome.request_id else ""
+        format_trace_retry_id(outcome.batch_id, retry_request_id, outcome.stop_event_index, outcome.session_generation)
+        if outcome.retryable and outcome.batch_id and retry_request_id else ""
     )
     can_retry = bool(retry_id)
     error_code = outcome.error_code or "trace_capture_failed"

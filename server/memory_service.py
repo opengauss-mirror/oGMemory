@@ -90,7 +90,12 @@ from retrieval.code_retrieval import (
     format_code_evidence_entries,
 )
 from retrieval.context_reader import ContextReader
-from retrieval.evidence_selector import canonical_uri, hydrate_evidence, select_evidence
+from retrieval.evidence_selector import (
+    FATAL_READ_ERRORS,
+    canonical_uri,
+    hydrate_evidence,
+    select_evidence,
+)
 from retrieval.hierarchical_searcher import HierarchicalSearcher
 from retrieval.identity import memory_identity, memory_unit_key
 from retrieval.pipeline import RetrievalPipeline, submit_joined_read
@@ -3101,7 +3106,14 @@ class MemoryService:
             return [], []
 
 
-    def _search_working_set(self, query: str, ctx: RequestContext, *, observation=None) -> tuple[list[dict], list[dict], dict]:
+    def _search_working_set(
+        self,
+        query: str,
+        ctx: RequestContext,
+        *,
+        fatal_errors: tuple[type[BaseException], ...] = (),
+        observation=None,
+    ) -> tuple[list[dict], list[dict], dict]:
         """Search memory and historical summaries using the configured retrieval pipeline.
 
         All categories → structured items for retrievedEvidence.
@@ -3113,12 +3125,16 @@ class MemoryService:
         summary_items = []
         stats: dict = {}
         summary_futures = []
+        fallback_exc = None
         try:
             from fs.sql_adapter.session_mutation import active_session_guard
 
             read_api = self.get_read_api()
             agfs_retrieval = self._agfs_retrieval_enabled
-            query_vector = None if agfs_retrieval else read_api.prepare_query_vector(query)
+            query_vector = (
+                None if agfs_retrieval
+                else read_api.prepare_query_vector(query, fatal_errors=fatal_errors)
+            )
             if self._cfg.retrieval_decision_rerank_enabled:
                 stats["decision_query_vector_available"] = bool(query_vector)
             graph_kwargs = dict(include_debug=True,collect_graph_supplement=True) if self._graph_enabled() else {}
@@ -3235,14 +3251,30 @@ class MemoryService:
                         len(summary_items),
                         summary_items[0]["score"] if summary_items else 0,
                     )
+            except fatal_errors:
+                raise
             except Exception as exc:
                 if observation:
                     observation.failure(exc)
                 logger.debug("L0 summary search failed: %s", exc)
+        except fatal_errors:
+            raise
         except Exception as exc:
+            fallback_exc = exc
+        finally:
+            if summary_futures:
+                wait(summary_futures)
+
+        if fallback_exc is not None:
+            if fatal_errors:
+                for fut in summary_futures:
+                    if not fut.cancelled():
+                        error = fut.exception()
+                        if isinstance(error, fatal_errors):
+                            raise error
             if observation:
-                observation.failure(exc)
-            logger.warning("Working set search failed: %s", exc)
+                observation.failure(fallback_exc)
+            logger.warning("Working set search failed: %s", fallback_exc)
             return (
                 [],
                 [],
@@ -3252,9 +3284,6 @@ class MemoryService:
                     )
                 },
             )
-        finally:
-            if summary_futures:
-                wait(summary_futures)
         return items, summary_items, stats
 
     def _search_without_generated_skills(
@@ -4233,20 +4262,30 @@ class MemoryService:
             self._decision_client = self._bind_model_usage(JevDecisionClient(config))
         return self._decision_client
 
-    def _rerank_decision_evidence(self, query, working_set, *, query_vector_available=False):
-        if not self._cfg.retrieval_decision_rerank_enabled:
-            return working_set, None
+    def _decision_rerank_configured(self) -> bool:
+        """Whether static configuration permits decision rerank before query-vector lookup."""
         config = self._cfg.decision
-        if (
-            config is not None
-            and config.supports_retrieval_capacity()
-            and (
-                self._graph_enabled()
-                or self._agfs_retrieval_enabled
-                or (self._cfg.retrieval_hybrid_enabled and self._cfg.retrieval_semantic_weight <= 0)
-                or not query_vector_available
-            )
-        ):
+        if not self._cfg.retrieval_decision_rerank_enabled or config is None:
+            return False
+        if not config.supports_retrieval_capacity():
+            return True
+        return not (
+            self._graph_enabled()
+            or self._agfs_retrieval_enabled
+            or (self._cfg.retrieval_hybrid_enabled and self._cfg.retrieval_semantic_weight <= 0)
+        )
+
+    def _fatal_read_errors(self) -> tuple[type[BaseException], ...]:
+        return FATAL_READ_ERRORS if self._decision_rerank_configured() else ()
+
+    def _decision_rerank_ready(self, *, query_vector_available: bool) -> bool:
+        """Whether decision rerank should run given actual query-vector availability."""
+        if not self._decision_rerank_configured():
+            return False
+        return not (self._cfg.decision.supports_retrieval_capacity() and not query_vector_available)
+
+    def _rerank_decision_evidence(self, query, working_set, *, query_vector_available=False):
+        if not self._decision_rerank_ready(query_vector_available=query_vector_available):
             return working_set, None
         client = self.get_decision_client()
         if client is None:
@@ -6088,11 +6127,14 @@ class MemoryService:
         working_set = []
         summary_items = []
         search_stats: dict = {}
+        fatal_errors = self._fatal_read_errors()
         try:
             working_set, summary_items, search_stats = self._search_working_set(
-                query, ctx, **({"observation": observation} if observation else {}),
+                query, ctx, fatal_errors=fatal_errors, **({"observation": observation} if observation else {}),
             )
             working_set.extend(summary_items)
+        except fatal_errors:
+            raise
         except Exception as exc:
             if observation:
                 observation.failure(exc)
@@ -6215,17 +6257,17 @@ class MemoryService:
                 **({"observe": True} if observation else {}))
         if observation:
             observation.record_graph_supplement(search_stats)
+            observation.start_message(budget_allocation.get("working_set"), bool(working_set))
         working_set_msg = ""
         working_budget, message_context = budget_allocation, ""
         available_tokens = budget_allocation.get("working_set", 0)
-        diagnostics = observation.start_message(budget_allocation.get("working_set"), bool(working_set)) if observation else None
         if available_tokens > 0:
             try:
+                retrieval_diag = {} if observation else None
                 message_evidence = self._retrieve_message_evidence(
-                    query, ctx, **({"diagnostics": diagnostics} if observation else {}))
-                if observation and message_evidence is not None:
-                    observation.message_input = message_evidence
-                    diagnostics["retrieval"] = "found" if message_evidence.evidence else "empty"
+                    query, ctx, **({"diagnostics": retrieval_diag} if observation else {}))
+                if observation:
+                    observation.record_message_retrieval(message_evidence, status=retrieval_diag.get("retrieval"))
                 if message_evidence is not None and message_evidence.evidence:
                     from retrieval.evidence.context import render_evidence_context
 
@@ -6233,25 +6275,22 @@ class MemoryService:
                     tokens = max(1, available_tokens // 4) if working_set else available_tokens
                     max_chars = min(30000, tokens * 4) - len(heading) - 2
                     if observation:
-                        diagnostics.update(max_chars=max_chars, heading=heading)
+                        observation.record_message_budget(max_chars, heading)
                     if max_chars > 0:
                         context = render_evidence_context(message_evidence, max_chars=max_chars)
-                        if observation:
-                            observation.record_message_render(context)
+                        used_tokens = 0
                         if context.text:
                             message_context = heading + context.text
                             used_tokens = (len(message_context) + 5) // 4
                             working_budget = {**budget_allocation, "working_set": available_tokens - used_tokens}
-                            if observation:
-                                diagnostics["used_tokens"] = used_tokens
-                    elif observation:
-                        diagnostics["render_skip_reason"] = "character_budget"
+                        if observation:
+                            observation.record_message_render(context, used_tokens=used_tokens)
             except (AccessDeniedError, PermissionError) as exc:
                 if observation:
                     observation.failure(exc)
             except Exception as exc:
                 if observation:
-                    diagnostics["render"] = "failed"
+                    observation.record_message_render_failed()
                 logger.warning("assemble message evidence formatting failed (%s)", type(exc).__name__)
         try:
             working_set_msg = self._format_working_set(
@@ -6264,19 +6303,17 @@ class MemoryService:
             raise
         except Exception as exc:
             if observation:
-                observation.replay["working_set"] = "failed"
-                observation.failure(exc)
+                observation.record_working_set_failed(exc)
             logger.warning("assemble working_set_msg build failed: %s", exc)
         if message_context and len(working_set_msg) + len(message_context) + 2 <= available_tokens * 4:
             working_set_msg = "\n\n".join(filter(None, (working_set_msg, message_context)))
             if observation:
-                diagnostics["joined"] = True
+                observation.record_message_join(joined=True)
         elif message_context and observation:
-            diagnostics["join_skip_reason"] = "character_budget"
+            observation.record_message_join(joined=False)
 
         if observation:
-            observation.working_text = working_set_msg
-            observation.replay["assembly"] = "fallback"
+            observation.finish_compose(working_set_msg)
 
         # Step 4b: Get/compress session state → Layer 2 (updates every N turns)
         session_state_suffix = ""

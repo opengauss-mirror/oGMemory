@@ -345,3 +345,168 @@ def test_native_unit_receipts_and_embedding_fallback(error):
             expected = ("summary_only", [], 0, int(identity[0] == "mem://o"))
         assert (source["reason"], source["selected_ranges"], source["delivered_chars"],
                 source["delivered_bytes"]) == expected
+
+
+def _hydrate_native(entries, limits=EvidenceLimits()):
+    read = Mock(side_effect=[SimpleNamespace(content_excerpt=item.get("content", "")) for item in entries])
+    items, reads = hydrate_evidence(entries, read, _ctx(), limits)
+    return items, {(s["uri"], s.get("unit_key", "")): s for s in reads["sources"]}
+
+
+def test_native_lexical_scoring_precedes_block_limit():
+    items, sources = _hydrate_native([
+        {"uri": "ctx://a", "content": "a" * 900},
+        {"uri": "ctx://b", "content": "b" * 900},
+        {"uri": "ctx://c", "content": "c" * 800 + "\nneedle"},
+    ])
+    text, stats = select_evidence(items, "needle", 540, limits=EvidenceLimits(max_blocks=2))
+    assert stats["passage_count"] == 2
+    assert "needle" in text
+    assert stats["delivered_uris"] == ["ctx://a", "ctx://c"]
+    assert sources["ctx://b", ""]["native_ranking"] == "lexical"
+
+
+@pytest.mark.parametrize("cut", ["zero", "header", "window", "no_room"])
+def test_reused_delivery_clears_previous_spans(cut):
+    header = "- [memory] \n  URI: ctx://a"
+    items, sources = _hydrate_native([{"uri": "ctx://a", "content": "🙂中"}])
+    source = sources["ctx://a", ""]
+    assert select_evidence(items, "", 500)[0] == header + "\n🙂中"
+    assert source["selected_ranges"] == [[0, 2]] and source["delivered_bytes"] == 7
+    if cut == "no_room":
+        items[0]["content"] = ""
+        prefix, _ = _hydrate_native([{"uri": "ctx://b"}])
+        items = prefix + items
+    budget = {"zero": 0, "header": len(header), "window": 500, "no_room": 2 * len(header) + 1}[cut]
+    limits = EvidenceLimits(max_candidates=0 if cut == "window" else 2)
+    text, stats = select_evidence(items, "", budget, limits=limits)
+    assert source["delivery_reason"] == ("candidate_limit" if cut == "window" else "output_budget")
+    assert "ctx://a" not in text and "ctx://a" not in stats["delivered_uris"]
+    assert source["selected_ranges"] == []
+    assert source["delivered_chars"] == source["delivered_bytes"] == 0
+
+
+@pytest.mark.parametrize("reason", ["node_byte_limit", "total_byte_limit", None])
+@pytest.mark.parametrize("overview", ["", "概览"])
+def test_restore_read_reason_after_zero_budget(reason, overview):
+    limits = EvidenceLimits(max_node_bytes=1) if reason == "node_byte_limit" else EvidenceLimits(max_total_bytes=1)
+    items, sources = _hydrate_native([{"uri": "ctx://a", "content": "hidden" if reason else "",
+                                       "overview": overview}], limits)
+    source = sources["ctx://a", ""]
+    assert items[0]["content"] == "" and source["reason"] == (reason or "summary_only")
+    if not reason:
+        del source["reason"]  # Simulate a snapshot without a read reason.
+    assert select_evidence(items, "", 0)[0] == ""
+    assert source["reason"] == "output_budget"
+    assert source["read_reason"] == reason
+    for _ in range(2):
+        text, stats = select_evidence(items, "", 500)
+        assert source["delivery_reason"] == ("summary_only" if overview else "heading_only")
+        assert text == "- [memory] \n  URI: ctx://a" + ("\n" + overview if overview else "")
+        assert stats["delivered_uris"] == ["ctx://a"]
+        assert source["reason"] == reason if reason else "reason" not in source
+        assert source["delivered_chars"] == 0 and source["delivered_bytes"] == len(overview.encode())
+
+
+@pytest.mark.parametrize("failure", [False, True])
+@pytest.mark.parametrize("limits,selected", [(EvidenceLimits(max_embedding_blocks=1), "a"),
+                                             (EvidenceLimits(max_embedding_bytes=100), "b")])
+def test_native_scoring_tracks_only_actual_subset(limits, selected, failure):
+    items, sources = _hydrate_native([{"uri": "ctx://a", "content": "a" * 900},
+                                      {"uri": "ctx://b", "content": "needle " + "b" * 900}])
+    embed = Mock(side_effect=ValueError if failure else None, return_value=[[1], [1]])
+    _, stats = select_evidence(items, "needle", 360, limits=limits,
+                               embedder_factory=lambda: SimpleNamespace(embed_texts=embed))
+    texts, = embed.call_args.args
+    assert len(texts) == stats["embedding_text_count"] == 2
+    assert texts[0] == "needle" and selected * 10 in texts[1]
+    assert ("needle" in texts[1]) == (selected == "b")
+    assert stats["embedding_input_bytes"] == sum(len(text.encode()) for text in texts)
+    assert stats["ranking"] == ("lexical" if failure else "semantic")
+    path = "semantic_fallback" if failure else "semantic"
+    for c in "ab":
+        assert sources[f"ctx://{c}", ""]["native_ranking"] == (path if c == selected else "lexical")
+
+
+@pytest.mark.parametrize("kind", ["summary", "skill", "body"])
+def test_native_heading_boundaries(kind):
+    category = "skill" if kind == "skill" else "memory"
+    header = f"- [{category}] same\n  URI: ctx://a"
+    item = {"uri": "ctx://a", "category": category, "abstract": "same",
+            "overview": "needle", "content": "x" * 800 + "\nneedle" if kind == "body" else ""}
+    for extra, reason in [(0, "output_budget"), (1, "heading_only_budget"), (260, None)]:
+        items, sources = _hydrate_native([item])
+        text, stats = select_evidence(items, "needle", len(header) + extra)
+        source = sources["ctx://a", ""]
+        assert stats["delivered_uris"] == ([] if reason else ["ctx://a"])
+        assert "selection_source" not in source
+        if reason:
+            assert text == (header if extra else "")
+            assert source["delivery_reason"] == reason
+            assert source["reason"] == ("summary_only" if extra and kind == "summary" else "output_budget")
+        else:
+            assert "needle" in text
+            assert source["native_ranking"] == ("lexical" if kind == "body" else "unscored")
+            assert source["delivered_bytes"] == len(text[len(header) + 1:].encode())
+            if kind != "body":
+                assert source["selected_ranges"] == ([[0, 6]] if kind == "skill" else [])
+                assert source["delivered_chars"] == (6 if kind == "skill" else 0)
+
+
+def test_native_scoring_after_oversized_header():
+    items, sources = _hydrate_native([
+        {"uri": "ctx://b", "abstract": "x" * 512},
+        {"uri": "ctx://a", "content": "x" * 800 + "\nneedle"},
+    ])
+    text, stats = select_evidence(items, "needle", 280)
+    assert "needle" in text and stats["delivered_uris"] == ["ctx://a"]
+    source = sources["ctx://a", ""]
+    assert source["input_index"] == 1 and source["native_ranking"] == "lexical"
+    assert source["delivery_reason"] == "selected_passages"
+
+
+def test_native_receipts_keep_input_positions_and_multiplicity():
+    items, sources = _hydrate_native([
+        {"uri": "ctx://b", "abstract": "x" * 512},
+        {"uri": "ctx://a/content.md", "abstract": "same", "category": "skill",
+         "metadata": {"unit_key": "a"}, "content": "private", "overview": "🙂中"},
+        {"uri": "ctx://a", "abstract": "same", "content": "x\n\ny"},
+    ])
+    text, stats = select_evidence(items, "", 200)
+    assert text == ("- [skill] same\n  URI: ctx://a\n  unit_key: a\n🙂中\n\n"
+                    "- [memory] same\n  URI: ctx://a\nx\n\ny")
+    assert stats["output_chars"] == len(text) and stats["output_bytes"] == len(text.encode())
+    assert stats["delivered_uris"] == ["ctx://a", "ctx://a"]
+    assert stats["delivered_units"] == [{"uri": "ctx://a", "unit_key": "a"}]
+    assert sources["ctx://a", "a"]["source_field"] == "overview"
+    assert sources["ctx://a", ""]["native_ranking"] == "unscored"
+    keys = [("ctx://b", ""), ("ctx://a", "a"), ("ctx://a", "")]
+    assert [sources[key]["input_index"] for key in keys] == [0, 1, 2]
+
+
+def test_unhydrated_overview_recovers_after_zero_budget():
+    items = [{"uri": "ctx://a/content.md", "overview": "概览"}]
+    text, stats = select_evidence(items, "", 0)
+    assert text == "" and stats["delivered_uris"] == []
+    text, stats = select_evidence(items, "", 500)
+    assert text == "- [memory] \n  URI: ctx://a/content.md\n概览"
+    assert stats["delivered_uris"] == ["ctx://a"]
+
+
+@pytest.mark.parametrize("size, path", [(100, "unscored"), (896, "lexical")])
+def test_native_ranking_after_budget_prunes_tail(size, path):
+    items, sources = _hydrate_native([{"uri": "ctx://a", "content": "a" * size},
+                                       {"uri": "ctx://b", "content": "b" * 896}])
+    text, stats = select_evidence(items, "query", 180)
+    assert stats["delivered_uris"] == ["ctx://a"] and "ctx://b" not in text
+    assert sources["ctx://b", ""]["native_ranking"] == "unscored"
+    assert sources["ctx://b", ""]["selected_ranges"] == []
+    assert sources["ctx://a", ""]["native_ranking"] == path
+    assert sources["ctx://a", ""]["reason"] == ("full_content" if size == 100 else "selected_passages")
+
+
+def test_long_overview_without_content_is_unscored():
+    items, sources = _hydrate_native([{"uri": "ctx://a", "content": "", "overview": "a" * 300}])
+    _, stats = select_evidence(items, "a", 180)
+    assert stats["passage_count"] == 0
+    assert sources["ctx://a", ""]["native_ranking"] == "unscored"

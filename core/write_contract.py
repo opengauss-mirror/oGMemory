@@ -195,6 +195,8 @@ def normalize_client_request_id(value, *, max_length: int | None = None) -> str:
         return ""
     if not isinstance(value, str):
         raise ValueError("client_request_id must be a string")
+    if "\x00" in value:
+        raise ValueError("client_request_id cannot contain NUL bytes")
     normalized = value.strip()
     if max_length is not None and len(normalized) > max_length:
         raise ValueError(f"client_request_id must be at most {max_length} characters")
