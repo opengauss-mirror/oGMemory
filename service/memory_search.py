@@ -4,9 +4,10 @@ from dataclasses import dataclass, replace
 
 from billing.context import billing_scope, current_billing_context
 from billing.models import MeterKey
-from core.errors import OperationDeadlineExceededError, ValidationError
+from core.errors import OperationDeadlineExceededError
 from core.models import RequestContext, Role, SearchMemoryResult, agent_space_name, user_space_name
 from core.operation_deadline import check_deadline, operation_deadline
+from core.validation import validate_search_candidate_limit
 from providers.token_tracker import request_usage_scope
 from retrieval.result_ranker import is_temporal_query, merge_memory_hits
 
@@ -39,8 +40,7 @@ def search_candidate_limit(service, query: str, top_k: int) -> int:
     """Validate the effective candidate count without initializing retrieval."""
     max_top_k = getattr(getattr(service, "_cfg", None), "retrieval_max_top_k", 50)
     candidate_limit = min(max_top_k, 50, max(top_k * 3, 15)) if is_temporal_query(query) else top_k
-    if candidate_limit > max_top_k:
-        raise ValidationError("top_k", f"top_k={candidate_limit} exceeds max {max_top_k}")
+    validate_search_candidate_limit(candidate_limit, max_top_k)
     return candidate_limit
 
 

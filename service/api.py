@@ -1445,6 +1445,7 @@ from core.models import (
     RetrieverMode,
     SearchMemoryResult,
 )
+from core.validation import validate_search_candidate_limit
 from retrieval.context_reader import ContextReader
 from retrieval.pipeline import RetrievalPipeline
 
@@ -1522,8 +1523,7 @@ class ReadAPI:
     ) -> SearchMemoryResult:
         if not (query or "").strip():
             raise CoreValidationError("query", "query must not be empty")
-        if top_k > self._cfg.max_top_k:
-            raise CoreValidationError("top_k", f"top_k={top_k} exceeds max {self._cfg.max_top_k}")
+        validate_search_candidate_limit(top_k, self._cfg.max_top_k)
 
         if target_uri:
             prefix = f"ctx://{ctx.account_id}/"
