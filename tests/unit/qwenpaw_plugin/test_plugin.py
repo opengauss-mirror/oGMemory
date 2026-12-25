@@ -39,6 +39,10 @@ def context(session="session-1", user="alice"):
     )
 
 
+def _ok_response(path):
+    return httpx.Response(200, json={"ok": True, "idle": True} if path == "/api/v1/call/wait_until_idle" else {"ok": True})
+
+
 def make_client():
     requests = []
 
@@ -48,6 +52,8 @@ def make_client():
         data = {"ok": True}
         if request.url.path == "/api/v1/compose":
             data["messages"] = [{"role": "user", "content": "Alice prefers tea.", "_ogmem": True}]
+        elif request.url.path == "/api/v1/call/wait_until_idle":
+            data["idle"] = True
         return httpx.Response(200, json=data)
 
     client = plugin.MemoryClient(
@@ -275,7 +281,7 @@ async def test_compaction_preserves_turn_and_emits_boundaries():
     ]
     assert kinds[-2:] == ["pre_compact", "post_compact"]
     assert [path for path, _, _ in requests if path != "/api/v1/trace/events"] == [
-        "/api/v1/after_turn", "/api/v1/compact",
+        "/api/v1/after_turn", "/api/v1/call/wait_until_idle", "/api/v1/compact",
     ]
 
 
@@ -785,6 +791,8 @@ async def test_compaction_extracts_accumulated_short_turns(during_reply):
         result = {"ok": True}
         if request.url.path == "/api/v1/after_turn":
             result = service.after_turn({**body, "_ctx": ctx})
+        elif request.url.path == "/api/v1/call/wait_until_idle":
+            result = service.wait_until_idle({**body, "_ctx": ctx})
         elif request.url.path == "/api/v1/compact":
             result = service.compact({**body, "_ctx": ctx})
         calls.append((request.url.path, body, result))
@@ -831,7 +839,7 @@ async def test_compaction_retries_after_service_recovers():
         calls.append(request.url.path)
         if request.url.path.endswith("compact") and not available:
             raise httpx.ConnectError("Service reconnecting", request=request)
-        return httpx.Response(200, json={"ok": True})
+        return _ok_response(request.url.path)
 
     client = plugin.MemoryClient(transport=httpx.MockTransport(handle))
     state = AgentState(session_id="session-1", context=[
@@ -865,7 +873,7 @@ async def test_manual_compact_dispatch_extracts_before_command(tmp_path):
 
     def handle(request):
         calls.append(request.url.path)
-        return httpx.Response(200, json={"ok": True})
+        return _ok_response(request.url.path)
 
     integration = plugin.OGMemoryPlugin()
     hooks = HookRegistry()
@@ -892,6 +900,7 @@ async def test_manual_compact_dispatch_extracts_before_command(tmp_path):
     await hooks.run(Phase.PRE_DISPATCH, ctx)
     await registry.dispatch(ctx.input_msgs[0].get_text_content(), ctx)
     await integration.client.close()
+    assert calls.index("/api/v1/call/wait_until_idle") < calls.index("/api/v1/compact")
     assert calls.index("/api/v1/compact") < calls.index("native_compact")
 
 
@@ -913,7 +922,7 @@ async def test_manual_compact_preserves_retry_across_restart(tmp_path, failure_p
         calls.append((request.url.path, body))
         if not available and request.url.path in {f"/api/v1/{failure_path}", "/api/v1/compact"}:
             return httpx.Response(500, json={"ok": False, "error": "Extraction unavailable"})
-        return httpx.Response(200, json={"ok": True})
+        return _ok_response(request.url.path)
 
     async def install():
         integration = plugin.OGMemoryPlugin()
@@ -1030,8 +1039,8 @@ async def test_compact_recovery_finishes_service_batch_before_new_turn():
     def handle(request):
         body = json.loads(request.content)
         try:
-            result = (service.compact({**body, "_ctx": ctx}) if request.url.path.endswith("compact")
-                      else service.after_turn({**body, "_ctx": ctx}))
+            routes = {"/api/v1/call/wait_until_idle": service.wait_until_idle, "/api/v1/compact": service.compact}
+            result = routes.get(request.url.path, service.after_turn)({**body, "_ctx": ctx})
             response = httpx.Response(200, json=result)
         except ExtractionIncompleteError as exc:
             response = httpx.Response(500, json={"ok": False, "error": str(exc)})
@@ -1050,9 +1059,10 @@ async def test_compact_recovery_finishes_service_batch_before_new_turn():
                             "messages": [{"role": "user", "content": "Continue."}]})
     available = True
     await plugin.flush_pending(client, identity, state)
-    assert [path for path, _ in calls] == ["/api/v1/compact", "/api/v1/compact", "/api/v1/after_turn"]
-    assert calls[1][1]["compacted"] is True
-    assert calls[2][1]["status"] == "accumulating"
+    wait = "/api/v1/call/wait_until_idle"
+    assert [path for path, _ in calls] == [wait, "/api/v1/compact", wait, "/api/v1/compact", "/api/v1/after_turn"]
+    assert calls[3][1]["compacted"] is True
+    assert calls[4][1]["status"] == "accumulating"
     assert state == {"pending": []}
     assert [node.content for node in fs.nodes.values() if node.category == "event"] == ["Atlas ships Thursday."]
     await client.close()
