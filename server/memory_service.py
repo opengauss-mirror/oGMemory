@@ -6050,12 +6050,12 @@ class MemoryService:
         except Exception as exc:
             logger.warning("assemble working set search failed: %s", exc)
 
-        injection_snapshot = None
+        injection_ticket = None
         try:
             if topic_buffer is not None:
-                injection_snapshot = topic_buffer.injection_snapshot()
-                pending_hits = injection_snapshot[0] or []
-                if pending_hits:
+                injection_ticket = mgr.capture_topic_injection(session_id, topic_buffer)
+                pending_hits = injection_ticket.pending_hits if injection_ticket is not None else ()
+                if injection_ticket is not None and pending_hits:
                     existing_memories = {
                         memory_identity(item["uri"], item.get("metadata")) for item in working_set
                         if isinstance(item, dict) and item.get("uri")
@@ -6063,7 +6063,7 @@ class MemoryService:
                     for hit in pending_hits:
                         uri = canonical_uri(hit.uri)
                         identity = memory_identity(uri, hit.metadata)
-                        if not uri or identity in existing_memories or topic_buffer.was_injected(uri, hit.metadata):
+                        if not uri or identity in existing_memories or injection_ticket.was_injected(uri, hit.metadata):
                             continue
                         working_set.append(_seed_hit_to_working_set_item(hit))
                         existing_memories.add(identity)
@@ -6429,7 +6429,7 @@ class MemoryService:
             )
 
             response = self._to_response(result)
-            if topic_buffer is not None and injection_snapshot is not None:
+            if injection_ticket is not None:
                 consumed_uris = delivery_stats.get("delivered_uris", []) if working_set_msg else []
                 consumed_units = (
                     delivery_stats.get("delivered_units", []) if working_set_msg else []
@@ -6440,11 +6440,7 @@ class MemoryService:
                     whole_counts = Counter(consumed_uris)
                     whole_counts.subtract(unit["uri"] for unit in consumed_units)
                     consumed_uris = [uri for uri, count in whole_counts.items() if count > 0]
-                topic_buffer.consume_injection(
-                    injection_snapshot,
-                    consumed_uris,
-                    delivered_units=consumed_units,
-                )
+                mgr.confirm_topic_injection(injection_ticket, consumed_uris, consumed_units)
             return response
         except Exception as exc:
             logger.warning("assemble final result construction failed: %s", exc, exc_info=True)

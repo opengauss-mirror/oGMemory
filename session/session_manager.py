@@ -20,11 +20,11 @@ from time import monotonic
 from typing import Any, Callable, Optional
 
 from core.errors import NodeNotFoundError
-from core.models import ContextNode, RequestContext
+from core.models import ContextNode, RequestContext, SeedHit
 from providers.token_tracker import UsageTracker
 from session.models import ArchiveEntry, SessionMessage, SessionMeta, SessionWindowState
 from session.session_state import Commitment, SessionState, TaskState, fast_source_uri, pack_fast_source, read_state_payload, state_owner_spaces
-from session.topic_buffer import SessionTopicBuffer
+from session.topic_buffer import InjectionSnapshot, SessionTopicBuffer
 
 logger = logging.getLogger("ogmem.session")
 
@@ -508,6 +508,22 @@ class SessionBuffer:
                         return True
                     return False
             return False
+
+
+@dataclass(frozen=True)
+class TopicInjectionTicket:
+    """Topic injection snapshot bound to its source SessionTopicBuffer instance."""
+
+    session_id: str
+    _buffer: SessionTopicBuffer
+    _snapshot: InjectionSnapshot
+
+    @property
+    def pending_hits(self) -> tuple[SeedHit, ...]:
+        return tuple(self._snapshot.pending_hits or ())
+
+    def was_injected(self, uri: str, metadata: dict | None = None) -> bool:
+        return self._buffer.was_injected(uri, metadata)
 
 
 # ---------------------------------------------------------------------------
@@ -1103,6 +1119,25 @@ class SessionManager:
             if session_id not in self._topic_buffers:
                 self._topic_buffers[session_id] = SessionTopicBuffer(session_id)
             return self._topic_buffers[session_id]
+
+    def capture_topic_injection(
+        self, session_id: str, expected_buffer: SessionTopicBuffer
+    ) -> TopicInjectionTicket | None:
+        """Capture a pending topic snapshot only while expected_buffer is active."""
+        with self._lock:
+            topic_buffer = self._topic_buffers.get(session_id)
+            if topic_buffer is None or topic_buffer is not expected_buffer:
+                return None
+            return TopicInjectionTicket(session_id, topic_buffer, topic_buffer.injection_snapshot())
+
+    def confirm_topic_injection(
+        self, ticket: TopicInjectionTicket, delivered_uris: list[str],
+        delivered_units: list[dict[str, Any]] | None = None,
+    ) -> None:
+        """Confirm delivered topic hits only if the ticket's buffer is still active."""
+        with self._lock:
+            if self._topic_buffers.get(ticket.session_id) is ticket._buffer:
+                ticket._buffer.consume_injection(ticket._snapshot, delivered_uris, delivered_units=delivered_units)
 
     def _maybe_merge_archives(
         self,
