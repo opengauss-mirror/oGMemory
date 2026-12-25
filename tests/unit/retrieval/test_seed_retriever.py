@@ -1094,3 +1094,29 @@ def test_bounded_embedding_preserves_fatal_error_policy(index_with_data, cfg, mo
     embedder.embed_texts_with_timeout.side_effect = OperationDeadlineExceededError("expired")
     with deadlines.operation_deadline_at(4.0), pytest.raises(OperationDeadlineExceededError):
         retriever.embed_query("query", fatal_errors=(EmbeddingSendRefusedError,))
+
+@pytest.mark.parametrize(("visible", "current_agent", "agfs_agent_ids", "seed_agent_ids", "user_allowed"), [
+    ((), "a1", ["a1"], ["a1"], True),
+    (("user_u1", "agent_a1", "agent:a2"), "a1", ["a1"], ["a1", "a2"], True),
+    (("agent:a2",), "a1", [], ["a2"], False),
+    (("agent:a1", "agent:a2"), "", [], ["a1", "a2"], False),
+    (("user:other",), "a1", [], [], False),
+])
+def test_shared_owner_roots_preserve_backend_scope(visible, current_agent, agfs_agent_ids, seed_agent_ids, user_allowed):
+    from retrieval.agfs_retriever import _roots
+
+    ctx = replace(_make_ctx(), agent_id=current_agent, visible_owner_spaces=visible)
+    account = "ctx://acct-1"
+    user = [f"{account}/users/u1/memories"] if user_allowed else []
+    agfs_memories = [f"{account}/agents/{agent}/memories" for agent in agfs_agent_ids]
+    agfs_skills = [f"{account}/agents/{agent}/skills" for agent in agfs_agent_ids]
+    seed_memories = [f"{account}/agents/{agent}/memories/" for agent in seed_agent_ids]
+    seed_skills = [f"{account}/agents/{agent}/skills/" for agent in seed_agent_ids]
+    assert _roots(ctx, "MEMORY") == user + agfs_memories
+    assert _roots(ctx, "SKILL") == user + agfs_memories + agfs_skills
+    assert _roots(ctx, "RESOURCE") == [f"{account}/resources"]
+    seed_user = [root + "/" for root in user]
+    assert SeedRetriever._get_root_uris("MEMORY", ctx) == seed_user + seed_memories
+    assert SeedRetriever._get_root_uris("SKILL", ctx) == seed_skills
+    assert SeedRetriever._get_root_uris("RESOURCE", ctx) == [f"{account}/resources/"]
+    assert SeedRetriever._get_root_uris(None, ctx) == seed_user + [f"{account}/resources/"] + seed_memories + seed_skills

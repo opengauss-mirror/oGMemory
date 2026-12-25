@@ -5,11 +5,18 @@ from dataclasses import dataclass, replace
 from billing.context import billing_scope, current_billing_context
 from billing.models import MeterKey
 from core.errors import OperationDeadlineExceededError
-from core.models import RequestContext, Role, SearchMemoryResult, agent_space_name, user_space_name
+from core.models import RequestContext, SearchMemoryResult, agent_space_name, user_space_name
 from core.operation_deadline import check_deadline, operation_deadline
 from core.validation import validate_search_candidate_limit
 from providers.token_tracker import request_usage_scope
 from retrieval.result_ranker import is_temporal_query, merge_memory_hits
+from service.admin_directory import (
+    list_account_agents,
+    list_account_users,
+    registered_agent_owners,
+    registered_user_ids,
+    require_admin_account,
+)
 
 ACCOUNT_SEARCH_TIMEOUT_SECONDS = 10.0
 
@@ -63,9 +70,7 @@ def search_agfs_account(
     session_id: str | None = None,
 ) -> SearchMemoryResult:
     """Search each authorized owner once, returning completed work at expiry."""
-    role = Role(actor.role)
-    if role != Role.ROOT and (role != Role.ADMIN or account_id != actor.account_id):
-        raise PermissionError("account access denied")
+    require_admin_account(actor, account_id)
 
     search_top_k = search_candidate_limit(service, query, top_k)
     billing_ctx = account_search_context(actor, account_id, session_id)
@@ -77,9 +82,9 @@ def search_agfs_account(
     try:
         with operation_deadline(ACCOUNT_SEARCH_TIMEOUT_SECONDS):
             admin = service.get_tenant_admin_service()
-            users = admin.list_users(actor, account_id).get("users", [])
+            users = list_account_users(admin, actor, account_id)
             check_deadline()
-            agents = admin.list_agents(actor, account_id).get("agents", [])
+            agents = list_account_agents(admin, actor, account_id)
             check_deadline()
             targets = tuple(_account_owner_contexts(billing_ctx, users, agents))
             if targets:
@@ -126,13 +131,10 @@ def account_owner_targets(users, agents) -> tuple[AccountOwnerTarget, ...]:
 
     Administrative owner traversal is distinct from a member's shared-Agent grants.
     """
-    user_ids = {str(user["user_id"]) for user in users if user.get("user_id")}
+    user_ids = registered_user_ids(users)
     targets = [AccountOwnerTarget(user_id) for user_id in sorted(user_ids)]
-    for agent in agents:
-        user_id = str(agent.get("owner_user_id") or "")
-        agent_id = str(agent.get("agent_id") or "")
-        if user_id in user_ids and agent_id:
-            targets.append(AccountOwnerTarget(user_id, agent_id))
+    targets.extend(AccountOwnerTarget(user_id, agent_id)
+                   for user_id, agent_id in registered_agent_owners(user_ids, agents))
     return tuple(targets)
 
 

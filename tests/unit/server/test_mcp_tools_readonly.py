@@ -366,21 +366,22 @@ def test_query_memory_explicit_type_filters_candidates_before_limit():
 
 
 def test_query_memory_metrics_and_response_reuse_public_locator(monkeypatch):
-    from server import mcp_tools
+    from server import memory_search_gateway
 
     service = _FakeService()
     calls = []
     metrics = []
-    locate = mcp_tools._public_hit_locator
+    locate = memory_search_gateway._public_hit_locator
 
     def counted(hit):
         calls.append(hit.uri)
         return locate(hit)
 
-    monkeypatch.setattr(mcp_tools, "_public_hit_locator", counted)
+    monkeypatch.setattr(memory_search_gateway, "_public_hit_locator", counted)
     service.record_retrieval_metric = lambda ctx, **kwargs: metrics.append(kwargs)
     response = query_memory(service, query="testing", types=["preference"], top_k=3)
     assert len(calls) == len(response["hits"]) == 1
+    assert "context_uri" not in response["hits"][0]
     assert metrics[0]["categories"] == [response["hits"][0]["type"]]
 
 

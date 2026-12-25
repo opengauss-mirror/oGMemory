@@ -44,6 +44,7 @@ from retrieval.owner_scope import (
     canonical_owner_space,
     expand_owner_space_aliases,
     is_inaccessible_owner_space,
+    retrieval_owner_roots,
 )
 from retrieval.query_planner import QueryPlanner, sanitize_query
 from retrieval.result_ranker import is_temporal_query
@@ -156,15 +157,8 @@ def _roots(ctx: RequestContext, context_type: str) -> list[str]:
     account = f"ctx://{ctx.account_id}"
     if context_type == "RESOURCE":
         return [f"{account}/resources"]
-    visible = {canonical_owner_space(space) for space in ctx.visible_owner_spaces}
-    roots = []
-    if ctx.user_id and (not visible or ctx.user_space_name() in visible):
-        roots.append(f"{account}/users/{ctx.user_id}/memories")
-    if ctx.agent_id and (not visible or ctx.agent_space_name() in visible):
-        roots.append(f"{account}/agents/{ctx.agent_id}/memories")
-        if context_type == "SKILL":
-            roots.append(f"{account}/agents/{ctx.agent_id}/skills")
-    return roots
+    user_roots, agent_roots, skill_roots = retrieval_owner_roots(ctx, single_agent=True, trailing_slash=False)
+    return [*user_roots, *agent_roots, *(skill_roots if context_type == "SKILL" else [])]
 
 
 class AGFSRetrieval:

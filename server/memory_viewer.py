@@ -24,19 +24,19 @@ from server.mcp_resources import (
 )
 from server.mcp_security import is_not_found_or_not_visible_error
 from server.mcp_tools import (
-    _configured_max_response_chars,
-    _hit_to_public,
     _list_memory_node_entries_page,
     _memory_list_cursor,
     _memory_list_cursor_key,
     _memory_node_summary,
-    _memory_query_response,
-    _memory_search_filters,
-    _record_public_search_metric,
-    _select_public_hits,
-    _validate_memory_query,
-    query_memory,
 )
+from server.memory_search_gateway import (
+    memory_search_filters,
+    query_memory,
+    render_memory_search_response,
+    select_and_record_public_search,
+    validate_memory_query,
+)
+from service.admin_directory import list_account_agents, list_account_users, require_admin_account
 from service.evidence_lifecycle import ensure_sources_active
 from service.memory_search import (
     account_owner_targets,
@@ -798,22 +798,20 @@ def _search_memories(service, actor, build_context, params):
 
 def _empty_admin_account_search(service, ctx, options):
     """An empty authorized scope must not fall back to the actor's default scope."""
-    _validate_memory_query(service, **options, agent_id=None)
+    requested_types = validate_memory_query(service, **options, agent_id=None)
     search_candidate_limit(service, options["query"], options["top_k"])
     check_memory_search_quota(service, ctx)
     started = perf_counter()
     result = SearchMemoryResult(query=options["query"])
-    _record_public_search_metric(service, ctx, result, [], started=started, include_trace=True)
+    selected = select_and_record_public_search(service, ctx, result, requested_types, options["top_k"],
+                                                started=started, include_trace=True)
     record_memory_search(service, ctx, request_id=result.request_id, top_k=options["top_k"], hit_count=0)
-    return _memory_query_response(
-        service, request_id=result.request_id, query=result.query, hits=[],
-        max_chars=_configured_max_response_chars(service),
-    )
+    return render_memory_search_response(service, result, selected)
 
 
 def _search_admin_agfs_account(service, actor, account_id, options):
-    requested_types = _validate_memory_query(service, **options, agent_id=None)
-    categories, directories = _memory_search_filters(service, requested_types, bool(options["types"]))
+    requested_types = validate_memory_query(service, **options, agent_id=None)
+    categories, directories = memory_search_filters(service, requested_types, bool(options["types"]))
     started = perf_counter()
     result = search_agfs_account(
         service,
@@ -826,29 +824,17 @@ def _search_admin_agfs_account(service, actor, account_id, options):
         score_threshold=options["score_threshold"],
         session_id=options["session_id"],
     )
-    selected = _select_public_hits(result.hits, requested_types, options["top_k"])
     metric_ctx = account_search_context(actor, account_id, options["session_id"])
-    _record_public_search_metric(service, metric_ctx, result, selected, started=started)
-    hits = [
-        _hit_to_public(item.hit, include_context_uri=True, locator=item.location)
-        for item in selected
-    ]
-    return _memory_query_response(
-        service,
-        request_id=result.request_id,
-        query=result.query,
-        hits=hits,
-        max_chars=_configured_max_response_chars(service),
-        partial=result.partial,
-    )
+    selected = select_and_record_public_search(service, metric_ctx, result, requested_types, options["top_k"],
+                                                started=started)
+    return render_memory_search_response(service, result, selected, include_context_uri=True)
 
 
 def _admin_account_scope(service, actor, account_id):
-    if _role(actor) != Role.ROOT and account_id != actor.account_id:
-        raise AuthorizationError("account access denied")
+    require_admin_account(actor, account_id, error_type=AuthorizationError)
     admin = service.get_tenant_admin_service()
-    users = admin.list_users(actor, account_id).get("users", [])
-    agents = admin.list_agents(actor, account_id).get("agents", [])
+    users = list_account_users(admin, actor, account_id)
+    agents = list_account_agents(admin, actor, account_id)
     return users, agents
 
 

@@ -8,6 +8,7 @@ from datetime import UTC, datetime
 from itertools import islice
 
 from core.agent_visibility import agent_readers, shared_agent_ids
+from core.authorization import can_administer_account
 from core.models import RequestContext, Role
 from server.api_keys import APIKeyManager
 from server.audit import (
@@ -389,12 +390,8 @@ class TenantAdminService:
             raise PermissionError("ADMIN required")
 
     def _require_account_admin(self, ctx: RequestContext, account_id: str) -> None:
-        role = self._normalize_role(ctx.role)
-        if role == Role.ROOT:
-            return
-        if role == Role.ADMIN and ctx.account_id == account_id:
-            return
-        raise PermissionError("ADMIN for account required")
+        if not can_administer_account(ctx, account_id):
+            raise PermissionError("ADMIN for account required")
 
     @staticmethod
     def _normalize_role(role: Role | str) -> Role:

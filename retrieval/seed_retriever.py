@@ -28,9 +28,8 @@ from retrieval.embedding import embed_texts_with_deadline
 from retrieval.identity import memory_identity
 from retrieval.owner_scope import (
     allowed_owner_space_filter,
-    canonical_owner_space,
     is_inaccessible_owner_space,
-    visible_agent_ids,
+    retrieval_owner_roots,
 )
 from retrieval.trace import search_phase
 
@@ -288,29 +287,16 @@ class SeedRetriever:
         # - ctx://{account}/agents/{agent}/memories/
         # - ctx://{account}/agents/{agent}/skills/
         account = ctx.account_id
-        visible = {canonical_owner_space(space) for space in ctx.visible_owner_spaces}
-        agent_ids = visible_agent_ids(ctx)
-        if not agent_ids and ctx.agent_id and not visible:
-            agent_ids = [ctx.agent_id]
-        user_roots = (
-            [f"ctx://{account}/users/{ctx.user_id}/memories/"]
-            if ctx.user_id and (not visible or ctx.user_space_name() in visible)
-            else []
-        )
+        user_roots, agent_roots, skill_roots = retrieval_owner_roots(ctx, single_agent=False, trailing_slash=True)
         if not context_type:
-            roots = [*user_roots, f"ctx://{account}/resources/"]
-            roots.extend(f"ctx://{account}/agents/{agent_id}/memories/" for agent_id in agent_ids)
-            roots.extend(f"ctx://{account}/agents/{agent_id}/skills/" for agent_id in agent_ids)
-            return roots
+            return [*user_roots, f"ctx://{account}/resources/", *agent_roots, *skill_roots]
         ct = context_type.upper()
         if ct == ContextType.MEMORY.value:
-            roots = user_roots
-            roots.extend(f"ctx://{account}/agents/{agent_id}/memories/" for agent_id in agent_ids)
-            return roots
+            return [*user_roots, *agent_roots]
         if ct == ContextType.RESOURCE.value:
             return [f"ctx://{account}/resources/"]
         if ct == ContextType.SKILL.value:
-            return [f"ctx://{account}/agents/{agent_id}/skills/" for agent_id in agent_ids]
+            return skill_roots
         return []
 
     @search_phase("vector")

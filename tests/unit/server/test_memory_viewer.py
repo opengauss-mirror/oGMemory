@@ -1273,16 +1273,16 @@ def test_agfs_account_service_returns_domain_result_without_public_selection():
 
 
 def test_memory_viewer_agfs_account_metrics_use_public_result_types(monkeypatch):
-    from server import mcp_tools, memory_viewer
+    from server import memory_search_gateway, memory_viewer
 
     calls = []
-    locator = mcp_tools._public_hit_locator
+    locator = memory_search_gateway._public_hit_locator
 
     def record_locator(hit):
         calls.append(hit.uri)
         return locator(hit)
 
-    monkeypatch.setattr(mcp_tools, "_public_hit_locator", record_locator)
+    monkeypatch.setattr(memory_search_gateway, "_public_hit_locator", record_locator)
     if hasattr(memory_viewer, "_public_hit_locator"):
         monkeypatch.setattr(memory_viewer, "_public_hit_locator", record_locator)
     service = _AdminService()
@@ -1290,7 +1290,7 @@ def test_memory_viewer_agfs_account_metrics_use_public_result_types(monkeypatch)
     metrics = []
     service.record_retrieval_metric = lambda ctx, **kwargs: metrics.append((ctx, kwargs))
     monkeypatch.setattr(memory_viewer, "perf_counter", lambda: 10.0)
-    monkeypatch.setattr(mcp_tools.time, "perf_counter", lambda: 10.25)
+    monkeypatch.setattr(memory_search_gateway.time, "perf_counter", lambda: 10.25)
 
     def search(query, ctx, **options):
         hits = []
@@ -1312,6 +1312,8 @@ def test_memory_viewer_agfs_account_metrics_use_public_result_types(monkeypatch)
     )
     assert response.status_code == 200
     assert [hit["type"] for hit in response.json["hits"]] == ["tool_memory", "tool_evidence"]
+    assert all("context_uri" in hit for hit in response.json["hits"])
+    assert "message_evidence" not in response.json
     [(metric_ctx, metric)] = metrics
     assert (metric_ctx.account_id, metric_ctx.user_id, metric_ctx.agent_id, metric_ctx.visible_owner_spaces) == (
         "acct", "admin", "", (),

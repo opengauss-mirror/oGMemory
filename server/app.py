@@ -753,7 +753,7 @@ def _memory_tool_integer(params: dict, name: str, default: int) -> int:
 def handle_query_memory():
     """Expose the native read-only oGMemory query contract over HTTP."""
 
-    from server.mcp_tools import query_memory
+    from server.memory_search_gateway import query_memory
 
     try:
         params, ctx = _memory_tool_request()
