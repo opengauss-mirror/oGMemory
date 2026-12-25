@@ -348,9 +348,26 @@ def test_native_unit_receipts_and_embedding_fallback(error):
 
 
 def _hydrate_native(entries, limits=EvidenceLimits()):
-    read = Mock(side_effect=[SimpleNamespace(content_excerpt=item.get("content", "")) for item in entries])
+    read = Mock(side_effect=[SimpleNamespace(content_excerpt=item.get("content", ""),
+                                            overview=item.get("overview"), abstract=item.get("abstract"))
+                             for item in entries])
     items, reads = hydrate_evidence(entries, read, _ctx(), limits)
     return items, {(s["uri"], s.get("unit_key", "")): s for s in reads["sources"]}
+
+
+@pytest.mark.parametrize("delta", [-1, 0, 1])
+@pytest.mark.parametrize("prefix, budget, expected_prefix", [
+    pytest.param([], 198, "", id="single"),
+    pytest.param([{"uri": "ctx://b", "abstract": "P" * 374}], 600, "P" * 374, id="pair"),
+])
+def test_heading_only_exact_budget(prefix, budget, expected_prefix, delta):
+    title = "T" * 172
+    items, sources = _hydrate_native([*prefix, {"uri": "ctx://c", "abstract": title}])
+    # The title header costs 198 chars; the optional first entry costs 400 plus a 2-char separator.
+    text, stats = select_evidence(items, "", budget + delta)
+    assert (title in text) == ("ctx://c" in stats["delivered_uris"]) == (delta >= 0)
+    assert sources["ctx://c", ""]["delivery_reason"] == ("heading_only" if delta >= 0 else "output_budget")
+    assert expected_prefix in text
 
 
 def test_native_lexical_scoring_precedes_block_limit():

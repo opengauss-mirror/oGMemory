@@ -111,6 +111,8 @@ def hydrate_evidence(items, read_memory, ctx, limits=LIMITS, *, read_many=None):
             value = getattr(block, field, None)
             if isinstance(value, str) and (key != "context_type" or value):
                 hydrated_item[key] = value
+            elif key in ("abstract", "overview", "content"):
+                hydrated_item.pop(key, None)
         metadata = getattr(block, "metadata", None)
         hydrated_item["metadata"] = {
             **{
@@ -356,8 +358,14 @@ def select_evidence_entries(indexed_items, query, max_chars, *, embedder_factory
     remaining = max(0, max_chars)
     plans = []
     admitted = []
+    def header_break(item):
+        return len(HEADER_BREAK) if item.get("content") or item.get("overview") else 0
+
+    def full_cost(item, header):
+        return len(header) + header_break(item) + len(item.get("content") or item.get("overview") or "")
+
     for input_index, item in indexed_items[:limits.max_candidates]:
-        if len(_heading(item)) + len(HEADER_BREAK) > max_chars:
+        if len(_heading(item)) + header_break(item) > max_chars:
             entries.append(record(item, input_index, DeliveryStatus.OUTPUT_BUDGET))
             continue
         if item.get("category") == "skill" and item.get("overview"):
@@ -365,8 +373,7 @@ def select_evidence_entries(indexed_items, query, max_chars, *, embedder_factory
             _write_delivery_diagnostic(item, _DeliveryDiagnostic(source_field="overview"))
         admitted.append((input_index, item))
     full_chars = sum(
-        len(_heading(item)) + (len(HEADER_BREAK) + len(item.get("content") or item.get("overview") or "")
-                              if item.get("content") or item.get("overview") else 0)
+        full_cost(item, _heading(item))
         for _, item in admitted
     ) + max(0, len(admitted) - 1) * len(EVIDENCE_BREAK)
     all_fit = full_chars <= max_chars
@@ -375,7 +382,7 @@ def select_evidence_entries(indexed_items, query, max_chars, *, embedder_factory
         content = item.get("content") or ""
         separator_chars = len(EVIDENCE_BREAK) if index else 0
         # Rendering spends at most each entry's share, so later shares can only grow.
-        allowance = max(0, max_chars // len(admitted) - len(header) - separator_chars - len(HEADER_BREAK))
+        allowance = max(0, max_chars // len(admitted) - len(header) - separator_chars - header_break(item))
         block_limits = replace(
             limits, max_block_bytes=max(64, min(limits.max_block_bytes, allowance // 2)),
         )
@@ -384,15 +391,14 @@ def select_evidence_entries(indexed_items, query, max_chars, *, embedder_factory
         if content:
             body_cost = min(len(content), min(
                 (len(_render_passage(content, b, b.start, b.end)) for b in blocks), default=len(content)))
-        minimum_budget = len(header) + separator_chars + len(HEADER_BREAK) + body_cost
+        minimum_budget = len(header) + separator_chars + header_break(item) + body_cost
         plans.append(_EvidencePlan(input_index, item, header, content, blocks, minimum_budget))
     # Admit a ranked prefix with room for complete, already prepared source spans.
     while (not all_fit and len(plans) > 1
            and max(plan.minimum_budget for plan in plans) > max_chars // len(plans)):
         plan = plans.pop()
         item, header, content = plan.item, plan.header, plan.content
-        body = content or item.get("overview") or ""
-        full_chars -= len(header) + (len(HEADER_BREAK) + len(body) if body else 0) + len(EVIDENCE_BREAK)
+        full_chars -= full_cost(item, header) + len(EVIDENCE_BREAK)
         all_fit = full_chars <= max_chars
         entries.append(record(item, plan.input_index, DeliveryStatus.OUTPUT_BUDGET))
     candidates, rankings = [], {}
@@ -458,7 +464,7 @@ def select_evidence_entries(indexed_items, query, max_chars, *, embedder_factory
         item, header, content = plan.item, plan.header, plan.content
         allowance = remaining if all_fit else remaining // (len(plans) - index)
         separator_chars = len(EVIDENCE_BREAK) if any(entry.text is not None for entry in entries) else 0
-        body_budget = allowance - len(header) - separator_chars - len(HEADER_BREAK)
+        body_budget = allowance - len(header) - separator_chars - header_break(item)
         if body_budget < 0:
             entries.append(record(item, plan.input_index, DeliveryStatus.OUTPUT_BUDGET))
             continue
