@@ -133,6 +133,48 @@ window.sharedSpaces = (() => {
     else model.drafts.set(model.space.space_id, { members: model.members, revision: previous?.revision ?? model.space.authz_rev });
   }
 
+  let migrationStale = false;
+  let migrationGeneration = 0;
+  let migrationLoad = null;
+  const setMigrationInert = (value) => {
+    for (const section of root.querySelectorAll('.space-heading, .space-layout')) section.inert = value;
+  };
+
+  function staleNotice() {
+    const edits = changedEdits();
+    const draft = edits.forms.length || edits.otherDrafts;
+    message(draft
+      ? '迁移后团队空间数据已失效。未保存的更改已保留；请在目标业务开放后点击刷新，并确认放弃更改。'
+      : '迁移后团队空间数据待刷新，请在目标业务开放后点击刷新。', true);
+  }
+
+  function suspendMigration() {
+    migrationGeneration += 1;
+    migrationStale = true;
+    migrationLoad = null;
+    spaceSession.abort();
+    spaceSession = new AbortController();
+    model.epoch += 1;
+    model.listSequence += 1;
+    model.principalSequence += 1;
+    setMigrationInert(true);
+    const edits = changedEdits();
+    if (!edits.forms.length && !edits.otherDrafts) clearMigrationReadState();
+    staleNotice();
+  }
+
+  function clearMigrationReadState() {
+    const id = model.space?.space_id;
+    Object.assign(model, { spaces: [], space: id ? { space_id: id, name: id } : null,
+      scope: {}, page: {}, pagers: {}, members: [], rule: null, source: null, searchActive: false });
+    model.registry.clear();
+    $('#space-list').replaceChildren();
+    $('#space-list-pagination').replaceChildren();
+    $('#space-tabs').replaceChildren();
+    $('#space-header').innerHTML = '<h2>团队空间</h2>';
+    body.innerHTML = '<p class="space-empty">等待团队空间刷新…</p>';
+  }
+
   let messageTimer;
   function message(text, error = false) {
     clearTimeout(messageTimer);
@@ -144,6 +186,7 @@ window.sharedSpaces = (() => {
   }
 
   function failure(error) {
+    if (migrationStale) { staleNotice(); return; }
     const text = {
       SPACE_NAME_EXISTS: '当前租户已有同名团队空间，请使用其他名称。',
       INVALID_CURSOR: '列表或权限已更新，请刷新列表或重新检索。',
@@ -157,12 +200,14 @@ window.sharedSpaces = (() => {
   }
 
   async function read(path, values = {}) {
+    if (migrationStale) throw new Error('团队空间数据待刷新');
     return fetchJson(apiUrl(path, values), { signal: AbortSignal.timeout(10000) });
   }
 
   let spaceSession = new AbortController();
 
   async function mutate(path, method, payload, revision, create = false) {
+    if (migrationStale || migrationLoad) throw new Error('团队空间数据待刷新');
     const session = spaceSession.signal;
     const headers = { ...requestHeaders(), 'Content-Type': 'application/json', 'Idempotency-Key': newUuid() };
     if (revision !== undefined) headers['If-Match'] = `"${revision}"`;
@@ -349,6 +394,10 @@ window.sharedSpaces = (() => {
   }
 
   function reset() {
+    migrationGeneration += 1;
+    migrationLoad = null;
+    migrationStale = !migrationTargetReady;
+    setMigrationInert(migrationStale);
     spaceSession.abort();
     spaceSession = new AbortController();
     model.epoch += 1;
@@ -365,6 +414,29 @@ window.sharedSpaces = (() => {
   }
 
   async function load() {
+    if (migrationLoad) return migrationLoad;
+    if (migrationStale) {
+      const edits = changedEdits();
+      if (!migrationTargetReady || edits.forms.length || edits.otherDrafts) {
+        staleNotice();
+        return false;
+      }
+      const generation = migrationGeneration;
+      clearMigrationReadState();
+      migrationStale = false;
+      migrationLoad = (async () => {
+        try {
+          const result = await load();
+          if (generation !== migrationGeneration) return false;
+          if (result) setMigrationInert(false);
+          else { migrationStale = true; clearMigrationReadState(); staleNotice(); }
+          return result;
+        } finally {
+          if (generation === migrationGeneration) migrationLoad = null;
+        }
+      })();
+      return migrationLoad;
+    }
     model.epoch += 1;
     pager('space', true);
     return loadSpaces(0, true);
@@ -898,7 +970,7 @@ window.sharedSpaces = (() => {
         $('#space-permissions').textContent = `${permissions.user_id || currentUser()}：${readable ? '可以读取此记忆' : '当前读取受限'}`;
         $('#space-permissions').hidden = false;
       }
-    } catch (error) { if (target.isConnected) failure(error); }
+    } catch (error) { if (target.isConnected && !migrationStale) failure(error); }
     finally { target.disabled = false; }
   });
 
@@ -981,8 +1053,8 @@ window.sharedSpaces = (() => {
   });
 
   function initialize() {
-    if (!model.pagers.space && !body.querySelector('[data-space-form]')) return load();
+    if (migrationStale || (!model.pagers.space && !body.querySelector('[data-space-form]'))) return load();
   }
 
-  return { initialize, load, reset, guardNavigation, notify: message };
+  return { initialize, load, reset, guardNavigation, suspendMigration, notify: message };
 })();

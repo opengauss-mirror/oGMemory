@@ -92,6 +92,7 @@ const state = {
 };
 let activeTreeLoad = null;
 let migrationDirectoryError = '';
+let migrationTargetReady = true;
 const apiKeyChannel = typeof BroadcastChannel === 'function'
   ? new BroadcastChannel(API_KEY_CHANNEL_NAME)
   : null;
@@ -307,7 +308,7 @@ function renderDirectoryRefreshStatus() {
   status.dataset.state = migrationDirectoryError ? 'error' : 'pending';
   const message = migrationDirectoryError
     ? '目录刷新失败：' + migrationDirectoryError + '，请刷新重试。'
-    : '正在刷新记忆目录…';
+    : migrationTargetReady ? '正在刷新记忆目录…' : '目标业务尚未确认开放，请在导入导出刷新任务状态。';
   if (status.textContent !== message) status.textContent = message;
 }
 
@@ -317,7 +318,7 @@ function retryMigrationDirectory() {
   if (!migrationTreeInvalidated() || !viewNeedsDirectory()) return false;
   const loadingTree = activeTreeLoad?.requestId === state.treeRequestId
     && activeTreeLoad.accountRequestId === state.accountRequestId;
-  if (!loadingTree) void loadTree();
+  if (migrationTargetReady && !loadingTree) void loadTree();
   return true;
 }
 
@@ -366,7 +367,20 @@ function invalidateMigrationPanels() {
   window.billingPanel?.suspendDirectory?.();
 }
 
+function clearMigrationDirectory() {
+  if (state.view !== 'knowledge') renderAccounts([]);
+  clearSearchScopes();
+  state.directorySpecs.clear();
+  state.singletonSpecs.clear();
+  elements.treeRoot.textContent = '加载中…';
+  elements.treeCount.textContent = '';
+  elements.tree.innerHTML = '<div class="tree-empty">正在刷新目录…</div>';
+  elements.revealCurrent.disabled = true;
+}
+
 async function loadTree(verifiedScope = null) {
+  const migrationRefresh = migrationTreeInvalidated();
+  if (migrationRefresh && !migrationTargetReady) return;
   const migrationRevision = state.migrationRevision;
   const requestId = ++state.treeRequestId;
   const accountRequestId = ++state.accountRequestId;
@@ -375,21 +389,13 @@ async function loadTree(verifiedScope = null) {
   if (migrationTreeInvalidated()) {
     migrationDirectoryError = '';
     renderDirectoryRefreshStatus();
-    // Keep invalidated directories and scope options out of the UI until a full refresh succeeds.
-    renderAccounts([]);
-    clearSearchScopes();
-    state.directorySpecs.clear();
-    state.singletonSpecs.clear();
-    elements.treeRoot.textContent = '加载中…';
-    elements.treeCount.textContent = '';
-    elements.tree.innerHTML = '<div class="tree-empty">正在刷新目录…</div>';
-    elements.revealCurrent.disabled = true;
+    clearMigrationDirectory();
   } else {
     resetRetrieval();
   }
   resetScenes();
   setLoading(true);
-  if (state.view === 'spaces') window.sharedSpaces?.notify('正在连接并读取团队空间…');
+  if (state.view === 'spaces' && !migrationRefresh) window.sharedSpaces?.notify('正在连接并读取团队空间…');
   try {
     const scope = verifiedScope || await fetchJson(viewerScopeUrl(), requestOptions);
     const adminMode = Boolean(scope.admin_mode);
@@ -402,7 +408,8 @@ async function loadTree(verifiedScope = null) {
     if (requestId !== state.treeRequestId || accountRequestId !== state.accountRequestId) return;
     state.adminMode = adminMode;
     if (tenantOnly) state.tenantDirectoryChanged = true;
-    if (state.tenantScope?.role !== scope.role || state.tree?.account_id !== body.account_id) {
+    if (state.tenantScope?.role !== scope.role || state.tree?.account_id !== body.account_id
+      || (migrationRefresh && (state.tenantScope?.user_id !== scope.user_id || state.tenantScope?.role_control_active !== scope.role_control_active))) {
       window.billingPanel?.reset();
     }
     state.tenantScope = scope;
@@ -429,7 +436,7 @@ async function loadTree(verifiedScope = null) {
     renderDashboard();
     loadInventories(body.accounts || []);
     setConnection(true);
-    if (state.view === 'spaces') await window.sharedSpaces?.initialize();
+    if (state.view === 'spaces' && !migrationRefresh) await window.sharedSpaces?.initialize();
     if (state.view === 'tenants') {
       elements.account.closest('.scope-switcher').hidden = true;
       elements.pageTitle.textContent = tenantNav.textContent;
@@ -439,7 +446,8 @@ async function loadTree(verifiedScope = null) {
     if (state.view === 'dashboard') loadDashboardMetrics();
     if (state.view === 'monitoring') loadMonitoring();
     if (state.view === 'tasks') loadTasks();
-    if (state.view === 'billing') window.billingPanel?.load();
+    const resumedBilling = migrationRefresh && window.billingPanel?.resumeDirectory();
+    if (state.view === 'billing' && !resumedBilling) window.billingPanel?.load();
   } catch (error) {
     if (requestId !== state.treeRequestId || accountRequestId !== state.accountRequestId) return;
     const message = error.name === 'TimeoutError' ? '连接超时，请检查服务状态后刷新。' : error.message;
@@ -448,7 +456,7 @@ async function loadTree(verifiedScope = null) {
       renderDirectoryRefreshStatus();
     }
     showTreeError(message);
-    if (state.view === 'spaces') window.sharedSpaces?.notify(message, true);
+    if (state.view === 'spaces' && !migrationRefresh) window.sharedSpaces?.notify(message, true);
     setConnection(false);
     if (state.view !== 'migration' && (!state.apiKey || error.status === 401)) {
       openSettings(state.apiKey ? 'API Key 无效，请重新填写。' : '');
@@ -1636,11 +1644,17 @@ migrationFrame.addEventListener('load', () => {
   resize();
 });
 
+function refreshAfterMigration() {
+  if (state.view === 'spaces') void window.sharedSpaces?.load();
+  else if (state.view !== 'knowledge') void loadTree();
+}
+
 window.addEventListener('message', event => {
   if (event.origin !== location.origin || event.source !== migrationFrame.contentWindow) return;
   const message = event.data;
   if (message?.type === 'memory-migration:target-updated') {
     state.migrationRevision += 1;
+    migrationTargetReady = message.targetReady === true;
     migrationDirectoryError = '';
     invalidateMigrationPanels();
     renderDirectoryRefreshStatus();
@@ -1648,8 +1662,15 @@ window.addEventListener('message', event => {
     state.accountTrees.clear();
     state.inventories.clear();
     clearDetail();
-    // Knowledge uses its own scope; refresh the tree when leaving that view.
-    if (state.view !== 'knowledge') void loadTree();
+    clearMigrationDirectory();
+    window.sharedSpaces?.suspendMigration();
+    if (migrationTargetReady) refreshAfterMigration();
+    return;
+  }
+  if (message?.type === 'memory-migration:target-ready' && !migrationTargetReady) {
+    migrationTargetReady = true;
+    renderDirectoryRefreshStatus();
+    refreshAfterMigration();
     return;
   }
   if (message?.type !== 'memory-migration:login' || typeof message.apiKey !== 'string') return;
@@ -1985,7 +2006,10 @@ elements.knowledgeSetupRetry.addEventListener('click', () => {
   if (!elements.knowledgeSetupRetry.hasAttribute('aria-disabled')) loadKnowledgeScope();
 });
 elements.refresh.addEventListener('click', () => {
-  if (state.view === 'spaces') window.sharedSpaces.guardNavigation(refreshSpaces, elements.refresh);
+  if (state.view === 'spaces') {
+    if (!migrationTargetReady) void refreshSpaces();
+    else window.sharedSpaces.guardNavigation(refreshSpaces, elements.refresh);
+  }
   else if (retryMigrationDirectory()) return;
   else if (state.view === 'bot') sendBotMessage('memorybot:refresh');
   // loadTree 成功后会在 dashboard 分支统一触发统计卡片与模型用量刷新，

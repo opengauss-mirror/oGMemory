@@ -10,6 +10,7 @@ let downloadEndpoint = '', archiveName = '', artifactId = null, preflightId = nu
 let latestImportAt = 0, preflightAt = 0;
 let notifiedImportAt = 0;
 const notifiedRecoveries = new Set();
+let targetRefreshPending = false;
 let uncertain = false, pollGeneration = 0, statusRequest = 0, historySelection = 0;
 const phases = {queued:'等待执行', validating:'预检', snapshotting:'创建快照', exporting:'打包', preparing:'准备数据', resolving:'处理记忆冲突', restoring:'写入数据', reindexing:'构建索引', verifying:'校验结果', publishing:'恢复业务', draining:'暂停目标业务', backing_up:'备份原数据', planning:'检查合并条件', merging:'合并记忆', recovering:'恢复备份', complete:'完成', interrupted:'进程中断'};
 const kinds = {export:'导出', preflight:'预检', import:'导入', recover:'恢复'};
@@ -152,15 +153,20 @@ function observeImport(job) {
     expireStalePlan();
   }
 }
-function notifyTargetChange(data) {
-  if (!embedded || data.maintenance) return;
+function notifyTargetChange(jobs, targetReady) {
+  if (!embedded) return;
   const newImport = latestImportAt > notifiedImportAt;
-  const newRecoveries = data.jobs.filter(job => job.kind === 'recover' && job.status === 'succeeded'
+  const newRecoveries = jobs.filter(job => job.kind === 'recover' && job.status === 'succeeded'
     && !notifiedRecoveries.has(job.id));
-  if (!newImport && !newRecoveries.length) return;
-  notifiedImportAt = latestImportAt;
-  for (const job of newRecoveries) notifiedRecoveries.add(job.id);
-  window.parent.postMessage({ type: 'memory-migration:target-updated' }, location.origin);
+  if (newImport || newRecoveries.length) {
+    notifiedImportAt = latestImportAt;
+    for (const job of newRecoveries) notifiedRecoveries.add(job.id);
+    targetRefreshPending = !targetReady;
+    window.parent.postMessage({ type: 'memory-migration:target-updated', targetReady }, location.origin);
+  } else if (targetRefreshPending && targetReady) {
+    targetRefreshPending = false;
+    window.parent.postMessage({ type: 'memory-migration:target-ready' }, location.origin);
+  }
 }
 function applyPlan(job) {
   selectArchive(job.result.artifact_id, job.archive_name);
@@ -283,7 +289,7 @@ async function refresh({resume = true, showLatest = true, key, recheckGate = tru
     expireStalePlan();
   }
   data.jobs.forEach(observeImport);
-  notifyTargetChange(data);
+  notifyTargetChange(data.jobs, data.maintenance === null);
   const trackedId = pendingSubmission?.job_id || pendingSubmission?.request_id;
   let tracked = data.jobs.find(job => job.id === trackedId);
   let owner = data.jobs.find(job => job.id === importGate);
@@ -327,7 +333,7 @@ async function refresh({resume = true, showLatest = true, key, recheckGate = tru
   }
   if (deferred) el('connection').textContent += ' 原请求已保留。维护结束后请刷新任务状态。';
   activeJob = running?.id || null;
-  if (tracked && tracked.status !== 'running') finishJob(tracked, {targetReady:!maintenanceTask});
+  if (tracked && tracked.status !== 'running') finishJob(tracked, {targetReady:tracked.target_ready ?? !maintenanceTask});
   if (!running && importGate && showLatest && selectionAtStart === historySelection) {
     if (owner?.kind === 'import') showJob(owner);
     else {
@@ -429,10 +435,10 @@ function finishJob(job, {targetReady = false} = {}) {
   const submittedHere = job.id === (pendingSubmission?.job_id || pendingSubmission?.request_id);
   if (submittedHere) ++historySelection;
   presentJob(job, {selectPreflight:submittedHere, submittedArtifact:pendingSubmission?.artifact_id});
-  // A successful target receipt is published after its maintenance gate opens.
-  // Invalidate the host before the independent status request can fail or time out.
-  if (targetReady && job.status === 'succeeded' && ['import', 'recover'].includes(job.kind))
-    notifyTargetChange({jobs:[job], maintenance:job.maintenance});
+  // A terminal target receipt proves the change, but only an instance-wide
+  // gate snapshot proves readiness for the host's business-data refresh.
+  if (job.status === 'succeeded' && ['import', 'recover'].includes(job.kind))
+    notifyTargetChange([job], targetReady === true);
   if (submittedHere) {
     if (job.kind === 'import') {
       clearPlan();
@@ -451,7 +457,7 @@ async function watch(id) {
     if (generation !== pollGeneration) return;
     if (job.status !== 'running') {
       activeJob = null;
-      finishJob(job, {targetReady:true});
+      finishJob(job, {targetReady:job.target_ready === true});
       await refresh({showLatest:false}); controls(); return;
     }
     if (job.maintenance?.id === maintenanceTask && job.maintenance?.data_phase === 'restored')

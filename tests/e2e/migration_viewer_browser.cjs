@@ -37,12 +37,12 @@ async function viewer(t, api, options = {}, start = '/memory-viewer/migration?em
   return page;
 }
 
-function pausedMigration(t, id, kind = 'import') {
+function pausedMigration(t, id, kind = 'import', targetReady = true) {
   let release, completed = false;
   const held = new Promise(resolve => { release = resolve; });
   t.after(() => release());
   const running = {id,kind,status:'running',phase:'merging',created_at:time};
-  const complete = {...running,status:'succeeded',phase:'complete',updated_at:time+1,result:{}};
+  const complete = {...running,status:'succeeded',phase:'complete',updated_at:time+1,result:{},target_ready:targetReady};
   const endpoint = 'jobs/' + id;
   return {
     get completed() { return completed; },
@@ -257,6 +257,44 @@ for (const kind of ['import', 'recover']) {
     await page.locator('body[data-status-recovered=true]').waitFor({state:'attached'});
     assert.equal(await page.locator('body').getAttribute('data-migration-notifications'), '1');
     assert.equal(refreshedScopes, 1);
+  });
+}
+
+for (const kind of ['import', 'recover']) {
+  test('terminal ' + kind + ' invalidates once and waits for unrelated maintenance to reopen', async t => {
+    const migration = pausedMigration(t, 'gate-target', kind, false);
+    let gateOpen = false, reads = 0;
+    const otherGate = {id:'another-task',mode:'export',phase:'draining'};
+    const page = await viewer(t, (route, endpoint) => {
+      if (endpoint === 'status' && migration.completed && !gateOpen)
+        return route.fulfill({json:status([{id:'gate-target',kind,status:'succeeded',phase:'complete',
+          created_at:time,updated_at:time+1,result:{}}], otherGate)});
+      return migration.api(route, endpoint);
+    }, {}, '/memory-viewer/');
+    const tree = page.locator('#hierarchy-tree');
+    await tree.getByText('tester', {exact:true}).waitFor();
+    await page.route(url => url.pathname === '/api/v1/memory-viewer/scope', route => {
+      reads++;
+      return route.fulfill({json:{account_id:'test',user_id:'updated-user',agents:[]}});
+    });
+    await page.evaluate(() => {
+      document.body.dataset.changes = '0';
+      window.addEventListener('message', e => {
+        if (e.data?.type === 'memory-migration:target-updated') document.body.dataset.changes = String(+document.body.dataset.changes + 1);
+      });
+    });
+    await migration.open(page);
+    await page.getByRole('button', {name:'记忆',exact:true}).click();
+    migration.release();
+    await page.locator('#directory-refresh-status').getByText('目标业务尚未确认开放', {exact:false}).waitFor();
+    assert.equal(await tree.getByText('tester', {exact:true}).count(), 0);
+    await page.locator('#refresh-button').click();
+    assert.equal(reads, 0);
+    gateOpen = true;
+    await page.frameLocator('#migration-frame').locator('#retry-status').evaluate(button => button.click());
+    await tree.getByText('updated-user', {exact:true}).waitFor();
+    assert.equal(reads, 1);
+    assert.equal(await page.locator('body').getAttribute('data-changes'), '1');
   });
 }
 
@@ -626,224 +664,142 @@ for (const focusCase of ['success', 'failed', 'no-dialog', 'hidden-view']) {
   });
 }
 
-for (const edited of [false, true]) {
-  for (const versionChanged of [false, true]) {
-    test('suspended rate draft tracks only actual edits while catalog refresh is pending / edited=' + edited
-        + ' / version changed=' + versionChanged, async t => {
-      const migration = pausedMigration(t, 'rate-target-change');
-      const page = await viewer(t, migration.api, {}, '/memory-viewer/');
-      await page.locator('#hierarchy-tree').getByText('tester', {exact:true}).waitFor();
-      await page.evaluate(() => sessionStorage.setItem('ogmemory-viewer-api-key', 'test-key'));
-      await page.route(url => url.pathname === '/api/v1/memory-viewer/scope', route =>
-        route.fulfill({json:{account_id:'test',user_id:'tester',agents:[],role:'ROOT',
-          role_control_active:true,billing_enabled:true}}));
-      const apiEndpoint = endpoint => url => url.pathname === '/api/v1/billing/' + endpoint;
-      const pricingData = old => {
-        const capability = {id:'op.memory.search',label:old ? 'old label' : 'new label',
-          quota_exempt:!old};
-        const version = !old && versionChanged ? 2 : 1;
-        const rule = {editable:true,editable_governance:true,rate_card_id:'test-card',
-          meter_key:capability.id,billing_mode:'*',sub_operation:'*',version,unit_label:'次',
-          metric:'calls',editable_metrics:['calls','chars'],base_credits_decimal:'1',
-          unit_step_decimal:old ? '1' : '2',step_credits_decimal:'1',
-          formula:old ? 'old-rule' : 'fresh-rule'};
-        return {rate_card_version:version,rules:[rule],capabilities:[capability]};
-      };
-      await page.route(apiEndpoint('pricing'), route =>
-        route.fulfill({json:pricingData(!migration.completed)}));
-      await page.route(apiEndpoint('summary'), route => route.fulfill({json:{breakdown:[]}}));
-      await page.route(apiEndpoint('usage'), route => route.fulfill({json:{total_credits:10,series:[]}}));
-      await page.route(apiEndpoint('quota'), route => route.fulfill({json:{}}));
-      await page.reload();
-      await page.locator('#hierarchy-tree').getByText('tester', {exact:true}).waitFor();
-      await migration.open(page);
-      await page.locator('.app-sidebar [data-view="billing"]').click();
-      await page.locator('#billing-kpi-credits').getByText('10.0 Credits').waitFor();
-      await page.locator('#billing-tab-pricing').click();
-      const pricing = page.locator('#billing-pricing-wrap');
-      await pricing.getByText('old-rule').waitFor();
-      assert.equal(await page.locator('#billing-rate-label').inputValue(), 'old label');
-      assert.equal(await page.locator('#billing-rate-exempt').inputValue(), 'false');
-      if (edited) {
-        await page.locator('#billing-rate-base').fill('42');
-        await page.locator('#billing-rate-step-price').fill('42');
-        if (versionChanged) await page.locator('#billing-rate-exempt').selectOption('true');
-      }
-
-      // Refresh clears the catalog cache while leaving the old displayed rule and edits intact.
-      const catalog = await pauseNextRequest(t, page, apiEndpoint('pricing'),
-        route => route.fulfill({json:pricingData(true)}));
-      try {
-        const oldRequest = await catalog.captureDuring(() => page.locator('#billing-refresh').click());
-        migration.release();
-        await pricing.getByText('fresh-rule').waitFor({timeout:requestTimeout});
-        assert.equal(await page.locator('#billing-rate-label').inputValue(), 'new label');
-        assert.equal(await page.locator('#billing-rate-exempt').inputValue(), 'true');
-        assert.equal(await page.locator('#billing-rate-step-units').inputValue(), '2');
-        assert.equal(await page.locator('#billing-rate-base').inputValue(), edited && !versionChanged ? '42' : '1');
-        assert.equal(await page.locator('#billing-rate-step-price').inputValue(), edited && !versionChanged ? '42' : '1');
-        const statusText = await page.locator('#billing-status').textContent();
-        if (edited && versionChanged) {
-          assert.match(statusText, /旧草稿未自动应用.*配额控制：豁免配额限制（用量仍计费）.*基础 Credits：42.*每步 Credits：42/);
-          assert.doesNotMatch(statusText, /配额控制：true/);
-        } else {
-          assert.doesNotMatch(statusText, /旧草稿未自动应用/);
-        }
-        await catalog.releaseAndWait(oldRequest);
-      } finally {
-        catalog.release();
-      }
-      // The held pre-migration refresh must not replace the new defaults.
-      await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
-      assert.equal(await page.locator('#billing-rate-label').inputValue(), 'new label');
-    });
-  }
-}
-
-for (const metricStillValid of [true, false]) {
-  test('billing invalidation clears all read tabs and paging but retains write drafts / valid metric=' + metricStillValid, async t => {
-    let imported = false;
-    let allowBillingReads = true;
-    let directoryReads = 0;
-    let releaseUsage;
-    const pendingUsage = new Promise(resolve => { releaseUsage = resolve; });
-    t.after(() => releaseUsage());
-    const cursors = {usage:[],wallet:[]};
-    const page = await viewer(t, (route, endpoint) => {
-      assert.equal(endpoint, 'status');
-      return route.fulfill({json:{...status([]),latest_successful_import_at:imported ? time : 0}});
-    }, {}, '/memory-viewer/');
-    await page.locator('#hierarchy-tree').getByText('tester', {exact:true}).waitFor();
-    await page.evaluate(() => sessionStorage.setItem('ogmemory-viewer-api-key', 'test-key'));
-    await page.route(url => url.pathname === '/api/v1/memory-viewer/scope', route => {
-      if (imported && ++directoryReads === 1) return route.fulfill({status:503,json:{error:'目录暂不可用'}});
-      return route.fulfill({json:{account_id:'test',user_id:'tester',agents:[],role:'ROOT',
-        role_control_active:true,billing_enabled:true}});
-    });
-    const rule = {editable:true,rate_card_id:'test-card',meter_key:'op.memory.search',billing_mode:'*',
-      sub_operation:'*',version:1,unit_label:'次',metric:'calls',editable_metrics:['calls','chars'],
-      base_credits_decimal:'1',unit_step_decimal:'1',step_credits_decimal:'1',formula:'old-rule'};
-    await page.route(url => url.pathname.startsWith('/api/v1/billing/'), async route => {
-      const url = new URL(route.request().url());
-      const endpoint = url.pathname.split('/').at(-1);
-      const cursor = url.searchParams.get('cursor') || '';
-      const old = !imported;
-      const qualifier = cursor ? 'second' : 'first';
-      const name = (old ? 'old-' : 'fresh-') + qualifier;
-      if (endpoint === 'usage' && url.searchParams.get('granularity') === 'raw') {
-        cursors.usage.push(cursor);
-        if (!allowBillingReads) {
-          await pendingUsage;
-          return route.fulfill({status:503,json:{error:'明细刷新失败'}});
-        }
-        return route.fulfill({json:{events:[{event_id:name+'-event',user_id:name+'-user',meter_key:'op.memory.search',credits:1}],
-          next_cursor:old && !cursor ? 'old-usage-cursor' : ''}});
-      }
-      if (endpoint === 'ledger') {
-        cursors.wallet.push(cursor);
-        if (!allowBillingReads) return route.fulfill({status:503,json:{error:'账本刷新失败'}});
-        return route.fulfill({json:{quota:{plan_name:name+'-plan',balance_credits:old ? 11 : 22},
-          ledger:{entries:[{entry_type:'topup',note:name+'-ledger'}],truncated:old&&!cursor,
-            next_cursor:old&&!cursor ? 'old-wallet-cursor' : ''}}});
-      }
-      if (endpoint === 'pricing') {
-        if (!allowBillingReads) return route.fulfill({status:503,json:{error:'费率刷新失败'}});
-        return route.fulfill({json:{rate_card_version:1,rules:[{...rule,editable_metrics:old || metricStillValid ? ['calls','chars'] : ['calls'],
-          formula:old ? 'old-rule' : 'fresh-rule'}]}});
-      }
-      if (endpoint === 'summary') return route.fulfill({json:{breakdown:[]}});
-      if (endpoint === 'usage') return route.fulfill({json:{total_credits:old ? 11 : 22,series:[]}});
-      if (endpoint === 'quota') return route.fulfill({json:{limit_credits:100,usage_pct:old ? 11 : 22}});
-      throw new Error('Unexpected billing endpoint ' + endpoint);
-    });
-    await page.reload();
-    await page.locator('#hierarchy-tree').getByText('tester', {exact:true}).waitFor();
-    await page.locator('.app-sidebar [data-view="billing"]').click();
-    const tab = name => page.locator('#billing-tab-'+name);
-    await page.locator('#billing-kpi-credits').getByText('11.0 Credits').waitFor();
-    await tab('usage').click();
-    const usage = page.locator('#billing-usage-wrap');
-    await usage.getByText('old-first-user').waitFor();
-    await page.locator('#billing-usage-next').click();
-    await usage.getByText('old-second-user').waitFor();
-    await usage.getByRole('button').click();
-    await page.locator('#billing-detail-fields').getByText('old-second-event').waitFor();
-    await page.locator('#billing-detail-dialog').evaluate(dialog => dialog.close());
-    await tab('wallet').click();
-    const ledger = page.locator('#billing-ledger-wrap');
-    await ledger.getByText('old-first-ledger').waitFor();
-    const ledgerNext = page.locator('#billing-ledger-wrap + .billing-pager button').last();
-    await ledgerNext.click();
-    await ledger.getByText('old-second-ledger').waitFor();
-    await page.locator('#billing-topup-amount').fill('123');
-    await page.locator('#billing-topup-note').fill('preserve draft');
-    await tab('pricing').click();
-    const pricing = page.locator('#billing-pricing-wrap');
-    await pricing.getByText('old-rule').waitFor();
-    await page.locator('#billing-rate-metric').selectOption('chars');
-    await page.locator('#billing-rate-base').fill('42');
-    await tab('overview').click();
-    await page.getByRole('link', {name:'导入导出'}).click();
-    const migration = page.frameLocator('#migration-frame');
-    await migration.locator('#operations').waitFor();
-    imported = true;
-    await migration.locator('#retry-status').click();
-    await page.locator('#hierarchy-tree .root-error').waitFor({state:'attached'});
-    await page.locator('.app-sidebar [data-view="billing"]').click();
-    await page.locator('#billing-kpi-credits').getByText('22.0 Credits').waitFor();
-    allowBillingReads = false;
-    try {
-      await Promise.all([
-        page.waitForRequest(request => {
-          const url = new URL(request.url());
-          return url.pathname === '/api/v1/billing/usage' && url.searchParams.get('granularity') === 'raw';
-        }, {timeout:requestTimeout}),
-        tab('usage').click(),
-      ]);
-      assert.equal(await usage.locator('tr').count(), 0);
-      assert.equal(await page.locator('#billing-detail-fields').textContent(), '');
-      assert.equal(await page.locator('#billing-usage-page').textContent(), '');
-      assert(await page.locator('#billing-usage-prev').isDisabled());
-      assert(await page.locator('#billing-usage-next').isDisabled());
-    } finally {
-      releaseUsage();
-    }
-    await page.locator('#billing-status').getByText('明细刷新失败').waitFor();
-    assert.equal(await usage.locator('tr').count(), 0);
-    assert.equal(cursors.usage.at(-1), '');
-
-    await tab('wallet').click();
-    await page.locator('#billing-status').getByText('账本刷新失败').waitFor();
-    assert.equal(await ledger.locator('tr').count(), 0);
-    assert.equal(await page.locator('#billing-wallet-balance').textContent(), '');
-    assert.equal(await ledgerNext.isVisible(), false);
-    assert.equal(cursors.wallet.at(-1), '');
-    assert.equal(await page.locator('#billing-topup-amount').inputValue(), '123');
-    assert.equal(await page.locator('#billing-topup-note').inputValue(), 'preserve draft');
-
-    await tab('pricing').click();
-    await page.locator('#billing-status').getByText('费率刷新失败').waitFor();
-    assert.equal(await pricing.locator('tr').count(), 0);
-    assert.equal(await page.locator('#billing-rate-form').isVisible(), false);
-    allowBillingReads = true;
-    await page.locator('#billing-refresh').click();
-    await pricing.getByText('fresh-rule').waitFor();
-    if (metricStillValid) {
-      assert.equal(await page.locator('#billing-rate-base').inputValue(), '42');
-      assert.equal(await page.locator('#billing-rate-metric').inputValue(), 'chars');
-    } else {
-      assert.equal(await page.locator('#billing-rate-base').inputValue(), '1');
-      assert.equal(await page.locator('#billing-rate-metric').inputValue(), 'calls');
-      assert.match(await page.locator('#billing-status').textContent(), /旧草稿未自动应用.*计量指标：chars.*基础 Credits：42/);
-    }
-    await tab('usage').click();
-    await usage.getByText('fresh-first-user').waitFor();
-    assert.equal(await page.locator('#billing-usage-page').textContent(), '第 1 页');
-    await tab('wallet').click();
-    await ledger.getByText('fresh-first-ledger').waitFor();
-    assert.equal(await page.locator('#billing-topup-amount').inputValue(), '123');
+for (const submitting of [false, true]) test('migration protects same-scope billing editor / submitted=' + submitting, async t => {
+  const migration = pausedMigration(t, 'rate-target-change', 'import', false);
+  let gateOpen = false, pricingReads = 0;
+  const page = await viewer(t, (route, endpoint) => {
+    if (endpoint === 'status' && migration.completed && !gateOpen)
+      return route.fulfill({status:503,json:{error:'状态暂不可用'}});
+    return migration.api(route, endpoint);
+  }, {}, '/memory-viewer/');
+  await page.locator('#hierarchy-tree').getByText('tester', {exact:true}).waitFor();
+  await page.evaluate(() => sessionStorage.setItem('ogmemory-viewer-api-key', 'test-key'));
+  await page.route(url => url.pathname === '/api/v1/memory-viewer/scope', route =>
+    route.fulfill({json:{account_id:'test',user_id:'tester',agents:[],role:'ROOT',
+      role_control_active:true,billing_enabled:true}}));
+  const apiEndpoint = endpoint => url => url.pathname === '/api/v1/billing/' + endpoint;
+  const capability = {id:'op.memory.search',label:'search',quota_exempt:false};
+  const rule = {editable:true,editable_governance:true,rate_card_id:'test-card',
+    meter_key:capability.id,billing_mode:'*',sub_operation:'*',version:1,unit_label:'次',
+    metric:'calls',editable_metrics:['calls','chars'],base_credits_decimal:'1',
+    unit_step_decimal:'1',step_credits_decimal:'1',formula:'stable-rule'};
+  await page.route(apiEndpoint('pricing'), route => {
+    pricingReads++;
+    return route.fulfill({json:{rate_card_version:1,rules:[rule],capabilities:[capability]}});
   });
-}
+  await page.route(apiEndpoint('summary'), route => route.fulfill({json:{breakdown:[]}}));
+  await page.route(apiEndpoint('usage'), route => route.fulfill({json:{total_credits:10,series:[]}}));
+  await page.route(apiEndpoint('quota'), route => route.fulfill({json:{}}));
+  await page.reload();
+  await page.locator('#hierarchy-tree').getByText('tester', {exact:true}).waitFor();
+  await migration.open(page);
+  await page.locator('.app-sidebar [data-view="billing"]').click();
+  await page.locator('#billing-kpi-credits').getByText('10.0 Credits').waitFor();
+  await page.locator('#billing-tab-pricing').click();
+  const pricing = page.locator('#billing-pricing-wrap');
+  await pricing.getByText('stable-rule').waitFor();
+  await page.locator('#billing-rate-base').fill('42');
+  const before = pricingReads;
+  let releaseWrite;
+  if (submitting) {
+    const heldWrite = new Promise(resolve => { releaseWrite = resolve; });
+    t.after(() => releaseWrite());
+    await page.route(url => url.pathname === '/api/v1/admin/billing/policy', async route => {
+      await heldWrite;
+      rule.version = 2;
+      rule.base_credits_decimal = '42';
+      return route.fulfill({json:{}});
+    });
+    await Promise.all([
+      page.waitForRequest(req => req.method() === 'PUT' && new URL(req.url()).pathname === '/api/v1/admin/billing/policy',
+        {timeout:requestTimeout}),
+      page.locator('#billing-rate-save').click(),
+    ]);
+  }
+  migration.release();
+  await page.locator('#directory-refresh-status').getByText('目标业务尚未确认开放', {exact:false}).waitFor();
+  assert.equal(await page.locator('#billing-body').isVisible(), false);
+  await page.locator('#billing-refresh').click();
+  assert.equal(pricingReads, before);
+  if (submitting) {
+    const response = page.waitForResponse(res => res.request().method() === 'PUT'
+      && new URL(res.url()).pathname === '/api/v1/admin/billing/policy', {timeout:requestTimeout});
+    releaseWrite();
+    await (await response).finished();
+    await page.waitForFunction(() => document.querySelector('#billing-status').textContent.includes('已发布费率'));
+    assert.equal(await page.locator('#billing-status').isVisible(), false);
+    assert.equal(pricingReads, before);
+  }
+  // The migration iframe remains mounted; retry the authoritative gate status.
+  gateOpen = true;
+  await page.frameLocator('#migration-frame').locator('#retry-status').evaluate(button => button.click());
+  await pricing.getByText('stable-rule').waitFor();
+  assert.equal(await page.locator('#billing-rate-base').inputValue(), '42');
+  assert.equal(pricingReads, before + Number(submitting));
+});
+
+test('billing topup completed during migration suspension refreshes verified wallet once', async t => {
+  const migration = pausedMigration(t, 'wallet-target', 'import', false);
+  let gateOpen = false, walletReads = 0, balance = 10;
+  const page = await viewer(t, (route, endpoint) => {
+    if (endpoint === 'status' && migration.completed && !gateOpen)
+      return route.fulfill({status:503,json:{error:'状态暂不可用'}});
+    return migration.api(route, endpoint);
+  }, {}, '/memory-viewer/');
+  await page.locator('#hierarchy-tree').getByText('tester', {exact:true}).waitFor();
+  await page.evaluate(() => sessionStorage.setItem('ogmemory-viewer-api-key', 'test-key'));
+  await page.route(url => url.pathname === '/api/v1/memory-viewer/scope', route =>
+    route.fulfill({json:{account_id:'test',user_id:'tester',agents:[],role:'ROOT',
+      role_control_active:true,billing_enabled:true}}));
+  const apiEndpoint = endpoint => url => url.pathname === '/api/v1/billing/' + endpoint;
+  await page.route(apiEndpoint('pricing'), route => route.fulfill({json:{rules:[]}}));
+  await page.route(apiEndpoint('summary'), route => route.fulfill({json:{breakdown:[]}}));
+  await page.route(apiEndpoint('usage'), route => route.fulfill({json:{total_credits:10,series:[]}}));
+  await page.route(apiEndpoint('quota'), route => route.fulfill({json:{}}));
+  await page.route(apiEndpoint('ledger'), route => {
+    walletReads++;
+    return route.fulfill({json:{quota:{balance_credits:balance},ledger:{entries:[]}}});
+  });
+  await page.reload();
+  await page.locator('#hierarchy-tree').getByText('tester', {exact:true}).waitFor();
+  await migration.open(page);
+  await page.locator('.app-sidebar [data-view="billing"]').click();
+  await page.locator('#billing-kpi-credits').getByText('10.0 Credits').waitFor();
+  await page.locator('#billing-tab-wallet').click();
+  const wallet = page.locator('#billing-wallet-balance');
+  await wallet.getByText('10.000 Credits').waitFor();
+  const before = walletReads;
+  let releaseWrite;
+  const heldWrite = new Promise(resolve => { releaseWrite = resolve; });
+  t.after(() => releaseWrite());
+  const path = '/api/v1/admin/billing/accounts/test/credits';
+  await page.route(url => url.pathname === path, async route => {
+    const draft = route.request().postDataJSON();
+    await heldWrite;
+    balance = 15;
+    return route.fulfill({json:{entry:{idempotency_key:draft.idempotency_key}}});
+  });
+  await page.locator('#billing-topup-amount').fill('5');
+  await Promise.all([
+    page.waitForRequest(req => req.method() === 'POST' && new URL(req.url()).pathname === path,
+      {timeout:requestTimeout}),
+    page.locator('#billing-topup-submit').click(),
+  ]);
+  migration.release();
+  await page.locator('#directory-refresh-status').getByText('目标业务尚未确认开放', {exact:false}).waitFor();
+  const response = page.waitForResponse(res => res.request().method() === 'POST'
+    && new URL(res.url()).pathname === path, {timeout:requestTimeout});
+  releaseWrite();
+  await (await response).finished();
+  await page.waitForFunction(() => document.querySelector('#billing-status').textContent.includes('已为 test 入账'));
+  assert.equal(await page.locator('#billing-status').isVisible(), false);
+  assert.equal(walletReads, before);
+  gateOpen = true;
+  await page.frameLocator('#migration-frame').locator('#retry-status').evaluate(button => button.click());
+  await wallet.getByText('15.000 Credits').waitFor();
+  assert.equal(walletReads, before + 1);
+  assert.equal(await page.locator('#billing-topup-amount').inputValue(), '');
+});
 
 test('late billing read and export from an invalidated directory cannot restore old data', async t => {
   let imported = false;
@@ -858,7 +814,7 @@ test('late billing read and export from an invalidated directory cannot restore 
   await page.evaluate(() => sessionStorage.setItem('ogmemory-viewer-api-key', 'test-key'));
   await page.route(url => url.pathname === '/api/v1/memory-viewer/scope', route => {
     if (imported && ++directoryReads === 1) return route.fulfill({status:503,json:{error:'目录暂不可用'}});
-    return route.fulfill({json:{account_id:'test',user_id:'tester',agents:[],role:'ROOT',
+    return route.fulfill({json:{account_id:'test',user_id:imported ? 'updated-user' : 'tester',agents:[],role:'ROOT',
       role_control_active:true,billing_enabled:true}});
   });
   const apiEndpoint = endpoint => url => url.pathname === '/api/v1/billing/' + endpoint;
@@ -892,7 +848,7 @@ test('late billing read and export from an invalidated directory cannot restore 
       imported = true;
       await migration.locator('#retry-status').click();
       await page.locator('#hierarchy-tree .root-error').waitFor({state:'attached'});
-      assert.equal(await usage.locator('tr').count(), 0);
+      assert.equal(await page.locator('#billing-body').isVisible(), false);
       await page.evaluate(() => {
         const field = document.querySelector('#billing-usage-wrap');
         document.body.dataset.lateBillingRendered = 'false';
@@ -991,6 +947,60 @@ for (const viaKnowledge of [false, true]) {
     await page.getByRole('button', {name:'记忆',exact:true}).click();
     await tree.getByText('updated-user', {exact:true}).waitFor();
     assert.equal(directoryReads, 2);
+  });
+}
+
+for (const dirty of [false, true]) {
+  test('background migration refreshes current team details and members, preserving dirty drafts / ' + dirty, async t => {
+    const migration = pausedMigration(t, 'team-target', 'import', !dirty);
+    let gateOpen = !dirty;
+    const page = await viewer(t, (route, endpoint) => {
+      if (endpoint === 'status' && migration.completed && !gateOpen)
+        return route.fulfill({status:503,json:{error:'状态暂不可用'}});
+      return migration.api(route, endpoint);
+    }, {}, '/memory-viewer/');
+    await page.locator('#hierarchy-tree').getByText('tester', {exact:true}).waitFor();
+    let freshReads = 0;
+    await page.route(url => url.pathname.startsWith('/management/spaces'), route => {
+      const url = new URL(route.request().url());
+      const fresh = migration.completed;
+      freshReads += Number(fresh);
+      const space = {space_id:'team',name:fresh ? 'New Team' : 'Old Team',owner_user_id:'tester',
+        authz_rev:fresh ? 2 : 1,members:[{principal:'user:tester',role:'owner'},
+          {principal:fresh ? 'user:new-member' : 'user:old-member',role:'member'}],sources:[]};
+      if (url.pathname.endsWith('/permissions')) return route.fulfill({json:{capabilities:{manage_members:true,manage_space:true}}});
+      if (url.pathname !== '/management/spaces') return route.fulfill({json:{items:[]}});
+      return route.fulfill({json:url.searchParams.has('space_id') ? {space} : {items:[space]}});
+    });
+    await migration.open(page);
+    await page.locator('.app-sidebar [data-view="spaces"]').click();
+    const header = page.locator('#space-header');
+    await header.getByText('Old Team').waitFor();
+    await page.locator('#space-tab-members').click();
+    await page.locator('#space-members').getByText('old-member', {exact:false}).waitFor();
+    if (dirty) await page.locator('[data-member-role="user:old-member"]').selectOption('manager');
+    migration.release();
+    if (dirty) {
+      await page.locator('#space-message').getByText('未保存的更改已保留', {exact:false}).waitFor();
+      assert.equal(await page.locator('[data-member-role="user:old-member"]').inputValue(), 'manager');
+      assert.equal(freshReads, 0);
+      await page.locator('#refresh-button').click();
+      assert.equal(await page.locator('.space-delete-dialog').count(), 0);
+      assert.equal(await page.locator('[data-member-role="user:old-member"]').inputValue(), 'manager');
+      gateOpen = true;
+      await page.frameLocator('#migration-frame').locator('#retry-status').evaluate(button => button.click());
+      await page.waitForFunction(() => migrationTargetReady);
+      await page.locator('#refresh-button').click();
+      await page.getByRole('button', {name:'继续编辑'}).click();
+      assert.equal(freshReads, 0);
+      await page.locator('#refresh-button').click();
+      await page.getByRole('button', {name:'放弃更改'}).click();
+    }
+    await header.getByText('New Team').waitFor();
+    await page.locator('#space-members').getByText('new-member', {exact:false}).waitFor();
+    assert.equal(await page.locator('#space-members').getByText('old-member', {exact:false}).count(), 0);
+    assert.equal(await page.locator('#space-picker').locator('option:checked').textContent(), 'New Team');
+    assert(freshReads >= 3);
   });
 }
 

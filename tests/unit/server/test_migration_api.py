@@ -45,6 +45,39 @@ def submit(client, kind, **params):
     return wait(client, response.json['job_id'])
 
 
+@pytest.mark.parametrize('kind', ['import', 'recover'])
+def test_terminal_job_readiness_uses_global_gate(tmp_path, kind):
+    from types import SimpleNamespace
+    from service.migration.executor import ExecutorStore
+
+    gate = ExecutorStore(tmp_path / 'gate.sqlite', 'instance')
+    service = SimpleNamespace(
+        _cfg=SimpleNamespace(root_api_key='test-root-key', role_control_enabled=True),
+        _migration_participant=SimpleNamespace(store=gate),
+    )
+    app = Flask(__name__)
+    app.register_blueprint(create_migration_blueprint(lambda: service))
+    client = app.test_client()
+    identity, other = str(uuid.uuid4()), str(uuid.uuid4())
+    job = dict(id=identity, kind=kind, status='succeeded', phase='complete', created_at=time.time())
+    if kind == 'recover':
+        job['recover_task'] = str(uuid.uuid4())
+    gate.save_job(job)
+    gate.enter(other, mode='import')
+    url = '/api/v1/migration/jobs/' + identity
+    with gate.job_execution_lock(), gate.execution_lock():
+        response = client.get(url, headers=HEADERS)
+        assert response.status_code == 200, response.json
+        assert response.json['maintenance'] is None
+        assert response.json['target_ready'] is False
+    gate.request_refresh(other)
+    gate.reopen(other)
+    response = client.get(url, headers=HEADERS)
+    assert response.status_code == 200, response.json
+    assert response.json['maintenance'] is None
+    assert response.json['target_ready'] is True
+
+
 def test_root_api_upload_preflight_import_and_snapshot_download(client, instance, tmp_path):
     service, migration, files = instance
     assert client.get('/api/v1/migration/status').status_code == 401
