@@ -178,6 +178,7 @@ class TestMemoryServiceSessionIntegration:
                 "sessionId": "sess-force",
                 "messages": [{"role": "user", "content": "Short memory"}],
                 "forceExtract": True,
+                "wait": True,
             })
 
         assert result["status"] == "processing"
@@ -195,6 +196,7 @@ class TestMemoryServiceSessionIntegration:
             ],
             "prePromptMessageCount": 0,
             "commitTokenThreshold": 100,  # Low threshold
+            "wait": True,
         }
         result = service.after_turn(params)
         # Should have triggered commit (400 tokens > 100 threshold)
@@ -293,6 +295,7 @@ class TestMemoryServiceSessionIntegration:
                 ],
                 "prePromptMessageCount": 0,
                 "commitTokenThreshold": 100,
+                "wait": True,
             })
 
         assert result["ok"] is False

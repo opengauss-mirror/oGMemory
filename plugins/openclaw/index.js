@@ -498,6 +498,10 @@ function degradedWriteSettled(result) {
   return degradedSourceArchived(result) && ["DONE", "NOT_REQUIRED"].includes(result.projection_status);
 }
 
+function isAfterTurnAcceptOnly(params) {
+  return params?.wait !== true;
+}
+
 function writeSourceAccepted(result) {
   return result?.accepted === true && !((result.httpStatus ?? result.http_status) >= 400)
     && ["BUFFERED", "CHECKPOINTED", "ARCHIVED", "RAW_ARCHIVED"].includes(result.source_status);
@@ -577,10 +581,13 @@ export async function pollWriteRequest(baseUrl, params, cfg, initial, deadline) 
 }
 
 export async function callHttp(baseUrl, method, params, cfg = {}) {
-  const acceptOnly = method === "after_turn" && params.wait === false;
+  const acceptOnly = method === "after_turn" && isAfterTurnAcceptOnly(params);
   const timeoutMs = cfg.requestTimeoutMs ?? (method === "after_turn" || method === "prepare_compaction" ? 300_000
     : method === "govern_first_view_tool_result" ? 10_000 : 120_000);
   const deadline = performance.now() + timeoutMs;
+  if (method === "after_turn") {
+    params = { ...(params || {}), wait: !acceptOnly };
+  }
   if (method === "after_turn" && !params.clientRequestId) {
     const source = JSON.stringify([params.accountId || cfg.authAccountId, params.userId,
       params.agentId, params.sessionId, params.semanticTurnId,
@@ -2263,7 +2270,7 @@ export default {
         params.semanticTurnSourceNamespace,
         params.semanticTurnId,
       );
-      const afterTurnConfirmed = (result, params) => params.wait === false
+      const afterTurnConfirmed = (result, params) => isAfterTurnAcceptOnly(params)
         ? writeSourceAccepted(result)
         : degradedWriteSettled(result) || Boolean(result && result.ok !== false
           && !["DEGRADED", "FAILED", "NEEDS_CONFIRMATION"].includes(result.request_status));
@@ -2316,7 +2323,7 @@ export default {
         while (queue.length) {
           const attempted = queue[0];
           attempted.attempts = Number(attempted.attempts || 0) + 1;
-          const acceptOnly = attempted.params.wait === false;
+          const acceptOnly = isAfterTurnAcceptOnly(attempted.params);
           lastResult = !acceptOnly && attempted.receipt?.retry_action === "poll"
             ? await pollWriteRequest(ogmemUrl, attempted.params, authCfg, attempted.receipt, performance.now() + 300_000)
             : await callAsync("after_turn", attempted.params);
@@ -2463,7 +2470,7 @@ export default {
             ) break;
           }
           if (pendingAfterTurns.has(sessionKey) && pendingResult?.observation_status
-              && pendingAfterTurns.get(sessionKey)[0].params.wait === false) {
+              && isAfterTurnAcceptOnly(pendingAfterTurns.get(sessionKey)[0].params)) {
             return pendingResult;
           }
           if (pendingAfterTurns.has(sessionKey)) {
@@ -2739,13 +2746,13 @@ export default {
           ...withOgmemSourceParams(externalizationParams, cfg.toolResultExternalizationEnabled),
           ...identity,
           commitTokenThreshold: cfg.commitTokenThreshold,
-          wait: lifecycleParams?.wait ?? false,
+          wait: !isAfterTurnAcceptOnly(lifecycleParams),
         };
 
         if (cfg.toolResultExternalizationEnabled) {
           semanticTurnTracker.enqueue(lifecycleParams, semanticTurn);
         }
-        if (cfg.toolResultExternalizationEnabled || enhancedParams.wait === false) {
+        if (cfg.toolResultExternalizationEnabled || isAfterTurnAcceptOnly(enhancedParams)) {
           const sessionKey = afterTurnSessionKey(enhancedParams);
           if (sessionKey && enqueuePendingAfterTurn(enhancedParams)) {
             return serializeAfterTurnFlush(
