@@ -6434,11 +6434,7 @@ class MemoryService:
                 consumed_units = (
                     delivery_stats.get("delivered_units", []) if working_set_msg else []
                 )
-                if (
-                    self._cfg.retrieval_decision_rerank_enabled
-                    and self._cfg.decision is not None
-                    and self._cfg.decision.supports_retrieval_capacity()
-                ):
+                if self._cfg.retrieval_decision_rerank_enabled:
                     # Unit rendering also records its URI; only excess occurrences
                     # represent whole-node delivery. Keep public delivery stats intact.
                     whole_counts = Counter(consumed_uris)

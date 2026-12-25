@@ -130,6 +130,61 @@ def _guard_code_only_generic_dependencies(service: MemoryService) -> None:
         setattr(service, name, Mock(side_effect=_unreachable))
 
 
+def _recheck_block(unit_key="private", **overrides):
+    fields = dict(category="entity", abstract=unit_key, overview=unit_key,
+                  content_excerpt=(unit_key + " detail ") * 600,
+                  metadata={"unit_key": unit_key})
+    return RetrievedBlock("ctx://acct-test/users/user-test/memories/entities/shared", **(fields | overrides))
+
+
+def _compose_recheck_setup(block, hit_extra=None):
+    config = OgMemConfig(retrieval_decision_rerank_enabled=True,
+                         decision={"base_url": "http://decision.invalid", "model": "test-jev"})
+    service = MemoryService(config=config)
+    service.get_decision_client = Mock(return_value=None)
+    api = _read_api_stub()
+    uri = "ctx://acct-test/users/user-test/memories/entities/shared"
+    sent = []
+    blocks = {"private": block, "safe": _recheck_block("safe")}
+
+    def embed(texts):
+        sent.extend(texts)
+        return [[1.0]] * len(texts)
+
+    api.read_memory.side_effect = lambda _uri, _ctx, unit_key=None: blocks[unit_key]
+    service.get_read_api = Mock(return_value=api)
+    service._get_shared_embedder = lambda: SimpleNamespace(embed_texts=embed)
+    service._read_profile = Mock(return_value="")
+    service._collect_archives = Mock(return_value=([], []))
+    service._get_session_state = Mock(return_value=SessionWindowState())
+    hits = [{"uri": uri + "/content.md", "abstract": "stale", "metadata": {"unit_key": k}}
+            for k in ("private", "safe")]
+    hits[0].update(hit_extra or {})
+    service._search_working_set = Mock(return_value=(hits, [], {}))
+    ctx = _ctx()
+    params = {"sessionId": ctx.session_id, "_ctx": ctx, "query": "detail", "tokenBudget": 56000}
+    return service, params, sent
+
+
+@pytest.mark.parametrize("block, hit_extra", [
+    (_recheck_block(category="entity", abstract="authorized", overview=None, content_excerpt=None),
+     {"content": "stale detail " * 1200}),
+    (_recheck_block(category="skill", abstract="authorized", overview=None, content_excerpt=None),
+     {"overview": "stale detail " * 1200}),
+    (_recheck_block(abstract=None), {}),
+])
+def test_compose_strips_stale_hit_text(block, hit_extra):
+    service, params, sent = _compose_recheck_setup(block, hit_extra)
+    result = service.compose(params)
+    source, safe = result["stats"]["evidence_delivery"]["sources"]
+    assert source.get("unit_key") == "private" and safe["unit_key"] == "safe"
+    assert safe["delivery_reason"] in ("full_content", "selected_passages")
+    assert "safe detail" in result["retrievedEvidence"]
+    assert any("safe detail" in text for text in sent)
+    assert all("stale" not in text for text in sent)
+    assert "stale" not in result["retrievedEvidence"]
+
+
 def test_get_read_api_applies_retrieval_config_flags():
     service = MemoryService(
         config=OgMemConfig(
