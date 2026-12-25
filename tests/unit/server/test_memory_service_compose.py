@@ -21,8 +21,9 @@ from server.auth import AuthenticationError, AuthorizationError, ControlPlaneDis
 from server.mcp_security import CODE_EVIDENCE_UNTRUSTED_NOTICE
 from server.memory_service import MemoryService
 from session.models import SessionWindowState
+from session.session_manager import SessionManager
 from session.session_state import Commitment, TaskState
-from session.topic_buffer import SlotContent
+from session.topic_buffer import InjectionSnapshot, SessionTopicBuffer, SlotContent
 from session.topic_detector import TopicDetection
 
 
@@ -2104,3 +2105,115 @@ def test_compose_code_memory_only_propagates_context_auth_failures(error):
 
     assert raised.value is error
     service._get_code_retrieval_service.assert_not_called()
+
+
+_TOPIC_URI_A = "ctx://acct-test/users/user-test/memories/preferences/style"
+_TOPIC_URI_B = "ctx://acct-test/users/user-test/memories/preferences/search"
+
+
+def _topic_hit(uri: str, abstract: str) -> SeedHit:
+    return SeedHit(uri=uri, score=0.92, level=0, category="preference", abstract=abstract)
+
+
+def _topic_block(uri: str, abstract: str, body: str) -> RetrievedBlock:
+    return RetrievedBlock(uri=uri, category="preference", abstract=abstract, content_excerpt=body)
+
+
+def _topic_confirmation_setup(session_id: str, blocks: dict[str, RetrievedBlock], pending_abstract: str, *, search=None, on_read=None):
+    service = MemoryService(config=OgMemConfig())
+    ctx = _ctx(session_id)
+    service._read_profile = Mock(return_value="")
+    service._collect_archives = Mock(return_value=([], []))
+    service._search_working_set = search or Mock(return_value=([], [], {}))
+
+    def _read_memory(uri, _ctx, **_kwargs):
+        block = blocks[uri]
+        if on_read is not None:
+            on_read(uri)
+        return block
+
+    read_api = _read_api_stub()
+    read_api.read_memory.side_effect = _read_memory
+    service.get_read_api = Mock(return_value=read_api)
+    mgr = service.get_session_manager()
+    topic = mgr.get_topic_buffer(session_id)
+    topic.set_pending_injection([_topic_hit(_TOPIC_URI_A, pending_abstract)])
+    params = {"sessionId": session_id, "_ctx": ctx, "messages": [_msg("user", "current question")]}
+    return service, mgr, params, topic
+
+
+def _recreate_topic_buffer(mgr: SessionManager, session_id: str, abstract: str) -> SessionTopicBuffer:
+    mgr.remove_session(session_id)
+    fresh = mgr.get_topic_buffer(session_id)
+    fresh.set_pending_injection([_topic_hit(_TOPIC_URI_A, abstract)])
+    return fresh
+
+
+def test_compose_captures_and_confirms_same_topic_buffer():
+    service, _, params, topic = _topic_confirmation_setup("sess-same", {_TOPIC_URI_A: _topic_block(_TOPIC_URI_A, "style", "Use four spaces.")}, "style")
+    result = service.compose(params)
+    assert "Use four spaces." in result["retrievedEvidence"]
+    assert topic.was_injected(_TOPIC_URI_A) and topic.get_pending_injection() is None
+
+
+def test_capture_topic_injection_requires_expected_buffer_and_rejects_mismatch():
+    mgr = SessionManager()
+    active = mgr.get_topic_buffer("sess-mismatch")
+    pending = [_topic_hit(_TOPIC_URI_A, "active topic")]
+    active.set_pending_injection(pending)
+    with pytest.raises(TypeError):
+        mgr.capture_topic_injection("sess-mismatch")
+    ticket = mgr.capture_topic_injection("sess-mismatch", active)
+    assert ticket is not None and isinstance(ticket._snapshot, InjectionSnapshot) and [hit.uri for hit in ticket.pending_hits] == [_TOPIC_URI_A]
+    assert mgr.capture_topic_injection("sess-mismatch", SessionTopicBuffer("sess-mismatch")) is None
+    assert active.get_pending_injection() == pending and not active.was_injected(_TOPIC_URI_A)
+    mgr.remove_session("sess-mismatch")
+    assert mgr.capture_topic_injection("sess-mismatch", active) is None
+
+
+def test_compose_recreated_session_buffer_is_not_consumed_by_stale_ticket():
+    blocks = {_TOPIC_URI_A: _topic_block(_TOPIC_URI_A, "old topic", "Old buffer body.")}
+    recreated: list[SessionTopicBuffer] = []
+
+    def _replace_during_hydration(uri: str) -> None:
+        if uri == _TOPIC_URI_A and not recreated:
+            recreated.append(_recreate_topic_buffer(mgr, "sess-recreate", "recreated topic"))
+            blocks[_TOPIC_URI_A] = _topic_block(_TOPIC_URI_A, "recreated topic", "Fresh buffer body.")
+
+    service, mgr, params, old_topic = _topic_confirmation_setup("sess-recreate", blocks, "old topic", on_read=_replace_during_hydration)
+    first = service.compose(params)
+    new_topic = recreated[0]
+    assert "Old buffer body." in first["retrievedEvidence"] and old_topic is not new_topic
+    assert old_topic.get_pending_injection() is not None and not old_topic.was_injected(_TOPIC_URI_A)
+    assert new_topic.get_pending_injection() is not None and not new_topic.was_injected(_TOPIC_URI_A)
+    second = service.compose(params)
+    assert "Fresh buffer body." in second["retrievedEvidence"]
+    assert new_topic.was_injected(_TOPIC_URI_A) and new_topic.get_pending_injection() is None
+
+
+def test_compose_skips_consumption_when_ticket_capture_returns_none():
+    blocks = {_TOPIC_URI_A: _topic_block(_TOPIC_URI_A, "stale", "Stale body."), _TOPIC_URI_B: _topic_block(_TOPIC_URI_B, "main", "Main search body.")}
+    recreated: list[SessionTopicBuffer] = []
+
+    def _search_and_replace(*_args, **_kwargs):
+        recreated.append(_recreate_topic_buffer(mgr, "sess-miss", "fresh topic"))
+        return ([{"uri": _TOPIC_URI_B, "category": "preference", "abstract": "main", "overview": "", "content": "", "score": 0.9}], [], {})
+
+    service, mgr, params, old_topic = _topic_confirmation_setup("sess-miss", blocks, "stale", search=_search_and_replace)
+    result = service.compose(params)
+    new_topic = recreated[0]
+    assert "Main search body." in result["retrievedEvidence"] and "Stale body." not in result["retrievedEvidence"]
+    assert old_topic.get_pending_injection() is not None and not old_topic.was_injected(_TOPIC_URI_A)
+    assert new_topic.get_pending_injection() is not None and not new_topic.was_injected(_TOPIC_URI_A)
+
+
+def test_injection_snapshot_preserves_list_identity():
+    buf = SessionTopicBuffer("sess-snap")
+    pending = [_topic_hit(_TOPIC_URI_A, "a"), _topic_hit(_TOPIC_URI_B, "b")]
+    buf.set_pending_injection(pending)
+    snap = buf.injection_snapshot()
+    assert isinstance(snap, InjectionSnapshot) and snap.pending_hits is pending and snap.epoch == 0
+    buf.consume_injection(InjectionSnapshot(list(pending), snap.epoch), [_TOPIC_URI_A])
+    assert buf.was_injected(_TOPIC_URI_A) and buf.get_pending_injection() is pending and not buf.was_injected(_TOPIC_URI_B)
+    buf.consume_injection(snap, [_TOPIC_URI_B])
+    assert buf.was_injected(_TOPIC_URI_B) and buf.get_pending_injection() is None
