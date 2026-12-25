@@ -6,6 +6,7 @@ import math
 import re
 from dataclasses import dataclass, fields, replace
 from enum import Enum
+from functools import partial
 from typing import Any
 
 from core.errors import OperationDeadlineExceededError
@@ -243,11 +244,12 @@ evidence_heading = _heading
 render_passage = _render_passage
 
 
-class _DeliveryStatus(Enum):
+class DeliveryStatus(Enum):
     FULL_CONTENT = ("full_content", True)
     SELECTED_PASSAGES = ("selected_passages", True)
     SUMMARY_ONLY = ("summary_only", True)
     HEADING_ONLY = ("heading_only", True)
+    HEADING_ONLY_REJECTED = ("heading_only_rejected", False)
     HEADING_ONLY_BUDGET = ("heading_only_budget", False)
     OUTPUT_BUDGET = ("output_budget", False)
     CANDIDATE_LIMIT = ("candidate_limit", False)
@@ -258,11 +260,10 @@ class _DeliveryStatus(Enum):
 
 
 @dataclass(frozen=True)
-class _RenderedEvidence:
+class EvidenceEntry:
     input_index: int
-    text: str
-    delivery_status: _DeliveryStatus
-    diagnostic: _DeliveryDiagnostic
+    delivery_status: DeliveryStatus
+    text: str | None = None
 
 
 @dataclass(frozen=True)
@@ -276,10 +277,10 @@ class _DeliveryDiagnostic:
     reason: str | None = None
 
     @classmethod
-    def for_delivery(cls, delivery_status: _DeliveryStatus, *, native_ranking: str = "unscored",
+    def for_delivery(cls, delivery_status: DeliveryStatus, *, native_ranking: str = "unscored",
                      selected_ranges: list[list[int]] | None = None, delivered_bytes: int = 0,
                      reason: str | None = None) -> _DeliveryDiagnostic:
-        if reason is None and delivery_status is _DeliveryStatus.OUTPUT_BUDGET:
+        if reason is None and delivery_status is DeliveryStatus.OUTPUT_BUDGET:
             reason = delivery_status.reason
         ranges = [] if selected_ranges is None else selected_ranges
         return cls(native_ranking, ranges, sum(end - start for start, end in ranges),
@@ -296,45 +297,80 @@ def _reset_delivery_diagnostic(item, index: int) -> None:
     entry["input_index"] = index
 
 
-def _write_delivery_diagnostic(item, diagnostic: _DeliveryDiagnostic) -> None:
+def _write_delivery_diagnostic(item, diagnostic: _DeliveryDiagnostic, *, preserve_read_reason: bool = False) -> None:
     entry = item.get("_evidence_diagnostic", {})
     for field in fields(_DeliveryDiagnostic):
+        if preserve_read_reason and field.name == "reason":
+            continue
         if (value := getattr(diagnostic, field.name)) is not None:
             entry[field.name] = value
 
 
+def record_delivery(item, index, status, text=None, *, preserve_read_reason=True, reset=True, **kwargs):
+    if reset:
+        _reset_delivery_diagnostic(item, index)
+    _write_delivery_diagnostic(item, _DeliveryDiagnostic.for_delivery(status, **kwargs),
+                               preserve_read_reason=preserve_read_reason)
+    return EvidenceEntry(index, status, text)
+
+
 def select_evidence(items, query, max_chars, *, embedder_factory=None, limits=LIMITS):
     """Select complete source spans within Compose's character budget."""
-    entries, stats = [], {"embedding_text_count": 0, "embedding_input_bytes": 0,
-                          "delivered_uris": [], "delivered_units": []}
-    for index, item in enumerate(items):
-        _reset_delivery_diagnostic(item, index)
+    entries, stats = select_evidence_entries(
+        enumerate(items), query, max_chars, embedder_factory=embedder_factory, limits=limits, preserve_read_reason=False,
+    )
+    return assemble_evidence(items, entries, max_chars, stats)
+
+
+def assemble_evidence(items, entries, max_chars, stats):
+    entries = sorted(entries, key=lambda entry: entry.input_index)
+    text = EVIDENCE_BREAK.join(entry.text for entry in entries if entry.text is not None)
+    uris, units = [], []
+    for entry in entries:
+        if entry.text is None or not entry.delivery_status.counts_as_delivered:
+            continue
+        item = items[entry.input_index]
+        uri, key = memory_identity(item.get("uri", ""), item.get("metadata"))
+        uris.append(uri)
+        if key:
+            units.append({"uri": uri, "unit_key": key})
+    return text, {**stats, "delivered_uris": uris, "delivered_units": units,
+            "output_bytes": _size(text), "output_chars": len(text),
+            "output_budget_chars": max(0, max_chars), "estimated_tokens": math.ceil(len(text) / 4)}
+
+
+def select_evidence_entries(indexed_items, query, max_chars, *, embedder_factory, limits,
+                             preserve_read_reason: bool = True):
+    indexed_items = list(indexed_items)
+    record = partial(record_delivery, preserve_read_reason=preserve_read_reason, reset=False)
+    entries, stats = [], {"embedding_text_count": 0, "embedding_input_bytes": 0}
+    for input_index, item in indexed_items:
+        _reset_delivery_diagnostic(item, input_index)
     if max_chars <= 0:
-        for item in items:
-            _write_delivery_diagnostic(item, _DeliveryDiagnostic.for_delivery(_DeliveryStatus.OUTPUT_BUDGET))
-        return "", {**stats, "output_chars": 0, "output_bytes": 0,
-                    "output_budget_chars": 0, "estimated_tokens": 0}
-    for item in items[limits.max_candidates:]:
-        _write_delivery_diagnostic(item, _DeliveryDiagnostic.for_delivery(_DeliveryStatus.CANDIDATE_LIMIT))
+        for input_index, item in indexed_items:
+            entries.append(record(item, input_index, DeliveryStatus.OUTPUT_BUDGET))
+        return entries, stats
+    for input_index, item in indexed_items[limits.max_candidates:]:
+        entries.append(record(item, input_index, DeliveryStatus.CANDIDATE_LIMIT))
     query = _clip(query, limits.max_query_bytes)
     remaining = max(0, max_chars)
     plans = []
     admitted = []
-    for position, item in enumerate(items[:limits.max_candidates]):
+    for input_index, item in indexed_items[:limits.max_candidates]:
         if len(_heading(item)) + len(HEADER_BREAK) > max_chars:
-            _write_delivery_diagnostic(item, _DeliveryDiagnostic.for_delivery(_DeliveryStatus.OUTPUT_BUDGET))
+            entries.append(record(item, input_index, DeliveryStatus.OUTPUT_BUDGET))
             continue
         if item.get("category") == "skill" and item.get("overview"):
             item = {**item, "content": item["overview"]}
             _write_delivery_diagnostic(item, _DeliveryDiagnostic(source_field="overview"))
-        admitted.append((position, item))
+        admitted.append((input_index, item))
     full_chars = sum(
         len(_heading(item)) + (len(HEADER_BREAK) + len(item.get("content") or item.get("overview") or "")
                               if item.get("content") or item.get("overview") else 0)
         for _, item in admitted
     ) + max(0, len(admitted) - 1) * len(EVIDENCE_BREAK)
     all_fit = full_chars <= max_chars
-    for index, (position, item) in enumerate(admitted):
+    for index, (input_index, item) in enumerate(admitted):
         header = _heading(item)
         content = item.get("content") or ""
         separator_chars = len(EVIDENCE_BREAK) if index else 0
@@ -349,7 +385,7 @@ def select_evidence(items, query, max_chars, *, embedder_factory=None, limits=LI
             body_cost = min(len(content), min(
                 (len(_render_passage(content, b, b.start, b.end)) for b in blocks), default=len(content)))
         minimum_budget = len(header) + separator_chars + len(HEADER_BREAK) + body_cost
-        plans.append(_EvidencePlan(position, item, header, content, blocks, minimum_budget))
+        plans.append(_EvidencePlan(input_index, item, header, content, blocks, minimum_budget))
     # Admit a ranked prefix with room for complete, already prepared source spans.
     while (not all_fit and len(plans) > 1
            and max(plan.minimum_budget for plan in plans) > max_chars // len(plans)):
@@ -358,7 +394,7 @@ def select_evidence(items, query, max_chars, *, embedder_factory=None, limits=LI
         body = content or item.get("overview") or ""
         full_chars -= len(header) + (len(HEADER_BREAK) + len(body) if body else 0) + len(EVIDENCE_BREAK)
         all_fit = full_chars <= max_chars
-        _write_delivery_diagnostic(item, _DeliveryDiagnostic.for_delivery(_DeliveryStatus.OUTPUT_BUDGET))
+        entries.append(record(item, plan.input_index, DeliveryStatus.OUTPUT_BUDGET))
     candidates, rankings = [], {}
     if not all_fit:
         query_terms = _terms(query)
@@ -421,10 +457,10 @@ def select_evidence(items, query, max_chars, *, embedder_factory=None, limits=LI
     for index, plan in enumerate(plans):
         item, header, content = plan.item, plan.header, plan.content
         allowance = remaining if all_fit else remaining // (len(plans) - index)
-        separator_chars = len(EVIDENCE_BREAK) if entries else 0
+        separator_chars = len(EVIDENCE_BREAK) if any(entry.text is not None for entry in entries) else 0
         body_budget = allowance - len(header) - separator_chars - len(HEADER_BREAK)
         if body_budget < 0:
-            _write_delivery_diagnostic(item, _DeliveryDiagnostic.for_delivery(_DeliveryStatus.OUTPUT_BUDGET))
+            entries.append(record(item, plan.input_index, DeliveryStatus.OUTPUT_BUDGET))
             continue
         ranges = []
         if content and len(content) <= body_budget:
@@ -457,32 +493,19 @@ def select_evidence(items, query, max_chars, *, embedder_factory=None, limits=LI
         content_status = None
         if content:
             if ranges == [[0, len(content)]]:
-                content_status = _DeliveryStatus.FULL_CONTENT
+                content_status = DeliveryStatus.FULL_CONTENT
             elif ranges:
-                content_status = _DeliveryStatus.SELECTED_PASSAGES
+                content_status = DeliveryStatus.SELECTED_PASSAGES
             else:
-                content_status = _DeliveryStatus.OUTPUT_BUDGET
+                content_status = DeliveryStatus.OUTPUT_BUDGET
         if body:
-            delivery_status = content_status or _DeliveryStatus.SUMMARY_ONLY
+            delivery_status = content_status or DeliveryStatus.SUMMARY_ONLY
         elif content or item.get("overview"):
-            delivery_status = _DeliveryStatus.HEADING_ONLY_BUDGET
+            delivery_status = DeliveryStatus.HEADING_ONLY_BUDGET
         else:
-            delivery_status = _DeliveryStatus.HEADING_ONLY
-        diagnostic = _DeliveryDiagnostic.for_delivery(
-            delivery_status, native_ranking=rankings.get(plan.input_index, "unscored"),
+            delivery_status = DeliveryStatus.HEADING_ONLY
+        entries.append(record(
+            item, plan.input_index, delivery_status, rendered, native_ranking=rankings.get(plan.input_index, "unscored"),
             selected_ranges=ranges, delivered_bytes=_size(body), reason=content_status.reason if content_status else None,
-        )
-        entries.append(_RenderedEvidence(plan.input_index, rendered, delivery_status, diagnostic))
-    for result in entries:
-        item = items[result.input_index]
-        _write_delivery_diagnostic(item, result.diagnostic)
-        if result.delivery_status.counts_as_delivered:
-            stats["delivered_uris"].append(canonical_uri(item.get("uri", "")))
-            unit_key = memory_unit_key(item.get("metadata"))
-            if unit_key:
-                stats["delivered_units"].append({"uri": canonical_uri(item.get("uri", "")),
-                                                 "unit_key": unit_key})
-    text = EVIDENCE_BREAK.join(result.text for result in entries)
-    stats.update(output_bytes=_size(text), output_chars=len(text),
-                 output_budget_chars=max(0, max_chars), estimated_tokens=math.ceil(len(text) / 4))
-    return text, stats
+        ))
+    return entries, stats
