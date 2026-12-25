@@ -170,6 +170,11 @@ def max_trace_retry_header_bytes(client_request_id: str | None = None) -> int:
     return len(json.dumps({"trace_request_id": max_trace_retry_id(client_request_id)}, ensure_ascii=False).encode("utf-8"))
 
 
+def trace_retry_request_fits(body_bytes: int, max_bytes: int, client_request_id: str | None = None) -> bool:
+    """Return whether an initial write request leaves enough transport headroom to attach trace_request_id."""
+    return body_bytes + max_trace_retry_header_bytes(client_request_id) <= max_bytes
+
+
 def parse_trace_retry_request(trace_request_id: Any, *, client_request_id: Any = None) -> TraceRetryTarget:
     """Validate a public trace_request_id argument and enforce agreement with client_request_id."""
     if not isinstance(trace_request_id, str) or "\x00" in trace_request_id:

@@ -1170,9 +1170,9 @@ def create_mcp_server(
             validate_write_arguments(_raw_tool_arguments())
             normalized_client_id = normalize_client_request_id(client_request_id, max_length=CLIENT_REQUEST_ID_MAX_LENGTH) or None
             if trace_request_id is None and (http_bytes := request_bytes_from_mcp_context(ctx)) is not None:
-                from server.mcp_trace import max_trace_retry_header_bytes
+                from server.mcp_trace import trace_retry_request_fits
 
-                if http_bytes + max_trace_retry_header_bytes(normalized_client_id) > runtime.max_request_body_size:
+                if not trace_retry_request_fits(http_bytes, runtime.max_request_body_size, normalized_client_id):
                     raise ValueError(f"MCP request exceeds mcp_max_request_bytes ({runtime.max_request_body_size})")
             result = write_memory_tool(
                 service,

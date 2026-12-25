@@ -484,3 +484,41 @@ def test_defer_preserves_retry_budget_and_uses_current_claim(mock_sql_outbox_sto
     assert event.next_retry_at == scheduled_at.isoformat()
     assert event.payload == {"edge_id": "edge"}
     conn.commit.assert_called_once()
+
+
+def test_outbox_transaction_tracks_only_newly_inserted_events_after_commit(mock_sql_outbox_store):
+    from contextlib import contextmanager
+    from commit.outbox_scope import capture_outbox_events, current_outbox_events
+    from commit.sql_outbox_store import outbox_transaction
+    from core.models import RequestContext
+
+    store, _, _, cursor = mock_sql_outbox_store
+    store.bind_context = MagicMock()
+    ctx = RequestContext(account_id="acme", user_id="alice", agent_id="agent", session_id="s1", trace_id="t1")
+    event = OutboxEvent("evt-tx", "ASSESS_TRACE", "ctx://acme/users/alice/memories/feedback/evt-tx", {}, "PENDING")
+    committed = []
+
+    @contextmanager
+    def tx():
+        yield cursor
+        committed.append(True)
+
+    @capture_outbox_events
+    def run(existing_row, fail=False):
+        cursor.fetchone.return_value = existing_row
+        inserted = None
+        try:
+            with outbox_transaction(store, tx) as (_, register_once):
+                inserted = register_once(event, ctx)
+                assert current_outbox_events("acme") == []
+                if fail:
+                    raise RuntimeError("rollback")
+        except RuntimeError:
+            assert current_outbox_events("acme") == []
+            raise
+        return inserted, current_outbox_events("acme")
+
+    assert run(None) == (True, [(event.uri, event.event_id)]) and len(committed) == 1
+    assert run(("PENDING",)) == (False, [])
+    with pytest.raises(RuntimeError, match="rollback"):
+        run(None, fail=True)

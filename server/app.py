@@ -395,6 +395,16 @@ def _extract_trace_retry_id(params: dict):
     return primary if primary is not None else fallback
 
 
+def _ensure_http_trace_retry_headroom(client_request_id: str | None) -> None:
+    """Reject initial HTTP writes that would leave no room to attach trace_request_id on retry."""
+    from server.mcp_trace import trace_retry_request_fits
+
+    max_http_bytes = int(app.config.get("MAX_CONTENT_LENGTH") or _MAX_HTTP_BODY_BYTES)
+    body_bytes = request.content_length if request.content_length is not None else len(request.get_data(cache=True))
+    if not trace_retry_request_fits(body_bytes, max_http_bytes, client_request_id):
+        raise RequestEntityTooLarge()
+
+
 def _lifecycle_error_response(exc: Exception, params: dict):
     if isinstance(exc, (QuotaExceededError, RequestEntityTooLarge)):
         return _error_response(exc)
@@ -716,7 +726,6 @@ def handle_after_turn():
         params["_ctx"] = ctx
         from server.mcp_trace import (
             capture_write_trace_result,
-            max_trace_retry_header_bytes,
             parse_trace_retry_request,
             trace_capture_fields,
             trace_retry_http_status,
@@ -741,10 +750,8 @@ def handle_after_turn():
             status_fields = trace_retry_outcome_fields(outcome)
             result = {**status_fields, "http_status": trace_retry_http_status(outcome, status_fields)}
         else:
-            max_http_bytes = int(app.config.get("MAX_CONTENT_LENGTH") or _MAX_HTTP_BODY_BYTES)
-            body_bytes = request.content_length if request.content_length is not None else len(request.get_data(cache=True))
-            if trace_messages and body_bytes + max_trace_retry_header_bytes(raw_client_id) > max_http_bytes:
-                raise RequestEntityTooLarge()
+            if trace_messages:
+                _ensure_http_trace_retry_headroom(raw_client_id)
             result = _get_service().after_turn(params)
             if trace_messages and _lifecycle_result_ok(result):
                 write_request_id = raw_client_id or str(result.get("request_id") or "").strip() or None
@@ -866,11 +873,12 @@ def handle_write_memory():
         if not mcp_write_tools_enabled(service._cfg):
             raise PermissionError("memory write tools are disabled")
         raw_trace_retry = _extract_trace_retry_id(params)
+        raw_client_id = extract_client_request_id(params, max_length=CLIENT_REQUEST_ID_MAX_LENGTH) or None
         common = dict(
             text=params.get("text"),
             session_id=params.get("sessionId") or params.get("session_id"),
             agent_id=ctx.agent_id,
-            client_request_id=select_client_request_id(params),
+            client_request_id=raw_client_id,
             force_extract=_parse_boolean(params.get("force_extract"), "force_extract"),
             wait=_parse_boolean(params.get("wait"), "wait"),
             request_context=ctx,
@@ -878,6 +886,7 @@ def handle_write_memory():
         if raw_trace_retry is not None:
             result, outcome = retry_write_memory_trace(service, trace_request_id=raw_trace_retry, **common)
             return _lifecycle_result_response({**result, "http_status": trace_retry_http_status(outcome, result)})
+        _ensure_http_trace_retry_headroom(raw_client_id)
         result = write_memory(service, **common)
         if (result.get("error_detail") or {}).get("code") == "MIGRATION_MAINTENANCE":
             return _lifecycle_result_response(result)

@@ -591,24 +591,18 @@ class SQLFeedbackStore(PoolAdapterMixin):
 
     def enqueue_trace_assessment(self, ctx, trace_uri, *, generation, outbox):
         """Serialize ASSESS_TRACE registration with session erasure under the account lock."""
-        from commit.sql_outbox_store import SQLOutboxStore
+        from commit.sql_outbox_store import outbox_transaction
 
         if not generation:
             return False
         _check_source_account(ctx, trace_uri)
-        is_sql_outbox = isinstance(outbox, SQLOutboxStore)
-        with self._cursor(ctx) as cur:
+        with outbox_transaction(outbox, lambda: self._cursor(ctx)) as (cur, register_once):
             if (
                 _has_revoked_source(cur, ctx, {digest(canonical_uri(trace_uri))})
                 or self._session_generation(cur, ctx) != generation
             ):
                 return False
-            event = feedback_event(ctx, "ASSESS_TRACE", trace_uri, generation=generation)
-            outbox.register_once(event, ctx, cur=cur) if is_sql_outbox else outbox.register_once(event, ctx)
-        if is_sql_outbox:
-            from commit.outbox_scope import record_persisted_event
-
-            record_persisted_event(event.uri, event.event_id)
+            register_once(feedback_event(ctx, "ASSESS_TRACE", trace_uri, generation=generation), ctx)
         return True
 
     def save_manifest(self, ctx, manifest, *, event=None, generation=None):

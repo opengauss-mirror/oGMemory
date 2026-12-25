@@ -367,15 +367,17 @@ def test_mcp_candidate_filters_and_truncation_are_explained(recall):
         return query_memory(service, query=params["query"], types=["tool_evidence"], request_context=params["_ctx"], **extra)
 
     result = search(top_k=2, include_feedback_ids=True)
-    manifest = store.manifest(result)
+    manifest = store.only()
     assert [c["reason"] for c in manifest["candidates"]] == ["type_filter", "truncated", "output_budget", "top_k", "top_k"]
-    assert manifest["truncated"] and len(result["hits"]) == len(manifest["items"]) == 1 and result["hits"][0]["item_id"] == manifest["items"][0]["item_id"]
+    assert manifest["truncated"] and len(result["hits"]) == len(manifest["items"]) == 1
+    assert "retrieval_id" not in result and "item_id" not in result["hits"][0]
     hits[:] = [hits[1], hits[0]]
     hits[0].metadata["grounding"] = [{"uri": "long-source"}]
     service._cfg.mcp_max_response_chars = len(hits[0].abstract)
     result = search(top_k=2, include_feedback_ids=True)
     assert result["hits"][0]["abstract"] == hits[0].abstract and not result["hits"][0]["grounding"]
-    assert [c["reason"] for c in store.manifest(result)["candidates"]] == ["truncated", "type_filter"]
+    assert "retrieval_id" not in result and "item_id" not in result["hits"][0]
+    assert [c["reason"] for c in list(store.records.values())[-1]["candidates"]] == ["truncated", "type_filter"]
     short_meta = {k: v for k, v in hits[0].metadata.items() if k != "grounding"}
     hits[:] = [replace(hits[0], uri=f"{hits[0].uri}-{i}", abstract=f"Short {i}", metadata=dict(short_meta)) for i in range(4)]
     service._cfg.mcp_max_response_chars = 10_000
@@ -401,7 +403,15 @@ def test_mcp_read_feedback_id_budget(recall, content, expect_ids):
     assert len(store.records) == before + 1 and ("retrieval_id" in bounded) is expect_ids
     if expect_ids:
         manifest = store.manifest(bounded)
-        assert manifest["truncated"] is True and manifest["items"][0]["body_chars"] == len(bounded["content"])
+        assert manifest["truncated"] is True and manifest["items"][0]["body_chars"] == len(bounded["content"]) > 0
+        service._cfg.mcp_max_response_chars = len(json.dumps(base, ensure_ascii=False)) - 50
+        over_cap = read_memory(service, **read_args, include_feedback_ids=True)
+        assert "retrieval_id" in over_cap and len(json.dumps(over_cap, ensure_ascii=False)) <= service._cfg.mcp_max_response_chars
+    else:
+        assert bounded["content"] == base["content"]
+    service._cfg.mcp_max_response_chars = 10
+    over_baseline = read_memory(service, **read_args, include_feedback_ids=True)
+    assert "retrieval_id" not in over_baseline and "item_id" not in over_baseline
 
 
 def test_failed_search_preserves_error_and_records_no_query_or_body(recall):

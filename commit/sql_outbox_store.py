@@ -81,7 +81,7 @@ class SQLOutboxStore(PoolAdapterMixin):
         'claim_agent_event', 'claim_batch', 'claim_processing_event', 'defer',
         'increment_retry', 'mark_done', 'mark_processing', 'move_to_dlq', 'processing_lock',
         'register_archive', 'register_delete', 'register_directory', 'register_once',
-        'register_write', 'release', 'retry_failed', 'save_payload', 'try_acquire'
+        'register_once_in_cursor', 'register_write', 'release', 'retry_failed', 'save_payload', 'try_acquire'
     })
 
     migration_read_methods = frozenset({
@@ -387,13 +387,17 @@ class SQLOutboxStore(PoolAdapterMixin):
     # OutboxStore Protocol
     # ------------------------------------------------------------------
 
-    def register_once(self, event: OutboxEvent, ctx: RequestContext, *, cur=None) -> None:
+    def register_once_in_cursor(self, cur, event: OutboxEvent, ctx: RequestContext) -> bool:
+        """Insert a unique event inside a caller-owned SQL transaction; return True when newly inserted."""
         self.bind_context(ctx)
-        if cur is not None:
-            self._check_session_guard(ctx.account_id)
-            if self._event_status_in_cursor(cur, ctx.account_id, event.uri, event.event_id) is None:
-                self._insert_event_in_cursor(cur, event, ctx.account_id)
-            return
+        self._check_session_guard(ctx.account_id)
+        if self._event_status_in_cursor(cur, ctx.account_id, event.uri, event.event_id) is not None:
+            return False
+        self._insert_event_in_cursor(cur, event, ctx.account_id)
+        return True
+
+    def register_once(self, event: OutboxEvent, ctx: RequestContext) -> None:
+        self.bind_context(ctx)
         if self.get_event_status(event.uri, event.event_id) is not None:
             return
         with self.processing_lock(event.uri):
@@ -1384,3 +1388,26 @@ class SQLOutboxStore(PoolAdapterMixin):
                 )
                 self._check_claim_update(cur, event, node_uri)
         event.status = "PENDING"
+
+
+@contextmanager
+def outbox_transaction(outbox, cursor_factory):
+    """Share a caller-owned SQL transaction with SQLOutboxStore and track newly persisted events after commit."""
+    from commit.outbox_scope import record_persisted_event
+
+    persisted: list[tuple[str, str]] = []
+    is_sql = isinstance(outbox, SQLOutboxStore)
+
+    def register_once(event: OutboxEvent, ctx: RequestContext) -> bool:
+        if is_sql:
+            inserted = outbox.register_once_in_cursor(cur, event, ctx)
+            if inserted:
+                persisted.append((event.uri, event.event_id))
+            return inserted
+        outbox.register_once(event, ctx)
+        return True
+
+    with cursor_factory() as cur:
+        yield cur, register_once
+    for uri, event_id in persisted:
+        record_persisted_event(uri, event_id)

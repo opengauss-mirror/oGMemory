@@ -1298,17 +1298,17 @@ def query_memory(
     if use_agfs or result.partial:
         payload["retrieval"] = {"mode": "vector_free" if use_agfs else "default",
                                 "status": "partial" if result.partial else "complete"}
-    max_chars = _configured_max_response_chars(service)
-    response = _truncate_query_payload(payload, max_chars, clipped=observation.clipped_hits if observation else None)
+    response_limit = _configured_max_response_chars(service)
+    response = _truncate_query_payload(payload, response_limit, clipped=observation.clipped_hits if observation else None)
     response, emit_feedback_ids, reserved_overhead = _apply_feedback_id_budget(
-        payload, response, max_chars, observation, shrink=_shrink_search_for_feedback_ids,
+        payload, response, response_limit, observation, shrink=_shrink_search_for_feedback_ids,
     )
     evidence = getattr(result, "message_evidence", None)
     if evidence:
         from retrieval.evidence.context import evidence_is_incomplete, fit_evidence_payload
 
         if evidence["evidence"] or evidence_is_incomplete(evidence["diagnostics"]):
-            evidence_budget = max_chars - _mcp_response_chars(response) - reserved_overhead
+            evidence_budget = response_limit - _mcp_response_chars(response) - reserved_overhead
             fitted = fit_evidence_payload(evidence, evidence_budget)
             if fitted is not None:
                 response["message_evidence"] = fitted
@@ -1342,7 +1342,7 @@ def query_memory(
             )
     if observation:
         observation.search(result, "agfs" if use_agfs else "vector", search_top_k)
-        observation.save(response, public_hits=public_hits, budget=max_chars, emit_ids=emit_feedback_ids)
+        observation.save(response, public_hits=public_hits, budget=response_limit, emit_ids=emit_feedback_ids)
     return response
 
 
@@ -1603,7 +1603,8 @@ def read_memory(
             "agent_id": agent_id,
         },
     )
-    max_chars = min(max_chars, _configured_max_response_chars(service))
+    response_limit = _configured_max_response_chars(service)
+    text_budget = min(max_chars, response_limit)
 
     arguments = {"session_id": session_id, "agent_id": agent_id}
     ctx = request_context or build_mcp_context(
@@ -1621,12 +1622,12 @@ def read_memory(
         raise ValueError("unit_key requires a memory item URI")
 
     if parsed.kind in {"status", "types"}:
-        return _truncate_payload(render_resource(service, uri, ctx), max_chars)
+        return _truncate_payload(render_resource(service, uri, ctx), text_budget)
     check_retrieval_quota(service, ctx)
 
     if parsed.kind != "item":
         payload = render_resource(service, uri, ctx)
-        return record_retrieval_usage(service, ctx, _truncate_payload(payload, max_chars))
+        return record_retrieval_usage(service, ctx, _truncate_payload(payload, text_budget))
 
     observation = (RecallObservation.start(service, ctx, "mcp_read", uri, feedback_params)
                    if unit_key is not None else None)
@@ -1647,7 +1648,7 @@ def read_memory(
                 payload["overview"] = node.overview
             if level in {"content", "all"}:
                 payload["content"] = node.content
-            return record_retrieval_usage(service, ctx, _truncate_payload(payload, max_chars), type="skill")
+            return record_retrieval_usage(service, ctx, _truncate_payload(payload, text_budget), type="skill")
 
         context_fs = service._get_context_fs()
         last_exc: Exception | None = None
@@ -1689,13 +1690,13 @@ def read_memory(
         if unit_key is not None or node.metadata.get("grounding"):
             payload["grounding"] = node.metadata["grounding"]
         truncated_payload, emit_feedback_ids, _ = _apply_feedback_id_budget(
-            payload, _truncate_payload(payload, max_chars), max_chars, observation,
+            payload, _truncate_payload(payload, text_budget), response_limit, observation,
             shrink=_shrink_read_for_feedback_ids,
         )
         response = record_retrieval_usage(service, ctx, truncated_payload,
                                           type=canonical_parsed.memory_type, level=level)
         if observation:
-            observation.save(response, node=node, budget=max_chars, emit_ids=emit_feedback_ids)
+            observation.save(response, node=node, budget=text_budget, emit_ids=emit_feedback_ids)
         return response
     except Exception as exc:
         if observation:
@@ -1869,7 +1870,7 @@ def _mcp_response_chars(payload: Mapping[str, Any]) -> int:
 def _shrink_search_for_feedback_ids(
     payload: dict[str, Any],
     response: dict[str, Any],
-    max_chars: int,
+    response_limit: int,
     total_chars_for: Callable[[Mapping[str, Any]], int],
 ) -> tuple[dict[str, Any] | None, set[int]]:
     kept: list[dict[str, Any]] = []
@@ -1877,12 +1878,12 @@ def _shrink_search_for_feedback_ids(
     clipped: set[int] = set()
     for orig_hit in payload["hits"]:
         kept.append(orig_hit)
-        if (excess := total_chars_for(candidate) - max_chars) <= 0:
+        if (excess := total_chars_for(candidate) - response_limit) <= 0:
             continue
         hit_text = _payload_text_chars(orig_hit)
         if hit_text > excess:
             kept[-1] = _truncate_query_payload({"hits": [orig_hit]}, hit_text - excess)["hits"][0]
-            if total_chars_for(candidate) <= max_chars:
+            if total_chars_for(candidate) <= response_limit:
                 clipped.add(len(kept) - 1)
                 break
         kept.pop()
@@ -1893,18 +1894,18 @@ def _shrink_search_for_feedback_ids(
 def _shrink_read_for_feedback_ids(
     payload: dict[str, Any],
     response: dict[str, Any],
-    max_chars: int,
+    response_limit: int,
     total_chars_for: Callable[[Mapping[str, Any]], int],
 ) -> tuple[dict[str, Any] | None, set[int] | None]:
     used = _payload_text_chars(response)
-    overflow = total_chars_for(response) - max_chars
-    return (_truncate_payload(payload, max(0, used - overflow)) if used > 0 else response), None
+    overflow = total_chars_for(response) - response_limit
+    return (_truncate_payload(payload, used - overflow), None) if used > overflow else (None, None)
 
 
 def _apply_feedback_id_budget(
     payload: dict[str, Any],
     response: dict[str, Any],
-    max_chars: int,
+    response_limit: int,
     observation: RecallObservation | None,
     *,
     shrink: Callable[
@@ -1912,7 +1913,7 @@ def _apply_feedback_id_budget(
         tuple[dict[str, Any] | None, set[int] | None],
     ],
 ) -> tuple[dict[str, Any], bool, int]:
-    """Reserve serialized space for optional feedback IDs; omit IDs if the shrink strategy cannot fit."""
+    """Reserve serialized space for optional feedback IDs within response_limit; omit IDs if they cannot fit."""
     if not (observation and observation.include_feedback_ids()):
         return response, True, 0
 
@@ -1921,10 +1922,10 @@ def _apply_feedback_id_budget(
 
     base_len = _mcp_response_chars(response)
     initial_total = _total(response)
-    if base_len > max_chars or initial_total <= max_chars:
+    if initial_total <= response_limit:
         return response, True, initial_total - base_len
-    candidate, new_clipped = shrink(payload, response, max_chars, _total)
-    if candidate is not None and (cand_total := _total(candidate)) <= max_chars:
+    candidate, new_clipped = shrink(payload, response, response_limit, _total)
+    if candidate is not None and (cand_total := _total(candidate)) <= response_limit:
         if new_clipped is not None:
             observation.clipped_hits.clear()
             observation.clipped_hits.update(new_clipped)
