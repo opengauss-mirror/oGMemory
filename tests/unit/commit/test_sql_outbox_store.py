@@ -522,3 +522,6 @@ def test_outbox_transaction_tracks_only_newly_inserted_events_after_commit(mock_
     assert run(("PENDING",)) == (False, [])
     with pytest.raises(RuntimeError, match="rollback"):
         run(None, fail=True)
+    with pytest.raises(TypeError, match="SQLOutboxStore"):
+        with outbox_transaction(MagicMock(), tx):
+            pass

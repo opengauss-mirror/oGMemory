@@ -9,6 +9,7 @@ from retrieval.decision_passages import ScoredPassage
 class RenderedPassages:
     text: str
     ranges: tuple[tuple[int, int], ...]
+    body_bytes: int = 0
 
 
 def _render(content, header, units):
@@ -21,7 +22,7 @@ def _render(content, header, units):
                 continue
         merged.append((unit, unit.end))
     body = evidence.EVIDENCE_BREAK.join(evidence.render_passage(content, unit, unit.start, end) for unit, end in merged)
-    return RenderedPassages(header + body, tuple((unit.start, end) for unit, end in merged))
+    return RenderedPassages(header + body, tuple((unit.start, end) for unit, end in merged), len(body.encode()))
 
 
 def select_passage_ranges(items: dict[int, dict], selections: dict[int, list[ScoredPassage]],

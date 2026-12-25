@@ -1391,21 +1391,19 @@ class SQLOutboxStore(PoolAdapterMixin):
 
 
 @contextmanager
-def outbox_transaction(outbox, cursor_factory):
+def outbox_transaction(outbox: SQLOutboxStore, cursor_factory):
     """Share a caller-owned SQL transaction with SQLOutboxStore and track newly persisted events after commit."""
+    if not isinstance(outbox, SQLOutboxStore):
+        raise TypeError("outbox_transaction requires SQLOutboxStore")
     from commit.outbox_scope import record_persisted_event
 
     persisted: list[tuple[str, str]] = []
-    is_sql = isinstance(outbox, SQLOutboxStore)
 
     def register_once(event: OutboxEvent, ctx: RequestContext) -> bool:
-        if is_sql:
-            inserted = outbox.register_once_in_cursor(cur, event, ctx)
-            if inserted:
-                persisted.append((event.uri, event.event_id))
-            return inserted
-        outbox.register_once(event, ctx)
-        return True
+        inserted = outbox.register_once_in_cursor(cur, event, ctx)
+        if inserted:
+            persisted.append((event.uri, event.event_id))
+        return inserted
 
     with cursor_factory() as cur:
         yield cur, register_once

@@ -402,12 +402,13 @@ def test_enqueue_trace_assessment_and_user_erasure_guards():
     from dataclasses import replace
     from unittest.mock import MagicMock
 
+    from commit.sql_outbox_store import SQLOutboxStore
     from core.errors import AccessDeniedError
     from tests.feedback_samples import ASSESSMENT, fake_sql_feedback_store
 
     trace_uri = f"ctx://{CTX.account_id}/traces/{CTX.session_id}/turns/t1"
     store, _ = fake_sql_feedback_store(fetchone=[None, ("gen-new",), (1,), ("ok",), ("ok",), ("ok",), ("ok",)])
-    outbox = MagicMock()
+    outbox = MagicMock(spec=SQLOutboxStore)
     assert store.enqueue_trace_assessment(CTX, trace_uri, generation="gen-old", outbox=outbox) is False
     assert store.enqueue_trace_assessment(CTX, trace_uri, generation="gen-new", outbox=outbox) is False
     assert store.enqueue_trace_assessment(CTX, trace_uri, generation="", outbox=outbox) is False
