@@ -150,21 +150,106 @@ function receiptEngine(url, toolResultExternalizationEnabled = false) {
 }
 
 for (const method of ["prepare_compaction", "compact"]) {
-  test(`native ${method} reports the backend HTTP failure`, async (t) => {
+  test(`native ${method} preserves structured failure codes without logging error details`, async (t) => {
+    const log = t.mock.method(console, "error", () => {});
+    for (const [code, component] of [["WRITE_NOT_STARTED", "memory"], ["MODEL_TEMPORARILY_UNAVAILABLE", "model"]]) {
+      const replies = method === "compact" ? [[200, { ok: true, prepareToken: "prepared" }]] : [];
+      const { url } = await receiptServer(t, false, "failed-write", [
+        ...replies, [503, { ok: false, retry_action: "retry_same_request",
+          error_detail: { code, component, cause: { message: "private diagnostic" } } }],
+      ]);
+      const result = await receiptEngine(url).compact({ sessionId: "failed-write" });
+      assert.equal(result.ok, false);
+      assert.equal(result.compacted, false);
+      assert.equal(result.httpStatus, 503);
+      assert.equal(result.retryable, true);
+      assert.deepEqual(result.error_detail, { code, component });
+      assert.equal(result.reason, `og-memory ${method} failed: ${code}`);
+      assert.doesNotMatch(JSON.stringify(result), /private diagnostic/);
+      const message = log.mock.calls.at(-1).arguments.join(" ");
+      assert.match(message, /HTTP 503/);
+      assert.doesNotMatch(message, /error_detail|private diagnostic|WRITE_NOT_STARTED|MODEL_TEMPORARILY_UNAVAILABLE/);
+    }
+  });
+
+  test(`native ${method} reports failure without disabling subsequent compactions`, async (t) => {
     const failure = { ok: false, error: "compaction extraction write failed",
       error_code: "extraction_failed", request_id: "compact-error" };
     const replies = method === "compact" ? [[200, { ok: true, prepareToken: "prepared" }]] : [];
-    const { url } = await receiptServer(t, false, "compact-error", [...replies, [500, failure]]);
+    const { url, calls } = await receiptServer(t, false, "compact-error", [
+      ...replies, [502, failure],
+      [200, { ok: true, prepareToken: "next" }], [200, { ok: true, compacted: false, reason: "empty" }],
+    ]);
     const engine = receiptEngine(url);
-    await assert.rejects(engine.compact({ sessionId: "compact-session" }), (error) => {
-      assert.equal(error.message, `og-memory ${method} failed: ${failure.error}`);
-      assert.equal(error.cause.error_code, failure.error_code);
-      assert.equal(error.cause.request_id, failure.request_id);
-      assert.equal(error.cause.httpStatus, 500);
-      return true;
-    });
+    const result = await engine.compact({ sessionId: "compact-session" });
+    assert.equal(result.ok, false);
+    assert.equal(result.compacted, false);
+    assert.match(result.reason, new RegExp(method));
+    assert.equal(result.error_code, failure.error_code);
+    assert.equal(result.request_id, failure.request_id);
+    assert.equal(result.httpStatus, 502);
+    assert.equal(result.retryable, true);
+    assert.equal(calls.length, replies.length + 1);
+    assert.equal((await engine.compact({ sessionId: "next-session" })).reason, "empty");
+    assert.equal(calls.at(-1).body.prepareToken, "next");
   });
 }
+
+test("a disconnected prepare request does not fall through to compact", async (t) => {
+  const { url, calls } = await receiptServer(t, false, "lost", [[null]]);
+  const result = await receiptEngine(url).compact({ sessionId: "lost" });
+  assert.equal(result.status, "transport_error");
+  assert.equal(result.ok, false);
+  assert.equal(result.compacted, false);
+  assert.equal(calls.length, 1);
+});
+
+test("failed preparation never delegates or persists a compaction boundary", async () => {
+  for (const response of [null, { ok: false, status: "needs_confirmation" },
+    { ok: false, status: "transport_error", error_type: "TimeoutError" }]) {
+    const result = await runCompactControlFlow({
+      cfg: { compactTakeoverEnabled: false }, params: {},
+      call: async () => response,
+      runtimeDelegate: assert.fail, persistTakeoverCompactionBoundary: assert.fail,
+    });
+    assert.equal(result.ok, false);
+    assert.equal(result.compacted, false);
+  }
+});
+
+test("compaction does not hide cancellation or unexpected errors", async () => {
+  const controller = new AbortController();
+  await assert.rejects(runCompactControlFlow({
+    cfg: { compactTakeoverEnabled: true }, params: { abortSignal: controller.signal },
+    call: async () => {
+      controller.abort();
+      return { ok: true, prepareToken: "unused" };
+    },
+  }), { name: "AbortError" });
+  for (const error of [new DOMException("cancelled", "AbortError"), new TypeError("unexpected")]) {
+    await assert.rejects(runCompactControlFlow({
+      cfg: {}, params: {}, call: async () => { throw error; },
+    }), (thrown) => thrown === error);
+  }
+});
+
+test("an unsettled degraded receipt cannot advance the local boundary", async () => {
+  const result = await runCompactControlFlow({
+    cfg: { compactTakeoverEnabled: true }, params: {},
+    call: async (method) => method === "prepare_compaction" ? { ok: true, prepareToken: "p" } : {
+      ok: false, compacted: true, request_id: "pending", request_status: "DEGRADED",
+      source_status: "ARCHIVED", semantic_status: "DEGRADED", archive_id: "archive-1",
+      source_message_ids: ["msg-1"], archived_source_ids: ["msg-1"],
+      projection_status: "PENDING", retry_action: "poll",
+    },
+    persistTakeoverCompactionBoundary: assert.fail,
+  });
+  assert.equal(result.ok, false);
+  assert.equal(result.compacted, false);
+  assert.equal(result.projection_status, "PENDING");
+  assert.equal(result.retry_action, "poll");
+  assert.equal(result.request_id, "pending");
+});
 
 test("compaction delegates to the runtime while the session is extracting", async (t) => {
   const { url, calls } = await receiptServer(t, false, "unused", [

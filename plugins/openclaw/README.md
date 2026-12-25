@@ -192,6 +192,8 @@ retryable. A `session_deleting` conflict is never replayed, preventing a stale
 
 `compactTakeoverEnabled=false` keeps OpenClaw responsible for final compact generation, but the plugin still calls `prepare_compaction` so oG-Memory can extract the delta before OpenClaw compacts the local transcript.
 
+If preparation or compaction fails on the backend, the plugin returns `ok: false` and `compacted: false` so OpenClaw can keep using the context engine for later requests. The plugin does not automatically repeat the write or advance the local compaction boundary. A timeout can leave the backend outcome unknown. Check the write receipt when a request ID is available before retrying.
+
 ## Project Structure
 
 ```
