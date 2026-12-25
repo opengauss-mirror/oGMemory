@@ -19,7 +19,7 @@ QwenPaw retains ownership of its local context, model, tools and session persist
 
 ## Development
 
-Run in the QwenPaw Python environment:
+Install this repository's `.[dev]` dependencies in the same QwenPaw Python environment, then run:
 
 ```bash
 python -m pytest --confcutdir=tests/unit tests/unit/qwenpaw_plugin tests/unit/e2e -q
