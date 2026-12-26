@@ -59,6 +59,37 @@ test('returning to a preview rechecks the target before allowing import', async 
   assert(await page.getByRole('button', {name:'重新预检'}).isEnabled());
 });
 
+for (const oldFirst of [true, false]) test('only the latest return can validate the preview / old first=' + oldFirst, {timeout:10000}, async t => {
+  let capture;
+  const page = await viewer(t, (route, endpoint) => {
+    assert.equal(route.request().method(), 'GET');
+    if (endpoint === 'jobs/plan') return route.fulfill({json:preflight});
+    assert.equal(endpoint, 'status');
+    if (capture) return capture(route);
+    return route.fulfill({json:status([preflight])});
+  });
+  await page.getByRole('button', {name:/预检.*成功/}).click();
+  await page.locator('#import:enabled').waitFor();
+  async function returnToPage() {
+    const intercepted = new Promise(resolve => { capture = resolve; });
+    await page.evaluate(() => window.dispatchEvent(new Event('focus')));
+    return intercepted;
+  }
+  const older = await returnToPage();
+  const latest = await returnToPage();
+  const submit = page.locator('#import');
+  for (const route of oldFirst ? [older, latest] : [latest, older]) {
+    const response = page.waitForResponse(r => r.request() === route.request());
+    const snapshot = {...status([preflight]),latest_successful_import_at:route === latest ? time + 1 : 0};
+    await route.fulfill({json:snapshot});
+    await (await response).finished();
+    await page.evaluate(() => new Promise(requestAnimationFrame));
+    assert(await submit.isDisabled());
+  }
+  await page.locator('#upload').filter({hasText:'原预检已过期'}).waitFor();
+  assert(await page.getByRole('button', {name:'重新预检'}).isEnabled());
+});
+
 test('selected task owns its feedback, confirmation, path and download', async t => {
   const exported = {id:'export-id',kind:'export',status:'succeeded',phase:'complete',created_at:time-30,
     updated_at:time-15,result:{export_path:'/exports/saved.tar.gz'}};
