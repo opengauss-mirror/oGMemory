@@ -59,7 +59,11 @@ test('returning to a preview rechecks the target before allowing import', async 
   assert(await page.getByRole('button', {name:'重新预检'}).isEnabled());
 });
 
-for (const oldFirst of [true, false]) test('only the latest return can validate the preview / old first=' + oldFirst, {timeout:10000}, async t => {
+const refreshOrders = [
+  {manual:false, oldFirst:true}, {manual:false, oldFirst:false},
+  {manual:true, oldFirst:true}, {manual:true, oldFirst:false},
+];
+for (const {manual, oldFirst} of refreshOrders) test('only the latest return can validate the preview / manual=' + manual + ' / old first=' + oldFirst, {timeout:10000}, async t => {
   let capture;
   const page = await viewer(t, (route, endpoint) => {
     assert.equal(route.request().method(), 'GET');
@@ -70,14 +74,22 @@ for (const oldFirst of [true, false]) test('only the latest return can validate 
   });
   await page.getByRole('button', {name:/预检.*成功/}).click();
   await page.locator('#import:enabled').waitFor();
-  async function returnToPage() {
+  async function captureStatus(action) {
     const intercepted = new Promise(resolve => { capture = resolve; });
-    await page.evaluate(() => window.dispatchEvent(new Event('focus')));
+    await action();
     return intercepted;
   }
-  const older = await returnToPage();
-  const latest = await returnToPage();
+  const returnToPage = () => page.evaluate(() => window.dispatchEvent(new Event('focus')));
   const submit = page.locator('#import');
+  if (manual) {
+    const failed = await captureStatus(returnToPage);
+    await failed.fulfill({status:503,json:{error:'状态暂不可用'}});
+    await page.locator('#error').filter({hasText:'状态暂不可用'}).waitFor();
+    assert(await submit.isDisabled());
+  }
+  const older = await captureStatus(manual ? () => page.locator('#retry-status').click() : returnToPage);
+  const latest = await captureStatus(returnToPage);
+  assert(await submit.isDisabled());
   for (const route of oldFirst ? [older, latest] : [latest, older]) {
     const response = page.waitForResponse(r => r.request() === route.request());
     const snapshot = {...status([preflight]),latest_successful_import_at:route === latest ? time + 1 : 0};

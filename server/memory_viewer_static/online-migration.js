@@ -47,14 +47,17 @@ function clearDrainAnnouncement() {
 el('drain-details').ontoggle = event => {
   if (!event.currentTarget.open) clearDrainAnnouncement();
 };
+function migrationBusy() {
+  return requestBusy || activeJob !== null || uncertain || checkingVisiblePlan;
+}
 function controls() {
-  const locked = requestBusy || activeJob !== null || uncertain || checkingVisiblePlan || pendingSubmission !== null;
+  const locked = migrationBusy() || pendingSubmission !== null;
   el('recover').disabled = locked || el('recover').hidden;
   const blocked = locked || maintenanceTask !== null;
   const allowRetry = pendingSubmission && pendingSubmission.request_id === retryableRequest &&
     (pendingSubmission.kind !== 'recover' || !el('recover').hidden);
   el('retry-submit').hidden = !allowRetry;
-  el('retry-submit').disabled = requestBusy || uncertain || activeJob !== null || !allowRetry;
+  el('retry-submit').disabled = migrationBusy() || !allowRetry;
   if (allowRetry) el('retry-submit').textContent = '重试' + kinds[pendingSubmission.kind];
   el('retry-status').disabled = requestBusy;
   el('export').disabled = blocked;
@@ -144,12 +147,14 @@ function expireStalePlan() {
   el('upload').textContent = `目标已完成新的导入，原预检已过期。请重新预检迁移包 ${artifactId}。`;
   controls();
 }
-// A different client may have imported while this preview was off screen.
+// A read can supersede another status check, including a retry after a failed
+// read. Never interrupt a submission, a running job or receipt reconciliation.
+function canRecheckPlan() {
+  return preflightId && !requestBusy && activeJob === null && !pendingSubmission;
+}
 function recheckVisiblePlan() {
-  if (document.hidden || !preflightId || requestBusy || activeJob || pendingSubmission || uncertain) return;
-  // Another return supersedes this check via refresh's status request number.
-  checkingVisiblePlan = true;
-  controls();
+  if (document.hidden || !canRecheckPlan()) return;
+  if (uncertain) el('error').textContent = '';
   refresh({showLatest:false}).catch(handlePollError);
 }
 
@@ -249,6 +254,10 @@ async function resolveMissingSubmission(submission, current) {
 }
 async function refresh({resume = true, showLatest = true, key, recheckGate = true} = {}) {
   const generation = pollGeneration, request = ++statusRequest, selectionAtStart = historySelection;
+  if (canRecheckPlan()) {
+    checkingVisiblePlan = true;
+    controls();
+  }
   const current = () => generation === pollGeneration && request === statusRequest;
   const options = {signal:AbortSignal.timeout(30000)};
   if (key !== undefined) options.headers = {'X-API-Key':key};
@@ -357,7 +366,7 @@ async function refresh({resume = true, showLatest = true, key, recheckGate = tru
     parts.push(entry.id.slice(0,8));
     button.textContent = parts.join(' · ');
     button.onclick = async () => {
-      if (activeJob || requestBusy || uncertain || checkingVisiblePlan || pendingSubmission?.kind === 'import') { fail(new Error('请先等待当前任务结束，或刷新任务状态。')); return; }
+      if (migrationBusy() || pendingSubmission?.kind === 'import') { fail(new Error('请先等待当前任务结束，或刷新任务状态。')); return; }
       const selection = ++historySelection, generation = pollGeneration;
       const selected = () => selection === historySelection && generation === pollGeneration;
       let job;
