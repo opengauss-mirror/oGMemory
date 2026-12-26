@@ -459,7 +459,13 @@ async function submit(kind, {retry = false} = {}) {
       if (kind === 'preflight') selectArchive(payload.artifact_id, payload.archive_name ?? '');
     }
     else { pendingSubmission=payload; sessionStorage.setItem('ogmemory-migration-pending',JSON.stringify(payload)); }
-    const result = await api('jobs', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(payload)});
+    // Only bound acknowledgement time. A timed-out job may still be running.
+    const signal = AbortSignal.timeout(30000);
+    const result = await api('jobs', {
+      method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(payload), signal,
+    });
+    signal.throwIfAborted();
+    if (!result?.job_id) throw new Error('未收到有效的任务回执。');
     pendingSubmission.job_id = result.job_id;
     sessionStorage.setItem('ogmemory-migration-pending', JSON.stringify(pendingSubmission));
     activeJob = result.job_id;
@@ -480,7 +486,9 @@ async function submit(kind, {retry = false} = {}) {
     }
     el('phase').textContent = kinds[kind] + '提交结果待确认';
     progress(null, null, '请刷新任务状态核对原请求。');
-    uncertain = true; throw error;
+    uncertain = true;
+    if (error.name === 'TimeoutError') throw new Error('提交超时，请刷新任务状态核对原请求。');
+    throw error;
   }
   finally { requestBusy = false; controls(); }
   return watch(activeJob);
