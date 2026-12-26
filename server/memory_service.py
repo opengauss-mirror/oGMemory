@@ -5825,7 +5825,7 @@ class MemoryService:
     @_attribute_request_usage
     def compose(self, params: dict | None) -> dict:
         """Guard compose-only Artifact writes against concurrent session cleanup."""
-        params = _normalize_session_params(params)
+        params = params or {}
         if _code_memory_only_requested(params):
             return self._compose_impl(params)
         return _run_session_mutation_guard(self, self._compose_guarded_body, params)
