@@ -14,12 +14,12 @@ import os
 import re as _re
 import threading
 from collections import Counter
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from concurrent.futures import Future, ThreadPoolExecutor, wait
 from contextlib import ExitStack, contextmanager, nullcontext
 from contextvars import copy_context
 from copy import deepcopy
-from dataclasses import asdict, replace
+from dataclasses import asdict, dataclass, replace
 from datetime import UTC
 from datetime import datetime as _dt
 from functools import partial, wraps
@@ -207,20 +207,38 @@ def _after_turn_deadline(function):
     return bounded
 
 
-def _guard_session_mutation(function):
+def _normalize_session_params(params: dict | None) -> dict:
+    normalized = params or {}
+    if not normalized.get("sessionId") and normalized.get("session_id"):
+        return {**normalized, "sessionId": normalized["session_id"]}
+    return normalized
+
+
+@dataclass(frozen=True)
+class _SessionGuardPolicy:
+    skip_when: Callable[[Any, dict[str, Any]], bool] | None = None
+    refresh: bool = True
+    save_state: bool = True
+    allow_identity_lock_wait_for_sync_requests: bool = False
+    force_request_wait_when_guarded: bool = False
+
+
+_DEFAULT_SESSION_GUARD_POLICY = _SessionGuardPolicy()
+
+
+def _missing_turn_messages(_svc: Any, params: dict[str, Any]) -> bool:
+    return not params.get("messages") and not params.get("message")
+
+
+def _guard_session_mutation(function=None, *, policy: _SessionGuardPolicy = _DEFAULT_SESSION_GUARD_POLICY):
     """Acquire ownership before reading or changing the cached session source."""
+    if function is None:
+        return partial(_guard_session_mutation, policy=policy)
+
     @wraps(function)
     def guarded(self, params):
-        params = params or {}
-        if not params.get("sessionId") and params.get("session_id"):
-            params = {**params, "sessionId": params["session_id"]}
-        if function.__name__ in ("after_turn", "ingest") and not params.get("messages") and not params.get("message"):
-            return function(self, params)
-        if function.__name__ == "compose" and _code_memory_only_requested(params):
-            return function(self, params)
-        if function.__name__ == "govern_first_view_tool_result" and self._tool_result_governance is None:
-            return function(self, params)
-        if function.__name__ == "dispose" and not (params.get("sessionId") or params.get("session_id")):
+        params = _normalize_session_params(params)
+        if policy.skip_when is not None and policy.skip_when(self, params):
             return function(self, params)
         from service.api import MemoryWriteAPI
         fs = self._write_api._fs if isinstance(self._write_api, MemoryWriteAPI) else None
@@ -237,15 +255,15 @@ def _guard_session_mutation(function):
         ctx = params.get("_ctx") or self.build_context(params)
         acknowledged = None
         try:
-            with self._session_mutation_scope(ctx, refresh=function.__name__ != "delete_session") as guard:
-                if (guard is not None and function.__name__ == "after_turn"
+            with self._session_mutation_scope(ctx, refresh=policy.refresh) as guard:
+                if (guard is not None and policy.allow_identity_lock_wait_for_sync_requests
                         and callable(getattr(guard, "identity_lock", None))):
                     from service.extraction_retry import background_retry_running
                     if (not background_retry_running() and (
                             str(params.get("clientRequestId") or params.get("client_request_id") or "").strip()
                             or self._param_bool(params, "wait", "wait", default=False))):
                         guard.wait_for_identity_lock = True
-                if guard is not None and function.__name__ == "commit_session_buffer":
+                if guard is not None and policy.force_request_wait_when_guarded:
                     params = {**params, "wait": True}
                 result = function(self, {**params, "_ctx": ctx})
                 # A durable receipt may already acknowledge the request.
@@ -253,7 +271,7 @@ def _guard_session_mutation(function):
                     acknowledged = result
                 if guard is not None:
                     guard.ensure_owned()
-                    if (function.__name__ not in ("dispose", "delete_session")
+                    if (policy.save_state
                             and result.get("ok", True)
                             and not self.get_session_manager().save_session_state(ctx.session_id, ctx)):
                         raise RecoveryNeedsConfirmationError("session source checkpoint was not acknowledged")
@@ -5616,7 +5634,7 @@ class MemoryService:
         )
 
     @_attribute_request_usage
-    @_guard_session_mutation
+    @_guard_session_mutation(policy=_SessionGuardPolicy(force_request_wait_when_guarded=True))
     def commit_session_buffer(self, params: dict) -> dict:
         session_id = params.get("sessionId", "unknown")
         ctx = params.get("_ctx") or self.build_context(params)
@@ -5672,7 +5690,7 @@ class MemoryService:
             raise self._externalization_disabled_error()
         return self._tool_result_governance.search_tool_result_artifacts(params)
 
-    @_guard_session_mutation
+    @_guard_session_mutation(policy=_SessionGuardPolicy(refresh=False, save_state=False))
     def delete_session(self, params: dict) -> dict:
         """Delete all oGMemory resources owned by one Agent Session.
 
@@ -5799,7 +5817,7 @@ class MemoryService:
             )
 
     @_attribute_request_usage
-    @_guard_session_mutation
+    @_guard_session_mutation(policy=_SessionGuardPolicy(skip_when=lambda _, p: _code_memory_only_requested(p)))
     def compose(self, params: dict) -> dict:
         """Guard compose-only Artifact writes against concurrent session cleanup."""
         if _code_memory_only_requested(params):
@@ -6050,12 +6068,12 @@ class MemoryService:
         except Exception as exc:
             logger.warning("assemble working set search failed: %s", exc)
 
-        injection_snapshot = None
+        injection_ticket = None
         try:
             if topic_buffer is not None:
-                injection_snapshot = topic_buffer.injection_snapshot()
-                pending_hits = injection_snapshot[0] or []
-                if pending_hits:
+                injection_ticket = mgr.capture_topic_injection(session_id, topic_buffer)
+                pending_hits = injection_ticket.pending_hits if injection_ticket is not None else ()
+                if injection_ticket is not None and pending_hits:
                     existing_memories = {
                         memory_identity(item["uri"], item.get("metadata")) for item in working_set
                         if isinstance(item, dict) and item.get("uri")
@@ -6063,7 +6081,7 @@ class MemoryService:
                     for hit in pending_hits:
                         uri = canonical_uri(hit.uri)
                         identity = memory_identity(uri, hit.metadata)
-                        if not uri or identity in existing_memories or topic_buffer.was_injected(uri, hit.metadata):
+                        if not uri or identity in existing_memories or injection_ticket.was_injected(uri, hit.metadata):
                             continue
                         working_set.append(_seed_hit_to_working_set_item(hit))
                         existing_memories.add(identity)
@@ -6429,26 +6447,18 @@ class MemoryService:
             )
 
             response = self._to_response(result)
-            if topic_buffer is not None and injection_snapshot is not None:
+            if injection_ticket is not None:
                 consumed_uris = delivery_stats.get("delivered_uris", []) if working_set_msg else []
                 consumed_units = (
                     delivery_stats.get("delivered_units", []) if working_set_msg else []
                 )
-                if (
-                    self._cfg.retrieval_decision_rerank_enabled
-                    and self._cfg.decision is not None
-                    and self._cfg.decision.supports_retrieval_capacity()
-                ):
+                if self._cfg.retrieval_decision_rerank_enabled:
                     # Unit rendering also records its URI; only excess occurrences
                     # represent whole-node delivery. Keep public delivery stats intact.
                     whole_counts = Counter(consumed_uris)
                     whole_counts.subtract(unit["uri"] for unit in consumed_units)
                     consumed_uris = [uri for uri, count in whole_counts.items() if count > 0]
-                topic_buffer.consume_injection(
-                    injection_snapshot,
-                    consumed_uris,
-                    delivered_units=consumed_units,
-                )
+                mgr.confirm_topic_injection(injection_ticket, consumed_uris, consumed_units)
             return response
         except Exception as exc:
             logger.warning("assemble final result construction failed: %s", exc, exc_info=True)
@@ -7265,7 +7275,10 @@ class MemoryService:
     @retry_failed_source
     @_after_turn_deadline
     @_attribute_request_usage
-    @_guard_session_mutation
+    @_guard_session_mutation(policy=_SessionGuardPolicy(
+        skip_when=_missing_turn_messages,
+        allow_identity_lock_wait_for_sync_requests=True,
+    ))
     def after_turn(self, params: dict) -> dict:
         messages = params.get("messages", [])
         if not messages:
@@ -8196,7 +8209,7 @@ class MemoryService:
                 "request_id": extraction_journal_request_id}
 
     @_attribute_request_usage
-    @_guard_session_mutation
+    @_guard_session_mutation(policy=_SessionGuardPolicy(skip_when=_missing_turn_messages))
     def ingest(self, params: dict) -> dict:
         """Ingest messages into the session buffer.
 
@@ -8277,7 +8290,7 @@ class MemoryService:
                         buf.ingest_handoff_ids.add(added["message_id"])
                     count += 1
             return {"ingested": True, "count": count}
-    @_guard_session_mutation
+    @_guard_session_mutation(policy=_SessionGuardPolicy(skip_when=lambda svc, _: svc._tool_result_governance is None))
     def govern_first_view_tool_result(self, params: dict) -> dict:
         """Delegate trusted first-view governance to the optional coordinator."""
         if self._tool_result_governance is None:
@@ -9149,7 +9162,7 @@ class MemoryService:
 
     @_attribute_request_usage
     @capture_outbox_events
-    @_guard_session_mutation
+    @_guard_session_mutation(policy=_SessionGuardPolicy(skip_when=lambda _, p: not p.get("sessionId"), save_state=False))
     def dispose(self, params: dict | None = None) -> dict:
         """Session end: safely dispatch a non-blocking pending-memory flush."""
         params = params or {}

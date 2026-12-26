@@ -5,6 +5,7 @@ Supports efficient similarity search with HNSW indexing.
 import json
 import logging
 import re
+from collections.abc import Sequence
 from contextlib import contextmanager
 from typing import Any
 
@@ -16,7 +17,7 @@ from core.interfaces import (
     VectorIndex,
 )
 from core.lexical import vector_hit_metadata
-from core.models import SHARED_VECTOR_FILTER_FIELDS, IndexRecord, SeedHit, TypedQuery
+from core.models import SHARED_VECTOR_FILTER_FIELDS, IndexRecord, SeedHit, TypedQuery, VectorSearchBranch
 from core.projection_ownership import current_projection_owner
 from core.temporal import contains_time, seconds
 from core.tenant_scope import current_tenant_scope
@@ -142,7 +143,7 @@ class OpenGaussVectorIndex(PoolAdapterMixin, VectorIndex):
     }
 
     migration_read_methods = VECTOR_MIGRATION_READ_METHODS | {
-        'get_records', 'get_records_at_time',
+        'get_records', 'get_records_at_time', 'search_vector_batch',
         'get_records_by_clips', 'iter_records', 'iter_recovery_records', 'migration_record_count',
         'search', 'search_by_transcript',
         'validate_records'
@@ -906,6 +907,52 @@ class OpenGaussVectorIndex(PoolAdapterMixin, VectorIndex):
                     (account, ids),
                 )
 
+    def _build_vector_branch_sql(
+        self, branch: VectorSearchBranch, prefix: str = "", *, include_distance: bool = False,
+    ) -> tuple[str, dict[str, Any]]:
+        where, params = self._build_where(branch.filters)
+        if branch.parent_uri is not None:
+            where += " AND metadata->>'parent_uri' = %(parent_uri)s"
+            params["parent_uri"] = branch.parent_uri
+        params["topk"] = branch.top_k
+        where = where.replace("%(", f"%({prefix}")
+        dist_col = ", embedding <=> %(qvec)s::vector AS _dist" if include_distance else ""
+        sql = f"""
+            SELECT id, uri, level, text, filters, metadata, node_id, owner_space,
+                   1 - (embedding <=> %(qvec)s::vector) AS score{dist_col}
+            FROM {self._table_name}
+            WHERE {where}
+            ORDER BY embedding <=> %(qvec)s::vector
+            LIMIT %({prefix}topk)s
+        """
+        return sql, {prefix + key: value for key, value in params.items()}
+
+    def search_vector_batch(
+        self, query_vector: list[float], requests: Sequence[VectorSearchBranch],
+    ) -> list[list[SeedHit]] | None:
+        """Use per-branch queries during guarded sessions."""
+        from fs.sql_adapter.session_mutation import active_session_guard
+
+        if active_session_guard() is not None:
+            return None
+        if not requests:
+            return []
+        scope = index_scope(requests[0].filters, require_owner=True)
+        params = {"qvec": _vec_literal(query_vector)}
+        branches = []
+        for i, request in enumerate(requests):
+            if i and index_scope(request.filters, require_owner=True) != scope:
+                raise PermissionError("vector batch requires a shared tenant scope")
+            sql, values = self._build_vector_branch_sql(request, f"b{i}_", include_distance=True)
+            params.update(values)
+            branches.append(f"SELECT {i} AS branch_id, hits.* FROM ({sql}) hits")
+        sql = " UNION ALL ".join(branches) + " ORDER BY branch_id, _dist ASC"
+        rows = self._query_vector_rows(sql, params, requests[0].filters)
+        groups: list[list[SeedHit]] = [[] for _ in requests]
+        for row in rows:
+            groups[row["branch_id"]].append(self._row_to_hit(row))
+        return groups
+
     def search_by_vector(
         self,
         query_vector: list[float],
@@ -913,29 +960,23 @@ class OpenGaussVectorIndex(PoolAdapterMixin, VectorIndex):
         top_k: int,
     ) -> list[SeedHit]:
         """Low-level vector search returning SeedHit."""
-        where, params = self._build_where(filters)
+        return self._search_vector_branch(query_vector, VectorSearchBranch(filters, top_k))
+
+    def _search_vector_branch(self, query_vector: list[float], branch: VectorSearchBranch) -> list[SeedHit]:
+        sql, params = self._build_vector_branch_sql(branch)
         params["qvec"] = _vec_literal(query_vector)
-        params["topk"] = top_k
+        rows = self._query_vector_rows(sql, params, branch.filters)
+        return [self._row_to_hit(r) for r in rows]
 
-        sql = f"""
-            SELECT id, uri, level, text, filters, metadata, node_id, owner_space,
-                   1 - (embedding <=> %(qvec)s::vector) AS score
-            FROM   {self._table_name}
-            WHERE  {where}
-            ORDER  BY embedding <=> %(qvec)s::vector
-            LIMIT  %(topk)s
-        """
-
-        conn = self._get_connection()
-        try:
-            bind_index_scope(conn, filters, require_owner=True)
+    def _query_vector_rows(
+        self, sql: str, params: dict[str, Any], scope: dict[str, Any],
+    ) -> list[dict[str, Any]]:
+        with self._borrowed_connection() as conn:
+            bind_index_scope(conn, scope, require_owner=True)
             with conn.cursor(cursor_factory=RealDictCursor) as cur:
                 cur.execute(sql, params)
-                rows = cur.fetchall()
-        finally:
-            self._return_connection(conn)
-
-        return [self._row_to_hit(r) for r in rows]
+                rows: list[dict[str, Any]] = cur.fetchall()
+                return rows
 
     def search_by_transcript(self, query: str, filters: dict[str, Any], top_k: int) -> list[SeedHit]:
         """Scoped token-coverage baseline over ASR, independent of vector top-k.
@@ -1015,30 +1056,7 @@ class OpenGaussVectorIndex(PoolAdapterMixin, VectorIndex):
         top_k: int,
     ) -> list[SeedHit]:
         """Search immediate children of parent_uri."""
-        where, params = self._build_where(filters)
-        params["qvec"] = _vec_literal(query_vector)
-        params["topk"] = top_k
-        params["parent_uri"] = parent_uri
-
-        sql = f"""
-            SELECT id, uri, level, text, filters, metadata, node_id, owner_space,
-                   1 - (embedding <=> %(qvec)s::vector) AS score
-            FROM   {self._table_name}
-            WHERE  {where} AND metadata->>'parent_uri' = %(parent_uri)s
-            ORDER  BY embedding <=> %(qvec)s::vector
-            LIMIT  %(topk)s
-        """
-
-        conn = self._get_connection()
-        try:
-            bind_index_scope(conn, filters, require_owner=True)
-            with conn.cursor(cursor_factory=RealDictCursor) as cur:
-                cur.execute(sql, params)
-                rows = cur.fetchall()
-        finally:
-            self._return_connection(conn)
-
-        return [self._row_to_hit(r) for r in rows]
+        return self._search_vector_branch(query_vector, VectorSearchBranch(filters, top_k, parent_uri))
 
     @staticmethod
     def _build_where(f: dict[str, Any]) -> tuple[str, dict[str, Any]]:

@@ -7,7 +7,7 @@ from core.models import RequestContext, RetrievedBlock
 from core.operation_deadline import check_deadline
 from extraction.agent_memory import memory_units
 from retrieval.context_reader import agent_unit_revision, is_agent_memory_v1
-from retrieval.evidence_selector import FATAL_READ_ERRORS
+from retrieval.evidence_selector import FATAL_READ_ERRORS, has_evidence_field_value
 from retrieval.identity import memory_identity
 
 ReadKey = tuple[str, str | None]
@@ -24,14 +24,26 @@ def passage_snapshot(block: RetrievedBlock | Exception | None) -> PassageSnapsho
     """Capture an authorized read before merging any search metadata."""
     if isinstance(block, FATAL_READ_ERRORS):
         raise block
-    if not isinstance(block, RetrievedBlock) or not (block.content_excerpt or "").strip():
+    if not isinstance(block, RetrievedBlock) or not has_evidence_field_value(block):
         return None
+    if block.metadata is not None and not isinstance(block.metadata, dict):
+        return None
+    try:
+        return _snapshot(block)
+    except FATAL_READ_ERRORS:
+        raise
+    except Exception:
+        return None
+
+
+def _snapshot(block: RetrievedBlock) -> PassageSnapshot | None:
     meta = block.metadata or {}
     identity = memory_identity(block.uri, meta)
     if not identity[0]:
         return None
     fields = {key: deepcopy(meta.get(key)) for key in ("when", "who", "unit_revision")}
-    fields.update(created_at=node_created_at(meta), category=block.category, context_type=block.context_type, abstract=block.abstract)
+    fields.update(uri=block.uri, overview=block.overview, abstract=block.abstract,
+                  created_at=node_created_at(meta), category=block.category, context_type=block.context_type)
     is_agent_v1 = is_agent_memory_v1(meta)
     if block.category == "tool" or is_agent_v1:
         structured = meta.get("structured_fields")
@@ -51,7 +63,7 @@ def passage_snapshot(block: RetrievedBlock | Exception | None) -> PassageSnapsho
             return None
         if not identity[1]:  # Whole nodes carry revisions per unit, not at the top level.
             fields["unit_revisions"] = {key: agent_unit_revision(meta, key) for key in keys}
-    return PassageSnapshot(identity, block.content_excerpt, fields)
+    return PassageSnapshot(identity, block.content_excerpt or "", fields)
 
 
 def invalid_passage_sources(snapshots: dict[ReadKey, PassageSnapshot], read_many, ctx: RequestContext) -> set[ReadKey]:
@@ -59,12 +71,12 @@ def invalid_passage_sources(snapshots: dict[ReadKey, PassageSnapshot], read_many
     check_deadline()
     try:
         current = read_many(list(snapshots), ctx) if snapshots else {}
+        invalid = set(snapshots) if not isinstance(current, dict) else {
+            key for key, old in snapshots.items() if passage_snapshot(current.get(key)) != old or old is None
+        }
     except FATAL_READ_ERRORS:
         raise
     except Exception:
-        current = {}
-    invalid = set(snapshots) if not isinstance(current, dict) else {
-        key for key, old in snapshots.items() if passage_snapshot(current.get(key)) != old or old is None
-    }
+        invalid = set(snapshots)
     check_deadline()
     return invalid

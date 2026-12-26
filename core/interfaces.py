@@ -4,7 +4,7 @@ Phase 0 frozen — these protocols define the contracts between layers.
 All protocols use typing.Protocol for structural subtyping.
 """
 
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from datetime import datetime
 from typing import Any, Protocol
 
@@ -32,6 +32,7 @@ from core.models import (
     RelationEdge,
     RequestContext,
     SeedHit,
+    VectorSearchBranch,
     WritePlan,
 )
 
@@ -229,6 +230,17 @@ VECTOR_MIGRATION_READ_METHODS = frozenset({
 VECTOR_MIGRATION_RUNTIME_WRITES = frozenset({
     "delete", "delete_account_data", "delete_by_owner_space", "upsert",
 })
+
+
+@runtime_checkable
+class BatchVectorIndex(Protocol):
+    """Optional batch capability for vector indexes."""
+
+    def search_vector_batch(
+        self, query_vector: list[float], requests: Sequence[VectorSearchBranch],
+    ) -> list[list[SeedHit]] | None:
+        """Return ordered groups including empty ones, or None to request per-branch fallback."""
+        ...
 
 
 class VectorIndex(Protocol):

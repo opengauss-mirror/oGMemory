@@ -158,9 +158,9 @@ def test_all_memories_keeps_skill_hits_and_expands_only_memory_seeds():
     pipe = pipeline(reader, graph, lane, embedder, anchor)
     pipe._run_planner = RetrievalPipeline._run_planner.__get__(pipe)
     pipe.planner = QueryPlanner(pipe.cfg)
-    pipe._run_expand.side_effect = lambda tq, *args, **kwargs: (
-        [LeafHit(anchor, .8, category="entity")] if tq.context_type == "MEMORY" else
-        [LeafHit(skill, .95, category="tool")] if not tq.categories else []
+    pipe._run_expand.side_effect = lambda item, *args, **kwargs: (
+        [LeafHit(anchor, .8, category="entity")] if item.typed_query.context_type == "MEMORY" else
+        [LeafHit(skill, .95, category="tool")] if not item.typed_query.categories else []
     )
     request = {"hints": {"include_all_memories": True}, "collect_graph_supplement": True,
                "include_debug": True, "fill_content_for_top_k": 5}
