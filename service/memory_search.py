@@ -1,5 +1,6 @@
 """Business operations for searching memory across authorized owners."""
 
+from collections.abc import Callable
 from dataclasses import dataclass, replace
 
 from billing.context import billing_scope, current_billing_context
@@ -68,6 +69,7 @@ def search_agfs_account(
     memory_directories: list[str] | None = None,
     score_threshold: float | None = None,
     session_id: str | None = None,
+    on_failure: Callable[[RequestContext], None] | None = None,
 ) -> SearchMemoryResult:
     """Search each authorized owner once, returning completed work at expiry."""
     require_admin_account(actor, account_id)
@@ -79,6 +81,7 @@ def search_agfs_account(
     owner_hits = []
     active = current_billing_context()
     transport = active.transport if active else "http"
+    targets = ()
     try:
         with operation_deadline(ACCOUNT_SEARCH_TIMEOUT_SECONDS):
             admin = service.get_tenant_admin_service()
@@ -111,6 +114,10 @@ def search_agfs_account(
                     check_deadline()
     except OperationDeadlineExceededError:
         result.partial = True
+    except Exception:
+        if targets and on_failure is not None:
+            on_failure(billing_ctx)
+        raise
     result.hits = merge_memory_hits(owner_hits, top_k)
     record_memory_search(service, billing_ctx, request_id=result.request_id, top_k=top_k, hit_count=len(result.hits))
     return result

@@ -19,8 +19,17 @@ from server.mcp_resources import (
     parse_ogmemory_uri,
     public_type_from_internal,
 )
-from server.mcp_security import UNTRUSTED_DATA_NOTICE, build_mcp_context, raise_not_found_or_not_visible
-from service.memory_search import check_memory_search_quota, record_memory_search, search_candidate_limit
+from server.mcp_security import (
+    UNTRUSTED_DATA_NOTICE,
+    build_mcp_context,
+    raise_not_found_or_not_visible,
+)
+from server.payload_limits import configured_max_response_chars, validate_request_size
+from service.memory_search import (
+    check_memory_search_quota,
+    record_memory_search,
+    search_candidate_limit,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -39,7 +48,7 @@ def validate_memory_query(service, query, types, top_k, score_threshold, session
     unknown = sorted(t for t in requested_types if t not in MEMORY_TYPES)
     if unknown:
         raise ValueError(f"Unknown memory types: {', '.join(unknown)}")
-    _validate_request_size(
+    validate_request_size(
         service,
         {
             "query": query,
@@ -99,7 +108,7 @@ def render_memory_search_response(
     query_fallback: str = "", include_context_uri: bool = False, include_evidence: bool = False,
 ) -> dict[str, Any]:
     """Render the selected hits once, preserving transport-specific response options."""
-    max_chars = _configured_max_response_chars(service)
+    max_chars = configured_max_response_chars(service)
     response = _memory_query_response(
         service,
         request_id=result.request_id,
@@ -174,26 +183,30 @@ def _query_memory_hits(
                 logger.warning("MCP memory query lost its database connection; retrying once")
 
     except Exception as exc:
-        recorder = getattr(service, "record_retrieval_metric", None)
-        if callable(recorder):
-            try:
-                recorder(
-                    ctx,
-                    request_id="",
-                    duration_ms=(time.perf_counter() - started) * 1000,
-                    scores=[],
-                    categories=requested_types,
-                    rerank_used=bool(getattr(getattr(service, "_cfg", None), "retrieval_global_result_rerank_enabled", False)),
-                    failed=True,
-                )
-            except Exception:
-                logger.debug("retrieval monitoring record failed", exc_info=True)
+        record_failed_search(service, ctx, requested_types, started=started)
         raise_not_found_or_not_visible(exc)
         raise
 
     hits = select_and_record_public_search(service, ctx, result, requested_types, top_k,
                                             started=started, include_trace=True)
     return result, hits
+
+
+def record_failed_search(service, ctx: RequestContext, requested_types: list[str], *, started: float) -> None:
+    recorder = getattr(service, "record_retrieval_metric", None)
+    if callable(recorder):
+        try:
+            recorder(
+                ctx,
+                request_id="",
+                duration_ms=(time.perf_counter() - started) * 1000,
+                scores=[],
+                categories=requested_types,
+                rerank_used=bool(getattr(getattr(service, "_cfg", None), "retrieval_global_result_rerank_enabled", False)),
+                failed=True,
+            )
+        except Exception:
+            logger.debug("retrieval monitoring record failed", exc_info=True)
 
 
 def select_and_record_public_search(
@@ -366,20 +379,3 @@ def _truncate_query_payload(payload: dict[str, Any], max_chars: int) -> dict[str
     result["hits"] = truncated_hits
     result["truncated"] = truncated
     return result
-
-
-def _configured_max_request_bytes(service: Any) -> int:
-    value = int(getattr(service._cfg, "mcp_max_request_bytes", 1048576) or 1048576)
-    return max(1, value)
-
-
-def _configured_max_response_chars(service: Any) -> int:
-    value = int(getattr(service._cfg, "mcp_max_response_chars", 50000) or 50000)
-    return max(1, min(value, 50000))
-
-
-def _validate_request_size(service: Any, payload: dict[str, Any]) -> None:
-    max_bytes = _configured_max_request_bytes(service)
-    encoded = json.dumps(payload, ensure_ascii=False, default=str, sort_keys=True).encode("utf-8")
-    if len(encoded) > max_bytes:
-        raise ValueError(f"MCP request exceeds mcp_max_request_bytes ({max_bytes})")

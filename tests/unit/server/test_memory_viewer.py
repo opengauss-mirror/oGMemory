@@ -1272,6 +1272,46 @@ def test_agfs_account_service_returns_domain_result_without_public_selection():
     assert charge["ctx"] == actor
 
 
+def test_agfs_account_failure_records_one_actor_metric_after_admission(monkeypatch):
+    service = _RootService()
+    service._cfg.storage_backend = "agfs"
+    metrics, calls, charges = [], [], []
+    service.record_retrieval_metric = lambda ctx, **kw: metrics.append((ctx, kw))
+    service._billing_record = lambda **kw: charges.append(kw)
+
+    def search(query, ctx, **options):
+        calls.append(ctx.user_id)
+        if len(calls) == 2:
+            raise RuntimeError("owner search failed")
+        return SearchMemoryResult(query=query)
+
+    def deny_quota(ctx, key):
+        raise PermissionError("quota denied")
+
+    service.get_read_api = lambda: SimpleNamespace(search_memory=search)
+    monkeypatch.setattr(app_module, "_service", service)
+    client = app_module.app.test_client()
+    endpoint = "/api/v1/memory-viewer/search"
+    headers = {"X-API-Key": "root-key"}
+    payload = {"accountId": "acct", "query": "example", "types": ["pattern"], "sessionId": "s1"}
+    service._billing_check_quota = deny_quota
+    assert client.post(endpoint, headers=headers, json=payload).status_code == 403
+    assert metrics == calls == charges == []
+
+    service._billing_check_quota = lambda ctx, key: None
+    response = client.post(endpoint, headers=headers, json=payload)
+    assert response.status_code == 500
+    assert response.json["error"] == "owner search failed"
+    assert calls == ["alice", "bob"]
+    assert charges == []
+    [(ctx, metric)] = metrics
+    assert (ctx.account_id, ctx.user_id, ctx.agent_id, ctx.session_id) == ("acct", "root", "", "s1")
+    assert metric["failed"] is True
+    assert metric["categories"] == ["pattern"]
+    assert metric["scores"] == []
+    assert metric["duration_ms"] >= 0
+
+
 def test_memory_viewer_agfs_account_metrics_use_public_result_types(monkeypatch):
     from server import memory_search_gateway, memory_viewer
 

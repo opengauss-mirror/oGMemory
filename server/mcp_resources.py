@@ -17,6 +17,7 @@ from server.mcp_security import (
     is_not_found_or_not_visible_error,
     raise_not_found_or_not_visible,
 )
+from server.payload_limits import configured_max_response_chars
 
 
 @dataclass(frozen=True)
@@ -401,7 +402,7 @@ def render_resource(service: Any, uri: str, ctx: RequestContext) -> dict[str, An
             )
             payload["untrusted_data_notice"] = UNTRUSTED_DATA_NOTICE
             return _truncate_payload(
-                payload, _configured_max_response_chars(service)
+                payload, configured_max_response_chars(service)
             )
         except Exception as exc:
             raise_not_found_or_not_visible(exc)
@@ -483,7 +484,7 @@ def render_collection_resource(
     }
     if next_cursor:
         payload["next_cursor"] = next_cursor
-    return _truncate_collection_payload(payload, _configured_max_response_chars(service))
+    return _truncate_collection_payload(payload, configured_max_response_chars(service))
 
 
 def render_item_resource(service: Any, uri: str, ctx: RequestContext) -> dict[str, Any]:
@@ -494,7 +495,7 @@ def render_item_resource(service: Any, uri: str, ctx: RequestContext) -> dict[st
             node = service.read_published_skill(ctx, parsed.memory_id, source=source)
             return _truncate_payload(
                 _node_detail(node),
-                _configured_max_response_chars(service),
+                configured_max_response_chars(service),
             )
         except Exception as exc:
             raise_not_found_or_not_visible(exc)
@@ -505,13 +506,13 @@ def render_item_resource(service: Any, uri: str, ctx: RequestContext) -> dict[st
         context_fs = service._get_context_fs()
         if parsed.memory_type == "case":
             node = read_case_node(uri, ctx, context_fs, context_fs.read_node)
-            return _truncate_payload(_node_detail(node), _configured_max_response_chars(service))
+            return _truncate_payload(_node_detail(node), configured_max_response_chars(service))
         for internal_uri in iter_internal_uri_candidates(uri, ctx, context_fs):
             try:
                 node = read_projected_node(context_fs, context_fs.read_node, internal_uri, ctx)
                 return _truncate_payload(
                     _node_detail(node),
-                    _configured_max_response_chars(service),
+                    configured_max_response_chars(service),
                 )
             except Exception as exc:
                 if not is_not_found_or_not_visible_error(exc):
@@ -656,11 +657,6 @@ def _normalized_toolset(cfg: Any) -> str:
     if toolset in _READ_ONLY_TOOLSETS | _WRITE_TOOLSETS | _DELETE_TOOLSETS | _CODE_TOOLSETS:
         return toolset
     raise ValueError("mcp_default_toolset must be read-only, read-write, all, full, code, or search-edit")
-
-
-def _configured_max_response_chars(service: Any) -> int:
-    value = int(getattr(service._cfg, "mcp_max_response_chars", 50000) or 50000)
-    return max(1, min(value, 50000))
 
 
 def _truncate_payload(payload: dict[str, Any], max_chars: int) -> dict[str, Any]:

@@ -32,6 +32,7 @@ from server.mcp_tools import (
 from server.memory_search_gateway import (
     memory_search_filters,
     query_memory,
+    record_failed_search,
     render_memory_search_response,
     select_and_record_public_search,
     validate_memory_query,
@@ -823,6 +824,7 @@ def _search_admin_agfs_account(service, actor, account_id, options):
         memory_directories=directories,
         score_threshold=options["score_threshold"],
         session_id=options["session_id"],
+        on_failure=lambda ctx: record_failed_search(service, ctx, requested_types, started=started),
     )
     metric_ctx = account_search_context(actor, account_id, options["session_id"])
     selected = select_and_record_public_search(service, metric_ctx, result, requested_types, options["top_k"],

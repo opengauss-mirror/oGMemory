@@ -44,10 +44,11 @@ from server.mcp_trace import capture_write_trace
 from server.memory_search_gateway import (
     _billing_transport,
     _bounded_grounding,
-    _configured_max_response_chars,
-    _validate_request_size,
+)
+from server.memory_search_gateway import (
     query_memory as query_memory,
 )
+from server.payload_limits import configured_max_response_chars, validate_request_size
 from service.evidence_lifecycle import ensure_sources_active
 from skills.artifact import canonical_skill_uri
 
@@ -222,7 +223,7 @@ def list_memories(
         if parsed_cursor.kind != "item" or parsed_cursor.memory_type == "skill":
             raise ValueError("cursor must reference an ogmemory:// memory item")
 
-    _validate_request_size(
+    validate_request_size(
         service,
         {
             "limit": limit,
@@ -260,7 +261,7 @@ def list_memories(
     if has_more and memories:
         payload["next_cursor"] = _memory_list_cursor(entries[-1])
     payload = _truncate_memory_list_payload(
-        payload, _configured_max_response_chars(service), entries
+        payload, configured_max_response_chars(service), entries
     )
     return record_retrieval_usage(service, ctx, payload, stage="mcp.list_memories")
 
@@ -564,7 +565,7 @@ def install_skill(
 ) -> dict[str, Any]:
     """Install an imported Agent Skill package."""
 
-    _validate_request_size(
+    validate_request_size(
         service,
         {
             "data": data,
@@ -605,7 +606,7 @@ def update_skill(
 ) -> dict[str, Any]:
     """Replace an imported Agent Skill package."""
 
-    _validate_request_size(
+    validate_request_size(
         service,
         {
             "name": name,
@@ -646,7 +647,7 @@ def delete_skill(
 ) -> dict[str, Any]:
     """Delete one published Agent Skill from the selected source."""
 
-    _validate_request_size(
+    validate_request_size(
         service,
         {"name": name, "source": source, "agent_id": agent_id},
     )
@@ -716,7 +717,7 @@ def search_code(
         raise ValueError("scope must be a mapping")
     if budget is not None and not isinstance(budget, Mapping):
         raise ValueError("budget must be a mapping")
-    _validate_request_size(
+    validate_request_size(
         service,
         {
             "query": query,
@@ -749,7 +750,7 @@ def search_code(
     return _render_code_search_result(
         result,
         query=normalized_query,
-        max_chars=_configured_max_response_chars(service),
+        max_chars=configured_max_response_chars(service),
         compact=compact,
         include_seen=include_seen,
         seen_hits=(
@@ -1016,7 +1017,7 @@ def list_tool_result_artifacts(
         "next_cursor": None,
         **payload,
     }
-    max_chars = _configured_max_response_chars(service)
+    max_chars = configured_max_response_chars(service)
     effective_limit = max_chars
     while effective_limit > 0:
         bounded = bound_tool_result_collection_response(
@@ -1053,7 +1054,7 @@ def read_tool_result_artifact(
     """
     if not session_id:
         raise ValueError("session_id is required")
-    max_chars = _configured_max_response_chars(service)
+    max_chars = configured_max_response_chars(service)
     resolved_length = (
         int(service._cfg.tool_result_read_default_bytes)
         if length_bytes is None
@@ -1106,7 +1107,7 @@ def search_tool_result_artifacts(
         raise ValueError("query must not be empty")
     if top_k < 1 or top_k > 20:
         raise ValueError("top_k must be between 1 and 20")
-    response_limit = _configured_max_response_chars(service)
+    response_limit = configured_max_response_chars(service)
     ctx = build_mcp_context(
         service,
         {"session_id": session_id, "agent_id": agent_id or service.default_agent_id},
@@ -1147,7 +1148,7 @@ def edit_file(
     if not isinstance(replace_all, bool):
         raise ValueError("replace_all must be a boolean")
     root_slug, file_path = _parse_code_edit_locator(locator)
-    _validate_request_size(
+    validate_request_size(
         service,
         {
             "locator": locator,
@@ -1221,7 +1222,7 @@ def edit_workspace_file(
         raise ValueError("path must be a workspace-relative file path")
     if not workspace_edit_root_is_safe(root):
         raise ValueError("root must be a workspace root slug")
-    _validate_request_size(
+    validate_request_size(
         service,
         {
             "path": path,
@@ -1322,7 +1323,7 @@ def read_memory(
             raise ValueError("uri must be a filtered-output memory URI")
         if isinstance(max_chars, bool) or not isinstance(max_chars, int):
             raise ValueError("max_chars must be an integer with recover_original")
-        _validate_request_size(
+        validate_request_size(
             service,
             {
                 "uri": uri,
@@ -1332,7 +1333,7 @@ def read_memory(
                 "agent_id": agent_id,
             },
         )
-        max_chars = min(max_chars, _configured_max_response_chars(service))
+        max_chars = min(max_chars, configured_max_response_chars(service))
         # Preserve a context supplied by the authenticated HTTP adapter.  When
         # the wrapper builds the context itself, use that same trusted context
         # for the recovery facade; do not reintroduce the optional raw
@@ -1364,7 +1365,7 @@ def read_memory(
             raise_not_found_or_not_visible(exc)
             raise
 
-    _validate_request_size(
+    validate_request_size(
         service,
         {
             "uri": uri,
@@ -1377,7 +1378,7 @@ def read_memory(
             "agent_id": agent_id,
         },
     )
-    max_chars = min(max_chars, _configured_max_response_chars(service))
+    max_chars = min(max_chars, configured_max_response_chars(service))
 
     arguments = {"session_id": session_id, "agent_id": agent_id}
     ctx = request_context or build_mcp_context(
@@ -1484,7 +1485,7 @@ def delete_memory(
         raise ValueError("delete_memory requires a single ogmemory://memories/{type}/{id} URI")
     if parsed.memory_type == "skill":
         raise ValueError("generated skills cannot be deleted through ogm_delete_memory")
-    _validate_request_size(
+    validate_request_size(
         service,
         {
             "uri": uri,
@@ -2051,7 +2052,7 @@ def _code_search_budget_for_response(
 ) -> dict[str, Any]:
     """Apply the MCP response cap through the canonical code-search budget."""
 
-    response_cap = _configured_max_response_chars(service)
+    response_cap = configured_max_response_chars(service)
     effective = dict(budget or {})
     deadline = getattr(service._cfg, "mcp_candidate_search_default_deadline_ms", None)
     if deadline is not None and getattr(service._cfg, "code_retrieval_mode", None) == "candidate_local":
@@ -2099,8 +2100,8 @@ def write_memory(
     if session_id is None or not session_id.strip():
         raise ValueError("session_id is required for write_memory")
     normalized_messages = _normalize_write_messages(text=text, messages=messages)
-    _validate_request_size(service, {"messages": messages or normalized_messages})
-    _validate_request_size(
+    validate_request_size(service, {"messages": messages or normalized_messages})
+    validate_request_size(
         service,
         {
             "messages": normalized_messages,
