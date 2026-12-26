@@ -70,7 +70,7 @@ class PassageDocument:
 def build_document(source: str, snapshot: PassageSnapshot, *, snapshot_id: str | None = None,
                    node_score: float | None = None) -> PassageDocument | None:
     """Return None for no body units. Pass a score only for a successful rerank of this source."""
-    content, meta = snapshot.content, snapshot.metadata
+    content, meta = snapshot.content or "", snapshot.metadata
     short = len(content.encode("utf-8")) <= _SHORT_MEMORY_MAX_BYTES
     units = source_units(content, source_id=source, snapshot_id=snapshot_id, whole=short)
     if not units:
