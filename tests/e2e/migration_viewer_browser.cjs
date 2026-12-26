@@ -1320,8 +1320,9 @@ test('spaces load independently after migration in tenant administration', async
   await page.locator('#directory-refresh-status').getByText('目录暂不可用',{exact:false}).waitFor();
 });
 
-for (const directory of ['ready', 'offline', 'maintenance', 'slow-list', 'slow-directory']) test('migration recovery loads only the new identity spaces / ' + directory, async t => {
-  const initiallyReady = directory !== 'maintenance';
+for (const directory of ['ready', 'offline', 'maintenance', 'probe-from-memory', 'slow-list', 'slow-directory']) test('migration recovery loads only the new identity spaces / ' + directory, async t => {
+  const fromMemory = directory === 'probe-from-memory';
+  const initiallyReady = directory !== 'maintenance' && !fromMemory;
   const migration = pausedMigration(t, 'identity-switch-target', 'import', initiallyReady);
   let businessOpen = initiallyReady;
   let blockedReads = 0;
@@ -1394,8 +1395,20 @@ for (const directory of ['ready', 'offline', 'maintenance', 'slow-list', 'slow-d
     const label = await refresh.getAttribute('aria-label');
     const pending = await pauseNextRequest(t, page, url => url.pathname === '/api/v1/memory-viewer/scope',
       route => route.fulfill({status:503,json:{error:'连接暂不可用'}}));
-    await pending.captureDuring(() => refresh.click());
+    if (fromMemory) {
+      await pending.captureDuring(() => page.locator('.app-sidebar [data-view="memory"]').click());
+      await page.locator('.app-sidebar [data-view="spaces"]').click();
+    } else {
+      await pending.captureDuring(() => refresh.click());
+    }
     assert.equal(await feedback.textContent(), '正在检查目标状态…');
+    assert(await feedback.isVisible());
+    assert.equal(await feedback.evaluate(node => node.classList.contains('error')), false);
+    const announcement = await feedback.evaluateHandle(node => node.firstChild);
+    await page.locator('.app-sidebar [data-view="spaces"]').click();
+    assert(await feedback.evaluate((node, original) => node.firstChild === original, announcement));
+    await announcement.dispose();
+    assert.equal(memberLists, 0);
     assert.equal(await refresh.getAttribute('aria-busy'), 'true');
     assert.equal(await refresh.getAttribute('aria-label'), label);
     await refresh.press('Enter');
