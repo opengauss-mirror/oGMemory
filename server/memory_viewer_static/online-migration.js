@@ -143,6 +143,30 @@ function expireStalePlan() {
   el('upload').textContent = `目标已完成新的导入，原预检已过期。请重新预检迁移包 ${artifactId}。`;
   controls();
 }
+// A different client may have imported while this preview was off screen.
+function recheckVisiblePlan() {
+  if (document.hidden || !preflightId || requestBusy || activeJob || pendingSubmission || uncertain) return;
+  uncertain = true;
+  controls();
+  refresh({showLatest:false}).catch(handlePollError);
+}
+
+if (typeof window !== 'undefined') {
+  document.addEventListener('visibilitychange', recheckVisiblePlan);
+  window.addEventListener('pageshow', event => {
+    if (event.persisted) recheckVisiblePlan();
+  });
+  if (window.parent === window) {
+    window.addEventListener('focus', recheckVisiblePlan);
+  } else {
+    // Hiding the containing frame does not change document.visibilityState.
+    const visibility = new IntersectionObserver(entries => {
+      if (entries.at(-1).isIntersecting) recheckVisiblePlan();
+    });
+    visibility.observe(document.documentElement);
+  }
+}
+
 function observeImport(job) {
   if (job.kind === 'import' && job.status === 'succeeded' && Number.isFinite(job.created_at)) {
     latestImportAt = Math.max(latestImportAt, job.created_at);

@@ -36,6 +36,29 @@ const invalid = {id:'invalid',kind:'preflight',status:'failed',phase:'validating
   archive_name:'broken.tar.gz',error:'internal.call:42\nInvalidArchive: invalid archive',
   error_action:'replace_archive',error_hint:'迁移包无法读取或校验未通过，请重新选择文件。'};
 
+test('returning to a preview rechecks the target before allowing import', async t => {
+  let latest = 0;
+  let release;
+  const held = new Promise(resolve => { release = resolve; });
+  t.after(() => release());
+  const page = await viewer(t, async (route, endpoint) => {
+    assert.equal(route.request().method(), 'GET');
+    if (endpoint === 'jobs/plan') return route.fulfill({json:preflight});
+    assert.equal(endpoint, 'status');
+    if (latest) await held;
+    return route.fulfill({json:{...status([preflight]),latest_successful_import_at:latest}});
+  });
+  await page.getByRole('button', {name:/预检.*成功/}).click();
+  await page.locator('#import:enabled').waitFor();
+  latest = time + 1;
+  await page.evaluate(() => window.dispatchEvent(new Event('focus')));
+  assert(await page.locator('#import').isDisabled());
+  release();
+  await page.locator('#upload').filter({hasText:'原预检已过期'}).waitFor({timeout:5000});
+  assert(await page.locator('#import').isDisabled());
+  assert(await page.getByRole('button', {name:'重新预检'}).isEnabled());
+});
+
 test('selected task owns its feedback, confirmation, path and download', async t => {
   const exported = {id:'export-id',kind:'export',status:'succeeded',phase:'complete',created_at:time-30,
     updated_at:time-15,result:{export_path:'/exports/saved.tar.gz'}};
