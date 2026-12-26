@@ -210,14 +210,15 @@ class InstanceJobs:
             logger.error('migration job_id=%s kind=%s phase=%s failed: %s',
                          job['id'], job['kind'], job['phase'], diagnostic)
             job.update(status='failed', error=diagnostic, error_summary=summary)
-            if job['kind'] == 'preflight' and isinstance(exc, InvalidArchive):
+            invalid_preflight_archive = job['kind'] == 'preflight' and isinstance(exc, InvalidArchive)
+            if invalid_preflight_archive:
                 job['error_action'] = 'replace_archive'
                 job['error_hint'] = '迁移包无法读取或校验未通过，请重新选择文件。'
             if isinstance(exc, TargetVectorProjectionMismatch):
                 job['error_hint'] = exc.hint
             add_export_error_hint(job, exc)
             self.gate.save_job(job)
-            if job.get('error_action') == 'replace_archive':
+            if invalid_preflight_archive:
                 try:
                     source.unlink(missing_ok=True)
                     sync_directory_and_parent(source.parent)
