@@ -208,7 +208,7 @@ def _after_turn_deadline(function):
 
 
 def _normalize_session_params(params: dict | None) -> dict:
-    normalized = params or {}
+    normalized = dict(params) if params else {}
     if not normalized.get("sessionId") and normalized.get("session_id"):
         return {**normalized, "sessionId": normalized["session_id"]}
     return normalized
@@ -230,6 +230,69 @@ def _missing_turn_messages(_svc: Any, params: dict[str, Any]) -> bool:
     return not params.get("messages") and not params.get("message")
 
 
+def _run_session_mutation_guard(
+    service: Any, invoke: Callable[[dict[str, Any]], dict[str, Any]], params: dict[str, Any] | None,
+    *, policy: _SessionGuardPolicy = _DEFAULT_SESSION_GUARD_POLICY) -> dict[str, Any]:
+    params = _normalize_session_params(params)
+    if policy.skip_when is not None and policy.skip_when(service, params):
+        return invoke(params)
+    from service.api import MemoryWriteAPI
+    fs = service._write_api._fs if isinstance(service._write_api, MemoryWriteAPI) else None
+    if not service._use_sql and service._write_api is None:
+        manager = service.get_session_manager()
+        fs = manager._get_context_fs() if callable(manager._get_context_fs) else service._get_context_fs()
+        if fs is None:
+            return invoke(params)
+        manager._get_context_fs = lambda: fs
+    if (not service._use_sql and not callable(getattr(type(fs), "session_mutation_lock", None))
+            and not callable(getattr(type(fs), "session_recovery_lock", None))):
+        return invoke(params)
+    from fs.sql_adapter.session_mutation import SessionMutationLostError
+    ctx = params.get("_ctx") or service.build_context(params)
+    acknowledged = None
+    try:
+        with service._session_mutation_scope(ctx, refresh=policy.refresh) as guard:
+            if (guard is not None and policy.allow_identity_lock_wait_for_sync_requests
+                    and callable(getattr(guard, "identity_lock", None))):
+                from service.extraction_retry import background_retry_running
+                if (not background_retry_running() and (
+                        str(params.get("clientRequestId") or params.get("client_request_id") or "").strip()
+                        or service._param_bool(params, "wait", "wait", default=False))):
+                    guard.wait_for_identity_lock = True
+            if guard is not None and policy.force_request_wait_when_guarded:
+                params = {**params, "wait": True}
+            result = invoke({**params, "_ctx": ctx})
+            # A durable receipt may already acknowledge the request.
+            if result.get("accepted") is True:
+                acknowledged = result
+            if guard is not None:
+                guard.ensure_owned()
+                if (policy.save_state
+                        and result.get("ok", True)
+                        and not service.get_session_manager().save_session_state(ctx.session_id, ctx)):
+                    raise RecoveryNeedsConfirmationError("session source checkpoint was not acknowledged")
+            acknowledged = result
+        if guard is not None and guard.post_commit_drain:
+            drain = service.drain_outbox_sync(account_id=ctx.account_id)
+            if "drain" in result:
+                result["drain"] = drain
+        return result
+    except SessionMutationBusyError as exc:
+        return {"ok": False, "status": "processing", "retryable": True,
+                "accepted": False, **error_fields(exc)}
+    except WriteCompletionUnconfirmedError as exc:
+        request_id = str(params.get("clientRequestId") or params.get("client_request_id") or "").strip()
+        proof = normalize_write_result(acknowledged or {}, request_id)
+        return {
+            "ok": False, "status": "needs_confirmation", "request_status": "NEEDS_CONFIRMATION",
+            "retryable": False, "error": str(exc), "accepted": proof["accepted"],
+            "source_status": proof["source_status"], "semantic_status": proof["semantic_status"],
+            "projection_status": proof["projection_status"], **error_fields(exc, proof["request_id"]),
+        }
+    except (SessionMutationLostError, RecoveryNeedsConfirmationError) as exc:
+        return {"ok": False, "status": "needs_confirmation", "retryable": False, "error": str(exc)}
+
+
 def _guard_session_mutation(function=None, *, policy: _SessionGuardPolicy = _DEFAULT_SESSION_GUARD_POLICY):
     """Acquire ownership before reading or changing the cached session source."""
     if function is None:
@@ -237,64 +300,7 @@ def _guard_session_mutation(function=None, *, policy: _SessionGuardPolicy = _DEF
 
     @wraps(function)
     def guarded(self, params):
-        params = _normalize_session_params(params)
-        if policy.skip_when is not None and policy.skip_when(self, params):
-            return function(self, params)
-        from service.api import MemoryWriteAPI
-        fs = self._write_api._fs if isinstance(self._write_api, MemoryWriteAPI) else None
-        if not self._use_sql and self._write_api is None:
-            manager = self.get_session_manager()
-            fs = manager._get_context_fs() if callable(manager._get_context_fs) else self._get_context_fs()
-            if fs is None:
-                return function(self, params)
-            manager._get_context_fs = lambda: fs
-        if (not self._use_sql and not callable(getattr(type(fs), "session_mutation_lock", None))
-                and not callable(getattr(type(fs), "session_recovery_lock", None))):
-            return function(self, params)
-        from fs.sql_adapter.session_mutation import SessionMutationLostError
-        ctx = params.get("_ctx") or self.build_context(params)
-        acknowledged = None
-        try:
-            with self._session_mutation_scope(ctx, refresh=policy.refresh) as guard:
-                if (guard is not None and policy.allow_identity_lock_wait_for_sync_requests
-                        and callable(getattr(guard, "identity_lock", None))):
-                    from service.extraction_retry import background_retry_running
-                    if (not background_retry_running() and (
-                            str(params.get("clientRequestId") or params.get("client_request_id") or "").strip()
-                            or self._param_bool(params, "wait", "wait", default=False))):
-                        guard.wait_for_identity_lock = True
-                if guard is not None and policy.force_request_wait_when_guarded:
-                    params = {**params, "wait": True}
-                result = function(self, {**params, "_ctx": ctx})
-                # A durable receipt may already acknowledge the request.
-                if result.get("accepted") is True:
-                    acknowledged = result
-                if guard is not None:
-                    guard.ensure_owned()
-                    if (policy.save_state
-                            and result.get("ok", True)
-                            and not self.get_session_manager().save_session_state(ctx.session_id, ctx)):
-                        raise RecoveryNeedsConfirmationError("session source checkpoint was not acknowledged")
-                acknowledged = result
-            if guard is not None and guard.post_commit_drain:
-                drain = self.drain_outbox_sync(account_id=ctx.account_id)
-                if "drain" in result:
-                    result["drain"] = drain
-            return result
-        except SessionMutationBusyError as exc:
-            return {"ok": False, "status": "processing", "retryable": True,
-                    "accepted": False, **error_fields(exc)}
-        except WriteCompletionUnconfirmedError as exc:
-            request_id = str(params.get("clientRequestId") or params.get("client_request_id") or "").strip()
-            proof = normalize_write_result(acknowledged or {}, request_id)
-            return {
-                "ok": False, "status": "needs_confirmation", "request_status": "NEEDS_CONFIRMATION",
-                "retryable": False, "error": str(exc), "accepted": proof["accepted"],
-                "source_status": proof["source_status"], "semantic_status": proof["semantic_status"],
-                "projection_status": proof["projection_status"], **error_fields(exc, proof["request_id"]),
-            }
-        except (SessionMutationLostError, RecoveryNeedsConfirmationError) as exc:
-            return {"ok": False, "status": "needs_confirmation", "retryable": False, "error": str(exc)}
+        return _run_session_mutation_guard(self, partial(function, self), params, policy=policy)
     return guarded
 
 # Fallback archive-trim safety margin used only when incoming messages cannot
@@ -5817,11 +5823,14 @@ class MemoryService:
             )
 
     @_attribute_request_usage
-    @_guard_session_mutation(policy=_SessionGuardPolicy(skip_when=lambda _, p: _code_memory_only_requested(p)))
-    def compose(self, params: dict) -> dict:
+    def compose(self, params: dict | None) -> dict:
         """Guard compose-only Artifact writes against concurrent session cleanup."""
+        params = _normalize_session_params(params)
         if _code_memory_only_requested(params):
             return self._compose_impl(params)
+        return _run_session_mutation_guard(self, self._compose_guarded_body, params)
+
+    def _compose_guarded_body(self, params: dict) -> dict:
         ctx = params.get("_ctx") or self.build_context(params)
         quota = _service_billing_check_quota(self, ctx, MeterKey.OP_MEMORY_SEARCH)
         compose_impl = self._compose_impl if quota is None else partial(self._compose_impl, quota=quota)
