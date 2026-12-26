@@ -1217,8 +1217,8 @@ test('a migration receipt preserves the pending knowledge scope busy state', asy
   assert.equal(await refresh.getAttribute('aria-busy'), 'false');
 });
 
-for (const deniedFirst of [false, true]) test('member refresh after late import / 403 first=' + deniedFirst, async t => {
-  const migration = pausedMigration(t, 'late-import', 'import', false);
+for (const [deniedFirst, oldReady] of [[false, false], [true, false], [true, true]]) test('member refresh after late import / 403 first=' + deniedFirst + ' / old ready=' + oldReady, async t => {
+  const migration = pausedMigration(t, 'late-import', 'import', oldReady);
   let rejectStatus;
   const pendingStatus = new Promise(resolve => { rejectStatus = resolve; });
   t.after(() => rejectStatus());
@@ -1252,6 +1252,7 @@ for (const deniedFirst of [false, true]) test('member refresh after late import 
   }
   migration.release();
   await page.waitForFunction(() => migrationTreeInvalidated(), null, {timeout:requestTimeout});
+  assert.equal(await page.evaluate(() => migrationTargetReady), false);
   if (!deniedFirst) rejectStatus();
   await panel.locator('#login-panel').waitFor();
   assert.equal(await panel.locator('#operations').isVisible(), false);
@@ -1294,7 +1295,7 @@ test('spaces load independently after migration in tenant administration', async
   await page.locator('#directory-refresh-status').getByText('目录暂不可用',{exact:false}).waitFor();
 });
 
-for (const directory of ['ready', 'offline', 'maintenance']) test('migration recovery loads only the new identity spaces / ' + directory, async t => {
+for (const directory of ['ready', 'offline', 'maintenance', 'slow-list', 'slow-directory']) test('migration recovery loads only the new identity spaces / ' + directory, async t => {
   const initiallyReady = directory !== 'maintenance';
   const migration = pausedMigration(t, 'identity-switch-target', 'import', initiallyReady);
   let businessOpen = initiallyReady;
@@ -1307,8 +1308,14 @@ for (const directory of ['ready', 'offline', 'maintenance']) test('migration rec
     return migration.api(route, endpoint);
   }, {}, '/memory-viewer/');
   await page.locator('#hierarchy-tree').getByText('tester', {exact:true}).waitFor();
-  await page.route(url => url.pathname === '/api/v1/memory-viewer/scope', route => {
+  let releaseList, releaseDirectory;
+  const listPending = new Promise(resolve => { releaseList = resolve; });
+  const directoryPending = new Promise(resolve => { releaseDirectory = resolve; });
+  t.after(() => { releaseList(); releaseDirectory(); });
+  let memberLists = 0;
+  await page.route(url => url.pathname === '/api/v1/memory-viewer/scope', async route => {
     const member = route.request().headers()['x-api-key'] === 'member-key';
+    if (member && directory === 'slow-directory') await directoryPending;
     if (member && directory === 'offline') return route.fulfill({status:503,json:{error:'目录暂不可用'}});
     if (member && !businessOpen) {
       blockedReads++;
@@ -1317,7 +1324,7 @@ for (const directory of ['ready', 'offline', 'maintenance']) test('migration rec
     return route.fulfill({json:{account_id:'test',user_id:member ? 'member' : 'tester',agents:[]}});
   });
   const details = [];
-  await page.route(url => url.pathname.startsWith('/management/spaces'), route => {
+  await page.route(url => url.pathname.startsWith('/management/spaces'), async route => {
     const url = new URL(route.request().url());
     const member = route.request().headers()['x-api-key'] === 'member-key';
     const space = {space_id:member ? 'member-team' : 'original-team',name:member ? 'Member Team' : 'Original Team',
@@ -1327,6 +1334,10 @@ for (const directory of ['ready', 'offline', 'maintenance']) test('migration rec
     if (url.searchParams.has('space_id')) {
       details.push([member,url.searchParams.get('space_id')]);
       return route.fulfill({json:{space}});
+    }
+    if (member) {
+      memberLists++;
+      if (directory === 'slow-list') await listPending;
     }
     return route.fulfill({json:{items:[space]}});
   });
@@ -1340,6 +1351,14 @@ for (const directory of ['ready', 'offline', 'maintenance']) test('migration rec
     channel.postMessage({type:'update',apiKey:'member-key'});
     channel.close();
   });
+  if (directory === 'slow-list') {
+    await page.waitForFunction(() => state.tenantScope?.user_id === 'member' && !activeTreeLoad);
+    const refresh = page.locator('#refresh-button');
+    assert.equal(await refresh.getAttribute('aria-busy'), 'true');
+    await refresh.press('Enter');
+    await refresh.press('Enter');
+    releaseList();
+  }
   if (!initiallyReady) {
     await page.waitForFunction(() => sessionStorage.getItem('ogmemory-viewer-api-key') === 'member-key');
     await page.waitForFunction(() => !document.querySelector('#refresh-button').classList.contains('loading'));
@@ -1365,10 +1384,19 @@ for (const directory of ['ready', 'offline', 'maintenance']) test('migration rec
     await page.locator('#refresh-button').click();
   }
   await page.locator('#space-header').getByText('Member Team').waitFor();
+  await page.locator('#refresh-button[aria-busy="false"]').waitFor({timeout:requestTimeout});
+  assert.equal(memberLists, 1);
   assert.equal(await page.locator('#space-picker option:checked').textContent(), 'Member Team');
   assert.equal(await page.getByText('Original Team',{exact:true}).count(), 0);
   assert(details.some(([member,id]) => member && id === 'member-team'));
   assert(!details.some(([member,id]) => member && id === 'original-team'));
+  if (directory === 'slow-directory') {
+    await page.locator('.app-sidebar [data-view="memory"]').click();
+    assert.equal(await page.locator('#refresh-button').getAttribute('aria-busy'), 'true');
+    releaseDirectory();
+    await page.locator('#hierarchy-tree').getByText('member', {exact:true}).waitFor();
+    assert.equal(await page.locator('#refresh-button').getAttribute('aria-busy'), 'false');
+  }
 });
 
 for (const initiallyReady of [false, true]) test('stale ACL draft identifies team and memory and describes refresh versus leave / ready=' + initiallyReady, async t => {

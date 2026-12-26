@@ -156,7 +156,7 @@ function observeImport(job) {
     expireStalePlan();
   }
 }
-function notifyTargetChange(jobs, targetReady, {receiptOnly = false} = {}) {
+function notifyTargetChange(jobs, targetReady) {
   if (!embedded) return;
   const newImport = latestImportAt > notifiedImportAt;
   const newRecoveries = jobs.filter(job => job.kind === 'recover' && job.status === 'succeeded'
@@ -166,7 +166,7 @@ function notifyTargetChange(jobs, targetReady, {receiptOnly = false} = {}) {
     for (const job of newRecoveries) notifiedRecoveries.add(job.id);
     targetRefreshPending = !targetReady;
     window.parent.postMessage({ type: 'memory-migration:target-updated', targetReady }, location.origin);
-  } else if (!receiptOnly && targetRefreshPending && targetReady) {
+  } else if (targetRefreshPending && targetReady) {
     targetRefreshPending = false;
     window.parent.postMessage({ type: 'memory-migration:target-ready' }, location.origin);
   }
@@ -458,7 +458,8 @@ function observeStaleReceipt(job) {
   if (!embedded || job?.status !== 'succeeded' || !['import', 'recover'].includes(job.kind)) return;
   if (job.kind === 'import' && Number.isFinite(job.created_at))
     latestImportAt = Math.max(latestImportAt, job.created_at);
-  notifyTargetChange([job], job.target_ready === true, {receiptOnly:true});
+  // Only a current status or business read can confirm the gate is open.
+  notifyTargetChange([job], false);
 }
 
 async function watch(id) {
