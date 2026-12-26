@@ -251,18 +251,19 @@ def test_server_issued_trace_retry_token_round_trips_verbatim(trace_client, monk
     assert retried.status_code == 200 and retried.get_json()["trace_captured"] is True
 
 
-@pytest.mark.parametrize("client_id, ensure_ascii", [("req-cap", False), ("中文请求-1", True)])
+@pytest.mark.parametrize("client_id, ensure_ascii", [("req-cap", False), ("中文请求标识测试-1", True)])
 @pytest.mark.parametrize("endpoint", ["after_turn", "memories_write"])
 def test_rest_write_entrypoints_reserve_http_body_headroom_for_trace_retry(
     trace_client, monkeypatch, endpoint, client_id, ensure_ascii,
 ):
     import json
-    from server.mcp_trace import max_trace_retry_header_bytes
 
     client, _ = trace_client
     svc = app_module._service
     svc._cfg.mcp_enable_write_tools = True
-    headroom = max_trace_retry_header_bytes(client_id)
+    # Independent oracle: worst-case retry token (64-hex batch, 19-digit bigint index, 32-hex gen, client_id).
+    max_token = f"tr1:{'f' * 64}:{'9' * 19}:{'f' * 32}:{client_id}"
+    headroom = len(json.dumps({"trace_request_id": max_token}, ensure_ascii=ensure_ascii).encode("utf-8"))
     if endpoint == "after_turn":
         path = "/api/v1/after_turn"
         msgs = [{"role": "user", "content": "x" * 64}]

@@ -305,6 +305,13 @@ class RetrieverMode(str, Enum):  # noqa: UP042 - public enum compatibility
     QUICK = "quick"
 
 
+@dataclass(frozen=True)
+class VectorSearchBranch:
+    filters: dict[str, Any]
+    top_k: int
+    parent_uri: str | None = None
+
+
 @dataclass
 class SeedHit:
     """Raw result from VectorIndex.

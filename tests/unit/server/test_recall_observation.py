@@ -358,7 +358,7 @@ def test_mcp_contract_has_opt_in_arguments_and_preserves_old_payloads(recall):
     assert result == query_memory(service, include_feedback_ids=True, **kwargs)
 
 
-def test_mcp_candidate_filters_and_truncation_are_explained(recall):
+def test_mcp_candidate_filters_and_truncation_are_explained(recall, monkeypatch):
     service, params, store, _, hits = recall
     service._cfg.mcp_max_response_chars = 3
     hits.insert(0, RetrievedBlock("ctx://ac/users/user/memories/preferences/example", category="preference"))
@@ -387,12 +387,13 @@ def test_mcp_candidate_filters_and_truncation_are_explained(recall):
     bounded_search = search(top_k=4, include_feedback_ids=True)
     assert len(bounded_search["hits"]) >= 1 and len(json.dumps(bounded_search, ensure_ascii=False)) <= service._cfg.mcp_max_response_chars
     assert store.manifest(bounded_search)["truncated"] is True
-    store.save_manifest = Mock(side_effect=RuntimeError("db down"))
-    assert search(top_k=4, include_feedback_ids=True) == base_search
+    with monkeypatch.context() as mp:
+        mp.setattr(store, "save_manifest", Mock(side_effect=RuntimeError("db down")))
+        assert search(top_k=4, include_feedback_ids=True) == base_search
 
 
 @pytest.mark.parametrize("content, expect_ids", [("Export instructions " * 20, True), ("tiny", False)])
-def test_mcp_read_feedback_id_budget(recall, content, expect_ids):
+def test_mcp_read_feedback_id_budget(recall, monkeypatch, content, expect_ids):
     service, params, store, node, _ = recall
     node.metadata["structured_fields"]["units"][0]["content"] = content
     read_args = dict(uri="ogmemory://memories/tool_evidence/export", unit_key="first", request_context=params["_ctx"])
@@ -410,13 +411,15 @@ def test_mcp_read_feedback_id_budget(recall, content, expect_ids):
         over_cap = read_memory(service, **read_args, include_feedback_ids=True)
         assert "retrieval_id" in over_cap and len(json.dumps(over_cap, ensure_ascii=False)) <= service._cfg.mcp_max_response_chars
         service._cfg.mcp_max_response_chars = len(json.dumps(base, ensure_ascii=False))
-        store.save_manifest = Mock(side_effect=RuntimeError("db down"))
-        assert read_memory(service, **read_args, include_feedback_ids=True) == base
+        with monkeypatch.context() as mp:
+            mp.setattr(store, "save_manifest", Mock(side_effect=RuntimeError("db down")))
+            assert read_memory(service, **read_args, include_feedback_ids=True) == base
     else:
         assert bounded["content"] == base["content"]
+    before_over = len(store.records)
     service._cfg.mcp_max_response_chars = 10
     over_baseline = read_memory(service, **read_args, include_feedback_ids=True)
-    assert "retrieval_id" not in over_baseline and "item_id" not in over_baseline
+    assert len(store.records) == before_over + 1 and "retrieval_id" not in over_baseline and "item_id" not in over_baseline
 
 
 def test_failed_search_preserves_error_and_records_no_query_or_body(recall):

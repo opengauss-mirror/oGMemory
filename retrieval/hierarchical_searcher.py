@@ -10,7 +10,7 @@ Priority-queue driven recursive expansion:
 from __future__ import annotations
 
 import heapq
-import logging
+from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any
 
@@ -23,12 +23,50 @@ from core.models import (
     SeedHit,
     SeedResult,
     TypedQuery,
+    VectorSearchBranch,
 )
 from retrieval.hotness import hotness_score
 from retrieval.identity import memory_identity
 from retrieval.owner_scope import allowed_owner_space_filter
+from retrieval.trace import search_phase
+from retrieval.vector_batch import VectorBatchInputs, supports_vector_batch, try_vector_batch
 
-logger = logging.getLogger(__name__)
+
+def _candidate_limit(limit: int) -> int:
+    return max(limit * 2, 20)
+
+
+@dataclass
+class ExpandWorkItem:
+    typed_query: TypedQuery
+    seed_result: SeedResult
+    limit: int
+    mode: str = RetrieverMode.THINKING
+    score_threshold: float | None = None
+    _prefetched: dict[str, list[SeedHit]] | None = field(default=None, init=False)
+    _allow_batch: bool = field(default=True, init=False)
+    _prefetched_ctx: tuple[str, str, str, tuple[str, ...]] | None = field(default=None, init=False)
+    _prefetched_inputs: VectorBatchInputs | None = field(default=None, init=False)
+
+    @property
+    def has_prefetch_state(self) -> bool:
+        return self._prefetched is not None or not self._allow_batch
+
+    @property
+    def prefetched(self) -> dict[str, list[SeedHit]] | None:
+        return dict(self._prefetched) if self._prefetched is not None else None
+
+    @property
+    def allow_batch(self) -> bool:
+        return self._allow_batch
+
+
+def _ctx_key(ctx: RequestContext) -> tuple[str, str, str, tuple[str, ...]]:
+    return ctx.account_id, ctx.user_id, ctx.agent_id, tuple(ctx.visible_owner_spaces or ())
+
+
+def _child_branch(parent_uri: str, limit: int, filters: dict[str, Any]) -> VectorSearchBranch:
+    return VectorSearchBranch(filters=filters, top_k=_candidate_limit(limit), parent_uri=parent_uri)
 
 
 class HierarchicalSearcher:
@@ -40,6 +78,63 @@ class HierarchicalSearcher:
         self.vector_index = vector_index
         self.cfg = config or RetrievalConfig()
 
+    def _filters(self, typed_query, ctx):
+        base_filters: dict[str, Any] = {"account_id": ctx.account_id}
+        if typed_query.context_type:
+            base_filters["context_type"] = typed_query.context_type
+        if typed_query.resource_type:
+            base_filters["resource_type"] = typed_query.resource_type
+        if typed_query.categories:
+            base_filters["category"] = typed_query.categories
+        if typed_query.memory_directories is not None:
+            base_filters["memory_directory"] = typed_query.memory_directories
+        owner_space = allowed_owner_space_filter(
+            typed_query,
+            ctx,
+            enforce_visible_scope=getattr(self.cfg, "owner_scope_filter_enabled", False),
+        )
+        if owner_space:
+            base_filters["owner_space"] = owner_space
+        return base_filters
+
+    def prefetch(self, items: list[ExpandWorkItem], ctx: RequestContext) -> None:
+        """Attach the first frontier to each route sharing the query vector."""
+        key = _ctx_key(ctx)
+        for item in items:
+            item._prefetched = None
+            item._prefetched_inputs = None
+            item._allow_batch = True
+            item._prefetched_ctx = key
+        if not items or not supports_vector_batch(self.vector_index):
+            return
+        vector = items[0].seed_result.query_vector
+        if not vector or any(item.seed_result.query_vector is not vector for item in items):
+            return
+        frozen_vector = tuple(vector)
+        requests = []
+        slots = []
+        for item in items:
+            filters = self._filters(item.typed_query, ctx)
+            inputs = VectorBatchInputs.capture(frozen_vector, filters, _candidate_limit(item.limit))
+            item._prefetched_inputs = inputs
+            # Bound speculative reads when the score frontier converges early.
+            candidates = ((-hit.score, hit.uri) for hit in item.seed_result.starting_points
+                          if hit.level < 2 and not hit.uri.startswith(f"ctx://{ctx.account_id}/spaces/"))
+            for _, uri in heapq.nsmallest(8, candidates):
+                slots.append((item, uri))
+                requests.append(inputs.branch(uri))
+        if not 2 <= len(requests) <= 16:
+            return
+        groups = try_vector_batch(self.vector_index, list(frozen_vector), requests)
+        if groups is None:
+            for item in items:
+                item._allow_batch = False
+            return
+        for (item, uri), children in zip(slots, groups, strict=True):
+            if item._prefetched is None:
+                item._prefetched = {}
+            item._prefetched[uri] = children
+
     def expand(
         self,
         typed_query: TypedQuery,
@@ -50,26 +145,41 @@ class HierarchicalSearcher:
         mode: str = RetrieverMode.THINKING,
         score_threshold: float | None = None,
     ) -> list[LeafHit]:
+        return self.expand_item(ExpandWorkItem(typed_query, seed_result, limit, mode, score_threshold), ctx)
+
+    def expand_item(self, item: ExpandWorkItem, ctx: RequestContext) -> list[LeafHit]:
+        same_ctx = item.has_prefetch_state and item._prefetched_ctx == _ctx_key(ctx)
+        seed_result = item.seed_result
+        filters = self._filters(item.typed_query, ctx)
+        prefetched = {}
+        if same_ctx and item._prefetched is not None:
+            current = VectorBatchInputs.capture(tuple(seed_result.query_vector), filters, _candidate_limit(item.limit))
+            if current == item._prefetched_inputs:
+                prefetched = dict(item._prefetched)
         candidates = self._recursive_search(
             query_vector=seed_result.query_vector,
             starting_points=seed_result.starting_points,
             initial_candidates=seed_result.initial_candidates,
-            typed_query=typed_query,
+            base_filters=filters,
             ctx=ctx,
-            limit=limit,
-            threshold=score_threshold,
+            limit=item.limit,
+            threshold=item.score_threshold,
+            prefetched=prefetched,
+            allow_batch=item._allow_batch if same_ctx else True,
         )
-        return self._convert_results(candidates, limit)
+        return self._convert_results(candidates, item.limit)
 
     def _recursive_search(
         self,
         query_vector: list[float],
         starting_points: list[SeedHit],
         initial_candidates: list[SeedHit],
-        typed_query: TypedQuery,
+        base_filters: dict[str, Any],
         ctx: RequestContext,
         limit: int,
         threshold: float | None,
+        prefetched: dict[str, list[SeedHit]] | None = None,
+        allow_batch: bool = True,
     ) -> list[dict[str, Any]]:
         effective_threshold = threshold if threshold is not None else self.cfg.default_score_threshold
         alpha = self.cfg.score_propagation_alpha
@@ -93,23 +203,8 @@ class HierarchicalSearcher:
         for hit in starting_points:
             heapq.heappush(dir_queue, (-hit.score, hit.uri))
 
-        base_filters: dict[str, Any] = {"account_id": ctx.account_id}
-        if typed_query.context_type:
-            base_filters["context_type"] = typed_query.context_type
-        if typed_query.resource_type:
-            base_filters["resource_type"] = typed_query.resource_type
-        if typed_query.categories:
-            base_filters["category"] = typed_query.categories
-        if typed_query.memory_directories is not None:
-            base_filters["memory_directory"] = typed_query.memory_directories
-        owner_space = allowed_owner_space_filter(
-            typed_query,
-            ctx,
-            enforce_visible_scope=getattr(self.cfg, "owner_scope_filter_enabled", False),
-        )
-        if owner_space:
-            base_filters["owner_space"] = owner_space
-
+        batch = allow_batch and supports_vector_batch(self.vector_index)
+        pending = prefetched if prefetched is not None else {}
         while dir_queue:
             neg_score, current_uri = heapq.heappop(dir_queue)
             current_score = -neg_score
@@ -117,13 +212,32 @@ class HierarchicalSearcher:
                 continue
             visited.add(current_uri)
 
-            pre_filter_limit = max(limit * 2, 20)
-            children = self.vector_index.search_children(
-                parent_uri=current_uri,
-                query_vector=query_vector,
-                filters=base_filters,
-                top_k=pre_filter_limit,
-            )
+            if batch and current_uri not in pending and dir_queue:
+                parents = [current_uri]
+                for _, uri in heapq.nsmallest(3, dir_queue):
+                    if uri not in visited and uri not in pending and uri not in parents:
+                        parents.append(uri)
+                batch_inputs = VectorBatchInputs.capture(
+                    tuple(query_vector), base_filters, _candidate_limit(limit)
+                )
+                requests = [batch_inputs.branch(uri) for uri in parents]
+                groups = try_vector_batch(self.vector_index, list(batch_inputs.vector), requests)
+                if groups is None:
+                    batch = False
+                elif VectorBatchInputs.capture(
+                    tuple(query_vector), base_filters, _candidate_limit(limit)
+                ) == batch_inputs:
+                    pending.update(zip(parents, groups, strict=True))
+            children = pending.pop(current_uri, None)
+            if children is None:
+                branch = _child_branch(current_uri, limit, base_filters)
+                with search_phase("vector"):
+                    children = self.vector_index.search_children(
+                        parent_uri=current_uri,
+                        query_vector=query_vector,
+                        filters=branch.filters,
+                        top_k=branch.top_k,
+                    )
             if not children:
                 continue
 
