@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+from contextlib import contextmanager
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -16,6 +17,7 @@ from core.models import (
     SearchMemoryResult,
     SeedHit,
 )
+from fs.sql_adapter.session_mutation import SessionMutationBusyError
 from providers.unified_config import OgMemConfig
 from server.auth import AuthenticationError, AuthorizationError, ControlPlaneDisabledError
 from server.mcp_security import CODE_EVIDENCE_UNTRUSTED_NOTICE
@@ -2217,3 +2219,55 @@ def test_injection_snapshot_preserves_list_identity():
     assert buf.was_injected(_TOPIC_URI_A) and buf.get_pending_injection() is pending and not buf.was_injected(_TOPIC_URI_B)
     buf.consume_injection(snap, [_TOPIC_URI_B])
     assert buf.was_injected(_TOPIC_URI_B) and buf.get_pending_injection() is None
+
+
+def _make_guarded_compose_service(*, save_ok: bool = True, lock_error: Exception | None = None):
+    @contextmanager
+    def _enter(*_args, **_kwargs):
+        yield SimpleNamespace(post_commit_drain=False, ensure_owned=Mock())
+    class _LockFS:
+        exists = staticmethod(lambda *_: False)
+        session_mutation_lock = staticmethod(Mock(side_effect=lock_error or _enter))
+    cfg = OgMemConfig(code_retrieval_enabled=False, session_state_bridge_enabled=False)
+    service = MemoryService(config=cfg, defer_start=True)
+    mgr = service.get_session_manager()
+    service._get_context_fs = mgr._get_context_fs = _LockFS
+    mgr.save_session_state = Mock(return_value=save_ok)
+    return service, mgr, _LockFS.session_mutation_lock
+
+
+def test_compose_code_memory_only_skips_session_guard():
+    service, mgr, lock = _make_guarded_compose_service()
+    raw = {"session_id": "s-code", "code_memory_only": True, "messages": []}
+    res = service.compose(raw)
+    assert res["stats"]["code_memory_only"]["effective"] is True
+    assert (lock.call_count, mgr.save_session_state.call_count) == (0, 0)
+    assert "sessionId" not in raw
+
+
+def test_compose_normalizes_session_id_without_mutating_caller_dict():
+    service, mgr, lock = _make_guarded_compose_service()
+    raw = {"session_id": "s-norm", "messages": []}
+    assert service.compose(raw).get("ok") is not False
+    assert mgr.save_session_state.call_args.args[0] == "s-norm"
+    assert lock.call_count == 1
+    assert "sessionId" not in raw
+
+
+def test_compose_accepts_none_params_under_session_guard():
+    service, mgr, lock = _make_guarded_compose_service()
+    assert service.compose(None).get("ok") is not False
+    assert (lock.call_count, mgr.save_session_state.call_count) == (1, 1)
+
+
+def test_compose_unconfirmed_save_returns_needs_confirmation():
+    service, _, _ = _make_guarded_compose_service(save_ok=False)
+    res = service.compose({"session_id": "s-fail", "messages": []})
+    assert (res["ok"], res["status"], res["retryable"]) == (False, "needs_confirmation", False)
+
+
+def test_compose_busy_lock_returns_processing():
+    service, _, _ = _make_guarded_compose_service(lock_error=SessionMutationBusyError("busy"))
+    res = service.compose({"session_id": "s-busy", "messages": []})
+    assert res["ok"] is False
+    assert (res["status"], res["retryable"], res["accepted"]) == ("processing", True, False)
