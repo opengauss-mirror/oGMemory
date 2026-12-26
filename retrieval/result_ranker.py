@@ -13,7 +13,7 @@ from dataclasses import dataclass
 from itertools import islice
 from typing import Protocol
 
-from core.errors import AccessDeniedError, NodeBrokenError, NodeNotFoundError
+from core.errors import AccessDeniedError, NodeBrokenError, NodeNotFoundError, OperationDeadlineExceededError
 from core.models import (
     LeafHit,
     RequestContext,
@@ -332,11 +332,16 @@ class ResultRanker:
             if filled is None and callable(read_many):
                 requests = [(block.uri, memory_unit_key(block.metadata) or None)
                             for block in blocks[:top_k_to_fill]]
+                check_deadline()
                 try:
                     filled = read_many(requests, ctx)
+                except OperationDeadlineExceededError:
+                    raise
                 except Exception as exc:
                     logger.debug("batch content fill failed: %s", exc)
+                check_deadline()
             for i in range(top_k_to_fill):
+                check_deadline()
                 block = blocks[i]
                 try:
                     unit_key = memory_unit_key(block.metadata)
@@ -365,8 +370,11 @@ class ResultRanker:
                         block.content_excerpt = content_block.content_excerpt
                 except _UNAVAILABLE_ERRORS:
                     unavailable.add(i)
+                except OperationDeadlineExceededError:
+                    raise
                 except Exception as exc:
                     logger.debug("content fill failed for %s: %s", block.uri, exc)
+                check_deadline()
 
         if unavailable:
             blocks = [block for index, block in enumerate(blocks) if index not in unavailable]
@@ -374,10 +382,14 @@ class ResultRanker:
         # Fill relations from relation store
         if self._relation_store and ctx:
             for block in blocks:
+                check_deadline()
                 try:
                     block.relations = self._relation_store.get_one_hop(canonical_uri(block.uri), ctx, limit=3)
+                except OperationDeadlineExceededError:
+                    raise
                 except Exception as exc:
                     logger.debug("relation fetch failed for %s: %s", block.uri, exc)
+                check_deadline()
 
         return blocks
 
