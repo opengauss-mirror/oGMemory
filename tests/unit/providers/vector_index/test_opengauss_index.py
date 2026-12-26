@@ -980,3 +980,48 @@ class TestSQLInjectionProtection:
         for name in valid_names:
             index = OpenGaussVectorIndex("postgres://test", table_name=name)
             assert index._table_name == name
+
+
+def test_vector_batch_requests_scalar_queries_under_session_guard(monkeypatch):
+    from core.models import VectorSearchBranch
+    from providers.vector_index.opengauss_index import OpenGaussVectorIndex
+    from retrieval.vector_batch import try_vector_batch
+
+    index = OpenGaussVectorIndex.__new__(OpenGaussVectorIndex)
+    monkeypatch.setattr("fs.sql_adapter.session_mutation.active_session_guard", lambda: object())
+    requests = [VectorSearchBranch({}, 1)]
+    assert index.search_vector_batch([1.0], requests) is None
+    assert try_vector_batch(index, [1.0], requests) is None
+
+
+def test_vector_batch_keeps_filtered_branch_limits_and_order():
+    from core.models import VectorSearchBranch
+    from providers.vector_index.opengauss_index import OpenGaussVectorIndex
+
+    cursor = MockCursor()
+    cursor.results = [
+        dict(branch_id=i, uri=uri, score=score, text="", metadata={}, filters={})
+        for i, uri, score in [(0, "a", .8), (0, "b", .7), (2, "c", .4)]
+    ]
+    index = OpenGaussVectorIndex.__new__(OpenGaussVectorIndex)
+    index._table_name = "vector_index"
+    index._get_connection = lambda: MockConnection(cursor)
+    index._return_connection = lambda conn: None
+    scope = {"account_id": "test", "owner_space": ["agent:one"]}
+    requests = [
+        VectorSearchBranch({**scope, "context_type": "MEMORY"}, 2),
+        VectorSearchBranch({**scope, "context_type": "SKILL"}, 1),
+        VectorSearchBranch({**scope, "category": ["pattern"]}, 3, "ctx://test/agents/one/skills/"),
+    ]
+    result = index.search_vector_batch([1.0, 0.0], requests)
+    assert [[hit.uri for hit in branch] for branch in result] == [["a", "b"], [], ["c"]]
+    sql, = cursor.executed_sql
+    params, = cursor.executed_params
+    for i, request in enumerate(requests):
+        assert params[f"b{i}_f_account_id"] == "test"
+        assert params[f"b{i}_f_owner_space"] == ["agent:one"]
+        assert params[f"b{i}_topk"] == request.top_k
+    assert params["b2_parent_uri"] == requests[2].parent_uri
+    assert sql.count("ORDER BY embedding <=> %(qvec)s::vector") == 3
+    assert sql.count("embedding <=> %(qvec)s::vector AS _dist") == 3
+    assert sql.endswith("ORDER BY branch_id, _dist ASC")
