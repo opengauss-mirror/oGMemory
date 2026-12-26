@@ -1244,6 +1244,31 @@ def test_member_shared_agent_search_preserves_real_user(monkeypatch, backend):
     assert calls == [("alice", "agent-b", ("user:alice", "agent:agent-b"))]
 
 
+def test_account_service_admits_before_directory_access():
+    from core.errors import ValidationError
+    from service.memory_search import search_account_memory
+
+    service = _AdminService()
+    service._cfg.retrieval_max_top_k = 5
+    service.get_tenant_admin_service = lambda: pytest.fail("directory read before admission")
+    actor = service.build_context({})
+    quotas = []
+
+    def deny_quota(ctx, key):
+        quotas.append((ctx.account_id, ctx.user_id, key))
+        raise PermissionError("quota denied")
+
+    service._billing_check_quota = deny_quota
+    with pytest.raises(PermissionError, match="account access denied"):
+        search_account_memory(service, actor, "other", query="sample", top_k=2, categories=["entity"])
+    with pytest.raises(ValidationError):
+        search_account_memory(service, actor, "acct", query="sample", top_k=6, categories=["entity"])
+    assert quotas == []
+    with pytest.raises(PermissionError, match="quota denied"):
+        search_account_memory(service, actor, "acct", query="sample", top_k=2, categories=["entity"])
+    assert quotas == [("acct", "admin", MeterKey.OP_MEMORY_SEARCH)]
+
+
 def test_agfs_account_service_returns_domain_result_without_public_selection():
     from service.memory_search import search_agfs_account
 

@@ -9,6 +9,7 @@ from __future__ import annotations
 import logging
 import re
 from collections.abc import Iterable
+from contextlib import contextmanager
 from dataclasses import dataclass
 from itertools import islice
 from typing import Protocol
@@ -33,6 +34,23 @@ from scene.retrieval import select_scene_evidence
 
 logger = logging.getLogger(__name__)
 _UNAVAILABLE_ERRORS = (AccessDeniedError, PermissionError, NodeNotFoundError, NodeBrokenError, FileNotFoundError)
+
+
+@contextmanager
+def _optional_read(operation: str, uri: str = "", *, propagate_unavailable: bool = False):
+    """Allow best-effort enrichment only while the caller's budget remains."""
+    check_deadline()
+    try:
+        yield
+    except OperationDeadlineExceededError:
+        raise
+    except Exception as exc:
+        check_deadline()
+        if propagate_unavailable and isinstance(exc, _UNAVAILABLE_ERRORS):
+            raise
+        logger.debug("%s failed for %s: %s", operation, uri, exc)
+    else:
+        check_deadline()
 
 
 def merge_memory_hits(hits: Iterable[RetrievedBlock], top_k: int) -> list[RetrievedBlock]:
@@ -332,49 +350,38 @@ class ResultRanker:
             if filled is None and callable(read_many):
                 requests = [(block.uri, memory_unit_key(block.metadata) or None)
                             for block in blocks[:top_k_to_fill]]
-                check_deadline()
-                try:
+                with _optional_read("batch content fill"):
                     filled = read_many(requests, ctx)
-                except OperationDeadlineExceededError:
-                    raise
-                except Exception as exc:
-                    logger.debug("batch content fill failed: %s", exc)
-                check_deadline()
             for i in range(top_k_to_fill):
-                check_deadline()
                 block = blocks[i]
                 try:
-                    unit_key = memory_unit_key(block.metadata)
-                    if filled is None:
-                        content_block = context_reader.read(
-                            block.uri, ctx, **({"unit_key": unit_key} if unit_key else {}))
-                    else:
-                        content_block = filled[block.uri, unit_key or None]
-                        if isinstance(content_block, Exception):
-                            raise content_block
-                    scene_expanded = block.metadata.get("scene_expanded")
-                    block.metadata.update(content_block.metadata or {})
-                    if scene_expanded:
-                        block.metadata["scene_expanded"] = True
-                    block.context_type = content_block.context_type
-                    if dreaming:
-                        block.abstract = content_block.abstract
-                        block.overview = content_block.overview
-                        block.has_overview = content_block.has_overview
-                        block.has_content = content_block.has_content
-                        if i < fill_content_for_top_k or block.content_excerpt is not None:
+                    with _optional_read("content fill", block.uri, propagate_unavailable=True):
+                        unit_key = memory_unit_key(block.metadata)
+                        if filled is None:
+                            content_block = context_reader.read(
+                                block.uri, ctx, **({"unit_key": unit_key} if unit_key else {}))
+                        else:
+                            content_block = filled[block.uri, unit_key or None]
+                            if isinstance(content_block, Exception):
+                                raise content_block
+                        scene_expanded = block.metadata.get("scene_expanded")
+                        block.metadata.update(content_block.metadata or {})
+                        if scene_expanded:
+                            block.metadata["scene_expanded"] = True
+                        block.context_type = content_block.context_type
+                        if dreaming:
+                            block.abstract = content_block.abstract
+                            block.overview = content_block.overview
+                            block.has_overview = content_block.has_overview
+                            block.has_content = content_block.has_content
+                            if i < fill_content_for_top_k or block.content_excerpt is not None:
+                                block.content_excerpt = content_block.content_excerpt
+                        elif content_block.overview:
+                            block.overview = content_block.overview
+                        if not dreaming and content_block.content_excerpt:
                             block.content_excerpt = content_block.content_excerpt
-                    elif content_block.overview:
-                        block.overview = content_block.overview
-                    if not dreaming and content_block.content_excerpt:
-                        block.content_excerpt = content_block.content_excerpt
                 except _UNAVAILABLE_ERRORS:
                     unavailable.add(i)
-                except OperationDeadlineExceededError:
-                    raise
-                except Exception as exc:
-                    logger.debug("content fill failed for %s: %s", block.uri, exc)
-                check_deadline()
 
         if unavailable:
             blocks = [block for index, block in enumerate(blocks) if index not in unavailable]
@@ -382,14 +389,8 @@ class ResultRanker:
         # Fill relations from relation store
         if self._relation_store and ctx:
             for block in blocks:
-                check_deadline()
-                try:
+                with _optional_read("relation fetch", block.uri):
                     block.relations = self._relation_store.get_one_hop(canonical_uri(block.uri), ctx, limit=3)
-                except OperationDeadlineExceededError:
-                    raise
-                except Exception as exc:
-                    logger.debug("relation fetch failed for %s: %s", block.uri, exc)
-                check_deadline()
 
         return blocks
 

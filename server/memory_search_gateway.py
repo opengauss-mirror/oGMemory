@@ -25,12 +25,10 @@ from server.mcp_security import (
     raise_not_found_or_not_visible,
 )
 from server.payload_limits import bounded_grounding, configured_max_response_chars, validate_request_size
-from service.admin_directory import require_admin_account
 from service.memory_search import (
-    account_search_context,
     admit_memory_search,
     record_memory_search,
-    search_agfs_owners,
+    search_account_memory,
 )
 
 logger = logging.getLogger(__name__)
@@ -88,9 +86,15 @@ def query_memory(
         allow_stdio_env_auth=allow_stdio_env_auth,
         resolved_identity=resolved_identity,
     )
-    return _public_search(
-        service, ctx, query, requested_types, top_k, score_threshold,
-        explicit_types=bool(types), use_scene=use_scene, include_evidence=True,
+    search_top_k = admit_memory_search(service, ctx, query, top_k)
+    started = time.perf_counter()
+    result = _query_memory_hits(
+        service, ctx, query, requested_types, top_k=top_k, search_top_k=search_top_k,
+        score_threshold=score_threshold, use_scene=use_scene, explicit_types=bool(types),
+        include_message_evidence=not types, started=started,
+    )
+    return _finish_public_search(
+        service, ctx, result, requested_types, top_k, query, started=started, include_evidence=True,
     )
 
 
@@ -99,44 +103,29 @@ def query_account_memory(
     empty_scope: bool = False,
 ):
     """Run AGFS owner traversal or complete a SQL search with an empty authorized scope."""
-    require_admin_account(actor, account_id)
     requested_types = validate_memory_query(service, query, types, top_k, score_threshold, session_id, None)
-    ctx = account_search_context(actor, account_id, session_id)
-    return _public_search(
-        service, ctx, query, requested_types, top_k, score_threshold,
-        explicit_types=bool(types), account_actor=actor, empty_scope=empty_scope,
+    categories, directories = memory_search_filters(service, requested_types, bool(types))
+    started = time.perf_counter()
+    ctx, result = search_account_memory(
+        service, actor, account_id, query=query, top_k=top_k, categories=categories,
+        memory_directories=directories, score_threshold=score_threshold, session_id=session_id,
+        empty_scope=empty_scope,
+        on_failure=lambda ctx: record_failed_search(service, ctx, requested_types, started=started),
+    )
+    return _finish_public_search(
+        service, ctx, result, requested_types, top_k, query, started=started, include_context_uri=not empty_scope,
     )
 
 
-def _public_search(
-    service, ctx: RequestContext, query: str, requested_types: list[str], top_k: int,
-    score_threshold: float | None, *, explicit_types: bool, use_scene: bool | None = None,
-    include_evidence: bool = False, account_actor: RequestContext | None = None, empty_scope: bool = False,
+def _finish_public_search(
+    service, ctx: RequestContext, result: SearchMemoryResult, requested_types: list[str],
+    top_k: int, query: str, *, started: float, include_evidence: bool = False, include_context_uri: bool = False,
 ):
-    search_top_k = admit_memory_search(service, ctx, query, top_k)
-    started = time.perf_counter()
-    agfs_account = account_actor is not None and not empty_scope
-    if empty_scope:
-        result = SearchMemoryResult(query=query)
-    elif account_actor is None:
-        result = _query_memory_hits(
-            service, ctx, query, requested_types, top_k=top_k, search_top_k=search_top_k,
-            score_threshold=score_threshold, use_scene=use_scene, explicit_types=explicit_types,
-            include_message_evidence=not explicit_types, started=started,
-        )
-    else:
-        categories, directories = memory_search_filters(service, requested_types, explicit_types)
-        result = search_agfs_owners(
-            service, account_actor, ctx.account_id, query=query, top_k=top_k, search_top_k=search_top_k,
-            categories=categories, memory_directories=directories, score_threshold=score_threshold,
-            session_id=ctx.session_id,
-            on_failure=lambda actor: record_failed_search(service, actor, requested_types, started=started),
-        )
     hits = _select_public_hits(result.hits, requested_types, top_k)
-    _record_public_search_metric(service, ctx, result, hits, started=started, include_trace=not agfs_account)
+    _record_public_search_metric(service, ctx, result, hits, started=started, include_trace=not include_context_uri)
     response = render_memory_search_response(
         service, result, hits, query_fallback=query, include_evidence=include_evidence,
-        include_context_uri=agfs_account,
+        include_context_uri=include_context_uri,
     )
     record_memory_search(service, ctx, request_id=result.request_id, top_k=top_k, hit_count=len(hits))
     return response

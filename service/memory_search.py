@@ -51,7 +51,7 @@ def search_candidate_limit(service, query: str, top_k: int) -> int:
     return candidate_limit
 
 
-def account_search_context(actor: RequestContext, account_id: str, session_id: str | None = None) -> RequestContext:
+def _account_search_context(actor: RequestContext, account_id: str, session_id: str | None = None) -> RequestContext:
     """The actor-scoped account context used for billing and retrieval metrics."""
     return replace(actor, account_id=account_id, agent_id="", session_id=session_id or actor.session_id,
                    visible_owner_spaces=())
@@ -69,11 +69,8 @@ def search_agfs_account(
     session_id: str | None = None, on_failure: Callable[[RequestContext], None] | None = None,
 ) -> SearchMemoryResult:
     """Direct service callers consume and meter domain hits without a public type projection."""
-    require_admin_account(actor, account_id)
-    ctx = account_search_context(actor, account_id, session_id)
-    limit = admit_memory_search(service, ctx, query, top_k)
-    result = search_agfs_owners(
-        service, actor, account_id, query=query, top_k=top_k, search_top_k=limit, categories=categories,
+    ctx, result = search_account_memory(
+        service, actor, account_id, query=query, top_k=top_k, categories=categories,
         memory_directories=memory_directories, score_threshold=score_threshold,
         session_id=session_id, on_failure=on_failure,
     )
@@ -81,24 +78,40 @@ def search_agfs_account(
     return result
 
 
-def search_agfs_owners(
+def search_account_memory(
     service,
     actor: RequestContext,
     account_id: str,
     *,
     query: str,
     top_k: int,
-    search_top_k: int,
+    empty_scope: bool = False,
     categories: list[str],
     memory_directories: list[str] | None = None,
     score_threshold: float | None = None,
     session_id: str | None = None,
     on_failure: Callable[[RequestContext], None] | None = None,
-) -> SearchMemoryResult:
-    """Search each authorized owner once, returning completed work at expiry."""
+) -> tuple[RequestContext, SearchMemoryResult]:
+    """Admit the account search once and return its metering context with the domain result."""
     require_admin_account(actor, account_id)
+    ctx = _account_search_context(actor, account_id, session_id)
+    limit = admit_memory_search(service, ctx, query, top_k)
+    if empty_scope:
+        return ctx, SearchMemoryResult(query=query)
+    result = _search_agfs_owners(
+        service, actor, ctx, query=query, top_k=top_k, search_top_k=limit, categories=categories,
+        memory_directories=memory_directories, score_threshold=score_threshold, on_failure=on_failure,
+    )
+    return ctx, result
 
-    billing_ctx = account_search_context(actor, account_id, session_id)
+
+def _search_agfs_owners(
+    service, actor: RequestContext, billing_ctx: RequestContext, *, query: str, top_k: int,
+    search_top_k: int, categories: list[str], memory_directories: list[str] | None,
+    score_threshold: float | None, on_failure: Callable[[RequestContext], None] | None,
+) -> SearchMemoryResult:
+    """Traverse the admitted scope, retaining completed owners at expiry."""
+    account_id = billing_ctx.account_id
     result = SearchMemoryResult(query=query)
     owner_hits = []
     transport = billing_transport(default="http")
