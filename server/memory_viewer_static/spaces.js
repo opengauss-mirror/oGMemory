@@ -650,6 +650,7 @@ window.sharedSpaces = (() => {
     model.epoch += 1;
     model.rule = rule;
     const spec = rule?.spec || {};
+    const originalDescription = spec.description ?? spec.instructions ?? '';
     const editable = rule ? cap('manage_rules') : cap('create_rule');
     const title = rule ? editable ? '编辑规则' : '查看规则' : '新增规则';
     const memoryTypes = spec.memory_types || [...new Set((model.space.sources || []).filter((source) => source.state === 'ACTIVE').flatMap((source) => source.memory_types || []))];
@@ -663,13 +664,15 @@ window.sharedSpaces = (() => {
             ${input('memory_types', '记忆类别（逗号分隔）', memoryTypes.join(', '), 'required placeholder="例如 experience, case"')}
           </section>
           <section class="space-editor-section space-rule-content">
-            ${textArea('description', '规则内容', spec.description ?? spec.instructions ?? '', 'required maxlength="16384" rows="8" aria-describedby="space-rule-description-count" placeholder="描述需要沉淀的经验、适用范围和整理要求"')}
-            <span id="space-rule-description-count" class="space-rule-description-count">${(spec.description ?? spec.instructions ?? '').length.toLocaleString('zh-CN')} / 16,384</span>
+            ${textArea('description', '规则内容', originalDescription, 'required maxlength="16384" rows="8" aria-describedby="space-rule-description-count" placeholder="描述需要沉淀的经验、适用范围和整理要求"')}
+            <span id="space-rule-description-count" class="space-rule-description-count">${originalDescription.length.toLocaleString('zh-CN')} / 16,384</span>
           </section>
           ${editable ? `<div class="space-form-actions">${submit('保存规则')}</div>` : ''}
         </fieldset>
       </form>
       ${rule && cap('manage_rules') ? `<section class="space-danger-zone"><h4>删除规则</h4>${deleteButton('rule', '删除规则', rule.rule_id)}</section>` : ''}`;
+    model.originalDescription = originalDescription;
+    model.initialTextareaValue = body.querySelector('textarea[name="description"]').value;
     captureEdits();
   }
 
@@ -933,7 +936,8 @@ window.sharedSpaces = (() => {
         if (kind === 'source') result = await mutate(endpoint(`/sources/${encodeURIComponent(values.binding_id)}`), 'PUT', { principal: values.principal, memory_types: split(values.memory_types), state: values.state }, model.source?.grant_rev, !model.source);
         if (kind === 'acl') result = await mutate(endpoint('/acl'), 'PUT', { item_id: model.item.item_id, acl_mode: values.acl_mode, readers: values.acl_mode === 'restricted' ? data.getAll('readers') : [] }, model.space.authz_rev);
         if (kind === 'rule') {
-          const spec = { ...model.rule?.spec, description: values.description.trim(),
+          const description = values.description === model.initialTextareaValue ? model.originalDescription : values.description.trim();
+          const spec = { ...model.rule?.spec, description,
             output_kind: 'experience', memory_types: split(values.memory_types) };
           for (const key of ['instructions', 'output_schema', 'fields']) delete spec[key];
           result = await mutate(endpoint(`/rules/${encodeURIComponent(form.dataset.ruleId)}`), 'PUT', { name: values.name, state: values.state, spec }, model.rule?.rule_rev, !model.rule);
