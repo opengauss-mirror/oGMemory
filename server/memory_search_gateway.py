@@ -94,7 +94,8 @@ def query_memory(
         include_message_evidence=not types, started=started,
     )
     return _finish_public_search(
-        service, ctx, result, requested_types, top_k, query, started=started, include_evidence=True,
+        service, ctx, result, requested_types, top_k, query, started=started,
+        include_trace=True, include_context_uri=False, include_evidence=True,
     )
 
 
@@ -113,16 +114,18 @@ def query_account_memory(
         on_failure=lambda ctx: record_failed_search(service, ctx, requested_types, started=started),
     )
     return _finish_public_search(
-        service, ctx, result, requested_types, top_k, query, started=started, include_context_uri=not empty_scope,
+        service, ctx, result, requested_types, top_k, query, started=started,
+        include_trace=empty_scope, include_context_uri=not empty_scope,
     )
 
 
 def _finish_public_search(
     service, ctx: RequestContext, result: SearchMemoryResult, requested_types: list[str],
-    top_k: int, query: str, *, started: float, include_evidence: bool = False, include_context_uri: bool = False,
+    top_k: int, query: str, *, started: float, include_trace: bool, include_context_uri: bool,
+    include_evidence: bool = False,
 ):
     hits = _select_public_hits(result.hits, requested_types, top_k)
-    _record_public_search_metric(service, ctx, result, hits, started=started, include_trace=not include_context_uri)
+    _record_public_search_metric(service, ctx, result, hits, started=started, include_trace=include_trace)
     response = render_memory_search_response(
         service, result, hits, query_fallback=query, include_evidence=include_evidence,
         include_context_uri=include_context_uri,

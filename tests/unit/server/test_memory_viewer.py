@@ -1337,6 +1337,25 @@ def test_agfs_account_failure_records_one_actor_metric_after_admission(monkeypat
     assert metric["duration_ms"] >= 0
 
 
+@pytest.mark.parametrize("enabled", [True, False])
+def test_search_trace_can_be_enabled_independently_of_context_uri(enabled):
+    from server.memory_search_gateway import _finish_public_search
+
+    service = _AdminService()
+    metrics = []
+    service.record_retrieval_metric = lambda ctx, **kw: metrics.append(kw)
+    result = SearchMemoryResult(query="sample", hits=[
+        RetrievedBlock(uri="ctx://acct/users/alice/memories/entities/example", category="entity", score=0.9),
+    ])
+    response = _finish_public_search(
+        service, service.build_context({}), result, ["entity"], 1, "sample",
+        started=0.0, include_trace=enabled, include_context_uri=enabled,
+    )
+    [metric] = metrics
+    assert ("trace" in metric) == enabled
+    assert ("context_uri" in response["hits"][0]) == enabled
+
+
 def test_account_billing_and_metrics_count_only_public_hits(monkeypatch):
     service = _AdminService()
     service._cfg.storage_backend = "agfs"
