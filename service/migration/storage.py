@@ -65,10 +65,13 @@ def _check_session_state(content, uri):
         raise PackageError('cannot inspect session state for unfinished extraction') from exc
     status = (hint.get('task') or {}).get('status')
     unfinished = {'queued', 'running', 'failed', 'needs_confirmation'}
-    if status not in unfinished:
-        if not hint.get('agent_turn_pending'):
+    if not isinstance(status, str) or status not in unfinished:
+        if hint.get('agent_turn_pending'):
+            status = 'agent_turn_pending'
+        elif isinstance(status, (list, dict)):
+            raise PackageError('cannot inspect session state for unfinished extraction')
+        else:
             return
-        status = 'agent_turn_pending'
     actions = {
         'agent_turn_pending': '等待 Agent 记忆提取完成',
         'failed': '检查提取任务的失败原因并重试',

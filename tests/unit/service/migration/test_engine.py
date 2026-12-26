@@ -286,6 +286,24 @@ def test_online_export_identifies_blocking_session_without_its_content(backend, 
     assert 'private-message' not in diagnostic
 
 
+@pytest.mark.parametrize('status', [['private-value'], {'value': 'private-value'}])
+def test_invalid_retry_status_preserves_pending_agent_diagnostic(status):
+    from service.migration.storage import _check_session_state
+
+    extensions = {'memory_extraction_recovery': {
+        'version': 1, 'batch': {'retry_task': {'status': status}},
+    }}
+    uri = 'ctx://acme/sessions/blocked-42/state.json'
+    with pytest.raises(PackageError, match='cannot inspect session state'):
+        _check_session_state(json.dumps({'runtime_extensions': extensions}), uri)
+
+    extensions['memory_agent_turn_pending'] = True
+    with pytest.raises(PackageError, match='agent_turn_pending') as caught:
+        _check_session_state(json.dumps({'runtime_extensions': extensions}), uri)
+    assert 'blocked-42' in str(caught.value) and 'acme' in str(caught.value)
+    assert 'private-value' not in str(caught.value)
+
+
 def test_runtime_session_windows_not_exported(tmp_path):
     source = Files()
     path = "/local/accounts/acme/sessions/s/state"
