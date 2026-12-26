@@ -63,3 +63,92 @@ def test_public_search_fills_ranked_content_in_one_batch():
     assert batches == [uris]
     assert [block.content_excerpt for block in result] == [nodes[uri].content for uri in uris]
     assert [block.metadata["version"] for block in result] == [2, 2, 2]
+
+
+def test_sql_visibility_batches_nodes_and_retains_ordered_units():
+    ctx = RequestContext("acct", "user", "agent", "session", "trace")
+    root = "ctx://acct/users/user/memories/entity"
+    retired, guide, next_hit = (f"{root}/{i}" for i in range(3))
+    calls = []
+
+    class Storage:
+        def active_uris(self, keys, context):
+            calls.append((keys, context))
+            return {guide, next_hit}
+
+    hits = [
+        LeafHit(retired, 1.0),
+        LeafHit(guide + "/content.md", 0.9, metadata={"unit_key": "batch"}),
+        LeafHit(guide, 0.8, metadata={"unit_key": "cursor"}),
+        LeafHit(next_hit, 0.7),
+    ]
+    blocks = ResultRanker().assemble(
+        TypedQuery(text="memory", context_type="MEMORY", categories=[], top_k=2),
+        hits, None, ctx=ctx, context_reader=ContextReader(Storage(), storage_backend="sql"),
+    )
+
+    assert calls == [([retired, guide, next_hit], ctx)]
+    assert [(b.uri, b.metadata["unit_key"]) for b in blocks] == [
+        (guide + "/content.md", "batch"), (guide, "cursor"),
+    ]
+
+
+def test_batch_visibility_and_graph_hydration_preserve_rank_and_scope():
+    ctx = RequestContext("acct", "user", "agent", "session", "trace")
+    uris = [f"ctx://acct/users/user/memories/entity/{i}" for i in range(3)]
+    calls = []
+
+    class Storage:
+        def active_uris(self, keys, context):
+            calls.append((keys, context))
+            return set(keys[1:])
+
+        def read_nodes(self, keys, context):
+            calls.append((keys, context))
+            return {key: ContextNode(uri=key, context_type="MEMORY", category="entity",
+                                     owner_space="user:user", level=2, abstract=key, overview=key, content=key,
+                                     metadata={"version": 3}) for key in keys}
+
+    reader = ContextReader(Storage(), storage_backend="sql")
+    hits = [LeafHit(uri=uri, score=1 - i / 10, level=2) for i, uri in enumerate(uris)]
+    result = ResultRanker().assemble(
+        TypedQuery(text="memory", context_type="MEMORY", categories=[], top_k=2),
+        hits, None, ctx=ctx, context_reader=reader,
+    )
+    assert [block.uri for block in result] == uris[1:]
+    blocks = reader.read_authorized_many(uris + uris, ctx)
+    assert list(blocks) == uris
+    assert calls == [(uris, ctx), (uris, ctx)]
+    assert [b.metadata["version"] for b in blocks.values()] == [3, 3, 3]
+
+
+def test_sql_reader_honors_scalar_overrides_and_explicit_batch_methods():
+    storage = SimpleNamespace(active_uris=lambda keys, ctx: set(keys), read_nodes=lambda keys, ctx: {})
+
+    class CustomReader(ContextReader):
+        def is_visible(self, uri, ctx):
+            return uri.endswith("/visible")
+
+        def read_authorized(self, uri, ctx, *, unit_key=None):
+            return super().read_authorized(uri, ctx, unit_key=unit_key)
+
+    class BatchReader(CustomReader):
+        def visible_uris(self, uris, ctx):
+            return {uri for uri in uris if self.is_visible(uri, ctx)}
+
+        def read_authorized_many(self, uris, ctx):
+            return {uri: self.read_authorized(uri, ctx) for uri in uris}
+
+    class Grandchild(BatchReader):
+        def is_visible(self, uri, ctx):
+            return uri.endswith("/public")
+
+        def read_authorized(self, uri, ctx, *, unit_key=None):
+            return super().read_authorized(uri, ctx, unit_key=unit_key)
+
+    reader = CustomReader(storage, storage_backend="sql")
+    assert (reader.supports_batch_visibility, reader.supports_batch_read) == (False, False)
+    batch = BatchReader(storage, storage_backend="sql")
+    assert (batch.supports_batch_visibility, batch.supports_batch_read) == (True, True)
+    grandchild = Grandchild(storage, storage_backend="sql")
+    assert (grandchild.supports_batch_visibility, grandchild.supports_batch_read) == (False, False)

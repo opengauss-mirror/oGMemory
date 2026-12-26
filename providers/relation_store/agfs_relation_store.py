@@ -13,7 +13,7 @@ from pyagfs.exceptions import AGFSClientError
 
 from core.models import RequestContext, RelationEdge
 from core.interfaces import RelationStore
-from core.errors import AccessDeniedError, NodeNotFoundError
+from core.errors import AccessDeniedError, NodeBrokenError, NodeNotFoundError
 
 
 class AGFSRelationStore(RelationStore):
@@ -56,14 +56,16 @@ class AGFSRelationStore(RelationStore):
         Raises:
             AccessDeniedError: If URI account doesn't match context account
         """
-        edges = self._read_edges(uri, ctx)
-        if getattr(self._fs, "dreaming_enabled", False) is not True:
-            return edges
+        return self._read_edges(uri, ctx)
+
+    def _resolve_targets(self, edges, ctx):
         resolved = {}
         for edge in edges:
             try:
                 target = self._fs.resolve_dreaming_relation_target(edge.to_uri, ctx, edge.target_created_at)
-            except (AccessDeniedError, NodeNotFoundError):
+                if not edge.target_created_at and target == edge.to_uri:
+                    target = self._fs.read_dreaming_alias(target, ctx).uri
+            except (AccessDeniedError, NodeBrokenError, NodeNotFoundError, json.JSONDecodeError, UnicodeDecodeError, ValueError):
                 continue
             resolved[(target, edge.relation_type)] = replace(edge, to_uri=target)
         return list(resolved.values())
@@ -137,7 +139,7 @@ class AGFSRelationStore(RelationStore):
                 raise AccessDeniedError(edge.from_uri, ctx.account_id, "Invalid URI format")
 
         # Group edges by source URI
-        edges_by_source = {}
+        edges_by_source: dict[str, list[RelationEdge]] = {}
         for edge in edges:
             edges_by_source.setdefault(edge.from_uri, []).append(edge)
 
@@ -183,8 +185,25 @@ class AGFSRelationStore(RelationStore):
         Raises:
             AccessDeniedError: If URI account doesn't match context account
         """
-        all_edges = self.get_edges(uri, ctx)
-        if not all_edges:
+        if limit <= 0:
             return []
-        sorted_edges = sorted(all_edges, key=lambda e: e.weight, reverse=True)
-        return sorted_edges[:limit]
+        from fs.agfs_adapter.agfs_context_fs import AGFSContextFS, can_read_uri
+
+        if not can_read_uri(uri, ctx):
+            raise AccessDeniedError(uri, ctx.account_id, "Source read denied")
+        edges = self.get_edges(uri, ctx)
+        if self._fs is None:
+            self._fs = AGFSContextFS(self._client, self._mount_prefix)
+        if getattr(self._fs, "dreaming_enabled", False) is True:
+            edges = self._resolve_targets(edges, ctx)
+        result = []
+        for edge in sorted(edges, key=lambda e: (-e.weight, e.to_uri, e.relation_type)):
+            try:
+                visible = can_read_uri(edge.to_uri, ctx) and self._fs.exists(edge.to_uri, ctx)
+            except NodeBrokenError:
+                continue
+            if visible:
+                result.append(edge)
+                if len(result) == limit:
+                    break
+        return result

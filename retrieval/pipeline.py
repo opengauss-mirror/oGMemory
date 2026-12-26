@@ -295,6 +295,15 @@ class RetrievalPipeline:
             partial=any(seed.lexical_warming for seed in all_seed_results),
         )
 
+    def _graph_blocks(self, uris, ctx):
+        reader = self._context_reader
+        if uris and getattr(reader, "supports_batch_read", False) is True:
+            try:
+                return reader.read_authorized_many(uris, ctx)
+            except Exception as exc:
+                logger.debug("Using individual graph reads (%s)", type(exc).__name__)
+        return None
+
     def _expand_by_graph(
         self,
         query: str,
@@ -328,9 +337,11 @@ class RetrievalPipeline:
                 # Index deletion is asynchronous and archiving need not change
                 # the node revision. Canonical hydration must gate anchors too.
                 visible_seeds = []
-                for seed in seeds:
+                seed_uris = [strip_l2_suffix(seed.uri) for seed in seeds]
+                anchors = self._graph_blocks(seed_uris, ctx)
+                for seed, uri in zip(seeds, seed_uris, strict=True):
                     try:
-                        block = self._context_reader.read_authorized(strip_l2_suffix(seed.uri), ctx)
+                        block = anchors[uri] if anchors is not None else self._context_reader.read_authorized(uri, ctx)
                         if not matches_context_type(block, context_type):
                             continue
                     except Exception:
@@ -408,8 +419,28 @@ class RetrievalPipeline:
             # is both a seed and a neighbour would appear twice.
             candidate_uris = {strip_l2_suffix(c.uri) for c in candidates}
             expanded_hits: list[LeafHit] = []
+            pending = []
+            endpoints: list[str] = []
             for hit in graph_hits:
                 norm = strip_l2_suffix(hit.uri)
+                receipt = {}
+                if norm not in candidate_uris:
+                    if type(self._graph_retriever) is OneHopRetriever:
+                        bindings = {
+                            strip_l2_suffix(hit.anchor_uri): hit.source_revision,
+                            norm: hit.target_revision,
+                        }
+                        receipt = dict(graph_revision_bindings=bindings, graph_context_type=context_type)
+                        endpoints.extend(bindings)
+                    else:
+                        endpoints.append(hit.uri)
+                pending.append((hit, norm, receipt))
+            snapshot = self._graph_blocks(list(dict.fromkeys(endpoints)), ctx)
+
+            def read_endpoint(uri, ctx):
+                return snapshot[uri] if snapshot is not None else self._context_reader.read_authorized(uri, ctx)
+
+            for hit, norm, receipt in pending:
                 if norm in candidate_uris:
                     if hit.hop_distance > 0:
                         report.deduplicated_target_count += 1
@@ -421,7 +452,7 @@ class RetrievalPipeline:
                     report.hydration_rejection_count += 1
                     continue
                 try:
-                    hydrated = self._context_reader.read_authorized(hit.uri, ctx)
+                    hydrated = read_endpoint(norm if receipt else hit.uri, ctx)
                 except Exception as exc:
                     logger.debug("[graph_expansion] hydration rejected %s: %s", hit.uri, exc)
                     report.hydration_rejection_count += 1
@@ -429,17 +460,9 @@ class RetrievalPipeline:
                 if not matches_context_type(hydrated, context_type):
                     report.hydration_rejection_count += 1
                     continue
-                receipt = {}
-                if type(self._graph_retriever) is OneHopRetriever:
-                    # Bind both endpoints, not just the version returned by the
-                    # earlier SQL edge query. Carry the receipt past assembly.
-                    receipt = dict(graph_revision_bindings={
-                        strip_l2_suffix(hit.anchor_uri): hit.source_revision,
-                        norm: hit.target_revision,
-                    }, graph_context_type=context_type)
-                    if not graph_snapshot_matches(hydrated, receipt, ctx, self._context_reader.read_authorized):
-                        report.hydration_rejection_count += 1
-                        continue
+                if receipt and not graph_snapshot_matches(hydrated, receipt, ctx, read_endpoint):
+                    report.hydration_rejection_count += 1
+                    continue
                 if categories is not None and hydrated.category not in categories:
                     report.hydration_rejection_count += 1
                     continue
