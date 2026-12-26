@@ -58,6 +58,12 @@ def current_billing_context() -> BillingContext | None:
     return _active_billing_context.get()
 
 
+def billing_transport(*, default: str) -> str:
+    """Use the active request transport or the caller's protocol default."""
+    active = current_billing_context()
+    return active.transport if active is not None else default
+
+
 def billing_context_from_request_context(
     ctx: Any,
     *,

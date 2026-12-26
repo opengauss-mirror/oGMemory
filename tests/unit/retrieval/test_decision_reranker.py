@@ -1026,7 +1026,7 @@ def test_query_fatal_policy(compose_case, error, enabled, monkeypatch):
     case = compose_case(enabled=enabled)
     joined = Mock(wraps=wait)
     monkeypatch.setattr("server.memory_service.wait", joined)
-    seed = SeedRetriever(Mock(), Mock(embed_texts=Mock(side_effect=error)), RetrievalConfig())
+    seed = SeedRetriever(Mock(), Mock(spec=["embed_texts"], embed_texts=Mock(side_effect=error)), RetrievalConfig())
     api = ReadAPI(SimpleNamespace(seed_retriever=seed))
     case.api.prepare_query_vector.side_effect = api.prepare_query_vector
     assert api.prepare_query_vector("query") == []
@@ -1087,7 +1087,7 @@ def test_summary_fatal_read_preserves_topic_for_next_compose(compose_case, injec
         return [hit] if filters.get("category") == ["session_summary"] else []
 
     cfg = RetrievalConfig(expand_hierarchy=False)
-    embedder = Mock(embed_texts=Mock(return_value=[[1.0]]))
+    embedder = Mock(spec=["embed_texts"], embed_texts=Mock(return_value=[[1.0]]))
     seed = SeedRetriever(SimpleNamespace(search_by_vector=search), embedder, cfg)
     pipe = RetrievalPipeline(QueryPlanner(cfg), seed, None, ResultRanker(cfg), cfg, context_reader=reader)
     api = ReadAPI(pipe, reader, cfg)

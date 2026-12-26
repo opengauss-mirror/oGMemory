@@ -14,9 +14,17 @@ _root = Path(__file__).resolve().parents[3]
 if str(_root) not in sys.path:
     sys.path.insert(0, str(_root))
 
-from core.errors import RetrievalSearchError
+import core.operation_deadline as deadlines
+from core.errors import OperationDeadlineExceededError, RetrievalSearchError
 from core.lexical import LexicalHit
-from core.models import IndexRecord, RequestContext, RetrievalConfig, SeedHit, SeedResult, TypedQuery
+from core.models import (
+    IndexRecord,
+    RequestContext,
+    RetrievalConfig,
+    SeedHit,
+    SeedResult,
+    TypedQuery,
+)
 from providers.embedder.mock_embedder import MockEmbedder
 from providers.vector_index.in_memory_index import InMemoryVectorIndex
 from retrieval.seed_retriever import RetrievalConfigError, SeedRetriever
@@ -916,6 +924,39 @@ class TestDegradeOnEmbedFailure:
         assert raised.value is error
 
 
+def test_query_embedding_uses_remaining_operation_budget(monkeypatch, retriever):
+    clock = [100.0]
+    monkeypatch.setattr(deadlines, "monotonic", lambda: clock[0])
+    embed = Mock(return_value=[[0.5] * 8])
+    monkeypatch.setattr(retriever.embedder, "embed_texts_with_timeout", embed)
+
+    with deadlines.operation_deadline(10.0):
+        clock[0] += 3.0
+        assert retriever.embed_query("project") == [0.5] * 8
+        embed.assert_called_once_with(["project"], timeout_seconds=7.0)
+        clock[0] += 7.0
+        with pytest.raises(OperationDeadlineExceededError):
+            retriever.embed_query("project")
+        assert embed.call_count == 1
+
+
+def test_expired_vector_search_does_not_start_lexical_search(monkeypatch, retriever, tq, ctx):
+    clock = [100.0]
+    monkeypatch.setattr(deadlines, "monotonic", lambda: clock[0])
+    retriever.config.hybrid_enabled = True
+    retriever.bm25_index = Mock()
+    retriever.lexical_backfill = Mock()
+
+    def vector_search(*args):
+        clock[0] += 10.0
+        return []
+
+    monkeypatch.setattr(retriever, "_global_vector_search", vector_search)
+    with deadlines.operation_deadline(10.0), pytest.raises(OperationDeadlineExceededError):
+        retriever.search(tq, ctx, query_vector=[0.5] * 8)
+    retriever.lexical_backfill.ensure_ready.assert_not_called()
+
+
 def test_inaccessible_search_short_circuits(cfg, tq, ctx):
     cfg.hybrid_enabled = True
     backend = Mock()
@@ -1035,3 +1076,47 @@ def test_public_search_rejects_external_filters_and_prepared_checks_context(user
     with pytest.raises(ValueError, match="do not match query context"):
         retriever._search_prepared({}, skill, ctx)
     index.search_by_vector.assert_not_called()
+
+def test_bounded_embedding_preserves_fatal_error_policy(index_with_data, cfg, monkeypatch):
+    from providers.embedding_send_guard import EmbeddingSendRefusedError
+
+    monkeypatch.setattr(deadlines, "monotonic", lambda: 1.0)
+    embedder = Mock()
+    fatal = EmbeddingSendRefusedError("refused")
+    embedder.embed_texts_with_timeout.side_effect = fatal
+    retriever = SeedRetriever(index_with_data, embedder, cfg)
+    with deadlines.operation_deadline_at(4.0), pytest.raises(EmbeddingSendRefusedError) as caught:
+        retriever.embed_query("query", fatal_errors=(EmbeddingSendRefusedError,))
+    assert caught.value is fatal
+    embedder.embed_texts_with_timeout.assert_called_once_with(["query"], timeout_seconds=3.0)
+    embedder.embed_texts.assert_not_called()
+
+    embedder.embed_texts_with_timeout.side_effect = OperationDeadlineExceededError("expired")
+    with deadlines.operation_deadline_at(4.0), pytest.raises(OperationDeadlineExceededError):
+        retriever.embed_query("query", fatal_errors=(EmbeddingSendRefusedError,))
+
+@pytest.mark.parametrize(("visible", "current_agent", "agfs_agent_ids", "seed_agent_ids", "user_allowed"), [
+    ((), "a1", ["a1"], ["a1"], True),
+    (("user_u1", "agent_a1", "agent:a2"), "a1", ["a1"], ["a1", "a2"], True),
+    (("agent:a2",), "a1", [], ["a2"], False),
+    (("agent:a1", "agent:a2"), "", [], ["a1", "a2"], False),
+    (("user:other",), "a1", [], [], False),
+])
+def test_shared_owner_roots_preserve_backend_scope(visible, current_agent, agfs_agent_ids, seed_agent_ids, user_allowed):
+    from retrieval.agfs_retriever import _roots
+
+    ctx = replace(_make_ctx(), agent_id=current_agent, visible_owner_spaces=visible)
+    account = "ctx://acct-1"
+    user = [f"{account}/users/u1/memories"] if user_allowed else []
+    agfs_memories = [f"{account}/agents/{agent}/memories" for agent in agfs_agent_ids]
+    agfs_skills = [f"{account}/agents/{agent}/skills" for agent in agfs_agent_ids]
+    seed_memories = [f"{account}/agents/{agent}/memories/" for agent in seed_agent_ids]
+    seed_skills = [f"{account}/agents/{agent}/skills/" for agent in seed_agent_ids]
+    assert _roots(ctx, "MEMORY") == user + agfs_memories
+    assert _roots(ctx, "SKILL") == user + agfs_memories + agfs_skills
+    assert _roots(ctx, "RESOURCE") == [f"{account}/resources"]
+    seed_user = [root + "/" for root in user]
+    assert SeedRetriever._get_root_uris("MEMORY", ctx) == seed_user + seed_memories
+    assert SeedRetriever._get_root_uris("SKILL", ctx) == seed_skills
+    assert SeedRetriever._get_root_uris("RESOURCE", ctx) == [f"{account}/resources/"]
+    assert SeedRetriever._get_root_uris(None, ctx) == seed_user + [f"{account}/resources/"] + seed_memories + seed_skills

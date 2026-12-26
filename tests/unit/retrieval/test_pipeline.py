@@ -10,22 +10,24 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
 
+import core.operation_deadline as deadlines
+from core.errors import OperationDeadlineExceededError
 from core.models import (
     IndexRecord,
+    LeafHit,
     RetrievalConfig,
-    RequestContext,
+    RetrievedBlock,
     SearchMemoryResult,
     SeedHit,
     SeedResult,
     TypedQuery,
-    RetrievedBlock,
 )
-from providers.vector_index.in_memory_index import InMemoryVectorIndex
 from providers.embedder.mock_embedder import MockEmbedder
-from retrieval.result_ranker import ResultRanker
+from providers.vector_index.in_memory_index import InMemoryVectorIndex
 from retrieval.hierarchical_searcher import HierarchicalSearcher
 from retrieval.pipeline import RetrievalPipeline
 from retrieval.query_planner import QueryPlanner
+from retrieval.result_ranker import ResultRanker
 from retrieval.seed_retriever import SeedRetriever
 from retrieval.trace import RetrievalTrace
 from tests.unit.retrieval.conftest import make_ctx
@@ -73,6 +75,79 @@ def _seed_records(idx: InMemoryVectorIndex) -> None:
         ),
     ]
     idx.upsert(records)
+
+
+def test_pipeline_stops_after_seed_retrieval_exhausts_the_budget(monkeypatch):
+    idx = InMemoryVectorIndex(dimension=8)
+    pipeline = _build_pipeline(idx, MockEmbedder(dimension=8), RetrievalConfig())
+    clock = [100.0]
+    monkeypatch.setattr(deadlines, "monotonic", lambda: clock[0])
+
+    def exhausted_seeds(queries, *args, **kwargs):
+        clock[0] += 5.0
+        return [SeedResult() for _ in queries]
+
+    def expand(*args, **kwargs):
+        pytest.fail("started hierarchical expansion after the deadline")
+
+    monkeypatch.setattr(pipeline, "_run_seeds", exhausted_seeds)
+    monkeypatch.setattr(pipeline, "_run_expand", expand)
+    with deadlines.operation_deadline(5), pytest.raises(OperationDeadlineExceededError):
+        pipeline.run("favorite color", make_ctx())
+
+
+@pytest.mark.parametrize("batched", [False, True])
+def test_hierarchical_search_stops_before_the_next_storage_call_at_deadline(monkeypatch, batched):
+    clock = [100.0]
+    monkeypatch.setattr(deadlines, "monotonic", lambda: clock[0])
+    calls = []
+
+    def search_children(*, parent_uri, **kwargs):
+        calls.append(parent_uri)
+        clock[0] += 5.0
+        return []
+
+    def search_vector_batch(vector, requests):
+        calls.append("batch")
+        clock[0] += 5.0
+        return None  # An expired batch must not fall back to a scalar read.
+
+    index = SimpleNamespace(search_children=search_children)
+    if batched:
+        index.search_vector_batch = search_vector_batch
+    searcher = HierarchicalSearcher(index, RetrievalConfig())
+    roots = ["ctx://acct-1/users/u1/memories", "ctx://acct-1/agents/a1/memories"]
+    seeds = SeedResult(
+        starting_points=[SeedHit(uri=uri, score=0.9) for uri in roots], query_vector=[0.5] * 8
+    )
+    query = TypedQuery(text="project", context_type="MEMORY", categories=[])
+    with deadlines.operation_deadline(5), pytest.raises(OperationDeadlineExceededError):
+        searcher.expand(query, seeds, make_ctx())
+
+    assert len(calls) == 1
+    if batched:
+        assert calls == ["batch"]
+
+
+def test_account_search_assembly_limits_candidates_by_the_merge_score():
+    cfg = RetrievalConfig()
+    pipeline = _build_pipeline(InMemoryVectorIndex(dimension=8), MockEmbedder(dimension=8), cfg)
+    query = TypedQuery(
+        text="when was the 2026-01-02 release", context_type="MEMORY", categories=["event"], top_k=1
+    )
+    prefix = "ctx://acct-1/users/u1/memories/events/"
+    higher_score = LeafHit(uri=prefix + "best", category="event", level=2, score=0.9)
+    date_match = LeafHit(
+        uri=prefix + "date-match", category="event", level=2, score=0.8,
+        metadata={"when": "2026-01-02"},
+    )
+    hits = [higher_score, date_match]
+
+    ordinary = pipeline._run_assembly([query], hits, None, RetrievalTrace(), final_top_k=1)
+    account = pipeline._run_assembly([query], hits, None, RetrievalTrace(), final_top_k=1, rank_by_score=True)
+
+    assert [hit.uri for hit in ordinary] == [date_match.uri]
+    assert [hit.uri for hit in account] == [higher_score.uri]
 
 
 @pytest.fixture()

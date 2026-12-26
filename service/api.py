@@ -1445,6 +1445,7 @@ from core.models import (
     RetrieverMode,
     SearchMemoryResult,
 )
+from core.validation import validate_search_candidate_limit
 from retrieval.context_reader import ContextReader
 from retrieval.pipeline import RetrievalPipeline
 
@@ -1517,13 +1518,13 @@ class ReadAPI:
         use_scene: bool | None = None,
         final_top_k: int | None = None,
         hints: dict | None = None,
+        rank_by_score: bool = False,
         query_vector: list[float] | None = None,
         _include_message_evidence: bool | None = None,
     ) -> SearchMemoryResult:
         if not (query or "").strip():
             raise CoreValidationError("query", "query must not be empty")
-        if top_k > self._cfg.max_top_k:
-            raise CoreValidationError("top_k", f"top_k={top_k} exceeds max {self._cfg.max_top_k}")
+        validate_search_candidate_limit(top_k, self._cfg.max_top_k)
 
         if target_uri:
             prefix = f"ctx://{ctx.account_id}/"
@@ -1549,6 +1550,7 @@ class ReadAPI:
                     **({"use_scene": use_scene} if use_scene is not None else {}),
                     final_top_k=final_top_k,
                     hints=hints,
+                    **({"rank_by_score": True} if rank_by_score else {}),
                     **({"query_vector": query_vector} if query_vector is not None else {}),
                 )
 

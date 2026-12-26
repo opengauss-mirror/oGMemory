@@ -13,6 +13,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from core.enums import ContextType
+from core.errors import OperationDeadlineExceededError
 from core.interfaces import Embedder, VectorIndex
 from core.models import (
     RequestContext,
@@ -23,12 +24,14 @@ from core.models import (
     TypedQuery,
     VectorSearchBranch,
 )
+from core.operation_deadline import check_deadline, current_deadline
 from retrieval.candidate_pool import candidate_top_k
+from retrieval.embedding import embed_texts_with_deadline
 from retrieval.identity import memory_identity
 from retrieval.owner_scope import (
     allowed_owner_space_filter,
     is_inaccessible_owner_space,
-    visible_agent_ids,
+    retrieval_owner_roots,
 )
 from retrieval.trace import search_phase
 from retrieval.vector_batch import VectorBatchInputs, try_vector_batch
@@ -91,10 +94,16 @@ class SeedRetriever:
         if self.config.hybrid_enabled and self.config.semantic_weight <= 0:
             return []
         try:
-            return self.embedder.embed_texts([text])[0]
+            return embed_texts_with_deadline(self.embedder, [text])[0]
         except fatal_errors:
             raise
         except Exception as exc:
+            # A caller-owned deadline is always fatal. Without a caller
+            # deadline, preserve ordinary retrieval's keyword fallback unless
+            # the caller explicitly designated the provider error as fatal.
+            if isinstance(exc, OperationDeadlineExceededError) and current_deadline() is not None:
+                raise
+            check_deadline()
             logger.warning(
                 "SeedRetriever: embed failed for query (%s: %s); continuing with keyword retrieval",
                 type(exc).__name__, exc,
@@ -161,6 +170,7 @@ class SeedRetriever:
         mode: str = RetrieverMode.QUICK,
         query_vector: list[float] | None = None,
     ) -> SeedResult:
+        check_deadline()
         typed_query = prepared.typed_query
         ctx = prepared.ctx
         base_filters = self._resolve_filters(prepared)
@@ -186,6 +196,7 @@ class SeedRetriever:
             )
             if query_vector is None:
                 query_vector = self.embed_query(typed_query.text)
+            check_deadline()
             if (
                 prepared.vector_hits is not None and query_vector
                 and prepared._batch_inputs == self._batch_inputs(tuple(query_vector), typed_query, base_filters)
@@ -209,6 +220,7 @@ class SeedRetriever:
             not self.config.hybrid_enabled or self.config.lexical_weight > 0
         )
         lexical_warming = False
+        check_deadline()
         if self.bm25_index and lexical_enabled and (
             self.config.hybrid_enabled
             or getattr(self.bm25_index, "doc_count", 0) > 0
@@ -225,6 +237,7 @@ class SeedRetriever:
                             )
                         with search_phase("lexical_ready"):
                             ready = self.lexical_backfill.ensure_ready(ctx, owner_spaces)
+                        check_deadline()
                         if ready:
                             bm25_results = self._bm25_search(typed_query, ctx, base_filters)
                         elif self._allow_lexical_warming:
@@ -234,7 +247,7 @@ class SeedRetriever:
                             raise RetrievalConfigError("required lexical backfill is not ready")
                 else:
                     bm25_results = self._bm25_search(typed_query, ctx, base_filters)
-            except RetrievalConfigError:
+            except (OperationDeadlineExceededError, RetrievalConfigError):
                 # Misconfiguration must fail fast — silently degrading to
                 # vector-only results would hide a broken deployment forever.
                 # Operational failures (any other exception, including a
@@ -300,26 +313,16 @@ class SeedRetriever:
         # - ctx://{account}/agents/{agent}/memories/
         # - ctx://{account}/agents/{agent}/skills/
         account = ctx.account_id
-        agent_ids = visible_agent_ids(ctx)
-        if not agent_ids and ctx.agent_id:
-            agent_ids = [ctx.agent_id]
+        user_roots, agent_roots, skill_roots = retrieval_owner_roots(ctx, single_agent=False, trailing_slash=True)
         if not context_type:
-            roots = [
-                f"ctx://{account}/users/{ctx.user_id}/memories/",
-                f"ctx://{account}/resources/",
-            ]
-            roots.extend(f"ctx://{account}/agents/{agent_id}/memories/" for agent_id in agent_ids)
-            roots.extend(f"ctx://{account}/agents/{agent_id}/skills/" for agent_id in agent_ids)
-            return roots
+            return [*user_roots, f"ctx://{account}/resources/", *agent_roots, *skill_roots]
         ct = context_type.upper()
         if ct == ContextType.MEMORY.value:
-            roots = [f"ctx://{account}/users/{ctx.user_id}/memories/"]
-            roots.extend(f"ctx://{account}/agents/{agent_id}/memories/" for agent_id in agent_ids)
-            return roots
+            return [*user_roots, *agent_roots]
         if ct == ContextType.RESOURCE.value:
             return [f"ctx://{account}/resources/"]
         if ct == ContextType.SKILL.value:
-            return [f"ctx://{account}/agents/{agent_id}/skills/" for agent_id in agent_ids]
+            return skill_roots
         return []
 
     @search_phase("vector")

@@ -1421,7 +1421,7 @@ async function runRetrieval() {
       signal: controller.signal,
     });
     if (requestId !== state.retrievalRequestId) return;
-    renderRetrievalResults(body.hits || []);
+    renderRetrievalResults(body.hits || [], body.retrieval?.status === 'partial');
   } catch (error) {
     if (requestId === state.retrievalRequestId) {
       elements.retrievalResults.innerHTML = `<div class="retrieval-empty error"><span>!</span><strong>检索失败</strong><p>${escapeHtml(error.message)}</p></div>`;
@@ -1433,11 +1433,15 @@ async function runRetrieval() {
     }
   }
 }
-function renderRetrievalResults(hits) {
+function renderRetrievalResults(hits, partial) {
   state.retrievalHits = hits;
-  $('#retrieval-result-count').textContent = hits.length ? `${hits.length} 条结果` : '';
+  $('#retrieval-result-count').textContent = hits.length
+    ? `${hits.length} 条结果${partial ? '（部分结果）' : ''}`
+    : partial ? '检索未完成' : '';
   if (!hits.length) {
-    elements.retrievalResults.innerHTML = '<div class="retrieval-empty"><span>⌕</span><strong>没有找到匹配内容</strong><p>试试其他关键词或范围。</p></div>';
+    elements.retrievalResults.innerHTML = partial
+      ? '<div class="retrieval-empty"><span>⌕</span><strong>暂未找到匹配内容</strong><p>可重试或缩小检索范围。</p></div>'
+      : '<div class="retrieval-empty"><span>⌕</span><strong>没有找到匹配内容</strong><p>试试其他关键词或范围。</p></div>';
     return;
   }
   elements.retrievalResults.innerHTML = hits.map((hit, index) => {
@@ -1445,7 +1449,7 @@ function renderRetrievalResults(hits) {
     const summary = hit.abstract || hit.overview || hit.content_excerpt || '暂无摘要';
     return `<button class="retrieval-result" type="button" data-search-index="${index}" aria-pressed="false">
       <span class="type-chip" data-type="${escapeHtml(hit.type)}">${escapeHtml(typeLabel(hit.type))}</span>
-      <span class="retrieval-result-body"><strong>${escapeHtml(hit.id || '未命名节点')}</strong><small>${escapeHtml(hit.uri)}</small><span>${escapeHtml(summary)}</span></span>
+      <span class="retrieval-result-body"><strong>${escapeHtml(hit.id || '未命名节点')}</strong><small>${escapeHtml(hit.context_uri || hit.uri)}</small><span>${escapeHtml(summary)}</span></span>
       ${score ? `<span class="retrieval-score">${score}</span>` : ''}
     </button>`;
   }).join('');
@@ -1457,7 +1461,7 @@ function renderRetrievalDetail(hit) {
   $('#retrieval-detail-type').textContent = typeLabel(hit.type);
   $('#retrieval-detail-type').dataset.type = hit.type || '';
   $('#retrieval-detail-title').textContent = hit.id || '未命名节点';
-  $('#retrieval-detail-uri').textContent = hit.uri || '';
+  $('#retrieval-detail-uri').textContent = hit.context_uri || hit.uri || '';
   $('#retrieval-detail-abstract').textContent = hit.abstract || '暂无摘要';
   $('#retrieval-detail-overview').textContent = displayValue(hit.overview, '暂无概览');
   $('#retrieval-detail-overview').closest('section').hidden = !String(hit.overview || '').trim();

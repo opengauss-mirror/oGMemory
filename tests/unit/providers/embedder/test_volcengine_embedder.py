@@ -261,3 +261,16 @@ def test_shared_client(ark):
             ark.embedder.embed_texts(["first", "blocked"])
         assert other.result() == [[0.5]]
     assert ark.transport_send.call_count == ark.usage_record.call_count == 2
+
+def test_retry_respects_explicit_batch_deadline(ark, monkeypatch):
+    monkeypatch.setattr(clock, "monotonic", lambda: ark.transport_send.call_count)
+    ark.transport_send.side_effect = [
+        httpx.Response(429, json={"error": {"message": "busy"}}),
+        ark.transport_send.return_value,
+    ]
+    validate = Mock()
+    with embedding_send_guard(validate), pytest.raises(OperationDeadlineExceededError):
+        ark.embedder.embed_texts_with_timeout(["first", "second"], timeout_seconds=1.0)
+    assert ark.transport_send.call_count == 1
+    validate.assert_called_once_with([0])
+    ark.usage_record.assert_not_called()

@@ -86,6 +86,26 @@ def visible_agent_ids(ctx: RequestContext) -> list[str]:
     return sorted(ids)
 
 
+def retrieval_owner_roots(
+    ctx: RequestContext, *, single_agent: bool, trailing_slash: bool,
+) -> tuple[list[str], list[str], list[str]]:
+    """Select the user's root and allowed Agent roots without widening visibility."""
+    visible = {canonical_owner_space(space) for space in ctx.visible_owner_spaces}
+    user_id = ctx.user_id if ctx.user_id and (not visible or ctx.user_space_name() in visible) else ""
+    if single_agent:
+        agent_ids = [ctx.agent_id] if ctx.agent_id and (not visible or ctx.agent_space_name() in visible) else []
+    else:
+        agent_ids = visible_agent_ids(ctx)
+        if not agent_ids and ctx.agent_id and not visible:
+            agent_ids = [ctx.agent_id]
+    account = f"ctx://{ctx.account_id}"
+    suffix = "/" if trailing_slash else ""
+    user_roots = [f"{account}/users/{user_id}/memories{suffix}"] if user_id else []
+    agent_memory_roots = [f"{account}/agents/{agent_id}/memories{suffix}" for agent_id in agent_ids]
+    agent_skill_roots = [f"{account}/agents/{agent_id}/skills{suffix}" for agent_id in agent_ids]
+    return user_roots, agent_memory_roots, agent_skill_roots
+
+
 def _owner_space_aliases(space: str) -> list[str]:
     if not isinstance(space, str) or not space:
         return []
