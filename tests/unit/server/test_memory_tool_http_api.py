@@ -4,6 +4,7 @@ import pytest
 
 import server.app as app_module
 import server.mcp_tools as mcp_tools
+import server.memory_search_gateway as memory_search_gateway
 
 
 def test_query_and_read_routes_reuse_native_memory_tool_contracts(monkeypatch):
@@ -13,7 +14,7 @@ def test_query_and_read_routes_reuse_native_memory_tool_contracts(monkeypatch):
     monkeypatch.setattr(app_module, "_service", service)
     monkeypatch.setattr(app_module, "_build_authenticated_context", lambda params: ctx)
     monkeypatch.setattr(
-        mcp_tools,
+        memory_search_gateway,
         "query_memory",
         lambda passed_service, **kwargs: (
             calls.append(("query", passed_service, kwargs)) or {"hits": []}
@@ -47,8 +48,8 @@ def test_query_and_read_routes_reuse_native_memory_tool_contracts(monkeypatch):
         },
     )
 
-    assert query.status_code == 200
-    assert read.status_code == 200
+    assert query.status_code == 200, query.get_json()
+    assert read.status_code == 200, read.get_json()
     assert calls[0][0:2] == ("query", service)
     assert calls[0][2]["request_context"] is ctx
     assert calls[0][2]["agent_id"] == "configured-agent"

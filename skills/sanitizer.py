@@ -9,7 +9,7 @@ import json
 import re
 import shlex
 from dataclasses import dataclass
-from pathlib import Path
+from importlib.resources import files
 from typing import Any
 
 
@@ -76,7 +76,7 @@ _TRACE_RULES = tuple(
         rule.get("validator"),
         rule.get("preserve_group"),
     )
-    for rule in json.loads(Path(__file__).with_name("trace_redaction_rules.json").read_text(encoding="utf-8"))
+    for rule in json.loads(files(__package__).joinpath("trace_redaction_rules.json").read_text(encoding="utf-8"))
 )
 _ABSOLUTE_PATHS = (
     re.compile(r"(?<![\w])(?:[A-Za-z]:\\|[A-Za-z]:/)(?:[^\s<>:'\"|?*]+[\\/])*[^\s<>:'\"|?*]*"),
