@@ -149,7 +149,7 @@ def test_sqlite_bm25_can_use_public_scores_when_merging_searches():
         assert result.hits[0].score < result.hits[1].score
         result = pipeline.run(
             "salamander", _CTX, context_type="MEMORY", final_top_k=1,
-            hints={"rank_memory_hits_by_score": True},
+            rank_by_score=True,
         )
         assert [hit.uri for hit in result.hits] == [high_score]
     finally:

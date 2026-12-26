@@ -19,3 +19,14 @@ def validate_request_size(service: Any, payload: dict[str, Any]) -> None:
     encoded = json.dumps(payload, ensure_ascii=False, default=str, sort_keys=True).encode("utf-8")
     if len(encoded) > max_bytes:
         raise ValueError(f"MCP request exceeds mcp_max_request_bytes ({max_bytes})")
+
+
+def bounded_grounding(sources: list, max_chars: int) -> tuple[list, int]:
+    selected, used = [], 0
+    for source in sources:
+        cost = len(json.dumps(source, ensure_ascii=False))
+        if used + cost > max_chars:
+            break
+        selected.append(source)
+        used += cost
+    return selected, used

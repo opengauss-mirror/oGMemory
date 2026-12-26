@@ -148,6 +148,7 @@ class RetrievalPipeline:
         target_uri: str | None = None,
         session_archive: dict | None = None,
         hints: dict | None = None,
+        rank_by_score: bool = False,
         score_threshold: float | None = None,
         mode: str = RetrieverMode.QUICK,
         fill_content_for_top_k: int = 0,
@@ -266,7 +267,7 @@ class RetrievalPipeline:
             fill_content_for_top_k=fill_content_for_top_k,
             query_results=query_results if scene_stage is not None else None,
             final_top_k=final_top_k,
-            **({"rank_by_score": True} if (hints or {}).get("rank_memory_hits_by_score") else {}),
+            **({"rank_by_score": True} if rank_by_score else {}),
         )
 
         # Deterministic hits can contain stale index abstracts during source cleanup.

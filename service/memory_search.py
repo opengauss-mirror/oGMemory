@@ -3,7 +3,7 @@
 from collections.abc import Callable
 from dataclasses import dataclass, replace
 
-from billing.context import billing_scope, current_billing_context
+from billing.context import billing_scope, billing_transport
 from billing.models import MeterKey
 from core.errors import OperationDeadlineExceededError
 from core.models import RequestContext, SearchMemoryResult, agent_space_name, user_space_name
@@ -31,8 +31,7 @@ def check_memory_search_quota(service, ctx: RequestContext) -> None:
 def record_memory_search(service, ctx: RequestContext, *, request_id: str, top_k: int, hit_count: int) -> None:
     record = getattr(service, "_billing_record", None)
     if callable(record):
-        active = current_billing_context()
-        with billing_scope(ctx, transport=active.transport if active else "mcp", stage="memory_query"):
+        with billing_scope(ctx, transport=billing_transport(default="mcp"), stage="memory_query"):
             record(
                 meter_key=MeterKey.OP_MEMORY_SEARCH,
                 stage="memory_query",
@@ -58,13 +57,38 @@ def account_search_context(actor: RequestContext, account_id: str, session_id: s
                    visible_owner_spaces=())
 
 
+def admit_memory_search(service, ctx: RequestContext, query: str, top_k: int) -> int:
+    limit = search_candidate_limit(service, query, top_k)
+    check_memory_search_quota(service, ctx)
+    return limit
+
+
 def search_agfs_account(
+    service, actor: RequestContext, account_id: str, *, query: str, top_k: int, categories: list[str],
+    memory_directories: list[str] | None = None, score_threshold: float | None = None,
+    session_id: str | None = None, on_failure: Callable[[RequestContext], None] | None = None,
+) -> SearchMemoryResult:
+    """Direct service callers consume and meter domain hits without a public type projection."""
+    require_admin_account(actor, account_id)
+    ctx = account_search_context(actor, account_id, session_id)
+    limit = admit_memory_search(service, ctx, query, top_k)
+    result = search_agfs_owners(
+        service, actor, account_id, query=query, top_k=top_k, search_top_k=limit, categories=categories,
+        memory_directories=memory_directories, score_threshold=score_threshold,
+        session_id=session_id, on_failure=on_failure,
+    )
+    record_memory_search(service, ctx, request_id=result.request_id, top_k=top_k, hit_count=len(result.hits))
+    return result
+
+
+def search_agfs_owners(
     service,
     actor: RequestContext,
     account_id: str,
     *,
     query: str,
     top_k: int,
+    search_top_k: int,
     categories: list[str],
     memory_directories: list[str] | None = None,
     score_threshold: float | None = None,
@@ -74,13 +98,10 @@ def search_agfs_account(
     """Search each authorized owner once, returning completed work at expiry."""
     require_admin_account(actor, account_id)
 
-    search_top_k = search_candidate_limit(service, query, top_k)
     billing_ctx = account_search_context(actor, account_id, session_id)
-    check_memory_search_quota(service, billing_ctx)
     result = SearchMemoryResult(query=query)
     owner_hits = []
-    active = current_billing_context()
-    transport = active.transport if active else "http"
+    transport = billing_transport(default="http")
     targets = ()
     try:
         with operation_deadline(ACCOUNT_SEARCH_TIMEOUT_SECONDS):
@@ -104,7 +125,7 @@ def search_agfs_account(
                             memory_directories=memory_directories,
                             score_threshold=score_threshold,
                             fill_content_for_top_k=min(top_k, 3),
-                            hints={"rank_memory_hits_by_score": True},
+                            rank_by_score=True,
                             _include_message_evidence=False,
                         )
                     result.partial |= scoped.partial
@@ -119,7 +140,6 @@ def search_agfs_account(
             on_failure(billing_ctx)
         raise
     result.hits = merge_memory_hits(owner_hits, top_k)
-    record_memory_search(service, billing_ctx, request_id=result.request_id, top_k=top_k, hit_count=len(result.hits))
     return result
 
 

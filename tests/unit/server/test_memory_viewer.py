@@ -1312,6 +1312,33 @@ def test_agfs_account_failure_records_one_actor_metric_after_admission(monkeypat
     assert metric["duration_ms"] >= 0
 
 
+def test_account_billing_and_metrics_count_only_public_hits(monkeypatch):
+    service = _AdminService()
+    service._cfg.storage_backend = "agfs"
+    metrics, charges = [], []
+    service.record_retrieval_metric = lambda ctx, **kw: metrics.append(kw)
+    service._billing_record = lambda **kw: charges.append(kw)
+
+    def search(query, ctx, **options):
+        if ctx.agent_id or ctx.user_id != "alice":
+            return SearchMemoryResult(query=query)
+        return SearchMemoryResult(query=query, hits=[
+            RetrievedBlock(uri="ctx://acct/users/alice/memories/entities/example", category="entity", score=0.9),
+            RetrievedBlock(uri="ctx://acct/users/alice/memories/events/example", category="event", score=0.8),
+        ])
+
+    service.get_read_api = lambda: SimpleNamespace(search_memory=search)
+    monkeypatch.setattr(app_module, "_service", service)
+    response = app_module.app.test_client().post(
+        "/api/v1/memory-viewer/search", json={"query": "example", "types": ["entity"]},
+        headers={"X-API-Key": "admin-key"},
+    )
+    assert response.status_code == 200, response.json
+    [charge] = charges
+    [metric] = metrics
+    assert charge["metadata"]["hits"] == len(metric["scores"]) == len(response.json["hits"]) == 1
+
+
 def test_memory_viewer_agfs_account_metrics_use_public_result_types(monkeypatch):
     from server import memory_search_gateway, memory_viewer
 
@@ -1329,8 +1356,8 @@ def test_memory_viewer_agfs_account_metrics_use_public_result_types(monkeypatch)
     service._cfg.storage_backend = "agfs"
     metrics = []
     service.record_retrieval_metric = lambda ctx, **kwargs: metrics.append((ctx, kwargs))
-    monkeypatch.setattr(memory_viewer, "perf_counter", lambda: 10.0)
-    monkeypatch.setattr(memory_search_gateway.time, "perf_counter", lambda: 10.25)
+    clock = iter([10.0, 10.25])
+    monkeypatch.setattr(memory_search_gateway, "time", SimpleNamespace(perf_counter=lambda: next(clock)))
 
     def search(query, ctx, **options):
         hits = []
@@ -1377,7 +1404,7 @@ def test_memory_viewer_ranks_account_results_before_applying_response_budget(mon
 
     def search(query, ctx, **options):
         assert options["_include_message_evidence"] is False
-        assert options["hints"] == {"rank_memory_hits_by_score": True}
+        assert options["rank_by_score"] is True
         if ctx.agent_id:
             return SearchMemoryResult(query=query)
         records = (

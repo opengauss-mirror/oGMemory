@@ -8,7 +8,7 @@ import time
 from collections.abc import Collection, Iterable
 from typing import Any, NamedTuple
 
-from billing.context import billing_scope, current_billing_context
+from billing.context import billing_scope, billing_transport
 from core.models import RequestContext, RetrievedBlock, SearchMemoryResult
 from providers.token_tracker import request_usage_scope
 from retrieval.identity import canonical_uri, memory_unit_key
@@ -24,19 +24,16 @@ from server.mcp_security import (
     build_mcp_context,
     raise_not_found_or_not_visible,
 )
-from server.payload_limits import configured_max_response_chars, validate_request_size
+from server.payload_limits import bounded_grounding, configured_max_response_chars, validate_request_size
+from service.admin_directory import require_admin_account
 from service.memory_search import (
-    check_memory_search_quota,
+    account_search_context,
+    admit_memory_search,
     record_memory_search,
-    search_candidate_limit,
+    search_agfs_owners,
 )
 
 logger = logging.getLogger(__name__)
-
-
-def _billing_transport() -> str:
-    active = current_billing_context()
-    return active.transport if active is not None else "mcp"
 
 
 def validate_memory_query(service, query, types, top_k, score_threshold, session_id, agent_id):
@@ -91,14 +88,56 @@ def query_memory(
         allow_stdio_env_auth=allow_stdio_env_auth,
         resolved_identity=resolved_identity,
     )
-    search_top_k = search_candidate_limit(service, query, top_k)
-    check_memory_search_quota(service, ctx)
-    result, hits = _query_memory_hits(
-        service, ctx, query, requested_types, top_k=top_k, search_top_k=search_top_k,
-        score_threshold=score_threshold, use_scene=use_scene, explicit_types=bool(types),
-        include_message_evidence=not types,
+    return _public_search(
+        service, ctx, query, requested_types, top_k, score_threshold,
+        explicit_types=bool(types), use_scene=use_scene, include_evidence=True,
     )
-    response = render_memory_search_response(service, result, hits, query_fallback=query, include_evidence=True)
+
+
+def query_account_memory(
+    service, actor: RequestContext, account_id: str, *, query, types, top_k, score_threshold, session_id,
+    empty_scope: bool = False,
+):
+    """Run AGFS owner traversal or complete a SQL search with an empty authorized scope."""
+    require_admin_account(actor, account_id)
+    requested_types = validate_memory_query(service, query, types, top_k, score_threshold, session_id, None)
+    ctx = account_search_context(actor, account_id, session_id)
+    return _public_search(
+        service, ctx, query, requested_types, top_k, score_threshold,
+        explicit_types=bool(types), account_actor=actor, empty_scope=empty_scope,
+    )
+
+
+def _public_search(
+    service, ctx: RequestContext, query: str, requested_types: list[str], top_k: int,
+    score_threshold: float | None, *, explicit_types: bool, use_scene: bool | None = None,
+    include_evidence: bool = False, account_actor: RequestContext | None = None, empty_scope: bool = False,
+):
+    search_top_k = admit_memory_search(service, ctx, query, top_k)
+    started = time.perf_counter()
+    agfs_account = account_actor is not None and not empty_scope
+    if empty_scope:
+        result = SearchMemoryResult(query=query)
+    elif account_actor is None:
+        result = _query_memory_hits(
+            service, ctx, query, requested_types, top_k=top_k, search_top_k=search_top_k,
+            score_threshold=score_threshold, use_scene=use_scene, explicit_types=explicit_types,
+            include_message_evidence=not explicit_types, started=started,
+        )
+    else:
+        categories, directories = memory_search_filters(service, requested_types, explicit_types)
+        result = search_agfs_owners(
+            service, account_actor, ctx.account_id, query=query, top_k=top_k, search_top_k=search_top_k,
+            categories=categories, memory_directories=directories, score_threshold=score_threshold,
+            session_id=ctx.session_id,
+            on_failure=lambda actor: record_failed_search(service, actor, requested_types, started=started),
+        )
+    hits = _select_public_hits(result.hits, requested_types, top_k)
+    _record_public_search_metric(service, ctx, result, hits, started=started, include_trace=not agfs_account)
+    response = render_memory_search_response(
+        service, result, hits, query_fallback=query, include_evidence=include_evidence,
+        include_context_uri=agfs_account,
+    )
     record_memory_search(service, ctx, request_id=result.request_id, top_k=top_k, hit_count=len(hits))
     return response
 
@@ -142,9 +181,8 @@ def _query_memory_hits(
     use_scene: bool | None = None,
     explicit_types: bool = False,
     include_message_evidence: bool = False,
-) -> tuple[SearchMemoryResult, list[SelectedPublicHit]]:
-    """Return selected, publicly located hits before applying the response budget."""
-    started = time.perf_counter()
+    started: float,
+) -> SearchMemoryResult:
     categories, directories = memory_search_filters(service, requested_types, explicit_types)
 
     try:
@@ -152,7 +190,7 @@ def _query_memory_hits(
         from fs.sql_adapter.session_mutation import active_session_guard
         for attempt in range(2):
             try:
-                with request_usage_scope(ctx), billing_scope(ctx, transport=_billing_transport(), stage="memory_query"):
+                with request_usage_scope(ctx), billing_scope(ctx, transport=billing_transport(default="mcp"), stage="memory_query"):
                     result = service.get_read_api().search_memory(
                         query.strip(),
                         ctx,
@@ -187,9 +225,7 @@ def _query_memory_hits(
         raise_not_found_or_not_visible(exc)
         raise
 
-    hits = select_and_record_public_search(service, ctx, result, requested_types, top_k,
-                                            started=started, include_trace=True)
-    return result, hits
+    return result
 
 
 def record_failed_search(service, ctx: RequestContext, requested_types: list[str], *, started: float) -> None:
@@ -207,15 +243,6 @@ def record_failed_search(service, ctx: RequestContext, requested_types: list[str
             )
         except Exception:
             logger.debug("retrieval monitoring record failed", exc_info=True)
-
-
-def select_and_record_public_search(
-    service: Any, ctx: RequestContext, result: SearchMemoryResult,
-    requested_types: Collection[str], top_k: int, *, started: float, include_trace: bool = False,
-) -> list[SelectedPublicHit]:
-    hits = _select_public_hits(result.hits, requested_types, top_k)
-    _record_public_search_metric(service, ctx, result, hits, started=started, include_trace=include_trace)
-    return hits
 
 
 def _record_public_search_metric(
@@ -316,17 +343,6 @@ def _hit_to_public(
     return row
 
 
-def _bounded_grounding(sources: list, max_chars: int) -> tuple[list, int]:
-    selected, used = [], 0
-    for source in sources:
-        cost = len(json.dumps(source, ensure_ascii=False))
-        if used + cost > max_chars:
-            break
-        selected.append(source)
-        used += cost
-    return selected, used
-
-
 def _vector_free_memory_query(service: Any) -> bool:
     return getattr(getattr(service, "_cfg", None), "retrieval_mode", "default") == "vector_free"
 
@@ -372,7 +388,7 @@ def _truncate_query_payload(payload: dict[str, Any], max_chars: int) -> dict[str
                 remaining -= len(value)
         if isinstance(row.get("grounding"), list):
             sources = row["grounding"]
-            row["grounding"], used = _bounded_grounding(sources, remaining)
+            row["grounding"], used = bounded_grounding(sources, remaining)
             remaining -= used
             truncated = truncated or len(row["grounding"]) < len(sources)
         truncated_hits.append(row)

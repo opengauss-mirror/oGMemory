@@ -12,7 +12,7 @@ from collections.abc import Mapping
 from typing import Any, Protocol
 from urllib.parse import quote, unquote
 
-from billing.context import billing_scope, current_billing_context
+from billing.context import billing_scope, billing_transport, current_billing_context
 from billing.models import MeterKey, QuotaExceededError
 from core.errors import NodeNotFoundError
 from core.resource_identity import ResourceIdentityError, normalize_posix_relative_path
@@ -41,14 +41,8 @@ from server.mcp_security import (
     with_untrusted_data_notice,
 )
 from server.mcp_trace import capture_write_trace
-from server.memory_search_gateway import (
-    _billing_transport,
-    _bounded_grounding,
-)
-from server.memory_search_gateway import (
-    query_memory as query_memory,
-)
-from server.payload_limits import configured_max_response_chars, validate_request_size
+from server.memory_search_gateway import query_memory as query_memory
+from server.payload_limits import bounded_grounding, configured_max_response_chars, validate_request_size
 from service.evidence_lifecycle import ensure_sources_active
 from skills.artifact import canonical_skill_uri
 
@@ -74,7 +68,7 @@ def _mcp_billing_record(
     try:
         billing = _mcp_billing_service(service)
         if billing is not None:
-            with billing_scope(ctx, transport=_billing_transport(), stage=stage):
+            with billing_scope(ctx, transport=billing_transport(default="mcp"), stage=stage):
                 billing.record_operation(
                     meter_key=meter_key,
                     stage=stage,
@@ -659,7 +653,7 @@ def delete_skill(
         resolved_identity=resolved_identity,
         use_stdio_agent_default=True,
     )
-    with billing_scope(ctx, transport=_billing_transport(), stage="mcp.delete_skill"):
+    with billing_scope(ctx, transport=billing_transport(default="mcp"), stage="mcp.delete_skill"):
         return service.delete_published_skill(ctx, name, source=source)
 
 
@@ -1591,7 +1585,7 @@ def _truncate_payload(payload: dict[str, Any], max_chars: int) -> dict[str, Any]
                 result[key] = value
                 remaining -= len(value)
         elif key == "grounding" and isinstance(value, list):
-            result[key], used = _bounded_grounding(value, remaining)
+            result[key], used = bounded_grounding(value, remaining)
             remaining -= used
             truncated = truncated or len(result[key]) < len(value)
         else:
@@ -2139,7 +2133,7 @@ def write_memory(
     try:
         with billing_scope(
             ctx,
-            transport=_billing_transport(),
+            transport=billing_transport(default="mcp"),
             stage="mcp.write_memory",
             client_request_id=client_request_id or "",
         ):
@@ -2343,7 +2337,7 @@ def search_shared_memory(
         service, {"agent_id": agent_id}, transport_headers=transport_headers,
         allow_stdio_env_auth=allow_stdio_env_auth, resolved_identity=resolved_identity,
     )
-    with billing_scope(ctx, transport=_billing_transport()):
+    with billing_scope(ctx, transport=billing_transport(default="mcp")):
         return service.search_shared_memory(
             ctx, query=query, space_ids=space_ids, kind=kind, top_k=top_k,
             max_context_tokens=max_context_tokens,

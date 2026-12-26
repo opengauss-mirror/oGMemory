@@ -6,12 +6,11 @@ import re
 from collections.abc import Callable
 from dataclasses import replace
 from pathlib import Path
-from time import perf_counter
 
 from flask import Blueprint, abort, jsonify, request, send_from_directory
 
 from core.errors import NodeNotFoundError
-from core.models import RequestContext, Role, SearchMemoryResult
+from core.models import RequestContext, Role
 from fs.sql_adapter.sql_context_fs import parse_uri
 from server.auth import AuthorizationError, ControlPlaneDisabledError, build_admin_target_context
 from server.mcp_resources import (
@@ -29,24 +28,10 @@ from server.mcp_tools import (
     _memory_list_cursor_key,
     _memory_node_summary,
 )
-from server.memory_search_gateway import (
-    memory_search_filters,
-    query_memory,
-    record_failed_search,
-    render_memory_search_response,
-    select_and_record_public_search,
-    validate_memory_query,
-)
+from server.memory_search_gateway import query_account_memory, query_memory
 from service.admin_directory import list_account_agents, list_account_users, require_admin_account
 from service.evidence_lifecycle import ensure_sources_active
-from service.memory_search import (
-    account_owner_targets,
-    account_search_context,
-    check_memory_search_quota,
-    record_memory_search,
-    search_agfs_account,
-    search_candidate_limit,
-)
+from service.memory_search import account_owner_targets
 from skills.artifact import canonical_skill_uri
 
 _TASK_STEPS = {
@@ -783,53 +768,16 @@ def _search_memories(service, actor, build_context, params):
                 service, actor, account_id=account_id, user_id=user_id, agent_id=agent_id
             )
         elif getattr(service._cfg, "storage_backend", None) == "agfs":
-            return _search_admin_agfs_account(service, actor, account_id, options)
+            return query_account_memory(service, actor, account_id, **options)
         else:
             target = _admin_search_context(service, actor, account_id)
             if not target.visible_owner_spaces:
-                if options["session_id"]:
-                    target = replace(target, session_id=options["session_id"])
-                return _empty_admin_account_search(service, target, options)
+                return query_account_memory(service, actor, account_id, empty_scope=True, **options)
     else:
         target = _search_member_context(build_context, user_id, agent_id)
     if options["session_id"]:
         target = replace(target, session_id=options["session_id"])
     return query_memory(service, agent_id=target.agent_id, request_context=target, **options)
-
-
-def _empty_admin_account_search(service, ctx, options):
-    """An empty authorized scope must not fall back to the actor's default scope."""
-    requested_types = validate_memory_query(service, **options, agent_id=None)
-    search_candidate_limit(service, options["query"], options["top_k"])
-    check_memory_search_quota(service, ctx)
-    started = perf_counter()
-    result = SearchMemoryResult(query=options["query"])
-    selected = select_and_record_public_search(service, ctx, result, requested_types, options["top_k"],
-                                                started=started, include_trace=True)
-    record_memory_search(service, ctx, request_id=result.request_id, top_k=options["top_k"], hit_count=0)
-    return render_memory_search_response(service, result, selected)
-
-
-def _search_admin_agfs_account(service, actor, account_id, options):
-    requested_types = validate_memory_query(service, **options, agent_id=None)
-    categories, directories = memory_search_filters(service, requested_types, bool(options["types"]))
-    started = perf_counter()
-    result = search_agfs_account(
-        service,
-        actor,
-        account_id,
-        query=options["query"],
-        top_k=options["top_k"],
-        categories=categories,
-        memory_directories=directories,
-        score_threshold=options["score_threshold"],
-        session_id=options["session_id"],
-        on_failure=lambda ctx: record_failed_search(service, ctx, requested_types, started=started),
-    )
-    metric_ctx = account_search_context(actor, account_id, options["session_id"])
-    selected = select_and_record_public_search(service, metric_ctx, result, requested_types, options["top_k"],
-                                                started=started)
-    return render_memory_search_response(service, result, selected, include_context_uri=True)
 
 
 def _admin_account_scope(service, actor, account_id):

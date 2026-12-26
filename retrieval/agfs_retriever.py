@@ -326,6 +326,7 @@ class AGFSRetrieval:
         target_uri: str | None = None,
         session_archive: dict | None = None,
         hints: dict | None = None,
+        rank_by_score: bool = False,
         score_threshold: float | None = None,
         mode: str = RetrieverMode.QUICK,
         fill_content_for_top_k: int = 0,
@@ -474,7 +475,6 @@ class AGFSRetrieval:
             hits = []
             identities = set()
             reason = "openGauss BM25 match" if native is not None else "AGFS literal match"
-            rank_by_score = bool((hints or {}).get("rank_memory_hits_by_score"))
             index_order = ({uri: order for order, uri in enumerate(indexed or ())}
                            if self._fts_bm25 and not projected_content and not rank_by_score else {})
             for score, uri, node, literal in sorted(

@@ -1518,6 +1518,7 @@ class ReadAPI:
         use_scene: bool | None = None,
         final_top_k: int | None = None,
         hints: dict | None = None,
+        rank_by_score: bool = False,
         query_vector: list[float] | None = None,
         _include_message_evidence: bool | None = None,
     ) -> SearchMemoryResult:
@@ -1549,6 +1550,7 @@ class ReadAPI:
                     **({"use_scene": use_scene} if use_scene is not None else {}),
                     final_top_k=final_top_k,
                     hints=hints,
+                    **({"rank_by_score": True} if rank_by_score else {}),
                     **({"query_vector": query_vector} if query_vector is not None else {}),
                 )
 
