@@ -2,19 +2,8 @@
 from enum import StrEnum
 
 from core.uri_parser import strip_l2_suffix
-
-
-def canonical_revision(block):
-    """Return a concrete canonical revision; missing/unversioned data fails closed."""
-    metadata = getattr(block, "metadata", None) or {}
-    value = metadata.get("version", metadata.get("canonical_revision"))
-    if isinstance(value, bool) or not isinstance(value, (int, str)):
-        return None
-    try:
-        revision = int(value)
-    except (TypeError, ValueError):
-        return None
-    return revision if revision > 0 else None
+from retrieval.error_policy import FATAL_READ_ERRORS
+from retrieval.node_revision import canonical_revision
 
 
 def matches_context_type(block, context_type):
@@ -52,6 +41,8 @@ def graph_snapshot_matches(block, metadata, ctx, read_node, *, recheck_target=Fa
                                                "superseded", "tombstoned", "expired"}
                     or not matches_context_type(current, context_type)):
                 return False
+    except FATAL_READ_ERRORS:
+        raise
     except Exception:
         return False
     return True

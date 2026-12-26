@@ -9,11 +9,8 @@ from enum import Enum
 from functools import partial
 from typing import Any
 
-from core.errors import OperationDeadlineExceededError
-from providers.token_tracker import UsagePersistenceError
+from retrieval.error_policy import FATAL_READ_ERRORS, FATAL_RETRIEVAL_ERRORS
 from retrieval.identity import canonical_uri, memory_identity, memory_unit_key
-
-FATAL_READ_ERRORS = (OperationDeadlineExceededError, UsagePersistenceError)
 
 
 def has_evidence_field_value(block) -> bool:
@@ -457,7 +454,7 @@ def select_evidence_entries(indexed_items, query, max_chars, *, embedder_factory
             scores = semantic_scores
             stats["ranking"] = "semantic"
             path = "semantic"
-        except (OperationDeadlineExceededError, UsagePersistenceError):
+        except FATAL_RETRIEVAL_ERRORS:
             raise
         except Exception as exc:
             stats.update(ranking="lexical", embedding_error=type(exc).__name__)

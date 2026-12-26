@@ -4,10 +4,13 @@ from unittest.mock import Mock
 
 import pytest
 
+import retrieval.node_revision as node_revision
 from core.errors import OperationDeadlineExceededError
 from core.models import RequestContext, RetrievedBlock
 from providers.token_tracker import UsagePersistenceError
+from retrieval import edge_retrieval_contract, error_policy, evidence_selector
 from retrieval.context_reader import ContextReader
+from retrieval.decision_documents import build_document
 from retrieval.decision_sources import invalid_passage_sources, passage_snapshot
 from retrieval.evidence_selector import has_evidence_field_value
 from service.api import ReadAPI
@@ -48,7 +51,8 @@ def test_summary_snapshot_checks_exact_uri_and_overview_without_body(field):
     key, alias = ("ctx://acct/note", None), ("ctx://acct/alias", None)
     block = RetrievedBlock(key[0], **{field: "summary"})
     snapshot = passage_snapshot(block)
-    assert snapshot is not None and snapshot.content == ""
+    assert snapshot is not None and snapshot.content is None
+    assert build_document("N00", snapshot) is None
     assert invalid_passage_sources({key: snapshot, alias: snapshot}, Mock(return_value={key: block, alias: block}), CTX) == set()
     malformed = replace(block, metadata=["malformed"])
     assert passage_snapshot(malformed) is passage_snapshot(replace(block, metadata=[])) is None
@@ -158,3 +162,58 @@ def test_has_evidence_field_value_and_snapshot_guards(field):
     assert not has_evidence_field_value(SimpleNamespace())
     assert passage_snapshot(empty) is not None
     assert passage_snapshot(plain) is passage_snapshot(replace(empty, metadata=["bad"])) is None
+
+
+def test_fatal_read_errors_single_source_and_compat_export():
+    assert error_policy.FATAL_RETRIEVAL_ERRORS == (OperationDeadlineExceededError, UsagePersistenceError)
+    assert set(error_policy.FATAL_RETRIEVAL_ERRORS).issubset(error_policy.FATAL_READ_ERRORS)
+    assert evidence_selector.FATAL_READ_ERRORS is error_policy.FATAL_READ_ERRORS
+
+
+@pytest.mark.parametrize("error", [OperationDeadlineExceededError("deadline"), UsagePersistenceError("ledger")])
+def test_graph_snapshot_matches_propagates_fatal_read_errors(error):
+    anchor = RetrievedBlock("ctx://acct/anchor", content_excerpt="a", metadata={"version": 1})
+    target = RetrievedBlock("ctx://acct/target", content_excerpt="t", metadata={"version": 2})
+    meta = {"graph_revision_bindings": {anchor.uri: 1, target.uri: 2}}
+    ok_read = Mock(return_value=anchor)
+    assert edge_retrieval_contract.graph_snapshot_matches(target, meta, CTX, ok_read) is True
+    ok_read.assert_called_once_with(anchor.uri, CTX)
+    assert edge_retrieval_contract.graph_snapshot_matches(target, meta, CTX, Mock(side_effect=OSError("io"))) is False
+    with pytest.raises(type(error)) as caught:
+        edge_retrieval_contract.graph_snapshot_matches(target, meta, CTX, Mock(side_effect=error))
+    assert caught.value is error
+
+
+@pytest.mark.parametrize("base_patch, changed_patch", [
+    pytest.param({"metadata": {"version": 1}}, {"metadata": {"version": 2}}, id="version"),
+    pytest.param({"metadata": {"canonical_revision": 1}}, {"metadata": {"canonical_revision": 2}}, id="canonical_revision"),
+    pytest.param({"metadata": {"status": "active"}}, {"metadata": {"status": "archived"}}, id="status"),
+    pytest.param({"metadata": {"lifecycle_status": "active"}}, {"metadata": {"lifecycle_status": "deleted"}}, id="lifecycle_status"),
+    pytest.param({"metadata": {"visibility": "visible"}}, {"metadata": {"visibility": "hidden"}}, id="visibility"),
+    pytest.param({}, {"abstract": "new abstract"}, id="abstract"),
+    pytest.param({}, {"overview": "new overview"}, id="overview"),
+    pytest.param({}, {"content_excerpt": "new body"}, id="content_excerpt"),
+    pytest.param({"content_excerpt": None}, {"content_excerpt": ""}, id="content_none_vs_empty"),
+])
+def test_passage_snapshot_detects_revision_lifecycle_and_text_changes(base_patch, changed_patch):
+    base = replace(RetrievedBlock("ctx://acct/note", abstract="abs", overview="ov", content_excerpt="body"), **base_patch)
+    changed = replace(base, **changed_patch)
+    key = (base.uri, None)
+    snapshot = passage_snapshot(base)
+    assert snapshot is not None and "content_excerpt" not in snapshot.metadata
+    assert invalid_passage_sources({key: snapshot}, Mock(return_value={key: base}), CTX) == set()
+    assert passage_snapshot(changed) != snapshot
+    assert invalid_passage_sources({key: snapshot}, Mock(return_value={key: changed}), CTX) == {key}
+
+
+@pytest.mark.parametrize("metadata, expected", [
+    ({"version": 3, "canonical_revision": 1}, 3), ({"canonical_revision": "2"}, 2), ({"version": True}, None),
+    ({"version": 0}, None), ({"version": -1}, None), ({"version": "bad"}, None), ({"version": 1.5}, None), ({}, None), (None, None),
+])
+def test_canonical_revision_handles_metadata_variants(metadata, expected):
+    assert node_revision.canonical_revision(SimpleNamespace(metadata=metadata)) == expected
+
+
+def test_canonical_revision_single_source_and_compat_export():
+    assert edge_retrieval_contract.canonical_revision is node_revision.canonical_revision
+    assert node_revision.canonical_revision.__module__ == node_revision.__name__
