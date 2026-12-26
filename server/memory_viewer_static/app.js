@@ -422,7 +422,7 @@ async function loadTree(verifiedScope = null, { checkReadiness = false } = {}) {
   const independentSpaces = state.view === 'spaces' && migrationRefresh && !waiting;
   if (independentSpaces) void loadSpacesView({ initialize: true });
   else if (state.view === 'spaces') {
-    if (waiting) showSpacesProbeStatus();
+    if (waiting) window.sharedSpaces?.showReadinessPending();
     else window.sharedSpaces?.notify('正在连接并读取团队空间…');
   }
   try {
@@ -2051,18 +2051,11 @@ elements.monitoringContent.addEventListener('click', (event) => {
 $('#monitoring-refresh').addEventListener('click', () => {
   if (!retryMigrationDirectory()) loadMonitoring();
 });
-function showSpacesProbeStatus() {
-  const feedback = $('#space-message');
-  const text = '正在检查目标状态…';
-  if (feedback.hidden || feedback.textContent !== text) {
-    window.sharedSpaces?.notify(text, false, { pending: true });
-  }
-}
 
 async function loadSpacesView({ initialize = false, manual = false } = {}) {
   // Until readiness is confirmed, the probe owns the refresh indicator.
   if (!migrationTargetReady && currentTreeLoad()?.waiting) {
-    showSpacesProbeStatus();
+    window.sharedSpaces?.showReadinessPending();
     setLoading(true);
     return;
   }

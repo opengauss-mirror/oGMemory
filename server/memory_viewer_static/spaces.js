@@ -215,13 +215,21 @@ window.sharedSpaces = (() => {
   }
 
   let messageTimer;
-  function message(text, error = false, {pending = false} = {}) {
-    clearTimeout(messageTimer);
+  let showingReadinessPending = false;
+
+  function showReadinessPending() {
+    message('正在检查目标状态…', false, { readinessPending: true });
+  }
+
+  function message(text, error = false, { readinessPending = false } = {}) {
     const target = $('#space-message');
+    if (readinessPending && showingReadinessPending && !target.hidden) return;
+    showingReadinessPending = readinessPending;
+    clearTimeout(messageTimer);
     target.textContent = text;
     target.hidden = !text;
     target.classList.toggle('error', error);
-    if (text && !error && !pending) messageTimer = setTimeout(() => { target.hidden = true; }, 6000);
+    if (text && !error && !readinessPending) messageTimer = setTimeout(() => { target.hidden = true; }, 6000);
   }
 
   function failure(error) {
@@ -1113,5 +1121,5 @@ window.sharedSpaces = (() => {
     if (migrationStale || (!model.pagers.space && !body.querySelector('[data-space-form]'))) return load();
   }
 
-  return { initialize, load, reset, guardNavigation, suspendMigration, staleNotice, notify: message };
+  return { initialize, load, reset, guardNavigation, suspendMigration, staleNotice, showReadinessPending, notify: message };
 })();

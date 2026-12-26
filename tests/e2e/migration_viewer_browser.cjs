@@ -1408,6 +1408,11 @@ for (const directory of ['ready', 'offline', 'maintenance', 'probe-from-memory',
     await page.locator('.app-sidebar [data-view="spaces"]').click();
     assert(await feedback.evaluate((node, original) => node.firstChild === original, announcement));
     await announcement.dispose();
+    // Identical error text is not a pending announcement.
+    await page.evaluate(() => window.sharedSpaces.notify('正在检查目标状态…', true));
+    await page.locator('.app-sidebar [data-view="spaces"]').click();
+    assert.equal(await feedback.evaluate(node => node.classList.contains('error')), false);
+    assert.equal(await feedback.textContent(), '正在检查目标状态…');
     assert.equal(memberLists, 0);
     assert.equal(await refresh.getAttribute('aria-busy'), 'true');
     assert.equal(await refresh.getAttribute('aria-label'), label);
