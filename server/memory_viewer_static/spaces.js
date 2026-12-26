@@ -180,8 +180,8 @@ window.sharedSpaces = (() => {
     const edits = changedEdits();
     const draft = edits.forms.length || edits.otherDrafts;
     message(draft
-      ? '迁移后团队空间数据已失效。未保存的更改已保留；请在目标业务开放后点击刷新，并确认放弃更改。'
-      : '迁移后团队空间数据待刷新，请在目标业务开放后点击刷新。', true);
+      ? '迁移后团队空间数据已失效。未保存的更改已保留；点击刷新可重试。目标开放后可复制草稿，确认放弃后可重新加载。'
+      : '迁移后团队空间数据待刷新，点击刷新可重试。', true);
     showDraftCopy(edits);
   }
 

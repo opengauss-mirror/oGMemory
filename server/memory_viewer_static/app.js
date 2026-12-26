@@ -93,6 +93,7 @@ const state = {
 let activeTreeLoad = null;
 let migrationDirectoryError = '';
 let migrationTargetReady = true;
+let migrationReadinessNeedsProbe = false;
 const apiKeyChannel = typeof BroadcastChannel === 'function'
   ? new BroadcastChannel(API_KEY_CHANNEL_NAME)
   : null;
@@ -130,6 +131,7 @@ function setApiKey(value) {
   apiKeySyncRequestId = null;
   const changed = value.trim() !== state.apiKey;
   if (changed) {
+    if (!migrationTargetReady) migrationReadinessNeedsProbe = true;
     state.accountRequestId += 1;
     window.sharedSpaces?.reset();
     window.tenantAdmin?.reset();
@@ -218,8 +220,8 @@ function viewerScopeUrl(includeAgents = state.view !== 'tenants') {
   return apiUrl('/api/v1/memory-viewer/scope', { includeAgents: includeAgents ? '' : 'false' });
 }
 
-function loadCurrentScope(verifiedScope = null) {
-  return state.view === 'knowledge' ? loadKnowledgeScope(verifiedScope) : loadTree(verifiedScope);
+function loadCurrentScope(verifiedScope = null, options = {}) {
+  return state.view === 'knowledge' ? loadKnowledgeScope(verifiedScope) : loadTree(verifiedScope, options);
 }
 
 function setKnowledgeSetupRequired(required) {
@@ -306,9 +308,12 @@ function renderDirectoryRefreshStatus() {
   const status = $('#directory-refresh-status');
   status.hidden = !migrationTreeInvalidated() || !viewNeedsDirectory();
   status.dataset.state = migrationDirectoryError ? 'error' : 'pending';
+  const waitingMessage = migrationReadinessNeedsProbe
+    ? '目标业务尚未确认开放，请点击刷新重试。'
+    : '目标业务尚未确认开放，请在导入导出刷新任务状态。';
   const message = migrationDirectoryError
     ? '目录刷新失败：' + migrationDirectoryError + '，请刷新重试。'
-    : migrationTargetReady ? '正在刷新记忆目录…' : '目标业务尚未确认开放，请在导入导出刷新任务状态。';
+    : migrationTargetReady ? '正在刷新记忆目录…' : waitingMessage;
   if (status.textContent !== message) status.textContent = message;
 }
 
@@ -318,7 +323,9 @@ function retryMigrationDirectory() {
   if (!migrationTreeInvalidated() || !viewNeedsDirectory()) return false;
   const loadingTree = activeTreeLoad?.requestId === state.treeRequestId
     && activeTreeLoad.accountRequestId === state.accountRequestId;
-  if (migrationTargetReady && !loadingTree) void loadTree();
+  if ((migrationTargetReady || migrationReadinessNeedsProbe) && !loadingTree) {
+    void loadTree(null, { checkReadiness: migrationReadinessNeedsProbe });
+  }
   return true;
 }
 
@@ -378,9 +385,10 @@ function clearMigrationDirectory() {
   elements.revealCurrent.disabled = true;
 }
 
-async function loadTree(verifiedScope = null) {
+async function loadTree(verifiedScope = null, { checkReadiness = false } = {}) {
   const migrationRefresh = migrationTreeInvalidated();
-  if (migrationRefresh && !migrationTargetReady) return;
+  const waiting = !migrationTargetReady;
+  if (waiting && !checkReadiness) return;
   const migrationRevision = state.migrationRevision;
   const requestId = ++state.treeRequestId;
   const accountRequestId = ++state.accountRequestId;
@@ -397,7 +405,9 @@ async function loadTree(verifiedScope = null) {
   setLoading(true);
   if (state.view === 'spaces' && !migrationRefresh) window.sharedSpaces?.notify('正在连接并读取团队空间…');
   try {
-    const scope = verifiedScope || await fetchJson(viewerScopeUrl(), requestOptions);
+    // A fresh business read verifies availability using the current identity.
+    const scope = (!waiting && verifiedScope) || await fetchJson(viewerScopeUrl(), requestOptions);
+    if (requestId !== state.treeRequestId || accountRequestId !== state.accountRequestId) return;
     const adminMode = Boolean(scope.admin_mode);
     const tenantOnly = adminMode && state.view === 'tenants';
     const body = tenantOnly
@@ -406,6 +416,10 @@ async function loadTree(verifiedScope = null) {
         ? await fetchJson(apiUrl('/api/v1/memory-viewer/admin/tree', { accountId: state.accountId }), requestOptions)
         : publicTree(scope);
     if (requestId !== state.treeRequestId || accountRequestId !== state.accountRequestId) return;
+    if (waiting) {
+      migrationTargetReady = true;
+      migrationReadinessNeedsProbe = false;
+    }
     state.adminMode = adminMode;
     if (tenantOnly) state.tenantDirectoryChanged = true;
     if (state.tenantScope?.role !== scope.role || state.tree?.account_id !== body.account_id
@@ -436,7 +450,7 @@ async function loadTree(verifiedScope = null) {
     renderDashboard();
     loadInventories(body.accounts || []);
     setConnection(true);
-    if (state.view === 'spaces' && !migrationRefresh) await window.sharedSpaces?.initialize();
+    if (state.view === 'spaces') await window.sharedSpaces?.initialize();
     if (state.view === 'tenants') {
       elements.account.closest('.scope-switcher').hidden = true;
       elements.pageTitle.textContent = tenantNav.textContent;
@@ -450,6 +464,7 @@ async function loadTree(verifiedScope = null) {
     if (state.view === 'billing' && !resumedBilling) window.billingPanel?.load();
   } catch (error) {
     if (requestId !== state.treeRequestId || accountRequestId !== state.accountRequestId) return;
+    if (waiting && error.status === 503 && (error.code || error.message) === 'migration_maintenance') return;
     const message = error.name === 'TimeoutError' ? '连接超时，请检查服务状态后刷新。' : error.message;
     if (migrationTreeInvalidated()) {
       migrationDirectoryError = message;
@@ -1655,6 +1670,7 @@ window.addEventListener('message', event => {
   if (message?.type === 'memory-migration:target-updated') {
     state.migrationRevision += 1;
     migrationTargetReady = message.targetReady === true;
+    if (migrationTargetReady) migrationReadinessNeedsProbe = false;
     migrationDirectoryError = '';
     invalidateMigrationPanels();
     renderDirectoryRefreshStatus();
@@ -1669,6 +1685,7 @@ window.addEventListener('message', event => {
   }
   if (message?.type === 'memory-migration:target-ready' && !migrationTargetReady) {
     migrationTargetReady = true;
+    migrationReadinessNeedsProbe = false;
     renderDirectoryRefreshStatus();
     refreshAfterMigration();
     return;
@@ -2008,7 +2025,7 @@ elements.knowledgeSetupRetry.addEventListener('click', () => {
 });
 elements.refresh.addEventListener('click', () => {
   if (state.view === 'spaces') {
-    if (!migrationTargetReady) void refreshSpaces();
+    if (!migrationTargetReady) void loadTree(null, { checkReadiness: true });
     else window.sharedSpaces.guardNavigation(refreshSpaces, elements.refresh, { draftAction: 'refresh' });
   }
   else if (retryMigrationDirectory()) return;
@@ -2213,11 +2230,12 @@ $('#settings-form').addEventListener('submit', async (event) => {
     if (!elements.settings.open || controller.signal.aborted) return;
     const applySettings = () => {
       if (!elements.settings.open || controller.signal.aborted) return;
+      const changed = candidate !== state.apiKey;
       setApiKey(candidate);
       if (knowledgeView && !scope) setConnection(true);
       apiKeyChannel?.postMessage({ type: 'update', apiKey: state.apiKey });
       elements.settings.close();
-      loadCurrentScope(scope);
+      loadCurrentScope(scope, { checkReadiness: changed });
     };
     if (state.view === 'spaces' && candidate !== state.apiKey) {
       await window.sharedSpaces.guardNavigation(applySettings, event.submitter, { draftAction: 'identity' });
@@ -2261,7 +2279,7 @@ async function requestApiKeyUpdate(candidate) {
     const { apiKey, broadcast } = pending.candidate;
     setApiKey(apiKey);
     if (broadcast) apiKeyChannel?.postMessage({ type: 'update', apiKey: state.apiKey });
-    loadCurrentScope();
+    loadCurrentScope(null, { checkReadiness: true });
     mountBotFrame();
   };
   if (!shouldApply()) return;

@@ -1113,6 +1113,10 @@ for (const dirty of [false, true]) {
       return migration.api(route, endpoint);
     }, {}, '/memory-viewer/');
     await page.locator('#hierarchy-tree').getByText('tester', {exact:true}).waitFor();
+    await page.route(url => url.pathname === '/api/v1/memory-viewer/scope', route =>
+      migration.completed && !gateOpen
+        ? route.fulfill({status:503,json:{error:'migration_maintenance'}})
+        : route.fulfill({json:{account_id:'test',user_id:'tester',agents:[]}}));
     let freshReads = 0;
     await page.route(url => url.pathname.startsWith('/management/spaces'), route => {
       const url = new URL(route.request().url());
@@ -1141,7 +1145,7 @@ for (const dirty of [false, true]) {
       assert.equal(await page.locator('.space-delete-dialog').count(), 0);
       assert.equal(await page.locator('[data-member-role="user:old-member"]').inputValue(), 'manager');
       gateOpen = true;
-      await page.frameLocator('#migration-frame').locator('#retry-status').evaluate(button => button.click());
+      await page.locator('#refresh-button').click();
       await page.waitForFunction(() => migrationTargetReady);
       const draftCopy = page.locator('#space-draft-copy textarea');
       await draftCopy.waitFor();
@@ -1166,6 +1170,66 @@ for (const dirty of [false, true]) {
   });
 }
 
+for (const initiallyReady of [true, false]) test('migration recovery loads only the new identity spaces / ready=' + initiallyReady, async t => {
+  const migration = pausedMigration(t, 'identity-switch-target', 'import', initiallyReady);
+  let businessOpen = initiallyReady;
+  let blockedReads = 0;
+  const page = await viewer(t, (route, endpoint) => {
+    if (route.request().headers()['x-api-key'] === 'member-key')
+      return route.fulfill({status:403,json:{error:'ROOT required'}});
+    if (endpoint === 'status' && migration.completed && !initiallyReady)
+      return route.fulfill({status:503,json:{error:'状态暂不可用'}});
+    return migration.api(route, endpoint);
+  }, {}, '/memory-viewer/');
+  await page.locator('#hierarchy-tree').getByText('tester', {exact:true}).waitFor();
+  await page.route(url => url.pathname === '/api/v1/memory-viewer/scope', route => {
+    const member = route.request().headers()['x-api-key'] === 'member-key';
+    if (member && !businessOpen) {
+      blockedReads++;
+      return route.fulfill({status:503,json:{error:'migration_maintenance'}});
+    }
+    return route.fulfill({json:{account_id:'test',user_id:member ? 'member' : 'tester',agents:[]}});
+  });
+  const details = [];
+  await page.route(url => url.pathname.startsWith('/management/spaces'), route => {
+    const url = new URL(route.request().url());
+    const member = route.request().headers()['x-api-key'] === 'member-key';
+    const space = {space_id:member ? 'member-team' : 'original-team',name:member ? 'Member Team' : 'Original Team',
+      owner_user_id:member ? 'member' : 'tester',authz_rev:1,members:[],sources:[]};
+    if (url.pathname.endsWith('/permissions')) return route.fulfill({json:{capabilities:{}}});
+    if (url.pathname !== '/management/spaces') return route.fulfill({json:{items:[]}});
+    if (url.searchParams.has('space_id')) {
+      details.push([member,url.searchParams.get('space_id')]);
+      return route.fulfill({json:{space}});
+    }
+    return route.fulfill({json:{items:[space]}});
+  });
+  await migration.open(page);
+  await page.locator('.app-sidebar [data-view="spaces"]').click();
+  await page.locator('#space-header').getByText('Original Team').waitFor();
+  migration.release();
+  await page.waitForFunction(() => migrationTreeInvalidated());
+  await page.evaluate(() => {
+    const channel = new BroadcastChannel('ogmemory-viewer-api-key-sync');
+    channel.postMessage({type:'update',apiKey:'member-key'});
+    channel.close();
+  });
+  if (!initiallyReady) {
+    await page.waitForFunction(() => sessionStorage.getItem('ogmemory-viewer-api-key') === 'member-key');
+    await page.waitForFunction(() => !document.querySelector('#refresh-button').classList.contains('loading'));
+    assert.equal(blockedReads, 1);
+    assert.equal(await page.getByText('Original Team',{exact:true}).count(), 0);
+    assert.equal(await page.locator('#space-picker option').filter({hasText:'Member Team'}).count(), 0);
+    businessOpen = true;
+    await page.locator('#refresh-button').click();
+  }
+  await page.locator('#space-header').getByText('Member Team').waitFor();
+  assert.equal(await page.locator('#space-picker option:checked').textContent(), 'Member Team');
+  assert.equal(await page.getByText('Original Team',{exact:true}).count(), 0);
+  assert(details.some(([member,id]) => member && id === 'member-team'));
+  assert(!details.some(([member,id]) => member && id === 'original-team'));
+});
+
 for (const initiallyReady of [false, true]) test('stale ACL draft identifies team and memory and describes refresh versus leave / ready=' + initiallyReady, async t => {
   const migration = pausedMigration(t, 'acl-target', 'import', initiallyReady);
   let gateOpen = initiallyReady;
@@ -1175,6 +1239,10 @@ for (const initiallyReady of [false, true]) test('stale ACL draft identifies tea
     return migration.api(route, endpoint);
   }, {}, '/memory-viewer/');
   await page.locator('#hierarchy-tree').getByText('tester', {exact:true}).waitFor();
+  await page.route(url => url.pathname === '/api/v1/memory-viewer/scope', route =>
+    migration.completed && !gateOpen
+      ? route.fulfill({status:503,json:{error:'migration_maintenance'}})
+      : route.fulfill({json:{account_id:'test',user_id:'tester',agents:[]}}));
   await page.route(url => url.pathname.startsWith('/management/spaces'), route => {
     const url = new URL(route.request().url());
     const space = {space_id:'team-id',name:'同名团队',owner_user_id:'tester',
@@ -1205,7 +1273,7 @@ for (const initiallyReady of [false, true]) test('stale ACL draft identifies tea
     assert.equal(await page.locator('#space-draft-copy').count(), 0);
     await dialog.getByRole('button', {name:'保留草稿'}).click();
     gateOpen = true;
-    await page.frameLocator('#migration-frame').locator('#retry-status').evaluate(button => button.click());
+    await page.locator('#refresh-button').click();
   }
   const copy = page.locator('#space-draft-copy textarea');
   await copy.waitFor();
