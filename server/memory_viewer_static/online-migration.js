@@ -7,6 +7,7 @@ let pendingSubmission = JSON.parse(sessionStorage.getItem('ogmemory-migration-pe
 const requestId = () => '10000000-1000-4000-8000-100000000000'.replace(/[018]/g, c => (Number(c) ^ crypto.getRandomValues(new Uint8Array(1))[0] & 15 >> Number(c) / 4).toString(16));
 let downloadEndpoint = '', archiveName = '', artifactId = null, preflightId = null, activeJob = null, requestBusy = false;
 let latestImportAt = 0, preflightAt = 0;
+let checkingVisiblePlan = false;
 let uncertain = false, pollGeneration = 0, statusRequest = 0, historySelection = 0;
 const phases = {queued:'等待执行', validating:'预检', snapshotting:'创建快照', exporting:'打包', preparing:'准备数据', resolving:'处理记忆冲突', restoring:'写入数据', reindexing:'构建索引', verifying:'校验结果', publishing:'恢复业务', draining:'暂停目标业务', backing_up:'备份原数据', planning:'检查合并条件', merging:'合并记忆', recovering:'恢复备份', complete:'完成', interrupted:'进程中断'};
 const kinds = {export:'导出', preflight:'预检', import:'导入', recover:'恢复'};
@@ -46,14 +47,17 @@ function clearDrainAnnouncement() {
 el('drain-details').ontoggle = event => {
   if (!event.currentTarget.open) clearDrainAnnouncement();
 };
+function migrationBusy() {
+  return requestBusy || activeJob !== null || uncertain || checkingVisiblePlan;
+}
 function controls() {
-  const locked = requestBusy || activeJob !== null || uncertain || pendingSubmission !== null;
+  const locked = migrationBusy() || pendingSubmission !== null;
   el('recover').disabled = locked || el('recover').hidden;
   const blocked = locked || maintenanceTask !== null;
   const allowRetry = pendingSubmission && pendingSubmission.request_id === retryableRequest &&
     (pendingSubmission.kind !== 'recover' || !el('recover').hidden);
   el('retry-submit').hidden = !allowRetry;
-  el('retry-submit').disabled = requestBusy || uncertain || activeJob !== null || !allowRetry;
+  el('retry-submit').disabled = migrationBusy() || !allowRetry;
   if (allowRetry) el('retry-submit').textContent = '重试' + kinds[pendingSubmission.kind];
   el('retry-status').disabled = requestBusy;
   el('export').disabled = blocked;
@@ -143,6 +147,33 @@ function expireStalePlan() {
   el('upload').textContent = `目标已完成新的导入，原预检已过期。请重新预检迁移包 ${artifactId}。`;
   controls();
 }
+// A read can supersede another status check, including a retry after a failed
+// read. Never interrupt a submission, a running job or receipt reconciliation.
+function canRecheckPlan() {
+  return preflightId && !requestBusy && activeJob === null && !pendingSubmission;
+}
+function recheckVisiblePlan() {
+  if (document.hidden || !canRecheckPlan()) return;
+  if (uncertain) el('error').textContent = '';
+  refresh({showLatest:false}).catch(handlePollError);
+}
+
+if (typeof window !== 'undefined') {
+  document.addEventListener('visibilitychange', recheckVisiblePlan);
+  window.addEventListener('pageshow', event => {
+    if (event.persisted) recheckVisiblePlan();
+  });
+  if (window.parent === window) {
+    window.addEventListener('focus', recheckVisiblePlan);
+  } else {
+    // Hiding the containing frame does not change document.visibilityState.
+    const visibility = new IntersectionObserver(entries => {
+      if (entries.at(-1).isIntersecting) recheckVisiblePlan();
+    });
+    visibility.observe(document.documentElement);
+  }
+}
+
 function observeImport(job) {
   if (job.kind === 'import' && job.status === 'succeeded' && Number.isFinite(job.created_at)) {
     latestImportAt = Math.max(latestImportAt, job.created_at);
@@ -223,6 +254,10 @@ async function resolveMissingSubmission(submission, current) {
 }
 async function refresh({resume = true, showLatest = true, key, recheckGate = true} = {}) {
   const generation = pollGeneration, request = ++statusRequest, selectionAtStart = historySelection;
+  if (canRecheckPlan()) {
+    checkingVisiblePlan = true;
+    controls();
+  }
   const current = () => generation === pollGeneration && request === statusRequest;
   const options = {signal:AbortSignal.timeout(30000)};
   if (key !== undefined) options.headers = {'X-API-Key':key};
@@ -238,6 +273,7 @@ async function refresh({resume = true, showLatest = true, key, recheckGate = tru
   el('reconnect').hidden = true;
   el('login-panel').hidden = true;
   uncertain = false;
+  checkingVisiblePlan = false;
   el('operations').hidden = false;
   el('export-directory').textContent = data.export_directory ? '服务端导出目录：' + data.export_directory : '';
   connectionSummary = `已连接 · ${data.storage.toUpperCase()} 内容存储 · ${data.vector === 'none' ? '无 Embedding 检索' : data.vector + ' 向量存储'}`;
@@ -330,7 +366,7 @@ async function refresh({resume = true, showLatest = true, key, recheckGate = tru
     parts.push(entry.id.slice(0,8));
     button.textContent = parts.join(' · ');
     button.onclick = async () => {
-      if (activeJob || requestBusy || uncertain || pendingSubmission?.kind === 'import') { fail(new Error('请先等待当前任务结束，或刷新任务状态。')); return; }
+      if (migrationBusy() || pendingSubmission?.kind === 'import') { fail(new Error('请先等待当前任务结束，或刷新任务状态。')); return; }
       const selection = ++historySelection, generation = pollGeneration;
       const selected = () => selection === historySelection && generation === pollGeneration;
       let job;
