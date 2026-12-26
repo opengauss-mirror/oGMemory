@@ -25,7 +25,7 @@ from core.models import (
 )
 from core.operation_deadline import check_deadline
 from retrieval.context_reader import ContextReader
-from retrieval.identity import memory_identity, memory_unit_key
+from retrieval.identity import canonical_uri, memory_identity, memory_unit_key
 from retrieval.temporal import ISO_DATE as _ISO_DATE
 from retrieval.temporal import date_tokens as _date_tokens
 from retrieval.visibility import visible_before_deadline
@@ -264,10 +264,21 @@ class ResultRanker:
             ranked, filled = self._read_visible_prefix(ranked, limit, limit, context_reader, ctx)
             if graph_hits:
                 graph_keys = [(hit.uri, memory_unit_key(hit.metadata) or None) for hit in graph_hits]
+                check_deadline()
                 graph_bodies = context_reader.read_many(graph_keys, ctx)
+                check_deadline()
                 graph_hits = [hit for hit, key in zip(graph_hits, graph_keys, strict=True)
                               if self._has_snapshot(graph_bodies[key], strict=True, unit_key=key[1])]
                 filled.update(graph_bodies)
+        elif ctx is not None and getattr(context_reader, "supports_batch_visibility", False) is True:
+            uris = [item.hit.uri for item in ranked] + [hit.uri for hit in graph_hits]
+            check_deadline()
+            allowed = context_reader.visible_uris(uris, ctx)
+            check_deadline()
+            ranked = [item for item in ranked if item.hit.uri in allowed]
+            if direct_evidence_reserve is None and typed_query.top_k >= 0:
+                ranked = ranked[:typed_query.top_k]
+            graph_hits = [hit for hit in graph_hits if hit.uri in allowed]
         elif ctx is not None and callable(is_visible):
             if (direct_evidence_reserve is None and not graph_hits
                     and not self.cfg.expand_hierarchy and not self.cfg.enable_graph_expansion
@@ -364,7 +375,7 @@ class ResultRanker:
         if self._relation_store and ctx:
             for block in blocks:
                 try:
-                    block.relations = self._relation_store.get_one_hop(block.uri, ctx, limit=3)
+                    block.relations = self._relation_store.get_one_hop(canonical_uri(block.uri), ctx, limit=3)
                 except Exception as exc:
                     logger.debug("relation fetch failed for %s: %s", block.uri, exc)
 

@@ -199,7 +199,6 @@ class TestGetOneHop:
     def setup_method(self):
         """Set up test fixtures."""
         self.mock_client = Mock()
-        self.store = AGFSRelationStore(self.mock_client)
         self.ctx = RequestContext(
             account_id="test-account",
             user_id="user-123",
@@ -207,6 +206,27 @@ class TestGetOneHop:
             session_id="session-789",
             trace_id="trace-abc",
         )
+
+        self.store = AGFSRelationStore(self.mock_client, fs=Mock())
+        self.store._fs.exists.return_value = True
+
+    @pytest.mark.parametrize("broken", [True, False])
+    @pytest.mark.parametrize("injected", [True, False])
+    def test_raw_edges_and_active_neighbors(self, injected, monkeypatch, broken):
+        from core.errors import NodeBrokenError
+
+        fs = self.store._fs
+        if not injected:
+            monkeypatch.setattr("fs.agfs_adapter.agfs_context_fs.AGFSContextFS", lambda client, prefix: fs)
+            self.store = AGFSRelationStore(self.mock_client)
+        source = "ctx://test-account/users/user-123/memories/profile"
+        old, live = [source.rsplit("/", 1)[0] + "/entities/" + key for key in ("old", "live")]
+        rows = [dict(from_uri=source, to_uri=u, relation_type="related", weight=w, reason="")
+                for u, w in [(old, 1.), (live, .5)]]
+        self.mock_client.read.return_value = json.dumps(rows).encode()
+        fs.exists.side_effect = [NodeBrokenError(old) if broken else False, True]
+        assert [e.to_uri for e in self.store.get_edges(source, self.ctx)] == [old, live]
+        assert [e.to_uri for e in self.store.get_one_hop(source, self.ctx, limit=1)] == [live]
 
     def test_returns_top_n_by_weight(self):
         """get_one_hop returns edges sorted by weight, limited to N."""

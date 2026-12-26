@@ -10,7 +10,9 @@ import math
 
 from core.errors import AccessDeniedError, NodeBrokenError, NodeNotFoundError
 from core.models import IndexRecord, RelationNeighbor
+from core.tenant_scope import tenant_scope
 from core.uri_parser import strip_l2_suffix
+from providers.tenant_index import index_scope
 from retrieval.graph_retriever import OneHopRetriever
 from retrieval.edge_retrieval_contract import graph_snapshot_matches, matches_context_type
 from retrieval.graph_selection import (
@@ -78,7 +80,8 @@ class GraphSupplement:
         ids = [IndexRecord.generate_id(u, level) for u, level in
                ((uri, 0), (uri, 1), (uri.rstrip("/")+"/content.md", 2))]
         batch = getattr(self.index, "get_records", None)
-        records = batch(ids) if batch is not None else [getter(i) for i in ids]
+        with tenant_scope(index_scope({"account_id": ctx.account_id, "owner_space": block.owner_space})):
+            records = batch(ids) if batch is not None else [getter(i) for i in ids]
         for record in records:
             if record is None:
                 continue
