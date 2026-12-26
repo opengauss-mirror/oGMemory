@@ -31,6 +31,14 @@ class SlotContent:
             self.cached_at = datetime.now(timezone.utc).isoformat()
 
 
+@dataclass(frozen=True)
+class InjectionSnapshot:
+    """Pending topic injection batch and its topic generation."""
+
+    pending_hits: list[SeedHit] | None
+    epoch: int
+
+
 class SessionTopicBuffer:
     """Session-level cache for fixed slots and prefetch results.
 
@@ -122,15 +130,15 @@ class SessionTopicBuffer:
         with self._injection_lock:
             return self._pending_injection
 
-    def injection_snapshot(self) -> tuple[list[SeedHit] | None, int]:
+    def injection_snapshot(self) -> InjectionSnapshot:
         """Capture the pending batch and its topic generation."""
         with self._injection_lock:
-            return self._pending_injection, self._injection_epoch
+            return InjectionSnapshot(self._pending_injection, self._injection_epoch)
 
-    def consume_injection(self, snapshot: tuple[list[SeedHit] | None, int], delivered_uris: list[str],
+    def consume_injection(self, snapshot: InjectionSnapshot, delivered_uris: list[str],
                           *, delivered_units: list[dict] | None = None) -> None:
         """Confirm rendered entries while preserving a newer prefetch batch."""
-        hits, epoch = snapshot
+        hits, epoch = snapshot.pending_hits, snapshot.epoch
         delivered = {memory_identity(uri) for uri in delivered_uris}
         delivered.update(memory_identity(unit["uri"], unit) for unit in delivered_units or [])
         with self._injection_lock:

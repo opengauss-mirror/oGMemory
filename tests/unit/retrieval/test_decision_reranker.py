@@ -749,7 +749,11 @@ def test_compose_preserves_native_skill_rendering_and_byte_admission(compose_cas
 @pytest.mark.parametrize(
     "mode,model,enabled",
     [(mode, "jev-1.14.0", True) for mode in (None, "failure", "empty")]
-    + [(None, "multilingual", True), (None, "jev-1.14.0", False)],
+    + [
+        (None, "multilingual", True),
+        (None, "jev-1.14.0", False),
+        ("read_failure", "multilingual", True),
+    ],
 )
 def test_unit_delivery_preserves_unread_whole_topic(compose_case, mode, model, enabled):
     case = compose_case(model=model, mode=mode, enabled=enabled, scores=[0.8] * 15)
@@ -758,9 +762,18 @@ def test_unit_delivery_preserves_unread_whole_topic(compose_case, mode, model, e
     case.blocks[:] = [replace(shared, content_excerpt="Delivered K1", metadata={"unit_key": "K1"})]
     case.blocks.extend(
         replace(whole, uri=f"ctx://a/resources/fill{i}", content_excerpt=f"Filler {i}")
-        for i in range(14)
+        for i in range(13 if mode == "read_failure" else 14)
     )
     case.prefetch([whole, case.blocks[0]], case.blocks)
+    read_memory = case.api.read_memory.side_effect
+    if mode == "read_failure":
+
+        def read(uri, ctx, unit_key=None):
+            if uri == shared.uri and unit_key is None:
+                raise OSError("whole node unavailable")
+            return read_memory(uri, ctx, unit_key=unit_key)
+
+        case.api.read_memory.side_effect = read
     result = case.svc.compose(case.params)
     assert "Delivered K1" in result["retrievedEvidence"]
     assert "Unread whole topic" not in result["retrievedEvidence"]
@@ -773,11 +786,20 @@ def test_unit_delivery_preserves_unread_whole_topic(compose_case, mode, model, e
         assert not case.requests and "decision_rerank" not in result["stats"]
     topic = case.svc.get_session_manager().get_topic_buffer("session")
     assert topic.was_injected(shared.uri, {"unit_key": "K1"})
-    protected = enabled and model == "jev-1.14.0"
+    protected = enabled
     assert topic.was_injected(shared.uri) is (not protected)
     pending = topic.get_pending_injection() or []
     assert [h.metadata.get("unit_key", "") for h in pending] == ([""] if protected else [])
+    if mode == "read_failure":
+        assert not case.svc._cfg.decision.supports_retrieval_capacity()
+        delivery = result["stats"]["evidence_delivery"]
+        source = next(s for s in delivery["sources"] if s["uri"] == shared.uri and not s.get("unit_key"))
+        assert source["reason"] == "read_failed"
+        assert delivery["delivered_units"] == [{"uri": shared.uri, "unit_key": "K1"}]
+        assert not topic.was_injected(shared.uri)
+        assert [h.metadata.get("unit_key", "") for h in pending] == [""]
     case.svc._cfg.retrieval_decision_rerank_enabled = False
+    case.api.read_memory.side_effect = read_memory
     case.blocks[:] = [whole]
     followup = case.svc.compose(case.params)
     assert "Unread whole topic" in followup["retrievedEvidence"]

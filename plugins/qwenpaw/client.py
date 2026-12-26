@@ -11,6 +11,7 @@ from datetime import UTC, datetime
 import httpx
 
 logger = logging.getLogger(__name__)
+COMPACT_WAIT_POLL_INTERVAL = 0.1
 _SECRET = re.compile(r"(?i)(authorization|cookie|password|passwd|secret|token|api[_-]?key)")
 _TEXT_SECRET = re.compile(
     r"(?im)(?:\b(?:authorization|proxy-authorization|cookie|set-cookie)[\"']?\s*[:=]\s*[^\r\n]+|"
@@ -67,6 +68,42 @@ def memory_context(result):
             if isinstance(result.get(key), str) and result[key].strip()
         ]
     )[:64000]
+
+
+class CompactionWaitError(RuntimeError):
+    """The session could not become idle within the client's compaction budget."""
+
+
+async def _wait_before_compaction_attempt(client, identity):
+    """Wait until the session is idle or ready for lifecycle compaction recovery."""
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + client.write_timeout
+    try:
+        async with asyncio.timeout_at(deadline):
+            while True:
+                remaining = deadline - loop.time()
+                if remaining <= 0:
+                    raise TimeoutError
+                payload = {"timeoutSeconds": remaining, "drainOutbox": False, "waitOutbox": False}
+                result = await client.post("/api/v1/call/wait_until_idle", identity, payload, timeout=remaining)
+                remaining = deadline - loop.time()
+                if remaining <= 0:
+                    raise TimeoutError
+                if result.get("idle") is True:
+                    return
+                if result.get("retryable") is False:
+                    raise CompactionWaitError("oGMemory idle wait is not retryable")
+                if result.get("reason") == "lifecycle_recovery_pending" and result.get("retryable") is True:
+                    return
+                await asyncio.sleep(min(COMPACT_WAIT_POLL_INTERVAL, remaining))
+    except (TimeoutError, httpx.TimeoutException) as exc:
+        raise CompactionWaitError("oGMemory idle wait timed out") from exc
+
+
+async def compact_after_wait(client, identity):
+    """Wait for pre-compaction readiness, then submit ``/api/v1/compact``."""
+    await _wait_before_compaction_attempt(client, identity)
+    await client.post("/api/v1/compact", identity)
 
 
 class MemoryClient:

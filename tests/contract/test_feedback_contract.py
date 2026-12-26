@@ -28,16 +28,17 @@ def test_http_feedback_cross_account_denied_before_write(tmp_path, monkeypatch):
 
 
 def test_http_feedback_cannot_reference_foreign_manifest(monkeypatch):
+    from tests.feedback_samples import fake_sql_feedback_store
+
     service = MemoryService(config=OgMemConfig(feedback_observation_enabled=True))
-    store = Mock()
-    store.get_manifest.side_effect = AccessDeniedError("feedback", "acct")
+    store, cur = fake_sql_feedback_store(fetchone=[None])
     service._get_feedback_store = lambda: store
     monkeypatch.setattr(http, "_get_service", lambda: service)
     payload = {"sessionId": "s", "agentId": "a", "assessment": {
         "subject_type": "item", "subject_id": "i", "item_id": "i", "retrieval_id": "foreign",
         "event_id": "e1", "verdict": "useful"}}
     assert http.app.test_client().post("/api/v1/feedback", json=payload).status_code == 403
-    store.save_assessment.assert_not_called()
+    assert not any("INSERT INTO feedback_log" in call.args[0] for call in cur.execute.call_args_list)
 
 
 def test_mcp_feedback_requires_write_tools_and_authenticated_context():

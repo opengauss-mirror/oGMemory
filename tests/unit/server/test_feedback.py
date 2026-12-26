@@ -60,8 +60,8 @@ def test_server_assigns_user_tier_and_requires_a_bound_host_for_receipts():
 
 @pytest.mark.parametrize("extra", [
     {"source_tier": "verifier"}, {"reward": 1}, {"release_state": "active"},
-    {"verifier_version": "admin"}, {"run_id": "wrong"}, {"source_ref": "ctx://else/traces/x"},
-    {"subject_type": "item", "item_id": "missing", "subject_id": "missing", "phase": ""},
+    {"verifier_version": "admin"}, {"source_ref": "ctx://else/traces/x"},
+    {"subject_type": "item", "item_id": "a", "subject_id": "a", "retrieval_id": "", "phase": "", "verdict": "useful"},
     {"phase": "fake"}, {"event_id": ""}, {"verdict": "retracted"}, {"observed_at": "invalid"},
 ])
 def test_invalid_client_assessments_fail_closed(extra):
@@ -166,12 +166,35 @@ def test_outcome_context_is_not_citable_and_preserves_old_source_hash(status, ve
 
 
 def test_feedback_may_only_reference_a_returned_item():
-    service, store, _ = service_with_store()
-    store.get_manifest.return_value = {"run_id": "run", "items": [{"item_id": "a", "returned": False}]}
+    from fs.sql_adapter.driver import decode_json_value
+    from tests.feedback_samples import fake_sql_feedback_store
+
+    service, _, _ = service_with_store()
+    manifest_row = {"run_id": "run", "items": [{"item_id": "a", "returned": True}, {"item_id": "b", "returned": False}]}
+    for bad in (
+        TASK | dict(run_id="wrong", subject_id="wrong"),
+        TASK | dict(subject_type="item", subject_id="b", item_id="b", phase="", verdict="useful"),
+        TASK | dict(subject_type="item", subject_id="missing", item_id="missing", phase="", verdict="useful"),
+    ):
+        store, _ = fake_sql_feedback_store(fetchone=[(manifest_row,), None])
+        service._get_feedback_store = lambda s=store: s
+        with pytest.raises(AccessDeniedError):
+            service.submit_feedback({"_ctx": CTX, "assessment": bad})
+    item_req = dict(event_id="e-item", subject_type="item", subject_id="a", item_id="a", retrieval_id="r1", verdict="useful")
+    store, cur = fake_sql_feedback_store(fetchone=[(manifest_row,), None, (1,), None])
+    service._get_feedback_store = lambda: store
+    saved = service.submit_feedback({"_ctx": CTX, "assessment": item_req})
+    assert saved["ok"] is True
+    insert_args = next(c.args[1] for c in cur.execute.call_args_list if "INSERT INTO feedback_log" in c.args[0])
+    insert_payload = getattr(insert_args[-1], "adapted", decode_json_value(insert_args[-1]))
+    assert insert_payload["run_id"] == "run"
+    assert sum("SELECT payload FROM feedback_log" in c.args[0] and "entry_key=%s" in c.args[0] for c in cur.execute.call_args_list) == 1
+    replay_store, _ = fake_sql_feedback_store(fetchone=[(manifest_row,), (insert_payload, insert_args[7], insert_args[8])])
+    service._get_feedback_store = lambda: replay_store
+    assert service.submit_feedback({"_ctx": CTX, "assessment": item_req}) == saved
+    store2, _ = fake_sql_feedback_store(fetchone=[(manifest_row,), None])
     with pytest.raises(AccessDeniedError):
-        service.submit_feedback({"_ctx": CTX, "assessment": TASK | dict(
-            subject_type="item", subject_id="a", item_id="a", phase="", verdict="useful")})
-    store.save_assessment.assert_not_called()
+        store2.save_assessment(CTX, dict(insert_payload, run_id="", source_tier="verifier"))
 
 
 def test_mcp_write_exposes_retryable_trace_status_when_feedback_enqueue_fails():

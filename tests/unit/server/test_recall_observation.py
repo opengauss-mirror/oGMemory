@@ -97,7 +97,7 @@ def test_prefetch_links_original_search_even_when_live_search_deduplicates(recal
     save, pending = store.save_manifest, []
 
     def before_save(*args, **kwargs):
-        pending.append(buffer.injection_snapshot()[0])
+        pending.append(buffer.injection_snapshot().pending_hits)
         buffer.clear_injected_tracking()
         save(*args, **kwargs)
 

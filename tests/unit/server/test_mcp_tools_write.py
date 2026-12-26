@@ -129,6 +129,18 @@ def test_write_memory_forwards_force_extract_to_after_turn():
     assert service.after_turn_params["wait"] is True
 
 
+@pytest.mark.parametrize("wait", [False, True])
+def test_registered_mcp_write_tool_forwards_explicit_wait(wait):
+    service = _StoredService()
+    tool = create_mcp_server(service=service, config=service._cfg)._tool_manager.get_tool("ogm_write_memory")
+
+    result = tool.fn(session_id="s1", client_request_id="explicit-wait", text="Remember blue.", wait=wait)
+
+    assert result.structured_content["ok"] is True
+    assert service.after_turn_params["wait"] is wait
+    assert service.after_turn_params["clientRequestId"] == "explicit-wait"
+
+
 def test_write_memory_rejects_request_larger_than_configured_limit():
     service = _FakeService(OgMemConfig(mcp_max_request_bytes=32))
 

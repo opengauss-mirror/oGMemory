@@ -96,7 +96,7 @@ def test_sealed_tool_failure_replay_is_idempotent(runtime):
     service, ctx = runtime
     params = append_failed_turn(service, ctx, code="INVALID_ARGUMENT")
     store = service._get_feedback_store()
-    with patch("commit.sql_outbox_store.SQLOutboxStore.register_once", side_effect=OSError):
+    with patch("commit.sql_outbox_store.SQLOutboxStore.register_once_in_cursor", side_effect=OSError):
         failed = service.finalize_session_trace(params)
         assert not failed["ok"] and failed["retryable"]
     for _ in range(2):

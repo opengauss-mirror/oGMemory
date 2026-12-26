@@ -696,7 +696,7 @@ class SQLFeedbackStore(PoolAdapterMixin):
             raise AccessDeniedError("feedback", ctx.account_id, "unavailable retrieval")
         return decode_json_value(match[0])
 
-    def _validate(self, cur, ctx, kind, row, producer, body):
+    def _validate(self, cur, ctx, kind, row, producer, body, manifest=None):
         if kind == "manifest":
             return
         if kind == "run":
@@ -727,7 +727,7 @@ class SQLFeedbackStore(PoolAdapterMixin):
             ):
                 raise AccessDeniedError("feedback", ctx.account_id, "no submitted call binding")
         if kind == "receipt" or (kind == "assessment" and (row["retrieval_id"] or row["item_id"])):
-            m = self._manifest(cur, ctx, row["retrieval_id"])
+            m = self._manifest(cur, ctx, row["retrieval_id"]) if manifest is None else manifest
             item = next(
                 (i for i in m["items"] if i["item_id"] == row["item_id"] and i["returned"]), None
             )
@@ -832,6 +832,13 @@ class SQLFeedbackStore(PoolAdapterMixin):
                 if row.get("source_tier") == "tool":
                     return {}
                 raise AccessDeniedError("feedback", account, "revoked source")
+            manifest = (
+                self._manifest(cur, ctx, row["retrieval_id"])
+                if kind == "receipt" or (kind == "assessment" and (row["retrieval_id"] or row["item_id"]))
+                else None
+            )
+            if manifest is not None and kind == "assessment" and row["source_tier"] == "user" and not row["run_id"]:
+                row["run_id"] = manifest["run_id"]
             cur.execute(
                 "SELECT payload,entry_key,event_key FROM feedback_log WHERE account_id=%s AND scope_id=%s "
                 "AND (event_key=%s OR entry_key=%s)",
@@ -854,7 +861,7 @@ class SQLFeedbackStore(PoolAdapterMixin):
                     logger.warning("feedback_idempotency_conflict scope=%s event=%s", scope, key)
                     raise ValueError("Conflicting feedback event")
                 return saved
-            self._validate(cur, ctx, kind, row, producer, body)
+            self._validate(cur, ctx, kind, row, producer, body, manifest)
             seq = _watermark(cur, account, advance=True)
             if "registered_seq" in row:
                 row["registered_seq"] = seq

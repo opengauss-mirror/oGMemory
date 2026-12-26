@@ -97,14 +97,7 @@ def submit(service, ctx, data, receipt=None, body=None):
         raise ValueError("Only task outcomes have a phase")
     if kind == "item" and (not row["item_id"] or row["item_id"] != row["subject_id"]):
         raise ValueError("Item feedback requires a matching item")
-    if row["retrieval_id"]:
-        manifest = store.get_manifest(ctx, row["retrieval_id"])
-        if (row["run_id"] and manifest.get("run_id") != row["run_id"]
-                or row["item_id"] and not any(i["item_id"] == row["item_id"] and i.get("returned")
-                                              for i in manifest["items"])):
-            raise AccessDeniedError("feedback", ctx.account_id, "unrelated retrieval")
-        row["run_id"] = manifest.get("run_id", "")
-    elif row["item_id"]:
+    if row["item_id"] and not row["retrieval_id"]:
         raise ValueError("Missing retrieval_id")
     if row["source_ref"]:
         if _resolve_trace_source(service, ctx, row["source_ref"], "inaccessible trace") is None:

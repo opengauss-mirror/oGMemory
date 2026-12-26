@@ -359,8 +359,8 @@ class SQLTraceEventStore(PoolAdapterMixin):
                 if stop_row is None:
                     raise ValueError("turn-end event not found")
 
-                write_batch_id = stop_row[1]
-                feedback_generation = str(stop_row[2] or "") if len(stop_row) > 2 else ""
+                _, write_batch_id, raw_generation = stop_row
+                feedback_generation = str(raw_generation or "")
                 if expected_batch_id and write_batch_id != expected_batch_id:
                     raise ValueError("turn-end batch mismatch")
                 prev_stop_index = None

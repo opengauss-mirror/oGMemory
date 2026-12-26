@@ -12,7 +12,9 @@ async function receiptServer(t, buffered = false, requestId = "server-receipt", 
     const body = JSON.parse(rawBody || "{}");
     calls.push({ method: req.method, path: req.url, headers: req.headers, body });
     const accepted = req.method === "POST";
-    const reply = replies[calls.length - 1];
+    const reply = typeof replies === "function"
+      ? (accepted ? replies : undefined)
+      : replies[calls.length - 1];
     const [status, response] = (typeof reply === "function" ? reply(body) : reply) ?? [accepted ? 202 : 200, {
       ok: true, request_id: requestId, request_status: accepted ? "ACCEPTED" : "SUCCEEDED",
       source_status: buffered ? "BUFFERED" : "ARCHIVED",
@@ -34,16 +36,30 @@ async function receiptServer(t, buffered = false, requestId = "server-receipt", 
   return { url: `http://127.0.0.1:${server.address().port}`, calls };
 }
 
+function acceptedReceiptReply(requestId, { retryAction, semanticStatus }) {
+  const build = (resolvedRequestId) => [202, {
+    ok: true,
+    accepted: true,
+    request_id: resolvedRequestId,
+    request_status: "ACCEPTED",
+    source_status: "BUFFERED",
+    ...(semanticStatus === undefined ? {} : { semantic_status: semanticStatus }),
+    retry_action: retryAction,
+  }];
+  return typeof requestId === "function" ? (body) => build(requestId(body)) : build(requestId);
+}
+
 test("accepted write follows its server receipt through HTTP GET", async (t) => {
   const { url, calls } = await receiptServer(t);
   const result = await callHttp(url, "after_turn", {
-    sessionId: "session one", userId: "alice", agentId: "worker",
+    sessionId: "session one", wait: true, userId: "alice", agentId: "worker",
     messages: [{ role: "user", content: "Remember the deployment command." }],
   }, { authApiKey: "fixture-key", authAccountId: "acme", requestTimeoutMs: 5000 });
 
   assert.equal(result.request_status, "SUCCEEDED");
   assert.equal(result.ok, true);
   assert.deepEqual(calls.map(({ method }) => method), ["POST", "GET"]);
+  assert.equal(calls[0].body.wait, true);
   assert.equal(calls[1].path, "/api/v1/sessions/session%20one/write-requests?clientRequestId=server-receipt");
   assert.match(calls[0].body.clientRequestId, /^oc-[a-f0-9]{64}$/);
   assert.equal(calls[0].body.timeoutSeconds, 4.5);
@@ -58,7 +74,7 @@ test("receipt polling preserves slash and percent characters", async (t) => {
   const requestId = "/turn/%2F";
   const { url, calls } = await receiptServer(t, false, requestId);
   const result = await callHttp(url, "after_turn", {
-    sessionId: "session", clientRequestId: requestId, timeoutSeconds: 3,
+    sessionId: "session", wait: true, clientRequestId: requestId, timeoutSeconds: 3,
     messages: [{ role: "user", content: "Remember blue." }],
   }, { requestTimeoutMs: 5000 });
 
@@ -70,18 +86,54 @@ test("receipt polling preserves slash and percent characters", async (t) => {
   assert.equal(query.searchParams.get("clientRequestId"), requestId);
 });
 
+for (const { name, sessionId, rawWait } of [
+  { name: "omitted wait accepts the write without polling its receipt", sessionId: "accepted" },
+  {
+    name: "non-true wait normalizes outbound wait to false without polling",
+    sessionId: "non-true-wait", rawWait: "true",
+  },
+]) {
+  test(name, async (t) => {
+    const { url, calls } = await receiptServer(t, false, undefined, [
+      acceptedReceiptReply((body) => body.clientRequestId, { retryAction: "poll", semanticStatus: "PENDING" }),
+    ]);
+    const params = {
+      sessionId, ...(rawWait === undefined ? {} : { wait: rawWait }),
+      messages: [{ role: "user", content: "Remember blue." }],
+    };
+    const result = await callHttp(url, "after_turn", params, { requestTimeoutMs: 5000 });
+
+    assert.equal(result.ok, true);
+    assert.equal(result.accepted, true);
+    assert.equal(result.request_status, "ACCEPTED");
+    assert.deepEqual(calls.map(({ method }) => method), ["POST"]);
+    assert.equal(calls[0].body.wait, false);
+    assert.match(calls[0].body.clientRequestId, /^oc-[a-f0-9]{64}$/);
+    assert.equal(calls[0].body.timeoutSeconds, 4.5);
+    if (rawWait === undefined) {
+      assert.equal("wait" in params, false);
+    } else {
+      assert.equal(params.wait, rawWait);
+    }
+  });
+}
+
 test("buffered write keeps its accepted receipt for normal session flush", async (t) => {
-  const { url, calls } = await receiptServer(t, true);
+  const { url, calls } = await receiptServer(t, true, "stable-client-id", [
+    acceptedReceiptReply("stable-client-id", { retryAction: "none" }),
+  ]);
   const result = await callHttp(url, "after_turn", {
     sessionId: "buffered", userId: "alice", agentId: "worker", clientRequestId: "stable-client-id",
     messages: [{ role: "user", content: "Remember blue." }],
   });
 
+  assert.equal(result.ok, true);
   assert.equal(result.source_status, "BUFFERED");
   assert.equal(result.request_status, "ACCEPTED");
   assert.equal(result.retry_action, "none");
   assert.deepEqual(calls.map(({ method }) => method), ["POST"]);
-  assert.equal(result.http_observations[0].request_id, "server-receipt");
+  assert.equal(calls[0].body.wait, false);
+  assert.equal(result.http_observations[0].request_id, "stable-client-id");
   assert.equal(calls[0].body.timeoutSeconds, 290);
 });
 
@@ -388,12 +440,10 @@ test("missing write receipt stays unconfirmed and the next queued turn completes
   assert.match(errors.join("\n"), /"request_id":"server-receipt".*"request_status":"UNKNOWN".*"retry_action":"manual_review"/);
 });
 
+const echoAcceptedReceipt = acceptedReceiptReply((body) => body.clientRequestId, { retryAction: "none" });
+
 test("identical dialogue in distinct runtime turns has separate stable receipts", async (t) => {
-  const accepted = (body) => [202, {
-    ok: true, accepted: true, request_id: body.clientRequestId, request_status: "ACCEPTED",
-    source_status: "BUFFERED", retry_action: "none",
-  }];
-  const { url, calls } = await receiptServer(t, true, undefined, [accepted, accepted, accepted]);
+  const { url, calls } = await receiptServer(t, true, undefined, echoAcceptedReceipt);
   const engine = receiptEngine(url);
   const snapshot = { sessionId: "repeated-dialogue", userId: "alice", agentId: "worker",
     prePromptMessageCount: 0, messages: [
@@ -410,14 +460,17 @@ test("identical dialogue in distinct runtime turns has separate stable receipts"
 
 for (const field of ["semanticTurnId", "semanticTurnSourceNamespace"]) {
   test(`receipt identity preserves ${field} across repeated snapshots`, async (t) => {
-    const { url, calls } = await receiptServer(t, true);
+    const { url, calls } = await receiptServer(t, true, undefined, echoAcceptedReceipt);
     const snapshot = { sessionId: "semantic-dialogue", userId: "alice", agentId: "worker",
       prePromptMessageCount: 0, messages: [{ role: "user", content: "Remember blue." }] };
     for (const identity of ["turn-1", "turn-2", "turn-2"]) {
-      await callHttp(url, "after_turn", { ...snapshot, [field]: identity });
+      const result = await callHttp(url, "after_turn", { ...snapshot, [field]: identity });
+      assert.equal(result.ok, true);
+      assert.equal(result.accepted, true);
     }
     const requestIds = calls.map(({ body }) => body.clientRequestId);
     assert.equal(new Set(requestIds).size, 2);
     assert.equal(requestIds[1], requestIds[2]);
+    assert.deepEqual(calls.map(({ body }) => body.wait), [false, false, false]);
   });
 }

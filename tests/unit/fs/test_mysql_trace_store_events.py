@@ -81,7 +81,7 @@ def test_mysql_trace_insert_finalize_and_event_page_without_psycopg2(monkeypatch
     cur = _RecordingCursor(
         rows=[
             ev_row,                                                                          # insert_trace_event SELECT
-            (t2, ""),                                                                        # finalize_session stop_row
+            (t2, "", None),                                                                  # finalize_session stop_row
             (None,),                                                                         # prev_stop_index
             (2, t1, t2),                                                                     # _fetch_turn_events COUNT/MIN/MAX
             ((10, "turn_end", t2, '{"event_type":"turn_end","assistant_message":"ok"}', "ok"),
