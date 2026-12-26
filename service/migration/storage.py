@@ -64,18 +64,18 @@ def _check_session_state(content, uri):
     except (ValueError, TypeError, AttributeError) as exc:
         raise PackageError('cannot inspect session state for unfinished extraction') from exc
     status = (hint.get('task') or {}).get('status')
-    actions = {
-        'queued': '等待后台提取完成',
-        'running': '等待后台提取完成',
-        'failed': '检查提取任务的失败原因并重试',
-        'needs_confirmation': '确认并处理待确认的提取任务',
-    }
-    if status not in actions:
+    unfinished = {'queued', 'running', 'failed', 'needs_confirmation'}
+    if status not in unfinished:
         if not hint.get('agent_turn_pending'):
             return
         status = 'agent_turn_pending'
+    actions = {
+        'agent_turn_pending': '等待 Agent 记忆提取完成',
+        'failed': '检查提取任务的失败原因并重试',
+        'needs_confirmation': '确认并处理待确认的提取任务',
+    }
     account, parts = identity(uri)
-    action = actions.get(status, '等待 Agent 记忆提取完成')
+    action = actions.get(status, '等待后台提取完成')
     raise PackageError(
         f'会话提取未完成（unfinished session extraction）。账户 {json.dumps(account, ensure_ascii=False)}，'
         f'会话 {json.dumps(parts[1] if len(parts) > 1 else uri, ensure_ascii=False)}，状态 {status}。请{action}后重新导出。'
