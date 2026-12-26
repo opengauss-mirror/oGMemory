@@ -50,6 +50,15 @@ from fs.sql_adapter.relation_endpoints import lock_relation_endpoints
 from fs.sql_adapter.tenant_fence import account_fence_scope, try_session_account_fence
 
 
+def query_active_uris(cur, dialect, account_id: str, uris: list[str]) -> set[str]:
+    clause, values = dialect.in_clause("uri", uris)
+    cur.execute(
+        f"SELECT uri FROM context_nodes WHERE account_id = %s AND status = 'ACTIVE' AND {clause}",
+        (account_id, *values),
+    )
+    return {row[0] for row in cur.fetchall()}
+
+
 def committed_node_metadata(raw, created_at, version):
     meta = json.loads(raw) if isinstance(raw, str) else dict(raw or {})
     # A write precondition in legacy JSON does not describe the committed revision.
@@ -329,8 +338,9 @@ class SQLContextFS(PoolAdapterMixin):
     migration_runtime_writes = frozenset({'memory_identity_lock'})
 
     migration_read_methods = frozenset({
-        'exists', 'read_node', 'iter_dreaming_nodes',
-        'count_memory_children', 'list_children', 'list_node_summaries', 'list_node_summaries_page',
+        'exists', 'active_uris', 'read_node', 'iter_dreaming_nodes',
+        'count_memory_children', 'list_children',
+        'list_node_summaries', 'list_node_summaries_page',
         'list_node_uris_page', 'read_code_workspace_root_binding', 'read_dreaming_alias',
         'read_node_fields', 'read_node_with_cursor', 'read_nodes', 'scan_session_recovery'
     })
@@ -1520,6 +1530,14 @@ class SQLContextFS(PoolAdapterMixin):
             content=content or "",
             metadata=meta,
         )
+
+    def active_uris(self, uris: list[str], ctx: RequestContext) -> set[str]:
+        """Resolve active, accessible URIs within one tenant-bound read."""
+        allowed = [uri for uri in dict.fromkeys(uris) if self._is_accessible(uri, ctx)]
+        if not allowed:
+            return set()
+        with self._node_read_cursor(ctx) as cur:
+            return query_active_uris(cur, self.sql_dialect, ctx.account_id, allowed)
 
     def exists(self, uri: str, ctx: RequestContext) -> bool:
         """Check if node exists and is ACTIVE."""

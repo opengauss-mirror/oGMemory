@@ -30,6 +30,7 @@ from core.models import (
     IndexRecord,
     OutboxEvent,
     RelationEdge,
+    RelationNeighbor,
     RequestContext,
     SeedHit,
     VectorSearchBranch,
@@ -116,10 +117,48 @@ class ContextFS(Protocol):
 
 
 @runtime_checkable
+class BatchVisibilityReader(Protocol):
+    """Optional ContextFS visibility check for canonical node URIs.
+
+    Return the subset of input URIs that are active and accessible. Omit
+    missing, inactive or denied items individually. Raise batch errors.
+    """
+
+    def active_uris(self, uris: list[str], ctx: RequestContext) -> set[str]: ...
+
+
+@runtime_checkable
+class BatchNodeReader(Protocol):
+    """Optional ContextFS read keyed by each distinct canonical input URI.
+
+    Return a node or its read exception per key, including NodeNotFoundError
+    for missing nodes and access errors for denied nodes. Raise batch errors.
+    """
+
+    def read_nodes(
+        self, uris: list[str], ctx: RequestContext,
+    ) -> dict[str, ContextNode | Exception]: ...
+
+
+@runtime_checkable
 class ArchiveLocator(Protocol):
     """Optional canonical archive lookup scoped to the caller's account and owner."""
 
     def find_archive_uri(self, archive_id: str, ctx: RequestContext) -> str | None: ...
+
+
+@runtime_checkable
+class BatchRelationNeighborsReader(Protocol):
+    """Optional batch read keyed by canonical source URI (L2 suffix stripped).
+
+    Apply the limit per source after checking active, readable targets.
+    Use [] for a known empty group, omit unavailable groups for scalar
+    fallback, and return None when batching is unsupported.
+    """
+
+    def get_relation_neighbors_many(
+        self, uris: list[str], ctx: RequestContext, *, limit: int = 10, min_weight: float = 0.0,
+    ) -> dict[str, list[RelationNeighbor]] | None: ...
 
 
 class RelationStore(Protocol):
@@ -132,7 +171,7 @@ class RelationStore(Protocol):
     """
 
     def get_edges(self, uri: str, ctx: RequestContext) -> list[RelationEdge]:
-        """Get all outgoing edges from a node.
+        """Read raw outgoing edges, including references to inactive targets.
 
         Returns empty list if node has no relations or does not exist.
         """
@@ -148,7 +187,7 @@ class RelationStore(Protocol):
     def get_one_hop(self, uri: str, ctx: RequestContext, limit: int = 3) -> list[RelationEdge]:
         """Get top-N outgoing edges sorted by weight (descending).
 
-        Returns the highest-weighted edges from a node, up to `limit`.
+        Select active, readable targets before applying `limit`.
         Returns empty list if node has no relations or doesn't exist.
         """
         ...

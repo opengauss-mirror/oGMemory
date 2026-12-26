@@ -774,16 +774,16 @@ def test_dreaming_preserves_relation_targets(timing, dreaming_storage):
         assert relations.get_edges(uri, ctx) == [replace(edge, from_uri=uri)]
         return
     reader = ContextReader(fs)
-    [old] = relations.get_edges(peer.uri, ctx)
+    [old] = relations.get_one_hop(peer.uri, ctx)
     assert reader.read_authorized(old.to_uri, ctx).uri == target.uri
     fs.delete_node(source.uri, ctx)
     fs.write_node(replace(source, content="New memory"), ctx)
     relations.upsert_edges([edge], ctx)
     assert {reader.read_authorized(related.to_uri, ctx).content_excerpt
-            for related in relations.get_edges(peer.uri, ctx)} == {"Fact", "New memory"}
+            for related in relations.get_one_hop(peer.uri, ctx)} == {"Fact", "New memory"}
     fs.delete_node(source.uri, ctx)
     fs.write_node(replace(source, content="Third memory"), ctx)
-    assert [related.to_uri for related in relations.get_edges(peer.uri, ctx)] == [target.uri]
+    assert [related.to_uri for related in relations.get_one_hop(peer.uri, ctx)] == [target.uri]
 
 
 @pytest.mark.parametrize("recreate", [False, True])
