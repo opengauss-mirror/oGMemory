@@ -4,7 +4,7 @@ import json
 import threading
 import time
 from pathlib import Path
-from unittest.mock import Mock, patch
+from unittest.mock import Mock
 
 import pytest
 
@@ -450,7 +450,32 @@ def test_after_turn_no_extractable_archive_failure_rewinds_watermark(service: Me
     assert len(buf.messages) == 1
 
 
-def test_after_turn_background_archive_failure_rewinds_watermark(service: MemoryService, ctx: RequestContext, monkeypatch):
+def _prepare_after_turn_mode(service: MemoryService, monkeypatch: pytest.MonkeyPatch, wait: bool) -> Mock:
+    service.drain_outbox_sync = Mock(return_value={"processed": 0, "succeeded": 0, "failed": 0})
+    service._async_drain = Mock()
+    launcher = Mock() if wait else Mock(side_effect=lambda target, *, args=(), name=None: target(*args))
+    monkeypatch.setattr(service, "_launch_migration_background", launcher)
+    return launcher
+
+
+def _assert_after_turn_drain(service: MemoryService, launcher: Mock, wait: bool, *, called: bool) -> None:
+    if wait:
+        launcher.assert_not_called()
+    else:
+        launcher.assert_called_once()
+    if not called:
+        service.drain_outbox_sync.assert_not_called()
+        service._async_drain.assert_not_called()
+    elif wait:
+        service.drain_outbox_sync.assert_called_once_with(account_id="acct-test")
+        service._async_drain.assert_not_called()
+    else:
+        service._async_drain.assert_called_once_with(account_id="acct-test")
+        service.drain_outbox_sync.assert_not_called()
+
+
+@pytest.mark.parametrize("wait", [True, False])
+def test_after_turn_archive_failure_rewinds_watermark(service: MemoryService, ctx: RequestContext, monkeypatch, wait):
     service._cfg.after_turn_threshold = 1
     service._write_api = Mock()
     service._chunk_and_extract = Mock(return_value={
@@ -461,7 +486,7 @@ def test_after_turn_background_archive_failure_rewinds_watermark(service: Memory
         "writes_failed": 0,
         "plans": [{"action": "create", "target_uri": "ctx://acct/users/u/memories/case/task-1"}],
     })
-    service._async_drain = Mock()
+    launcher = _prepare_after_turn_mode(service, monkeypatch, wait)
     mgr = service.get_session_manager()
     mgr._write_archive = Mock(return_value={
         "success": False,
@@ -471,31 +496,34 @@ def test_after_turn_background_archive_failure_rewinds_watermark(service: Memory
     })
     mgr._compress = Mock(return_value=("overview", "abstract"))
 
-    class InlineThread:
-        def __init__(self, target, daemon=None, name=None):
-            self.target = target
-
-        def start(self):
-            self.target()
-
-    with patch("server.memory_service.threading.Thread", InlineThread):
-        result = service.after_turn({
-            "sessionId": "sess-compact",
-            "messages": [{"role": "user", "content": "remember this failure path"}],
-            "_ctx": ctx,
-        })
+    result = service.after_turn({
+        "sessionId": "sess-compact",
+        "messages": [{"role": "user", "content": "remember this failure path"}],
+        "wait": wait,
+        "_ctx": ctx,
+    })
 
     buf = mgr.get_or_create("sess-compact")
-    assert result["ok"] is True
-    assert result["status"] == "processing"
+    service._chunk_and_extract.assert_called_once()
+    mgr._write_archive.assert_called_once()
+    if wait:
+        assert result["ok"] is False
+        assert result["status"] == "failed"
+        assert result["error"] == "archive store unavailable"
+    else:
+        assert result["ok"] is True
+        assert result["status"] == "processing"
+    _assert_after_turn_drain(service, launcher, wait, called=True)
     assert buf.extraction_watermark == 0
     assert len(buf.messages) == 1
 
 
-def test_after_turn_background_invalidates_cached_identity_when_profile_is_written(
+@pytest.mark.parametrize("wait", [True, False])
+def test_after_turn_invalidates_cached_identity_when_profile_is_written(
     service: MemoryService,
     ctx: RequestContext,
     monkeypatch,
+    wait,
 ):
     service._cfg.after_turn_threshold = 1
     service._write_api = Mock()
@@ -512,7 +540,7 @@ def test_after_turn_background_invalidates_cached_identity_when_profile_is_writt
             }
         ],
     })
-    service._async_drain = Mock()
+    launcher = _prepare_after_turn_mode(service, monkeypatch, wait)
     mgr = service.get_session_manager()
     mgr.commit_snapshot = Mock(return_value={"ok": True, "archived": False})
     topic = mgr.get_topic_buffer("sess-compact")
@@ -525,28 +553,27 @@ def test_after_turn_background_invalidates_cached_identity_when_profile_is_writt
         ),
     )
 
-    class InlineThread:
-        def __init__(self, target, daemon=None, name=None):
-            self.target = target
+    result = service.after_turn({
+        "sessionId": "sess-compact",
+        "messages": [{"role": "user", "content": "my profile changed"}],
+        "wait": wait,
+        "_ctx": ctx,
+    })
 
-        def start(self):
-            self.target()
-
-    with patch("server.memory_service.threading.Thread", InlineThread):
-        result = service.after_turn({
-            "sessionId": "sess-compact",
-            "messages": [{"role": "user", "content": "my profile changed"}],
-            "_ctx": ctx,
-        })
-
+    service._chunk_and_extract.assert_called_once()
     assert result["ok"] is True
-    assert result["status"] == "processing"
+    if wait:
+        assert result["status"] == "completed"
+    else:
+        assert result["status"] == "processing"
+    _assert_after_turn_drain(service, launcher, wait, called=True)
     assert topic.get_cached_slot("identity") is None
 
 
 def test_after_turn_wait_true_runs_extraction_and_outbox_drain_synchronously(
     service: MemoryService,
     ctx: RequestContext,
+    monkeypatch: pytest.MonkeyPatch,
 ):
     service._cfg.after_turn_threshold = 1
     service._write_api = Mock()
@@ -560,6 +587,8 @@ def test_after_turn_wait_true_runs_extraction_and_outbox_drain_synchronously(
     })
     service._async_drain = Mock()
     service.drain_outbox_sync = Mock(return_value={"processed": 1, "succeeded": 1, "failed": 0})
+    launcher = Mock()
+    monkeypatch.setattr(service, "_launch_migration_background", launcher)
     mgr = service.get_session_manager()
     mgr.commit_snapshot = Mock(return_value={"ok": True, "archived": True, "status": "completed"})
 
@@ -575,10 +604,12 @@ def test_after_turn_wait_true_runs_extraction_and_outbox_drain_synchronously(
     assert result["drain"] == {"processed": 1, "succeeded": 1, "failed": 0}
     service.drain_outbox_sync.assert_called_once_with(account_id="acct-test")
     service._async_drain.assert_not_called()
+    launcher.assert_not_called()
 
 
+@pytest.mark.parametrize("wait", [True, False])
 @pytest.mark.parametrize("extractor_error", [False, True])
-def test_after_turn_background_write_failure_rewinds_watermark_and_skips_archive_commit(service: MemoryService, ctx: RequestContext, monkeypatch, extractor_error):
+def test_after_turn_write_failure_rewinds_watermark_and_skips_archive_commit(service: MemoryService, ctx: RequestContext, monkeypatch, wait, extractor_error):
     service._cfg.after_turn_threshold = 1
     service._write_api = Mock()
     service._chunk_and_extract = Mock(return_value={
@@ -600,7 +631,7 @@ def test_after_turn_background_write_failure_rewinds_watermark_and_skips_archive
         service._chunk_and_extract.side_effect = lambda **kwargs: pipeline.extract(
             kwargs["messages"], kwargs["ctx"],
         )
-    service._async_drain = Mock()
+    launcher = _prepare_after_turn_mode(service, monkeypatch, wait)
     mgr = service.get_session_manager()
     mgr._write_archive = Mock(return_value={
         "success": True,
@@ -610,23 +641,28 @@ def test_after_turn_background_write_failure_rewinds_watermark_and_skips_archive
     mgr._compress = Mock(return_value=("overview", "abstract"))
     mgr.commit_snapshot = Mock(return_value={"ok": True, "archived": True})
 
-    class InlineThread:
-        def __init__(self, target, daemon=None, name=None):
-            self.target = target
-
-        def start(self):
-            self.target()
-
-    with patch("server.memory_service.threading.Thread", InlineThread):
-        result = service.after_turn({
-            "sessionId": "sess-compact",
-            "messages": [{"role": "user", "content": "trigger write failure"}],
-            "_ctx": ctx,
-        })
+    result = service.after_turn({
+        "sessionId": "sess-compact",
+        "messages": [{"role": "user", "content": "trigger write failure"}],
+        "wait": wait,
+        "_ctx": ctx,
+    })
 
     buf = mgr.get_or_create("sess-compact")
-    assert result["ok"] is True
-    assert result["status"] == "processing"
+    service._chunk_and_extract.assert_called_once()
+    if wait:
+        assert result["ok"] is False
+        assert result["status"] == "failed"
+        expected_error = (
+            "No valid JSON found in LLM output"
+            if extractor_error
+            else "memory extraction write failed"
+        )
+        assert result["error"] == expected_error
+    else:
+        assert result["ok"] is True
+        assert result["status"] == "processing"
+    _assert_after_turn_drain(service, launcher, wait, called=False)
     assert buf.extraction_watermark == 0
     assert len(buf.messages) == 1
     mgr.commit_snapshot.assert_not_called()
@@ -643,6 +679,9 @@ def test_after_turn_sync_fallback_archive_failure_rewinds_watermark_and_fails(se
         "writes_failed": 0,
     })
     service._async_drain = Mock()
+    service.drain_outbox_sync = Mock(return_value={"processed": 0, "succeeded": 0, "failed": 0})
+    launcher = Mock(side_effect=RuntimeError("thread unavailable"))
+    monkeypatch.setattr(service, "_launch_migration_background", launcher)
     mgr = service.get_session_manager()
     mgr._write_archive = Mock(return_value={
         "success": False,
@@ -652,18 +691,19 @@ def test_after_turn_sync_fallback_archive_failure_rewinds_watermark_and_fails(se
     })
     mgr._compress = Mock(return_value=("overview", "abstract"))
 
-    class FailingThread:
-        def __init__(self, *args, **kwargs):
-            raise RuntimeError("thread unavailable")
-
-    with patch("server.memory_service.threading.Thread", FailingThread):
-        result = service.after_turn({
-            "sessionId": "sess-compact",
-            "messages": [{"role": "user", "content": "remember sync fallback failure"}],
-            "_ctx": ctx,
-        })
+    result = service.after_turn({
+        "sessionId": "sess-compact",
+        "messages": [{"role": "user", "content": "remember sync fallback failure"}],
+        "wait": False,
+        "_ctx": ctx,
+    })
 
     buf = mgr.get_or_create("sess-compact")
+    launcher.assert_called_once()
+    service._chunk_and_extract.assert_called_once()
+    service.drain_outbox_sync.assert_called_once_with(account_id="acct-test")
+    service._async_drain.assert_not_called()
+    mgr._write_archive.assert_called_once()
     assert result["ok"] is False
     assert result["status"] == "failed"
     assert result["error"] == "archive store unavailable"
