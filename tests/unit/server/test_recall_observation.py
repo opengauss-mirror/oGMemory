@@ -387,6 +387,8 @@ def test_mcp_candidate_filters_and_truncation_are_explained(recall):
     bounded_search = search(top_k=4, include_feedback_ids=True)
     assert len(bounded_search["hits"]) >= 1 and len(json.dumps(bounded_search, ensure_ascii=False)) <= service._cfg.mcp_max_response_chars
     assert store.manifest(bounded_search)["truncated"] is True
+    store.save_manifest = Mock(side_effect=RuntimeError("db down"))
+    assert search(top_k=4, include_feedback_ids=True) == base_search
 
 
 @pytest.mark.parametrize("content, expect_ids", [("Export instructions " * 20, True), ("tiny", False)])
@@ -407,6 +409,9 @@ def test_mcp_read_feedback_id_budget(recall, content, expect_ids):
         service._cfg.mcp_max_response_chars = len(json.dumps(base, ensure_ascii=False)) - 50
         over_cap = read_memory(service, **read_args, include_feedback_ids=True)
         assert "retrieval_id" in over_cap and len(json.dumps(over_cap, ensure_ascii=False)) <= service._cfg.mcp_max_response_chars
+        service._cfg.mcp_max_response_chars = len(json.dumps(base, ensure_ascii=False))
+        store.save_manifest = Mock(side_effect=RuntimeError("db down"))
+        assert read_memory(service, **read_args, include_feedback_ids=True) == base
     else:
         assert bounded["content"] == base["content"]
     service._cfg.mcp_max_response_chars = 10

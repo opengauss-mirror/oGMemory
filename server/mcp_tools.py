@@ -1299,21 +1299,14 @@ def query_memory(
         payload["retrieval"] = {"mode": "vector_free" if use_agfs else "default",
                                 "status": "partial" if result.partial else "complete"}
     response_limit = _configured_max_response_chars(service)
-    response = _truncate_query_payload(payload, response_limit, clipped=observation.clipped_hits if observation else None)
-    response, emit_feedback_ids, reserved_overhead = _apply_feedback_id_budget(
-        payload, response, response_limit, observation, shrink=_shrink_search_for_feedback_ids,
+    base_response = _truncate_query_payload(payload, response_limit, clipped=observation.clipped_hits if observation else None)
+    candidate_response, emit_feedback_ids, reserved_overhead = _apply_feedback_id_budget(
+        payload, base_response, response_limit, observation, shrink=_shrink_search_for_feedback_ids,
     )
     evidence = getattr(result, "message_evidence", None)
-    if evidence:
-        from retrieval.evidence.context import evidence_is_incomplete, fit_evidence_payload
-
-        if evidence["evidence"] or evidence_is_incomplete(evidence["diagnostics"]):
-            evidence_budget = response_limit - _mcp_response_chars(response) - reserved_overhead
-            fitted = fit_evidence_payload(evidence, evidence_budget)
-            if fitted is not None:
-                response["message_evidence"] = fitted
-            if fitted is None or len(fitted["evidence"]) < len(evidence["evidence"]):
-                response["truncated"] = True
+    if candidate_response is base_response and reserved_overhead and evidence:
+        candidate_response = dict(base_response)
+    _attach_message_evidence(candidate_response, evidence, response_limit, reserved_overhead)
     recorder = getattr(service, "record_retrieval_metric", None)
     if callable(recorder):
         try:
@@ -1342,8 +1335,9 @@ def query_memory(
             )
     if observation:
         observation.search(result, "agfs" if use_agfs else "vector", search_top_k)
-        observation.save(response, public_hits=public_hits, budget=response_limit, emit_ids=emit_feedback_ids)
-    return response
+        if observation.save(candidate_response, public_hits=public_hits, budget=response_limit, emit_ids=emit_feedback_ids) is not None:
+            return candidate_response
+    return _attach_message_evidence(base_response, evidence, response_limit) if candidate_response is not base_response else candidate_response
 
 
 def edit_file(
@@ -1689,15 +1683,16 @@ def read_memory(
             payload["content"] = node.content
         if unit_key is not None or node.metadata.get("grounding"):
             payload["grounding"] = node.metadata["grounding"]
-        truncated_payload, emit_feedback_ids, _ = _apply_feedback_id_budget(
-            payload, _truncate_payload(payload, text_budget), response_limit, observation,
+        base_payload = _truncate_payload(payload, text_budget)
+        candidate_payload, emit_feedback_ids, _ = _apply_feedback_id_budget(
+            payload, base_payload, response_limit, observation,
             shrink=_shrink_read_for_feedback_ids,
         )
-        response = record_retrieval_usage(service, ctx, truncated_payload,
-                                          type=canonical_parsed.memory_type, level=level)
-        if observation:
-            observation.save(response, node=node, budget=text_budget, emit_ids=emit_feedback_ids)
-        return response
+        record_retrieval_usage(service, ctx, base_payload,
+                               type=canonical_parsed.memory_type, level=level)
+        if observation and observation.save(candidate_payload, node=node, budget=text_budget, emit_ids=emit_feedback_ids) is not None:
+            return candidate_payload
+        return base_payload
     except Exception as exc:
         if observation:
             observation.failure(exc)
@@ -1865,6 +1860,22 @@ def _bounded_grounding(sources: list, max_chars: int) -> tuple[list, int]:
 
 def _mcp_response_chars(payload: Mapping[str, Any]) -> int:
     return len(json.dumps(payload, ensure_ascii=False, default=str))
+
+
+def _attach_message_evidence(
+    response: dict[str, Any], evidence: Any, response_limit: int, reserved_overhead: int = 0,
+) -> dict[str, Any]:
+    if not evidence:
+        return response
+    from retrieval.evidence.context import evidence_is_incomplete, fit_evidence_payload
+
+    if evidence["evidence"] or evidence_is_incomplete(evidence["diagnostics"]):
+        fitted = fit_evidence_payload(evidence, response_limit - _mcp_response_chars(response) - reserved_overhead)
+        if fitted is not None:
+            response["message_evidence"] = fitted
+        if fitted is None or len(fitted["evidence"]) < len(evidence["evidence"]):
+            response["truncated"] = True
+    return response
 
 
 def _shrink_search_for_feedback_ids(

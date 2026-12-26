@@ -167,7 +167,11 @@ def max_trace_retry_id(client_request_id: str | None = None) -> str:
 
 def max_trace_retry_header_bytes(client_request_id: str | None = None) -> int:
     """Upper-bound serialized JSON byte overhead for attaching trace_request_id to a retry."""
-    return len(json.dumps({"trace_request_id": max_trace_retry_id(client_request_id)}, ensure_ascii=False).encode("utf-8"))
+    field = {"trace_request_id": max_trace_retry_id(client_request_id)}
+    return max(
+        len(json.dumps(field, ensure_ascii=ensure_ascii).encode("utf-8"))
+        for ensure_ascii in (False, True)
+    )
 
 
 def trace_retry_request_fits(body_bytes: int, max_bytes: int, client_request_id: str | None = None) -> bool:

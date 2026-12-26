@@ -251,25 +251,28 @@ def test_server_issued_trace_retry_token_round_trips_verbatim(trace_client, monk
     assert retried.status_code == 200 and retried.get_json()["trace_captured"] is True
 
 
+@pytest.mark.parametrize("client_id, ensure_ascii", [("req-cap", False), ("中文请求-1", True)])
 @pytest.mark.parametrize("endpoint", ["after_turn", "memories_write"])
-def test_rest_write_entrypoints_reserve_http_body_headroom_for_trace_retry(trace_client, monkeypatch, endpoint):
+def test_rest_write_entrypoints_reserve_http_body_headroom_for_trace_retry(
+    trace_client, monkeypatch, endpoint, client_id, ensure_ascii,
+):
     import json
     from server.mcp_trace import max_trace_retry_header_bytes
 
     client, _ = trace_client
     svc = app_module._service
     svc._cfg.mcp_enable_write_tools = True
-    headroom = max_trace_retry_header_bytes("req-cap")
+    headroom = max_trace_retry_header_bytes(client_id)
     if endpoint == "after_turn":
         path = "/api/v1/after_turn"
         msgs = [{"role": "user", "content": "x" * 64}]
-        payload = {**_AFTER_TURN_BASE, "sessionId": "s-cap", "clientRequestId": "req-cap", "messages": msgs, "traceMessages": msgs}
+        payload = {**_AFTER_TURN_BASE, "sessionId": "s-cap", "clientRequestId": client_id, "messages": msgs, "traceMessages": msgs}
         ok_status = 202
     else:
         path = "/api/v1/memories/write"
-        payload = {**_AFTER_TURN_BASE, "sessionId": "s-cap", "clientRequestId": "req-cap", "text": "x" * 64}
+        payload = {**_AFTER_TURN_BASE, "sessionId": "s-cap", "clientRequestId": client_id, "text": "x" * 64}
         ok_status = 200
-    raw_body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    raw_body = json.dumps(payload, ensure_ascii=ensure_ascii).encode("utf-8")
     monkeypatch.setitem(app_module.app.config, "MAX_CONTENT_LENGTH", len(raw_body) + headroom - 1)
     with monkeypatch.context() as mp:
         spy = MagicMock(side_effect=AssertionError("after_turn should not run on 413"))
@@ -281,6 +284,6 @@ def test_rest_write_entrypoints_reserve_http_body_headroom_for_trace_retry(trace
     first = client.post(path, data=raw_body, content_type="application/json", headers=_HEADERS)
     assert first.status_code == ok_status
     retry_id = first.get_json()["trace_error"]["trace_request_id"]
-    retry_body = json.dumps({**payload, "trace_request_id": retry_id}, ensure_ascii=False).encode("utf-8")
+    retry_body = json.dumps({**payload, "trace_request_id": retry_id}, ensure_ascii=ensure_ascii).encode("utf-8")
     retried = client.post(path, data=retry_body, content_type="application/json", headers=_HEADERS)
     assert retried.status_code == 200 and retried.get_json()["trace_captured"] is True
