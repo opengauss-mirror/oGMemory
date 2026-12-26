@@ -131,7 +131,8 @@ function setApiKey(value) {
   apiKeySyncRequestId = null;
   const changed = value.trim() !== state.apiKey;
   if (changed) {
-    if (!migrationTargetReady) migrationReadinessNeedsProbe = true;
+    // A previous identity's migration receipt may still be in flight.
+    if (migrationFrame.hasAttribute('src')) migrationReadinessNeedsProbe = true;
     state.accountRequestId += 1;
     window.sharedSpaces?.reset();
     window.tenantAdmin?.reset();
@@ -321,12 +322,14 @@ function renderDirectoryRefreshStatus() {
 // every manual refresh use this gate; valid in-flight requests are reused.
 function retryMigrationDirectory() {
   if (!migrationTreeInvalidated() || !viewNeedsDirectory()) return false;
+  if (migrationTargetReady || migrationReadinessNeedsProbe) retryTreeLoad();
+  return true;
+}
+
+function retryTreeLoad() {
   const loadingTree = activeTreeLoad?.requestId === state.treeRequestId
     && activeTreeLoad.accountRequestId === state.accountRequestId;
-  if ((migrationTargetReady || migrationReadinessNeedsProbe) && !loadingTree) {
-    void loadTree(null, { checkReadiness: migrationReadinessNeedsProbe });
-  }
-  return true;
+  if (!loadingTree) void loadTree(null, { checkReadiness: !migrationTargetReady });
 }
 
 function invalidateMigrationPanels() {
@@ -464,14 +467,20 @@ async function loadTree(verifiedScope = null, { checkReadiness = false } = {}) {
     if (state.view === 'billing' && !resumedBilling) window.billingPanel?.load();
   } catch (error) {
     if (requestId !== state.treeRequestId || accountRequestId !== state.accountRequestId) return;
-    if (waiting && error.status === 503 && (error.code || error.message) === 'migration_maintenance') return;
+    if (waiting && error.status === 503 && (error.code || error.message) === 'migration_maintenance') {
+      if (state.view === 'spaces') window.sharedSpaces?.staleNotice('目标仍在维护，请稍后刷新。');
+      return;
+    }
     const message = error.name === 'TimeoutError' ? '连接超时，请检查服务状态后刷新。' : error.message;
     if (migrationTreeInvalidated()) {
       migrationDirectoryError = message;
       renderDirectoryRefreshStatus();
     }
     showTreeError(message);
-    if (state.view === 'spaces' && !migrationRefresh) window.sharedSpaces?.notify(message, true);
+    if (state.view === 'spaces') {
+      if (waiting) window.sharedSpaces?.staleNotice('读取失败：' + message);
+      else if (!migrationRefresh) window.sharedSpaces?.notify(message, true);
+    }
     setConnection(false);
     if (state.view !== 'migration' && (!state.apiKey || error.status === 401)) {
       openSettings(state.apiKey ? 'API Key 无效，请重新填写。' : '');
@@ -1673,6 +1682,7 @@ window.addEventListener('message', event => {
     if (migrationTargetReady) migrationReadinessNeedsProbe = false;
     migrationDirectoryError = '';
     invalidateMigrationPanels();
+    setLoading(false);
     renderDirectoryRefreshStatus();
     state.directories.clear();
     state.accountTrees.clear();
@@ -1813,6 +1823,7 @@ function switchView(view, loadContent = true, fromHistory = false) {
 
 function navigateToView(view, trigger, { fromHistory = false } = {}) {
   if (state.view === 'tenants' && view !== 'tenants' && view !== 'knowledge' && state.tenantDirectoryChanged) {
+    if (migrationTreeInvalidated() && !viewNeedsDirectory(view)) return switchView(view, true, fromHistory);
     state.tenantDirectoryChanged = false;
     switchView(view, false, fromHistory);
     return loadTree();
@@ -1834,7 +1845,10 @@ function showTreeError(message) {
   elements.tree.innerHTML = `<div class="tree-error root-error">${escapeHtml(message)}</div>`;
   if (state.view === 'scenes') elements.scenesList.replaceChildren(sceneText('p', 'scene-status error', message));
 }
-function setLoading(loading) { elements.refresh.classList.toggle('loading', loading); }
+function setLoading(loading) {
+  elements.refresh.classList.toggle('loading', loading);
+  elements.refresh.setAttribute('aria-busy', String(loading));
+}
 function setConnection(online) {
   elements.connection.classList.toggle('online', online === true);
   elements.connection.classList.toggle('offline', online === false);
@@ -2025,7 +2039,7 @@ elements.knowledgeSetupRetry.addEventListener('click', () => {
 });
 elements.refresh.addEventListener('click', () => {
   if (state.view === 'spaces') {
-    if (!migrationTargetReady) void loadTree(null, { checkReadiness: true });
+    if (!migrationTargetReady) retryTreeLoad();
     else window.sharedSpaces.guardNavigation(refreshSpaces, elements.refresh, { draftAction: 'refresh' });
   }
   else if (retryMigrationDirectory()) return;

@@ -176,12 +176,13 @@ window.sharedSpaces = (() => {
     $('#space-message').after(label);
   }
 
-  function staleNotice() {
+  function staleNotice(reason = '') {
     const edits = changedEdits();
     const draft = edits.forms.length || edits.otherDrafts;
-    message(draft
+    const notice = draft
       ? '迁移后团队空间数据已失效。未保存的更改已保留；点击刷新可重试。目标开放后可复制草稿，确认放弃后可重新加载。'
-      : '迁移后团队空间数据待刷新，点击刷新可重试。', true);
+      : '迁移后团队空间数据待刷新，点击刷新可重试。';
+    message(reason ? reason + ' ' + notice : notice, true);
     showDraftCopy(edits);
   }
 
@@ -456,7 +457,9 @@ window.sharedSpaces = (() => {
     $('#space-list-pagination').replaceChildren();
     $('#space-tabs').replaceChildren();
     $('#space-header').innerHTML = '<h2>团队空间</h2>';
-    body.innerHTML = '<p class="space-empty">暂无团队空间</p>';
+    body.innerHTML = migrationStale
+      ? '<p class="space-empty">等待团队空间刷新…</p>'
+      : '<p class="space-empty">暂无团队空间</p>';
     message('');
   }
 
@@ -1110,5 +1113,5 @@ window.sharedSpaces = (() => {
     if (migrationStale || (!model.pagers.space && !body.querySelector('[data-space-form]'))) return load();
   }
 
-  return { initialize, load, reset, guardNavigation, suspendMigration, notify: message };
+  return { initialize, load, reset, guardNavigation, suspendMigration, staleNotice, notify: message };
 })();

@@ -1170,6 +1170,76 @@ for (const dirty of [false, true]) {
   });
 }
 
+test('member can refresh when the old import receipt arrives after identity change', async t => {
+  const migration = pausedMigration(t, 'late-import', 'import', false);
+  let rejectStatus;
+  const pendingStatus = new Promise(resolve => { rejectStatus = resolve; });
+  t.after(() => rejectStatus());
+  const page = await viewer(t, async (route, endpoint) => {
+    if (route.request().headers()['x-api-key'] === 'member-key') {
+      await pendingStatus;
+      return route.fulfill({status:403,json:{error:'ROOT required'}});
+    }
+    return migration.api(route, endpoint);
+  }, {}, '/memory-viewer/');
+  const tree = page.locator('#hierarchy-tree');
+  await tree.getByText('tester', {exact:true}).waitFor();
+  let open = false;
+  await page.route(url => url.pathname === '/api/v1/memory-viewer/scope', route => {
+    assert.equal(route.request().headers()['x-api-key'], 'member-key');
+    if (migration.completed && !open)
+      return route.fulfill({status:503,json:{error:'migration_maintenance'}});
+    return route.fulfill({json:{account_id:'test',user_id:'member',agents:[]}});
+  });
+  await migration.open(page);
+  await page.evaluate(() => {
+    const channel = new BroadcastChannel('ogmemory-viewer-api-key-sync');
+    channel.postMessage({type:'update',apiKey:'member-key'});
+    channel.close();
+  });
+  await page.waitForFunction(() => state.tenantScope?.user_id === 'member');
+  migration.release();
+  await page.waitForFunction(() => migrationTreeInvalidated());
+  rejectStatus();
+  await page.locator('.app-sidebar [data-view="memory"]').click();
+  await page.locator('#directory-refresh-status').getByText('目标业务尚未确认开放', {exact:false}).waitFor();
+  await page.waitForFunction(() => !activeTreeLoad);
+  assert.equal(await tree.getByText('member', {exact:true}).count(), 0);
+  open = true;
+  await page.locator('#refresh-button').click();
+  await tree.getByText('member', {exact:true}).waitFor();
+});
+
+test('spaces load independently after migration in tenant administration', async t => {
+  const migration = pausedMigration(t, 'tenant-import');
+  const page = await viewer(t, migration.api, {}, '/memory-viewer/');
+  await page.locator('#hierarchy-tree').getByText('tester', {exact:true}).waitFor();
+  let directoryOffline = false;
+  const scope = {account_id:'test',user_id:'tester',agents:[],admin_mode:true,role:'ROOT'};
+  await page.route(url => url.pathname === '/api/v1/memory-viewer/scope', route => directoryOffline
+    ? route.fulfill({status:503,json:{error:'目录暂不可用'}}) : route.fulfill({json:scope}));
+  await page.route(url => url.pathname === '/api/v1/memory-viewer/admin/tree', route =>
+    route.fulfill({json:{account_id:'test',accounts:[{account_id:'test'}],users:[],agents:[]}}));
+  await page.locator('#refresh-button').click();
+  const tenants = page.locator('.app-sidebar [data-view="tenants"]');
+  await tenants.waitFor();
+  await migration.open(page);
+  await tenants.click();
+  migration.release();
+  await page.waitForFunction(() => migrationTreeInvalidated() && state.tenantDirectoryChanged && !activeTreeLoad);
+  directoryOffline = true;
+  const space = {space_id:'current',name:'Current Team',owner_user_id:'tester',members:[],sources:[]};
+  await page.route(url => url.pathname.startsWith('/management/spaces'), route => {
+    const url = new URL(route.request().url());
+    if (url.pathname !== '/management/spaces') return route.fulfill({json:{items:[],capabilities:{}}});
+    return route.fulfill({json:url.searchParams.has('space_id') ? {space} : {items:[space]}});
+  });
+  await page.locator('.app-sidebar [data-view="spaces"]').click();
+  await page.locator('#space-header').getByText('Current Team').waitFor();
+  await page.locator('.app-sidebar [data-view="memory"]').click();
+  await page.locator('#directory-refresh-status').getByText('目录暂不可用',{exact:false}).waitFor();
+});
+
 for (const initiallyReady of [true, false]) test('migration recovery loads only the new identity spaces / ready=' + initiallyReady, async t => {
   const migration = pausedMigration(t, 'identity-switch-target', 'import', initiallyReady);
   let businessOpen = initiallyReady;
@@ -1217,6 +1287,20 @@ for (const initiallyReady of [true, false]) test('migration recovery loads only 
   if (!initiallyReady) {
     await page.waitForFunction(() => sessionStorage.getItem('ogmemory-viewer-api-key') === 'member-key');
     await page.waitForFunction(() => !document.querySelector('#refresh-button').classList.contains('loading'));
+    assert.equal(blockedReads, 1);
+    const feedback = page.locator('#space-message');
+    await feedback.getByText('目标仍在维护', {exact:false}).waitFor();
+    const refresh = page.locator('#refresh-button');
+    const label = await refresh.getAttribute('aria-label');
+    const pending = await pauseNextRequest(t, page, url => url.pathname === '/api/v1/memory-viewer/scope',
+      route => route.fulfill({status:503,json:{error:'连接暂不可用'}}));
+    await pending.captureDuring(() => refresh.click());
+    assert.equal(await refresh.getAttribute('aria-busy'), 'true');
+    assert.equal(await refresh.getAttribute('aria-label'), label);
+    await refresh.press('Enter');
+    pending.release();
+    await feedback.getByText('连接暂不可用', {exact:false}).waitFor();
+    assert.equal(await refresh.getAttribute('aria-busy'), 'false');
     assert.equal(blockedReads, 1);
     assert.equal(await page.getByText('Original Team',{exact:true}).count(), 0);
     assert.equal(await page.locator('#space-picker option').filter({hasText:'Member Team'}).count(), 0);
