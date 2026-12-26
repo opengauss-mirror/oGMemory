@@ -332,11 +332,18 @@ function retryTreeLoad() {
   if (!loadingTree) void loadTree(null, { checkReadiness: !migrationTargetReady });
 }
 
+function invalidateTreeLoad() {
+  state.treeRequestId += 1;
+  state.accountRequestId += 1;
+  activeTreeLoad = null;
+  // Knowledge owns a separate scope request and releases its own busy state.
+  if (state.view !== 'knowledge') setLoading(false);
+}
+
 function invalidateMigrationPanels() {
   // Discard responses and UI from the previous migration generation, even if
   // the corresponding view is currently hidden or has an in-flight request.
-  state.treeRequestId += 1;
-  state.accountRequestId += 1;
+  invalidateTreeLoad();
   state.metricsRequestId += 1;
   state.monitoringRequestId += 1;
   state.tasksRequestId += 1;
@@ -396,7 +403,7 @@ async function loadTree(verifiedScope = null, { checkReadiness = false } = {}) {
   const requestId = ++state.treeRequestId;
   const accountRequestId = ++state.accountRequestId;
   const requestOptions = { headers: requestHeaders(), signal: AbortSignal.timeout(VIEWER_REQUEST_TIMEOUT_MS) };
-  activeTreeLoad = { requestId, accountRequestId };
+  activeTreeLoad = { requestId, accountRequestId, waiting };
   if (migrationTreeInvalidated()) {
     migrationDirectoryError = '';
     renderDirectoryRefreshStatus();
@@ -406,7 +413,11 @@ async function loadTree(verifiedScope = null, { checkReadiness = false } = {}) {
   }
   resetScenes();
   setLoading(true);
-  if (state.view === 'spaces' && !migrationRefresh) window.sharedSpaces?.notify('正在连接并读取团队空间…');
+  const independentSpaces = state.view === 'spaces' && migrationRefresh && !waiting;
+  if (independentSpaces) void window.sharedSpaces?.initialize();
+  else if (state.view === 'spaces') {
+    window.sharedSpaces?.notify(waiting ? '正在检查目标状态…' : '正在连接并读取团队空间…', false, {pending:waiting});
+  }
   try {
     // A fresh business read verifies availability using the current identity.
     const scope = (!waiting && verifiedScope) || await fetchJson(viewerScopeUrl(), requestOptions);
@@ -453,7 +464,7 @@ async function loadTree(verifiedScope = null, { checkReadiness = false } = {}) {
     renderDashboard();
     loadInventories(body.accounts || []);
     setConnection(true);
-    if (state.view === 'spaces') await window.sharedSpaces?.initialize();
+    if (state.view === 'spaces' && !independentSpaces) await window.sharedSpaces?.initialize();
     if (state.view === 'tenants') {
       elements.account.closest('.scope-switcher').hidden = true;
       elements.pageTitle.textContent = tenantNav.textContent;
@@ -1682,7 +1693,6 @@ window.addEventListener('message', event => {
     if (migrationTargetReady) migrationReadinessNeedsProbe = false;
     migrationDirectoryError = '';
     invalidateMigrationPanels();
-    setLoading(false);
     renderDirectoryRefreshStatus();
     state.directories.clear();
     state.accountTrees.clear();
@@ -1694,6 +1704,8 @@ window.addEventListener('message', event => {
     return;
   }
   if (message?.type === 'memory-migration:target-ready' && !migrationTargetReady) {
+    if (activeTreeLoad?.waiting) invalidateTreeLoad();
+    migrationDirectoryError = '';
     migrationTargetReady = true;
     migrationReadinessNeedsProbe = false;
     renderDirectoryRefreshStatus();

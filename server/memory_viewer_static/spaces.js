@@ -215,13 +215,13 @@ window.sharedSpaces = (() => {
   }
 
   let messageTimer;
-  function message(text, error = false) {
+  function message(text, error = false, {pending = false} = {}) {
     clearTimeout(messageTimer);
     const target = $('#space-message');
     target.textContent = text;
     target.hidden = !text;
     target.classList.toggle('error', error);
-    if (text && !error) messageTimer = setTimeout(() => { target.hidden = true; }, 6000);
+    if (text && !error && !pending) messageTimer = setTimeout(() => { target.hidden = true; }, 6000);
   }
 
   function failure(error) {

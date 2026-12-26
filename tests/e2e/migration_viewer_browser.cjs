@@ -1170,7 +1170,54 @@ for (const dirty of [false, true]) {
   });
 }
 
-test('member can refresh when the old import receipt arrives after identity change', async t => {
+for (const error of ['migration_maintenance', '连接失败']) test('target readiness supersedes pending space probe / ' + error, async t => {
+  const migration = pausedMigration(t, 'pending-probe', 'import', false);
+  let open;
+  const waiting = new Promise(resolve => { open = resolve; });
+  t.after(() => open());
+  const page = await viewer(t, async (route, endpoint) => {
+    if (migration.completed && endpoint === 'status') await waiting;
+    return migration.api(route, endpoint);
+  }, {}, '/memory-viewer/');
+  await page.locator('.sidebar-connection.online').waitFor();
+  await migration.open(page);
+  await page.locator('.app-sidebar [data-view="spaces"]').click();
+  await page.getByRole('textbox', {name:'团队空间名称'}).waitFor();
+  migration.release();
+  await page.locator('#space-message').getByText('待刷新', {exact:false}).waitFor();
+  const probe = await pauseNextRequest(t, page, url => url.pathname === '/api/v1/memory-viewer/scope',
+    route => route.fulfill({status:503,json:{error}}));
+  const refresh = page.locator('#refresh-button');
+  const request = await probe.captureDuring(() => refresh.click());
+  assert.equal(await page.locator('#space-message').textContent(), '正在检查目标状态…');
+  open();
+  await page.getByRole('textbox', {name:'团队空间名称'}).waitFor();
+  assert.equal(await refresh.getAttribute('aria-busy'), 'false');
+  await probe.releaseAndWait(request);
+  await page.waitForLoadState('networkidle');
+  assert.equal(await page.locator('#space-message').isVisible(), false);
+  assert(await page.getByRole('textbox', {name:'团队空间名称'}).isEnabled());
+});
+
+test('a migration receipt preserves the pending knowledge scope busy state', async t => {
+  const migration = pausedMigration(t, 'knowledge-import');
+  const page = await viewer(t, migration.api, {}, '/memory-viewer/');
+  await page.locator('.sidebar-connection.online').waitFor();
+  await migration.open(page);
+  const scope = await pauseNextRequest(t, page, url => url.pathname === '/api/v1/resources/documents/scope',
+    route => route.fulfill({status:404,json:{code:'KNOWLEDGE_BASE_NOT_CONFIGURED',error:'未配置'}}));
+  const request = await scope.captureDuring(() => page.locator('.app-sidebar [data-view="knowledge"]').click());
+  const refresh = page.locator('#refresh-button');
+  assert.equal(await refresh.getAttribute('aria-busy'), 'true');
+  migration.release();
+  await page.waitForFunction(() => migrationTreeInvalidated());
+  assert.equal(await refresh.getAttribute('aria-busy'), 'true');
+  await scope.releaseAndWait(request);
+  await page.locator('#knowledge-setup').waitFor();
+  assert.equal(await refresh.getAttribute('aria-busy'), 'false');
+});
+
+for (const deniedFirst of [false, true]) test('member refresh after late import / 403 first=' + deniedFirst, async t => {
   const migration = pausedMigration(t, 'late-import', 'import', false);
   let rejectStatus;
   const pendingStatus = new Promise(resolve => { rejectStatus = resolve; });
@@ -1198,9 +1245,16 @@ test('member can refresh when the old import receipt arrives after identity chan
     channel.close();
   });
   await page.waitForFunction(() => state.tenantScope?.user_id === 'member');
+  const panel = page.frameLocator('#migration-frame');
+  if (deniedFirst) {
+    rejectStatus();
+    await panel.locator('#login-panel').waitFor();
+  }
   migration.release();
-  await page.waitForFunction(() => migrationTreeInvalidated());
-  rejectStatus();
+  await page.waitForFunction(() => migrationTreeInvalidated(), null, {timeout:requestTimeout});
+  if (!deniedFirst) rejectStatus();
+  await panel.locator('#login-panel').waitFor();
+  assert.equal(await panel.locator('#operations').isVisible(), false);
   await page.locator('.app-sidebar [data-view="memory"]').click();
   await page.locator('#directory-refresh-status').getByText('目标业务尚未确认开放', {exact:false}).waitFor();
   await page.waitForFunction(() => !activeTreeLoad);
@@ -1240,7 +1294,8 @@ test('spaces load independently after migration in tenant administration', async
   await page.locator('#directory-refresh-status').getByText('目录暂不可用',{exact:false}).waitFor();
 });
 
-for (const initiallyReady of [true, false]) test('migration recovery loads only the new identity spaces / ready=' + initiallyReady, async t => {
+for (const directory of ['ready', 'offline', 'maintenance']) test('migration recovery loads only the new identity spaces / ' + directory, async t => {
+  const initiallyReady = directory !== 'maintenance';
   const migration = pausedMigration(t, 'identity-switch-target', 'import', initiallyReady);
   let businessOpen = initiallyReady;
   let blockedReads = 0;
@@ -1254,6 +1309,7 @@ for (const initiallyReady of [true, false]) test('migration recovery loads only 
   await page.locator('#hierarchy-tree').getByText('tester', {exact:true}).waitFor();
   await page.route(url => url.pathname === '/api/v1/memory-viewer/scope', route => {
     const member = route.request().headers()['x-api-key'] === 'member-key';
+    if (member && directory === 'offline') return route.fulfill({status:503,json:{error:'目录暂不可用'}});
     if (member && !businessOpen) {
       blockedReads++;
       return route.fulfill({status:503,json:{error:'migration_maintenance'}});
@@ -1295,6 +1351,7 @@ for (const initiallyReady of [true, false]) test('migration recovery loads only 
     const pending = await pauseNextRequest(t, page, url => url.pathname === '/api/v1/memory-viewer/scope',
       route => route.fulfill({status:503,json:{error:'连接暂不可用'}}));
     await pending.captureDuring(() => refresh.click());
+    assert.equal(await feedback.textContent(), '正在检查目标状态…');
     assert.equal(await refresh.getAttribute('aria-busy'), 'true');
     assert.equal(await refresh.getAttribute('aria-label'), label);
     await refresh.press('Enter');

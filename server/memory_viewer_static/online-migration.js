@@ -67,12 +67,15 @@ function controls() {
   el('import').disabled = blocked || !preflightId;
 }
 function fail(error) { el('error').textContent = error.message || String(error); }
-async function api(path, options = {}, current = () => true) {
+async function api(path, options = {}, current = () => true, onStaleSuccess) {
   let response;
   try { response = await fetch(apiBase + path, {...options, headers:{...authHeaders(), ...(options.headers || {})}, credentials:'same-origin'}); }
   catch (error) { if (current()) throw error; return; }
   const data = await response.json().catch(() => ({error:`服务返回异常响应（HTTP ${response.status}）`}));
-  if (!current()) return;
+  if (!current()) {
+    if (response.ok) onStaleSuccess?.(data);
+    return;
+  }
   if (!response.ok) {
     const error = new Error(data.error || `HTTP ${response.status}`);
     error.status = response.status;
@@ -153,7 +156,7 @@ function observeImport(job) {
     expireStalePlan();
   }
 }
-function notifyTargetChange(jobs, targetReady) {
+function notifyTargetChange(jobs, targetReady, {receiptOnly = false} = {}) {
   if (!embedded) return;
   const newImport = latestImportAt > notifiedImportAt;
   const newRecoveries = jobs.filter(job => job.kind === 'recover' && job.status === 'succeeded'
@@ -163,7 +166,7 @@ function notifyTargetChange(jobs, targetReady) {
     for (const job of newRecoveries) notifiedRecoveries.add(job.id);
     targetRefreshPending = !targetReady;
     window.parent.postMessage({ type: 'memory-migration:target-updated', targetReady }, location.origin);
-  } else if (targetRefreshPending && targetReady) {
+  } else if (!receiptOnly && targetRefreshPending && targetReady) {
     targetRefreshPending = false;
     window.parent.postMessage({ type: 'memory-migration:target-ready' }, location.origin);
   }
@@ -449,12 +452,26 @@ function finishJob(job, {targetReady = false} = {}) {
     sessionStorage.removeItem('ogmemory-migration-pending');
   }
 }
+// A completed write still invalidates host data after the poll loses its UI
+// owner. Never present the old job or use a duplicate receipt to reopen a gate.
+function observeStaleReceipt(job) {
+  if (!embedded || job?.status !== 'succeeded' || !['import', 'recover'].includes(job.kind)) return;
+  if (job.kind === 'import' && Number.isFinite(job.created_at))
+    latestImportAt = Math.max(latestImportAt, job.created_at);
+  notifyTargetChange([job], job.target_ready === true, {receiptOnly:true});
+}
+
 async function watch(id) {
   const generation = ++pollGeneration;
+  const key = sessionStorage.getItem('ogmemory-viewer-api-key');
+  const current = () => generation === pollGeneration && key === sessionStorage.getItem('ogmemory-viewer-api-key');
   activeJob = id; controls();
-  for (;;) {
-    const job = await api('jobs/' + id, {}, () => generation === pollGeneration);
-    if (generation !== pollGeneration) return;
+  while (current()) {
+    const job = await api('jobs/' + id, {}, current, observeStaleReceipt);
+    if (!current()) {
+      if (job) observeStaleReceipt(job);
+      return;
+    }
     if (job.status !== 'running') {
       activeJob = null;
       finishJob(job, {targetReady:job.target_ready === true});
