@@ -328,10 +328,14 @@ function retryMigrationDirectory() {
   return true;
 }
 
+function currentTreeLoad() {
+  if (activeTreeLoad?.requestId !== state.treeRequestId
+      || activeTreeLoad.accountRequestId !== state.accountRequestId) return null;
+  return activeTreeLoad;
+}
+
 function retryTreeLoad() {
-  const loadingTree = activeTreeLoad?.requestId === state.treeRequestId
-    && activeTreeLoad.accountRequestId === state.accountRequestId;
-  if (!loadingTree) void loadTree(null, { checkReadiness: !migrationTargetReady });
+  if (!currentTreeLoad()) void loadTree(null, { checkReadiness: !migrationTargetReady });
 }
 
 function invalidateTreeLoad() {
@@ -1707,7 +1711,7 @@ window.addEventListener('message', event => {
     return;
   }
   if (message?.type === 'memory-migration:target-ready' && !migrationTargetReady) {
-    if (activeTreeLoad?.waiting) invalidateTreeLoad();
+    if (currentTreeLoad()?.waiting) invalidateTreeLoad();
     migrationDirectoryError = '';
     migrationTargetReady = true;
     migrationReadinessNeedsProbe = false;
@@ -1737,7 +1741,7 @@ function switchView(view, loadContent = true, fromHistory = false) {
   }
   const leavingSpaces = state.view === 'spaces' && view !== 'spaces';
   state.view = view;
-  if (leavingSpaces) setLoading(Boolean(activeTreeLoad));
+  if (leavingSpaces) setLoading(Boolean(currentTreeLoad()));
   const migrationInvalidatedTree = migrationTreeInvalidated();
   renderDirectoryRefreshStatus();
   if (leavingKnowledge) {
@@ -2047,7 +2051,8 @@ $('#monitoring-refresh').addEventListener('click', () => {
   if (!retryMigrationDirectory()) loadMonitoring();
 });
 async function loadSpacesView({ initialize = false, manual = false } = {}) {
-  if (activeSpacesLoad) {
+  // Until readiness is confirmed, the probe owns the refresh indicator.
+  if (activeSpacesLoad || (!migrationTargetReady && currentTreeLoad()?.waiting)) {
     setLoading(true);
     return activeSpacesLoad;
   }

@@ -1189,6 +1189,8 @@ for (const error of ['migration_maintenance', '连接失败']) test('target read
     route => route.fulfill({status:503,json:{error}}));
   const refresh = page.locator('#refresh-button');
   const request = await probe.captureDuring(() => refresh.click());
+  await page.locator('.app-sidebar [data-view="spaces"]').click();
+  assert.equal(await refresh.getAttribute('aria-busy'), 'true');
   assert.equal(await page.locator('#space-message').textContent(), '正在检查目标状态…');
   open();
   await page.getByRole('textbox', {name:'团队空间名称'}).waitFor();
@@ -1197,6 +1199,29 @@ for (const error of ['migration_maintenance', '连接失败']) test('target read
   await page.waitForLoadState('networkidle');
   assert.equal(await page.locator('#space-message').isVisible(), false);
   assert(await page.getByRole('textbox', {name:'团队空间名称'}).isEnabled());
+});
+
+for (const early of [true, false]) test('leaving spaces ignores invalidated tree refresh / early response=' + early, async t => {
+  const page = await viewer(t, route => route.fulfill({json:status([])}), {}, '/memory-viewer/');
+  await page.locator('.sidebar-connection.online').waitFor();
+  const refresh = page.locator('#refresh-button');
+  const scope = await pauseNextRequest(t, page, url => url.pathname === '/api/v1/memory-viewer/scope',
+    route => route.fulfill({json:{account_id:'test',user_id:'stale-user',agents:[]}}));
+  const request = await scope.captureDuring(() => refresh.click());
+  await page.route(url => url.pathname === '/api/v1/resources/documents/scope', route =>
+    route.fulfill({status:404,json:{code:'KNOWLEDGE_BASE_NOT_CONFIGURED',error:'未配置'}}));
+  await page.locator('.app-sidebar [data-view="knowledge"]').click();
+  await page.locator('#knowledge-setup').waitFor();
+  await page.locator('.app-sidebar [data-view="spaces"]').click();
+  await page.getByRole('textbox', {name:'团队空间名称'}).waitFor();
+  if (early) await scope.releaseAndWait(request);
+  await page.locator('.app-sidebar [data-view="memory"]').click();
+  assert.equal(await refresh.getAttribute('aria-busy'), 'false');
+  if (!early) await scope.releaseAndWait(request);
+  await page.waitForLoadState('networkidle');
+  assert.equal(await refresh.getAttribute('aria-busy'), 'false');
+  assert.equal(await refresh.evaluate(button => button.classList.contains('loading')), false);
+  assert.equal(await page.locator('#hierarchy-tree').getByText('stale-user').count(), 0);
 });
 
 test('a migration receipt preserves the pending knowledge scope busy state', async t => {
