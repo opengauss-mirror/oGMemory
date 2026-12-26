@@ -1337,8 +1337,9 @@ def test_agfs_account_failure_records_one_actor_metric_after_admission(monkeypat
     assert metric["duration_ms"] >= 0
 
 
-@pytest.mark.parametrize("enabled", [True, False])
-def test_search_trace_can_be_enabled_independently_of_context_uri(enabled):
+@pytest.mark.parametrize("include_trace", [True, False])
+@pytest.mark.parametrize("include_context_uri", [True, False])
+def test_search_trace_can_be_enabled_independently_of_context_uri(include_trace, include_context_uri):
     from server.memory_search_gateway import _finish_public_search
 
     service = _AdminService()
@@ -1349,11 +1350,11 @@ def test_search_trace_can_be_enabled_independently_of_context_uri(enabled):
     ])
     response = _finish_public_search(
         service, service.build_context({}), result, ["entity"], 1, "sample",
-        started=0.0, include_trace=enabled, include_context_uri=enabled,
+        started=0.0, include_trace=include_trace, include_context_uri=include_context_uri,
     )
     [metric] = metrics
-    assert ("trace" in metric) == enabled
-    assert ("context_uri" in response["hits"][0]) == enabled
+    assert ("trace" in metric) == include_trace
+    assert ("context_uri" in response["hits"][0]) == include_context_uri
 
 
 def test_account_billing_and_metrics_count_only_public_hits(monkeypatch):
