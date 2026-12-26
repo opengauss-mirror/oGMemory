@@ -7,16 +7,32 @@ from core.models import RequestContext, RetrievedBlock
 from core.operation_deadline import check_deadline
 from extraction.agent_memory import memory_units
 from retrieval.context_reader import agent_unit_revision, is_agent_memory_v1
-from retrieval.evidence_selector import FATAL_READ_ERRORS, has_evidence_field_value
+from retrieval.error_policy import FATAL_READ_ERRORS
+from retrieval.evidence_selector import has_evidence_field_value
 from retrieval.identity import memory_identity
+from retrieval.node_revision import canonical_revision
 
 ReadKey = tuple[str, str | None]
+_BASE_META_KEYS = ("when", "who", "unit_revision", "status", "lifecycle_status", "visibility")
+
+
+def _base_fields(block: RetrievedBlock, meta: dict) -> dict:
+    return {
+        **{key: deepcopy(meta.get(key)) for key in _BASE_META_KEYS},
+        "uri": block.uri,
+        "category": block.category,
+        "context_type": block.context_type,
+        "abstract": block.abstract,
+        "overview": block.overview,
+        "created_at": node_created_at(meta),
+        "canonical_revision": canonical_revision(block) if meta else None,
+    }
 
 
 @dataclass(frozen=True, repr=False)
 class PassageSnapshot:
     identity: tuple[str, str]
-    content: str
+    content: str | None
     metadata: dict
 
 
@@ -41,9 +57,7 @@ def _snapshot(block: RetrievedBlock) -> PassageSnapshot | None:
     identity = memory_identity(block.uri, meta)
     if not identity[0]:
         return None
-    fields = {key: deepcopy(meta.get(key)) for key in ("when", "who", "unit_revision")}
-    fields.update(uri=block.uri, overview=block.overview, abstract=block.abstract,
-                  created_at=node_created_at(meta), category=block.category, context_type=block.context_type)
+    fields = _base_fields(block, meta)
     is_agent_v1 = is_agent_memory_v1(meta)
     if block.category == "tool" or is_agent_v1:
         structured = meta.get("structured_fields")
@@ -63,7 +77,7 @@ def _snapshot(block: RetrievedBlock) -> PassageSnapshot | None:
             return None
         if not identity[1]:  # Whole nodes carry revisions per unit, not at the top level.
             fields["unit_revisions"] = {key: agent_unit_revision(meta, key) for key in keys}
-    return PassageSnapshot(identity, block.content_excerpt or "", fields)
+    return PassageSnapshot(identity, block.content_excerpt, fields)
 
 
 def invalid_passage_sources(snapshots: dict[ReadKey, PassageSnapshot], read_many, ctx: RequestContext) -> set[ReadKey]:
