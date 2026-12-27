@@ -356,8 +356,12 @@ def _code_memory_only_requested(params: Mapping[str, Any]) -> bool:
 # Helpers (stateless, reusable)
 # ---------------------------------------------------------------------------
 
+def _uses_shared_agfs(cfg: OgMemConfig) -> bool:
+    return cfg.storage_backend == "agfs" and cfg.shared_spaces_enabled
+
+
 def _check_shared_agfs_storage(cfg):
-    if not cfg.shared_spaces_enabled or cfg.storage_backend != "agfs":
+    if not _uses_shared_agfs(cfg):
         return
     from pyagfs.exceptions import AGFSClientError
 
@@ -392,12 +396,14 @@ def _check_shared_agfs_storage(cfg):
             require_migration()
 
 
-def _serialize_lazy_initialization(attribute: str):
-    """Protect only the first initialization of a process-wide resource."""
+def _serialize_lazy_initialization(attribute: str, *, check_cached_storage: bool = False):
+    """Serialize initialization and validate cached stores that skip backend dispatch."""
     def _decorate(method):
         @wraps(method)
         def _wrapped(self, *args, **kwargs):
             if getattr(self, attribute, None) is not None:
+                if check_cached_storage:
+                    self._require_configured_sql_ready()
                 return method(self, *args, **kwargs)
             with self._init_lock:
                 admission = getattr(self, "_admission", None)
@@ -1154,11 +1160,11 @@ class MemoryService:
 
     @property
     def _use_sql_metadata(self) -> bool:
-        return self._use_sql or (self._cfg.storage_backend == "agfs" and self._cfg.shared_spaces_enabled)
+        return self._use_sql or _uses_shared_agfs(self._cfg)
 
-    @_serialize_lazy_initialization("_space_content_store")
+    @_serialize_lazy_initialization("_space_content_store", check_cached_storage=True)
     def _get_space_content_store(self):
-        if self._cfg.shared_spaces_enabled and self._cfg.storage_backend == "agfs":
+        if _uses_shared_agfs(self._cfg):
             if self._space_content_store is None:
                 from core.dreaming_evidence import enabled
                 from fs.agfs_adapter.space_bridge import AGFSSpaceBridge
@@ -1169,8 +1175,6 @@ class MemoryService:
                     mount_prefix=self._mount_prefix,
                     dreaming_enabled=enabled(),
                 )
-            else:
-                self._require_configured_sql_ready()
             return self._space_content_store
         return None
 
@@ -1321,6 +1325,8 @@ class MemoryService:
         with self._init_lock:
             if self._migration_context_fs is None:
                 self._migration_context_fs = self._guard_storage(self._create_context_fs())
+            else:
+                self._require_configured_sql_ready()
             return self._migration_context_fs
 
     def _create_context_fs(self):
@@ -1593,7 +1599,7 @@ class MemoryService:
         # Workers own their claim bookkeeping; canonical jobs are shared SQL rows.
         return self._guard_storage(SQLEdgeProjectionStore(pool=self._get_shared_sql_pool(), **options)),profile
 
-    @_serialize_lazy_initialization("_trace_event_store")
+    @_serialize_lazy_initialization("_trace_event_store", check_cached_storage=True)
     def _get_trace_event_store(self):
         """Return the lifecycle-trace store for the configured backend."""
         if self._trace_event_store is None and self._use_sql:
@@ -2886,7 +2892,7 @@ class MemoryService:
             visible_owner_spaces=(),
         )
 
-    @_serialize_lazy_initialization("_control_store")
+    @_serialize_lazy_initialization("_control_store", check_cached_storage=True)
     def get_control_plane_store(self) -> ControlPlaneStore:
         if self._control_store is None:
             if self._use_sql_metadata:
@@ -5330,7 +5336,7 @@ class MemoryService:
         logger.info("SessionManager ready")
         return manager
 
-    @_serialize_lazy_initialization("_archive_store")
+    @_serialize_lazy_initialization("_archive_store", check_cached_storage=True)
     def _get_archive_store(self):
         """Return an archive store instance.
 

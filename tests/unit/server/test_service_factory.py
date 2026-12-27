@@ -154,3 +154,50 @@ def test_shared_worker_start_and_shutdown_follow_registered_lifecycle(tmp_path, 
     assert seen == ['started']
     close_service(service)
     assert seen == ['started', 'stopped']
+
+
+@pytest.mark.parametrize("backend", ["agfs", "sql"])
+@pytest.mark.parametrize("factory_name", [
+    "_get_context_fs", "_get_trace_event_store", "get_control_plane_store", "_get_archive_store",
+])
+def test_cached_storage_checks_current_config_before_reuse(tmp_path, monkeypatch, backend, factory_name):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    from fs.sql_adapter.dialect import resolve_sql_dialect
+
+    cfg = OgMemConfig(
+        provider="mock", vector_db_type="memory", migration_workspace=str(tmp_path),
+        storage_backend=backend, sql_connection_string="host=storage dbname=test" if backend == "sql" else None,
+    )
+    monkeypatch.setattr(MemoryService, "start_extraction_recovery", lambda service: None)
+    monkeypatch.setattr("server.memory_service.create_agfs_client", lambda *a, **kw: SimpleNamespace(mkdir=Mock()))
+    pool = Mock(connection_string=cfg.sql_connection_string, sql_dialect=resolve_sql_dialect("postgresql"))
+    pool_factory = Mock(return_value=pool)
+    monkeypatch.setattr("fs.sql_adapter.pool.SharedConnectionPool", pool_factory)
+    for adapter in (
+        "server.memory_service.SQLContextFS", "fs.sql_adapter.sql_trace_store.SQLTraceEventStore",
+        "server.sql_control_plane_store.SQLControlPlaneStore", "session.sql_archive_store.SQLSessionArchiveStore",
+    ):
+        monkeypatch.setattr(f"{adapter}._ensure_table", Mock())
+
+    service = create_service(cfg)
+    try:
+        factory = getattr(service, factory_name)
+        store = factory()
+        assert store is not None and factory() is store
+        if backend == "sql":
+            assert store._shared_pool is pool
+            with monkeypatch.context() as changed:
+                changed.setattr(cfg, "sql_connection_string", "")
+                with pytest.raises(RuntimeError, match="SQL backend"):
+                    factory()
+        else:
+            pool_factory.assert_not_called()
+        with monkeypatch.context() as changed:
+            changed.setattr(cfg, "storage_backend", "unknown")
+            with pytest.raises(ValueError, match="storage.backend"):
+                factory()
+        assert factory() is store
+    finally:
+        close_service(service)
