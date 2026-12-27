@@ -44,7 +44,7 @@ def create_read_api(config, monkeypatch):
     ])
     service._vector_index = index
     # These providers need external storage. The retrieval components remain real.
-    monkeypatch.setattr(service, "_get_context_fs", lambda: None)
+    monkeypatch.setattr(service, "_get_context_fs", object)
     monkeypatch.setattr(service, "_get_relation_store", lambda: None)
     return service.get_read_api(start_outbox_worker=False), index
 
