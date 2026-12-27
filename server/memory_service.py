@@ -173,6 +173,10 @@ logger = logging.getLogger("ogmem.service")
 _COMPOSE_SEARCH_POOL = ThreadPoolExecutor(max_workers=8, thread_name_prefix="compose-search")
 
 
+class _SQLStorageUnavailable(RuntimeError):
+    """Required SQL configuration or adapter is missing, before any connection attempt."""
+
+
 def _ambiguous_pending_replay(pending, messages, client_request_id):
     if not pending or client_request_id:
         return False
@@ -1165,6 +1169,8 @@ class MemoryService:
                     mount_prefix=self._mount_prefix,
                     dreaming_enabled=enabled(),
                 )
+            else:
+                self._require_configured_sql_ready()
             return self._space_content_store
         return None
 
@@ -1172,13 +1178,13 @@ class MemoryService:
         """Create only the Artifact Store, without enabling message governance."""
         if store is not None:
             return store
-        self._require_configured_sql_ready()
         if self._use_sql:
             from features.tool_result_externalization.store_sql import (
                 SQLToolResultArtifactStore,
             )
 
             return SQLToolResultArtifactStore(pool=self._get_shared_sql_pool())
+        self._require_configured_sql_ready()
         if _HAS_AGFS:
             from features.tool_result_externalization.store_agfs import (
                 AGFSToolResultArtifactStore,
@@ -1275,9 +1281,9 @@ class MemoryService:
         if not self._use_sql_metadata:
             return
         if not _HAS_SQL:
-            raise RuntimeError("SQL backend configured but SQL adapter is unavailable")
+            raise _SQLStorageUnavailable("SQL backend configured but SQL adapter is unavailable")
         if not (self._cfg.sql_connection_string or "").strip():
-            raise RuntimeError("SQL backend configured but sql_connection_string is empty")
+            raise _SQLStorageUnavailable("SQL backend configured but sql_connection_string is empty")
 
     def _get_shared_sql_pool(self, *, deadline=None):
         """Create the shared pool within the caller's optional acquisition budget."""
@@ -1316,7 +1322,6 @@ class MemoryService:
 
     def _create_context_fs(self):
         """Create the appropriate ContextFS implementation based on config."""
-        self._require_configured_sql_ready()
         content_store = self._get_space_content_store()
         if content_store is not None:
             return content_store
@@ -1324,8 +1329,9 @@ class MemoryService:
 
         dreaming_enabled = enabled()
         if self._use_sql:
+            pool = self._get_shared_sql_pool()
             return SQLContextFS(
-                pool=self._get_shared_sql_pool(),
+                pool=pool,
                 dreaming_enabled=dreaming_enabled,
             )
         if _HAS_AGFS:
@@ -1495,14 +1501,16 @@ class MemoryService:
                     enforce_db_isolation=self._cfg.tenancy_enforce_db_isolation,
                     schema_pool=self._get_shared_sql_pool(),
                 )
+            else:
+                self._require_configured_sql_ready()
             return self._sql_worker_pool
 
     def _get_outbox_store(self, fs, *, worker=False):
         """Create the appropriate OutboxStore implementation based on config."""
-        self._require_configured_sql_ready()
         if self._use_sql_metadata:
+            pool = self._get_worker_sql_pool() if worker else self._get_shared_sql_pool()
             return SQLOutboxStore(
-                pool=self._get_worker_sql_pool() if worker else self._get_shared_sql_pool(),
+                pool=pool,
                 fs=fs,
                 per_tenant_cap=self._cfg.outbox_per_tenant_cap,
             )
@@ -1525,9 +1533,9 @@ class MemoryService:
 
     def _get_relation_store(self):
         """Create the appropriate RelationStore implementation based on config."""
-        self._require_configured_sql_ready()
         if self._use_sql_metadata:
-            return SQLRelationStore(pool=self._get_shared_sql_pool(),
+            pool = self._get_shared_sql_pool()
+            return SQLRelationStore(pool=pool,
                 edge_projection_profile_id=(self._cfg.graph_edge_embedding_profile if self._graph_enabled() else None),
                 edge_projection_representation=getattr(
                     self._cfg, "graph_projection_representation", "relation-target-v2",
@@ -1586,7 +1594,6 @@ class MemoryService:
     def _get_trace_event_store(self):
         """Return the lifecycle-trace store for the configured backend."""
         if self._trace_event_store is None and self._use_sql:
-            self._require_configured_sql_ready()
             try:
                 from fs.sql_adapter.sql_trace_store import SQLTraceEventStore
 
@@ -1595,6 +1602,8 @@ class MemoryService:
                     max_turn_events=self._cfg.trace_max_turn_events,
                 )
                 self._trace_store_unsupported_error = None
+            except _SQLStorageUnavailable:
+                raise
             except ValueError as exc:
                 self._trace_store_unsupported_error = str(exc)
                 logger.warning("SQLTraceEventStore unsupported dialect: %s", exc)
@@ -2877,7 +2886,6 @@ class MemoryService:
     @_serialize_lazy_initialization("_control_store")
     def get_control_plane_store(self) -> ControlPlaneStore:
         if self._control_store is None:
-            self._require_configured_sql_ready()
             if self._use_sql_metadata:
                 from server.sql_control_plane_store import SQLControlPlaneStore
                 admission = getattr(self, '_admission', None)
@@ -5328,7 +5336,6 @@ class MemoryService:
         """
         if self._archive_store is not None:
             return self._archive_store
-        self._require_configured_sql_ready()
         if self._use_sql_metadata:
             if self._archive_store_failed:
                 return None
@@ -5338,6 +5345,8 @@ class MemoryService:
                     pool=self._get_shared_sql_pool(),
                 )
                 return self._archive_store
+            except _SQLStorageUnavailable:
+                raise
             except Exception as exc:
                 logger.error("Failed to create SQL archive store: %s", exc)
                 self._archive_store_failed = True
@@ -10217,8 +10226,8 @@ class MemoryService:
             "status": "ok",
         }
         try:
-            self._require_configured_sql_ready()
             if agfs_required:
+                self._require_configured_sql_ready()
                 if not _HAS_AGFS:
                     raise RuntimeError(
                         "AGFS backend configured but AGFS client is unavailable"
@@ -10227,7 +10236,7 @@ class MemoryService:
                 client.ls("/")
                 info["agfs_transport"] = self._cfg.agfs_transport
                 info["agfs_url"] = client.api_base if self._cfg.agfs_transport == "native" else self._agfs_base_url
-            elif self._use_sql:
+            else:
                 pool = self._get_shared_sql_pool()
                 conn = pool.get_connection()
                 try:

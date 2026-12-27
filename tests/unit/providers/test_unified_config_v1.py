@@ -1391,12 +1391,14 @@ def test_legacy_vector_dsn_only_supplies_postgres_compatible_storage(dialect):
         OgMemConfig(opengauss_connection_string="mysql://storage/test", **options)
 
 
-def test_explicit_auto_mysql_storage_retains_graph_restriction():
+@pytest.mark.parametrize("scheme", ["mysql", "mysql+pymysql", "mysql+mysqldb", "mariadb"])
+def test_mysql_family_storage_requires_explicit_dsn_and_excludes_sql_graph(scheme):
+    dsn = f"{scheme}://storage/test"
+    options = dict(storage_backend="sql", vector_db_type="memory", sql_dialect="auto")
+    with pytest.raises(ValueError, match="storage.connection_string"):
+        OgMemConfig(opengauss_connection_string=dsn, **options)
     with pytest.raises(ValueError, match="graph.backend=sql"):
-        OgMemConfig(
-            storage_backend="sql", sql_dialect="auto", sql_connection_string="mysql://storage/test",
-            vector_db_type="memory", graph_backend="sql",
-        )
+        OgMemConfig(sql_connection_string=dsn, graph_backend="sql", **options)
 
 
 def test_unknown_storage_backend_rejected_without_optional_features():

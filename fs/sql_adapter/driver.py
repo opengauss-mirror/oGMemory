@@ -59,8 +59,8 @@ except ImportError:
     pymysql = None
     _HAS_PYMYSQL = False
 
-_PG_DSN_SCHEMES = ("postgresql://", "postgres://")
-_MYSQL_DSN_SCHEMES = ("mysql://", "mysql+pymysql://", "mysql+mysqldb://", "mariadb://")
+PG_DSN_SCHEMES = ("postgresql://", "postgres://")
+MYSQL_DSN_SCHEMES = ("mysql://", "mysql+pymysql://", "mysql+mysqldb://", "mariadb://")
 _MYSQL_TLS_STR_KEYS = frozenset({"ssl_ca", "ssl_capath", "ssl_cert", "ssl_key", "ssl_cipher", "ssl_key_password"})
 _MYSQL_TLS_BOOL_KEYS = frozenset({"ssl_verify_cert", "ssl_verify_identity", "ssl_disabled"})
 _MYSQL_TIMEOUT_KEYS = frozenset({"connect_timeout", "read_timeout", "write_timeout"})
@@ -90,7 +90,7 @@ def _connect_maybe_deferred(fn: Any, *args: Any, **kwargs: Any) -> tuple[Any, bo
 def infer_driver_name_from_dsn(dsn: str | None) -> str | None:
     """Infer driver family from an explicit URI scheme when present."""
     lowered = str(dsn or "").strip().casefold()
-    return "pymysql" if lowered.startswith(_MYSQL_DSN_SCHEMES) else ("psycopg2" if lowered.startswith(_PG_DSN_SCHEMES) else None)
+    return "pymysql" if lowered.startswith(MYSQL_DSN_SCHEMES) else ("psycopg2" if lowered.startswith(PG_DSN_SCHEMES) else None)
 
 def decode_json_value(value: Any, default: Any = None) -> Any:
     """Decode JSON returned as str/bytes by drivers like PyMySQL, or pass through dicts/lists."""
@@ -419,7 +419,7 @@ class _DeadlineMySQLConnection(_DeadlineProxy):
 
 def _parse_mysql_dsn(dsn: str) -> dict[str, Any]:
     options: dict[str, Any] = {}
-    for key, val in _parse_dsn_raw(dsn, _MYSQL_DSN_SCHEMES, "database").items():
+    for key, val in _parse_dsn_raw(dsn, MYSQL_DSN_SCHEMES, "database").items():
         raw_k = key.strip().casefold().replace("-", "_")
         mapped = _MYSQL_OPTION_ALIASES.get(raw_k, raw_k)
         if mapped == "port":
@@ -535,7 +535,7 @@ class Psycopg2Driver(SQLDriver):
 
     def is_available(self) -> bool: return _HAS_PSYCOPG2 and psycopg2 is not None
     def parse_dsn(self, dsn: str) -> dict[str, Any]:
-        return dict(psycopg2.extensions.parse_dsn(dsn or "")) if _HAS_PSYCOPG2 and psycopg2 is not None else _parse_dsn_raw(dsn, _PG_DSN_SCHEMES, "dbname")
+        return dict(psycopg2.extensions.parse_dsn(dsn or "")) if _HAS_PSYCOPG2 and psycopg2 is not None else _parse_dsn_raw(dsn, PG_DSN_SCHEMES, "dbname")
     def connection_identity(self, dsn: str) -> tuple[tuple[str, str], ...]:
         values = {k: v for k, v in self.parse_dsn(dsn).items() if k not in {"connect_timeout", "application_name", "fallback_application_name"}}
         return tuple(sorted((str(k), str(v)) for k, v in values.items()))

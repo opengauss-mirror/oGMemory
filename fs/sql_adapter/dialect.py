@@ -8,7 +8,13 @@ from contextlib import contextmanager
 from dataclasses import dataclass, fields
 from typing import Any
 
-from fs.sql_adapter.driver import SQLDriver, get_sql_driver, infer_driver_name_from_dsn
+from fs.sql_adapter.driver import (
+    MYSQL_DSN_SCHEMES,
+    PG_DSN_SCHEMES,
+    SQLDriver,
+    get_sql_driver,
+    infer_driver_name_from_dsn,
+)
 
 POSTGRESQL = "postgresql"
 OPENGAUSS = "opengauss"
@@ -473,7 +479,7 @@ def _ensure_builtin_dialects_registered() -> None:
             POSTGRESQL,
             _build_pg,
             aliases=("postgres",),
-            dsn_schemes=("postgresql://", "postgres://"),
+            dsn_schemes=PG_DSN_SCHEMES,
         )
     if OPENGAUSS not in _DIALECT_FACTORIES:
         def _build_og() -> SQLDialect:
@@ -486,7 +492,7 @@ def _ensure_builtin_dialects_registered() -> None:
         def _build_mysql() -> SQLDialect:
             from fs.sql_adapter.mysql_dialect import MySQLDialect
             return MySQLDialect()
-        register_sql_dialect(MYSQL, _build_mysql, dsn_schemes=("mysql://", "mysql+pymysql://", "mysql+mysqldb://"))
+        register_sql_dialect(MYSQL, _build_mysql, dsn_schemes=MYSQL_DSN_SCHEMES)
 
 
 def supported_sql_dialects() -> tuple[str, ...]:

@@ -445,13 +445,17 @@ def test_unavailable_sql_never_selects_agfs(monkeypatch, missing):
         cfg.sql_connection_string = "  "
     assert service._use_sql is True
     assert service._use_sql_metadata is True
+    cfg.sql_worker_connection_string = "host=storage dbname=test user=worker"
+    service._sql_worker_pool = Mock()
+    pool_class = Mock(side_effect=AssertionError("unexpected SQL pool construction"))
+    monkeypatch.setattr("fs.sql_adapter.pool.SharedConnectionPool", pool_class)
     with pytest.raises(RuntimeError, match="SQL backend"):
         service._get_shared_sql_pool()
-    monkeypatch.setattr(service, "_get_shared_sql_pool", Mock(side_effect=AssertionError("unexpected SQL pool")))
     client = Mock(side_effect=AssertionError("unexpected AGFS access"))
     monkeypatch.setattr(service, "_get_agfs_client", client)
     for factory in (service._get_context_fs, service._get_relation_store,
-                    lambda: service._get_outbox_store(Mock()), service._create_tool_result_store,
+                    lambda: service._get_outbox_store(Mock()), lambda: service._get_worker_outbox_store(Mock()),
+                    service._create_tool_result_store,
                     service._get_trace_event_store, service.get_control_plane_store, service._get_archive_store):
         with pytest.raises(RuntimeError, match="SQL backend"):
             factory()
@@ -459,6 +463,7 @@ def test_unavailable_sql_never_selects_agfs(monkeypatch, missing):
     assert health["status"] == "error"
     assert health["storage_backend"] == "sql"
     assert "SQL backend" in health["error"]
+    pool_class.assert_not_called()
     client.assert_not_called()
 
 
@@ -473,8 +478,10 @@ def test_shared_agfs_keeps_sql_metadata_selection_when_adapter_is_unavailable(mo
     monkeypatch.setattr("server.memory_service._HAS_SQL", False)
     assert service._use_sql is False
     assert service._use_sql_metadata is True
-    with pytest.raises(RuntimeError, match="SQL adapter"):
-        service._get_relation_store()
+    service._space_content_store = Mock()
+    for factory in (service._get_relation_store, service._get_context_fs, service._create_tool_result_store):
+        with pytest.raises(RuntimeError, match="SQL adapter"):
+            factory()
     assert service.health()["status"] == "error"
 
 

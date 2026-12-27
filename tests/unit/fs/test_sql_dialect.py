@@ -111,6 +111,18 @@ def test_shared_pool_exposes_postgresql_dialect(monkeypatch):
     assert isinstance(pool.sql_dialect, PostgreSQLDialect)
 
 
+@pytest.mark.parametrize("scheme", ["postgres", "postgresql", "mysql", "mysql+pymysql", "mysql+mysqldb", "mariadb"])
+def test_builtin_dsn_dialect_matches_driver(scheme):
+    from fs.sql_adapter.dialect import infer_sql_dialect_from_dsn, infer_sql_driver_for_dialect_or_dsn
+    from fs.sql_adapter.driver import infer_driver_name_from_dsn
+
+    dsn = f"{scheme}://storage/test"
+    dialect = infer_sql_dialect_from_dsn(dsn)
+    assert dialect is not None
+    assert resolve_sql_dialect(dialect).driver.name == infer_driver_name_from_dsn(dsn)
+    assert infer_sql_driver_for_dialect_or_dsn("auto", dsn).name == infer_driver_name_from_dsn(dsn)
+
+
 def test_dialect_factory_returns_postgresql_implementation():
     dialect = resolve_sql_dialect("postgres")
 
