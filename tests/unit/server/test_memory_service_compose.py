@@ -203,7 +203,7 @@ def test_get_read_api_applies_retrieval_config_flags():
     service._get_shared_embedder = Mock(return_value=Mock())
     service._get_shared_vector_index = Mock(return_value=Mock())
     service._get_relation_store = Mock(return_value=None)
-    service._get_context_fs = Mock(return_value=None)
+    service._get_context_fs = Mock(return_value=Mock())
     service._start_outbox_worker = Mock()
 
     read_api = service.get_read_api()

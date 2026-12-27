@@ -180,6 +180,43 @@ def test_enabled_runtime_initializes_shared_components_once(runtime):
         assert factory.call_args.args == (runtime.pool,)
 
 
+def test_scene_retries_sql_archive_without_rebuilding_manager(runtime, monkeypatch):
+    from core.provenance_resolver import ProvenanceResolver
+    from tests.unit.scene.test_adapters import Archives, archive
+
+    service = runtime.service
+    monkeypatch.delattr(service, "_get_archive_store")
+    get_store = Mock(wraps=service._get_archive_store)
+    monkeypatch.setattr(service, "_get_archive_store", get_store)
+    store = Archives([archive()])
+    factory = Mock(side_effect=[RuntimeError("schema unavailable"), RuntimeError("still unavailable"), store])
+    monkeypatch.setattr("session.sql_archive_store.SQLSessionArchiveStore", factory)
+    scenes = service.get_scene_service()
+    manager = service._scene_manager
+    source = manager.scene_store
+    reference = ProvenanceResolver.build_id("archive", "release", ["m1"])
+    uri = "ctx://acme/sessions/planning/history/release"
+
+    node = _node()
+    runtime.fs.nodes[node.uri] = node
+    memory_cards = source.read_source_context("acme", "user:alice", [node.uri], 1)
+    assert [card["uri"] for card in memory_cards] == [node.uri]
+    get_store.assert_not_called()
+    other = ProvenanceResolver.build_id("archive", "release", ["m2"])
+    for attempt in (1, 2):
+        assert source.read_source_context("acme", "user:alice", [reference, other], 2) == []
+        assert get_store.call_count == factory.call_count == attempt
+    factory.assert_called_with(pool=runtime.pool)
+    cards = source.read_source_context("acme", "user:alice", [uri, reference], 2)
+    assert [card["message_ids"] for card in cards] == [["m1", "m2"], ["m1"]]
+    assert all("Release moves to Friday." in card["text"] for card in cards)
+    assert service.get_scene_service() is scenes
+    assert service._scene_manager is manager
+    assert get_store.call_count == factory.call_count == 3
+    assert service._get_archive_store() is store
+    assert factory.call_count == 3
+
+
 def test_outbox_callback_projects_latest_version_and_replays_notice_once(runtime, monkeypatch):
     node, event, outbox = _index(runtime, monkeypatch, replay=True)
     assert event.payload["_memory_projection_version"] == 7

@@ -990,7 +990,6 @@ class MemoryService:
         self._code_retrieval_service: CodeRetrievalService | None = None
         self._code_file_edit_service: CodeFileEditService | None = None
         self._tool_output_filter_service: ToolOutputFilterService | None = None
-        self._archive_store_failed = False
         self._skill_sedimentation_service = None
         self._skill_sedimentation_worker = None
         self._skill_sedimentation_thread: threading.Thread | None = None
@@ -4375,7 +4374,7 @@ class MemoryService:
                 adapter = CanonicalSceneAdapter(
                     repository, self._get_context_fs(), self._get_shared_vector_index(),
                     self._get_shared_embedder(), config=config, config_provider=provider,
-                    archive_store=self._get_archive_store(), candidate_index=candidate_index,
+                    get_archive_store=self._get_archive_store, candidate_index=candidate_index,
                 )
                 manager = SceneMemoryManager(
                     self._guard_storage(SQLSceneJobStore(pool)), adapter,
@@ -4696,13 +4695,14 @@ class MemoryService:
                 access_tracker=(self._dreaming_access if getattr(fs, "dreaming_enabled", False)
                                 is True else None),
             )
-            self._agfs_fts = pipeline.fts
-            self._read_api = ReadAPI(
+            read_api = ReadAPI(
                 pipeline=pipeline,
                 read_service=ContextReader(fs=fs, storage_backend="agfs"),
                 config=cfg,
                 message_evidence_provider=self._retrieve_message_evidence,
             )
+            self._agfs_fts = pipeline.fts
+            self._read_api = read_api
             logger.info("ReadAPI ready: AGFS file retrieval")
         if self._read_api is None:
             embedder = self._get_shared_embedder()
@@ -4748,19 +4748,15 @@ class MemoryService:
             except Exception:
                 pass
 
-            # Create context_reader for content filling (shared by pipeline and read_service)
-            context_reader = None
-            fs = None
-            try:
-                fs = self._get_context_fs()
-                if fs is not None:
-                    context_reader = ContextReader(fs=fs, storage_backend=self._cfg.storage_backend)
-            except Exception as exc:
-                logger.warning("ContextFS unavailable for read_memory: %s", exc)
+            # Both URI reads and search hydration need the same canonical reader.
+            fs = self._get_context_fs()
+            if fs is None:
+                raise RuntimeError("ContextFS unavailable for read_memory")
+            context_reader = ContextReader(fs=fs, storage_backend=self._cfg.storage_backend)
 
             lexical_backfill = None
             if cfg.hybrid_enabled:
-                if fs is None or self._lexical_index is None:
+                if self._lexical_index is None:
                     raise RuntimeError(
                         "hybrid retrieval requires canonical storage and lexical index"
                     )
@@ -4768,7 +4764,7 @@ class MemoryService:
 
             graph_kwargs = {}
             if cfg.enable_graph_expansion:
-                if relation_store is None or context_reader is None:
+                if relation_store is None:
                     raise RuntimeError("Graph retrieval requires canonical relation storage and reader")
                 from retrieval.graph_retriever import OneHopRetriever
                 from retrieval.graph_supplement import GraphSupplement
@@ -5305,16 +5301,10 @@ class MemoryService:
 
     @_serialize_lazy_initialization("_archive_store")
     def _get_archive_store(self):
-        """Return an archive store instance.
-
-        SQL mode: cached for service lifetime (shared connection pool).
-        AGFS mode: cache successful initialization; retry transient failures.
-        """
+        """Cache only successful initialization so either backend can retry."""
         if self._archive_store is not None:
             return self._archive_store
         if self._use_sql_metadata:
-            if self._archive_store_failed:
-                return None
             try:
                 from session.sql_archive_store import SQLSessionArchiveStore
                 self._archive_store = SQLSessionArchiveStore(
@@ -5323,7 +5313,6 @@ class MemoryService:
                 return self._archive_store
             except Exception as exc:
                 logger.error("Failed to create SQL archive store: %s", exc)
-                self._archive_store_failed = True
                 return None
         if _HAS_AGFS:
             try:
