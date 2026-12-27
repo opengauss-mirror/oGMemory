@@ -2295,12 +2295,12 @@ def test_fast_diff3_handles_large_repeated_inputs():
     span_suf = _find_unique_span(theirs_suf, "- Target line.", allow_whitespace_normalization=True)
     assert _edit_anchor_matches(theirs_suf, span_suf, anchor_suf) is True
 
-    # 2) Adversarial middle slice: changes at BOTH top AND bottom around 4000 repeated lines -> fast False.
+    # 2) Exact LCS fixes both isolation lines despite 4000 repeated lines.
     base_mid = "# Doc\n\n## Log\n- Top A\n" + ("- ok\n" * n_lines) + "- Target line.\n- ok\n- Bottom A\n"
     theirs_mid = "# Doc\n\n## Log\n- Top B\n" + ("- ok\n" * n_lines) + "- Target line.\n- ok\n- Bottom B\n"
     anchor_mid = compute_edit_anchor(base_mid, "- Target line.", allow_whitespace_normalization=True)
     span_mid = _find_unique_span(theirs_mid, "- Target line.", allow_whitespace_normalization=True)
-    assert _edit_anchor_matches(theirs_mid, span_mid, anchor_mid) is False
+    assert _edit_anchor_matches(theirs_mid, span_mid, anchor_mid) is True
 
 
 def test_fast_replay_preserves_salvaged_oversized_view_facts_without_resurrecting_stale_lines():
