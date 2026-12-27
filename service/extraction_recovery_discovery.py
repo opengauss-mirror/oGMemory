@@ -19,6 +19,10 @@ _STATE_URI = re.compile(r"^ctx://([^/]+)/sessions/([^/]+)/state(?:\.json)?$")
 logger = logging.getLogger(__name__)
 
 
+def has_schedulable_retry_status(task) -> bool:
+    return isinstance(task, dict) and task.get("status") in {"queued", "running", "failed"}
+
+
 def recovery_discovery_hint(payload):
     """Project the source owner and task identity into session metadata."""
     extensions = payload.get("runtime_extensions", {})
@@ -34,8 +38,7 @@ def recovery_discovery_hint(payload):
     if extension.get("version") != 1 or not isinstance(batch, dict) or "lifecycle" in batch:
         return hint
     task = batch.get("retry_task")
-    if batch.get("agent_async") and (not isinstance(task, dict)
-                                    or task.get("status") in {"queued", "running", "failed"}):
+    if batch.get("agent_async") and (not isinstance(task, dict) or has_schedulable_retry_status(task)):
         hint["agent_turn_pending"] = True
         if "ready_at_ms" in batch:
             hint["agent_ready_at_ms"] = batch["ready_at_ms"]
@@ -151,7 +154,7 @@ class ExtractionRecoveryDiscovery:
             return None
         task = hint.get("task")
         if (hint.get("owner") == owner and not hint.get("agent_async")
-                and isinstance(task, dict) and task.get("status") in {"queued", "running", "failed"}
+                and has_schedulable_retry_status(task)
                 and isinstance(task.get("id"), str) and task["id"]
                 and task["id"] == hint.get("archive_id")):
             return ctx, dict(task)

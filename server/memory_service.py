@@ -129,10 +129,11 @@ from service.extraction_checkpoint import (
     request_message_id,
 )
 from service.extraction_receipts import read as read_extraction_receipt
+from service.extraction_receipts import request_belongs_to_batch
 from service.extraction_recovery_discovery import (
     AGENT_TURN_PENDING,
     AGENT_TURN_READY_AT,
-    AGENT_TURN_TASK,
+    has_schedulable_retry_status,
 )
 from service.extraction_retry import (
     MAX_ATTEMPTS,
@@ -5638,7 +5639,7 @@ class MemoryService:
         pending_batch = buf.runtime_extensions.get(EXTENSION_KEY, {}).get("batch", {})
         if (buf.runtime_extensions.get(AGENT_TURN_PENDING) or pending_batch.get("agent_async")
                 or self._agent_turn_projection_blocks(buf)):
-            self._extraction_retry.wake(ctx, {"id": AGENT_TURN_TASK, "status": "queued"})
+            self._extraction_retry.wake_pending_agent_turn(ctx)
             return {"ok": False, "status": "processing", "retryable": True,
                     "reason": "agent_extraction_pending"}
         options = _archive_billing_options(self, ctx, "session_commit")
@@ -6938,7 +6939,7 @@ class MemoryService:
                     buf.runtime_extensions.pop(AGENT_TURN_PENDING, None)
                     buf.runtime_extensions.pop(AGENT_TURN_READY_AT, None)
                 raise RecoveryPersistenceError("agent turn flush could not be saved")
-        self._extraction_retry.wake(ctx, {"id": AGENT_TURN_TASK, "status": "queued", "ready_at_ms": ready_at_ms})
+        self._extraction_retry.wake_pending_agent_turn(ctx, ready_at_ms)
         return {"disposed": True, "flushed": False, "status": "background_flush_dispatched"}
 
     @staticmethod
@@ -7238,11 +7239,7 @@ class MemoryService:
         extensions = (payload or {}).get("runtime_extensions", {})
         receipt = extensions.get(OUTCOMES_KEY, {}).get("entries", {}).get(request_id)
         batch = extensions.get("memory_extraction_recovery", {}).get("batch", {})
-        owns_batch = batch.get("client_request_id") == request_id
-        buffered_batch = (receipt is not None and receipt.get("source_status") == "BUFFERED"
-                          and (owns_batch or set(receipt.get("source_message_ids", [])).difference(
-                              receipt.get("archived_source_ids", [])).intersection(batch.get("message_ids", []))))
-        if (receipt is None and owns_batch) or buffered_batch:
+        if request_belongs_to_batch(batch, request_id, receipt):
             task = batch.get("retry_task", {})
             lifecycle = batch.get("lifecycle", {})
             failure = lifecycle.get("last_error", {})
@@ -7658,8 +7655,7 @@ class MemoryService:
                 if previous_ready_at_ms is None:
                     buf.runtime_extensions.pop(AGENT_TURN_READY_AT, None)
             elif ready:
-                self._extraction_retry.wake(ctx, {"id": AGENT_TURN_TASK, "status": "queued",
-                                                 "ready_at_ms": ready_at_ms})
+                self._extraction_retry.wake_pending_agent_turn(ctx, ready_at_ms)
             return receipt
 
         if (pending.get("agent_async") or buf.runtime_extensions.get(AGENT_TURN_PENDING)
@@ -8522,7 +8518,7 @@ class MemoryService:
         pending_batch = buf.runtime_extensions.get(EXTENSION_KEY, {}).get("batch", {})
         if (buf.runtime_extensions.get(AGENT_TURN_PENDING) or pending_batch.get("agent_async")
                 or self._agent_turn_projection_blocks(buf)):
-            self._extraction_retry.wake(ctx, {"id": AGENT_TURN_TASK, "status": "queued"})
+            self._extraction_retry.wake_pending_agent_turn(ctx)
             return {"ok": False, "status": "processing", "retryable": True,
                     "session_id": session_id, "reason": "agent_extraction_pending"}
         if buf.pending_extraction_ids() and kind != "compaction":
@@ -9495,7 +9491,7 @@ class MemoryService:
                 self._extraction_retry.wake(ctx, task)
                 return {"idle": False, "reason": "extraction_retry_task",
                         "status": task["status"], "recovery_task": deepcopy(task),
-                        "retryable": task["status"] in {"queued", "running", "failed"},
+                        "retryable": has_schedulable_retry_status(task),
                         "extraction_in_progress": False, "dispose_in_progress": False}
             return {"idle": False, "reason": "lifecycle_recovery_pending" if lifecycle
                     else "extraction_recovery_pending",
@@ -9504,7 +9500,7 @@ class MemoryService:
                     "extraction_in_progress": False, "dispose_in_progress": False}
 
         if agent_turn_pending:
-            self._extraction_retry.wake(ctx, {"id": AGENT_TURN_TASK, "status": "queued"})
+            self._extraction_retry.wake_pending_agent_turn(ctx)
             return {"idle": False, "reason": "agent_extraction_pending", "status": "queued",
                     "retryable": True, "extraction_in_progress": False, "dispose_in_progress": False}
 
