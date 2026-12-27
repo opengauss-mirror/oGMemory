@@ -29,7 +29,7 @@ from service.extraction_checkpoint import (
     RecoveryNeedsConfirmationError,
     recovery_owner,
 )
-from service.extraction_recovery_discovery import AGENT_TURN_TASK
+from service.extraction_recovery_discovery import AGENT_TURN_TASK, has_schedulable_retry_status
 
 logger = logging.getLogger(__name__)
 _running = ContextVar("extraction_retry_running", default=None)
@@ -203,8 +203,11 @@ class ExtractionRetryWorker:
             **(error_fields(error, journal.batch["client_request_id"]) if error else {}),
         }, wake=wake)
 
+    def wake_pending_agent_turn(self, ctx, ready_at_ms=None):
+        self.wake(ctx, {"id": AGENT_TURN_TASK, "status": "queued", "ready_at_ms": ready_at_ms})
+
     def wake(self, ctx, task):
-        if task.get("status") not in {"queued", "running", "failed"}:
+        if not has_schedulable_retry_status(task):
             return
         archive_id = AGENT_TURN_TASK if task.get("agent_async") else task["id"]
         with self._condition:
@@ -421,7 +424,7 @@ class ExtractionRetryWorker:
         )
         service._wake_agent_projection(ctx.account_id)
         if next_ready_at_ms is not None:
-            self.wake(ctx, {"id": AGENT_TURN_TASK, "status": "queued", "ready_at_ms": next_ready_at_ms})
+            self.wake_pending_agent_turn(ctx, next_ready_at_ms)
         return 0
 
     @capture_outbox_events
@@ -448,7 +451,7 @@ class ExtractionRetryWorker:
                 self.register_pending_source(ctx, journal, wake=False)
             with journal.buffer.session_state_save_lock:
                 task = deepcopy(journal.batch.get("retry_task", {}))
-                if task.get("status") not in {"queued", "running", "failed"}:
+                if not has_schedulable_retry_status(task):
                     return None, False
                 delay = task.get("next_attempt_at", 0) - time.time()
                 if delay > 0:
