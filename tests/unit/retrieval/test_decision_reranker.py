@@ -381,13 +381,20 @@ def compose_case():
         *, model="jev-1.14.0", scores=(0.1, 0.6, 0.7, 0.8), mode=None, enabled=True, **options
     ):
         options |= {
-            "graph": {"graph_backend": "sql", "storage_backend": "sql"},
+            "graph": {
+                "graph_backend": "sql",
+                "storage_backend": "sql",
+                "sql_connection_string": "host=storage dbname=test",
+            },
             "vector_free": {"retrieval_mode": "vector_free", "storage_backend": "agfs"},
             "lexical": {"retrieval_hybrid_enabled": True, "retrieval_semantic_weight": 0},
         }.get(mode, {})
         options.update(retrieval_decision_rerank_enabled=enabled, prefetch_enabled=True)
         config = DecisionConfig("http://example.invalid", model)
         svc = MemoryService(OgMemConfig(decision=config, **options))
+        if mode == "graph":
+            # SQL compose acquires its session lock independently of the mocked ContextFS.
+            svc._session_mutation_lock = Mock(return_value=nullcontext())
         svc._get_context_fs = Mock(return_value=None)
         svc._read_profile = Mock(return_value="")
         svc._collect_archives = Mock(return_value=([], []))
