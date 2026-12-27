@@ -567,6 +567,46 @@ test('maintenance blocks new work and refreshing a missing recovery receipt neve
   for (const name of ['export','import','file','inspect']) assert.equal(v.el(name).disabled,true);
 });
 
+test('an upload from a previous identity cannot start preflight', async () => {
+  const storage = new Map([['ogmemory-viewer-api-key', 'first']]);
+  const v = await viewer(storage);
+  let upload;
+  v.ctx.XMLHttpRequest = class {
+    upload = {};
+    open() {} setRequestHeader() {}
+    send() { upload = this; }
+  };
+  const requests = [];
+  v.ctx.fetch = async url => { requests.push(url); return responseData({}); };
+  v.el('file').files = [{name:'package.gz',size:8}];
+  const pending = v.el('inspect').onclick();
+  // The parent has switched, but the frame's storage event is still queued.
+  storage.set('ogmemory-viewer-api-key', 'second');
+  upload.status = 201;
+  upload.responseText = JSON.stringify({artifact_id:'old-archive',size:8});
+  upload.onload();
+  await pending;
+  assert.equal(vm.runInContext('artifactId', v.ctx), null);
+  assert.deepEqual(requests, []);
+});
+
+test('a late submission acknowledgement cannot start polling under a changed identity', async () => {
+  const storage = new Map([['ogmemory-viewer-api-key', 'first']]);
+  const v = await viewer(storage);
+  const requests = [];
+  v.ctx.fetch = async url => {
+    requests.push(url);
+    storage.set('ogmemory-viewer-api-key', 'second');
+    return responseData({job_id:'previous-job'});
+  };
+  await v.el('export').onclick();
+  assert.deepEqual(requests, ['/api/v1/migration/jobs']);
+  assert.equal(vm.runInContext('activeJob', v.ctx), null);
+  const pending = JSON.parse(storage.get('ogmemory-migration-pending'));
+  assert.ok(pending.request_id);
+  assert.equal(pending.job_id, undefined);
+});
+
 test('a failed upload stops progress and preserves the chosen file', async () => {
   const v = await viewer();
   v.ctx.XMLHttpRequest = class {

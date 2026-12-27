@@ -2,7 +2,8 @@
 const el = (id) => document.getElementById(id);
 const apiBase = '/api/v1/migration/';
 const embedded = typeof window !== 'undefined' && window.parent !== window;
-const authHeaders = () => ({'X-API-Key':sessionStorage.getItem('ogmemory-viewer-api-key') || ''});
+const storedKey = () => sessionStorage.getItem('ogmemory-viewer-api-key');
+const authHeaders = () => ({'X-API-Key':storedKey() || ''});
 let maintenanceTask = null, retryableRequest = null, connectionSummary = '';
 let pendingSubmission = JSON.parse(sessionStorage.getItem('ogmemory-migration-pending') || 'null');
 const requestId = () => '10000000-1000-4000-8000-100000000000'.replace(/[018]/g, c => (Number(c) ^ crypto.getRandomValues(new Uint8Array(1))[0] & 15 >> Number(c) / 4).toString(16));
@@ -71,6 +72,12 @@ function controls() {
   el('file').disabled = blocked;
   el('import').disabled = blocked || !preflightId;
 }
+// The parent updates storage before the frame receives its storage event.
+function identityGuard(key = storedKey()) {
+  const revision = identityRevision;
+  return () => revision === identityRevision && key === storedKey();
+}
+
 function fail(error) { el('error').textContent = error.message || String(error); }
 async function api(path, options = {}, current = () => true, onStaleSuccess) {
   let response;
@@ -182,21 +189,24 @@ if (typeof window !== 'undefined') {
   }
 }
 
-function observeImport(job) {
-  if (job.kind === 'import' && job.status === 'succeeded' && Number.isFinite(job.created_at)) {
-    latestImportAt = Math.max(latestImportAt, job.created_at);
-    expireStalePlan();
-  }
-}
-function observeStaleStatus(data) {
-  if (!embedded || !Array.isArray(data?.jobs)) return;
+function successfulImportTime(data) {
   let importedAt = Number.isFinite(data.latest_successful_import_at) ? data.latest_successful_import_at : 0;
   for (const job of data.jobs) {
     if (job.kind === 'import' && job.status === 'succeeded' && Number.isFinite(job.created_at))
       importedAt = Math.max(importedAt, job.created_at);
   }
+  return importedAt;
+}
+
+function observeImports(data) {
+  latestImportAt = Math.max(latestImportAt, successfulImportTime(data));
+  expireStalePlan();
+}
+
+function observeStaleStatus(data) {
+  if (!embedded || !Array.isArray(data?.jobs)) return;
   // Stale reads only invalidate cached data. They cannot open the current gate.
-  notifyTargetChange(data.jobs, false, importedAt);
+  notifyTargetChange(data.jobs, false, successfulImportTime(data));
 }
 
 function notifyTargetChange(jobs, targetReady, importedAt = latestImportAt) {
@@ -288,13 +298,14 @@ async function resolveMissingSubmission(submission, current) {
 }
 async function refresh({resume = true, showLatest = true, key, recheckGate = true} = {}) {
   const generation = pollGeneration, request = ++statusRequest, selectionAtStart = historySelection;
-  const previousKey = sessionStorage.getItem('ogmemory-viewer-api-key');
+  const previousKey = storedKey();
+  let sameIdentity = identityGuard(previousKey);
   if (canRecheckPlan()) {
     checkingVisiblePlan = true;
     controls();
   }
   const current = () => generation === pollGeneration && request === statusRequest
-    && (!embedded || previousKey === sessionStorage.getItem('ogmemory-viewer-api-key'));
+    && sameIdentity();
   const options = {signal:AbortSignal.timeout(30000)};
   if (key !== undefined) options.headers = {'X-API-Key':key};
   let data;
@@ -308,12 +319,13 @@ async function refresh({resume = true, showLatest = true, key, recheckGate = tru
     if (data) observeStaleStatus(data);
     return;
   }
-  if (key !== undefined && key !== sessionStorage.getItem('ogmemory-viewer-api-key')) {
+  if (key !== undefined && key !== previousKey) {
     if (embedded) {
       window.parent.postMessage({ type: 'memory-migration:login', apiKey: key, previousKey }, location.origin);
       return;
     }
     sessionStorage.setItem('ogmemory-viewer-api-key', key);
+    sameIdentity = identityGuard(key);
   }
   el('reconnect').hidden = true;
   el('login-panel').hidden = true;
@@ -339,11 +351,7 @@ async function refresh({resume = true, showLatest = true, key, recheckGate = tru
   el('recover').hidden = true;
   retryableRequest = null;
   controls();
-  if (Number.isFinite(data.latest_successful_import_at)) {
-    latestImportAt = Math.max(latestImportAt, data.latest_successful_import_at);
-    expireStalePlan();
-  }
-  data.jobs.forEach(observeImport);
+  observeImports(data);
   notifyTargetChange(data.jobs, data.maintenance === null);
   const trackedId = pendingSubmission?.job_id || pendingSubmission?.request_id;
   let tracked = data.jobs.find(job => job.id === trackedId);
@@ -414,7 +422,8 @@ async function refresh({resume = true, showLatest = true, key, recheckGate = tru
     button.onclick = async () => {
       if (migrationBusy() || pendingSubmission?.kind === 'import') { fail(new Error('请先等待当前任务结束，或刷新任务状态。')); return; }
       const selection = ++historySelection, generation = pollGeneration;
-      const selected = () => selection === historySelection && generation === pollGeneration;
+      const sameIdentity = identityGuard();
+      const selected = () => selection === historySelection && generation === pollGeneration && sameIdentity();
       let job;
       try { job = await api('jobs/' + entry.id, {}, selected); } catch (error) {
         if (selected()) fail(error);
@@ -468,7 +477,7 @@ el('download-frame').onload = () => {
 };
 function handlePollError(error) { uncertain = true; showDrain(null); controls(); fail(new Error(`${error.message}。任务状态尚未确认，请刷新任务状态，勿重复提交。`)); }
 function presentJob(job, {selectPreflight, submittedArtifact}) {
-  observeImport(job);
+  observeImports({jobs:[job]});
   showJob(job);
   if (selectPreflight && job.kind === 'preflight' && job.status === 'failed') {
     const retained = job.artifact_id || submittedArtifact;
@@ -512,8 +521,8 @@ function observeStaleReceipt(job) {
 
 async function watch(id) {
   const generation = ++pollGeneration;
-  const key = sessionStorage.getItem('ogmemory-viewer-api-key');
-  const current = () => generation === pollGeneration && key === sessionStorage.getItem('ogmemory-viewer-api-key');
+  const sameIdentity = identityGuard();
+  const current = () => generation === pollGeneration && sameIdentity();
   activeJob = id; controls();
   while (current()) {
     const job = await api('jobs/' + id, {}, current, observeStaleReceipt);
@@ -544,7 +553,7 @@ async function submit(kind, {retry = false} = {}) {
       '确认导入？目标业务读写将暂停。系统会先备份原数据，失败时恢复。'];
     if (!confirm(description.filter(Boolean).join('\n'))) return;
   }
-  const revision = identityRevision;
+  const sameIdentity = identityGuard();
   retryableRequest = null;
   el('error').textContent = ''; ++pollGeneration; requestBusy = true; controls();
   startTaskDisplay(`正在提交${kinds[kind]}任务`, '正在等待服务端受理…');
@@ -561,8 +570,8 @@ async function submit(kind, {retry = false} = {}) {
     const signal = AbortSignal.timeout(30000);
     const result = await api('jobs', {
       method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(payload), signal,
-    }, () => revision === identityRevision);
-    if (revision !== identityRevision) return;
+    }, sameIdentity);
+    if (!sameIdentity()) return;
     signal.throwIfAborted();
     if (!result?.job_id) throw new Error('未收到有效的任务回执。');
     pendingSubmission.job_id = result.job_id;
@@ -570,7 +579,7 @@ async function submit(kind, {retry = false} = {}) {
     activeJob = result.job_id;
     if (kind === 'import') preflightId = null;
   } catch (error) {
-    if (revision !== identityRevision) return;
+    if (!sameIdentity()) return;
     const rejected = [400,401,403,404,409,413,422].includes(error.status);
     if (kind === 'preflight' && artifactId) {
       el('upload').textContent = rejected ? `预检提交失败，迁移包 ${artifactId} 已保留。` :
@@ -591,15 +600,15 @@ async function submit(kind, {retry = false} = {}) {
     throw error;
   }
   finally {
-    if (revision === identityRevision) { requestBusy = false; controls(); }
+    if (sameIdentity()) { requestBusy = false; controls(); }
   }
   return watch(activeJob);
 }
-function upload(file, revision) {
+function upload(file, sameIdentity) {
   return new Promise((resolve, reject) => {
     const xhr = new XMLHttpRequest(); xhr.open('POST', apiBase + 'uploads'); for (const [key,value] of Object.entries(authHeaders())) xhr.setRequestHeader(key,value); xhr.setRequestHeader('Content-Type', 'application/octet-stream');
     xhr.upload.onprogress = event => {
-      if (revision !== identityRevision) return;
+      if (!sameIdentity()) return;
       progress(event.loaded, event.lengthComputable ? event.total : null, `上传 ${bytes(event.loaded)} / ${bytes(file.size)}`);
     };
     xhr.onerror = () => reject(new Error('上传连接中断，请重新上传。'));
@@ -623,13 +632,13 @@ el('inspect').onclick = async () => {
   const file = el('file').files[0]; if (!file) return;
   ++pollGeneration; clearPlan(); requestBusy = true; controls(); el('error').textContent = ''; startTaskDisplay('上传迁移包', '正在上传…');
   let result;
-  const revision = identityRevision;
+  const sameIdentity = identityGuard();
   try {
-    result = await upload(file, revision);
-    if (revision !== identityRevision) return;
+    result = await upload(file, sameIdentity);
+    if (!sameIdentity()) return;
   }
   catch (error) {
-    if (revision !== identityRevision) return;
+    if (!sameIdentity()) return;
     el('phase').textContent = '上传失败';
     el('progress').value = 0;
     el('progress-label').textContent = '上传已停止，请重新上传。';
@@ -638,7 +647,7 @@ el('inspect').onclick = async () => {
     return;
   }
   finally {
-    if (revision === identityRevision) { requestBusy = false; controls(); }
+    if (sameIdentity()) { requestBusy = false; controls(); }
   }
   selectArchive(result.artifact_id, file.name, {keepFile:true});
   el('upload').textContent = `已上传 ${bytes(result.size)}，正在预检…`;

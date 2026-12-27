@@ -186,15 +186,19 @@ window.sharedSpaces = (() => {
     showDraftCopy(edits);
   }
 
-  function suspendMigration() {
+  function invalidateRequests() {
     migrationGeneration += 1;
-    migrationStale = true;
     migrationLoad = null;
     spaceSession.abort();
     spaceSession = new AbortController();
     model.epoch += 1;
     model.listSequence += 1;
     model.principalSequence += 1;
+  }
+
+  function suspendMigration() {
+    migrationStale = true;
+    invalidateRequests();
     setMigrationInert(true);
     const edits = changedEdits();
     if (!edits.forms.length && !edits.otherDrafts) clearMigrationReadState();
@@ -456,15 +460,9 @@ window.sharedSpaces = (() => {
   }
 
   function reset() {
-    migrationGeneration += 1;
-    migrationLoad = null;
     migrationStale = !migrationTargetReady;
+    invalidateRequests();
     setMigrationInert(migrationStale);
-    spaceSession.abort();
-    spaceSession = new AbortController();
-    model.epoch += 1;
-    model.listSequence += 1;
-    model.principalSequence += 1;
     model.search = { query: '', mode: 'hybrid' };
     model.drafts.clear();
     clearReadState(null, migrationStale ? '等待团队空间刷新…' : '暂无团队空间');
