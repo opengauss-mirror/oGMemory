@@ -308,7 +308,7 @@ def test_lexical_rebuild_connection_failure_does_not_fence_recovery(tmp_path):
 def sql_reader(monkeypatch, rows, *, dialect="opengauss", mode="A"):
     from psycopg2.extras import Json
 
-    from fs.sql_adapter.dialect import resolve_sql_dialect
+    from service.migration.records import ARCHIVE_FIELDS, EDGE_FIELDS, NODE_FIELDS
 
     target = service(Files())
     target.cfg.storage_backend = "sql"
@@ -316,35 +316,71 @@ def sql_reader(monkeypatch, rows, *, dialect="opengauss", mode="A"):
     target.cfg.sql_connection_string = "synthetic"
     conn = MagicMock()
 
+    probes = {"SELECT version()": (f"{dialect} 6.0",)}
+    if dialect == "opengauss":
+        probes["SELECT rolsuper OR rolsystemadmin FROM pg_roles WHERE rolname = current_user"] = (True,)
+        probes["SHOW sql_compatibility"] = (mode,)
+    else:
+        probes["SELECT rolsuper FROM pg_roles WHERE rolname = current_user"] = (True,)
+
+    source = rows.copy()
+    selects, inserts = {}, {}
+    for table, fields in (("context_nodes", NODE_FIELDS), ("session_archives", ARCHIVE_FIELDS),
+                          ("relation_edges", EDGE_FIELDS)):
+        selects[f"SELECT {','.join(fields)} FROM {table}"] = table, fields
+        columns = (*fields, "account_id") if table == "relation_edges" else fields
+        placeholders = ",".join(["%s"] * len(columns))
+        inserts[f"INSERT INTO {table} ({','.join(columns)}) VALUES ({placeholders})"] = table, columns
+
     @contextmanager
     def cursor(name=None):
         cur = MagicMock()
-        cur.fetchone.side_effect = [(True,), (mode,)]
 
         def execute(query, params=None):
-            if name and "WHERE NOT EXISTS" not in query:
-                table = name.removeprefix("migration_")
-                columns = query.split()[1].split(",")
-                if table in rows:
-                    cur.__iter__.return_value = [tuple(rows[table][key] for key in columns)]
-            elif query.startswith("INSERT INTO"):
-                table = query.split()[2]
-                columns = query.partition("(")[2].partition(")")[0].split(",")
+            query = query.strip()
+            if query in probes:
+                assert params is None
+                cur.fetchone.side_effect = [probes[query]]
+            elif query in selects:
+                assert params is None
+                table, fields = selects[query]
+                cur.__iter__.return_value = [tuple(rows[table][key] for key in fields)] if table in rows else []
+            elif query == (
+                "SELECT uri,relations FROM context_nodes WHERE NOT EXISTS (SELECT 1 FROM relation_edges re "
+                "WHERE re.from_uri=context_nodes.uri AND re.account_id=context_nodes.account_id)"
+            ):
+                assert params is None
+                assert rows["relation_edges"]["from_uri"] == rows["context_nodes"]["uri"]
+                cur.__iter__.return_value = []
+            elif query == (
+                "SELECT set_config('app.account_id', %s, true), "
+                "set_config('app.scope_mode', 'system_worker', true), set_config('app.owner_spaces', '{}', true)"
+            ):
+                assert params == ("acme",)
+            elif query in inserts:
+                table, columns = inserts[query]
+                bound = [value.adapted if isinstance(value, Json) else value for value in params]
+                expected = {**source[table], "account_id": "acme"}
+                assert bound == ["" if expected[key] is None else expected[key] for key in columns]
                 rows[table] = {
-                    key: value.adapted if isinstance(value, Json) else None if value == "" else value
-                    for key, value in zip(columns, params, strict=True)
+                    key: None if mode == "A" and value == "" else value
+                    for key, value in zip(columns, bound, strict=True)
                 }
+            elif query == "UPDATE context_nodes SET relations=%s::jsonb WHERE uri=%s AND account_id=%s":
+                edges, uri, account = params
+                assert (uri, account) == (rows["context_nodes"]["uri"], "acme")
+                assert edges.adapted == [dict(source["relation_edges"], reason="")]
+            else:
+                pytest.fail(f"Unexpected migration SQL: {query}")
 
         cur.execute.side_effect = execute
         yield cur
 
     conn.cursor.side_effect = cursor
     monkeypatch.setattr("psycopg2.connect", lambda dsn: conn)
-    monkeypatch.setattr("fs.sql_adapter.pool.resolve_connection_dialect", lambda *args: resolve_sql_dialect(dialect))
     monkeypatch.setattr("fs.sql_adapter.schema.ensure_schema", lambda *args: None)
     adapter = SQLStorage(target.cfg)
     adapter.check = lambda **kwargs: None
-    adapter.description = lambda: {"backend": "sql", "database_type": dialect, "database_version": "6.0"}
 
     @contextmanager
     def factory(cfg):
