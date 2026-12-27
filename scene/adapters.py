@@ -9,6 +9,7 @@ from collections.abc import Callable, Sequence
 from copy import copy, deepcopy
 from dataclasses import dataclass, field, replace
 from itertools import chain, islice
+from typing import Any
 from urllib.parse import urlsplit
 
 from core.errors import AccessDeniedError, NodeBrokenError, NodeNotFoundError
@@ -81,6 +82,7 @@ class CanonicalSceneAdapter:
         context_factory: Callable[[str, str], RequestContext] | None = None,
         max_input_nodes: int = 128,
         archive_store=None,
+        get_archive_store: Callable[[], Any] | None = None,
         candidate_index: SceneCandidateIndex | None = None,
     ) -> None:
         if max_input_nodes <= 0:
@@ -94,9 +96,14 @@ class CanonicalSceneAdapter:
         self.config.validate()
         self.context_factory = context_factory or _scope_context
         self.max_input_nodes = max_input_nodes
-        self.archive_store = archive_store
+        # The service owns the cache and can retry a temporarily unavailable store.
+        self._get_archive_store = get_archive_store or (lambda: archive_store)
         self.candidate_index = candidate_index
         self._request_configs: dict[tuple[str, str], SceneConfig] | None = None
+
+    @property
+    def archive_store(self):
+        return self._get_archive_store()
 
     def _config(self, account_id: str, owner_space: str) -> SceneConfig:
         if self._request_configs is not None:
@@ -464,7 +471,8 @@ class CanonicalSceneAdapter:
             if parts.scheme != "ctx" or parts.netloc != ctx.account_id or len(path) != 4 or path[0] != "sessions" or path[2] != "history":
                 return None
             session_id, archive_id = path[1], path[3]
-            archive = self.archive_store.read_archive(session_id, archive_id, ctx) if self.archive_store else None
+            store = self.archive_store
+            archive = store.read_archive(session_id, archive_id, ctx) if store is not None else None
             if archive is None:
                 from session.archive_store import SessionArchiveStore
 

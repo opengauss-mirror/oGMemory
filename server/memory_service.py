@@ -4374,7 +4374,7 @@ class MemoryService:
                 adapter = CanonicalSceneAdapter(
                     repository, self._get_context_fs(), self._get_shared_vector_index(),
                     self._get_shared_embedder(), config=config, config_provider=provider,
-                    archive_store=self._get_archive_store(), candidate_index=candidate_index,
+                    get_archive_store=self._get_archive_store, candidate_index=candidate_index,
                 )
                 manager = SceneMemoryManager(
                     self._guard_storage(SQLSceneJobStore(pool)), adapter,
