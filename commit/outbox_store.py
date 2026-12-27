@@ -22,7 +22,7 @@ from commit.code_resource_events import (
 from commit.outbox_scope import record_persisted_event, remember_persisted_event
 from core.enums import EventType
 from core.errors import ConcurrentModificationError
-from core.interfaces import ContextFS
+from core.interfaces import ContextFS, MemoryProjectionFS
 from core.lexical import lexical_scopes_from_index_records
 from core.logging_config import get_logger
 from core.models import ContextNode, IndexRecord, OutboxEvent, RequestContext
@@ -126,7 +126,7 @@ class OutboxStore:
     def _lexical_queue_entries(self, account_id: str) -> set[str]:
         try:
             return {entry["name"] for entry in self._client.ls(self._lexical_queue(account_id))
-                    if re.fullmatch(r"[a-f0-9-]+\.json", entry["name"])}
+                    if re.fullmatch(r"[a-f0-9-]+\.json", entry["name"]) or _PREPARED_MEMORY.fullmatch(entry["name"])}
         except Exception as exc:
             if self._is_not_found_error(exc):
                 return set()
@@ -159,9 +159,20 @@ class OutboxStore:
                 raise
             data = self._load_event_json(raw)
             uri, event_id = data["uri"], data["event_id"]
-            if (name != event_id + ".json" or not uri.startswith(f"ctx://{account_id}/")
+            prepared = name == prepared_memory_name(event_id)
+            if ((not prepared and name != event_id + ".json") or not uri.startswith(f"ctx://{account_id}/")
                     or data.get("event_type") != EventType.UPSERT_CONTEXT.value):
                 raise ValueError("lexical pending event identity differs from its path")
+            # A preparation blocks readiness but is never a source of work.
+            # Only the node-local recovery path can confirm the commit.
+            if prepared:
+                try:
+                    with self.processing_lock(uri):
+                        if not self._has_preparation(uri, event_id):
+                            self._rm_if_present(path)
+                except (ConcurrentModificationError, TimeoutError):
+                    pass
+                continue
             status = self.get_event_status(uri, event_id)
             if status == "FAILED":
                 records = [IndexRecord(**record) for record in data["payload"]["records"]]
@@ -175,18 +186,25 @@ class OutboxStore:
             elif status is None:
                 try:
                     with self.processing_lock(uri):
-                        if self.get_event_status(uri, event_id) is None:
+                        if self.get_event_status(uri, event_id) is not None or self._has_preparation(uri, event_id):
+                            continue
+                        # A cancellation or supersession may have retired the entry
+                        # between the account listing and acquiring this lease.
+                        if self._file_present(path):
                             self._publish_event_file(self._uri_to_agfs_path(uri) + ".outbox", event_id, raw)
                 except (ConcurrentModificationError, TimeoutError):
                     continue
 
-    def _finish_lexical_pending(self, node_uri: str, event_id: str) -> None:
+    def _remove_lexical_entry(self, uri: str, name: str) -> None:
         if self._invalidate_lexical_scopes is not None:
-            account_id = node_uri.removeprefix("ctx://").split("/", 1)[0]
-            try:
-                self._rm_if_present(f"{self._lexical_queue(account_id)}/{event_id}.json")
-            except Exception:
-                logger.warning("Could not remove lexical pending event %s", event_id, exc_info=True)
+            account_id = uri.removeprefix("ctx://").split("/", 1)[0]
+            self._rm_if_present(f"{self._lexical_queue(account_id)}/{name}")
+
+    def _finish_lexical_pending(self, node_uri: str, event_id: str) -> None:
+        try:
+            self._remove_lexical_entry(node_uri, event_id + ".json")
+        except Exception:
+            logger.warning("Could not remove lexical pending event %s", event_id, exc_info=True)
 
     def _processing_key(self, node_uri: str):
         return (self._client.api_base, self._uri_to_agfs_path(node_uri).rstrip("/"))
@@ -312,26 +330,55 @@ class OutboxStore:
         self._rm_if_present(completed)
         return True
 
-    @contextmanager
-    def memory_publication(self, uri: str):
-        """Keep the scanner from retiring a preparation before metadata commits."""
-        self._check_agent_lease()
-        with self.processing_lock(uri, timeout_seconds=5):
-            yield
+    def _projection_storage(self) -> MemoryProjectionFS:
+        if not isinstance(self._fs, MemoryProjectionFS):
+            raise TypeError("memory recovery requires a projection-aware storage adapter")
+        return self._fs
 
-    def register_prepared_memory(self, event: OutboxEvent, ctx: RequestContext) -> bool:
-        """Leave the durable preparation for polling if registration is unconfirmed."""
+    def publish_memory(
+        self, fs: MemoryProjectionFS, node: ContextNode, ctx: RequestContext, event: OutboxEvent,
+    ) -> bool:
+        """Hold the URI lease across preparation, commit and idempotent registration."""
+        self._projection_storage()  # Verify recovery support before committing the writer's node.
+        fs.validate_memory_projection(node, ctx, event)
+        self._check_agent_lease()
+        with self.processing_lock(node.uri, timeout_seconds=5):
+            if self._invalidate_lexical_scopes is not None:
+                # Account readiness must be fenced before the metadata commit,
+                # including when registration never reaches the lexical queue.
+                reference = {"uri": node.uri, "event_id": event.event_id, "event_type": event.event_type}
+                self._publish_event_file(
+                    self._lexical_queue(ctx.account_id), prepared_memory_name(event.event_id).removesuffix(".json"),
+                    json.dumps(reference).encode(),
+                )
+            fs.write_memory_with_projection(node, ctx, event)
+            try:
+                self.register_once(event, ctx)
+            except Exception:
+                logger.warning("Memory committed with pending projection %s", event.event_id, exc_info=True)
+                return False
+            try:
+                self._retire_preparation(event.uri, event.event_id)
+            except Exception:
+                logger.warning("Could not retire prepared projection %s", event.event_id, exc_info=True)
+            return True
+
+    def _has_preparation(self, uri: str, event_id: str) -> bool:
+        return self._file_present(self._uri_to_agfs_path(uri) + ".outbox/" + prepared_memory_name(event_id))
+
+    def _file_present(self, path: str) -> bool:
         try:
-            self.register_once(event, ctx)
-        except Exception:
-            logger.warning("Memory committed with pending projection %s", event.event_id, exc_info=True)
-            return False
-        path = self._uri_to_agfs_path(event.uri) + ".outbox/" + prepared_memory_name(event.event_id)
-        try:
-            self._rm_if_present(path)
-        except Exception:
-            logger.warning("Could not retire prepared projection %s", event.event_id, exc_info=True)
-        return True
+            self._client.stat(path)
+            return True
+        except Exception as exc:
+            if self._is_not_found_error(exc):
+                return False
+            raise
+
+    def _retire_preparation(self, uri: str, event_id: str) -> None:
+        name = prepared_memory_name(event_id)
+        self._remove_lexical_entry(uri, name)
+        self._rm_if_present(self._uri_to_agfs_path(uri) + ".outbox/" + name)
 
     def _prepared_memory(self, directory: str, name: str) -> OutboxEvent:
         event = OutboxEvent(**self._load_event_json(self._client.read(f"{directory}/{name}")))
@@ -341,22 +388,21 @@ class OutboxStore:
             raise ValueError("prepared memory event identity differs from its path")
         return event
 
-    def _needs_registration(self, event: OutboxEvent) -> bool:
-        return (self._fs.memory_projection_committed(event)
-                and self.get_event_status(event.uri, event.event_id) is None)
-
     def _recover_memory(self, directory: str, name: str) -> str | None:
         """Recheck under the writer's lease so cancellation and DONE win."""
         event = self._prepared_memory(directory, name)
-        path = f"{directory}/{name}"
         with self.processing_lock(event.uri):
-            published = None
-            if self._needs_registration(event):
-                self._client.stat(path)  # It may have been cancelled while acquiring the lease.
-                self.persist_event(event)
-                published = event.event_id + ".json"
-            self._rm_if_present(path)
-            return published
+            if not self._has_preparation(event.uri, event.event_id):
+                return None
+            published = False
+            if self._projection_storage().memory_projection_committed(event):
+                published = self._register_once_locked(event)
+            elif self._invalidate_lexical_scopes is not None and self.get_event_status(event.uri, event.event_id) is None:
+                # Remove the partial lexical publication first. Keep the preparation
+                # for retry if this fails, so reconciliation cannot revive it.
+                self._remove_lexical_entry(event.uri, event.event_id + ".json")
+            self._retire_preparation(event.uri, event.event_id)
+            return event.event_id + ".json" if published else None
 
     def _try_recover_memory(self, directory: str, name: str) -> str | None:
         if not _PREPARED_MEMORY.fullmatch(name):
@@ -428,11 +474,17 @@ class OutboxStore:
         self._write_event(event, node_uri or event.uri)
         return event
 
+    def _register_once_locked(self, event: OutboxEvent) -> bool:
+        """Publish only if the URI lease protects an event with no prior outcome."""
+        if self.get_event_status(event.uri, event.event_id) is not None:
+            return False
+        self.persist_event(event)
+        return True
+
     def register_once(self, event: OutboxEvent, ctx: RequestContext) -> None:
         if event.event_type != EventType.EXTRACT_AGENT_MEMORY.value:
             with self.processing_lock(event.uri, timeout_seconds=5):
-                if self.get_event_status(event.uri, event.event_id) is None:
-                    self.persist_event(event)
+                self._register_once_locked(event)
             return
         with self._agent_event_lock(event):
             node_path = self._uri_to_agfs_path(event.uri)
@@ -870,12 +922,13 @@ class OutboxStore:
         for entry in entries:
             name = str(entry.get("name", "")).rsplit("/", 1)[-1]
             is_dir = entry.get("is_dir", entry.get("isDir", False))
-            if is_dir or not name.endswith(".json") or (name.startswith(".") and not _PREPARED_MEMORY.fullmatch(name)):
+            prepared = _PREPARED_MEMORY.fullmatch(name)
+            if is_dir or not name.endswith(".json") or (name.startswith(".") and not prepared):
                 continue
             event_path = outbox_dir + "/" + name
             try:
-                raw = self._client.read(event_path)
-                data = self._load_event_json(raw)
+                data = (vars(self._prepared_memory(outbox_dir, name)) if prepared
+                        else self._load_event_json(self._client.read(event_path)))
             except Exception as exc:
                 if self._is_not_found_error(exc):
                     continue
@@ -890,9 +943,13 @@ class OutboxStore:
             if data.get("status", "PENDING") not in {"PENDING", "PROCESSING"}:
                 continue
             event_id = str(data.get("event_id") or name[:-5])
-            self._rm_if_present(event_path)
-            self._rm_if_present(outbox_dir + "/" + event_id + ".processing")
-            self._finish_lexical_pending(node_uri, event_id)
+            if prepared:
+                self._remove_lexical_entry(node_uri, event_id + ".json")
+                self._retire_preparation(node_uri, event_id)
+            else:
+                self._rm_if_present(event_path)
+                self._rm_if_present(outbox_dir + "/" + event_id + ".processing")
+                self._finish_lexical_pending(node_uri, event_id)
             if event_id not in cancelled:
                 cancelled.append(event_id)
         return cancelled
@@ -1379,7 +1436,8 @@ class OutboxStore:
             if not is_dir and _PREPARED_MEMORY.fullmatch(name):
                 try:
                     event = self._prepared_memory(outbox_path, name)
-                    if event_type in (None, event.event_type) and self._needs_registration(event):
+                    if (event_type in (None, event.event_type) and self._projection_storage().memory_projection_committed(event)
+                            and self.get_event_status(event.uri, event.event_id) is None):
                         counts["pending"] += 1
                 except Exception as exc:
                     if not self._is_not_found_error(exc):

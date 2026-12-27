@@ -27,7 +27,7 @@ from core.errors import (
     ValidationError, WriteCompletionUnconfirmedError, WriteRejectedBeforePersistenceError,
 )
 from core.evidence import DETERMINISTIC_MEMORY_TYPES
-from core.interfaces import LLM, ContextFS
+from core.interfaces import LLM, ContextFS, MemoryProjectionFS
 from core.logging_config import get_logger
 from core.models import CandidateMemory, RequestContext, WriteAction, WritePlan
 from core.operation_deadline import check_deadline, remaining_seconds, write_outcome_confirmation
@@ -475,7 +475,7 @@ class ContextWriter:
                         from commit.write_receipts import PROJECTION_RECEIPTS_KEY
                         node.metadata.setdefault(PROJECTION_RECEIPTS_KEY, {})[candidate.write_operation_id] = {
                             "event_id": event.event_id}
-                    write_memory = self._get_real_method(self._fs, "write_memory_with_projection")
+                    write_memory = self._get_real_method(self._outbox_store, "publish_memory")
                     if self._is_code_resource(node) and (
                         atomic_write is None
                         or not atomic_write_allowed
@@ -495,10 +495,10 @@ class ContextWriter:
                         write_args: tuple[object, ...] = (node, ctx, event)
                     elif (not candidate.write_operation_id and node.context_type == "MEMORY"
                           and event is not None and write_memory is not None
-                          and self._get_real_method(self._outbox_store, "register_prepared_memory") is not None):
+                          and isinstance(self._fs, MemoryProjectionFS)):
                         handles_event = True
                         persist = write_memory
-                        write_args = (node, ctx, event, self._outbox_store)
+                        write_args = (self._fs, node, ctx, event)
                     else:
                         handles_event = False
                         persist = self._fs.write_node

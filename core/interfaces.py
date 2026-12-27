@@ -117,6 +117,17 @@ class ContextFS(Protocol):
 
 
 @runtime_checkable
+class MemoryProjectionFS(Protocol):
+    """Optional storage support for preparing and confirming memory UPSERTs."""
+
+    def validate_memory_projection(self, node: ContextNode, ctx: RequestContext, event: OutboxEvent) -> None: ...
+
+    def write_memory_with_projection(self, node: ContextNode, ctx: RequestContext, event: OutboxEvent) -> None: ...
+
+    def memory_projection_committed(self, event: OutboxEvent) -> bool: ...
+
+
+@runtime_checkable
 class BatchVisibilityReader(Protocol):
     """Optional ContextFS visibility check for canonical node URIs.
 

@@ -10,6 +10,7 @@ from fs.agfs_adapter.agfs_context_fs import AGFSContextFS
 from index.index_record_builder import build_index_records
 from index.outbox_worker import OutboxWorker
 from providers.embedder.mock_embedder import MockEmbedder
+from providers.lexical_backfill import LexicalBackfill
 from providers.vector_index.in_memory_index import InMemoryVectorIndex
 from service.api import MemoryWriteAPI
 from tests.unit.commit.test_memory_identity import memory
@@ -143,3 +144,94 @@ def test_newer_committed_version_supersedes_unregistered_projection():
         second["merged_fields"]["outbox_events"]
     )
     assert not any("/.prepare-" in path for path in client.files)
+
+
+@pytest.mark.parametrize("cancel", [False, True])
+def test_committed_preparation_blocks_certified_lexical_readiness(cancel):
+    client, fs, _ = make_runtime()
+    ctx = request_context()
+    store = OutboxStore(client, fs, invalidate_lexical_scopes=Mock())
+    observer = OutboxStore(client, fs, invalidate_lexical_scopes=Mock())
+    assert observer.prepare_lexical_projection(account_id=ctx.account_id)
+    assert observer.projection_is_quiescent(account_id=ctx.account_id) is True
+    lexical = Mock()
+    scopes = [ctx.user_space_name()]
+    lexical.ready_scopes.return_value = frozenset(scopes)
+    backfill = LexicalBackfill(observer, lexical)
+    assert backfill.ensure_ready(ctx, scopes)
+    api = MemoryWriteAPI(fs, NoModel(), store, directory_summary_enabled=False)
+    store.register_once = Mock(side_effect=OSError("registration unavailable"))
+    result = api.write_memory(memory("receiver"), ctx)
+    (uri, event_id), = result["merged_fields"]["outbox_events"]
+    assert observer.projection_is_quiescent(account_id=ctx.account_id) is False
+    assert not backfill.ensure_ready(ctx, scopes)
+    assert observer.count_unfinished(ctx.account_id)["total"] == 1
+    if cancel:
+        assert observer.cancel_pending_upserts(uri) == [event_id]
+    else:
+        pending = observer.list_pending_events([(uri, event_id)])
+        assert observer.projection_is_quiescent(account_id=ctx.account_id) is False
+        worker = OutboxWorker(InMemoryVectorIndex(16), MockEmbedder(16), fs=fs)
+        assert worker.run_once(observer, [ctx.account_id], pending_events=pending)["succeeded"] == 1
+        assert observer.get_event_status(uri, event_id) == "DONE"
+    assert observer.projection_is_quiescent(account_id=ctx.account_id) is True
+    assert backfill.ensure_ready(ctx, scopes)
+    assert observer.list_pending(ctx.account_id) == []
+    assert observer.count_unfinished(ctx.account_id)["total"] == 0
+
+
+def test_partial_lexical_publication_does_not_revive_superseded_version(monkeypatch):
+    client, fs, _ = make_runtime()
+    ctx = request_context()
+    store = OutboxStore(client, fs, invalidate_lexical_scopes=Mock())
+    assert store.prepare_lexical_projection(account_id=ctx.account_id)
+    api = MemoryWriteAPI(fs, NoModel(), store, directory_summary_enabled=False)
+    publish = store._publish_event_file
+
+    def fail_node_event(directory, event_id, raw):
+        if directory.endswith("/.outbox"):
+            raise OSError("node event unavailable")
+        publish(directory, event_id, raw)
+
+    with monkeypatch.context() as fault:
+        fault.setattr(store, "_publish_event_file", fail_node_event)
+        first = api.write_memory(memory("receiver", content="Delivered."), ctx)
+    (uri, old_id), = first["merged_fields"]["outbox_events"]
+    assert old_id + ".json" in store._lexical_queue_entries(ctx.account_id)
+    assert store.get_event_status(uri, old_id) is None
+    second = api.write_memory(memory("receiver", content="Repaired."), ctx)
+    assert second["target_uri"] == uri
+    node = fs.read_node(uri, ctx)
+    assert node.metadata["version"] == 2
+    restored = OutboxStore(client, fs, invalidate_lexical_scopes=Mock())
+    for _ in range(2):
+        pending = restored.list_pending(ctx.account_id)
+        assert [event.event_id for _, event in pending] == [node.metadata["_projection_event_id"]]
+        assert restored.get_event_status(uri, old_id) is None
+        assert restored.count_unfinished(ctx.account_id)["total"] == 1
+    index = InMemoryVectorIndex(16)
+    worker = OutboxWorker(index, MockEmbedder(16), fs=fs)
+    assert worker.run_once(restored, [ctx.account_id])["succeeded"] == 1
+    assert worker.run_once(restored, [ctx.account_id])["processed"] == 0
+    assert store.projection_is_quiescent(account_id=ctx.account_id) is True
+    for record in build_index_records(node):
+        assert index.get_record(record.id).text == record.text
+
+
+def test_lexical_preparation_without_node_commit_is_retired_by_polling():
+    client, fs, _ = make_runtime()
+    ctx = request_context()
+    store = OutboxStore(client, fs, invalidate_lexical_scopes=Mock())
+    assert store.prepare_lexical_projection(account_id=ctx.account_id)
+    api = MemoryWriteAPI(fs, NoModel(), store, directory_summary_enabled=False)
+
+    def fail_payload(path, data):
+        if path.endswith("/content.md"):
+            raise OSError("write interrupted")
+
+    client.before_write = fail_payload
+    with pytest.raises(OSError, match="write interrupted"):
+        api.write_memory(memory("receiver"), ctx)
+    assert store.list_pending(ctx.account_id) == []
+    assert store.count_unfinished(ctx.account_id)["total"] == 0
+    assert store.projection_is_quiescent(account_id=ctx.account_id) is True

@@ -2327,17 +2327,17 @@ class AGFSContextFS:
                 and metadata.get("status") == NodeStatus.ACTIVE.value
                 and metadata.get("_projection_event_id") == event.event_id)
 
-    def write_memory_with_projection(
-        self, node: ContextNode, ctx: RequestContext, event: OutboxEvent, outbox,
-    ) -> bool:
-        """Bind a prepared UPSERT to the same commit point as the memory."""
+    def validate_memory_projection(self, node: ContextNode, ctx: RequestContext, event: OutboxEvent) -> None:
+        """Validate before the publisher creates any lease or account-level files."""
         self._validate_write_access(node.uri, ctx)
         if (node.context_type != "MEMORY" or event.uri != node.uri
                 or event.event_type != "UPSERT_CONTEXT" or str(uuid.UUID(event.event_id)) != event.event_id):
             raise ValueError("expected a memory UPSERT for this node")
-        with outbox.memory_publication(node.uri):
-            self._write_node(node, ctx, projection=event)
-            return outbox.register_prepared_memory(event, ctx)
+
+    def write_memory_with_projection(self, node: ContextNode, ctx: RequestContext, event: OutboxEvent) -> None:
+        """Bind a prepared UPSERT to the same commit point as the memory."""
+        self.validate_memory_projection(node, ctx, event)
+        self._write_node(node, ctx, projection=event)
 
     def write_node(self, node: ContextNode, ctx: RequestContext) -> None:
         self._validate_write_access(node.uri, ctx)
