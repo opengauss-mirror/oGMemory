@@ -149,3 +149,25 @@ def test_named_resource_is_scanned_and_projected():
         assert (actual.uri, actual.level, actual.text) == tuple(
             expected[record_id][field] for field in ("uri", "level", "text"))
     assert store.count_unfinished(ctx.account_id)["total"] == 0
+
+
+def test_durable_delete_reuses_claim_lease_for_upsert_cancellation():
+    client, fs, store = make_runtime()
+    ctx = request_context()
+    upsert = publish(fs, store, ctx)
+    uri = upsert.uri
+    delete = store.build_delete_event(uri)
+    delete.payload["durable_delete"] = True
+    store.persist_event(delete)
+    client.operations.clear()
+
+    with store.claim_processing_event(delete, uri, "delete-worker") as acquired:
+        assert acquired
+        store.ensure_processing_owned(delete, uri)
+        assert store.get_event_status(uri, upsert.event_id) is None
+        assert store.get_event_status(uri, delete.event_id) == "PENDING"
+        store.release(delete, uri)
+
+    leases = [op for op in client.operations if op[0] == "mv" and op[2].endswith(".resource-mutation-lock")]
+    assert len(leases) == 1
+    assert not any(".outbox-processing-" in path for path in client.directories)

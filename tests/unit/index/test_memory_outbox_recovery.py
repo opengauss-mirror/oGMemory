@@ -1,5 +1,7 @@
 """AGFS publication failures at the ordinary memory API boundary."""
 
+from concurrent.futures import ThreadPoolExecutor
+from threading import Event
 from unittest.mock import Mock
 
 import pytest
@@ -235,3 +237,43 @@ def test_lexical_preparation_without_node_commit_is_retired_by_polling():
     assert store.list_pending(ctx.account_id) == []
     assert store.count_unfinished(ctx.account_id)["total"] == 0
     assert store.projection_is_quiescent(account_id=ctx.account_id) is True
+
+
+def test_cancellation_waits_for_recovery_before_listing_and_releases_lease():
+    client, fs, _ = make_runtime()
+    ctx = request_context()
+    writer = OutboxStore(client, fs, invalidate_lexical_scopes=Mock())
+    assert writer.prepare_lexical_projection(account_id=ctx.account_id)
+    writer.register_once = Mock(side_effect=OSError("registration unavailable"))
+    api = MemoryWriteAPI(fs, NoModel(), writer, directory_summary_enabled=False)
+    result = api.write_memory(memory("receiver"), ctx)
+    (uri, event_id), = result["merged_fields"]["outbox_events"]
+    references = [(uri, event_id)]
+    other = OutboxStore(client, AGFSContextFS(client), invalidate_lexical_scopes=Mock())
+    waiting = Event()
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        with writer.processing_lock(uri) as lease:
+            def observe_lock(source, target):
+                if target == lease.lock_path:
+                    waiting.set()
+
+            client.before_mv = observe_lock
+            client.list_paths.clear()
+            cancelled = pool.submit(other.cancel_pending_upserts, uri)
+            assert waiting.wait(3)
+            assert not cancelled.done()
+            assert writer._uri_to_agfs_path(uri) + ".outbox/" not in client.list_paths
+            pending = writer.list_pending_events(references)
+            assert [(item_uri, event.event_id) for item_uri, event in pending] == references
+            lease.ensure_owned()
+        assert cancelled.result(timeout=5) == [event_id]
+
+    assert other.cancel_pending_upserts(uri) == []
+    assert writer.list_pending_events(references) == []
+    assert writer.list_pending(ctx.account_id) == []
+    assert writer.count_unfinished(ctx.account_id)["total"] == 0
+    assert writer.projection_is_quiescent(account_id=ctx.account_id) is True
+    assert not any(".outbox-processing-" in path for path in client.directories)
+    with writer.claim_processing_event(pending[0][1], uri, "worker") as acquired:
+        assert not acquired

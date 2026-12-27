@@ -913,8 +913,12 @@ class OutboxStore:
         return data
 
     def cancel_pending_upserts(self, node_uri: str) -> list[str]:
-        """Cancel exact-URI UPSERT events, including claimed lock files."""
+        """Serialize cancellation with registration, recovery and worker claims."""
+        with self.processing_lock(node_uri, timeout_seconds=5):
+            return self._cancel_pending_upserts_locked(node_uri)
 
+    def _cancel_pending_upserts_locked(self, node_uri: str) -> list[str]:
+        """Cancel exact-URI UPSERT events, including claimed lock files."""
         node_path = self._uri_to_agfs_path(node_uri)
         outbox_dir = node_path + ".outbox"
         try:

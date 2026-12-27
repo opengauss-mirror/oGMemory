@@ -186,7 +186,10 @@ def test_mark_done_ignores_delete_errors(store):
     store.mark_done(event, event.uri)
 
 
-def test_cancel_pending_upserts_removes_event_and_claim_lock(store):
+def test_cancel_pending_upserts_removes_event_and_claim_lock():
+    from tests.unit.commit.test_request_outbox_events import make_runtime
+
+    client, _, store = make_runtime()
     uri = "ctx://acct-1/resources/chunk-1"
     event = OutboxEvent(
         event_id="evt-upsert",
@@ -195,25 +198,18 @@ def test_cancel_pending_upserts_removes_event_and_claim_lock(store):
         payload={"records": []},
         status="PROCESSING",
     )
-    store._client.ls.return_value = [
-        {"name": "evt-upsert.json", "is_dir": False},
-        {"name": "evt-upsert.processing", "is_dir": False},
-    ]
-    store._client.read.return_value = json.dumps(
-        {
-            "event_id": event.event_id,
-            "event_type": event.event_type,
-            "uri": event.uri,
-            "payload": event.payload,
-            "status": event.status,
-        }
-    )
+    store.persist_event(event)
+    directory = store._uri_to_agfs_path(uri) + ".outbox/"
+    client.write(directory + "evt-upsert.processing", b"{}")
+    client.rm = Mock(wraps=client.rm)
 
     assert store.cancel_pending_upserts(uri) == ["evt-upsert"]
 
     removed = {call.args[0] for call in store._client.rm.call_args_list}
     assert any(path.endswith("evt-upsert.json") for path in removed)
     assert any(path.endswith("evt-upsert.processing") for path in removed)
+    assert client.ls(directory) == []
+    assert store.cancel_pending_upserts(uri) == []
 
 
 def test_durable_delete_cancels_upserts_before_processing_lock(store):
