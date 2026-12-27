@@ -174,8 +174,15 @@ class OutboxStore:
             if prepared:
                 try:
                     with self.processing_lock(uri):
-                        if not self._has_preparation(uri, event_id):
+                        if self._has_preparation(uri, event_id):
+                            continue
+                        status = self.get_event_status(uri, event_id)
+                        if status in {None, "DONE"} or self._file_present(f"{queue}/{event_id}.json"):
                             self._rm_if_present(path)
+                        elif "payload" in data and self._file_present(path):
+                            # Cancellation stopped before deleting the live event.
+                            # Restore its lexical tracking, including DLQ processing.
+                            self._client.mv(path, f"{queue}/{event_id}.json")
                 except (ConcurrentModificationError, TimeoutError):
                     pass
                 continue
@@ -211,6 +218,7 @@ class OutboxStore:
     def _finish_lexical_pending(self, node_uri: str, event_id: str) -> None:
         try:
             self._remove_lexical_entry(node_uri, event_id + ".json")
+            self._remove_lexical_entry(node_uri, prepared_memory_name(event_id))
         except Exception:
             logger.warning("Could not remove lexical pending event %s", event_id, exc_info=True)
 
@@ -383,8 +391,8 @@ class OutboxStore:
 
     def _retire_preparation(self, uri: str, event_id: str) -> None:
         name = prepared_memory_name(event_id)
-        self._remove_lexical_entry(uri, name)
         self._rm_if_present(self._uri_to_agfs_path(uri) + ".outbox/" + name)
+        self._remove_lexical_entry(uri, name)
 
     def _discard_preparation(self, uri: str, event_id: str) -> None:
         """Under the URI lease, remove the replay source before retiring its preparation."""
@@ -963,14 +971,32 @@ class OutboxStore:
                 continue
             event_id = str(data.get("event_id") or name[:-5])
             if prepared:
+                if self._file_present(f"{outbox_dir}/{event_id}.json"):
+                    continue  # The live event owns cleanup of both files.
                 self._discard_preparation(node_uri, event_id)
             else:
-                self._remove_lexical_entry(node_uri, event_id + ".json")
-                self._rm_if_present(event_path)
                 self._rm_if_present(outbox_dir + "/" + event_id + ".processing")
+                if data["event_type"] == EventType.UPSERT_CONTEXT.value:
+                    self._cancel_registered_upsert(node_uri, event_id, event_path)
+                else:
+                    self._rm_if_present(event_path)
             if event_id not in cancelled:
                 cancelled.append(event_id)
         return cancelled
+
+    def _cancel_registered_upsert(self, uri: str, event_id: str, event_path: str) -> None:
+        """Under the URI lease, stop replay before dropping readiness protection."""
+        name = prepared_memory_name(event_id)
+        self._rm_if_present(self._uri_to_agfs_path(uri) + ".outbox/" + name)
+        queue = self._node_lexical_queue(uri)
+        source = f"{queue}/{event_id}.json"
+        if self._file_present(source):
+            # The existing preparation name blocks readiness but cannot replay.
+            # Keep the full event so an interrupted cancellation can be reconciled.
+            self._rm_if_present(f"{queue}/{name}")
+            self._client.mv(source, f"{queue}/{name}")
+        self._rm_if_present(event_path)
+        self._rm_if_present(f"{queue}/{name}")
 
     def is_event_current(self, event_id: str, node_uri: str | None = None) -> bool:
         """Return whether an event remains live and is not suppressed by a tombstone."""

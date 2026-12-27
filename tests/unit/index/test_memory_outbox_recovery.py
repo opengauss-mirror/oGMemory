@@ -7,7 +7,7 @@ from unittest.mock import Mock
 import pytest
 
 from commit.outbox_scope import capture_outbox_events, current_outbox_events
-from commit.outbox_store import OutboxStore
+from commit.outbox_store import OutboxStore, prepared_memory_name
 from fs.agfs_adapter.agfs_context_fs import AGFSContextFS
 from index.index_record_builder import build_index_records
 from index.outbox_worker import OutboxWorker
@@ -332,3 +332,83 @@ def test_lexical_configuration_change_preserves_committed_event(partial_lexical_
     assert restored.get_event_status(uri, event_id) == "DONE"
     assert store.projection_is_quiescent(account_id=ctx.account_id) is True
     assert worker.run_once(restored, [ctx.account_id])["processed"] == 0
+
+
+@pytest.mark.parametrize("retry_cancel", [True, False])
+@pytest.mark.parametrize("lost_response", [False, True])
+def test_interrupted_cancellation_keeps_live_work_tracked(monkeypatch, retry_cancel, lost_response):
+    client, fs, _ = make_runtime()
+    ctx = request_context()
+    observer = OutboxStore(client, fs, invalidate_lexical_scopes=Mock())
+    assert observer.prepare_lexical_projection(account_id=ctx.account_id)
+    api = MemoryWriteAPI(fs, NoModel(), observer, directory_summary_enabled=False)
+    if lost_response:
+        register = observer.register_once
+
+        def lose_response(event, request):
+            register(event, request)
+            raise OSError("registration response lost")
+
+        monkeypatch.setattr(observer, "register_once", lose_response)
+    uri = api.write_memory(memory("receiver"), ctx)["target_uri"]
+    references = [(uri, fs.read_node(uri, ctx).metadata["_projection_event_id"])]
+    (_, event), = observer.list_pending_events(references)
+    path = observer._uri_to_agfs_path(uri) + f".outbox/{event.event_id}.json"
+    remove = client.rm
+
+    def unavailable(target, **kwargs):
+        if target == path:
+            raise OSError("node cleanup unavailable")
+        return remove(target, **kwargs)
+
+    with monkeypatch.context() as fault:
+        fault.setattr(client, "rm", unavailable)
+        with pytest.raises(OSError, match="node cleanup unavailable"):
+            OutboxStore(client, AGFSContextFS(client)).cancel_pending_upserts(uri)
+    assert observer.projection_is_quiescent(account_id=ctx.account_id) is False
+    restored = OutboxStore(client, AGFSContextFS(client), invalidate_lexical_scopes=Mock())
+    assert restored.count_unfinished(ctx.account_id)["total"] == 1
+    assert [(u, e.event_id) for u, e in restored.list_pending(ctx.account_id)] == references
+    assert observer.projection_is_quiescent(account_id=ctx.account_id) is False
+    if retry_cancel:
+        assert restored.cancel_pending_upserts(uri) == [event.event_id]
+        assert restored.cancel_pending_upserts(uri) == []
+    else:
+        worker = OutboxWorker(InMemoryVectorIndex(16), MockEmbedder(16), fs=fs)
+        assert worker.run_once(restored, [ctx.account_id])["succeeded"] == 1
+        assert restored.get_event_status(uri, event.event_id) == "DONE"
+    assert observer.projection_is_quiescent(account_id=ctx.account_id) is True
+    for _ in range(2):
+        assert restored.list_pending(ctx.account_id) == []
+        assert restored.list_pending_events(references) == []
+    assert restored.count_unfinished(ctx.account_id)["total"] == 0
+
+
+def test_poll_retires_interrupted_cleanup_without_republishing(monkeypatch):
+    client, fs, _ = make_runtime()
+    ctx = request_context()
+    store = OutboxStore(client, fs, invalidate_lexical_scopes=Mock())
+    assert store.prepare_lexical_projection(account_id=ctx.account_id)
+    api = MemoryWriteAPI(fs, NoModel(), store, directory_summary_enabled=False)
+    uri = api.write_memory(memory("receiver"), ctx)["target_uri"]
+    (_, event), = store.list_pending(ctx.account_id)
+    marker = f"{store._lexical_queue(ctx.account_id)}/{prepared_memory_name(event.event_id)}"
+    remove = client.rm
+
+    def unavailable(path, **kwargs):
+        if path == marker and marker in client.files:
+            raise OSError("final cleanup unavailable")
+        return remove(path, **kwargs)
+
+    with monkeypatch.context() as fault:
+        fault.setattr(client, "rm", unavailable)
+        with pytest.raises(OSError, match="final cleanup unavailable"):
+            store.cancel_pending_upserts(uri)
+    assert store.get_event_status(uri, event.event_id) is None
+    assert store.projection_is_quiescent(account_id=ctx.account_id) is False
+    restored = OutboxStore(client, AGFSContextFS(client), invalidate_lexical_scopes=Mock())
+    for _ in range(2):
+        assert restored.list_pending(ctx.account_id) == []
+        assert restored.list_pending_events([(uri, event.event_id)]) == []
+    assert store.projection_is_quiescent(account_id=ctx.account_id) is True
+    assert restored.cancel_pending_upserts(uri) == []
