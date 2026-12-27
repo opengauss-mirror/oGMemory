@@ -149,7 +149,11 @@ def create_migration_blueprint(get_service):
         queue = jobs()
         result = queue.get_after_recovery(identity)
         task = result.get('recover_task') or result['id']
-        result['maintenance'] = queue.maintenance(task)
+        # Keep the task-specific diagnostics while deriving readiness from the
+        # same instance-wide gate snapshot, including another task's maintenance.
+        maintenance = queue.maintenance()
+        result['maintenance'] = maintenance if maintenance and maintenance['id'] == task else None
+        result['target_ready'] = maintenance is None
         return jsonify(result)
 
     @api.route('/jobs/<identity>/download', methods=['GET', 'POST'])

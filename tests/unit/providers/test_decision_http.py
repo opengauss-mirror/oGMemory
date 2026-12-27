@@ -767,12 +767,14 @@ def invoke_noul(decision, method, **kwargs):
          "content-length", "chunk-data", "chunk-end"],
 )
 def test_incomplete_http_deadline_classification(serve, method, outer, prefix):
+    received = Event()
     release = Event()
 
     class IncompleteHandler(BaseHTTPRequestHandler):
         def do_POST(self):
             self.rfile.read(int(self.headers["Content-Length"]))
             self.server.received.append(self.path)
+            received.set()
             self.connection.sendall(prefix)
             release.wait(2)
 
@@ -791,6 +793,9 @@ def test_incomplete_http_deadline_classification(serve, method, outer, prefix):
         if not outer:
             assert caught.value.retryable_transport is True
         assert time.monotonic() - started < 0.9
+        # The client deadline can expire before the handler thread runs.
+        # Synchronize only after measuring the client timeout.
+        assert received.wait(1), "server did not receive the request"
         assert source.received == ["/v1/systemone"]
         assert decision.token_tracker.snapshot().llm_calls == 1
     finally:

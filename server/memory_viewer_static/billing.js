@@ -51,6 +51,9 @@ window.billingPanel = (() => {
   let usageCursors = [''];
   let usageEvents = [];
   let reqId = 0;
+  let directorySuspension = null;
+  let loadedTab = null;
+  let carriedTab = null;
   let policyCatalog = null;
   const defaultMeterOptions = meterFilterEl?.innerHTML;
   const defaultGroupOptions = groupEl?.innerHTML;
@@ -92,7 +95,7 @@ window.billingPanel = (() => {
 
   function setStatus(text, kind = '') {
     if (!statusEl) return;
-    statusEl.hidden = !text;
+    statusEl.hidden = !!directorySuspension || !text;
     statusEl.textContent = text;
     statusEl.className = 'billing-status' + (kind ? ` ${kind}` : '');
   }
@@ -112,6 +115,7 @@ window.billingPanel = (() => {
   }
 
   function selectTab(name, fetchNow = true) {
+    if (carriedTab && carriedTab !== name) markTabStale(carriedTab);
     activeTab = name;
     tabButtons.forEach((btn) => {
       const selected = btn.dataset.billingTab === name;
@@ -529,7 +533,7 @@ window.billingPanel = (() => {
   async function submitRate(ev) {
     ev.preventDefault();
     const rule = editRules.get(rateSelect.value);
-    if (!isRoot() || !rule || pendingEdit || !rateForm.reportValidity()) return;
+    if (migrationTreeInvalidated() || rateForm.hidden || !isRoot() || !rule || pendingEdit || !rateForm.reportValidity()) return;
     const scope = { account: currentAccount(), credential: state.apiKey, role: roleName() };
     pendingEdit = scope;
     const isCurrent = () => pendingEdit === scope && catalogMatches(scope);
@@ -563,12 +567,14 @@ window.billingPanel = (() => {
       });
       if (!isCurrent()) return;
       policyCatalog = null;
+      markWriteStale('pricing');
       setStatus('已发布费率。');
       if (activeTab === 'pricing') await load();
     } catch (err) {
       if (!isCurrent()) return;
       if (err.status === 409) {
         policyCatalog = null;
+        markWriteStale('pricing');
         setStatus('费率已更新。已重新加载最新版本，请核对后再提交。', 'error');
         if (activeTab === 'pricing') await load();
       } else {
@@ -620,6 +626,7 @@ window.billingPanel = (() => {
   }
 
   async function load(pageTarget) {
+    if (migrationTreeInvalidated()) { retryMigrationDirectory(); return; }
     reflectRoleVisibility();
     const currentId = ++reqId;
     const credential = state.apiKey;
@@ -640,7 +647,7 @@ window.billingPanel = (() => {
       else if (activeTab === 'usage') await loadUsage(currentId, pageTarget);
       else if (activeTab === 'wallet') await loadWallet(currentId, pageTarget);
       else if (activeTab === 'pricing') await loadPricing(currentId);
-      if (currentId === reqId) bodyEl.hidden = false;
+      if (currentId === reqId) { bodyEl.hidden = false; loadedTab = activeTab; carriedTab = null; }
     } catch (err) {
       if (currentId !== reqId) return;
       if (err.status === 401 && credential === state.apiKey) {
@@ -655,15 +662,17 @@ window.billingPanel = (() => {
   }
 
   async function triggerExport(fmt) {
-    if (!isAdminOrRoot() || (isRoot() && $('#account-select').value !== currentAccount())) return;
+    if (migrationTreeInvalidated() || !isAdminOrRoot() || (isRoot() && $('#account-select').value !== currentAccount())) return;
     const scope = state.tenantScope;
     const account = currentAccount();
+    const revision = state.migrationRevision;
+    const isCurrent = () => scope === state.tenantScope && account === currentAccount() && revision === state.migrationRevision;
     try {
       const url = apiUrl('/api/v1/billing/export', { ...periodParams(), format: fmt });
       const res = await fetch(url, { headers: requestHeaders(), signal: AbortSignal.timeout(VIEWER_REQUEST_TIMEOUT_MS) });
       if (!res.ok) throw new Error(`导出失败 (HTTP ${res.status})`);
       const blob = await res.blob();
-      if (scope !== state.tenantScope || account !== currentAccount()) return;
+      if (!isCurrent()) return;
       const dlUrl = URL.createObjectURL(blob);
       const a = document.createElement('a');
       a.href = dlUrl;
@@ -674,13 +683,13 @@ window.billingPanel = (() => {
       URL.revokeObjectURL(dlUrl);
       setStatus(`已导出 ${fmt.toUpperCase()} 账单。`);
     } catch (err) {
-      setStatus(err.message || '导出失败。', 'error');
+      if (isCurrent()) setStatus(err.message || '导出失败。', 'error');
     }
   }
 
   async function submitTopup(ev) {
     ev.preventDefault();
-    if (!isRoot() || $('#account-select').value !== currentAccount()) return;
+    if (migrationTreeInvalidated() || !isRoot() || $('#account-select').value !== currentAccount()) return;
     const acct = currentAccount();
     const input = $('#billing-topup-amount');
     const amount = input.value;
@@ -710,6 +719,7 @@ window.billingPanel = (() => {
       sessionStorage.removeItem(storageKey);
       if (!sameTopup()) return;
       input.value = $('#billing-topup-note').value = '';
+      markWriteStale('wallet');
       setStatus(`已为 ${acct} 入账 ${fmtCredits(amount, 3)}。`);
       if (state.view === 'billing' && activeTab === 'wallet' && acct === $('#account-select').value) await load(0);
     } catch (err) {
@@ -722,12 +732,82 @@ window.billingPanel = (() => {
     }
   }
 
-  function reset() {
+  function markWriteStale(tab) {
+    // Normal writes already reload their tab. Fence interrupted reloads
+    // without changing ordinary write presentation outside migration.
+    if (directorySuspension || carriedTab === tab) markTabStale(tab);
+    else if (loadedTab === tab) loadedTab = null;
+  }
+
+  function markTabStale(tab) {
+    if (loadedTab === tab) loadedTab = null;
+    if (carriedTab === tab) carriedTab = null;
+    const fields = {
+      overview: ['kpi-credits', 'kpi-events', 'kpi-quota', 'kpi-quota-meta', 'kpi-plan',
+        'kpi-policy', 'kpi-balance', 'trend-chart', 'breakdown-wrap'],
+      usage: ['usage-wrap', 'usage-page', 'detail-fields'],
+      wallet: ['wallet-plan', 'wallet-limit', 'wallet-balance', 'wallet-status', 'wallet-policy', 'ledger-wrap'],
+      pricing: ['pricing-wrap', 'pricing-version'],
+    };
+    for (const field of fields[tab]) $('#billing-' + field).replaceChildren();
+    if (tab === 'overview') {
+      currentTrend = null;
+      const fill = $('#billing-quota-fill');
+      fill.style.width = '0%';
+      fill.parentElement.hidden = true;
+    } else if (tab === 'usage') {
+      resetUsagePaging();
+      usageEvents = [];
+      $('#billing-usage-prev').disabled = $('#billing-usage-next').disabled = true;
+    } else if (tab === 'wallet') {
+      ledgerPage = 0;
+      ledgerCursors = [''];
+      ledgerPager.firstElementChild.replaceChildren();
+      ledgerPager.hidden = true;
+      ledgerPrev.disabled = ledgerNext.disabled = true;
+    } else if (tab === 'pricing') {
+      // Keep form values, but never show or submit an unverified editor.
+      rateForm.hidden = true;
+      policyCatalog = null;
+    }
+  }
+
+  // Migration replaces business data, not billing policies/ledger/usage.
+  // Hide the view until its account/role is verified; do not erase a draft.
+  function suspendDirectory() {
+    if (!directorySuspension) directorySuspension = {
+      visible: state.view === 'billing' && !bodyEl.hidden,
+      tab: activeTab,
+    };
     reqId += 1;
-    ledgerPage = 0;
-    ledgerCursors = [''];
-    ledgerPager.hidden = true;
-    currentTrend = null;
+    const keep = directorySuspension.visible && directorySuspension.tab === loadedTab
+      && ['pricing', 'wallet'].includes(loadedTab) ? loadedTab : null;
+    for (const tab of Object.keys(panels)) if (tab !== keep) markTabStale(tab);
+    const restoreFocus = detailDialog?.open && state.view === 'billing' && !$('#billing-view').hidden;
+    bodyEl.hidden = disabledEl.hidden = statusEl.hidden = true;
+    exportCsvBtn.hidden = exportJsonBtn.hidden = true;
+    if (detailDialog?.open) detailDialog.close();
+    if (restoreFocus) $('#billing-refresh').focus({ preventScroll: true });
+  }
+
+  function resumeDirectory() {
+    const previous = directorySuspension;
+    directorySuspension = null;
+    if (!previous || state.view !== 'billing' || !previous.visible
+        || !['pricing', 'wallet'].includes(activeTab) || previous.tab !== activeTab || loadedTab !== activeTab
+        || state.tenantScope?.billing_enabled === false) return false;
+    reflectRoleVisibility();
+    bodyEl.hidden = false;
+    carriedTab = activeTab;
+    statusEl.hidden = !statusEl.textContent;
+    return true;
+  }
+
+  function reset() {
+    directorySuspension = null;
+    loadedTab = carriedTab = null;
+    reqId += 1;
+    for (const tab of Object.keys(panels)) markTabStale(tab);
     pendingEdit = null;
     rateSave.disabled = false;
     renderPolicyEditor(null);
@@ -738,14 +818,6 @@ window.billingPanel = (() => {
     bodyEl.hidden = true;
     if (detailDialog?.open) detailDialog.close();
     $('#billing-topup-form').reset();
-    const details = [
-      'kpi-credits', 'kpi-events', 'kpi-quota', 'kpi-quota-meta', 'kpi-plan', 'kpi-policy', 'kpi-balance',
-      'trend-chart', 'breakdown-wrap', 'usage-wrap', 'detail-fields', 'pricing-wrap', 'pricing-version',
-      'wallet-plan', 'wallet-limit', 'wallet-balance', 'wallet-status', 'wallet-policy', 'ledger-wrap',
-    ];
-    for (const id of details) $('#billing-' + id).replaceChildren();
-    resetUsagePaging();
-    usageEvents = [];
     resetCatalog();
     setStatus('');
   }
@@ -812,5 +884,5 @@ window.billingPanel = (() => {
   $('#billing-usage-prev')?.addEventListener('click', () => load(usagePage - 1));
   $('#billing-usage-next')?.addEventListener('click', () => load(usagePage + 1));
 
-  return { load, reset, selectTab };
+  return { load, reset, selectTab, suspendDirectory, resumeDirectory };
 })();

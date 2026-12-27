@@ -88,7 +88,13 @@ const state = {
   taskRetryEnabled: false, selectedTaskId: '',
   sceneScopes: new Map(), scenes: [], sceneRequestId: 0, sceneOffset: 0, sceneNextOffset: null,
   selectedSceneId: '',
+  migrationRevision: 0, treeMigrationRevision: 0,
 };
+let activeTreeLoad = null;
+let activeSpacesLoad = null;
+let migrationDirectoryError = '';
+let migrationTargetReady = true;
+let migrationReadinessNeedsProbe = false;
 const apiKeyChannel = typeof BroadcastChannel === 'function'
   ? new BroadcastChannel(API_KEY_CHANNEL_NAME)
   : null;
@@ -126,7 +132,10 @@ function setApiKey(value) {
   apiKeySyncRequestId = null;
   const changed = value.trim() !== state.apiKey;
   if (changed) {
+    // A previous identity's migration receipt may still be in flight.
+    if (migrationFrame.hasAttribute('src')) migrationReadinessNeedsProbe = true;
     state.accountRequestId += 1;
+    activeSpacesLoad = null;
     window.sharedSpaces?.reset();
     window.tenantAdmin?.reset();
     window.billingPanel?.reset();
@@ -214,8 +223,8 @@ function viewerScopeUrl(includeAgents = state.view !== 'tenants') {
   return apiUrl('/api/v1/memory-viewer/scope', { includeAgents: includeAgents ? '' : 'false' });
 }
 
-function loadCurrentScope(verifiedScope = null) {
-  return state.view === 'knowledge' ? loadKnowledgeScope(verifiedScope) : loadTree(verifiedScope);
+function loadCurrentScope(verifiedScope = null, options = {}) {
+  return state.view === 'knowledge' ? loadKnowledgeScope(verifiedScope) : loadTree(verifiedScope, options);
 }
 
 function setKnowledgeSetupRequired(required) {
@@ -289,16 +298,105 @@ async function loadKnowledgeScope(verifiedScope) {
   }
 }
 
-async function loadTree(verifiedScope = null) {
+function migrationTreeInvalidated() {
+  return state.treeMigrationRevision !== state.migrationRevision;
+}
+
+function viewNeedsDirectory(view = state.view) {
+  // Team spaces, tenant administration, knowledge and the bot own their scopes.
+  return ['memory', 'skill', 'retrieval', 'dashboard', 'monitoring', 'tasks', 'scenes', 'billing'].includes(view);
+}
+
+function renderDirectoryRefreshStatus() {
+  const status = $('#directory-refresh-status');
+  status.hidden = !migrationTreeInvalidated() || !viewNeedsDirectory();
+  status.dataset.state = migrationDirectoryError ? 'error' : 'pending';
+  const waitingMessage = migrationReadinessNeedsProbe
+    ? '目标业务尚未确认开放，请点击刷新重试。'
+    : '目标业务尚未确认开放，请在导入导出刷新任务状态。';
+  const message = migrationDirectoryError
+    ? '目录刷新失败：' + migrationDirectoryError + '，请刷新重试。'
+    : migrationTargetReady ? '正在刷新记忆目录…' : waitingMessage;
+  if (status.textContent !== message) status.textContent = message;
+}
+
+// Returns true when the current view must wait for the directory. Navigation and
+// every manual refresh use this gate; valid in-flight requests are reused.
+function retryMigrationDirectory() {
+  if (!migrationTreeInvalidated() || !viewNeedsDirectory()) return false;
+  if (migrationTargetReady || migrationReadinessNeedsProbe) retryTreeLoad();
+  return true;
+}
+
+function currentTreeLoad() {
+  if (activeTreeLoad?.requestId !== state.treeRequestId
+      || activeTreeLoad.accountRequestId !== state.accountRequestId) return null;
+  return activeTreeLoad;
+}
+
+function retryTreeLoad() {
+  if (!currentTreeLoad()) void loadTree(null, { checkReadiness: !migrationTargetReady });
+}
+
+function invalidateTreeLoad() {
+  state.treeRequestId += 1;
+  state.accountRequestId += 1;
+  activeTreeLoad = null;
+  // Knowledge owns a separate scope request and releases its own busy state.
+  if (state.view !== 'knowledge') setLoading(false);
+}
+
+function invalidateMigrationPanels() {
+  // Discard responses and UI from the previous migration generation, even if
+  // the corresponding view is currently hidden or has an in-flight request.
+  invalidateTreeLoad();
+  clearSearchScopes();
+  resetScenes();
+  invalidateDashboard();
+  invalidateMonitoring();
+  invalidateTasks();
+  window.billingPanel?.suspendDirectory?.();
+}
+
+function clearMigrationDirectory() {
+  if (state.view !== 'knowledge') renderAccounts([]);
+  clearSearchScopes();
+  state.directorySpecs.clear();
+  state.singletonSpecs.clear();
+  elements.treeRoot.textContent = '加载中…';
+  elements.treeCount.textContent = '';
+  elements.tree.innerHTML = '<div class="tree-empty">正在刷新目录…</div>';
+  elements.revealCurrent.disabled = true;
+}
+
+async function loadTree(verifiedScope = null, { checkReadiness = false } = {}) {
+  const migrationRefresh = migrationTreeInvalidated();
+  const waiting = !migrationTargetReady;
+  if (waiting && !checkReadiness) return;
+  const migrationRevision = state.migrationRevision;
   const requestId = ++state.treeRequestId;
   const accountRequestId = ++state.accountRequestId;
   const requestOptions = { headers: requestHeaders(), signal: AbortSignal.timeout(VIEWER_REQUEST_TIMEOUT_MS) };
-  resetRetrieval();
+  activeTreeLoad = { requestId, accountRequestId, waiting };
+  if (migrationTreeInvalidated()) {
+    migrationDirectoryError = '';
+    renderDirectoryRefreshStatus();
+    clearMigrationDirectory();
+  } else {
+    resetRetrieval();
+  }
   resetScenes();
   setLoading(true);
-  if (state.view === 'spaces') window.sharedSpaces?.notify('正在连接并读取团队空间…');
+  const independentSpaces = state.view === 'spaces' && migrationRefresh && !waiting;
+  if (independentSpaces) void loadSpacesView({ initialize: true });
+  else if (state.view === 'spaces') {
+    if (waiting) window.sharedSpaces?.showReadinessPending();
+    else window.sharedSpaces?.notify('正在连接并读取团队空间…');
+  }
   try {
-    const scope = verifiedScope || await fetchJson(viewerScopeUrl(), requestOptions);
+    // A fresh business read verifies availability using the current identity.
+    const scope = (!waiting && verifiedScope) || await fetchJson(viewerScopeUrl(), requestOptions);
+    if (requestId !== state.treeRequestId || accountRequestId !== state.accountRequestId) return;
     const adminMode = Boolean(scope.admin_mode);
     const tenantOnly = adminMode && state.view === 'tenants';
     const body = tenantOnly
@@ -307,15 +405,26 @@ async function loadTree(verifiedScope = null) {
         ? await fetchJson(apiUrl('/api/v1/memory-viewer/admin/tree', { accountId: state.accountId }), requestOptions)
         : publicTree(scope);
     if (requestId !== state.treeRequestId || accountRequestId !== state.accountRequestId) return;
+    if (waiting) {
+      migrationTargetReady = true;
+      migrationReadinessNeedsProbe = false;
+    }
     state.adminMode = adminMode;
     if (tenantOnly) state.tenantDirectoryChanged = true;
-    if (state.tenantScope?.role !== scope.role || state.tree?.account_id !== body.account_id) {
+    if (state.tenantScope?.role !== scope.role || state.tree?.account_id !== body.account_id
+      || (migrationRefresh && (state.tenantScope?.user_id !== scope.user_id || state.tenantScope?.role_control_active !== scope.role_control_active))) {
       window.billingPanel?.reset();
     }
     state.tenantScope = scope;
     const tenantNav = $('[data-view="tenants"]');
     tenantNav.hidden = !adminMode;
     state.tree = body;
+    if (!tenantOnly) {
+      state.tenantDirectoryChanged = false;
+      state.treeMigrationRevision = migrationRevision;
+      migrationDirectoryError = '';
+      renderDirectoryRefreshStatus();
+    }
     state.accountId = body.account_id || '';
     state.accountTrees.clear();
     state.inventories.clear();
@@ -330,7 +439,7 @@ async function loadTree(verifiedScope = null) {
     renderDashboard();
     loadInventories(body.accounts || []);
     setConnection(true);
-    if (state.view === 'spaces') await window.sharedSpaces?.initialize();
+    if (state.view === 'spaces' && !independentSpaces) await loadSpacesView({ initialize: true });
     if (state.view === 'tenants') {
       elements.account.closest('.scope-switcher').hidden = true;
       elements.pageTitle.textContent = tenantNav.textContent;
@@ -340,15 +449,30 @@ async function loadTree(verifiedScope = null) {
     if (state.view === 'dashboard') loadDashboardMetrics();
     if (state.view === 'monitoring') loadMonitoring();
     if (state.view === 'tasks') loadTasks();
-    if (state.view === 'billing') window.billingPanel?.load();
+    const resumedBilling = migrationRefresh && window.billingPanel?.resumeDirectory();
+    if (state.view === 'billing' && !resumedBilling) window.billingPanel?.load();
   } catch (error) {
     if (requestId !== state.treeRequestId || accountRequestId !== state.accountRequestId) return;
+    if (waiting && error.status === 503 && (error.code || error.message) === 'migration_maintenance') {
+      if (state.view === 'spaces') window.sharedSpaces?.staleNotice('目标仍在维护，请稍后刷新。');
+      return;
+    }
     const message = error.name === 'TimeoutError' ? '连接超时，请检查服务状态后刷新。' : error.message;
+    if (migrationTreeInvalidated()) {
+      migrationDirectoryError = message;
+      renderDirectoryRefreshStatus();
+    }
     showTreeError(message);
-    if (state.view === 'spaces') window.sharedSpaces?.notify(message, true);
+    if (state.view === 'spaces') {
+      if (waiting) window.sharedSpaces?.staleNotice('读取失败：' + message);
+      else if (!migrationRefresh) window.sharedSpaces?.notify(message, true);
+    }
     setConnection(false);
-    if (!state.apiKey || error.status === 401) openSettings(state.apiKey ? 'API Key 无效，请重新填写。' : '');
+    if (state.view !== 'migration' && (!state.apiKey || error.status === 401)) {
+      openSettings(state.apiKey ? 'API Key 无效，请重新填写。' : '');
+    }
   } finally {
+    if (activeTreeLoad?.requestId === requestId) activeTreeLoad = null;
     if (requestId === state.treeRequestId) setLoading(false);
   }
 }
@@ -457,12 +581,31 @@ function renderAccounts(accounts, selectedAccount = state.accountId) {
   elements.account.disabled = accounts.length <= 1;
 }
 
+function invalidateTasks() {
+  state.tasksRequestId += 1;
+  state.tasks = [];
+  state.tasksSnapshot = '';
+  state.selectedTaskId = '';
+  state.taskRetryEnabled = false;
+  const taskDialog = $('#task-detail-dialog');
+  const restoreTaskFocus = taskDialog.open && state.view === 'tasks' && !elements.tasksView.hidden;
+  if (taskDialog.open) taskDialog.close();
+  elements.tasksPanel.replaceChildren();
+  $('#tasks-pagination').hidden = true;
+  const tasksRefresh = $('#tasks-refresh');
+  tasksRefresh.disabled = false;
+  tasksRefresh.classList.remove('loading');
+  if (restoreTaskFocus) tasksRefresh.focus({ preventScroll: true });
+}
+
 async function loadTasks({ silent = false } = {}) {
+  if (migrationTreeInvalidated()) return;
   const refresh = $('#tasks-refresh');
   // 同 loadMonitoring：401 处理前核对请求发出时的凭据仍然有效。
   const credential = state.apiKey;
   if (silent && (refresh.disabled || $('#task-detail-dialog').open)) return;
   const requestId = ++state.tasksRequestId;
+  const restoreRefreshFocus = !silent && document.activeElement === refresh;
   if (!silent) {
     refresh.classList.add('loading');
     refresh.disabled = true;
@@ -496,6 +639,8 @@ async function loadTasks({ silent = false } = {}) {
       if (!silent) {
         refresh.classList.remove('loading');
         refresh.disabled = false;
+        if (restoreRefreshFocus && state.view === 'tasks' && !elements.tasksView.hidden
+            && document.activeElement === document.body) refresh.focus({ preventScroll: true });
       }
     }
   }
@@ -508,6 +653,7 @@ function filteredTasks() {
 }
 
 function renderTasks() {
+  if (migrationTreeInvalidated()) return;
   const tasks = filteredTasks();
   const pageSize = 20;
   const pageCount = Math.max(1, Math.ceil(tasks.length / pageSize));
@@ -678,6 +824,7 @@ function sceneTime(cluster) {
 }
 
 async function loadScenes(offset = 0) {
+  if (migrationTreeInvalidated()) return;
   const requestId = ++state.sceneRequestId;
   const accountRequestId = state.accountRequestId;
   const target = state.sceneScopes.get(elements.scenesScope.value);
@@ -803,6 +950,8 @@ function subtreeCount(accountId, prefix) {
 function countLabel(count, unit = '记忆') { return count === null || count === undefined ? '' : `${count} ${unit}`; }
 
 function renderContextTree() {
+  // Navigation, search and late directory callbacks must not overwrite a refresh error.
+  if (migrationTreeInvalidated()) return;
   const accountRoot = contextRoot();
   state.directorySpecs.clear();
   state.singletonSpecs.clear();
@@ -1130,6 +1279,7 @@ function renderMetadataInto(container, metadata) {
 }
 
 function renderDashboard() {
+  if (migrationTreeInvalidated()) return;
   const users = state.tree?.users || [];
   const agents = state.tree?.agents || users.flatMap((user) => user.agents || []);
   const inventory = state.inventories.get(state.accountId);
@@ -1138,7 +1288,22 @@ function renderDashboard() {
   $('#dashboard-memories').textContent = inventory?.memories ?? '—';
   $('#dashboard-skills').textContent = inventory?.skills ?? '—';
 }
+function invalidateDashboard() {
+  state.metricsRequestId += 1;
+  for (const id of ['dashboard-users', 'dashboard-agents', 'dashboard-memories', 'dashboard-skills']) {
+    $('#' + id).textContent = '—';
+  }
+  for (const field of document.querySelectorAll('.model-metrics-grid [id]')) field.textContent = '—';
+  $('#metrics-status').hidden = true;
+  $('#metrics-updated').textContent = '待刷新';
+  $('#metrics-scope').textContent = '当前账户的 LLM、Embedding 与 Decision Token 使用情况。';
+  $('#token-chart-data').hidden = true;
+  $('#token-chart-data .monitoring-table-scroll').replaceChildren();
+  $('#token-trend-chart').innerHTML = '<div class="metrics-empty">等待目录刷新…</div>';
+}
+
 async function loadDashboardMetrics() {
+  if (migrationTreeInvalidated()) return;
   const requestId = ++state.metricsRequestId;
   const status = $('#metrics-status');
   const table = $('#token-chart-data');
@@ -1201,7 +1366,21 @@ function renderModelMetrics(metrics) {
   renderTokenTrend(metrics.series || []);
 }
 
+function invalidateMonitoring() {
+  state.monitoringRequestId += 1;
+  state.monitoringData = null;
+  $('#monitoring-status').hidden = true;
+  $('#monitoring-updated').textContent = '';
+  $('#monitoring-summary').removeAttribute('data-status');
+  $('#monitoring-summary').replaceChildren();
+  $('#monitoring-tabs').replaceChildren();
+  elements.monitoringContent.replaceChildren();
+  $('#monitoring-refresh').disabled = false;
+  $('#monitoring-refresh').classList.remove('loading');
+}
+
 async function loadMonitoring() {
+  if (migrationTreeInvalidated()) return;
   const requestId = ++state.monitoringRequestId;
   // 换 Key 后旧请求迟到的 401 不得推翻新凭据建立的连接：401 处理前核对
   // 请求发出时的凭据仍然有效。
@@ -1496,18 +1675,101 @@ function resetRetrieval() {
   $('#retrieval-result-count').textContent = '';
   elements.retrievalResults.innerHTML = '<div class="retrieval-empty"><span>⌕</span><strong>输入内容后开始检索</strong><p>结果将按语义相关度排序。</p></div>';
 }
-function switchView(view, loadContent = true) {
+const migrationPath = '/memory-viewer/migration';
+const migrationFrame = $('#migration-frame');
+let migrationResizeObserver;
+
+function mountMigrationFrame() {
+  if (!migrationFrame.hasAttribute('src')) migrationFrame.src = migrationPath + '?embedded=1';
+}
+
+function syncMigrationTheme() {
+  migrationFrame.contentWindow?.postMessage({
+    type: 'memory-migration:theme', theme: document.documentElement.dataset.theme,
+  }, location.origin);
+}
+
+migrationFrame.addEventListener('load', () => {
+  syncMigrationTheme();
+  migrationResizeObserver?.disconnect();
+  const panel = migrationFrame.contentDocument?.querySelector('.migration-main');
+  if (!panel) return;
+  const resize = () => {
+    migrationFrame.style.height = Math.ceil(panel.getBoundingClientRect().height) + 'px';
+  };
+  migrationResizeObserver = new ResizeObserver(resize);
+  migrationResizeObserver.observe(panel);
+  resize();
+});
+
+function refreshAfterMigration() {
+  if (state.view === 'spaces') void loadSpacesView();
+  else if (state.view !== 'knowledge') void loadTree();
+}
+
+window.addEventListener('message', event => {
+  if (event.origin !== location.origin || event.source !== migrationFrame.contentWindow) return;
+  const message = event.data;
+  if (message?.type === 'memory-migration:target-updated') {
+    state.migrationRevision += 1;
+    migrationTargetReady = message.targetReady === true;
+    if (migrationTargetReady) migrationReadinessNeedsProbe = false;
+    migrationDirectoryError = '';
+    activeSpacesLoad = null;
+    invalidateMigrationPanels();
+    renderDirectoryRefreshStatus();
+    state.directories.clear();
+    state.accountTrees.clear();
+    state.inventories.clear();
+    clearDetail();
+    clearMigrationDirectory();
+    window.sharedSpaces?.suspendMigration();
+    if (migrationTargetReady) refreshAfterMigration();
+    return;
+  }
+  if (message?.type === 'memory-migration:target-ready' && !migrationTargetReady) {
+    if (currentTreeLoad()?.waiting) invalidateTreeLoad();
+    migrationDirectoryError = '';
+    migrationTargetReady = true;
+    migrationReadinessNeedsProbe = false;
+    renderDirectoryRefreshStatus();
+    refreshAfterMigration();
+    return;
+  }
+  if (message?.type !== 'memory-migration:login' || typeof message.apiKey !== 'string') return;
+  const apiKey = message.apiKey.trim();
+  const previousKey = message.previousKey || '';
+  if (!apiKey || state.apiKey !== previousKey || !['spaces', 'migration'].includes(state.view)) return;
+  void requestApiKeyUpdate({ apiKey, previousKey, broadcast: true });
+});
+
+let viewHistoryPosition = history.state?.viewerPosition ?? 0;
+let browserHistoryPosition = viewHistoryPosition;
+let pendingHistoryNavigation = null;
+
+function switchView(view, loadContent = true, fromHistory = false) {
+  const migration = view === 'migration';
+  const wasMigration = state.view === 'migration';
   const leavingKnowledge = state.view === 'knowledge' && view !== 'knowledge';
   if (leavingKnowledge) {
     knowledgeScopeRequestId += 1;
     setLoading(false);
     window.knowledgeLibrary?.leave();
   }
+  const leavingSpaces = state.view === 'spaces' && view !== 'spaces';
   state.view = view;
+  if (leavingSpaces) setLoading(Boolean(currentTreeLoad()));
+  const migrationInvalidatedTree = migrationTreeInvalidated();
+  renderDirectoryRefreshStatus();
   if (leavingKnowledge) {
     setKnowledgeSetupRequired(false);
     const refreshDirectory = view !== 'tenants' && state.tenantDirectoryChanged;
-    if (refreshDirectory || !state.tree || (view === 'tenants' && !state.tenantScope)) {
+    const needsTenantScope = view === 'tenants' && !state.tenantScope;
+    if (migrationInvalidatedTree && !needsTenantScope) {
+      // Drop the knowledge scope's options. The shared retry gate below decides
+      // whether this destination needs the memory directory at all.
+      renderAccounts([]);
+    } else if (refreshDirectory || !state.tree || needsTenantScope) {
       if (refreshDirectory) state.tenantDirectoryChanged = false;
       loadTree();
       loadContent = false;
@@ -1515,7 +1777,15 @@ function switchView(view, loadContent = true) {
       renderAccounts(state.tree.accounts || []);
     }
   }
-  if (location.hash !== `#${view}`) history.replaceState(null, '', `#${view}`);
+  if (loadContent && retryMigrationDirectory()) loadContent = false;
+  const hash = `#${view}`;
+  if (fromHistory) viewHistoryPosition = history.state?.viewerPosition ?? viewHistoryPosition;
+  if (location.hash !== hash && !fromHistory && (migration || wasMigration)) {
+    history.pushState({ viewerPosition: ++viewHistoryPosition }, '', hash);
+  } else if (location.hash !== hash || history.state?.viewerPosition !== viewHistoryPosition) {
+    history.replaceState({ ...history.state, viewerPosition: viewHistoryPosition }, '', hash);
+  }
+  browserHistoryPosition = viewHistoryPosition;
   document.querySelectorAll('[data-view]').forEach((item) => {
     item.classList.toggle('active', item.dataset.view === view);
     if (!item.matches('.sidebar-link')) return;
@@ -1535,19 +1805,22 @@ function switchView(view, loadContent = true) {
   elements.botView.hidden = !bot;
   elements.shell.classList.toggle('bot-active', bot);
   elements.dashboardView.hidden = !dashboard;
-  elements.memoryView.hidden = dashboard || retrieval || monitoring || tasks || billing || scenes || spaces || tenants || bot || knowledge;
+  elements.memoryView.hidden = dashboard || retrieval || monitoring || tasks || billing || scenes || spaces || tenants || bot || knowledge || migration;
   $('#spaces-view').hidden = !spaces;
   $('#tenant-view').hidden = !tenants;
   $('#knowledge-view').hidden = !knowledge;
-  elements.account.closest('.scope-switcher').hidden = spaces || bot || tenants;
+  elements.account.closest('.scope-switcher').hidden = spaces || bot || tenants || migration;
+  elements.refresh.hidden = migration;
+  $('#migration-view').hidden = !migration;
   elements.retrievalView.hidden = !retrieval;
   elements.monitoringView.hidden = !monitoring;
   elements.tasksView.hidden = !tasks;
   elements.billingView.hidden = !billing;
   elements.scenesView.hidden = !scenes;
-  elements.pageTitle.textContent = bot ? 'memoryBot' : spaces ? '团队空间' : tenants ? '租户管理' : dashboard ? '控制台' : retrieval ? '检索' : monitoring ? '监控' : tasks ? '任务中心' : billing ? '计费与配额' : scenes ? '场景记忆' : knowledge ? '资源管理' : view === 'skill' ? 'Agent Skill' : '记忆';
+  elements.pageTitle.textContent = migration ? '导入导出' : bot ? 'memoryBot' : spaces ? '团队空间' : tenants ? '租户管理' : dashboard ? '控制台' : retrieval ? '检索' : monitoring ? '监控' : tasks ? '任务中心' : billing ? '计费与配额' : scenes ? '场景记忆' : knowledge ? '资源管理' : view === 'skill' ? 'Agent Skill' : '记忆';
   document.title = `${elements.pageTitle.textContent} · oGMemory`;
-  if (spaces) { if (loadContent) window.sharedSpaces?.load(); return; }
+  if (migration) { mountMigrationFrame(); return; }
+  if (spaces) { if (loadContent) void loadSpacesView(); return; }
   if (tenants) { if (loadContent) window.tenantAdmin?.load(); return; }
   if (bot) { showBot(); return; }
   if (knowledge) {
@@ -1564,12 +1837,15 @@ function switchView(view, loadContent = true) {
     : '展开目录后查看摘要、概览、正文与元数据。';
   $('#memory-heading').textContent = skill ? 'Agent Skill' : '记忆';
   $('#memory-description').textContent = skill ? '按 Agent 浏览已生成或导入的 Skill。' : '浏览 ContextFS 目录与已加载的记忆节点。';
-  if (dashboard) { renderDashboard(); loadDashboardMetrics(); return; }
+  if (dashboard) {
+    if (!migrationInvalidatedTree) { renderDashboard(); loadDashboardMetrics(); }
+    return;
+  }
   if (retrieval) return;
-  if (monitoring) { loadMonitoring(); return; }
-  if (tasks) { loadTasks(); return; }
+  if (monitoring) { if (!migrationInvalidatedTree) loadMonitoring(); return; }
+  if (tasks) { if (!migrationInvalidatedTree) loadTasks(); return; }
   if (billing) { if (loadContent) window.billingPanel?.load(); return; }
-  if (scenes) { loadScenes(state.sceneOffset); return; }
+  if (scenes) { if (!migrationInvalidatedTree) loadScenes(state.sceneOffset); return; }
   if (view === 'skill') {
     const root = contextRoot();
     state.expanded.add(root);
@@ -1583,14 +1859,22 @@ function switchView(view, loadContent = true) {
   renderContextTree();
 }
 
-function navigateToView(view, trigger) {
+function navigateToView(view, trigger, { fromHistory = false } = {}) {
   if (state.view === 'tenants' && view !== 'tenants' && view !== 'knowledge' && state.tenantDirectoryChanged) {
+    if (migrationTreeInvalidated() && !viewNeedsDirectory(view)) return switchView(view, true, fromHistory);
     state.tenantDirectoryChanged = false;
-    switchView(view, false);
+    switchView(view, false, fromHistory);
     return loadTree();
   }
-  if (state.view === 'spaces') return window.sharedSpaces.guardNavigation(() => switchView(view), trigger);
-  return switchView(view);
+  if (state.view === 'spaces') {
+    if (view === 'spaces' && !migrationTargetReady) return switchView(view, true, fromHistory);
+    const position = history.state?.viewerPosition;
+    const hash = location.hash;
+    const shouldApply = () => state.view === 'spaces'
+      && history.state?.viewerPosition === position && location.hash === hash;
+    return window.sharedSpaces.guardNavigation(() => switchView(view, true, fromHistory), trigger, { shouldApply, draftAction: view === 'spaces' ? 'refresh' : 'leave' });
+  }
+  return switchView(view, true, fromHistory);
 }
 
 function showTreeError(message) {
@@ -1599,7 +1883,11 @@ function showTreeError(message) {
   elements.tree.innerHTML = `<div class="tree-error root-error">${escapeHtml(message)}</div>`;
   if (state.view === 'scenes') elements.scenesList.replaceChildren(sceneText('p', 'scene-status error', message));
 }
-function setLoading(loading) { elements.refresh.classList.toggle('loading', loading); }
+function setLoading(loading) {
+  if (state.view === 'spaces' && activeSpacesLoad) loading = true;
+  elements.refresh.classList.toggle('loading', loading);
+  elements.refresh.setAttribute('aria-busy', String(loading));
+}
 function setConnection(online) {
   elements.connection.classList.toggle('online', online === true);
   elements.connection.classList.toggle('offline', online === false);
@@ -1633,7 +1921,12 @@ elements.account.addEventListener('change', async () => {
 });
 document.querySelector('.app-sidebar').addEventListener('click', (event) => {
   const view = event.target.closest('[data-view]');
-  if (view) navigateToView(view.dataset.view, view);
+  if (!view) return;
+  if (view.dataset.view === 'migration') {
+    if (event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
+    event.preventDefault();
+  }
+  navigateToView(view.dataset.view, view);
 });
 elements.dashboardView.addEventListener('click', (event) => {
   const view = event.target.closest('[data-view]');
@@ -1771,18 +2064,48 @@ elements.monitoringContent.addEventListener('click', (event) => {
   renderMonitoring();
   $('#monitoring-tabs [aria-selected="true"]').focus({ preventScroll: true });
 });
-$('#monitoring-refresh').addEventListener('click', loadMonitoring);
-async function refreshSpaces() {
+$('#monitoring-refresh').addEventListener('click', () => {
+  if (!retryMigrationDirectory()) loadMonitoring();
+});
+
+async function loadSpacesView({ initialize = false, manual = false } = {}) {
+  // Until readiness is confirmed, the probe owns the refresh indicator.
+  if (!migrationTargetReady && currentTreeLoad()?.waiting) {
+    window.sharedSpaces?.showReadinessPending();
+    setLoading(true);
+    return;
+  }
+  if (activeSpacesLoad) {
+    setLoading(true);
+    return activeSpacesLoad;
+  }
+  const request = initialize ? window.sharedSpaces?.initialize() : window.sharedSpaces?.load();
+  if (!request) return;
+  activeSpacesLoad = request;
   setLoading(true);
   try {
-    if (await window.sharedSpaces.load()) window.sharedSpaces.notify('团队空间已刷新。');
-  } finally { setLoading(false); }
+    const loaded = await request;
+    if (manual && loaded && activeSpacesLoad === request && state.view === 'spaces') {
+      window.sharedSpaces.notify('团队空间已刷新。');
+    }
+  } finally {
+    if (activeSpacesLoad === request) {
+      activeSpacesLoad = null;
+      if (state.view === 'spaces') setLoading(false);
+    }
+  }
 }
 elements.knowledgeSetupRetry.addEventListener('click', () => {
   if (!elements.knowledgeSetupRetry.hasAttribute('aria-disabled')) loadKnowledgeScope();
 });
 elements.refresh.addEventListener('click', () => {
-  if (state.view === 'spaces') window.sharedSpaces.guardNavigation(refreshSpaces, elements.refresh);
+  if (state.view === 'spaces') {
+    if (!migrationTargetReady) retryTreeLoad();
+    else if (!activeSpacesLoad) {
+      window.sharedSpaces.guardNavigation(() => loadSpacesView({ manual: true }), elements.refresh, { draftAction: 'refresh' });
+    }
+  }
+  else if (retryMigrationDirectory()) return;
   else if (state.view === 'bot') sendBotMessage('memorybot:refresh');
   // loadTree 成功后会在 dashboard 分支统一触发统计卡片与模型用量刷新，
   // 这里不再单独调用，避免 /metrics 每次刷新被请求两次。
@@ -1794,7 +2117,9 @@ elements.refresh.addEventListener('click', () => {
   else if (state.view === 'knowledge') loadKnowledgeScope();
   else loadTree();
 });
-$('#scenes-refresh').addEventListener('click', () => loadScenes(state.sceneOffset));
+$('#scenes-refresh').addEventListener('click', () => {
+  if (!retryMigrationDirectory()) loadScenes(state.sceneOffset);
+});
 elements.scenesScope.addEventListener('change', () => {
   state.selectedSceneId = '';
   loadScenes();
@@ -1819,7 +2144,9 @@ $('#scene-detail-members').addEventListener('click', event => {
   openDetail(member.dataset.memberUri, member.dataset.user, member.dataset.agent);
   showDetailOnNarrowScreen('#detail-panel');
 });
-$('#tasks-refresh').addEventListener('click', loadTasks);
+$('#tasks-refresh').addEventListener('click', () => {
+  if (!retryMigrationDirectory()) loadTasks();
+});
 ['#tasks-type', '#tasks-status'].forEach((selector) => $(selector).addEventListener('change', () => {
   state.tasksPage = 1;
   renderTasks();
@@ -1844,6 +2171,7 @@ $('#theme-button').addEventListener('click', () => {
   document.documentElement.dataset.theme = next;
   localStorage.setItem('ogmemory-viewer-theme', next);
   sendBotMessage('memorybot:theme');
+  syncMigrationTheme();
 });
 function setSidebarCollapsed(collapsed, focusControl = false) {
   elements.shell.classList.toggle('sidebar-collapsed', collapsed);
@@ -1881,15 +2209,61 @@ window.addEventListener('message', (event) => {
   if (event.origin !== location.origin || event.source !== elements.botFrame.contentWindow) return;
   if (event.data?.type === 'memorybot:open-settings') openSettings();
 });
-function showHashView({ initial = false } = {}) {
-  const view = location.hash.slice(1);
-  if (!['bot', 'memory', 'dashboard', 'scenes', 'retrieval', 'skill', 'monitoring', 'tasks', 'billing', 'spaces', 'tenants', 'knowledge'].includes(view)) return;
-  if (initial) { switchView(view, view !== 'spaces' && view !== 'knowledge'); return; }
-  if (view === state.view) return;
-  if (state.view === 'spaces') history.replaceState(null, '', '#spaces');
-  navigateToView(view, document.querySelector(`.sidebar-link[data-view="${state.view}"]`));
+function hashView() {
+  const view = location.hash.slice(1) || 'memory';
+  return ['bot', 'memory', 'dashboard', 'scenes', 'retrieval', 'skill', 'monitoring', 'tasks', 'billing', 'spaces', 'tenants', 'knowledge', 'migration'].includes(view) ? view : null;
+}
+
+async function showHashView({ initial = false } = {}) {
+  if (history.state?.viewerPosition === undefined) {
+    // A new fragment drops the forward entries after the browser's current position.
+    if (pendingHistoryNavigation && browserHistoryPosition < viewHistoryPosition) {
+      pendingHistoryNavigation.entryDiscarded = true;
+    }
+    if (!initial) browserHistoryPosition += 1;
+    history.replaceState({ ...history.state, viewerPosition: browserHistoryPosition }, '');
+  } else browserHistoryPosition = history.state.viewerPosition;
+  if (pendingHistoryNavigation) return;
+  const view = hashView();
+  if (!view) return;
+  if (initial) { switchView(view, view !== 'spaces' && view !== 'knowledge', true); return; }
+  if (view === state.view) {
+    viewHistoryPosition = browserHistoryPosition;
+    return;
+  }
+  const trigger = document.querySelector(`.sidebar-link[data-view="${state.view}"]`);
+  if (state.view !== 'spaces') {
+    navigateToView(view, trigger, { fromHistory: true });
+    return;
+  }
+
+  const previousPosition = viewHistoryPosition;
+  const navigation = { entryDiscarded: false };
+  pendingHistoryNavigation = navigation;
+  try {
+    const shouldApply = () => state.view === 'spaces' && Boolean(hashView() && hashView() !== state.view);
+    const accepted = await window.sharedSpaces.guardNavigation(() => {
+      if (shouldApply()) switchView(hashView(), true, true);
+    }, trigger, { shouldApply, followSession: true, draftAction: 'leave' });
+    if (!accepted && state.view === 'spaces') {
+      const distance = previousPosition - browserHistoryPosition;
+      if (navigation.entryDiscarded || (!distance && hashView() !== 'spaces')) {
+        viewHistoryPosition = browserHistoryPosition;
+        history.replaceState(history.state, '', '#spaces');
+      } else if (distance) {
+        history.go(distance);
+      }
+    }
+  } finally {
+    pendingHistoryNavigation = null;
+  }
 }
 window.addEventListener('hashchange', () => showHashView());
+window.addEventListener('popstate', event => {
+  if (event.state?.viewerPosition === undefined) return;
+  browserHistoryPosition = event.state.viewerPosition;
+  if (!pendingHistoryNavigation && hashView() === state.view) viewHistoryPosition = browserHistoryPosition;
+});
 $('#settings-button').addEventListener('click', () => openSettings());
 $('#settings-close').addEventListener('click', () => elements.settings.close());
 $('#api-key-visibility').addEventListener('click', () => setKeyVisibility(apiKeyInput.type === 'password'));
@@ -1933,14 +2307,15 @@ $('#settings-form').addEventListener('submit', async (event) => {
     if (!elements.settings.open || controller.signal.aborted) return;
     const applySettings = () => {
       if (!elements.settings.open || controller.signal.aborted) return;
+      const changed = candidate !== state.apiKey;
       setApiKey(candidate);
       if (knowledgeView && !scope) setConnection(true);
       apiKeyChannel?.postMessage({ type: 'update', apiKey: state.apiKey });
       elements.settings.close();
-      loadCurrentScope(scope);
+      loadCurrentScope(scope, { checkReadiness: changed });
     };
     if (state.view === 'spaces' && candidate !== state.apiKey) {
-      await window.sharedSpaces.guardNavigation(applySettings, event.submitter);
+      await window.sharedSpaces.guardNavigation(applySettings, event.submitter, { draftAction: 'identity' });
     } else applySettings();
   } catch (error) {
     if (!elements.settings.open || controller.signal.aborted) return;
@@ -1964,6 +2339,36 @@ $('#settings-form').addEventListener('submit', async (event) => {
 });
 let pendingApiKeyUpdate = null;
 let botFrameMountTimer = null;
+
+async function requestApiKeyUpdate(candidate) {
+  if (pendingApiKeyUpdate) {
+    pendingApiKeyUpdate.candidate = candidate;
+    return;
+  }
+  const pending = { candidate };
+  const shouldApply = () => {
+    const { apiKey, previousKey, broadcast } = pending.candidate;
+    return apiKey !== state.apiKey && (previousKey === undefined || previousKey === state.apiKey)
+      && (!broadcast || ['spaces', 'migration'].includes(state.view));
+  };
+  const apply = () => {
+    if (!shouldApply()) return;
+    const { apiKey, broadcast } = pending.candidate;
+    setApiKey(apiKey);
+    if (broadcast) apiKeyChannel?.postMessage({ type: 'update', apiKey: state.apiKey });
+    loadCurrentScope(null, { checkReadiness: true });
+    mountBotFrame();
+  };
+  if (!shouldApply()) return;
+  if (state.view !== 'spaces') { apply(); return; }
+  pendingApiKeyUpdate = pending;
+  try {
+    await window.sharedSpaces.guardNavigation(apply, document.activeElement, { shouldApply, draftAction: 'identity' });
+  } finally {
+    pendingApiKeyUpdate = null;
+  }
+}
+
 apiKeyChannel?.addEventListener('message', async (event) => {
   const message = event.data;
   if (!message || typeof message !== 'object') return;
@@ -1979,34 +2384,12 @@ apiKeyChannel?.addEventListener('message', async (event) => {
   const initialLoad = initialTreeLoadPending;
   apiKeySyncRequestId = null;
   initialTreeLoadPending = false;
-  if (pendingApiKeyUpdate) {
-    pendingApiKeyUpdate.apiKey = apiKey;
-    return;
-  }
-  if (apiKey === state.apiKey) {
+  if (apiKey === state.apiKey && !pendingApiKeyUpdate) {
     if (initialLoad) loadCurrentScope();
     mountBotFrame();
     return;
   }
-  const update = { apiKey };
-  const applyUpdate = () => {
-    if (update.apiKey === state.apiKey) return;
-    setApiKey(update.apiKey);
-    loadCurrentScope();
-  };
-  if (state.view !== 'spaces') {
-    applyUpdate();
-    mountBotFrame();
-    return;
-  }
-  pendingApiKeyUpdate = update;
-  try {
-    await window.sharedSpaces.guardNavigation(applyUpdate, document.activeElement, {
-      shouldApply: () => update.apiKey !== state.apiKey,
-    });
-  } finally {
-    pendingApiKeyUpdate = null;
-  }
+  await requestApiKeyUpdate({ apiKey });
 });
 elements.settings.addEventListener('click', (event) => {
   if (event.target === elements.settings) elements.settings.close();
@@ -2015,6 +2398,7 @@ elements.settings.addEventListener('click', (event) => {
 document.addEventListener('DOMContentLoaded', () => {
   document.documentElement.dataset.theme = localStorage.getItem('ogmemory-viewer-theme') || 'light';
   setSidebarCollapsed(localStorage.getItem('ogmemory-viewer-sidebar') === 'collapsed');
+  if (location.pathname === migrationPath) history.replaceState(history.state, '', '/memory-viewer/#migration');
   showHashView({ initial: true });
   if (initialTreeLoadPending) {
     apiKeyChannel.postMessage({ type: 'request', requestId: apiKeySyncRequestId });
@@ -2023,14 +2407,14 @@ document.addEventListener('DOMContentLoaded', () => {
 }, { once: true });
 setInterval(() => {
   // 后台标签页与未连接（含 401 弹设置）时不发周期请求，避免无效轮询。
-  if (state.view === 'monitoring' && !document.hidden && !$('#monitoring-refresh').disabled
+  if (state.view === 'monitoring' && !document.hidden && !migrationTreeInvalidated() && !$('#monitoring-refresh').disabled
       && elements.connection.classList.contains('online')) loadMonitoring();
 }, 15_000);
 setInterval(() => {
-  if (state.view === 'tasks' && !document.hidden && elements.connection.classList.contains('online')) loadTasks({ silent: true });
+  if (state.view === 'tasks' && !document.hidden && !migrationTreeInvalidated() && elements.connection.classList.contains('online')) loadTasks({ silent: true });
 }, 5_000);
 document.addEventListener('visibilitychange', () => {
   // 恢复可见的静默刷新与定时轮询共用连接态守卫：离线（如 401）后不再
   // 用失效凭据补发请求。
-  if (state.view === 'tasks' && !document.hidden && elements.connection.classList.contains('online')) loadTasks({ silent: true });
+  if (state.view === 'tasks' && !document.hidden && !migrationTreeInvalidated() && elements.connection.classList.contains('online')) loadTasks({ silent: true });
 });

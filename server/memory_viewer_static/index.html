@@ -45,7 +45,7 @@
           </section>
           <section class="nav-group">
             <p>设置</p>
-            <a class="sidebar-link" href="/memory-viewer/migration"><span class="nav-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 8h15l-4-4m5 12H5l4 4"/></svg></span><span class="nav-label">导入导出</span></a>
+            <a class="sidebar-link" href="/memory-viewer/#migration" data-view="migration" aria-label="导入导出"><span class="nav-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 8h15l-4-4m5 12H5l4 4"/></svg></span><span class="nav-label">导入导出</span></a>
             <button id="settings-button" class="sidebar-link" type="button"><span class="nav-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 6h16m-16 6h16m-16 6h16M8 4v4m8 2v4m-5 2v4"/></svg></span><span class="nav-label">身份与 API Key</span></button>
             <button class="sidebar-link" type="button" data-view="tenants" hidden><span class="nav-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="4" y="4" width="16" height="16" rx="3"/><circle cx="9" cy="10" r="2"/><path d="M6 16a3 3 0 0 1 6 0m2-6h3m-3 4h3"/></svg></span><span class="nav-label">租户管理</span></button>
             <button id="theme-button" class="sidebar-link" type="button"><span class="nav-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3a9 9 0 1 0 9 9 9 9 0 0 1-9-9Z"/></svg></span><span class="nav-label">外观</span></button>
@@ -69,6 +69,10 @@
         </header>
 
         <main id="main-content" class="memory-browser" tabindex="-1">
+      <p id="directory-refresh-status" class="directory-refresh-status" role="status" aria-live="polite" hidden></p>
+      <section id="migration-view" hidden>
+        <iframe id="migration-frame" title="记忆导入导出"></iframe>
+      </section>
       <section id="spaces-view" hidden aria-label="团队空间">
         <div class="space-heading">
           <div class="space-team-identity"><span class="space-team-mark" data-space-icon="team" aria-hidden="true"></span><header id="space-header"><h2>团队空间</h2></header></div>

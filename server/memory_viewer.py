@@ -81,7 +81,8 @@ def create_memory_viewer_blueprint(
 
     @blueprint.get("/memory-viewer/migration")
     def online_migration():
-        return send_from_directory(_STATIC_DIR, "online-migration.html")
+        page = "online-migration.html" if request.args.get("embedded") == "1" else "index.html"
+        return send_from_directory(_STATIC_DIR, page)
 
     # 业务查看器实际发布的静态资源白名单（含迁移说明页引用的 migration.css）。
     # migration.html / migration.js 属独立迁移服务（ogmem migration），业务服务
