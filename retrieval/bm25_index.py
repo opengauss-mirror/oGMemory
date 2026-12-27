@@ -346,6 +346,8 @@ class Bm25Index:
         id_set = set(doc_ids)
         with self._lock:
             check_projection_owner()
+            if not any(doc_id in self._positions for doc_id in id_set):
+                return
             if len(self._fields) != len(self._ids):
                 self._fields = [{} for _ in self._ids]
             if len(self._field_tokenized) != len(self._ids):

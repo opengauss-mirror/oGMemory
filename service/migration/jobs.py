@@ -112,7 +112,6 @@ class InstanceJobs:
         if kind not in {'export', 'preflight', 'import', 'recover'}:
             raise PackageError('unknown migration operation')
         artifact, recover_task = job_binding(kind, artifact, recover_task)
-        source = self.artifact(artifact) if kind in {'preflight', 'import'} else None
         if kind == 'recover':
             original = self.get(recover_task)
             if original['kind'] != 'import':
@@ -136,6 +135,9 @@ class InstanceJobs:
             if previous:
                 lease.__exit__(None, None, None)
                 return previous
+            # Replay a durable receipt even when its rejected upload has been removed.
+            # Resolve new inputs under the same lease that protects preflight cleanup.
+            source = self.artifact(artifact) if kind in {'preflight', 'import'} else None
             if kind == 'import' and confirmation.preflight_created_at is not None:
                 if confirmation.preflight_created_at < self.gate.latest_successful_import_at():
                     raise MaintenanceError('目标已完成新的导入，原预检已过期，请重新预检迁移包。')
@@ -208,12 +210,19 @@ class InstanceJobs:
             logger.error('migration job_id=%s kind=%s phase=%s failed: %s',
                          job['id'], job['kind'], job['phase'], diagnostic)
             job.update(status='failed', error=diagnostic, error_summary=summary)
-            if job['kind'] == 'preflight' and isinstance(exc, InvalidArchive):
+            invalid_preflight_archive = job['kind'] == 'preflight' and isinstance(exc, InvalidArchive)
+            if invalid_preflight_archive:
                 job['error_action'] = 'replace_archive'
                 job['error_hint'] = '迁移包无法读取或校验未通过，请重新选择文件。'
             if isinstance(exc, TargetVectorProjectionMismatch):
                 job['error_hint'] = exc.hint
             add_export_error_hint(job, exc)
             self.gate.save_job(job)
+            if invalid_preflight_archive:
+                try:
+                    source.unlink(missing_ok=True)
+                    sync_directory_and_parent(source.parent)
+                except OSError:
+                    logger.warning('Could not clean invalid migration upload for job %s', job['id'])
         finally:
             lease.__exit__(None, None, None)

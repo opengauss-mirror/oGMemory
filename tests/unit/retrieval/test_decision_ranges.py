@@ -23,6 +23,7 @@ def test_character_budget_counts_header_ancestor_offsets_and_body_without_clippi
     items, selected = {7: item(text)}, {7: [scored(0, 3, heading="# H")]}
     result = select_passage_ranges(items, selected, len(expected))
     assert result[7].text == expected
+    assert result[7].body_bytes == len("# H\n[chars 0:3]\n甲🙂乙".encode())
     assert result[7].ranges == ((0, 3),)
     assert not select_passage_ranges(items, selected, len(expected) - 1)
 
@@ -41,6 +42,9 @@ def test_merge_only_touching_or_overlapping_ranges_under_same_heading():
     selected = {0: [scored(6, 8, 1, "# B"), scored(5, 6, 0.9), scored(2, 4), scored(1, 3), scored(0, 1)]}
     result = select_passage_ranges({0: item("abcdXefg")}, selected, 500)
     assert result[0].ranges == ((0, 4), (5, 6), (6, 8))
+    joined = select_passage_ranges({0: item("甲乙丙丁X戊己庚")}, selected, 500)
+    body = "[chars 0:4]\n甲乙丙丁\n\n[chars 5:6]\n戊\n\n# B\n[chars 6:8]\n己庚"
+    assert joined[0].body_bytes == len(body.encode())
     assert result[0].text == HEADER + "[chars 0:4]\nabcd\n\n[chars 5:6]\ne\n\n# B\n[chars 6:8]\nfg"
 
 

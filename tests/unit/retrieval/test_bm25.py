@@ -133,6 +133,23 @@ class TestBm25Index:
         hits = idx.search("adoption")
         assert all(h.id != "doc1" for h in hits)
 
+    def test_delete_skips_scan_for_missing_ids(self):
+        idx = self._make_index()
+        with (
+            patch.object(idx, "_ids", wraps=idx._ids) as ids,
+            patch.object(idx, "_positions", spec=dict) as positions,
+        ):
+            positions.__contains__.return_value = False
+            idx.delete(["missing", "unknown"])
+            assert positions.__contains__.call_count == 2
+            positions.__iter__.assert_not_called()
+            ids.__iter__.assert_not_called()
+
+        idx.delete(["missing", "doc1"])
+        assert idx._positions == {"doc2": 0, "doc3": 1}
+        idx.delete(["doc2", "doc3"])
+        assert idx.doc_count == 0
+
     def test_doc_count(self):
         idx = self._make_index()
         assert idx.doc_count == 3

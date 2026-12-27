@@ -15,7 +15,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
-from core.errors import before_persistent_write
+from core.errors import RetrievalSearchError, before_persistent_write
 from core.interfaces import VECTOR_MIGRATION_READ_METHODS, VECTOR_MIGRATION_RUNTIME_WRITES, VectorIndex
 from core.lexical import vector_hit_metadata
 from core.memory_names import memory_directory
@@ -91,6 +91,23 @@ def _chroma_directory_lock(lock_path: str):
                     yield
                 finally:
                     fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+
+
+@contextmanager
+def _report_unresolved_vector_ids():
+    try:
+        yield
+    except Exception as exc:
+        if "Error finding id" in str(exc):
+            from chromadb import errors
+
+            if isinstance(exc, getattr(errors, "InternalError", ())):
+                # A local Chroma reader may retain an older HNSW view after
+                # another process commits. Do not report this as zero matches.
+                raise RetrievalSearchError(
+                    "Chroma could not resolve persisted vector IDs. Reload the Chroma reader and retry."
+                ) from exc
+        raise
 
 
 class ChromaVectorIndex(VectorIndex):
@@ -175,7 +192,7 @@ class ChromaVectorIndex(VectorIndex):
         top_k: int,
     ) -> list[SeedHit]:
         chroma_where = self._build_where(filters)
-        with self._locked():
+        with self._locked(), _report_unresolved_vector_ids():
             if "memory_directory" in filters:
                 # Derive type constraints from persisted URIs before nearest-neighbor truncation.
                 uris = set()

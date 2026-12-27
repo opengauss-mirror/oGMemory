@@ -612,6 +612,13 @@ def build_uri(
     return f"ctx://{account}/{owner_type}/{owner_id}/memories/{category}/{slug}"
 
 
+def can_read_uri(uri: str, ctx: RequestContext) -> bool:
+    try:
+        return check_uri_access(ctx, parse_uri(uri), strict_mode=True)
+    except ValueError:
+        return False
+
+
 class AGFSContextFS:
     """AGFS implementation of ContextFS protocol.
 
@@ -839,11 +846,7 @@ class AGFSContextFS:
         Returns:
             True if accessible, False otherwise
         """
-        try:
-            components = parse_uri(uri)
-            return check_uri_access(ctx, components, strict_mode=True)
-        except ValueError:
-            return False
+        return can_read_uri(uri, ctx)
 
     def _validate_write_access(self, uri: str, ctx: RequestContext) -> None:
         """Mark deterministic access rejection before starting a mutation."""

@@ -7,11 +7,13 @@ Splits results into starting_points (L0/L1) and initial_candidates (L2).
 
 from __future__ import annotations
 
+import copy
 import logging
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 from core.enums import ContextType
+from core.errors import OperationDeadlineExceededError
 from core.interfaces import Embedder, VectorIndex
 from core.models import (
     RequestContext,
@@ -20,15 +22,19 @@ from core.models import (
     SeedHit,
     SeedResult,
     TypedQuery,
+    VectorSearchBranch,
 )
+from core.operation_deadline import check_deadline, current_deadline
 from retrieval.candidate_pool import candidate_top_k
+from retrieval.embedding import embed_texts_with_deadline
 from retrieval.identity import memory_identity
 from retrieval.owner_scope import (
     allowed_owner_space_filter,
     is_inaccessible_owner_space,
-    visible_agent_ids,
+    retrieval_owner_roots,
 )
 from retrieval.trace import search_phase
+from retrieval.vector_batch import VectorBatchInputs, try_vector_batch
 
 logger = logging.getLogger(__name__)
 
@@ -43,11 +49,25 @@ class RetrievalConfigError(RuntimeError):
     """
 
 
-@dataclass(frozen=True)
-class _PreparedSeedFilters:
+def _query_filter_key(typed_query: TypedQuery) -> tuple[Any, ...]:
+    owner_space = typed_query.owner_space
+    return (
+        typed_query.context_type,
+        typed_query.resource_type,
+        tuple(owner_space) if isinstance(owner_space, (list, tuple)) else owner_space,
+        tuple(typed_query.categories) if typed_query.categories else (),
+        None if typed_query.memory_directories is None else tuple(typed_query.memory_directories),
+    )
+
+
+@dataclass
+class PreparedSeedSearch:
     typed_query: TypedQuery
     ctx: RequestContext
     filters: dict[str, Any]
+    vector_hits: list[SeedHit] | None = field(default=None, init=False)
+    _batch_inputs: VectorBatchInputs | None = field(default=None, init=False)
+    _filter_key: tuple[Any, ...] = field(default=(), init=False)
 
 
 class SeedRetriever:
@@ -70,12 +90,20 @@ class SeedRetriever:
         self.lexical_backfill = lexical_backfill
         self._allow_lexical_warming = allow_lexical_warming
 
-    def embed_query(self, text: str) -> list[float]:
+    def embed_query(self, text: str, *, fatal_errors: tuple[type[BaseException], ...] = ()) -> list[float]:
         if self.config.hybrid_enabled and self.config.semantic_weight <= 0:
             return []
         try:
-            return self.embedder.embed_texts([text])[0]
+            return embed_texts_with_deadline(self.embedder, [text])[0]
+        except fatal_errors:
+            raise
         except Exception as exc:
+            # A caller-owned deadline is always fatal. Without a caller
+            # deadline, preserve ordinary retrieval's keyword fallback unless
+            # the caller explicitly designated the provider error as fatal.
+            if isinstance(exc, OperationDeadlineExceededError) and current_deadline() is not None:
+                raise
+            check_deadline()
             logger.warning(
                 "SeedRetriever: embed failed for query (%s: %s); continuing with keyword retrieval",
                 type(exc).__name__, exc,
@@ -86,12 +114,19 @@ class SeedRetriever:
         self,
         typed_query: TypedQuery,
         ctx: RequestContext,
-    ) -> _PreparedSeedFilters:
-        return _PreparedSeedFilters(
+    ) -> PreparedSeedSearch:
+        prepared = PreparedSeedSearch(
             typed_query=typed_query,
             ctx=ctx,
-            filters=self.prepare_search_filters(typed_query, ctx),
+            filters=copy.deepcopy(self.prepare_search_filters(typed_query, ctx)),
         )
+        prepared._filter_key = _query_filter_key(typed_query)
+        return prepared
+
+    def _resolve_filters(self, prepared: PreparedSeedSearch) -> dict[str, Any]:
+        if _query_filter_key(prepared.typed_query) == prepared._filter_key:
+            return copy.deepcopy(prepared.filters)
+        return self.prepare_search_filters(prepared.typed_query, prepared.ctx)
 
     def search(
         self,
@@ -102,16 +137,14 @@ class SeedRetriever:
         query_vector: list[float] | None = None,
     ) -> SeedResult:
         return self._search_with_filters(
-            typed_query,
-            ctx,
-            self.prepare_search_filters(typed_query, ctx),
+            self._prepare_seed_filters(typed_query, ctx),
             mode=mode,
             query_vector=query_vector,
         )
 
     def _search_prepared(
         self,
-        prepared: _PreparedSeedFilters,
+        prepared: PreparedSeedSearch,
         typed_query: TypedQuery,
         ctx: RequestContext,
         *,
@@ -119,28 +152,28 @@ class SeedRetriever:
         query_vector: list[float] | None = None,
     ) -> SeedResult:
         if (
-            not isinstance(prepared, _PreparedSeedFilters)
+            not isinstance(prepared, PreparedSeedSearch)
             or prepared.typed_query is not typed_query
             or prepared.ctx is not ctx
         ):
             raise ValueError("prepared search filters do not match query context")
         return self._search_with_filters(
-            typed_query,
-            ctx,
-            dict(prepared.filters),
+            prepared,
             mode=mode,
             query_vector=query_vector,
         )
 
     def _search_with_filters(
         self,
-        typed_query: TypedQuery,
-        ctx: RequestContext,
-        base_filters: dict[str, Any],
+        prepared: PreparedSeedSearch,
         *,
         mode: str = RetrieverMode.QUICK,
         query_vector: list[float] | None = None,
     ) -> SeedResult:
+        check_deadline()
+        typed_query = prepared.typed_query
+        ctx = prepared.ctx
+        base_filters = self._resolve_filters(prepared)
         if is_inaccessible_owner_space(base_filters.get("owner_space")):
             return SeedResult(
                 starting_points=[],
@@ -163,7 +196,13 @@ class SeedRetriever:
             )
             if query_vector is None:
                 query_vector = self.embed_query(typed_query.text)
-            if query_vector:
+            check_deadline()
+            if (
+                prepared.vector_hits is not None and query_vector
+                and prepared._batch_inputs == self._batch_inputs(tuple(query_vector), typed_query, base_filters)
+            ):
+                global_results = copy.deepcopy(prepared.vector_hits)
+            elif query_vector:
                 global_results = self._global_vector_search(
                     query_vector, typed_query, base_filters
                 )
@@ -181,6 +220,7 @@ class SeedRetriever:
             not self.config.hybrid_enabled or self.config.lexical_weight > 0
         )
         lexical_warming = False
+        check_deadline()
         if self.bm25_index and lexical_enabled and (
             self.config.hybrid_enabled
             or getattr(self.bm25_index, "doc_count", 0) > 0
@@ -197,6 +237,7 @@ class SeedRetriever:
                             )
                         with search_phase("lexical_ready"):
                             ready = self.lexical_backfill.ensure_ready(ctx, owner_spaces)
+                        check_deadline()
                         if ready:
                             bm25_results = self._bm25_search(typed_query, ctx, base_filters)
                         elif self._allow_lexical_warming:
@@ -206,7 +247,7 @@ class SeedRetriever:
                             raise RetrievalConfigError("required lexical backfill is not ready")
                 else:
                     bm25_results = self._bm25_search(typed_query, ctx, base_filters)
-            except RetrievalConfigError:
+            except (OperationDeadlineExceededError, RetrievalConfigError):
                 # Misconfiguration must fail fast — silently degrading to
                 # vector-only results would hide a broken deployment forever.
                 # Operational failures (any other exception, including a
@@ -272,26 +313,16 @@ class SeedRetriever:
         # - ctx://{account}/agents/{agent}/memories/
         # - ctx://{account}/agents/{agent}/skills/
         account = ctx.account_id
-        agent_ids = visible_agent_ids(ctx)
-        if not agent_ids and ctx.agent_id:
-            agent_ids = [ctx.agent_id]
+        user_roots, agent_roots, skill_roots = retrieval_owner_roots(ctx, single_agent=False, trailing_slash=True)
         if not context_type:
-            roots = [
-                f"ctx://{account}/users/{ctx.user_id}/memories/",
-                f"ctx://{account}/resources/",
-            ]
-            roots.extend(f"ctx://{account}/agents/{agent_id}/memories/" for agent_id in agent_ids)
-            roots.extend(f"ctx://{account}/agents/{agent_id}/skills/" for agent_id in agent_ids)
-            return roots
+            return [*user_roots, f"ctx://{account}/resources/", *agent_roots, *skill_roots]
         ct = context_type.upper()
         if ct == ContextType.MEMORY.value:
-            roots = [f"ctx://{account}/users/{ctx.user_id}/memories/"]
-            roots.extend(f"ctx://{account}/agents/{agent_id}/memories/" for agent_id in agent_ids)
-            return roots
+            return [*user_roots, *agent_roots]
         if ct == ContextType.RESOURCE.value:
             return [f"ctx://{account}/resources/"]
         if ct == ContextType.SKILL.value:
-            return [f"ctx://{account}/agents/{agent_id}/skills/" for agent_id in agent_ids]
+            return skill_roots
         return []
 
     @search_phase("vector")
@@ -301,24 +332,43 @@ class SeedRetriever:
         typed_query: TypedQuery,
         base_filters: dict[str, Any],
     ) -> list[SeedHit]:
+        branch = self._vector_request(typed_query, base_filters)
+        return self.vector_index.search_by_vector(
+            query_vector=query_vector, filters=branch.filters, top_k=branch.top_k,
+        )
+
+    def _vector_request(self, typed_query, base_filters) -> VectorSearchBranch:
         filters = {
             **base_filters,
             "level": [0, 1, 2] if self.config.expand_hierarchy else 2,
         }
-
-        return self.vector_index.search_by_vector(
-            query_vector=query_vector,
-            filters=filters,
-            top_k=(
-                self.config.vector_top_k
-                if self.config.hybrid_enabled
-                else candidate_top_k(
-                    self.config,
-                    typed_query.top_k,
-                    fallback_top_k=self.config.global_search_topk,
-                )
-            ),
+        limit = self.config.vector_top_k if self.config.hybrid_enabled else candidate_top_k(
+            self.config, typed_query.top_k, fallback_top_k=self.config.global_search_topk,
         )
+        return VectorSearchBranch(filters, limit)
+
+    def _batch_inputs(self, vector, query, filters) -> VectorBatchInputs:
+        branch = self._vector_request(query, filters)
+        return VectorBatchInputs.capture(vector, branch.filters, branch.top_k)
+
+    def batch_vector_hits(self, prepared, vector):
+        for search in prepared:
+            search.vector_hits = None
+            search._batch_inputs = None
+        if (not vector or len(prepared) > 16
+                or (self.config.hybrid_enabled and self.config.semantic_weight <= 0)):
+            return None
+        frozen_vector = tuple(vector)
+        inputs = [
+            self._batch_inputs(frozen_vector, p.typed_query, self._resolve_filters(p))
+            for p in prepared
+        ]
+        groups = try_vector_batch(self.vector_index, list(frozen_vector), [snapshot.branch() for snapshot in inputs])
+        if groups is not None:
+            for search, snapshot, hits in zip(prepared, inputs, groups, strict=True):
+                search.vector_hits = hits
+                search._batch_inputs = snapshot
+        return groups
 
     def prepare_search_filters(
         self,

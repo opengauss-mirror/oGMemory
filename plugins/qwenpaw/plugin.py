@@ -14,28 +14,11 @@ from agentscope.message import Msg, TextBlock, ToolResultState, UserMsg
 from agentscope.middleware import MiddlewareBase
 
 from .client import MemoryClient, event_id, memory_context
+from .flush import flush_pending
 
 logger = logging.getLogger(__name__)
 MAX_TOOL_TRACE_CHARS = 65536
 EXPLICIT_MEMORY_MARKERS = ("remember", "记住", "记下", "保存到记忆")
-
-
-async def flush_pending(client, identity, state, checkpoint=None):
-    try:
-        if state.get("compact_retry"):
-            await client.post("/api/v1/compact", identity)
-            state.pop("compact_retry")
-        while state["pending"]:
-            await client.post("/api/v1/after_turn", identity, state["pending"][0])
-            state["pending"].pop(0)
-        if state.pop("compact_pending", False):
-            state["compact_retry"] = True
-            if checkpoint:
-                await checkpoint()
-            await client.post("/api/v1/compact", identity)
-            state.pop("compact_retry")
-    except Exception as exc:
-        logger.warning("oGMemory write retained for retry: %s", type(exc).__name__)
 
 
 class OGMemoryMiddleware(MiddlewareBase):

@@ -493,6 +493,41 @@ for (const rejected of [true, false]) {
   });
 }
 
+for (const stage of ['headers', 'body']) test('submission timeout preserves the request through ' + stage, async () => {
+  const storage = new Map();
+  const v = await viewer(storage);
+  const controller = new AbortController();
+  v.ctx.AbortSignal = { timeout(ms) {
+    assert.equal(ms, 30000);
+    return controller.signal;
+  }};
+  let submitted;
+  v.ctx.fetch = async (url, options) => {
+    assert.equal(url, '/api/v1/migration/jobs');
+    assert.equal(options.signal, controller.signal);
+    submitted = JSON.parse(options.body);
+    const timeout = async () => {
+      controller.abort(new DOMException('timeout', 'TimeoutError'));
+      throw controller.signal.reason;
+    };
+    return stage === 'headers' ? timeout() : {ok:true,status:202,json:timeout};
+  };
+  await v.el('export').onclick();
+  assert.match(v.el('error').textContent, /提交超时/);
+  assert.equal(v.el('retry-status').disabled, false);
+  assert.equal(v.el('export').disabled, true);
+  assert.equal(JSON.parse(storage.get('ogmemory-migration-pending')).request_id, submitted.request_id);
+  v.ctx.AbortSignal = AbortSignal;
+  v.ctx.fetch = async url => {
+    assert.equal(url, '/api/v1/migration/status');
+    return responseData(statusData([{id:submitted.request_id,kind:'export',status:'succeeded',result:{}}]));
+  };
+  await v.el('retry-status').onclick();
+  assert.equal(storage.has('ogmemory-migration-pending'), false);
+  assert.equal(v.el('export').disabled, false);
+  assert.equal(v.el('download').hidden, false);
+});
+
 test('connection failure exposes a timed retry before authenticating', async () => {
   const v = await viewer();
   v.status(503); await v.el('reconnect').onclick();

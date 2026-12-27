@@ -11,6 +11,7 @@ let latestImportAt = 0, preflightAt = 0;
 let notifiedImportAt = 0;
 const notifiedRecoveries = new Set();
 let targetRefreshPending = false;
+let checkingVisiblePlan = false;
 let uncertain = false, pollGeneration = 0, statusRequest = 0, historySelection = 0;
 const phases = {queued:'等待执行', validating:'预检', snapshotting:'创建快照', exporting:'打包', preparing:'准备数据', resolving:'处理记忆冲突', restoring:'写入数据', reindexing:'构建索引', verifying:'校验结果', publishing:'恢复业务', draining:'暂停目标业务', backing_up:'备份原数据', planning:'检查合并条件', merging:'合并记忆', recovering:'恢复备份', complete:'完成', interrupted:'进程中断'};
 const kinds = {export:'导出', preflight:'预检', import:'导入', recover:'恢复'};
@@ -50,14 +51,17 @@ function clearDrainAnnouncement() {
 el('drain-details').ontoggle = event => {
   if (!event.currentTarget.open) clearDrainAnnouncement();
 };
+function migrationBusy() {
+  return requestBusy || activeJob !== null || uncertain || checkingVisiblePlan;
+}
 function controls() {
-  const locked = requestBusy || activeJob !== null || uncertain || pendingSubmission !== null;
+  const locked = migrationBusy() || pendingSubmission !== null;
   el('recover').disabled = locked || el('recover').hidden;
   const blocked = locked || maintenanceTask !== null;
   const allowRetry = pendingSubmission && pendingSubmission.request_id === retryableRequest &&
     (pendingSubmission.kind !== 'recover' || !el('recover').hidden);
   el('retry-submit').hidden = !allowRetry;
-  el('retry-submit').disabled = requestBusy || uncertain || activeJob !== null || !allowRetry;
+  el('retry-submit').disabled = migrationBusy() || !allowRetry;
   if (allowRetry) el('retry-submit').textContent = '重试' + kinds[pendingSubmission.kind];
   el('retry-status').disabled = requestBusy;
   el('export').disabled = blocked;
@@ -150,6 +154,33 @@ function expireStalePlan() {
   el('upload').textContent = `目标已完成新的导入，原预检已过期。请重新预检迁移包 ${artifactId}。`;
   controls();
 }
+// A read can supersede another status check, including a retry after a failed
+// read. Never interrupt a submission, a running job or receipt reconciliation.
+function canRecheckPlan() {
+  return preflightId && !requestBusy && activeJob === null && !pendingSubmission;
+}
+function recheckVisiblePlan() {
+  if (document.hidden || !canRecheckPlan()) return;
+  if (uncertain) el('error').textContent = '';
+  refresh({showLatest:false}).catch(handlePollError);
+}
+
+if (typeof window !== 'undefined') {
+  document.addEventListener('visibilitychange', recheckVisiblePlan);
+  window.addEventListener('pageshow', event => {
+    if (event.persisted) recheckVisiblePlan();
+  });
+  if (window.parent === window) {
+    window.addEventListener('focus', recheckVisiblePlan);
+  } else {
+    // Hiding the containing frame does not change document.visibilityState.
+    const visibility = new IntersectionObserver(entries => {
+      if (entries.at(-1).isIntersecting) recheckVisiblePlan();
+    });
+    visibility.observe(document.documentElement);
+  }
+}
+
 function observeImport(job) {
   if (job.kind === 'import' && job.status === 'succeeded' && Number.isFinite(job.created_at)) {
     latestImportAt = Math.max(latestImportAt, job.created_at);
@@ -246,6 +277,10 @@ async function resolveMissingSubmission(submission, current) {
 async function refresh({resume = true, showLatest = true, key, recheckGate = true} = {}) {
   const generation = pollGeneration, request = ++statusRequest, selectionAtStart = historySelection;
   const previousKey = sessionStorage.getItem('ogmemory-viewer-api-key');
+  if (canRecheckPlan()) {
+    checkingVisiblePlan = true;
+    controls();
+  }
   const current = () => generation === pollGeneration && request === statusRequest;
   const options = {signal:AbortSignal.timeout(30000)};
   if (key !== undefined) options.headers = {'X-API-Key':key};
@@ -267,6 +302,7 @@ async function refresh({resume = true, showLatest = true, key, recheckGate = tru
   el('reconnect').hidden = true;
   el('login-panel').hidden = true;
   uncertain = false;
+  checkingVisiblePlan = false;
   el('operations').hidden = false;
   el('export-directory').textContent = data.export_directory ? '服务端导出目录：' + data.export_directory : '';
   connectionSummary = `已连接 · ${data.storage.toUpperCase()} 内容存储 · ${data.vector === 'none' ? '无 Embedding 检索' : data.vector + ' 向量存储'}`;
@@ -360,7 +396,7 @@ async function refresh({resume = true, showLatest = true, key, recheckGate = tru
     parts.push(entry.id.slice(0,8));
     button.textContent = parts.join(' · ');
     button.onclick = async () => {
-      if (activeJob || requestBusy || uncertain || pendingSubmission?.kind === 'import') { fail(new Error('请先等待当前任务结束，或刷新任务状态。')); return; }
+      if (migrationBusy() || pendingSubmission?.kind === 'import') { fail(new Error('请先等待当前任务结束，或刷新任务状态。')); return; }
       const selection = ++historySelection, generation = pollGeneration;
       const selected = () => selection === historySelection && generation === pollGeneration;
       let job;
@@ -508,7 +544,13 @@ async function submit(kind, {retry = false} = {}) {
       if (kind === 'preflight') selectArchive(payload.artifact_id, payload.archive_name ?? '');
     }
     else { pendingSubmission=payload; sessionStorage.setItem('ogmemory-migration-pending',JSON.stringify(payload)); }
-    const result = await api('jobs', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(payload)});
+    // Only bound acknowledgement time. A timed-out job may still be running.
+    const signal = AbortSignal.timeout(30000);
+    const result = await api('jobs', {
+      method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(payload), signal,
+    });
+    signal.throwIfAborted();
+    if (!result?.job_id) throw new Error('未收到有效的任务回执。');
     pendingSubmission.job_id = result.job_id;
     sessionStorage.setItem('ogmemory-migration-pending', JSON.stringify(pendingSubmission));
     activeJob = result.job_id;
@@ -529,7 +571,9 @@ async function submit(kind, {retry = false} = {}) {
     }
     el('phase').textContent = kinds[kind] + '提交结果待确认';
     progress(null, null, '请刷新任务状态核对原请求。');
-    uncertain = true; throw error;
+    uncertain = true;
+    if (error.name === 'TimeoutError') throw new Error('提交超时，请刷新任务状态核对原请求。');
+    throw error;
   }
   finally { requestBusy = false; controls(); }
   return watch(activeJob);

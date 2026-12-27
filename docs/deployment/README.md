@@ -26,7 +26,7 @@ flowchart LR
     end
 
     subgraph Storage["Storage, Index & External Services"]
-        SQL["SQL Store & Control Plane — openGauss (PG compat) / PostgreSQL 16"]
+        SQL["SQL Store & Control Plane — openGauss / PostgreSQL 16"]
         AGFS["AGFS Store (native or HTTP :1833) + optional CacheFS (Redis / DynamicProvider)"]
         Vec["Vector Index — openGauss Vector / pgvector / Milvus / Chroma"]
         Lex["Lexical Index (optional) — openGauss Native BM25 / SQLite FTS5"]
@@ -105,7 +105,7 @@ Choose one path based on your target environment:
 
 | Canonical Storage (`storage.backend`) | Vector Backend (`vector_db.type`) | Lexical / Inverted Index (`retrieval.inverted_index.provider`) | Notes |
 | --- | --- | --- | --- |
-| `sql` (openGauss PG-compat or PostgreSQL 16) | `opengauss` (openGauss Vector or PG+pgvector) | `none`, `sqlite_fts` (shared file `options.path`), or `opengauss_native` (RC3/LTS only) | Recommended for production, multi-worker scaling, Team Shared Spaces, and memoryBot. |
+| `sql` ([openGauss](../OGMEMORY_ENV_en.md#opengauss-700-version-matrix--empty-db-acceptance) or PostgreSQL 16) | `opengauss` (openGauss Vector or PG+pgvector) | `none`, `sqlite_fts` (shared file `options.path`), or `opengauss_native` (RC3/LTS only) | Recommended for production, multi-worker scaling, Team Shared Spaces, and memoryBot. |
 | `sql` | `milvus` (external Milvus 2.6, install `.[milvus]`) | `none` or `sqlite_fts` (or `opengauss_native` with openGauss RC3/LTS DSN) | Requires `--build-arg VECTOR_DB_EXTRA=milvus` in Docker. See [Milvus Integration](../integrations/backends/milvus_en.md). |
 | `sql` | `chroma` (local/headless only) | `none` or `sqlite_fts` | Supported for single-node local/headless setups; Docker onboarding restricts to `opengauss` or `milvus`. |
 | `agfs` (native `libagfsbinding.so` or HTTP `:1833`) | `opengauss`, `milvus`, `chroma`, or `memory` | `none`, `sqlite_fts`, or `opengauss_native` (RC3/LTS only) | Requires `--target standalone-agfs` when using bundled AGFS in `Dockerfile.standalone`. |
@@ -113,25 +113,14 @@ Choose one path based on your target environment:
 
 ### 3.2 openGauss Version Compatibility (`7.0.0-RC2` / `7.0.0-RC3` / `7.0.0 LTS`)
 
-All openGauss databases used by oGMemory must be created with `ENCODING 'UTF8'` and `DBCOMPATIBILITY 'PG'`, and configured with `storage.dialect: opengauss`:
-
-```sql
-CREATE DATABASE ogmemory TEMPLATE template0 ENCODING 'UTF8' DBCOMPATIBILITY 'PG';
-```
-
-| openGauss Version | Fresh Deployment & Team Shared Spaces | Native BM25 (`opengauss_native`) |
-| --- | --- | --- |
-| **7.0.0-RC2** | Supported for pure SQL (`storage.backend: sql`) and SQL control plane + AGFS bodies (`storage.backend: agfs` + `storage.connection_string`). | **Disabled / rejected at initialization** with a minimum-version error (index rebuild commit carries instance crash risk on RC2). Set `retrieval.inverted_index.provider: none` and `retrieval.hybrid_enabled: false`. |
-| **7.0.0-RC3 / 7.0.0 LTS** | Supported for both pure SQL and SQL + AGFS storage modes. | **Fully supported** (writes, updates, scope rebuilds, post-rebuild search, and concurrent writes). |
-
-For complete RC2/RC3 YAML snippets and the official empty-database pytest verification commands, see [Configuration Reference — openGauss Compatibility](../OGMEMORY_ENV_en.md#canonical-storage-storage--opengauss-compatibility).
+See the [openGauss version matrix](../OGMEMORY_ENV_en.md#opengauss-700-version-matrix--empty-db-acceptance) for database creation, supported modes, Team Shared Spaces, native BM25 and empty-database checks.
 
 ### 3.3 Feature Backend Requirements
 
 | Feature | Storage & Database Requirements | Additional Runtime Requirements |
 | --- | --- | --- |
 | **memoryBot** (`bot.enabled: true`) | Supports **both** `storage.backend: sql` (bodies, vectors, and Bot tables in one openGauss DB) **and** `storage.backend: agfs` + any configured `vector_db` (openGauss / Milvus / Chroma). Bot sessions, plans, tasks, and state always use SQL tables via `storage.connection_string`; uploaded files and generated artifacts always use **AGFS HTTP** (`bot.files.base_url` + `bot.files.mount_prefix`, even when core storage uses native AGFS). | `auth.role_control_enabled: true`, `uv sync --extra bot`, background `ogmem bot worker`. See [memoryBot Assistant](../features_en.md#memorybot-assistant). |
-| **Team Shared Spaces** (`shared_spaces.enabled: true`) | Requires SQL (`storage.connection_string` on PostgreSQL or openGauss `DBCOMPATIBILITY 'PG'`). Bodies may live in SQL (`storage.backend: sql`) or AGFS (`storage.backend: agfs`). Mutually exclusive with `retrieval.mode: vector_free`. | `auth.role_control_enabled: true`, `server.management_app` (or `/management` mount); multi-replica deployments must share `OGMEM_SPACE_CURSOR_SECRET`. See [Team Shared Spaces](../features_en.md#team-shared-spaces). |
+| **Team Shared Spaces** (`shared_spaces.enabled: true`) | Requires SQL (`storage.connection_string` on PostgreSQL or [openGauss](../OGMEMORY_ENV_en.md#opengauss-700-version-matrix--empty-db-acceptance)). Bodies may live in SQL (`storage.backend: sql`) or AGFS (`storage.backend: agfs`). Mutually exclusive with `retrieval.mode: vector_free`. | `auth.role_control_enabled: true`, `server.management_app` (or `/management` mount); multi-replica deployments must share `OGMEM_SPACE_CURSOR_SECRET`. See [Team Shared Spaces](../features_en.md#team-shared-spaces). |
 | **Knowledge Base / Document Resources** (`knowledge_base.mode`) | Requires `knowledge_base.mode: external` (currently `provider: ragflow`) plus SQL (`storage.connection_string`) for the catalog/control plane. **The default `knowledge_base.mode: local` is unavailable and returns HTTP `503`**. | `auth.role_control_enabled: true` and `OGMEM_KNOWLEDGE_BASE_EXTERNAL_API_KEY`. |
 | **Agent Skill Sedimentation** (`skills.sedimentation.enabled: true`) | Supports SQL (single or multi-instance) or AGFS (**single oGMemory worker process only**, `service.workers: 1`). Mutually exclusive with `vector_free`. | Trace hooks must capture content (`OGMEM_TRACE_CAPTURE_CONTENT=1`). |
 | **AGFS CacheFS** (`cachefs.enabled: true`) | Configured in `agfs-server -c` YAML (opt-in, default off). Single-writer AGFS instance over LocalFS, S3FS, or SQLite SQLFS. | Redis (`redis://` / `rediss://`) or trusted C `DynamicProvider`. See [Features & Usage Guide](../features_en.md) and [System Design](../architecture/README.md). |

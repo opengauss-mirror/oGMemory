@@ -5,6 +5,8 @@ import re
 from collections.abc import Iterable, Iterator
 from functools import lru_cache
 from heapq import merge
+from itertools import groupby
+from os.path import commonprefix
 
 from .space_privacy_numbers import NUMBER_PATTERNS
 
@@ -29,9 +31,27 @@ def has_redaction_marker(text: str) -> bool:
     return _MARKERS.search(text) is not None
 
 
+def _trie_regex(terms: tuple[str, ...]) -> str:
+    prefix = commonprefix(terms)
+    groups: dict[str, list[str]] = {}
+    for term in terms:
+        if suffix := term[len(prefix):]:
+            groups.setdefault(suffix[0], []).append(suffix)
+    # Flatten terminal branches so prefix chains never nest optional matches.
+    if groups and prefix in terms:
+        return '(?:' + '|'.join(map(re.escape, sorted(terms, key=len, reverse=True))) + ')'
+    branches = '|'.join(_trie_regex(tuple(group)) for group in groups.values())
+    literal = f'{prefix[0]}{{{len(prefix)}}}' if len(prefix) > 4 and prefix.isalpha() and len(set(prefix)) == 1 else re.escape(prefix)
+    return literal + (f'(?:{branches})' if branches else '')
+
+
 @lru_cache(maxsize=256)
-def _terms_pattern(terms):
-    alternatives = '|'.join(re.escape(term) for term in sorted(terms, key=len, reverse=True))
+def _terms_pattern(terms: tuple[str, ...], ascii_only: bool = False) -> re.Pattern[str]:
+    terms = tuple(sorted(set(terms)))
+    if ascii_only:
+        return re.compile(f'(?=({_trie_regex(tuple(t.lower() for t in terms))}))')
+    groups = groupby(sorted(terms, key=len, reverse=True), key=len)
+    alternatives = '|'.join(_trie_regex(tuple(group)) for _, group in groups)
     return re.compile(f'(?=({alternatives}))', re.IGNORECASE)
 
 
@@ -40,10 +60,13 @@ def _matches(pattern, text, replacement, group=0):
         yield (*match.span(group), replacement)
 
 
-def _custom_matches(text, custom):
+def _custom_matches(text: str, terms: tuple[str, ...]) -> Iterator[_Span]:
+    ascii_only = text.isascii() and all(map(str.isascii, terms))
+    custom = _terms_pattern(terms, ascii_only)
+    search_text = text.lower() if ascii_only else text
     markers = iter(_MARKERS.finditer(text))
     marker = next(markers, None)
-    for start, stop, label in _matches(custom, text, _REDACTED, 1):
+    for start, stop, label in _matches(custom, search_text, _REDACTED, 1):
         while marker is not None and marker.end() <= start:
             marker = next(markers, None)
         if marker is None or start < marker.start() or stop > marker.end():
@@ -68,12 +91,13 @@ def _merge_spans(streams: Iterable[Iterable[_Span]]) -> Iterator[_Span]:
     yield left, end, label
 
 
-def _redact_segment(text, custom):
+def _redact_segment(text: str, terms: tuple[str, ...]) -> str:
     streams = [_matches(pattern, text, label) for pattern, label in _PATTERNS]
-    if custom is not None:
-        streams.append(_custom_matches(text, custom))
+    if terms:
+        streams.append(_custom_matches(text, terms))
     streams.append((*match.span(), match.group()) for match in _MARKERS.finditer(text))
-    parts, end = [], 0
+    parts: list[str] = []
+    end = 0
     for start, stop, label in _merge_spans(streams):
         parts.extend((text[end:start], label))
         end = stop
@@ -88,8 +112,7 @@ def legacy_redact_topic(topic: str) -> str:
 
 
 def redact_text(text: str, policy: dict | None = None) -> str:
-    terms = tuple((policy or {}).get('redact_terms', ()))
-    return _redact_segment(text, _terms_pattern(terms) if terms else None)
+    return _redact_segment(text, tuple((policy or {}).get('redact_terms', ())))
 
 
 def _redact_value(value, policy):

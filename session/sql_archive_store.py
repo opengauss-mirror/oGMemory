@@ -201,7 +201,7 @@ class SQLSessionArchiveStore(PoolAdapterMixin):
                     FROM session_archives
                     WHERE account_id = %s AND session_id = %s{owner_filter}
                       AND UPPER(COALESCE(
-                            {archive_status_expr}, {status_expr}, ''
+                            {archive_status_expr}, {status_expr}, 'ACTIVE'
                           )) <> 'MERGED'
                     ORDER BY created_at DESC
                     """,
@@ -275,7 +275,7 @@ class SQLSessionArchiveStore(PoolAdapterMixin):
                     FROM session_archives
                     WHERE account_id = %s AND created_at > %s{owner_filter}
                       AND UPPER(COALESCE(
-                            {archive_status_expr}, {status_expr}, ''
+                            {archive_status_expr}, {status_expr}, 'ACTIVE'
                           )) <> 'MERGED'
                     ORDER BY created_at DESC
                     LIMIT %s
@@ -407,8 +407,9 @@ class SQLSessionArchiveStore(PoolAdapterMixin):
                 cur.execute(
                     "SELECT archive_id, session_id, abstract, overview, messages, metadata, created_at "
                     "FROM session_archives WHERE account_id = %s AND archive_id = %s "
-                    "AND owner_user_id = %s AND (%s = '' OR owner_agent_id = %s) LIMIT 2",
-                    (ctx.account_id, archive_id, ctx.user_id, ctx.agent_id, ctx.agent_id),
+                    f"AND NULLIF(owner_user_id, '') {self.sql_dialect.null_safe_equal_operator} NULLIF(%s, '') "
+                    "AND (%s OR owner_agent_id = %s) LIMIT 2",
+                    (ctx.account_id, archive_id, ctx.user_id, not ctx.agent_id, ctx.agent_id),
                 )
                 rows = cur.fetchall()
         finally:
@@ -481,35 +482,27 @@ class SQLSessionArchiveStore(PoolAdapterMixin):
     def delete_session_archives(self, session_id: str, ctx: RequestContext) -> int:
         """Delete exact-owner rows plus ADMIN/ROOT-visible ownerless legacy rows."""
         self.bind_context(ctx, session_id=session_id)
+        role = ctx.role if isinstance(ctx.role, Role) else Role(str(ctx.role).upper())
+        may_delete_legacy = role in (Role.ADMIN, Role.ROOT)
+        if not may_delete_legacy and not (ctx.user_id or ctx.agent_id):
+            return 0
         conn = self._get_connection()
         try:
             self.bind_context(conn, ctx)
             with conn.cursor() as cur:
-                role = ctx.role if isinstance(ctx.role, Role) else Role(str(ctx.role).upper())
-                if role in (Role.ADMIN, Role.ROOT):
-                    cur.execute(
-                        """
-                        DELETE FROM session_archives
-                        WHERE account_id = %s AND session_id = %s
-                          AND (
-                            (owner_user_id = %s AND owner_agent_id = %s)
-                            OR (
-                              COALESCE(owner_user_id, '') = ''
-                              AND COALESCE(owner_agent_id, '') = ''
-                            )
-                          )
-                        """,
-                        (ctx.account_id, session_id, ctx.user_id, ctx.agent_id),
-                    )
-                else:
-                    cur.execute(
-                        """
-                        DELETE FROM session_archives
-                        WHERE account_id = %s AND session_id = %s
-                          AND owner_user_id = %s AND owner_agent_id = %s
-                        """,
-                        (ctx.account_id, session_id, ctx.user_id, ctx.agent_id),
-                    )
+                cur.execute(
+                    f"""
+                    DELETE FROM session_archives
+                    WHERE account_id = %s AND session_id = %s
+                      AND (
+                        (NULLIF(owner_user_id, '') {self.sql_dialect.null_safe_equal_operator} NULLIF(%s, '')
+                         AND NULLIF(owner_agent_id, '') {self.sql_dialect.null_safe_equal_operator} NULLIF(%s, ''))
+                        OR (%s AND NULLIF(owner_user_id, '') IS NULL
+                               AND NULLIF(owner_agent_id, '') IS NULL)
+                      )
+                    """,
+                    (ctx.account_id, session_id, ctx.user_id, ctx.agent_id, may_delete_legacy),
+                )
                 count = cur.rowcount
             conn.commit()
             return count
@@ -530,7 +523,7 @@ class SQLSessionArchiveStore(PoolAdapterMixin):
             with conn.cursor() as cur:
                 cur.execute(
                     """
-                    SELECT DISTINCT COALESCE(owner_user_id, ''), COALESCE(owner_agent_id, '')
+                    SELECT DISTINCT owner_user_id, owner_agent_id
                     FROM session_archives
                     WHERE account_id = %s AND session_id = %s
                     """,
@@ -543,7 +536,7 @@ class SQLSessionArchiveStore(PoolAdapterMixin):
             raise
         finally:
             self._return_connection(conn)
-        owners = {tuple(row) for row in rows}
+        owners = {(user or "", agent or "") for user, agent in rows}
         owners.discard(("", ""))
         if len(owners) > 1:
             raise PermissionError("conflicting durable session owners")

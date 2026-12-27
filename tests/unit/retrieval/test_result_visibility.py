@@ -419,3 +419,47 @@ def test_visibility_storage_failure_is_not_a_visible_hit(ctx):
     with pytest.raises(RuntimeError, match="storage unavailable"):
         ResultRanker().assemble(TypedQuery("private", "MEMORY", [], top_k=1), _leaves([node]),
             None, ctx, context_reader=ContextReader(fs, storage_backend="sql"))
+
+
+def test_visibility_reads_stop_when_shared_budget_expires(ctx, monkeypatch):
+    from core.errors import OperationDeadlineExceededError
+    from core.operation_deadline import operation_deadline_at
+
+    now = [1.0]
+    monkeypatch.setattr("core.operation_deadline.monotonic", lambda: now[0])
+    nodes = [_node(0), _node(1)]
+    fs = _VisibilityFS(nodes)
+    exists = fs.exists
+
+    def expiring_exists(uri, read_ctx):
+        result = exists(uri, read_ctx)
+        now[0] = 3.0
+        return result
+
+    fs.exists = expiring_exists
+    with operation_deadline_at(2.0), pytest.raises(OperationDeadlineExceededError):
+        ResultRanker().assemble(
+            TypedQuery("test", "MEMORY", [], top_k=2), _leaves(nodes), None, ctx,
+            fill_content_for_top_k=0, context_reader=ContextReader(fs, storage_backend="sql"),
+        )
+    assert fs.checked == [nodes[0].uri]
+
+
+def test_native_visibility_prefix_stops_at_shared_deadline(ctx, monkeypatch):
+    from core.errors import OperationDeadlineExceededError
+    from core.operation_deadline import operation_deadline_at
+
+    now = [1.0]
+    monkeypatch.setattr("core.operation_deadline.monotonic", lambda: now[0])
+    ranked = [SimpleNamespace(hit=hit) for hit in _leaves([_node(0), _node(1)])]
+    checked = []
+
+    def is_visible(uri, read_ctx):
+        checked.append(uri)
+        now[0] = 3.0
+        return True
+
+    reader = SimpleNamespace(uses_dreaming=False, is_visible=is_visible)
+    with operation_deadline_at(2.0), pytest.raises(OperationDeadlineExceededError):
+        ResultRanker._read_visible_prefix(ranked, 2, 0, reader, ctx)
+    assert checked == [ranked[0].hit.uri]

@@ -10,7 +10,7 @@
 
 - **Python 3.11+**
 - **数据库**：
-  - **openGauss**（默认推荐）：提前创建 PG 兼容模式、UTF-8 编码数据库（`CREATE DATABASE ogmemory TEMPLATE template0 ENCODING 'UTF8' DBCOMPATIBILITY 'PG';`）。使用 **7.0.0-RC3 / 7.0.0 LTS** 可同时开启原生 BM25 混合检索，版本兼容性见 [openGauss 版本矩阵](OGMEMORY_ENV.md#opengauss-700-版本兼容性与空库验收)。
+  - **openGauss**（默认推荐）。建库命令、兼容模式和原生 BM25 版本要求见[openGauss 版本矩阵](OGMEMORY_ENV.md#opengauss-700-版本兼容性与空库验收)。
   - 或 **PostgreSQL 15+** 并启用 `pgvector` 扩展（`CREATE EXTENSION IF NOT EXISTS vector;`）。
 - **模型接口**：OpenAI 兼容的 LLM 与 Embedding 端点（注意 `vector_db.dimension` 必须与 Embedding 模型实际输出维度一致）。
 - **可选**：Docker（容器化部署）或独立 AGFS 服务（当使用 `storage.backend: agfs` 时）。

@@ -38,6 +38,12 @@ CANDIDATE_CATEGORIES = frozenset({
 })
 
 
+def validate_search_candidate_limit(top_k: int, max_top_k: int) -> None:
+    """Reject an effective search candidate count above the configured maximum."""
+    if top_k > max_top_k:
+        raise ValidationError("top_k", f"top_k={top_k} exceeds max {max_top_k}")
+
+
 def validate_text_length(text: str, max_len: int, field_name: str) -> str:
     """Reject oversized text without changing its value.
 

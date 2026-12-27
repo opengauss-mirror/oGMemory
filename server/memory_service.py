@@ -14,12 +14,12 @@ import os
 import re as _re
 import threading
 from collections import Counter
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from concurrent.futures import Future, ThreadPoolExecutor, wait
 from contextlib import ExitStack, contextmanager, nullcontext
 from contextvars import copy_context
 from copy import deepcopy
-from dataclasses import asdict, replace
+from dataclasses import asdict, dataclass, replace
 from datetime import UTC
 from datetime import datetime as _dt
 from functools import partial, wraps
@@ -85,7 +85,12 @@ from retrieval.code_retrieval import (
     format_code_evidence_entries,
 )
 from retrieval.context_reader import ContextReader
-from retrieval.evidence_selector import canonical_uri, hydrate_evidence, select_evidence
+from retrieval.evidence_selector import (
+    FATAL_READ_ERRORS,
+    canonical_uri,
+    hydrate_evidence,
+    select_evidence,
+)
 from retrieval.hierarchical_searcher import HierarchicalSearcher
 from retrieval.identity import memory_identity, memory_unit_key
 from retrieval.pipeline import RetrievalPipeline, submit_joined_read
@@ -202,76 +207,100 @@ def _after_turn_deadline(function):
     return bounded
 
 
-def _guard_session_mutation(function):
+def _normalize_session_params(params: dict | None) -> dict:
+    normalized = dict(params) if params else {}
+    if not normalized.get("sessionId") and normalized.get("session_id"):
+        return {**normalized, "sessionId": normalized["session_id"]}
+    return normalized
+
+
+@dataclass(frozen=True)
+class _SessionGuardPolicy:
+    skip_when: Callable[[Any, dict[str, Any]], bool] | None = None
+    refresh: bool = True
+    save_state: bool = True
+    allow_identity_lock_wait_for_sync_requests: bool = False
+    force_request_wait_when_guarded: bool = False
+
+
+_DEFAULT_SESSION_GUARD_POLICY = _SessionGuardPolicy()
+
+
+def _missing_turn_messages(_svc: Any, params: dict[str, Any]) -> bool:
+    return not params.get("messages") and not params.get("message")
+
+
+def _run_session_mutation_guard(
+    service: Any, invoke: Callable[[dict[str, Any]], dict[str, Any]], params: dict[str, Any] | None,
+    *, policy: _SessionGuardPolicy = _DEFAULT_SESSION_GUARD_POLICY) -> dict[str, Any]:
+    params = _normalize_session_params(params)
+    if policy.skip_when is not None and policy.skip_when(service, params):
+        return invoke(params)
+    from service.api import MemoryWriteAPI
+    fs = service._write_api._fs if isinstance(service._write_api, MemoryWriteAPI) else None
+    if not service._use_sql and service._write_api is None:
+        manager = service.get_session_manager()
+        fs = manager._get_context_fs() if callable(manager._get_context_fs) else service._get_context_fs()
+        if fs is None:
+            return invoke(params)
+        manager._get_context_fs = lambda: fs
+    if (not service._use_sql and not callable(getattr(type(fs), "session_mutation_lock", None))
+            and not callable(getattr(type(fs), "session_recovery_lock", None))):
+        return invoke(params)
+    from fs.sql_adapter.session_mutation import SessionMutationLostError
+    ctx = params.get("_ctx") or service.build_context(params)
+    acknowledged = None
+    try:
+        with service._session_mutation_scope(ctx, refresh=policy.refresh) as guard:
+            if (guard is not None and policy.allow_identity_lock_wait_for_sync_requests
+                    and callable(getattr(guard, "identity_lock", None))):
+                from service.extraction_retry import background_retry_running
+                if (not background_retry_running() and (
+                        str(params.get("clientRequestId") or params.get("client_request_id") or "").strip()
+                        or service._param_bool(params, "wait", "wait", default=False))):
+                    guard.wait_for_identity_lock = True
+            if guard is not None and policy.force_request_wait_when_guarded:
+                params = {**params, "wait": True}
+            result = invoke({**params, "_ctx": ctx})
+            # A durable receipt may already acknowledge the request.
+            if result.get("accepted") is True:
+                acknowledged = result
+            if guard is not None:
+                guard.ensure_owned()
+                if (policy.save_state
+                        and result.get("ok", True)
+                        and not service.get_session_manager().save_session_state(ctx.session_id, ctx)):
+                    raise RecoveryNeedsConfirmationError("session source checkpoint was not acknowledged")
+            acknowledged = result
+        if guard is not None and guard.post_commit_drain:
+            drain = service.drain_outbox_sync(account_id=ctx.account_id)
+            if "drain" in result:
+                result["drain"] = drain
+        return result
+    except SessionMutationBusyError as exc:
+        return {"ok": False, "status": "processing", "retryable": True,
+                "accepted": False, **error_fields(exc)}
+    except WriteCompletionUnconfirmedError as exc:
+        request_id = str(params.get("clientRequestId") or params.get("client_request_id") or "").strip()
+        proof = normalize_write_result(acknowledged or {}, request_id)
+        return {
+            "ok": False, "status": "needs_confirmation", "request_status": "NEEDS_CONFIRMATION",
+            "retryable": False, "error": str(exc), "accepted": proof["accepted"],
+            "source_status": proof["source_status"], "semantic_status": proof["semantic_status"],
+            "projection_status": proof["projection_status"], **error_fields(exc, proof["request_id"]),
+        }
+    except (SessionMutationLostError, RecoveryNeedsConfirmationError) as exc:
+        return {"ok": False, "status": "needs_confirmation", "retryable": False, "error": str(exc)}
+
+
+def _guard_session_mutation(function=None, *, policy: _SessionGuardPolicy = _DEFAULT_SESSION_GUARD_POLICY):
     """Acquire ownership before reading or changing the cached session source."""
+    if function is None:
+        return partial(_guard_session_mutation, policy=policy)
+
     @wraps(function)
     def guarded(self, params):
-        params = params or {}
-        if not params.get("sessionId") and params.get("session_id"):
-            params = {**params, "sessionId": params["session_id"]}
-        if function.__name__ in ("after_turn", "ingest") and not params.get("messages") and not params.get("message"):
-            return function(self, params)
-        if function.__name__ == "compose" and _code_memory_only_requested(params):
-            return function(self, params)
-        if function.__name__ == "govern_first_view_tool_result" and self._tool_result_governance is None:
-            return function(self, params)
-        if function.__name__ == "dispose" and not (params.get("sessionId") or params.get("session_id")):
-            return function(self, params)
-        from service.api import MemoryWriteAPI
-        fs = self._write_api._fs if isinstance(self._write_api, MemoryWriteAPI) else None
-        if not self._use_sql and self._write_api is None:
-            manager = self.get_session_manager()
-            fs = manager._get_context_fs() if callable(manager._get_context_fs) else self._get_context_fs()
-            if fs is None:
-                return function(self, params)
-            manager._get_context_fs = lambda: fs
-        if (not self._use_sql and not callable(getattr(type(fs), "session_mutation_lock", None))
-                and not callable(getattr(type(fs), "session_recovery_lock", None))):
-            return function(self, params)
-        from fs.sql_adapter.session_mutation import SessionMutationLostError
-        ctx = params.get("_ctx") or self.build_context(params)
-        acknowledged = None
-        try:
-            with self._session_mutation_scope(ctx, refresh=function.__name__ != "delete_session") as guard:
-                if (guard is not None and function.__name__ == "after_turn"
-                        and callable(getattr(guard, "identity_lock", None))):
-                    from service.extraction_retry import background_retry_running
-                    if (not background_retry_running() and (
-                            str(params.get("clientRequestId") or params.get("client_request_id") or "").strip()
-                            or self._param_bool(params, "wait", "wait", default=False))):
-                        guard.wait_for_identity_lock = True
-                if guard is not None and function.__name__ == "commit_session_buffer":
-                    params = {**params, "wait": True}
-                result = function(self, {**params, "_ctx": ctx})
-                # A durable receipt may already acknowledge the request.
-                if result.get("accepted") is True:
-                    acknowledged = result
-                if guard is not None:
-                    guard.ensure_owned()
-                    if (function.__name__ not in ("dispose", "delete_session")
-                            and result.get("ok", True)
-                            and not self.get_session_manager().save_session_state(ctx.session_id, ctx)):
-                        raise RecoveryNeedsConfirmationError("session source checkpoint was not acknowledged")
-                acknowledged = result
-            if guard is not None and guard.post_commit_drain:
-                drain = self.drain_outbox_sync(account_id=ctx.account_id)
-                if "drain" in result:
-                    result["drain"] = drain
-            return result
-        except SessionMutationBusyError as exc:
-            return {"ok": False, "status": "processing", "retryable": True,
-                    "accepted": False, **error_fields(exc)}
-        except WriteCompletionUnconfirmedError as exc:
-            request_id = str(params.get("clientRequestId") or params.get("client_request_id") or "").strip()
-            proof = normalize_write_result(acknowledged or {}, request_id)
-            return {
-                "ok": False, "status": "needs_confirmation", "request_status": "NEEDS_CONFIRMATION",
-                "retryable": False, "error": str(exc), "accepted": proof["accepted"],
-                "source_status": proof["source_status"], "semantic_status": proof["semantic_status"],
-                "projection_status": proof["projection_status"], **error_fields(exc, proof["request_id"]),
-            }
-        except (SessionMutationLostError, RecoveryNeedsConfirmationError) as exc:
-            return {"ok": False, "status": "needs_confirmation", "retryable": False, "error": str(exc)}
+        return _run_session_mutation_guard(self, partial(function, self), params, policy=policy)
     return guarded
 
 # Fallback archive-trim safety margin used only when incoming messages cannot
@@ -2709,25 +2738,40 @@ class MemoryService:
                     projection_handler=self._refresh_write_outcomes)
                 self._extraction_retry.start_discovery(self._extraction_discovery)
 
-    def _extraction_recovery_account_ids(self):
+    def _extraction_recovery_account_ids(self, *, for_agfs_outbox=False):
         accounts = [self._default_account_id]
+        registered_ids = set()
+        scan_storage = not self._cfg.role_control_enabled
         if self._cfg.role_control_enabled:
-            registered = self.get_key_manager().get_accounts()
+            scan_storage = for_agfs_outbox and bool(self._cfg.root_api_key)
+            keys = self.get_key_manager()
+            registered = keys.get_accounts(strict=True) if for_agfs_outbox else keys.get_accounts()
+            registered_ids = {item["account_id"] for item in registered if item.get("account_id")}
             accounts = [item["account_id"] for item in registered
                         if item.get("account_id") and item.get("status", "active") == "active"]
-            if self._cfg.root_api_key and all(item["account_id"] != self._default_account_id for item in registered):
-                accounts.append(self._default_account_id)
-        else:
+            # Root requests can create AGFS events before the account is registered.
+            if self._cfg.root_api_key:
+                if self._default_account_id not in registered_ids:
+                    accounts.append(self._default_account_id)
+        if scan_storage:
             fs = self._get_context_fs()
             enumerate_accounts = getattr(type(fs), "recovery_account_ids", None)
             if enumerate_accounts is not None:
-                accounts.extend(enumerate_accounts(fs))
+                try:
+                    discovered = list(enumerate_accounts(fs))
+                except Exception as exc:
+                    if not (for_agfs_outbox and self._cfg.role_control_enabled):
+                        raise
+                    # Keep this poll's registry snapshot and apply tenant selection below.
+                    logger.warning("Failed to discover dynamic AGFS outbox accounts: %s", exc)
+                else:
+                    accounts.extend(account for account in discovered if account not in registered_ids)
         from core.tenant_selection import TenantSelection
         selection = TenantSelection.from_environment()
         return list(dict.fromkeys(account for account in accounts if selection.includes(account)))
 
     def _outbox_poll_accounts(self, store):
-        accounts = self._extraction_recovery_account_ids()
+        accounts = self._extraction_recovery_account_ids(for_agfs_outbox=not self._use_sql_metadata)
         pending_accounts = getattr(type(store), "pending_account_ids", None)
         if pending_accounts is not None:
             accounts.extend(pending_accounts(store))
@@ -3082,7 +3126,13 @@ class MemoryService:
             return [], []
 
 
-    def _search_working_set(self, query: str, ctx: RequestContext) -> tuple[list[dict], list[dict], dict]:
+    def _search_working_set(
+        self,
+        query: str,
+        ctx: RequestContext,
+        *,
+        fatal_errors: tuple[type[BaseException], ...],
+    ) -> tuple[list[dict], list[dict], dict]:
         """Search memory and historical summaries using the configured retrieval pipeline.
 
         All categories → structured items for retrievedEvidence.
@@ -3094,12 +3144,16 @@ class MemoryService:
         summary_items = []
         stats: dict = {}
         summary_futures = []
+        fallback_exc = None
         try:
             from fs.sql_adapter.session_mutation import active_session_guard
 
             read_api = self.get_read_api()
             agfs_retrieval = self._agfs_retrieval_enabled
-            query_vector = None if agfs_retrieval else read_api.prepare_query_vector(query)
+            query_vector = (
+                None if agfs_retrieval
+                else read_api.prepare_query_vector(query, fatal_errors=fatal_errors)
+            )
             if self._cfg.retrieval_decision_rerank_enabled:
                 stats["decision_query_vector_available"] = bool(query_vector)
             graph_kwargs = dict(include_debug=True,collect_graph_supplement=True) if self._graph_enabled() else {}
@@ -3206,10 +3260,26 @@ class MemoryService:
                         len(summary_items),
                         summary_items[0]["score"] if summary_items else 0,
                     )
+            except fatal_errors:
+                raise
             except Exception as exc:
                 logger.debug("L0 summary search failed: %s", exc)
+        except fatal_errors:
+            raise
         except Exception as exc:
-            logger.warning("Working set search failed: %s", exc)
+            fallback_exc = exc
+        finally:
+            if summary_futures:
+                wait(summary_futures)
+
+        if fallback_exc is not None:
+            if fatal_errors:
+                for fut in summary_futures:
+                    if not fut.cancelled():
+                        error = fut.exception()
+                        if isinstance(error, fatal_errors):
+                            raise error
+            logger.warning("Working set search failed: %s", fallback_exc)
             return (
                 [],
                 [],
@@ -3219,9 +3289,6 @@ class MemoryService:
                     )
                 },
             )
-        finally:
-            if summary_futures:
-                wait(summary_futures)
         return items, summary_items, stats
 
     def _search_without_generated_skills(
@@ -3945,6 +4012,12 @@ class MemoryService:
                             account_ids = self._outbox_poll_accounts(outbox_store)
                         except Exception as exc:
                             logger.warning("Failed to list accounts for outbox scan: %s", exc)
+                            if not self._use_sql_metadata:
+                                # Never project AGFS events using the default or a stale account list.
+                                refresh_accounts = True
+                                if not self._outbox_stop.is_set():
+                                    self._outbox_wakeup.wait(wait_seconds)
+                                continue
                     try:
                         if getattr(fs, "dreaming_enabled", False) is True:
                             worker.sweep_dreaming(account_ids)
@@ -3960,6 +4033,8 @@ class MemoryService:
                         ))
                         # Drain further work after progress; wait when idle or backing off.
                         if progressed and not failed:
+                            if not self._use_sql_metadata and self._cfg.role_control_enabled:
+                                refresh_accounts = True
                             continue
                         future_delay = getattr(outbox_store, "future_pending_delay", None)
                         if not failed and callable(future_delay):
@@ -4189,20 +4264,30 @@ class MemoryService:
             self._decision_client = self._bind_model_usage(JevDecisionClient(config))
         return self._decision_client
 
-    def _rerank_decision_evidence(self, query, working_set, *, query_vector_available=False):
-        if not self._cfg.retrieval_decision_rerank_enabled:
-            return working_set, None
+    def _decision_rerank_configured(self) -> bool:
+        """Whether static configuration permits decision rerank before query-vector lookup."""
         config = self._cfg.decision
-        if (
-            config is not None
-            and config.supports_retrieval_capacity()
-            and (
-                self._graph_enabled()
-                or self._agfs_retrieval_enabled
-                or (self._cfg.retrieval_hybrid_enabled and self._cfg.retrieval_semantic_weight <= 0)
-                or not query_vector_available
-            )
-        ):
+        if not self._cfg.retrieval_decision_rerank_enabled or config is None:
+            return False
+        if not config.supports_retrieval_capacity():
+            return True
+        return not (
+            self._graph_enabled()
+            or self._agfs_retrieval_enabled
+            or (self._cfg.retrieval_hybrid_enabled and self._cfg.retrieval_semantic_weight <= 0)
+        )
+
+    def _fatal_read_errors(self) -> tuple[type[BaseException], ...]:
+        return FATAL_READ_ERRORS if self._decision_rerank_configured() else ()
+
+    def _decision_rerank_ready(self, *, query_vector_available: bool) -> bool:
+        """Whether decision rerank should run given actual query-vector availability."""
+        if not self._decision_rerank_configured():
+            return False
+        return not (self._cfg.decision.supports_retrieval_capacity() and not query_vector_available)
+
+    def _rerank_decision_evidence(self, query, working_set, *, query_vector_available=False):
+        if not self._decision_rerank_ready(query_vector_available=query_vector_available):
             return working_set, None
         client = self.get_decision_client()
         if client is None:
@@ -5555,7 +5640,7 @@ class MemoryService:
         )
 
     @_attribute_request_usage
-    @_guard_session_mutation
+    @_guard_session_mutation(policy=_SessionGuardPolicy(force_request_wait_when_guarded=True))
     def commit_session_buffer(self, params: dict) -> dict:
         session_id = params.get("sessionId", "unknown")
         ctx = params.get("_ctx") or self.build_context(params)
@@ -5611,7 +5696,7 @@ class MemoryService:
             raise self._externalization_disabled_error()
         return self._tool_result_governance.search_tool_result_artifacts(params)
 
-    @_guard_session_mutation
+    @_guard_session_mutation(policy=_SessionGuardPolicy(refresh=False, save_state=False))
     def delete_session(self, params: dict) -> dict:
         """Delete all oGMemory resources owned by one Agent Session.
 
@@ -5738,11 +5823,14 @@ class MemoryService:
             )
 
     @_attribute_request_usage
-    @_guard_session_mutation
-    def compose(self, params: dict) -> dict:
+    def compose(self, params: dict | None) -> dict:
         """Guard compose-only Artifact writes against concurrent session cleanup."""
+        params = params or {}
         if _code_memory_only_requested(params):
             return self._compose_impl(params)
+        return _run_session_mutation_guard(self, self._compose_guarded_body, params)
+
+    def _compose_guarded_body(self, params: dict) -> dict:
         ctx = params.get("_ctx") or self.build_context(params)
         quota = _service_billing_check_quota(self, ctx, MeterKey.OP_MEMORY_SEARCH)
         compose_impl = self._compose_impl if quota is None else partial(self._compose_impl, quota=quota)
@@ -5978,18 +6066,23 @@ class MemoryService:
         working_set = []
         summary_items = []
         search_stats: dict = {}
+        fatal_errors = self._fatal_read_errors()
         try:
-            working_set, summary_items, search_stats = self._search_working_set(query, ctx)
+            working_set, summary_items, search_stats = self._search_working_set(
+                query, ctx, fatal_errors=fatal_errors
+            )
             working_set.extend(summary_items)
+        except fatal_errors:
+            raise
         except Exception as exc:
             logger.warning("assemble working set search failed: %s", exc)
 
-        injection_snapshot = None
+        injection_ticket = None
         try:
             if topic_buffer is not None:
-                injection_snapshot = topic_buffer.injection_snapshot()
-                pending_hits = injection_snapshot[0] or []
-                if pending_hits:
+                injection_ticket = mgr.capture_topic_injection(session_id, topic_buffer)
+                pending_hits = injection_ticket.pending_hits if injection_ticket is not None else ()
+                if injection_ticket is not None and pending_hits:
                     existing_memories = {
                         memory_identity(item["uri"], item.get("metadata")) for item in working_set
                         if isinstance(item, dict) and item.get("uri")
@@ -5997,7 +6090,7 @@ class MemoryService:
                     for hit in pending_hits:
                         uri = canonical_uri(hit.uri)
                         identity = memory_identity(uri, hit.metadata)
-                        if not uri or identity in existing_memories or topic_buffer.was_injected(uri, hit.metadata):
+                        if not uri or identity in existing_memories or injection_ticket.was_injected(uri, hit.metadata):
                             continue
                         working_set.append(_seed_hit_to_working_set_item(hit))
                         existing_memories.add(identity)
@@ -6363,26 +6456,18 @@ class MemoryService:
             )
 
             response = self._to_response(result)
-            if topic_buffer is not None and injection_snapshot is not None:
+            if injection_ticket is not None:
                 consumed_uris = delivery_stats.get("delivered_uris", []) if working_set_msg else []
                 consumed_units = (
                     delivery_stats.get("delivered_units", []) if working_set_msg else []
                 )
-                if (
-                    self._cfg.retrieval_decision_rerank_enabled
-                    and self._cfg.decision is not None
-                    and self._cfg.decision.supports_retrieval_capacity()
-                ):
+                if self._cfg.retrieval_decision_rerank_enabled:
                     # Unit rendering also records its URI; only excess occurrences
                     # represent whole-node delivery. Keep public delivery stats intact.
                     whole_counts = Counter(consumed_uris)
                     whole_counts.subtract(unit["uri"] for unit in consumed_units)
                     consumed_uris = [uri for uri, count in whole_counts.items() if count > 0]
-                topic_buffer.consume_injection(
-                    injection_snapshot,
-                    consumed_uris,
-                    delivered_units=consumed_units,
-                )
+                mgr.confirm_topic_injection(injection_ticket, consumed_uris, consumed_units)
             return response
         except Exception as exc:
             logger.warning("assemble final result construction failed: %s", exc, exc_info=True)
@@ -6686,7 +6771,7 @@ class MemoryService:
                     raise SessionMutationBusyError("session mutation dialect discovery unavailable") from exc
                 raise
             with SQLContextFS.configured_session_mutation_lock(
-                self._cfg.sql_connection_string, ctx, dialect=pool.sql_dialect.name,
+                pool.connection_string, ctx, dialect=pool.sql_dialect.name,
                 slots=pool.session_mutation_slots, timeout_seconds=max(0, deadline - time.monotonic()),
             ) as guard:
                 try:
@@ -7199,7 +7284,10 @@ class MemoryService:
     @retry_failed_source
     @_after_turn_deadline
     @_attribute_request_usage
-    @_guard_session_mutation
+    @_guard_session_mutation(policy=_SessionGuardPolicy(
+        skip_when=_missing_turn_messages,
+        allow_identity_lock_wait_for_sync_requests=True,
+    ))
     def after_turn(self, params: dict) -> dict:
         messages = params.get("messages", [])
         if not messages:
@@ -8130,7 +8218,7 @@ class MemoryService:
                 "request_id": extraction_journal_request_id}
 
     @_attribute_request_usage
-    @_guard_session_mutation
+    @_guard_session_mutation(policy=_SessionGuardPolicy(skip_when=_missing_turn_messages))
     def ingest(self, params: dict) -> dict:
         """Ingest messages into the session buffer.
 
@@ -8211,7 +8299,7 @@ class MemoryService:
                         buf.ingest_handoff_ids.add(added["message_id"])
                     count += 1
             return {"ingested": True, "count": count}
-    @_guard_session_mutation
+    @_guard_session_mutation(policy=_SessionGuardPolicy(skip_when=lambda svc, _: svc._tool_result_governance is None))
     def govern_first_view_tool_result(self, params: dict) -> dict:
         """Delegate trusted first-view governance to the optional coordinator."""
         if self._tool_result_governance is None:
@@ -9083,7 +9171,7 @@ class MemoryService:
 
     @_attribute_request_usage
     @capture_outbox_events
-    @_guard_session_mutation
+    @_guard_session_mutation(policy=_SessionGuardPolicy(skip_when=lambda _, p: not p.get("sessionId"), save_state=False))
     def dispose(self, params: dict | None = None) -> dict:
         """Session end: safely dispatch a non-blocking pending-memory flush."""
         params = params or {}

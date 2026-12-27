@@ -7,6 +7,13 @@ from uuid import uuid4
 
 from core.models import RequestContext, Role
 from server.api_keys import APIKeyManager
+from service.admin_directory import (
+    list_account_agents,
+    list_account_users,
+    registered_agent_owners,
+    registered_user_ids,
+    require_admin_account,
+)
 
 
 @dataclass(frozen=True)
@@ -34,19 +41,14 @@ def build_admin_target_context(service, actor, *, account_id, user_id, agent_id=
     """Resolve a registered user/agent within the actor's administrative scope."""
     if not user_id:
         raise ValueError("userId is required")
-    if Role(actor.role) != Role.ROOT and account_id != actor.account_id:
-        raise AuthorizationError("account access denied")
+    require_admin_account(actor, account_id, error_type=AuthorizationError)
     admin = service.get_tenant_admin_service()
-    users = admin.list_users(actor, account_id).get("users", [])
-    if user_id not in {str(user["user_id"]) for user in users}:
+    users = list_account_users(admin, actor, account_id)
+    if user_id not in registered_user_ids(users):
         raise FileNotFoundError("user not found")
     if agent_id:
-        agents = admin.list_agents(actor, account_id).get("agents", [])
-        owned_agents = {
-            str(agent["agent_id"])
-            for agent in agents
-            if str(agent.get("owner_user_id") or "") == user_id
-        }
+        agents = list_account_agents(admin, actor, account_id)
+        owned_agents = {identifier for _, identifier in registered_agent_owners({user_id}, agents)}
         if agent_id not in owned_agents:
             raise FileNotFoundError("agent not found under user")
     visible = [f"user:{user_id}"]

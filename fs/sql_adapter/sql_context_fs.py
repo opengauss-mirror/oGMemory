@@ -44,9 +44,19 @@ from core.resource_identity import (
 from core.tenant_scope import current_tenant_scope
 from fs.access_control import check_uri_access
 from fs.sql_adapter.outbox_receipt import projection_receipt_sql
+from fs.sql_adapter.pagination import cursor_clause
 from fs.sql_adapter.pool import PoolAdapterMixin, SharedConnectionPool
 from fs.sql_adapter.relation_endpoints import lock_relation_endpoints
 from fs.sql_adapter.tenant_fence import account_fence_scope, try_session_account_fence
+
+
+def query_active_uris(cur, dialect, account_id: str, uris: list[str]) -> set[str]:
+    clause, values = dialect.in_clause("uri", uris)
+    cur.execute(
+        f"SELECT uri FROM context_nodes WHERE account_id = %s AND status = 'ACTIVE' AND {clause}",
+        (account_id, *values),
+    )
+    return {row[0] for row in cur.fetchall()}
 
 
 def committed_node_metadata(raw, created_at, version):
@@ -328,8 +338,9 @@ class SQLContextFS(PoolAdapterMixin):
     migration_runtime_writes = frozenset({'memory_identity_lock'})
 
     migration_read_methods = frozenset({
-        'exists', 'read_node', 'iter_dreaming_nodes',
-        'count_memory_children', 'list_children', 'list_node_summaries', 'list_node_summaries_page',
+        'exists', 'active_uris', 'read_node', 'iter_dreaming_nodes',
+        'count_memory_children', 'list_children',
+        'list_node_summaries', 'list_node_summaries_page',
         'list_node_uris_page', 'read_code_workspace_root_binding', 'read_dreaming_alias',
         'read_node_fields', 'read_node_with_cursor', 'read_nodes', 'scan_session_recovery'
     })
@@ -411,8 +422,8 @@ class SQLContextFS(PoolAdapterMixin):
                     f"SELECT uri FROM context_nodes WHERE account_id = %s AND category = 'history' "
                     f"AND status = 'ACTIVE' AND {d.json_extract_text('metadata', 'archive_id')} = %s "
                     f"AND {d.json_extract_text('metadata', 'owner_user_id')} = %s "
-                    f"AND (%s = '' OR {d.json_extract_text('metadata', 'owner_agent_id')} = %s) LIMIT 2",
-                    (ctx.account_id, archive_id, ctx.user_id, ctx.agent_id, ctx.agent_id),
+                    f"AND (%s OR {d.json_extract_text('metadata', 'owner_agent_id')} = %s) LIMIT 2",
+                    (ctx.account_id, archive_id, ctx.user_id, not ctx.agent_id, ctx.agent_id),
                 )
                 rows = cur.fetchall()
             return rows[0][0] if len(rows) == 1 else None
@@ -427,11 +438,12 @@ class SQLContextFS(PoolAdapterMixin):
         try:
             self.bind_tenant(conn, account_id)
             with conn.cursor() as cur, self.sql_dialect.statement_timeout(cur, 30000):
+                page_filter, page_args = cursor_clause("uri", cursor)
                 cur.execute(
                     "SELECT uri, owner_space, metadata, version, updated_at FROM context_nodes "
-                    "WHERE account_id=%s AND category='state' AND status='ACTIVE' AND uri>%s "
-                    "ORDER BY uri LIMIT %s",
-                    (account_id, cursor or "", limit),
+                    "WHERE account_id=%s AND category='state' AND status='ACTIVE' "
+                    f"{page_filter} ORDER BY uri LIMIT %s",
+                    (account_id, *page_args, limit),
                 )
                 rows = [{"uri": row[0], "owner_space": row[1],
                          "metadata": json.loads(row[2]) if isinstance(row[2], str) else row[2],
@@ -969,11 +981,12 @@ class SQLContextFS(PoolAdapterMixin):
                 self.bind_tenant(conn, account_id)
                 with conn.cursor() as cur:
                     cat_sql, cat_params = self.sql_dialect.in_clause("category", categories)
+                    page_filter, page_args = cursor_clause("uri", after_uri)
                     cur.execute(
                         _READ_NODE_SQL + f" AND status='ACTIVE' AND {cat_sql} "
                         "AND (owner_space LIKE 'user:%%' OR owner_space LIKE 'agent:%%') "
-                        "AND uri>%s ORDER BY uri LIMIT %s",
-                        (account_id, *cat_params, after_uri, page_size),
+                        f"{page_filter} ORDER BY uri LIMIT %s",
+                        (account_id, *cat_params, *page_args, page_size),
                     )
                     rows = cur.fetchall()
             finally:
@@ -1467,7 +1480,7 @@ class SQLContextFS(PoolAdapterMixin):
                     SELECT uri, context_type, category, level, owner_space,
                            {abstract_expr}, {overview_expr}, {content_expr},
                            metadata, status, created_at, updated_at, version,
-                           COALESCE(content <> '', false) AS has_content
+                           COALESCE(length(content), 0) > 0 AS has_content
                     FROM context_nodes
                     WHERE uri = %s
                     """,
@@ -1517,6 +1530,14 @@ class SQLContextFS(PoolAdapterMixin):
             content=content or "",
             metadata=meta,
         )
+
+    def active_uris(self, uris: list[str], ctx: RequestContext) -> set[str]:
+        """Resolve active, accessible URIs within one tenant-bound read."""
+        allowed = [uri for uri in dict.fromkeys(uris) if self._is_accessible(uri, ctx)]
+        if not allowed:
+            return set()
+        with self._node_read_cursor(ctx) as cur:
+            return query_active_uris(cur, self.sql_dialect, ctx.account_id, allowed)
 
     def exists(self, uri: str, ctx: RequestContext) -> bool:
         """Check if node exists and is ACTIVE."""
@@ -1920,9 +1941,10 @@ class SQLContextFS(PoolAdapterMixin):
 
         columns = (
             "uri, context_type, category, level, owner_space, abstract, metadata, created_at, updated_at, version, "
-            "COALESCE(content <> '', false) AS has_content"
+            "COALESCE(length(content), 0) > 0 AS has_content"
             if include_summaries else "uri"
         )
+        page_filter, page_args = cursor_clause("uri", after_uri)
         with self._node_read_cursor(ctx) as cur:
             cur.execute(
                 f"""
@@ -1933,7 +1955,7 @@ class SQLContextFS(PoolAdapterMixin):
                   AND account_id = %s
                   AND (%s IS NULL OR owner_space = %s)
                   AND status = 'ACTIVE'
-                  AND (%s IS NULL OR uri > %s)
+                  {page_filter}
                   AND POSITION('/' IN SUBSTRING(uri FROM %s)) = 0
                 ORDER BY uri
                 LIMIT %s
@@ -1945,8 +1967,7 @@ class SQLContextFS(PoolAdapterMixin):
                     account_id,
                     owner_space,
                     owner_space,
-                    after_uri,
-                    after_uri,
+                    *page_args,
                     len(prefix) + 1,
                     limit,
                 ),

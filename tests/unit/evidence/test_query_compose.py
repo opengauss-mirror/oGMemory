@@ -59,7 +59,7 @@ async def _public_query_payloads(service, monkeypatch, query):
     result = app_module.app.test_client().post("/api/v1/memories/query", json=params)
     assert result.status_code == 200
     payload = result.get_json()
-    monkeypatch.setattr("server.mcp_tools.build_mcp_context", lambda *_args, **_kwargs: CTX)
+    monkeypatch.setattr("server.memory_search_gateway.build_mcp_context", lambda *_args, **_kwargs: CTX)
     async with Client(create_mcp_server(service=service, config=service._cfg)) as client:
         response = await client.call_tool("ogm_query_memory", params)
     assert not response.is_error

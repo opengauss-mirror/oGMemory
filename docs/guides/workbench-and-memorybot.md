@@ -78,6 +78,10 @@ ssh -N -L 18090:127.0.0.1:8090 "$SSH_TARGET"
 
 ![Memory Viewer 任务中心：点击失败任务查看错误诊断、处理建议并一键重新触发](images/viewer-tasks.png)
 
+> 管理员/ROOT 在「检索 → 全部可见记忆」中执行账户级检索时，SQL 与 AGFS 均以所选账户已登记用户及其合法归属的 Agent 为范围。未绑定 Agent 或归属用户不存在的 Agent 不参与账户级检索；绑定、解绑或重新绑定后，下一次检索按当前归属计算。因权限范围排除的记忆不视为超时或部分结果。普通成员通过自身身份使用已配置共享 Agent 的授权规则保持不变。
+
+> 控制台库存统计与检索权限范围分开：管理员/ROOT 的账户库存总览仅按账户内登记对象统计数量，Agent 解绑不影响库存统计；这不代表未绑定 Agent 的记忆可被检索。
+
 ### 2.4 Memory Viewer 常见问题排查
 
 | 现象 | 根因与排查步骤 |
@@ -100,7 +104,7 @@ memoryBot 同时兼容 `storage.backend: sql` 与 `storage.backend: agfs` 两种
 
 | 记忆后端模式 | 记忆正文 | 检索索引 | Bot 会话、计划与任务状态 | Bot 上传与成果文件 |
 | --- | --- | --- | --- | --- |
-| `storage.backend: sql` | openGauss（PG 兼容模式） | 同库 openGauss | 同库 SQL 表 | `bot.files` 指定的 AGFS HTTP 挂载 |
+| `storage.backend: sql` | [openGauss](../OGMEMORY_ENV.md#opengauss-700-版本兼容性与空库验收) | 同库 openGauss | 同库 SQL 表 | `bot.files` 指定的 AGFS HTTP 挂载 |
 | `storage.backend: agfs` | 沿用现有 AGFS 挂载 | 沿用 `vector_db`（Chroma / Milvus / openGauss 等） | `storage.connection_string` 指定的 SQL 表 | `bot.files` 指定的 AGFS HTTP 挂载 |
 
 > `bot.files` 底层支持 `localfs`（持久化目录或共享卷）与 `s3fs`（对象存储，各 AGFS 实例指向同一桶/前缀并设 `cache_enabled: false`）。即使核心记忆采用 Native AGFS，memoryBot 工作文件仍统一经由 `bot.files.base_url` 的 HTTP 接口读写。

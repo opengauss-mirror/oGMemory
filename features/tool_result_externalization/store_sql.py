@@ -7,7 +7,7 @@ import re
 from contextlib import suppress
 
 from core.models import RequestContext
-from fs.sql_adapter.dialect import infer_sql_driver_for_dialect_or_dsn
+from fs.sql_adapter.dialect import ToolResultArtifactInsert, infer_sql_driver_for_dialect_or_dsn
 from fs.sql_adapter.driver import decode_json_value
 from fs.sql_adapter.pool import PoolAdapterMixin
 
@@ -78,6 +78,14 @@ class SQLToolResultArtifactStore(PoolAdapterMixin, ToolResultArtifactStore):
     def _metadata(raw) -> ArtifactMetadata:
         return ArtifactMetadata.from_dict(decode_json_value(raw, {}))
 
+    def _artifact_scope(self, ctx: RequestContext, session_id: str) -> tuple[str, tuple[str, ...]]:
+        agent_key = self.sql_dialect.tool_result_agent_key("%s")
+        condition = (
+            "account_id=%s AND session_id=%s AND owner_user_id=%s "
+            f"AND owner_agent_id={agent_key}"
+        )
+        return condition, (ctx.account_id, session_id, ctx.user_id, ctx.agent_id)
+
     def write(self, metadata: ArtifactMetadata, output_text: str, ctx: RequestContext) -> bool:
         self.bind_context(ctx, session_id=metadata.session_id)
         require_session_owner(metadata.session_id, ctx)
@@ -93,36 +101,30 @@ class SQLToolResultArtifactStore(PoolAdapterMixin, ToolResultArtifactStore):
         try:
             self.bind_context(conn, ctx)
             with conn.cursor() as cur:
-                params = (
-                    ctx.account_id,
-                    metadata.session_id,
-                    ctx.user_id,
-                    ctx.agent_id,
-                    metadata.artifact_id,
-                    output_text,
-                    self._json(metadata.to_dict()),
-                    metadata.sha256,
-                    metadata.created_at,
+                artifact = ToolResultArtifactInsert(
+                    account_id=ctx.account_id,
+                    session_id=metadata.session_id,
+                    owner_user_id=ctx.user_id,
+                    owner_agent_id=ctx.agent_id,
+                    artifact_id=metadata.artifact_id,
+                    output_text=output_text,
+                    metadata=self._json(metadata.to_dict()),
+                    content_sha256=metadata.sha256,
+                    created_at=metadata.created_at,
                 )
-                inserted = self.sql_dialect.insert_tool_result_artifact(cur, params)
+                inserted = self.sql_dialect.insert_tool_result_artifact(cur, artifact)
                 if inserted:
                     conn.commit()
                     return False
                 # INSERT waits for a concurrent unique-key winner. A new
                 # READ COMMITTED statement can then observe and verify it.
+                scope_sql, scope_params = self._artifact_scope(ctx, metadata.session_id)
                 cur.execute(
-                    """
+                    f"""
                     SELECT metadata, output_text FROM tool_result_artifacts
-                    WHERE account_id=%s AND session_id=%s AND owner_user_id=%s
-                      AND owner_agent_id=%s AND artifact_id=%s
+                    WHERE {scope_sql} AND artifact_id=%s
                     """,
-                    (
-                        ctx.account_id,
-                        metadata.session_id,
-                        ctx.user_id,
-                        ctx.agent_id,
-                        metadata.artifact_id,
-                    ),
+                    (*scope_params, metadata.artifact_id),
                 )
                 existing = cur.fetchone()
                 if existing is None:
@@ -150,17 +152,17 @@ class SQLToolResultArtifactStore(PoolAdapterMixin, ToolResultArtifactStore):
     ) -> tuple[ArtifactMetadata, str]:
         self.bind_context(ctx, session_id=session_id)
         require_session_owner(session_id, ctx)
+        scope_sql, scope_params = self._artifact_scope(ctx, session_id)
         conn = self._get_connection()
         try:
             self.bind_context(conn, ctx)
             with conn.cursor() as cur:
                 cur.execute(
-                    """
+                    f"""
                     SELECT metadata, output_text FROM tool_result_artifacts
-                    WHERE account_id=%s AND session_id=%s AND owner_user_id=%s
-                      AND owner_agent_id=%s AND artifact_id=%s
+                    WHERE {scope_sql} AND artifact_id=%s
                     """,
-                    (ctx.account_id, session_id, ctx.user_id, ctx.agent_id, artifact_id),
+                    (*scope_params, artifact_id),
                 )
                 row = cur.fetchone()
             conn.rollback()
@@ -189,17 +191,17 @@ class SQLToolResultArtifactStore(PoolAdapterMixin, ToolResultArtifactStore):
     ) -> ArtifactMetadata:
         self.bind_context(ctx, session_id=session_id)
         require_session_owner(session_id, ctx)
+        scope_sql, scope_params = self._artifact_scope(ctx, session_id)
         conn = self._get_connection()
         try:
             self.bind_context(conn, ctx)
             with conn.cursor() as cur:
                 cur.execute(
-                    """
+                    f"""
                     SELECT metadata FROM tool_result_artifacts
-                    WHERE account_id=%s AND session_id=%s AND owner_user_id=%s
-                      AND owner_agent_id=%s AND artifact_id=%s
+                    WHERE {scope_sql} AND artifact_id=%s
                     """,
-                    (ctx.account_id, session_id, ctx.user_id, ctx.agent_id, artifact_id),
+                    (*scope_params, artifact_id),
                 )
                 row = cur.fetchone()
             conn.rollback()
@@ -221,6 +223,7 @@ class SQLToolResultArtifactStore(PoolAdapterMixin, ToolResultArtifactStore):
         if offset_bytes < 0 or length_bytes < 1:
             raise ValueError("offset_bytes must be non-negative and length_bytes must be positive")
         slice_expr, length_expr = self.sql_dialect.utf8_byte_slice("output_text")
+        scope_sql, scope_params = self._artifact_scope(ctx, session_id)
         conn = self._get_connection()
         try:
             self.bind_context(conn, ctx)
@@ -231,18 +234,14 @@ class SQLToolResultArtifactStore(PoolAdapterMixin, ToolResultArtifactStore):
                            {slice_expr},
                            {length_expr}
                     FROM tool_result_artifacts
-                    WHERE account_id=%s AND session_id=%s AND owner_user_id=%s
-                      AND owner_agent_id=%s AND artifact_id=%s
+                    WHERE {scope_sql} AND artifact_id=%s
                     """,
                     (
                         # Up to three leading continuation bytes may be skipped
                         # and three trailing bytes may finish the last codepoint.
                         offset_bytes + 1,
                         length_bytes + 6,
-                        ctx.account_id,
-                        session_id,
-                        ctx.user_id,
-                        ctx.agent_id,
+                        *scope_params,
                         artifact_id,
                     ),
                 )
@@ -282,33 +281,29 @@ class SQLToolResultArtifactStore(PoolAdapterMixin, ToolResultArtifactStore):
             raise ValueError("limit must be between 1 and 100")
         if cursor is not None and not _ARTIFACT_ID.fullmatch(cursor):
             raise ValueError("invalid cursor")
+        scope_sql, scope_params = self._artifact_scope(ctx, session_id)
         conn = self._get_connection()
         try:
             self.bind_context(conn, ctx)
             with conn.cursor() as cur:
                 if cursor is not None:
                     cur.execute(
-                        """
+                        f"""
                         SELECT 1 FROM tool_result_artifacts
-                        WHERE account_id=%s AND session_id=%s AND owner_user_id=%s
-                          AND owner_agent_id=%s AND artifact_id=%s
+                        WHERE {scope_sql} AND artifact_id=%s
                         """,
-                        (ctx.account_id, session_id, ctx.user_id, ctx.agent_id, cursor),
+                        (*scope_params, cursor),
                     )
                     if cur.fetchone() is None:
                         raise ValueError("invalid cursor")
                 cur.execute(
-                    """
+                    f"""
                     SELECT artifact_id, metadata FROM tool_result_artifacts
-                    WHERE account_id=%s AND session_id=%s AND owner_user_id=%s
-                      AND owner_agent_id=%s AND (%s IS NULL OR artifact_id < %s)
+                    WHERE {scope_sql} AND (%s IS NULL OR artifact_id < %s)
                     ORDER BY artifact_id DESC LIMIT %s
                     """,
                     (
-                        ctx.account_id,
-                        session_id,
-                        ctx.user_id,
-                        ctx.agent_id,
+                        *scope_params,
                         cursor,
                         cursor,
                         limit + 1,
@@ -337,17 +332,17 @@ class SQLToolResultArtifactStore(PoolAdapterMixin, ToolResultArtifactStore):
     def delete_session_artifacts(self, session_id: str, ctx: RequestContext) -> int:
         self.bind_context(ctx, session_id=session_id)
         require_session_owner(session_id, ctx)
+        scope_sql, scope_params = self._artifact_scope(ctx, session_id)
         conn = self._get_connection()
         try:
             self.bind_context(conn, ctx)
             with conn.cursor() as cur:
                 cur.execute(
-                    """
+                    f"""
                     DELETE FROM tool_result_artifacts
-                    WHERE account_id=%s AND session_id=%s AND owner_user_id=%s
-                      AND owner_agent_id=%s
+                    WHERE {scope_sql}
                     """,
-                    (ctx.account_id, session_id, ctx.user_id, ctx.agent_id),
+                    scope_params,
                 )
                 count = cur.rowcount
             conn.commit()

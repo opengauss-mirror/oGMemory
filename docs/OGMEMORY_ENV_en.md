@@ -182,17 +182,17 @@ Active when `retrieval.mode: default`. May be omitted entirely in `retrieval.mod
 | YAML Path | Environment Variable | Default | Description |
 | --- | --- | --- | --- |
 | `storage.backend` | `STORAGE_BACKEND` | `sql` (reference YAML & wizard) / `agfs` (no-config fallback) | Canonical memory store: `sql` or `agfs` |
-| `storage.dialect` | `SQL_DIALECT` | `opengauss` (reference YAML & wizard) / `postgresql` or `auto` | openGauss requires `DBCOMPATIBILITY='PG'`; set `postgresql` explicitly for PostgreSQL |
+| `storage.dialect` | `SQL_DIALECT` | `opengauss` (reference YAML & wizard) / `postgresql` or `auto` | See the [openGauss version matrix](OGMEMORY_ENV_en.md#opengauss-700-version-matrix--empty-db-acceptance) for openGauss. Set `postgresql` explicitly for PostgreSQL |
 | `storage.connection_string` | `STORAGE_DB_CONNECTION_STRING` (legacy `SQL_CONNECTION_STRING`) | None | Canonical SQL libpq DSN (falls back to `vector_db.connection_string` if omitted). Also used by memoryBot for Bot SQL state |
 | `storage.pool_size` | `STORAGE_DB_POOL_SIZE` (legacy `SQL_POOL_SIZE`) | `5` | SQL storage connection pool size |
 | `storage.trace_max_turn_events` | `OGMEM_TRACE_MAX_TURN_EVENTS` | `128` | Retained trace events per finalized turn (`2..1024`; preserves first + newest) |
 
 #### openGauss 7.0.0 Version Matrix & Empty-DB Acceptance
 
-Create a PG-compatible UTF-8 openGauss database and configure `storage.dialect: opengauss`:
+Use UTF-8 and `storage.dialect: opengauss`. New databases use the default A mode. Existing PG databases are also supported. The following command creates a database in the default mode.
 
 ```sql
-CREATE DATABASE ogmemory TEMPLATE template0 ENCODING 'UTF8' DBCOMPATIBILITY 'PG';
+CREATE DATABASE ogmemory TEMPLATE template0 ENCODING 'UTF8';
 ```
 
 | openGauss Version | First-Time Team Shared Spaces | Native BM25 Inverted Index (`opengauss_native`) |
@@ -562,7 +562,7 @@ cp config/ogmem.reference.yaml config/ogmem.yaml
 ```
 
 Notes:
-- Prepare a reachable openGauss (`DBCOMPATIBILITY='PG'`) or PostgreSQL database first.
+- Prepare a reachable [openGauss](OGMEMORY_ENV_en.md#opengauss-700-version-matrix--empty-db-acceptance) or PostgreSQL database first.
 - `./scripts/start_sql.sh` loads `config/ogmem.yaml` automatically without extra exported variables.
 - For offline smoke testing, set `vector_db.type: memory` and `llm.provider: mock`.
 

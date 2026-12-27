@@ -453,6 +453,12 @@ def test_tool_units_keep_typed_history_and_rebuild_all_retrieval_layers(tool_wri
     )
     revision = builder.build(corrected, policy.plan(corrected, CTX), CTX)
     fs.write_node(revision, CTX)
+    for merged in (updated, revision):
+        assert merged.metadata["created_at"] == original.metadata["created_at"]
+        layers = build_index_records(merged)
+        assert [r.level for r in layers] == [0, 1, 2, 2]
+        assert merged.metadata["_storage_created_at"] == original.metadata["_storage_created_at"]
+        assert {r.metadata["node_created_at"] for r in layers} == {"2025-02-01T00:00:00+00:00"}
     assert revision.metadata["agent_memory"]["revisions"][-1]["action"] == "correction"
     assert revision.metadata["agent_memory"]["units"]["response_check"]["revision"] == 2
 

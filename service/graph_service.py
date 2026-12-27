@@ -67,7 +67,7 @@ from core.graph_models import (
     create_raw_node,
 )
 from core.interfaces import GraphStore
-from core.models import RequestContext
+from core.models import RelationNeighbor, RequestContext
 from core.tenant_scope import DBTenantScope, current_tenant_scope
 from core.temporal import (
     boundary_transcript,
@@ -78,6 +78,7 @@ from core.temporal import (
     within_scope,
 )
 from core.transcript_lexical import transcript_score, validate_transcript_request
+from retrieval.graph_retriever import normalize_relation_neighbors, read_neighbor_groups
 
 if TYPE_CHECKING:
     from core.errors import ContextEngineError
@@ -174,10 +175,16 @@ class GraphService:
         """ContextNode URI relations are separate from the UUID/M3 graph."""
         return self._relation_reader is not None
 
-    def get_relation_neighbors(self, uri, ctx, *, limit=10, min_weight=0.0):
+    def get_relation_neighbors(self, uri, ctx, *, limit=10, min_weight=0.0) -> list[RelationNeighbor]:
         if self._relation_reader is None:
             raise RuntimeError("semantic relation reader is not configured")
-        return self._relation_reader.get_relation_neighbors(uri, ctx, limit=limit, min_weight=min_weight)
+        values = self._relation_reader.get_relation_neighbors(uri, ctx, limit=limit, min_weight=min_weight)
+        return normalize_relation_neighbors(values)
+
+    def get_relation_neighbors_many(
+        self, uris, ctx, *, limit=10, min_weight=0.0,
+    ) -> dict[str, list[RelationNeighbor]] | None:
+        return read_neighbor_groups(self._relation_reader, uris, ctx, limit=limit, min_weight=min_weight)
 
     def get_traversal_neighbors(self, uri, ctx, *, limit=128, embedding_profile=None):
         if self._relation_reader is None:

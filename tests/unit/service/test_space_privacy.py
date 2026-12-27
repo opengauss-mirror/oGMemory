@@ -3,9 +3,9 @@ import json
 
 import pytest
 
-from server.space_job_repository import _item_digest, fingerprint
 from server.space_privacy import _merge_spans, redact_text
-from server.space_rules import validate_rule
+from server.space_rules import digest, validate_rule
+from server.space_target_reuse import topic_matches
 from service.space_lifecycle import generate_plans
 
 
@@ -28,7 +28,8 @@ def test_custom_phrases_cover_sensitive_spans(text, terms, expected):
     assert redact_text(result, policy) == result
 
 def test_empty_topic_identity_uses_topic_digest():
-    assert _item_digest({'metadata': {'topic': 'pool', 'topic_identity': ''}}) == fingerprint('pool')
+    item = {'metadata': {'topic': 'pool', 'topic_identity': ''}}
+    assert topic_matches(item, {'topic_digest': digest('pool')})
 
 @pytest.mark.parametrize('contact', ['199 0000 0000@example.invalid', '199 00000000@example.invalid', '+86 19900000000@example.invalid', 'ops@host.199 0000 0000', 'ops@host.199-0000 0000'])
 def test_builtin_masks_merge_overlapping_contacts(contact):
@@ -147,3 +148,14 @@ def test_merge_chained_overlaps_across_streams():
         [(4, 8, 'custom'), (11, 15, 'custom')],
     ]
     assert list(_merge_spans(streams)) == [(1, 15, '[已遮蔽]')]
+
+def test_custom_terms_merge_overlaps_and_match_longest_prefix():
+    policy = {'redact_terms': ['ab', 'abcd', 'abce', 'def', 'abcde']}
+    assert redact_text('ABCDef / AbCe / ab', policy) == '[已遮蔽] / [已遮蔽] / [已遮蔽]'
+    assert redact_text('客户ABCDef / AbCe / ab', policy) == '客户[已遮蔽] / [已遮蔽] / [已遮蔽]'
+
+
+def test_custom_terms_match_regex_characters_literally():
+    policy = {'redact_terms': ['a.b', 'a+b', '[ops]', '客户(甲)']}
+    assert redact_text('A.B a+b axb [OPS] 客户(甲)', policy) == '[已遮蔽] [已遮蔽] axb [已遮蔽] [已遮蔽]'
+    assert redact_text('a.b [ops]', {'redact_terms': []}) == 'a.b [ops]'

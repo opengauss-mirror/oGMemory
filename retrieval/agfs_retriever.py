@@ -40,7 +40,12 @@ from retrieval.context_reader import (
     project_memory_unit,
 )
 from retrieval.identity import canonical_uri, memory_unit_key
-from retrieval.owner_scope import canonical_owner_space, expand_owner_space_aliases
+from retrieval.owner_scope import (
+    canonical_owner_space,
+    expand_owner_space_aliases,
+    is_inaccessible_owner_space,
+    retrieval_owner_roots,
+)
 from retrieval.query_planner import QueryPlanner, sanitize_query
 from retrieval.result_ranker import is_temporal_query
 from retrieval.trace import RetrievalTrace, StageTrace, TraceTimer, search_phase
@@ -152,14 +157,8 @@ def _roots(ctx: RequestContext, context_type: str) -> list[str]:
     account = f"ctx://{ctx.account_id}"
     if context_type == "RESOURCE":
         return [f"{account}/resources"]
-    roots = []
-    if ctx.user_id:
-        roots.append(f"{account}/users/{ctx.user_id}/memories")
-    if ctx.agent_id:
-        roots.append(f"{account}/agents/{ctx.agent_id}/memories")
-        if context_type == "SKILL":
-            roots.append(f"{account}/agents/{ctx.agent_id}/skills")
-    return roots
+    user_roots, agent_roots, skill_roots = retrieval_owner_roots(ctx, single_agent=True, trailing_slash=False)
+    return [*user_roots, *agent_roots, *(skill_roots if context_type == "SKILL" else [])]
 
 
 class AGFSRetrieval:
@@ -327,6 +326,7 @@ class AGFSRetrieval:
         target_uri: str | None = None,
         session_archive: dict | None = None,
         hints: dict | None = None,
+        rank_by_score: bool = False,
         score_threshold: float | None = None,
         mode: str = RetrieverMode.QUICK,
         fill_content_for_top_k: int = 0,
@@ -357,7 +357,8 @@ class AGFSRetrieval:
         plans = [(item, _LiteralQuery(item.text)) for item in typed_queries]
         literal_plans = [(typed, literal, None) for typed, literal in plans]
         roots = [target] if target else list(dict.fromkeys(
-            root for item in typed_queries for root in _roots(ctx, item.context_type)
+            root for item in typed_queries if not is_inaccessible_owner_space(item.owner_space)
+            for root in _roots(ctx, item.context_type)
         ))
         threshold = self._config.default_score_threshold if score_threshold is None else score_threshold
         limit = final_top_k if final_top_k is not None else (top_k or self._config.default_top_k)
@@ -475,7 +476,7 @@ class AGFSRetrieval:
             identities = set()
             reason = "openGauss BM25 match" if native is not None else "AGFS literal match"
             index_order = ({uri: order for order, uri in enumerate(indexed or ())}
-                           if self._fts_bm25 and not projected_content else {})
+                           if self._fts_bm25 and not projected_content and not rank_by_score else {})
             for score, uri, node, literal in sorted(
                 matches,
                 key=lambda match: (index_order.get(match[1], len(index_order)), -match[0], match[1],
