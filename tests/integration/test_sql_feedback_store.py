@@ -577,7 +577,7 @@ def test_sql_worker_rebuilds_before_publishing_shared_unit(db):
     from unittest.mock import patch
 
     from commit.sql_outbox_store import SQLOutboxStore
-    from server.memory_service import MemoryService
+    from server.memory_service import MemoryService, _storage_selection
     from server.sql_control_plane_store import SQLControlPlaneStore
     from server.tenant_admin import TenantAdminService
 
@@ -623,6 +623,7 @@ def test_sql_worker_rebuilds_before_publishing_shared_unit(db):
         agent_shared_mode="user",
         agent_shared_list=[ctx.agent_id, "reader"],
     )
+    service._startup_storage_selection = _storage_selection(service._cfg)
     store = SQLFeedbackStore(service._sql_pool, ensure=False, cfg=service._cfg)
     assert store.utilities(ctx, as_of=AT, minimum=1) == []
     worker = service._create_outbox_worker(None)

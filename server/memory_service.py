@@ -173,8 +173,8 @@ logger = logging.getLogger("ogmem.service")
 _COMPOSE_SEARCH_POOL = ThreadPoolExecutor(max_workers=8, thread_name_prefix="compose-search")
 
 
-class _SQLStorageUnavailable(RuntimeError):
-    """Required SQL configuration or adapter is missing, before any connection attempt."""
+class _StorageUnavailable(RuntimeError):
+    """The configured storage cannot be used by this service instance."""
 
 
 def _ambiguous_pending_replay(pending, messages, client_request_id):
@@ -360,6 +360,10 @@ def _uses_shared_agfs(cfg: OgMemConfig) -> bool:
     return cfg.storage_backend == "agfs" and cfg.shared_spaces_enabled
 
 
+def _storage_selection(cfg: OgMemConfig) -> tuple[str, bool]:
+    return validate_storage_backend(cfg.storage_backend), _uses_shared_agfs(cfg)
+
+
 def _check_shared_agfs_storage(cfg):
     if not _uses_shared_agfs(cfg):
         return
@@ -401,17 +405,21 @@ def _serialize_lazy_initialization(attribute: str, *, check_cached_storage: bool
     def _decorate(method):
         @wraps(method)
         def _wrapped(self, *args, **kwargs):
-            if getattr(self, attribute, None) is not None:
-                if check_cached_storage:
-                    self._require_configured_sql_ready()
-                return method(self, *args, **kwargs)
-            with self._init_lock:
-                admission = getattr(self, "_admission", None)
-                if (admission is not None and getattr(self, attribute, None) is None
-                        and attribute in {"_sql_pool", "_vector_index", "_trace_event_store", "_scene_manager"}):
-                    with admission.scope(write=True):
+            cached = getattr(self, attribute, None)
+            if cached is None:
+                with self._init_lock:
+                    cached = getattr(self, attribute, None)
+                    admission = getattr(self, "_admission", None)
+                    if (admission is not None and cached is None
+                            and attribute in {"_sql_pool", "_vector_index", "_trace_event_store", "_scene_manager"}):
+                        with admission.scope(write=True):
+                            return method(self, *args, **kwargs)
+                    if cached is None or not check_cached_storage:
                         return method(self, *args, **kwargs)
-                return method(self, *args, **kwargs)
+            if check_cached_storage:
+                self._require_configured_sql_ready()
+                return cached
+            return method(self, *args, **kwargs)
 
         return _wrapped
 
@@ -906,6 +914,7 @@ class MemoryService:
         defer_start=False,
     ):
         cfg = config or get_config()
+        self._startup_storage_selection = _storage_selection(cfg)
         if cfg.sql_worker_connection_string and (cfg.storage_backend == "sql" or cfg.shared_spaces_enabled):
             from fs.sql_adapter.resource_identity import validate_sql_role_targets
             validate_sql_role_targets(cfg)
@@ -1278,24 +1287,29 @@ class MemoryService:
     def _use_sql(self) -> bool:
         return self._cfg.storage_backend == "sql"
 
+    def _checked_storage_backend(self) -> str:
+        selection = _storage_selection(self._cfg)
+        if selection != self._startup_storage_selection:
+            raise _StorageUnavailable("Storage backend changed. Please restart the service to apply the new configuration.")
+        return selection[0]
+
     def _select_agfs_backend(self) -> bool:
-        """Recheck mutable configuration before dispatching to the optional AGFS adapter."""
-        return validate_storage_backend(self._cfg.storage_backend) == "agfs" and _HAS_AGFS
+        return self._checked_storage_backend() == "agfs" and _HAS_AGFS
 
     def _require_configured_sql_ready(self) -> None:
         """Check required SQL storage or shared metadata before dispatching a store."""
-        validate_storage_backend(self._cfg.storage_backend)
+        self._checked_storage_backend()
         if not self._use_sql_metadata:
             return
         if not _HAS_SQL:
-            raise _SQLStorageUnavailable("SQL backend configured but SQL adapter is unavailable")
+            raise _StorageUnavailable("SQL backend configured but SQL adapter is unavailable")
         if not (self._cfg.sql_connection_string or "").strip():
-            raise _SQLStorageUnavailable("SQL backend configured but sql_connection_string is empty")
+            raise _StorageUnavailable("SQL backend configured but sql_connection_string is empty")
 
     def _get_shared_sql_pool(self, *, deadline=None):
         """Create the shared pool within the caller's optional acquisition budget."""
-        self._require_configured_sql_ready()
         if self._sql_pool is not None:
+            self._require_configured_sql_ready()
             return self._sql_pool
         from fs.sql_adapter.pool import SharedConnectionPool, remaining_seconds
         acquired = (self._init_lock.acquire() if deadline is None
@@ -1303,6 +1317,7 @@ class MemoryService:
         if not acquired:
             raise TimeoutError("SQL pool initialization deadline elapsed")
         try:
+            self._require_configured_sql_ready()
             if self._sql_pool is None and _HAS_SQL and self._cfg.sql_connection_string:
                 schema_dsn = self._cfg.sql_schema_connection_string
                 schema_options = {"schema_connection_string": schema_dsn} if schema_dsn else {}
@@ -1611,7 +1626,7 @@ class MemoryService:
                     max_turn_events=self._cfg.trace_max_turn_events,
                 )
                 self._trace_store_unsupported_error = None
-            except _SQLStorageUnavailable:
+            except _StorageUnavailable:
                 raise
             except ValueError as exc:
                 self._trace_store_unsupported_error = str(exc)
@@ -5354,7 +5369,7 @@ class MemoryService:
                     pool=self._get_shared_sql_pool(),
                 )
                 return self._archive_store
-            except _SQLStorageUnavailable:
+            except _StorageUnavailable:
                 raise
             except Exception as exc:
                 logger.error("Failed to create SQL archive store: %s", exc)

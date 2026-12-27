@@ -57,7 +57,6 @@ def test_m3_backend_selects_sql_dialect(monkeypatch, backend, dialect):
 @pytest.mark.parametrize("source", ["constructor", "yaml", "env", "vector_dsn_fallback", "equivalent_dsn"])
 @pytest.mark.parametrize("engine", ["opengauss", "postgresql"])
 def test_omitted_storage_dialect_reaches_shared_engine(monkeypatch, source, engine):
-    from threading import RLock
     from providers import unified_config as uc
     from server.memory_service import MemoryService
 
@@ -83,8 +82,7 @@ def test_omitted_storage_dialect_reaches_shared_engine(monkeypatch, source, engi
             data["vector_db"]["connection_string"] += " application_name=retrieval"
         monkeypatch.setattr(uc, "_load_yaml", lambda path: data)
         config = uc.OgMemConfig.load("unused.yaml")
-    service = MemoryService.__new__(MemoryService)
-    service._cfg, service._sql_pool, service._init_lock = config, None, RLock()
+    service = MemoryService(config, defer_start=True)
     connection = MagicMock()
     connection.poll.return_value = 0
     connection.cursor.return_value.__enter__.return_value.fetchone.return_value = (engine + " 16.0",)

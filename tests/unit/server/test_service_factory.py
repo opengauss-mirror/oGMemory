@@ -198,6 +198,44 @@ def test_cached_storage_checks_current_config_before_reuse(tmp_path, monkeypatch
             changed.setattr(cfg, "storage_backend", "unknown")
             with pytest.raises(ValueError, match="storage.backend"):
                 factory()
+        with monkeypatch.context() as changed:
+            changed.setattr(cfg, "storage_backend", "sql" if backend == "agfs" else "agfs")
+            changed.setattr(cfg, "sql_connection_string", "host=storage dbname=test")
+            with pytest.raises(RuntimeError, match="restart"):
+                factory()
+            health = service.health()
+            assert health["status"] == "error" and "restart" in health["error"]
         assert factory() is store
     finally:
         close_service(service)
+
+
+def test_storage_cache_filled_while_waiting_for_lock_is_validated(monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+    from types import SimpleNamespace
+
+    cfg = OgMemConfig(provider="mock", vector_db_type="memory")
+    service = MemoryService(cfg, defer_start=True)
+    monkeypatch.setattr("server.memory_service.create_agfs_client", lambda *a, **kw: SimpleNamespace())
+    lock = service._init_lock
+    waiting = Event()
+
+    class ObservedLock:
+        def __enter__(self):
+            waiting.set()
+            lock.acquire()
+
+        def __exit__(self, *args):
+            lock.release()
+
+    monkeypatch.setattr(service, "_init_lock", ObservedLock())
+    with ThreadPoolExecutor(max_workers=1) as workers, monkeypatch.context() as changed:
+        with lock:
+            caller = workers.submit(service.get_control_plane_store)
+            assert waiting.wait(5)
+            store = service.get_control_plane_store()
+            changed.setattr(cfg, "storage_backend", "unknown")
+        with pytest.raises(ValueError, match="storage.backend"):
+            caller.result(timeout=5)
+    assert service.get_control_plane_store() is store
