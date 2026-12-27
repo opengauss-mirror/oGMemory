@@ -30,6 +30,11 @@ from core.models import ContextNode, IndexRecord, OutboxEvent, RequestContext
 logger = get_logger(__name__)
 _AGENT_PROCESSING_LEASE = ContextVar("agent_processing_lease", default=None)
 _PROCESSING_LEASES = ContextVar("outbox_processing_leases", default=None)
+_PREPARED_MEMORY = re.compile(r"\.prepare-[a-f0-9-]{36}\.json")
+
+
+def prepared_memory_name(event_id: str) -> str:
+    return f".prepare-{event_id}.json"
 
 
 class OutboxPublishOutcomeUnknownError(RuntimeError):
@@ -306,6 +311,64 @@ class OutboxStore:
             raise
         self._rm_if_present(completed)
         return True
+
+    @contextmanager
+    def memory_publication(self, uri: str):
+        """Keep the scanner from retiring a preparation before metadata commits."""
+        self._check_agent_lease()
+        with self.processing_lock(uri, timeout_seconds=5):
+            yield
+
+    def register_prepared_memory(self, event: OutboxEvent, ctx: RequestContext) -> bool:
+        """Leave the durable preparation for polling if registration is unconfirmed."""
+        try:
+            self.register_once(event, ctx)
+        except Exception:
+            logger.warning("Memory committed with pending projection %s", event.event_id, exc_info=True)
+            return False
+        path = self._uri_to_agfs_path(event.uri) + ".outbox/" + prepared_memory_name(event.event_id)
+        try:
+            self._rm_if_present(path)
+        except Exception:
+            logger.warning("Could not retire prepared projection %s", event.event_id, exc_info=True)
+        return True
+
+    def _prepared_memory(self, directory: str, name: str) -> OutboxEvent:
+        event = OutboxEvent(**self._load_event_json(self._client.read(f"{directory}/{name}")))
+        if (event.event_type != EventType.UPSERT_CONTEXT.value
+                or name != prepared_memory_name(event.event_id)
+                or self._uri_to_agfs_path(event.uri) + ".outbox" != directory):
+            raise ValueError("prepared memory event identity differs from its path")
+        return event
+
+    def _needs_registration(self, event: OutboxEvent) -> bool:
+        return (self._fs.memory_projection_committed(event)
+                and self.get_event_status(event.uri, event.event_id) is None)
+
+    def _recover_memory(self, directory: str, name: str) -> str | None:
+        """Recheck under the writer's lease so cancellation and DONE win."""
+        event = self._prepared_memory(directory, name)
+        path = f"{directory}/{name}"
+        with self.processing_lock(event.uri):
+            published = None
+            if self._needs_registration(event):
+                self._client.stat(path)  # It may have been cancelled while acquiring the lease.
+                self.persist_event(event)
+                published = event.event_id + ".json"
+            self._rm_if_present(path)
+            return published
+
+    def _try_recover_memory(self, directory: str, name: str) -> str | None:
+        if not _PREPARED_MEMORY.fullmatch(name):
+            return None
+        try:
+            return self._recover_memory(directory, name)
+        except (ConcurrentModificationError, TimeoutError):
+            return None
+        except Exception as exc:
+            if not self._is_not_found_error(exc):
+                logger.warning("Could not recover %s", name, exc_info=True)
+            return None
 
     def register_write(
         self,
@@ -807,7 +870,7 @@ class OutboxStore:
         for entry in entries:
             name = str(entry.get("name", "")).rsplit("/", 1)[-1]
             is_dir = entry.get("is_dir", entry.get("isDir", False))
-            if is_dir or not name.endswith(".json") or name.startswith("."):
+            if is_dir or not name.endswith(".json") or (name.startswith(".") and not _PREPARED_MEMORY.fullmatch(name)):
                 continue
             event_path = outbox_dir + "/" + name
             try:
@@ -830,7 +893,8 @@ class OutboxStore:
             self._rm_if_present(event_path)
             self._rm_if_present(outbox_dir + "/" + event_id + ".processing")
             self._finish_lexical_pending(node_uri, event_id)
-            cancelled.append(event_id)
+            if event_id not in cancelled:
+                cancelled.append(event_id)
         return cancelled
 
     def is_event_current(self, event_id: str, node_uri: str | None = None) -> bool:
@@ -1183,7 +1247,11 @@ class OutboxStore:
             path = self._uri_to_agfs_path(node_uri) + ".outbox"
             if not event_id or any(char in event_id for char in ("/", "\\", ".")):
                 raise ValueError("event identity must be a path component")
-            self._collect_outbox_events(path, [{"name": event_id + ".json"}], results)
+            entries = [{"name": event_id + ".json"}]
+            before = len(results)
+            self._collect_outbox_events(path, entries, results)
+            if len(results) == before and self._try_recover_memory(path, prepared_memory_name(event_id)):
+                self._collect_outbox_events(path, entries, results)
         return results
 
     def count_unfinished(self, account_id: str | None = None, *, event_type: str | None = None) -> dict[str, int]:
@@ -1254,11 +1322,13 @@ class OutboxStore:
 
     @staticmethod
     def _is_atomic_resource_staging_directory(name: str) -> bool:
-        """Return whether ``name`` is a hidden atomic code publish tree."""
+        """Skip processing leases and unpublished code or memory creates."""
 
         if re.fullmatch(r"\.outbox-processing-[0-9a-f]{64}\.resource-mutation-lock(?:-[0-9a-f]{32})?", name):
             return True
         prefix, separator, token = name.rpartition(".resource-create-")
+        if not separator:
+            prefix, separator, token = name.rpartition(".create-")
         return bool(
             separator
             and prefix.startswith(".")
@@ -1306,6 +1376,15 @@ class OutboxStore:
         for entry in entries:
             name = str(entry.get("name", "")).rsplit("/", 1)[-1]
             is_dir = bool(entry.get("is_dir", entry.get("isDir", False)))
+            if not is_dir and _PREPARED_MEMORY.fullmatch(name):
+                try:
+                    event = self._prepared_memory(outbox_path, name)
+                    if event_type in (None, event.event_type) and self._needs_registration(event):
+                        counts["pending"] += 1
+                except Exception as exc:
+                    if not self._is_not_found_error(exc):
+                        raise
+                continue
             if is_dir or not name.endswith(".json") or name.startswith("."):
                 continue
             event_id = name[:-5]
@@ -1352,6 +1431,10 @@ class OutboxStore:
                     ev_entries = self._client.ls(child_path + "/")
                 except Exception:
                     continue
+                for item in list(ev_entries):
+                    published = self._try_recover_memory(child_path, item.get("name", ""))
+                    if published:
+                        ev_entries.append({"name": published})
                 self._collect_outbox_events(child_path, ev_entries, results)
             elif (
                 is_dir

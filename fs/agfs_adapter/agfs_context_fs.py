@@ -2321,7 +2321,29 @@ class AGFSContextFS:
             return raw.encode("utf-8")
         raise RuntimeError(f"invalid AGFS file payload: {path}")
 
+    def memory_projection_committed(self, event: OutboxEvent) -> bool:
+        metadata = self._read_existing_meta(self._uri_to_agfs_path(event.uri))
+        return (metadata.get("uri") == event.uri and metadata.get("context_type") == "MEMORY"
+                and metadata.get("status") == NodeStatus.ACTIVE.value
+                and metadata.get("_projection_event_id") == event.event_id)
+
+    def write_memory_with_projection(
+        self, node: ContextNode, ctx: RequestContext, event: OutboxEvent, outbox,
+    ) -> bool:
+        """Bind a prepared UPSERT to the same commit point as the memory."""
+        self._validate_write_access(node.uri, ctx)
+        if (node.context_type != "MEMORY" or event.uri != node.uri
+                or event.event_type != "UPSERT_CONTEXT" or str(uuid.UUID(event.event_id)) != event.event_id):
+            raise ValueError("expected a memory UPSERT for this node")
+        with outbox.memory_publication(node.uri):
+            self._write_node(node, ctx, projection=event)
+            return outbox.register_prepared_memory(event, ctx)
+
     def write_node(self, node: ContextNode, ctx: RequestContext) -> None:
+        self._validate_write_access(node.uri, ctx)
+        self._write_node(node, ctx)
+
+    def _write_node(self, node: ContextNode, ctx: RequestContext, *, projection: OutboxEvent | None = None) -> None:
         """Write a node to AGFS with atomic 4-step write order.
 
         Write order (strictly enforced, Repair Job depends on this):
@@ -2337,8 +2359,6 @@ class AGFSContextFS:
         Raises:
             AccessDeniedError: If account_id doesn't match URI prefix
         """
-        # Step 0: Access control check
-        self._validate_write_access(node.uri, ctx)
         if self.dreaming_enabled and (relations := node.metadata.get("_relations")):
             from fs.agfs_adapter.dreaming import bind_relation_target
 
@@ -2357,7 +2377,7 @@ class AGFSContextFS:
         final_node_path = self._uri_to_agfs_path(node.uri)
         create_only = expected_version == 0
         if expected_version is not None and not create_only:
-            self._replace_node(final_node_path, node, expected_version)
+            self._replace_node(final_node_path, node, expected_version, projection=projection)
             if self._on_node_change is not None:
                 self._on_node_change(node.uri)
             return
@@ -2381,7 +2401,7 @@ class AGFSContextFS:
                 with self.session_recovery_lock(node.uri, ctx) as lease:
                     self._write_node_files(node_path, node, expected_version, mutation_lease=lease)
             else:
-                self._write_node_files(node_path, node, expected_version)
+                self._write_node_files(node_path, node, expected_version, projection=projection)
             if create_only:
                 try:
                     self._client.mv(
@@ -2416,6 +2436,7 @@ class AGFSContextFS:
         node: ContextNode,
         expected_version: int,
         *,
+        projection: OutboxEvent | None = None,
         update_metadata: Callable[[dict], None] | None = None,
     ) -> None:
         """Publish a version-checked replacement through an atomic metadata swap."""
@@ -2494,6 +2515,7 @@ class AGFSContextFS:
                     final_node_path,
                     node,
                     expected_version,
+                    projection=projection,
                     meta_path=temporary_meta_path,
                     existing_meta=metadata,
                 )
@@ -2711,6 +2733,7 @@ class AGFSContextFS:
         node: ContextNode,
         expected_version: int | None,
         *,
+        projection: OutboxEvent | None = None,
         meta_path: str | None = None,
         existing_meta: dict | None = None,
         mutation_lease: _ResourceMutationLease | None = None,
@@ -2759,6 +2782,22 @@ class AGFSContextFS:
                             and stored_meta.get("uri") == node.uri
                             and stored_meta.get("session_state_layout") == layout)
 
+        if projection is not None:
+            from commit.outbox_store import prepared_memory_name, serialize_outbox_event
+
+            # Stage before changing any payload. Only the committed metadata
+            # authorizes promotion, including after a lost write response.
+            directory = node_path + self.DIR_OUTBOX
+            self._mkdir_p(directory)
+            prepared = directory + "/" + prepared_memory_name(projection.event_id)
+            temporary = prepared + ".tmp"
+            try:
+                self._client.write(temporary, serialize_outbox_event(projection))
+                self._client.mv(temporary, prepared)
+            except Exception:
+                self._remove_file_if_present(temporary)
+                raise
+
         # Step ①: Write content.md (largest file, do first)
         # If this fails, no .meta.json exists, node doesn't exist → skip in repair
         write_file(content_path, node.content)
@@ -2778,6 +2817,8 @@ class AGFSContextFS:
         meta = self._build_node_metadata(
             node, expected_version, existing_meta=stored_meta if isinstance(stored_meta, dict) else None,
         )
+        if projection is not None:
+            meta["_projection_event_id"] = projection.event_id
         if layout is not None:
             meta["session_state_layout"] = layout
         meta_json = json.dumps(meta, ensure_ascii=False, indent=2)
