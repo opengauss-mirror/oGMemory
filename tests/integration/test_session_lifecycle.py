@@ -237,7 +237,11 @@ class TestMemoryServiceSessionIntegration:
             service._llm = FastSummaryLLM()
             yield service
         finally:
-            service.shutdown()
+            for _ in range(2):
+                if service.shutdown(join_timeout=5):
+                    break
+            else:
+                pytest.fail(f"MemoryService for {account} did not shut down after two 5-second attempts")
 
     def test_after_turn_accumulates(self, service):
         """after_turn adds messages to buffer without committing under threshold."""
