@@ -11,7 +11,7 @@ from datetime import UTC, datetime
 from typing import cast
 
 from commit.archive_builder import ArchiveBuilder
-from commit.outbox_store import OutboxStore
+from commit.outbox_store import OutboxStore, supports_memory_projection
 from commit.policy_router import PolicyRouter
 from commit.write_receipts import (
     WriteDeadlineExceededError,
@@ -27,7 +27,7 @@ from core.errors import (
     ValidationError, WriteCompletionUnconfirmedError, WriteRejectedBeforePersistenceError,
 )
 from core.evidence import DETERMINISTIC_MEMORY_TYPES
-from core.interfaces import LLM, ContextFS, MemoryProjectionFS
+from core.interfaces import LLM, ContextFS
 from core.logging_config import get_logger
 from core.models import CandidateMemory, RequestContext, WriteAction, WritePlan
 from core.operation_deadline import check_deadline, remaining_seconds, write_outcome_confirmation
@@ -495,7 +495,7 @@ class ContextWriter:
                         write_args: tuple[object, ...] = (node, ctx, event)
                     elif (not candidate.write_operation_id and node.context_type == "MEMORY"
                           and event is not None and write_memory is not None
-                          and isinstance(self._fs, MemoryProjectionFS)):
+                          and supports_memory_projection(self._fs)):
                         handles_event = True
                         persist = write_memory
                         write_args = (self._fs, node, ctx, event)

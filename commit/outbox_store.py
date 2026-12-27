@@ -10,6 +10,7 @@ import uuid
 from contextlib import ExitStack, contextmanager, nullcontext
 from contextvars import ContextVar
 from datetime import UTC, datetime
+from typing import TypeGuard
 
 from pyagfs import AGFSClient
 from pyagfs.exceptions import AGFSClientError
@@ -31,6 +32,11 @@ logger = get_logger(__name__)
 _AGENT_PROCESSING_LEASE = ContextVar("agent_processing_lease", default=None)
 _PROCESSING_LEASES = ContextVar("outbox_processing_leases", default=None)
 _PREPARED_MEMORY = re.compile(r"\.prepare-[a-f0-9-]{36}\.json")
+
+
+def supports_memory_projection(fs: object) -> TypeGuard[MemoryProjectionFS]:
+    """Require class-defined methods. Dynamic attributes can satisfy instance protocol checks."""
+    return issubclass(type(fs), MemoryProjectionFS)
 
 
 def prepared_memory_name(event_id: str) -> str:
@@ -331,7 +337,7 @@ class OutboxStore:
         return True
 
     def _projection_storage(self) -> MemoryProjectionFS:
-        if not isinstance(self._fs, MemoryProjectionFS):
+        if not supports_memory_projection(self._fs):
             raise TypeError("memory recovery requires a projection-aware storage adapter")
         return self._fs
 
