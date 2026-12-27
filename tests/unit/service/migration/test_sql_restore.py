@@ -1,5 +1,6 @@
 """SQL-specific migration constraints and relation mirror write cost."""
 
+import re
 from contextlib import contextmanager
 from unittest.mock import MagicMock
 
@@ -324,20 +325,17 @@ def sql_reader(monkeypatch, rows, *, dialect="opengauss", mode="A"):
         probes["SELECT rolsuper FROM pg_roles WHERE rolname = current_user"] = (True,)
 
     source = rows.copy()
-    selects, inserts = {}, {}
+    selects = {}
     for table, fields in (("context_nodes", NODE_FIELDS), ("session_archives", ARCHIVE_FIELDS),
                           ("relation_edges", EDGE_FIELDS)):
         selects[f"SELECT {','.join(fields)} FROM {table}"] = table, fields
-        columns = (*fields, "account_id") if table == "relation_edges" else fields
-        placeholders = ",".join(["%s"] * len(columns))
-        inserts[f"INSERT INTO {table} ({','.join(columns)}) VALUES ({placeholders})"] = table, columns
 
     @contextmanager
     def cursor(name=None):
         cur = MagicMock()
 
         def execute(query, params=None):
-            query = query.strip()
+            query = " ".join(query.split())
             if query in probes:
                 assert params is None
                 cur.fetchone.side_effect = [probes[query]]
@@ -357,16 +355,23 @@ def sql_reader(monkeypatch, rows, *, dialect="opengauss", mode="A"):
                 "set_config('app.scope_mode', 'system_worker', true), set_config('app.owner_spaces', '{}', true)"
             ):
                 assert params == ("acme",)
-            elif query in inserts:
-                table, columns = inserts[query]
+            elif insert := re.fullmatch(r"INSERT INTO (\w+)\s*\(([^)]+)\)\s*VALUES\s*\(([^)]+)\)", query):
+                table, fields, values = insert.groups()
+                assert table in source
+                columns = [field.strip() for field in fields.split(",")]
+                assert [value.strip() for value in values.split(",")] == ["%s"] * len(columns)
                 bound = [value.adapted if isinstance(value, Json) else value for value in params]
                 expected = {**source[table], "account_id": "acme"}
+                assert sorted(columns) == sorted(expected)
                 assert bound == ["" if expected[key] is None else expected[key] for key in columns]
                 rows[table] = {
                     key: None if mode == "A" and value == "" else value
                     for key, value in zip(columns, bound, strict=True)
                 }
-            elif query == "UPDATE context_nodes SET relations=%s::jsonb WHERE uri=%s AND account_id=%s":
+            elif re.fullmatch(
+                r"UPDATE context_nodes SET relations\s*=\s*%s\s*::\s*jsonb WHERE uri\s*=\s*%s AND account_id\s*=\s*%s",
+                query,
+            ):
                 edges, uri, account = params
                 assert (uri, account) == (rows["context_nodes"]["uri"], "acme")
                 assert edges.adapted == [dict(source["relation_edges"], reason="")]
