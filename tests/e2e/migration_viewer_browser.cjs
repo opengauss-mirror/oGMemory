@@ -601,6 +601,41 @@ for (const directoryFailure of [true, false]) {
   });
 }
 
+const billingEndpoint = endpoint => url => url.pathname === '/api/v1/billing/' + endpoint;
+const rawUsage = url => billingEndpoint('usage')(url) && url.searchParams.get('granularity') === 'raw';
+
+async function mockBilling(page) {
+  // Register defaults first so each scenario can override just the relevant reads.
+  const defaults = {
+    pricing: {rules:[]}, summary: {breakdown:[]}, quota: {}, usage: {total_credits:10,series:[]},
+  };
+  for (const [endpoint, json] of Object.entries(defaults)) {
+    await page.route(billingEndpoint(endpoint), route => route.fulfill({json}));
+  }
+}
+
+async function trackBillingSubmit(page) {
+  // Both form handlers await the reload before their returned promise settles.
+  await page.addInitScript(() => {
+    const register = HTMLFormElement.prototype.addEventListener;
+    HTMLFormElement.prototype.addEventListener = function(type, listener, options) {
+      if (type !== 'submit' || !['billing-rate-form', 'billing-topup-form'].includes(this.id))
+        return register.call(this, type, listener, options);
+      return register.call(this, type, async function(event) {
+        window.billingSubmitFinished = false;
+        await listener.call(this, event);
+        window.billingSubmitFinished = true;
+      }, options);
+    };
+  });
+}
+
+async function finishBillingReload(page, pending, request) {
+  assert.equal(await page.evaluate(() => window.billingSubmitFinished), false);
+  await pending.releaseAndWait(request);
+  await page.waitForFunction(() => window.billingSubmitFinished, null, {timeout:requestTimeout});
+}
+
 for (const focusCase of ['success', 'failed', 'no-dialog', 'hidden-view']) {
   test('migration restores focus only when closing a visible billing detail / ' + focusCase, async t => {
     const migration = pausedMigration(t, 'billing-target-change');
@@ -612,13 +647,8 @@ for (const focusCase of ['success', 'failed', 'no-dialog', 'hidden-view']) {
       return route.fulfill({json:{account_id:'test',user_id:migration.completed ? 'updated-user' : 'tester',
         agents:[],role:'ROOT',role_control_active:true,billing_enabled:true}});
     });
-    const apiEndpoint = endpoint => url => url.pathname === '/api/v1/billing/' + endpoint;
-    await page.route(apiEndpoint('pricing'), route => route.fulfill({json:{rules:[]}}));
-    await page.route(apiEndpoint('summary'), route => route.fulfill({json:{breakdown:[]}}));
-    await page.route(apiEndpoint('quota'), route => route.fulfill({json:{}}));
-    await page.route(apiEndpoint('usage'), route => {
-      const raw = new URL(route.request().url()).searchParams.get('granularity') === 'raw';
-      if (!raw) return route.fulfill({json:{total_credits:10,series:[]}});
+    await mockBilling(page);
+    await page.route(rawUsage, route => {
       const name = migration.completed ? 'new-user' : 'old-user';
       return route.fulfill({json:{events:[{event_id:name,user_id:name,meter_key:'op.memory.search'}]}});
     });
@@ -677,19 +707,17 @@ for (const submitting of [false, true, 'before', 'conflict']) test('migration pr
   await page.route(url => url.pathname === '/api/v1/memory-viewer/scope', route =>
     route.fulfill({json:{account_id:'test',user_id:'tester',agents:[],role:'ROOT',
       role_control_active:true,billing_enabled:true}}));
-  const apiEndpoint = endpoint => url => url.pathname === '/api/v1/billing/' + endpoint;
+  await mockBilling(page);
   const capability = {id:'op.memory.search',label:'search',quota_exempt:false};
   const rule = {editable:true,editable_governance:true,rate_card_id:'test-card',
     meter_key:capability.id,billing_mode:'*',sub_operation:'*',version:1,unit_label:'次',
     metric:'calls',editable_metrics:['calls','chars'],base_credits_decimal:'1',
     unit_step_decimal:'1',step_credits_decimal:'1',formula:'stable-rule'};
-  await page.route(apiEndpoint('pricing'), route => {
+  await page.route(billingEndpoint('pricing'), route => {
     pricingReads++;
     return route.fulfill({json:{rate_card_version:1,rules:[rule],capabilities:[capability]}});
   });
-  await page.route(apiEndpoint('summary'), route => route.fulfill({json:{breakdown:[]}}));
-  await page.route(apiEndpoint('usage'), route => route.fulfill({json:{total_credits:10,series:[]}}));
-  await page.route(apiEndpoint('quota'), route => route.fulfill({json:{}}));
+  await trackBillingSubmit(page);
   await page.reload();
   await page.locator('#hierarchy-tree').getByText('tester', {exact:true}).waitFor();
   await migration.open(page);
@@ -719,7 +747,7 @@ for (const submitting of [false, true, 'before', 'conflict']) test('migration pr
   const beforeMigration = submitting === 'before' || submitting === 'conflict';
   let pendingReload, reloadRequest;
   if (beforeMigration) {
-    pendingReload = await pauseNextRequest(t, page, apiEndpoint('pricing'),
+    pendingReload = await pauseNextRequest(t, page, billingEndpoint('pricing'),
       route => route.fulfill({json:{rate_card_version:1,rules:[{...rule,formula:'late-rate'}],capabilities:[capability]}}));
     reloadRequest = await pendingReload.captureDuring(() => releaseWrite());
   }
@@ -744,8 +772,7 @@ for (const submitting of [false, true, 'before', 'conflict']) test('migration pr
   assert.equal(await page.locator('#billing-rate-base').inputValue(), '42');
   assert.equal(pricingReads, before + Number(Boolean(submitting)));
   if (pendingReload) {
-    await pendingReload.releaseAndWait(reloadRequest);
-    await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+    await finishBillingReload(page, pendingReload, reloadRequest);
     assert.equal(await pricing.getByText('late-rate').count(), 0);
   }
 });
@@ -763,22 +790,20 @@ for (const beforeMigration of [false, true, 'pricing']) test('billing topup relo
   await page.route(url => url.pathname === '/api/v1/memory-viewer/scope', route =>
     route.fulfill({json:{account_id:'test',user_id:'tester',agents:[],role:'ROOT',
       role_control_active:true,billing_enabled:true}}));
-  const apiEndpoint = endpoint => url => url.pathname === '/api/v1/billing/' + endpoint;
+  await mockBilling(page);
   let pricingReads = 0;
   const rule = {editable:true,rate_card_id:'test-card',meter_key:'op.memory.search',billing_mode:'*',
     sub_operation:'*',version:1,unit_label:'次',metric:'calls',editable_metrics:['calls'],
     base_credits_decimal:'1',unit_step_decimal:'1',step_credits_decimal:'1',formula:'stable-rate'};
-  await page.route(apiEndpoint('pricing'), route => {
+  await page.route(billingEndpoint('pricing'), route => {
     pricingReads++;
     return route.fulfill({json:{rules:[rule]}});
   });
-  await page.route(apiEndpoint('summary'), route => route.fulfill({json:{breakdown:[]}}));
-  await page.route(apiEndpoint('usage'), route => route.fulfill({json:{total_credits:10,series:[]}}));
-  await page.route(apiEndpoint('quota'), route => route.fulfill({json:{}}));
-  await page.route(apiEndpoint('ledger'), route => {
+  await page.route(billingEndpoint('ledger'), route => {
     walletReads++;
     return route.fulfill({json:{quota:{balance_credits:balance},ledger:{entries:[]}}});
   });
+  await trackBillingSubmit(page);
   await page.reload();
   await page.locator('#hierarchy-tree').getByText('tester', {exact:true}).waitFor();
   await migration.open(page);
@@ -806,7 +831,7 @@ for (const beforeMigration of [false, true, 'pricing']) test('billing topup relo
   ]);
   let pendingReload, reloadRequest;
   if (beforeMigration === true) {
-    pendingReload = await pauseNextRequest(t, page, apiEndpoint('ledger'),
+    pendingReload = await pauseNextRequest(t, page, billingEndpoint('ledger'),
       route => route.fulfill({json:{quota:{balance_credits:11},ledger:{entries:[]}}}));
     reloadRequest = await pendingReload.captureDuring(() => releaseWrite());
   }
@@ -839,8 +864,7 @@ for (const beforeMigration of [false, true, 'pricing']) test('billing topup relo
   assert.equal(walletReads, before + 1);
   assert.equal(await page.locator('#billing-topup-amount').inputValue(), '');
   if (pendingReload) {
-    await pendingReload.releaseAndWait(reloadRequest);
-    await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+    await finishBillingReload(page, pendingReload, reloadRequest);
     assert.equal(await wallet.textContent(), '15.000 Credits');
   }
 });
@@ -853,28 +877,27 @@ for (const identityChange of [false, true]) test('historical billing tabs clear 
   await page.route(url => url.pathname === '/api/v1/memory-viewer/scope', route =>
     route.fulfill({json:{account_id:'test',user_id:'tester',agents:[],role:'ROOT',
       role_control_active:true,billing_enabled:true}}));
-  const apiEndpoint = endpoint => url => url.pathname === '/api/v1/billing/' + endpoint;
+  await mockBilling(page);
   const rule = {editable:true,rate_card_id:'test-card',meter_key:'op.memory.search',billing_mode:'*',
     sub_operation:'*',version:1,unit_label:'次',metric:'calls',editable_metrics:['calls'],
     base_credits_decimal:'1',unit_step_decimal:'1',step_credits_decimal:'1',formula:'old-rate'};
   const cursors = [];
   let switched = false;
   const stale = () => migration.completed || switched;
-  await page.route(apiEndpoint('pricing'), route => stale()
+  await page.route(billingEndpoint('pricing'), route => stale()
     ? route.fulfill({status:503,json:{error:'pricing failed'}})
     : route.fulfill({json:{rules:[rule]}}));
-  await page.route(apiEndpoint('summary'), route => stale()
+  await page.route(billingEndpoint('summary'), route => stale()
     ? route.fulfill({status:503,json:{error:'summary failed'}})
     : route.fulfill({json:{breakdown:[]}}));
-  await page.route(apiEndpoint('quota'), route => route.fulfill({json:{limit_credits:100,usage_pct:42}}));
-  await page.route(apiEndpoint('usage'), route => {
+  await page.route(billingEndpoint('quota'), route => route.fulfill({json:{limit_credits:100,usage_pct:42}}));
+  await page.route(rawUsage, route => {
     const params = new URL(route.request().url()).searchParams;
-    if (params.get('granularity') !== 'raw') return route.fulfill({json:{total_credits:10,series:[]}});
     cursors.push(params.get('cursor'));
     return stale() ? route.fulfill({status:503,json:{error:'usage failed'}})
       : route.fulfill({json:{next_cursor:'old-cursor',events:[{event_id:'old-event',user_id:'old-user',meter_key:'op.memory.search'}]}});
   });
-  await page.route(apiEndpoint('ledger'), route => {
+  await page.route(billingEndpoint('ledger'), route => {
     const params = new URL(route.request().url()).searchParams;
     if (stale()) {
       assert.equal(params.get('cursor'), null);
@@ -970,21 +993,14 @@ test('late billing read and export from an invalidated directory cannot restore 
     return route.fulfill({json:{account_id:'test',user_id:imported ? 'updated-user' : 'tester',agents:[],role:'ROOT',
       role_control_active:true,billing_enabled:true}});
   });
-  const apiEndpoint = endpoint => url => url.pathname === '/api/v1/billing/' + endpoint;
-  await page.route(apiEndpoint('pricing'), route => route.fulfill({json:{rules:[]}}));
-  await page.route(apiEndpoint('summary'), route => route.fulfill({json:{breakdown:[]}}));
-  await page.route(apiEndpoint('quota'), route => route.fulfill({json:{}}));
+  await mockBilling(page);
   const usageData = name => ({events:[{event_id:name,user_id:name,meter_key:'op.memory.search'}]});
-  const rawUsage = url => apiEndpoint('usage')(url) && url.searchParams.get('granularity') === 'raw';
-  await page.route(apiEndpoint('usage'), route => {
-    const raw = rawUsage(new URL(route.request().url()));
-    return route.fulfill({json:raw ? usageData(imported ? 'new-user' : 'old-user') : {total_credits:10,series:[]}});
-  });
+  await page.route(rawUsage, route => route.fulfill({json:usageData(imported ? 'new-user' : 'old-user')}));
   await page.reload();
   await page.locator('#hierarchy-tree').getByText('tester', {exact:true}).waitFor();
   await page.locator('.app-sidebar [data-view="billing"]').click();
   await page.locator('#billing-kpi-credits').getByText('10.0 Credits').waitFor();
-  const exportRead = await pauseNextRequest(t, page, apiEndpoint('export'),
+  const exportRead = await pauseNextRequest(t, page, billingEndpoint('export'),
     route => route.fulfill({status:200,contentType:'text/csv',body:'user,credits\nold-user,10'}));
   try {
     const exportRequest = await exportRead.captureDuring(() => page.locator('#billing-export-csv').click());
@@ -1240,6 +1256,60 @@ test('a migration receipt preserves the pending knowledge scope busy state', asy
   await scope.releaseAndWait(request);
   await page.locator('#knowledge-setup').waitFor();
   assert.equal(await refresh.getAttribute('aria-busy'), 'false');
+});
+
+async function switchViewerIdentity(page, key) {
+  await page.locator('#settings-button').click();
+  await page.locator('#api-key-input').fill(key);
+  await page.locator('#save-settings').click();
+  await page.locator('#settings-dialog').waitFor({state:'hidden'});
+}
+
+for (const receipt of ['timestamp', 'import', 'recover']) test('late status only invalidates after identity change / ' + receipt, async t => {
+  const page = await viewer(t, route => route.fulfill({status:403,json:{error:'ROOT required'}}), {}, '/memory-viewer/');
+  await page.locator('.sidebar-connection.online').waitFor();
+  await switchViewerIdentity(page, 'root-key');
+  const data = receipt === 'timestamp' ? {...status([]),latest_successful_import_at:time}
+    : status([{kind:receipt,id:'old-task',status:'succeeded',created_at:time,target_ready:true}]);
+  const old = await pauseNextRequest(t, page, url => url.pathname === '/api/v1/migration/status',
+    route => route.fulfill({json:data}));
+  const request = await old.captureDuring(() => page.getByRole('link', {name:'导入导出'}).click());
+  assert.equal(request.headers()['x-api-key'], 'root-key');
+  await switchViewerIdentity(page, 'member-key');
+  const panel = page.frameLocator('#migration-frame');
+  await panel.locator('#login-panel').waitFor();
+  await old.releaseAndWait(request);
+  await page.waitForFunction(() => migrationTreeInvalidated(), null, {timeout:requestTimeout});
+  assert.equal(await page.evaluate(() => migrationTargetReady), false);
+  assert.equal(await panel.locator('#operations').isVisible(), false);
+  assert.equal(await panel.locator('#history').textContent(), '');
+  await page.locator('.app-sidebar [data-view="memory"]').click();
+  await page.waitForFunction(() => !migrationTreeInvalidated(), null, {timeout:requestTimeout});
+});
+
+test('identity switch clears previous reports before reconnect and on failure', async t => {
+  const exported = {kind:'export',id:'report-1',status:'succeeded',result:{export_path:'/exports/old.tar.gz'}};
+  const page = await viewer(t, route => route.request().headers()['x-api-key'] === 'root-key'
+    ? route.fulfill({json:status([exported])})
+    : route.fulfill({status:403,json:{error:'ROOT required'}}), {}, '/memory-viewer/');
+  await page.locator('.sidebar-connection.online').waitFor();
+  await switchViewerIdentity(page, 'root-key');
+  await page.getByRole('link', {name:'导入导出'}).click();
+  const panel = page.frameLocator('#migration-frame');
+  await panel.locator('#download').waitFor();
+  const pending = await pauseNextRequest(t, page, url => url.pathname === '/api/v1/migration/status',
+    route => route.fulfill({status:503,json:{error:'状态暂不可用'}}));
+  const request = await pending.captureDuring(() => switchViewerIdentity(page, 'member-key'));
+  assert.equal(await panel.locator('#operations').isVisible(), false);
+  await pending.releaseAndWait(request);
+  await panel.locator('#reconnect').waitFor();
+  assert.equal(await panel.locator('#operations').isVisible(), false);
+  for (const id of ['task-context', 'result', 'history', 'export-directory'])
+    assert.equal(await panel.locator('#' + id).textContent(), '');
+  await panel.locator('#reconnect').click();
+  await panel.locator('#login-panel').waitFor();
+  await submitRootLogin(page, panel);
+  await panel.locator('#download').waitFor();
 });
 
 for (const [deniedFirst, oldReady] of [[false, false], [true, false], [true, true]]) test('member refresh after late import / 403 first=' + deniedFirst + ' / old ready=' + oldReady, async t => {

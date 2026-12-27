@@ -202,16 +202,23 @@ window.sharedSpaces = (() => {
   }
 
   function clearMigrationReadState() {
-    clearDraftCopy();
     const id = model.space?.space_id;
-    Object.assign(model, { spaces: [], space: id ? { space_id: id, name: id } : null,
-      scope: {}, page: {}, pagers: {}, members: [], rule: null, source: null, searchActive: false });
+    clearReadState(id ? { space_id: id, name: id } : null, '等待团队空间刷新…');
+  }
+
+  function clearReadState(space, placeholder) {
+    clearDraftCopy();
+    Object.assign(model, { spaces: [], space, scope: {}, page: {}, pagers: {}, members: [],
+      rule: null, source: null, item: null, originalDescription: '', initialTextareaValue: '',
+      principalItems: [], principalQuery: { q: '', kind: '' }, principalSearched: false,
+      principalError: false, searchActive: false });
     model.registry.clear();
     $('#space-list').replaceChildren();
     $('#space-list-pagination').replaceChildren();
     $('#space-tabs').replaceChildren();
     $('#space-header').innerHTML = '<h2>团队空间</h2>';
-    body.innerHTML = '<p class="space-empty">等待团队空间刷新…</p>';
+    body.innerHTML = '<p class="space-empty"></p>';
+    body.firstChild.textContent = placeholder;
   }
 
   let messageTimer;
@@ -449,7 +456,6 @@ window.sharedSpaces = (() => {
   }
 
   function reset() {
-    clearDraftCopy();
     migrationGeneration += 1;
     migrationLoad = null;
     migrationStale = !migrationTargetReady;
@@ -458,16 +464,10 @@ window.sharedSpaces = (() => {
     spaceSession = new AbortController();
     model.epoch += 1;
     model.listSequence += 1;
-    Object.assign(model, { spaces: [], space: null, scope: {}, page: {}, pagers: {}, members: [], rule: null, search: { query: '', mode: 'hybrid' }, searchActive: false });
-    model.registry.clear();
+    model.principalSequence += 1;
+    model.search = { query: '', mode: 'hybrid' };
     model.drafts.clear();
-    $('#space-list').replaceChildren();
-    $('#space-list-pagination').replaceChildren();
-    $('#space-tabs').replaceChildren();
-    $('#space-header').innerHTML = '<h2>团队空间</h2>';
-    body.innerHTML = migrationStale
-      ? '<p class="space-empty">等待团队空间刷新…</p>'
-      : '<p class="space-empty">暂无团队空间</p>';
+    clearReadState(null, migrationStale ? '等待团队空间刷新…' : '暂无团队空间');
     message('');
   }
 

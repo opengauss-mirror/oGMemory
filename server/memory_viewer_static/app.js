@@ -350,43 +350,11 @@ function invalidateMigrationPanels() {
   // Discard responses and UI from the previous migration generation, even if
   // the corresponding view is currently hidden or has an in-flight request.
   invalidateTreeLoad();
-  state.metricsRequestId += 1;
-  state.monitoringRequestId += 1;
-  state.tasksRequestId += 1;
   clearSearchScopes();
   resetScenes();
-  for (const id of ['dashboard-users', 'dashboard-agents', 'dashboard-memories', 'dashboard-skills']) {
-    $('#' + id).textContent = '—';
-  }
-  for (const field of document.querySelectorAll('.model-metrics-grid [id]')) field.textContent = '—';
-  $('#metrics-status').hidden = true;
-  $('#metrics-updated').textContent = '待刷新';
-  $('#metrics-scope').textContent = '当前账户的 LLM、Embedding 与 Decision Token 使用情况。';
-  $('#token-chart-data').hidden = true;
-  $('#token-chart-data .monitoring-table-scroll').replaceChildren();
-  $('#token-trend-chart').innerHTML = '<div class="metrics-empty">等待目录刷新…</div>';
-  state.monitoringData = null;
-  $('#monitoring-status').hidden = true;
-  $('#monitoring-updated').textContent = '';
-  $('#monitoring-summary').removeAttribute('data-status');
-  $('#monitoring-summary').replaceChildren();
-  $('#monitoring-tabs').replaceChildren();
-  elements.monitoringContent.replaceChildren();
-  $('#monitoring-refresh').disabled = false;
-  $('#monitoring-refresh').classList.remove('loading');
-  state.tasks = [];
-  state.tasksSnapshot = '';
-  state.selectedTaskId = '';
-  state.taskRetryEnabled = false;
-  const taskDialog = $('#task-detail-dialog');
-  const restoreTaskFocus = taskDialog.open && state.view === 'tasks' && !elements.tasksView.hidden;
-  if (taskDialog.open) taskDialog.close();
-  elements.tasksPanel.replaceChildren();
-  $('#tasks-pagination').hidden = true;
-  const tasksRefresh = $('#tasks-refresh');
-  tasksRefresh.disabled = false;
-  tasksRefresh.classList.remove('loading');
-  if (restoreTaskFocus) tasksRefresh.focus({ preventScroll: true });
+  invalidateDashboard();
+  invalidateMonitoring();
+  invalidateTasks();
   window.billingPanel?.suspendDirectory?.();
 }
 
@@ -611,6 +579,23 @@ function renderAccounts(accounts, selectedAccount = state.accountId) {
   }).join('');
   elements.account.value = selectedAccount;
   elements.account.disabled = accounts.length <= 1;
+}
+
+function invalidateTasks() {
+  state.tasksRequestId += 1;
+  state.tasks = [];
+  state.tasksSnapshot = '';
+  state.selectedTaskId = '';
+  state.taskRetryEnabled = false;
+  const taskDialog = $('#task-detail-dialog');
+  const restoreTaskFocus = taskDialog.open && state.view === 'tasks' && !elements.tasksView.hidden;
+  if (taskDialog.open) taskDialog.close();
+  elements.tasksPanel.replaceChildren();
+  $('#tasks-pagination').hidden = true;
+  const tasksRefresh = $('#tasks-refresh');
+  tasksRefresh.disabled = false;
+  tasksRefresh.classList.remove('loading');
+  if (restoreTaskFocus) tasksRefresh.focus({ preventScroll: true });
 }
 
 async function loadTasks({ silent = false } = {}) {
@@ -1303,6 +1288,20 @@ function renderDashboard() {
   $('#dashboard-memories').textContent = inventory?.memories ?? '—';
   $('#dashboard-skills').textContent = inventory?.skills ?? '—';
 }
+function invalidateDashboard() {
+  state.metricsRequestId += 1;
+  for (const id of ['dashboard-users', 'dashboard-agents', 'dashboard-memories', 'dashboard-skills']) {
+    $('#' + id).textContent = '—';
+  }
+  for (const field of document.querySelectorAll('.model-metrics-grid [id]')) field.textContent = '—';
+  $('#metrics-status').hidden = true;
+  $('#metrics-updated').textContent = '待刷新';
+  $('#metrics-scope').textContent = '当前账户的 LLM、Embedding 与 Decision Token 使用情况。';
+  $('#token-chart-data').hidden = true;
+  $('#token-chart-data .monitoring-table-scroll').replaceChildren();
+  $('#token-trend-chart').innerHTML = '<div class="metrics-empty">等待目录刷新…</div>';
+}
+
 async function loadDashboardMetrics() {
   if (migrationTreeInvalidated()) return;
   const requestId = ++state.metricsRequestId;
@@ -1365,6 +1364,19 @@ function renderModelMetrics(metrics) {
   $('#metrics-embedding-model').textContent = metrics.models?.embedding || '未配置模型';
   $('#metrics-updated').textContent = `更新于 ${new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })} · 最近 14 天`;
   renderTokenTrend(metrics.series || []);
+}
+
+function invalidateMonitoring() {
+  state.monitoringRequestId += 1;
+  state.monitoringData = null;
+  $('#monitoring-status').hidden = true;
+  $('#monitoring-updated').textContent = '';
+  $('#monitoring-summary').removeAttribute('data-status');
+  $('#monitoring-summary').replaceChildren();
+  $('#monitoring-tabs').replaceChildren();
+  elements.monitoringContent.replaceChildren();
+  $('#monitoring-refresh').disabled = false;
+  $('#monitoring-refresh').classList.remove('loading');
 }
 
 async function loadMonitoring() {
