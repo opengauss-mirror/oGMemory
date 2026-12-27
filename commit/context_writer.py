@@ -498,7 +498,7 @@ class ContextWriter:
                           and supports_memory_projection(self._fs)):
                         handles_event = True
                         persist = write_memory
-                        write_args = (self._fs, node, ctx, event)
+                        write_args = (node, ctx, event)
                     else:
                         handles_event = False
                         persist = self._fs.write_node

@@ -149,7 +149,8 @@ def test_newer_committed_version_supersedes_unregistered_projection():
 
 
 @pytest.mark.parametrize("cancel", [False, True])
-def test_committed_preparation_blocks_certified_lexical_readiness(cancel):
+@pytest.mark.parametrize("switch_config", [False, True])
+def test_committed_preparation_blocks_certified_lexical_readiness(cancel, switch_config):
     client, fs, _ = make_runtime()
     ctx = request_context()
     store = OutboxStore(client, fs, invalidate_lexical_scopes=Mock())
@@ -168,10 +169,11 @@ def test_committed_preparation_blocks_certified_lexical_readiness(cancel):
     assert observer.projection_is_quiescent(account_id=ctx.account_id) is False
     assert not backfill.ensure_ready(ctx, scopes)
     assert observer.count_unfinished(ctx.account_id)["total"] == 1
+    recovery = OutboxStore(client, AGFSContextFS(client)) if switch_config else observer
     if cancel:
-        assert observer.cancel_pending_upserts(uri) == [event_id]
+        assert recovery.cancel_pending_upserts(uri) == [event_id]
     else:
-        pending = observer.list_pending_events([(uri, event_id)])
+        pending = recovery.list_pending_events([(uri, event_id)])
         assert observer.projection_is_quiescent(account_id=ctx.account_id) is False
         worker = OutboxWorker(InMemoryVectorIndex(16), MockEmbedder(16), fs=fs)
         assert worker.run_once(observer, [ctx.account_id], pending_events=pending)["succeeded"] == 1
@@ -182,7 +184,8 @@ def test_committed_preparation_blocks_certified_lexical_readiness(cancel):
     assert observer.count_unfinished(ctx.account_id)["total"] == 0
 
 
-def test_partial_lexical_publication_does_not_revive_superseded_version(monkeypatch):
+@pytest.fixture
+def partial_lexical_publication(monkeypatch):
     client, fs, _ = make_runtime()
     ctx = request_context()
     store = OutboxStore(client, fs, invalidate_lexical_scopes=Mock())
@@ -201,10 +204,20 @@ def test_partial_lexical_publication_does_not_revive_superseded_version(monkeypa
     (uri, old_id), = first["merged_fields"]["outbox_events"]
     assert old_id + ".json" in store._lexical_queue_entries(ctx.account_id)
     assert store.get_event_status(uri, old_id) is None
+    return client, fs, ctx, store, api, uri, old_id
+
+
+@pytest.mark.parametrize("switch_config", [False, True])
+def test_partial_lexical_publication_does_not_revive_superseded_version(partial_lexical_publication, switch_config):
+    client, fs, ctx, store, api, uri, old_id = partial_lexical_publication
     second = api.write_memory(memory("receiver", content="Repaired."), ctx)
     assert second["target_uri"] == uri
     node = fs.read_node(uri, ctx)
     assert node.metadata["version"] == 2
+    if switch_config:
+        disabled = OutboxStore(client, AGFSContextFS(client))
+        assert len(disabled.list_pending(ctx.account_id)) == 1
+        assert store._lexical_queue_entries(ctx.account_id) == {node.metadata["_projection_event_id"] + ".json"}
     restored = OutboxStore(client, fs, invalidate_lexical_scopes=Mock())
     for _ in range(2):
         pending = restored.list_pending(ctx.account_id)
@@ -277,3 +290,45 @@ def test_cancellation_waits_for_recovery_before_listing_and_releases_lease():
     assert not any(".outbox-processing-" in path for path in client.directories)
     with writer.claim_processing_event(pending[0][1], uri, "worker") as acquired:
         assert not acquired
+
+
+def test_cancel_after_lexical_configuration_change_retries_cleanup(partial_lexical_publication, monkeypatch):
+    client, _, ctx, store, _, uri, event_id = partial_lexical_publication
+    disabled = OutboxStore(client, AGFSContextFS(client))
+    old_entry = f"{store._lexical_queue(ctx.account_id)}/{event_id}.json"
+    remove = client.rm
+
+    def unavailable(path, **kwargs):
+        if path == old_entry:
+            raise OSError("queue cleanup unavailable")
+        return remove(path, **kwargs)
+
+    with monkeypatch.context() as fault:
+        fault.setattr(client, "rm", unavailable)
+        with pytest.raises(OSError, match="queue cleanup unavailable"):
+            disabled.cancel_pending_upserts(uri)
+    assert disabled.count_unfinished(ctx.account_id)["total"] == 1
+    assert disabled.cancel_pending_upserts(uri) == [event_id]
+    assert disabled.cancel_pending_upserts(uri) == []
+    assert store.projection_is_quiescent(account_id=ctx.account_id) is True
+    restored = OutboxStore(client, AGFSContextFS(client), invalidate_lexical_scopes=Mock())
+    for _ in range(2):
+        assert restored.list_pending(ctx.account_id) == []
+        assert restored.list_pending_events([(uri, event_id)]) == []
+    assert restored.count_unfinished(ctx.account_id)["total"] == 0
+    assert not any(".outbox-processing-" in path for path in client.directories)
+
+
+def test_lexical_configuration_change_preserves_committed_event(partial_lexical_publication):
+    client, _, ctx, store, _, uri, event_id = partial_lexical_publication
+    disabled = OutboxStore(client, AGFSContextFS(client))
+    references = [(uri, event_id)]
+    assert [(u, e.event_id) for u, e in disabled.list_pending_events(references)] == references
+    assert store._lexical_queue_entries(ctx.account_id) == {event_id + ".json"}
+    fs = AGFSContextFS(client)
+    restored = OutboxStore(client, fs, invalidate_lexical_scopes=Mock())
+    worker = OutboxWorker(InMemoryVectorIndex(16), MockEmbedder(16), fs=fs)
+    assert worker.run_once(restored, [ctx.account_id])["succeeded"] == 1
+    assert restored.get_event_status(uri, event_id) == "DONE"
+    assert store.projection_is_quiescent(account_id=ctx.account_id) is True
+    assert worker.run_once(restored, [ctx.account_id])["processed"] == 0

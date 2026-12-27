@@ -201,10 +201,12 @@ class OutboxStore:
                 except (ConcurrentModificationError, TimeoutError):
                     continue
 
+    def _node_lexical_queue(self, uri: str) -> str:
+        return self._lexical_queue(uri.removeprefix("ctx://").split("/", 1)[0])
+
     def _remove_lexical_entry(self, uri: str, name: str) -> None:
-        if self._invalidate_lexical_scopes is not None:
-            account_id = uri.removeprefix("ctx://").split("/", 1)[0]
-            self._rm_if_present(f"{self._lexical_queue(account_id)}/{name}")
+        # A previous writer may have tracked this event under a different configuration.
+        self._rm_if_present(f"{self._node_lexical_queue(uri)}/{name}")
 
     def _finish_lexical_pending(self, node_uri: str, event_id: str) -> None:
         try:
@@ -341,11 +343,9 @@ class OutboxStore:
             raise TypeError("memory recovery requires a projection-aware storage adapter")
         return self._fs
 
-    def publish_memory(
-        self, fs: MemoryProjectionFS, node: ContextNode, ctx: RequestContext, event: OutboxEvent,
-    ) -> bool:
+    def publish_memory(self, node: ContextNode, ctx: RequestContext, event: OutboxEvent) -> bool:
         """Hold the URI lease across preparation, commit and idempotent registration."""
-        self._projection_storage()  # Verify recovery support before committing the writer's node.
+        fs = self._projection_storage()
         fs.validate_memory_projection(node, ctx, event)
         self._check_agent_lease()
         with self.processing_lock(node.uri, timeout_seconds=5):
@@ -386,6 +386,11 @@ class OutboxStore:
         self._remove_lexical_entry(uri, name)
         self._rm_if_present(self._uri_to_agfs_path(uri) + ".outbox/" + name)
 
+    def _discard_preparation(self, uri: str, event_id: str) -> None:
+        """Under the URI lease, remove the replay source before retiring its preparation."""
+        self._remove_lexical_entry(uri, event_id + ".json")
+        self._retire_preparation(uri, event_id)
+
     def _prepared_memory(self, directory: str, name: str) -> OutboxEvent:
         event = OutboxEvent(**self._load_event_json(self._client.read(f"{directory}/{name}")))
         if (event.event_type != EventType.UPSERT_CONTEXT.value
@@ -402,11 +407,10 @@ class OutboxStore:
                 return None
             published = False
             if self._projection_storage().memory_projection_committed(event):
-                published = self._register_once_locked(event)
-            elif self._invalidate_lexical_scopes is not None and self.get_event_status(event.uri, event.event_id) is None:
-                # Remove the partial lexical publication first. Keep the preparation
-                # for retry if this fails, so reconciliation cannot revive it.
-                self._remove_lexical_entry(event.uri, event.event_id + ".json")
+                published = self._register_once_locked(event, preparation=name)
+            elif self.get_event_status(event.uri, event.event_id) is None:
+                self._discard_preparation(event.uri, event.event_id)
+                return None
             self._retire_preparation(event.uri, event.event_id)
             return event.event_id + ".json" if published else None
 
@@ -480,10 +484,15 @@ class OutboxStore:
         self._write_event(event, node_uri or event.uri)
         return event
 
-    def _register_once_locked(self, event: OutboxEvent) -> bool:
+    def _register_once_locked(self, event: OutboxEvent, *, preparation: str | None = None) -> bool:
         """Publish only if the URI lease protects an event with no prior outcome."""
         if self.get_event_status(event.uri, event.event_id) is not None:
             return False
+        if preparation and self._invalidate_lexical_scopes is None:
+            # Preserve the original writer's readiness tracking until acknowledgement.
+            queue = self._node_lexical_queue(event.uri)
+            if self._file_present(f"{queue}/{preparation}") and not self._file_present(f"{queue}/{event.event_id}.json"):
+                self._publish_event_file(queue, event.event_id, serialize_outbox_event(event))
         self.persist_event(event)
         return True
 
@@ -954,12 +963,11 @@ class OutboxStore:
                 continue
             event_id = str(data.get("event_id") or name[:-5])
             if prepared:
-                self._remove_lexical_entry(node_uri, event_id + ".json")
-                self._retire_preparation(node_uri, event_id)
+                self._discard_preparation(node_uri, event_id)
             else:
+                self._remove_lexical_entry(node_uri, event_id + ".json")
                 self._rm_if_present(event_path)
                 self._rm_if_present(outbox_dir + "/" + event_id + ".processing")
-                self._finish_lexical_pending(node_uri, event_id)
             if event_id not in cancelled:
                 cancelled.append(event_id)
         return cancelled
