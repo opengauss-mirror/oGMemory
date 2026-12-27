@@ -115,7 +115,10 @@ def test_ingestion_calls_graph_only_when_enabled(enabled, generation):
 @pytest.mark.parametrize("enabled",[False,True])
 def test_runtime_reuses_reader_index_embedder_and_graph_service(enabled):
     service = MemoryService.__new__(MemoryService)
-    service._cfg = OgMemConfig(graph_backend="sql" if enabled else "none",storage_backend="sql")
+    service._cfg = OgMemConfig(
+        graph_backend="sql" if enabled else "none", storage_backend="sql",
+        sql_connection_string="host=storage dbname=test",
+    )
     service._init_lock = threading.RLock()
     service._read_api = None
     service._lexical_index = None

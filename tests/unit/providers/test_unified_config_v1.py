@@ -870,7 +870,7 @@ def test_enabled_agfs_skill_sedimentation_requires_one_service_worker():
 
 
 def test_enabled_skill_sedimentation_requires_sql_connection_string():
-    with pytest.raises(ValueError, match="storage.sql.connection_string"):
+    with pytest.raises(ValueError, match="storage.connection_string"):
         OgMemConfig(skill_sedimentation_enabled=True, storage_backend="sql")
 
 
@@ -1350,6 +1350,37 @@ def _clear_db_env(monkeypatch):
         "VECTOR_DB_POOL_SIZE",
     ):
         monkeypatch.delenv(name, raising=False)
+
+
+@pytest.mark.parametrize("dsn", [None, "", "   "])
+def test_sql_storage_requires_nonblank_connection(monkeypatch, tmp_path, dsn):
+    _clear_db_env(monkeypatch)
+    path = tmp_path / "ogmem.yaml"
+    path.write_text("storage:\n  backend: sql\n" + (
+        "" if dsn is None else f"  connection_string: '{dsn}'\n"
+    ))
+    with pytest.raises(ValueError, match="storage.connection_string"):
+        OgMemConfig.load(str(path))
+
+
+def test_sql_storage_resolves_vector_before_feature_validation():
+    dsn = "host=vector dbname=og"
+    cfg = OgMemConfig(
+        storage_backend="sql", opengauss_connection_string=dsn,
+        sql_connection_string="  ", skill_sedimentation_enabled=True,
+    )
+    assert cfg.sql_connection_string == dsn
+
+
+def test_mysql_storage_cannot_borrow_vector_connection():
+    dsn = "host=vector dbname=og"
+    with pytest.raises(ValueError, match="storage.connection_string"):
+        OgMemConfig(storage_backend="sql", sql_dialect="mysql", opengauss_connection_string=dsn)
+
+
+def test_unknown_storage_backend_rejected_without_optional_features():
+    with pytest.raises(ValueError, match="storage.backend"):
+        OgMemConfig(storage_backend="sqll")
 
 
 @pytest.mark.parametrize("vector_source", ["yaml", "VECTOR_DB_CONNECTION_STRING", "OPENGAUSS_CONNECTION_STRING"])

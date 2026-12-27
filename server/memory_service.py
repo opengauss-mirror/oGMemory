@@ -1267,7 +1267,15 @@ class MemoryService:
 
     @property
     def _use_sql(self) -> bool:
-        return self._cfg.storage_backend == "sql" and _HAS_SQL and self._cfg.sql_connection_string
+        if self._cfg.storage_backend == "agfs":
+            return False
+        if self._cfg.storage_backend != "sql":
+            raise RuntimeError("unsupported storage backend")
+        if not _HAS_SQL:
+            raise RuntimeError("SQL backend configured but SQL adapter is unavailable")
+        if not (self._cfg.sql_connection_string or "").strip():
+            raise RuntimeError("SQL backend configured but sql_connection_string is empty")
+        return True
 
     def _get_shared_sql_pool(self, *, deadline=None):
         """Create the shared pool within the caller's optional acquisition budget."""
@@ -10192,7 +10200,6 @@ class MemoryService:
             return {"backend": "og-memory", "storage_backend": self._cfg.storage_backend,
                     "status": "maintenance", "migration_phase": active['phase']}
         agfs_required = self._cfg.storage_backend == "agfs"
-        sql_required = self._cfg.storage_backend == "sql"
         info: dict = {
             "backend": "og-memory",
             "storage_backend": self._cfg.storage_backend,
@@ -10210,12 +10217,7 @@ class MemoryService:
                 client.ls("/")
                 info["agfs_transport"] = self._cfg.agfs_transport
                 info["agfs_url"] = client.api_base if self._cfg.agfs_transport == "native" else self._agfs_base_url
-            elif sql_required:
-                dsn = self._cfg.sql_connection_string
-                if not dsn:
-                    raise RuntimeError(
-                        "SQL backend configured but sql_connection_string is empty"
-                    )
+            elif self._use_sql:
                 pool = self._get_shared_sql_pool()
                 conn = pool.get_connection()
                 try:

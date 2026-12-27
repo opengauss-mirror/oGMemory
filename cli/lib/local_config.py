@@ -42,7 +42,4 @@ def load_local_config(root: Path, explicit_path: str | None = None):
     os.environ["OGMEM_CONFIG"] = str(path)
     from providers.unified_config import OgMemConfig
 
-    config = OgMemConfig.load(str(path))
-    if config.storage_backend not in {"agfs", "sql"}:
-        raise ValueError("Storage backend must be agfs or sql")
-    return config
+    return OgMemConfig.load(str(path))

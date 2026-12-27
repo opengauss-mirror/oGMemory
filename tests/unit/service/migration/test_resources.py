@@ -153,7 +153,7 @@ def test_registered_vector_controls_scope_and_resource_binding_without_opening_i
     from tests.unit.service.migration.test_migration_scope import source_environment
 
     monkeypatch.setattr(factory, '_PROVIDERS', dict(factory._PROVIDERS))
-    cfg = OgMemConfig(storage_backend='sql', sql_dialect='opengauss')
+    cfg = OgMemConfig(storage_backend='sql', sql_dialect='opengauss', sql_connection_string='host=storage dbname=test')
     cfg.vector_db_type = 'registered-test'
     source = source_environment()
     manifest = {'source_environment': source}
