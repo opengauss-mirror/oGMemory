@@ -8,6 +8,7 @@ import math
 from collections.abc import Callable, Sequence
 from copy import copy, deepcopy
 from dataclasses import dataclass, field, replace
+from functools import cache
 from itertools import chain, islice
 from typing import Any
 from urllib.parse import urlsplit
@@ -100,10 +101,6 @@ class CanonicalSceneAdapter:
         self._get_archive_store = get_archive_store or (lambda: archive_store)
         self.candidate_index = candidate_index
         self._request_configs: dict[tuple[str, str], SceneConfig] | None = None
-
-    @property
-    def archive_store(self):
-        return self._get_archive_store()
 
     def _config(self, account_id: str, owner_space: str) -> SceneConfig:
         if self._request_configs is not None:
@@ -419,6 +416,8 @@ class CanonicalSceneAdapter:
         config = self._config(account_id, owner_space)
         references = list(dict.fromkeys(source_refs))[:max(0, min(limit, config.neighbor_k))]
         budget = config.candidate_card_budget_tokens * 4
+        # Share even an unavailable result only within this batch. The next read can retry.
+        get_archive_store = cache(self._get_archive_store)
         cards = []
         for reference in references:
             source_id, message_ids, source_type = reference, [], "memory"
@@ -433,7 +432,9 @@ class CanonicalSceneAdapter:
             path = parts.path.strip("/").split("/")
             archive_path = parts.scheme == "ctx" and len(path) == 4 and path[0] == "sessions" and path[2] == "history"
             if source_type == "archive" or archive_path:
-                card = self._archive_card(source_id, message_ids, reference, ctx, owner_space, budget)
+                card = self._archive_card(
+                    source_id, message_ids, reference, ctx, owner_space, budget, get_archive_store,
+                )
             elif source_type == "memory":
                 node = self._read(source_id, ctx, [owner_space])
                 card = self._source_node_card(node, reference, budget) if node is not None else None
@@ -459,7 +460,7 @@ class CanonicalSceneAdapter:
         card["text"] = text
         return card if text else None
 
-    def _archive_card(self, source_id, message_ids, reference, ctx, owner_space, budget):
+    def _archive_card(self, source_id, message_ids, reference, ctx, owner_space, budget, get_archive_store):
         if budget <= 0:
             return None
         parts = urlsplit(source_id)
@@ -471,7 +472,7 @@ class CanonicalSceneAdapter:
             if parts.scheme != "ctx" or parts.netloc != ctx.account_id or len(path) != 4 or path[0] != "sessions" or path[2] != "history":
                 return None
             session_id, archive_id = path[1], path[3]
-            store = self.archive_store
+            store = get_archive_store()
             archive = store.read_archive(session_id, archive_id, ctx) if store is not None else None
             if archive is None:
                 from session.archive_store import SessionArchiveStore
@@ -483,7 +484,7 @@ class CanonicalSceneAdapter:
             archive_id = source_id
             from session.archive_store import SessionArchiveStore
 
-            lookup = getattr(self.archive_store or SessionArchiveStore(self.fs), "read_archive_by_id", None)
+            lookup = getattr(get_archive_store() or SessionArchiveStore(self.fs), "read_archive_by_id", None)
             archive = lookup(archive_id, ctx) if lookup else None
         if archive is None or archive.archive_id != archive_id:
             return None
