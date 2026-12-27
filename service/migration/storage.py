@@ -121,6 +121,7 @@ class SQLStorage:
                     raise PackageError(
                         "all-account SQL migration requires a database administrator with RLS bypass"
                     )
+                self._empty_text_columns = self.dialect.migration_empty_text_columns(cur)
             if not self._snapshot:
                 # End the read-only privilege probe so concurrent initializers
                 # can use the idle-connection schema lock and retry path.
@@ -167,11 +168,16 @@ class SQLStorage:
 
     def _rows(self, table, columns, where=""):
         # Identifiers and predicates are internal constants, never request input.
+        empty_text = set(columns).intersection(self._empty_text_columns.get(table, ()))
         with self.conn.cursor(name="migration_" + table) as cur:
             cur.itersize = 256
             cur.execute(f"SELECT {','.join(columns)} FROM {table} {where}")
             for row in cur:
-                yield dict(zip(columns, row, strict=True))
+                record = dict(zip(columns, row, strict=True))
+                for column in empty_text:
+                    if record[column] is None:
+                        record[column] = ""
+                yield record
 
     def check(self, *, empty=False):
         if empty and self.cfg.scene_enabled:

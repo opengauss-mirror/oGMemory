@@ -303,3 +303,91 @@ def test_lexical_rebuild_connection_failure_does_not_fence_recovery(tmp_path):
     with pytest.raises(ConnectionError, match="unavailable"):
         lexical.begin_rebuild()
     gate.wait_drained("import", 0)
+
+
+def sql_reader(monkeypatch, rows, *, dialect="opengauss", mode="A"):
+    from psycopg2.extras import Json
+
+    from fs.sql_adapter.dialect import resolve_sql_dialect
+
+    target = service(Files())
+    target.cfg.storage_backend = "sql"
+    target.cfg.sql_dialect = dialect
+    target.cfg.sql_connection_string = "synthetic"
+    conn = MagicMock()
+
+    @contextmanager
+    def cursor(name=None):
+        cur = MagicMock()
+        cur.fetchone.side_effect = [(True,), (mode,)]
+
+        def execute(query, params=None):
+            if name and "WHERE NOT EXISTS" not in query:
+                table = name.removeprefix("migration_")
+                columns = query.split()[1].split(",")
+                if table in rows:
+                    cur.__iter__.return_value = [tuple(rows[table][key] for key in columns)]
+            elif query.startswith("INSERT INTO"):
+                table = query.split()[2]
+                columns = query.partition("(")[2].partition(")")[0].split(",")
+                rows[table] = {
+                    key: value.adapted if isinstance(value, Json) else None if value == "" else value
+                    for key, value in zip(columns, params, strict=True)
+                }
+
+        cur.execute.side_effect = execute
+        yield cur
+
+    conn.cursor.side_effect = cursor
+    monkeypatch.setattr("psycopg2.connect", lambda dsn: conn)
+    monkeypatch.setattr("fs.sql_adapter.pool.resolve_connection_dialect", lambda *args: resolve_sql_dialect(dialect))
+    monkeypatch.setattr("fs.sql_adapter.schema.ensure_schema", lambda *args: None)
+    adapter = SQLStorage(target.cfg)
+    adapter.check = lambda **kwargs: None
+    adapter.description = lambda: {"backend": "sql", "database_type": dialect, "database_version": "6.0"}
+
+    @contextmanager
+    def factory(cfg):
+        yield adapter
+
+    target.adapter_factory = factory
+    return target, adapter
+
+
+def test_a_mode_optional_text_roundtrip(tmp_path, monkeypatch):
+    monkeypatch.setattr("service.migration.bundle.check_sql_recovery", lambda *args: None)
+    r = dict(node("ARCHIVED"), content=None, abstract=None, overview=None)
+    a = dict(archive(), owner_agent_id=None, abstract=None, overview=None)
+    edge = dict(from_uri=r["uri"], to_uri=r["uri"], relation_type="related_to", weight=1.0, reason=None)
+    rows = {"context_nodes": r, "session_archives": a, "relation_edges": edge}
+    target, adapter = sql_reader(monkeypatch, rows)
+    path = tmp_path / "a.tar.gz"
+    expected = target.export(path)["data"]
+    assert target.preview(path)["data"] == expected
+    rows.clear()
+    assert target.preflight(path)["data"] == expected
+    assert target.restore(path)["data"] == expected
+    assert list(adapter.records("archives")) == [
+        dict(archive(), owner_agent_id="", abstract="", overview="")
+    ]
+    assert list(adapter.records("nodes")) == [dict(r, content="", abstract="", overview="")]
+    assert list(adapter.records("relations")) == [dict(edge, reason="")]
+
+
+@pytest.mark.parametrize("dialect, mode, field, value", [
+    ("postgresql", None, "content", None),
+    ("opengauss", "PG", "content", None),
+    ("opengauss", "A", "owner_space", None),
+    ("opengauss", "A", "abstract", False),
+])
+def test_sql_export_keeps_invalid_values_strict(tmp_path, monkeypatch, dialect, mode, field, value):
+    target, _ = sql_reader(monkeypatch, {"context_nodes": dict(node(), **{field: value})},
+                           dialect=dialect, mode=mode)
+    with pytest.raises(PackageError, match=f"nodes: invalid {field}"):
+        target.export(tmp_path / "invalid.tar.gz")
+
+
+def test_a_mode_does_not_coerce_null_in_package(tmp_path, monkeypatch):
+    target, _ = sql_reader(monkeypatch, {})
+    with pytest.raises(PackageError, match="nodes: invalid content"):
+        target.preflight(package(tmp_path, "text", None))

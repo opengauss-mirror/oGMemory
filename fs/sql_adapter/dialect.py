@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence, Set
 from contextlib import contextmanager
 from dataclasses import dataclass, fields
 from typing import Any
@@ -135,6 +135,10 @@ class SQLDialect(ABC):
 
     def validate_connection(self, cursor: Any) -> None:
         return None
+
+    def migration_empty_text_columns(self, cursor: Any) -> Mapping[str, Set[str]]:
+        """Columns where SQL NULL represents a logical empty string on this connection."""
+        return {}
 
     @abstractmethod
     def is_connection_alive(self, conn: Any) -> bool: ...
