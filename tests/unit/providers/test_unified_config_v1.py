@@ -1378,6 +1378,27 @@ def test_mysql_storage_cannot_borrow_vector_connection():
         OgMemConfig(storage_backend="sql", sql_dialect="mysql", opengauss_connection_string=dsn)
 
 
+@pytest.mark.parametrize("dialect", [None, "auto", "postgresql", "opengauss"])
+def test_legacy_vector_dsn_only_supplies_postgres_compatible_storage(dialect):
+    options = dict(
+        storage_backend="sql", sql_dialect=dialect, vector_db_type="memory", graph_backend="sql",
+    )
+    dsn = "host=storage dbname=test"
+    cfg = OgMemConfig(opengauss_connection_string=dsn, **options)
+    assert cfg.sql_connection_string == dsn
+    assert cfg.sql_dialect == (dialect or "postgresql")
+    with pytest.raises(ValueError, match="storage.connection_string"):
+        OgMemConfig(opengauss_connection_string="mysql://storage/test", **options)
+
+
+def test_explicit_auto_mysql_storage_retains_graph_restriction():
+    with pytest.raises(ValueError, match="graph.backend=sql"):
+        OgMemConfig(
+            storage_backend="sql", sql_dialect="auto", sql_connection_string="mysql://storage/test",
+            vector_db_type="memory", graph_backend="sql",
+        )
+
+
 def test_unknown_storage_backend_rejected_without_optional_features():
     with pytest.raises(ValueError, match="storage.backend"):
         OgMemConfig(storage_backend="sqll")

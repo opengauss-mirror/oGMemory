@@ -1045,8 +1045,18 @@ class OgMemConfig:
         vector_type = str(self.vector_db_type).strip().casefold()
         if self.storage_backend not in {"agfs", "sql"}:
             raise ValueError("expected storage.backend=agfs or sql")
+        if self.sql_dialect is not None:
+            self.sql_dialect = normalize_sql_dialect(self.sql_dialect)
+        vector_dsn_dialect = infer_sql_dialect_from_dsn(self.opengauss_connection_string)
         if not (self.sql_connection_string or "").strip():
             self.sql_connection_string = None
+            # Only PostgreSQL/openGauss storage can reuse the legacy vector DSN.
+            if (
+                (self.opengauss_connection_string or "").strip()
+                and vector_dsn_dialect != "mysql"
+                and self.sql_dialect != "mysql"
+            ):
+                self.sql_connection_string = self.opengauss_connection_string
         vector_shares_storage = not self.sql_connection_string or sql_connections_match(
             self.sql_connection_string, self.opengauss_connection_string,
         )
@@ -1061,7 +1071,6 @@ class OgMemConfig:
                 self.sql_dialect = "mysql"
             else:
                 self.sql_dialect = "auto" if shared_opengauss else "postgresql"
-        self.sql_dialect = normalize_sql_dialect(self.sql_dialect)
         effective_sql_dialect = inferred_sql if self.sql_dialect == "auto" and inferred_sql else self.sql_dialect
         if self.vector_db_dialect is None:
             shared = vector_shares_storage and effective_sql_dialect != "mysql"
@@ -1069,7 +1078,7 @@ class OgMemConfig:
         self.vector_db_dialect = normalize_sql_dialect(self.vector_db_dialect)
         if vector_type == "opengauss" and (
             self.vector_db_dialect == "mysql"
-            or infer_sql_dialect_from_dsn(self.opengauss_connection_string) == "mysql"
+            or vector_dsn_dialect == "mysql"
         ):
             raise ValueError(
                 "vector_db.type=opengauss does not support MySQL (vector_db.dialect=mysql or mysql:// DSN); "
@@ -1077,13 +1086,6 @@ class OgMemConfig:
             )
         if self.graph_backend == "sql" and effective_sql_dialect == "mysql":
             raise ValueError("graph.backend=sql requires postgresql or opengauss (not mysql)")
-        # Legacy deployments share the vector DSN with PostgreSQL/openGauss storage.
-        if (
-            not self.sql_connection_string
-            and self.sql_dialect != "mysql"
-            and (self.opengauss_connection_string or "").strip()
-        ):
-            self.sql_connection_string = self.opengauss_connection_string
         if self.storage_backend == "sql" and not self.sql_connection_string:
             raise MissingSQLConnectionError(
                 "SQL storage requires storage.connection_string or "

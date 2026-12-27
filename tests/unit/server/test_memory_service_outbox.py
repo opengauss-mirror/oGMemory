@@ -443,11 +443,16 @@ def test_unavailable_sql_never_selects_agfs(monkeypatch, missing):
         monkeypatch.setattr("server.memory_service._HAS_SQL", False)
     else:
         cfg.sql_connection_string = "  "
+    assert service._use_sql is True
+    assert service._use_sql_metadata is True
+    with pytest.raises(RuntimeError, match="SQL backend"):
+        service._get_shared_sql_pool()
     monkeypatch.setattr(service, "_get_shared_sql_pool", Mock(side_effect=AssertionError("unexpected SQL pool")))
     client = Mock(side_effect=AssertionError("unexpected AGFS access"))
     monkeypatch.setattr(service, "_get_agfs_client", client)
     for factory in (service._get_context_fs, service._get_relation_store,
-                    lambda: service._get_outbox_store(Mock()), service._create_tool_result_store):
+                    lambda: service._get_outbox_store(Mock()), service._create_tool_result_store,
+                    service._get_trace_event_store, service.get_control_plane_store, service._get_archive_store):
         with pytest.raises(RuntimeError, match="SQL backend"):
             factory()
     health = service.health()
@@ -455,6 +460,22 @@ def test_unavailable_sql_never_selects_agfs(monkeypatch, missing):
     assert health["storage_backend"] == "sql"
     assert "SQL backend" in health["error"]
     client.assert_not_called()
+
+
+def test_shared_agfs_keeps_sql_metadata_selection_when_adapter_is_unavailable(monkeypatch):
+    cfg = OgMemConfig(
+        provider="mock", vector_db_type="memory", storage_backend="agfs",
+        shared_spaces_enabled=True, role_control_enabled=True, root_api_key="test-root",
+        sql_connection_string="host=metadata dbname=test",
+    )
+    monkeypatch.setattr("server.memory_service._check_shared_agfs_storage", Mock())
+    service = MemoryService(config=cfg, defer_start=True)
+    monkeypatch.setattr("server.memory_service._HAS_SQL", False)
+    assert service._use_sql is False
+    assert service._use_sql_metadata is True
+    with pytest.raises(RuntimeError, match="SQL adapter"):
+        service._get_relation_store()
+    assert service.health()["status"] == "error"
 
 
 def test_health_skips_agfs_probe_in_sql_mode(monkeypatch):

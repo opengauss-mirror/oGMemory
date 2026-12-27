@@ -1150,9 +1150,7 @@ class MemoryService:
 
     @property
     def _use_sql_metadata(self) -> bool:
-        return bool(self._use_sql or (
-            self._cfg.shared_spaces_enabled and _HAS_SQL and self._cfg.sql_connection_string
-        ))
+        return self._use_sql or self._cfg.shared_spaces_enabled
 
     @_serialize_lazy_initialization("_space_content_store")
     def _get_space_content_store(self):
@@ -1174,6 +1172,7 @@ class MemoryService:
         """Create only the Artifact Store, without enabling message governance."""
         if store is not None:
             return store
+        self._require_configured_sql_ready()
         if self._use_sql:
             from features.tool_result_externalization.store_sql import (
                 SQLToolResultArtifactStore,
@@ -1267,18 +1266,22 @@ class MemoryService:
 
     @property
     def _use_sql(self) -> bool:
-        if self._cfg.storage_backend == "agfs":
-            return False
-        if self._cfg.storage_backend != "sql":
+        return self._cfg.storage_backend == "sql"
+
+    def _require_configured_sql_ready(self) -> None:
+        """Check required SQL storage or shared metadata before dispatching a store."""
+        if self._cfg.storage_backend not in {"agfs", "sql"}:
             raise RuntimeError("unsupported storage backend")
+        if not self._use_sql_metadata:
+            return
         if not _HAS_SQL:
             raise RuntimeError("SQL backend configured but SQL adapter is unavailable")
         if not (self._cfg.sql_connection_string or "").strip():
             raise RuntimeError("SQL backend configured but sql_connection_string is empty")
-        return True
 
     def _get_shared_sql_pool(self, *, deadline=None):
         """Create the shared pool within the caller's optional acquisition budget."""
+        self._require_configured_sql_ready()
         if self._sql_pool is not None:
             return self._sql_pool
         from fs.sql_adapter.pool import SharedConnectionPool, remaining_seconds
@@ -1313,6 +1316,7 @@ class MemoryService:
 
     def _create_context_fs(self):
         """Create the appropriate ContextFS implementation based on config."""
+        self._require_configured_sql_ready()
         content_store = self._get_space_content_store()
         if content_store is not None:
             return content_store
@@ -1495,6 +1499,7 @@ class MemoryService:
 
     def _get_outbox_store(self, fs, *, worker=False):
         """Create the appropriate OutboxStore implementation based on config."""
+        self._require_configured_sql_ready()
         if self._use_sql_metadata:
             return SQLOutboxStore(
                 pool=self._get_worker_sql_pool() if worker else self._get_shared_sql_pool(),
@@ -1520,6 +1525,7 @@ class MemoryService:
 
     def _get_relation_store(self):
         """Create the appropriate RelationStore implementation based on config."""
+        self._require_configured_sql_ready()
         if self._use_sql_metadata:
             return SQLRelationStore(pool=self._get_shared_sql_pool(),
                 edge_projection_profile_id=(self._cfg.graph_edge_embedding_profile if self._graph_enabled() else None),
@@ -1580,6 +1586,7 @@ class MemoryService:
     def _get_trace_event_store(self):
         """Return the lifecycle-trace store for the configured backend."""
         if self._trace_event_store is None and self._use_sql:
+            self._require_configured_sql_ready()
             try:
                 from fs.sql_adapter.sql_trace_store import SQLTraceEventStore
 
@@ -2870,6 +2877,7 @@ class MemoryService:
     @_serialize_lazy_initialization("_control_store")
     def get_control_plane_store(self) -> ControlPlaneStore:
         if self._control_store is None:
+            self._require_configured_sql_ready()
             if self._use_sql_metadata:
                 from server.sql_control_plane_store import SQLControlPlaneStore
                 admission = getattr(self, '_admission', None)
@@ -5320,6 +5328,7 @@ class MemoryService:
         """
         if self._archive_store is not None:
             return self._archive_store
+        self._require_configured_sql_ready()
         if self._use_sql_metadata:
             if self._archive_store_failed:
                 return None
@@ -10208,6 +10217,7 @@ class MemoryService:
             "status": "ok",
         }
         try:
+            self._require_configured_sql_ready()
             if agfs_required:
                 if not _HAS_AGFS:
                     raise RuntimeError(
