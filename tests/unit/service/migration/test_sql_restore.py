@@ -368,12 +368,13 @@ def sql_reader(monkeypatch, rows, *, dialect="opengauss", mode="A"):
                     key: None if mode == "A" and value == "" else value
                     for key, value in zip(columns, bound, strict=True)
                 }
-            elif re.fullmatch(
-                r"UPDATE context_nodes SET relations\s*=\s*%s\s*::\s*jsonb WHERE uri\s*=\s*%s AND account_id\s*=\s*%s",
+            elif update := re.fullmatch(
+                r"UPDATE context_nodes SET relations\s*=\s*%s\s*::\s*jsonb WHERE (\w+)\s*=\s*%s AND (\w+)\s*=\s*%s",
                 query,
             ):
-                edges, uri, account = params
-                assert (uri, account) == (rows["context_nodes"]["uri"], "acme")
+                edges, *values = params
+                predicates = dict(zip(update.groups(), values, strict=True))
+                assert predicates == {"uri": rows["context_nodes"]["uri"], "account_id": "acme"}
                 assert edges.adapted == [dict(source["relation_edges"], reason="")]
             else:
                 pytest.fail(f"Unexpected migration SQL: {query}")
