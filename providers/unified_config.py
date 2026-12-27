@@ -57,6 +57,12 @@ class MissingSQLConnectionError(ValueError):
     """SQL storage has no connection string after legacy configuration resolution."""
 
 
+def validate_storage_backend(backend: str) -> str:
+    if backend not in ("agfs", "sql"):
+        raise ValueError("expected storage.backend=agfs or sql")
+    return backend
+
+
 def _load_yaml(path: str) -> dict:
     """Read a YAML file and return the top-level dict (empty on failure)."""
     try:
@@ -1043,8 +1049,7 @@ class OgMemConfig:
         from fs.sql_adapter.pool import sql_connections_match
 
         vector_type = str(self.vector_db_type).strip().casefold()
-        if self.storage_backend not in {"agfs", "sql"}:
-            raise ValueError("expected storage.backend=agfs or sql")
+        validate_storage_backend(self.storage_backend)
         if self.sql_dialect is not None:
             self.sql_dialect = normalize_sql_dialect(self.sql_dialect)
         vector_dsn_dialect = infer_sql_dialect_from_dsn(self.opengauss_connection_string)

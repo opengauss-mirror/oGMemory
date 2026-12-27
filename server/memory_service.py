@@ -73,7 +73,7 @@ from fs.sql_adapter.session_mutation import SessionMutationBusyError
 from providers.config import ProviderConfig
 from providers.llm import get_openai_llm
 from providers.token_tracker import UsagePersistenceError, request_usage_scope
-from providers.unified_config import OgMemConfig, get_config
+from providers.unified_config import OgMemConfig, get_config, validate_storage_backend
 from retrieval.bm25_index import Bm25Index
 from retrieval.code_intent_filter import classify_code_retrieval_intent
 from retrieval.code_retrieval import (
@@ -1154,7 +1154,7 @@ class MemoryService:
 
     @property
     def _use_sql_metadata(self) -> bool:
-        return self._use_sql or self._cfg.shared_spaces_enabled
+        return self._use_sql or (self._cfg.storage_backend == "agfs" and self._cfg.shared_spaces_enabled)
 
     @_serialize_lazy_initialization("_space_content_store")
     def _get_space_content_store(self):
@@ -1274,10 +1274,13 @@ class MemoryService:
     def _use_sql(self) -> bool:
         return self._cfg.storage_backend == "sql"
 
+    def _select_agfs_backend(self) -> bool:
+        """Recheck mutable configuration before dispatching to the optional AGFS adapter."""
+        return validate_storage_backend(self._cfg.storage_backend) == "agfs" and _HAS_AGFS
+
     def _require_configured_sql_ready(self) -> None:
         """Check required SQL storage or shared metadata before dispatching a store."""
-        if self._cfg.storage_backend not in {"agfs", "sql"}:
-            raise RuntimeError("unsupported storage backend")
+        validate_storage_backend(self._cfg.storage_backend)
         if not self._use_sql_metadata:
             return
         if not _HAS_SQL:
@@ -1334,7 +1337,7 @@ class MemoryService:
                 pool=pool,
                 dreaming_enabled=dreaming_enabled,
             )
-        if _HAS_AGFS:
+        if self._select_agfs_backend():
             client = self._get_agfs_client()
             return AGFSContextFS(
                 client=client, mount_prefix=self._mount_prefix, dreaming_enabled=dreaming_enabled,
@@ -1514,7 +1517,7 @@ class MemoryService:
                 fs=fs,
                 per_tenant_cap=self._cfg.outbox_per_tenant_cap,
             )
-        if _HAS_AGFS:
+        if self._select_agfs_backend():
             client = self._get_agfs_client()
             invalidate = self._invalidate_lexical_scopes if self._cfg.retrieval_uses_lexical_projection else None
             return OutboxStore(
@@ -1540,7 +1543,7 @@ class MemoryService:
                 edge_projection_representation=getattr(
                     self._cfg, "graph_projection_representation", "relation-target-v2",
                 ))
-        if _HAS_AGFS:
+        if self._select_agfs_backend():
             client = self._get_agfs_client()
             return AGFSRelationStore(client=client, mount_prefix=self._mount_prefix, fs=self._get_context_fs())
         return None
@@ -1611,7 +1614,7 @@ class MemoryService:
             except Exception as exc:
                 logger.warning("SQLTraceEventStore initialization failed: %s", exc)
                 return None
-        elif self._trace_event_store is None and self._cfg.storage_backend == "agfs" and _HAS_AGFS:
+        elif self._trace_event_store is None and self._select_agfs_backend():
             try:
                 self._trace_event_store = AGFSTraceEventStore(
                     client=self._get_agfs_client(),
@@ -2899,7 +2902,7 @@ class MemoryService:
                                  'mutate_code_workspace_sync_state', 'ensure_memorybot_agent'):
                         setattr(store, name, admission.wrap(getattr(store, name), write=True, backend=True, content=False))
                 self._control_store = store
-            elif _HAS_AGFS:
+            elif self._select_agfs_backend():
                 # Control reads remain available while business clients are drained.
                 client = create_agfs_client(self._cfg, http_client_class=AGFSClient, with_pathlock=False)
                 if getattr(self, '_admission', None) is not None:
@@ -5351,7 +5354,7 @@ class MemoryService:
                 logger.error("Failed to create SQL archive store: %s", exc)
                 self._archive_store_failed = True
                 return None
-        if _HAS_AGFS:
+        if self._select_agfs_backend():
             try:
                 from session import SessionArchiveStore
                 client = self._get_agfs_client()

@@ -434,6 +434,34 @@ def test_successful_hybrid_shutdown_stops_backfill_before_projection():
     assert service._vector_index is None
 
 
+@pytest.mark.parametrize("shared", [False, True])
+def test_unknown_backend_after_config_update_rejects_store_dispatch(monkeypatch, shared):
+    cfg = OgMemConfig(
+        provider="mock", vector_db_type="memory", storage_backend="sql",
+        sql_connection_string="host=storage dbname=test", shared_spaces_enabled=shared,
+        role_control_enabled=True, root_api_key="test-root",
+    )
+    service = MemoryService(config=cfg, defer_start=True)
+    cfg.storage_backend = "unknown"
+    pool_class = Mock(side_effect=AssertionError("unexpected SQL pool construction"))
+    monkeypatch.setattr("fs.sql_adapter.pool.SharedConnectionPool", pool_class)
+    client = Mock(side_effect=AssertionError("unexpected AGFS access"))
+    monkeypatch.setattr("server.memory_service._HAS_AGFS", True)
+    monkeypatch.setattr("server.memory_service.create_agfs_client", client)
+    for factory in (
+        service._get_context_fs, service._get_relation_store, lambda: service._get_outbox_store(Mock()),
+        service._create_tool_result_store, service._get_trace_event_store,
+        service.get_control_plane_store, service._get_archive_store,
+    ):
+        with pytest.raises(ValueError, match="storage.backend"):
+            factory()
+    health = service.health()
+    assert health["status"] == "error"
+    assert "storage.backend" in health["error"]
+    pool_class.assert_not_called()
+    client.assert_not_called()
+
+
 @pytest.mark.parametrize("missing", ["adapter", "connection"])
 def test_unavailable_sql_never_selects_agfs(monkeypatch, missing):
     cfg = OgMemConfig(provider="mock", vector_db_type="memory", storage_backend="sql",
