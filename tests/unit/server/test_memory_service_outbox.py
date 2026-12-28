@@ -533,8 +533,13 @@ def test_shared_agfs_trace_requires_sql_before_creation_and_reuse(monkeypatch, m
                 changed.setattr(cfg, "sql_connection_string", "")
             with pytest.raises(RuntimeError, match="SQL backend"):
                 service._get_trace_event_store()
-            assert service.health()["status"] == "error"
+            health = service.health()
+            assert health["status"] == "error" and "SQL backend" in health["error"]
 
+    with monkeypatch.context() as no_agfs:
+        no_agfs.setattr("server.memory_service._HAS_AGFS", False)
+        assert service._get_trace_event_store() is None
+        check_unavailable()
     check_unavailable()
     client.mkdir.assert_not_called()
     store = service._get_trace_event_store()

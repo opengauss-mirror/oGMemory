@@ -1635,8 +1635,10 @@ class MemoryService:
             except Exception as exc:
                 logger.warning("SQLTraceEventStore initialization failed: %s", exc)
                 return None
-        elif self._trace_event_store is None and self._select_agfs_backend():
+        elif self._trace_event_store is None:
             self._require_configured_sql_ready()
+            if not _HAS_AGFS:
+                return None
             try:
                 self._trace_event_store = AGFSTraceEventStore(
                     client=self._get_agfs_client(),
