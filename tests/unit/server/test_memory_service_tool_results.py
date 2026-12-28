@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import threading
+from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
 from unittest.mock import Mock
 
@@ -15,6 +16,7 @@ from features.tool_result_externalization.store_base import (
 from features.tool_result_externalization.store_local import LocalToolResultArtifactStore
 from providers.unified_config import OgMemConfig
 from server.memory_service import MemoryService
+from session.session_manager import SessionOperationInProgress
 
 
 def _ctx(role=Role.MEMBER) -> RequestContext:
@@ -282,7 +284,9 @@ def test_failed_user_turn_falls_back_to_original_without_disabling_later_externa
 
     assert fallback["ok"] is True
     buffer = manager.get_or_create(session_id, ctx=fallback_ctx)
-    assert any(message.content == first_output for message in buffer.messages)
+    assert [message.content for message in buffer.messages] == [
+        "inspect the first payload", first_output, "first done",
+    ]
     fallback_state = buffer.runtime_extensions[
         "tool_result_governance_raw_fallbacks"
     ]
@@ -348,6 +352,112 @@ def test_failed_user_turn_falls_back_to_original_without_disabling_later_externa
     assert first_output in contents
     assert second_output not in contents
     assert any("[ogmemory-tool-result v=2]" in content for content in contents)
+@pytest.mark.parametrize("failed_call", ["call-1", "call-2"])
+def test_retry_inserts_only_missing_tool_result_in_ledger_order(tmp_path, monkeypatch, failed_call):
+    service = _service(tmp_path)
+    manager = service.get_session_manager()
+    buf = manager.get_or_create("session", ctx=_ctx())
+    previous = buf.add("assistant", "done")
+    buf.extraction_watermark = 1
+    payload = "identical output" * 3
+    messages = _user_message_turn(payload)[:-1] + _user_message_turn(payload, tool_call_id="call-2")[1:]
+    params = {
+        "sessionId": "session", "messages": messages, "_ctx": _ctx(),
+        "semanticTurnMode": "user_message", "clientRequestId": "ordered", "wait": False,
+    }
+    store = service._tool_result_store
+    write = store.write
+
+    def fail_one(metadata, output_text, ctx):
+        if metadata.tool_call_id == failed_call:
+            raise OSError("artifact unavailable")
+        return write(metadata, output_text, ctx)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(store, "write", fail_one)
+        assert service.after_turn(deepcopy(params))["status"] == "tool_result_governance_pending"
+    assert [m.role for m in buf.messages[1:]] == ["user", "toolResult", "assistant"]
+    later = buf.add("assistant", "done")
+    assert service.after_turn(deepcopy(params))["status"] == "accumulating"
+    assert service.after_turn(deepcopy(params))["status"] == "duplicate"
+    entry = buf.runtime_extensions[service._tool_result_turn_ledger.STATE_KEY]["completed_turns"][0]
+    ordered_ids = entry["message_source_ids"]
+    assert [m.id for m in buf.messages] == [
+        previous.id, ordered_ids[0], ordered_ids[2], ordered_ids[4], ordered_ids[5], later.id,
+    ]
+    assert buf.extraction_watermark == 1
+
+
+@pytest.mark.parametrize("with_ids", [False, True])
+def test_first_registration_finishing_last_preserves_turn_order(tmp_path, monkeypatch, with_ids):
+    service = _service(tmp_path)
+    params = {
+        "sessionId": "session", "messages": _user_message_turn("x" * 30), "_ctx": _ctx(),
+        "semanticTurnMode": "user_message", "wait": False,
+    }
+    second = deepcopy(params)
+    if with_ids:
+        params["clientRequestId"], second["clientRequestId"] = "first", "second"
+    buf = service.get_session_manager().get_or_create("session", ctx=_ctx())
+    store = service._tool_result_store
+    write = store.write
+    write_started, resume = threading.Event(), threading.Event()
+
+    def delay_first_write(metadata, output_text, ctx):
+        write_started.set()
+        if not resume.wait(timeout=5):
+            raise TimeoutError("first artifact write was not released")
+        return write(metadata, output_text, ctx)
+
+    monkeypatch.setattr(store, "write", delay_first_write)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        first = pool.submit(service.after_turn, deepcopy(params))
+        try:
+            assert write_started.wait(timeout=5)
+            with monkeypatch.context() as patch:
+                patch.setattr(store, "write", _FailingStore().write)
+                assert service.after_turn(second)["status"] == "tool_result_governance_pending"
+            assert [m.role for m in buf.messages] == ["user", "assistant"]
+        finally:
+            resume.set()
+        assert first.result(timeout=5)["status"] == "accumulating"
+    assert [m.role for m in buf.messages] == ["user", "toolResult", "assistant"]
+    before = deepcopy(buf.messages)
+    assert service.after_turn(deepcopy(params))["status"] == ("duplicate" if with_ids else "no_new_messages")
+    assert buf.messages == before
+
+
+def test_retry_rechecks_extraction_after_artifact_io(tmp_path, monkeypatch):
+    service = _service(tmp_path)
+    params = {
+        "sessionId": "session", "messages": _user_message_turn("x" * 30), "_ctx": _ctx(),
+        "semanticTurnMode": "user_message", "clientRequestId": "race", "wait": False,
+    }
+    store = service._tool_result_store
+    with monkeypatch.context() as patch:
+        patch.setattr(store, "write", _FailingStore().write)
+        assert service.after_turn(deepcopy(params))["status"] == "tool_result_governance_pending"
+    buf = service.get_session_manager().get_or_create("session", ctx=_ctx())
+    before = deepcopy(buf.messages)
+    blocked = _WriteThenBlockStore(tmp_path)
+    monkeypatch.setattr(store, "write", blocked.write)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        retry = pool.submit(service.after_turn, deepcopy(params))
+        try:
+            assert blocked.artifact_written.wait(timeout=5)
+            assert buf.claim_incremental_extraction()["extraction_started"]
+            blocked.release_write.set()
+            with pytest.raises(SessionOperationInProgress):
+                retry.result(timeout=5)
+        finally:
+            blocked.release_write.set()
+            if buf.extraction_in_progress:
+                buf.end_extraction()
+    assert buf.messages == before
+    assert buf.extraction_watermark == len(before)
+    assert "race" not in buf.completed_request_ids
+
+
 class _WriteThenBlockStore(LocalToolResultArtifactStore):
     def __init__(self, root):
         super().__init__(root)

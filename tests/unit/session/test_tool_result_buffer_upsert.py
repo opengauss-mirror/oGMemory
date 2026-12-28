@@ -7,6 +7,10 @@ from session.models import SessionMessage
 from session.session_manager import SessionBuffer, SessionManager, SessionOperationInProgress
 
 
+def _set_pending_extraction(buf: SessionBuffer, message_id: str) -> None:
+    buf.runtime_extensions["memory_extraction_recovery"] = {"batch": {"message_ids": [message_id]}}
+
+
 def test_stable_id_insert_noop_replace_remove_and_prepare_invalidation():
     buffer = SessionBuffer(session_id="s")
     first = buffer.add("tool", "inline", message_id="runtime-1")
@@ -32,6 +36,74 @@ def test_stable_id_cannot_rewrite_or_remove_extracted_snapshot():
         buffer.add("tool", "stub", message_id="runtime-1")
     with pytest.raises(ValueError):
         buffer.remove_unextracted("runtime-1")
+
+
+@pytest.mark.parametrize("protected", ["extracted", "active", "pending", "lifecycle"])
+def test_backfill_cannot_shift_protected_messages(protected):
+    buf = SessionBuffer(session_id="s")
+    answer = buf.add("assistant", "done", message_id="answer")
+    buf.compaction_prepare_token = "prepared"
+    if protected == "extracted":
+        buf.extraction_watermark = 1
+    elif protected == "active":
+        buf.begin_extraction()
+    elif protected == "pending":
+        _set_pending_extraction(buf, "answer")
+    else:
+        buf.lifecycle_source_ids = {"answer"}
+
+    with pytest.raises(SessionOperationInProgress) as exc:
+        buf.add("toolResult", "result", message_id="tool", message_order={"tool": 0, "answer": 1})
+    assert exc.value.retryable == (protected != "extracted")
+    assert buf.messages == [answer]
+    assert buf.meta.message_count == 1
+    assert buf.compaction_prepare_token == "prepared"
+
+
+@pytest.mark.parametrize("protected", ["active", "pending", "lifecycle"])
+def test_backfill_after_protected_prefix_preserves_snapshot(protected):
+    buf = SessionBuffer(session_id="s")
+    earlier = buf.add("user", "previous", message_id="previous")
+    if protected == "active":
+        claim = buf.claim_incremental_extraction()
+    elif protected == "pending":
+        _set_pending_extraction(buf, "previous")
+    else:
+        buf.lifecycle_source_ids = {"previous"}
+    answer = buf.add("assistant", "done", message_id="answer")
+    tool = buf.add("toolResult", "result", message_id="tool", message_order={"tool": 0, "answer": 1})
+    assert buf.messages == [earlier, tool, answer]
+    assert buf.extraction_watermark == (1 if protected == "active" else 0)
+    if protected == "active":
+        assert claim["incremental"] == [earlier]
+        buf.end_extraction()
+    else:
+        assert buf.pending_extraction_ids() | buf.lifecycle_source_ids == {"previous"}
+
+
+@pytest.mark.parametrize("protected", ["pending_tail", "preparing", "rewound", "unknown"])
+def test_backfill_rejects_protected_suffix_or_uncertain_snapshot(protected):
+    buf = SessionBuffer(session_id="s")
+    buf.add("user", "previous", message_id="previous")
+    buf.extraction_watermark = 1
+    buf.add("assistant", "done", message_id="answer")
+    buf.add("user", "later", message_id="later")
+    if protected == "pending_tail":
+        _set_pending_extraction(buf, "later")
+    elif protected == "preparing":
+        buf.lifecycle_prepare_in_progress = True
+    elif protected == "rewound":
+        assert buf.claim_incremental_extraction()["extraction_started"]
+        assert buf.rewind_watermark_to_ids({"answer"})
+    else:
+        buf.begin_extraction()
+    with pytest.raises(SessionOperationInProgress) as exc:
+        buf.add("toolResult", "result", message_id="tool", message_order={"tool": 0, "answer": 1})
+    assert exc.value.retryable
+    assert [m.id for m in buf.messages] == ["previous", "answer", "later"]
+    assert buf.extraction_watermark == 1
+    if buf.extraction_in_progress:
+        buf.end_extraction()
 
 
 def test_extraction_updates_shared_operation_counter():
