@@ -53,7 +53,8 @@ class TestLegacyCheckpoint:
     def test_duplicate_parent_chain_after_swap(self):
         # Keep the full replay under pytest coverage. Time only the matcher in a fresh interpreter.
         assert inc._edit_anchor_matches(*legacy_checkpoint_swap.replay_inputs())
-        env = os.environ.copy()
+        # pytest-cov 5/6 and coverage.py use separate subprocess startup hooks.
+        env = {key: value for key, value in os.environ.items() if not key.startswith("COV_CORE_")}
         env.pop("COVERAGE_PROCESS_START", None)
         result = subprocess.run(
             [sys.executable, "-m", legacy_checkpoint_swap.__name__],
