@@ -98,6 +98,7 @@ class SessionBuffer:
     extraction_in_progress: bool = False
     extraction_done_event: object = None  # threading.Event — typed as object to avoid import
     extraction_active_count: int = 0
+    _claimed_extraction_end: int | None = field(default=None, init=False, repr=False)
     extraction_lock: object = field(default_factory=threading.RLock, repr=False)
     # Serializes adapter-attested semantic-turn checkpoint governance from
     # high-water claim through persistence/stats completion or rollback.
@@ -176,6 +177,8 @@ class SessionBuffer:
         content: str,
         created_at: str | None = None,
         message_id: str | None = None,
+        *,
+        message_order: dict[str, int] | None = None,
     ) -> SessionMessage:
         with self.extraction_lock:
             if self.cleaning:
@@ -211,7 +214,30 @@ class SessionBuffer:
             if created_at:
                 kwargs["created_at"] = created_at
             msg = SessionMessage(**kwargs)
-            self.messages.append(msg)
+            # Resolve the insertion point under the same lock as extraction.
+            # A retry can fill a gap before a later message already in the buffer.
+            position = None
+            if message_order and message_id and message_id in message_order:
+                ordinal = message_order[message_id]
+                position = next((i for i, item in enumerate(self.messages)
+                                 if message_order.get(item.id, -1) > ordinal), None)
+            if position is None:
+                self.messages.append(msg)
+            else:
+                # Insertion shifts the whole suffix. A rewound watermark alone
+                # cannot prove that the active snapshot ends before it.
+                protected = self.pending_extraction_ids() | self.lifecycle_source_ids
+                overlaps_active = self.extraction_in_progress and (
+                    self._claimed_extraction_end != self.extraction_watermark
+                    or position < self.extraction_watermark
+                )
+                if (self.lifecycle_prepare_in_progress or overlaps_active
+                        or (protected and any(self.messages[i].id in protected
+                                              for i in range(position, len(self.messages))))):
+                    raise SessionOperationInProgress(conflict_type="extraction_in_progress", retryable=True)
+                if position < self.extraction_watermark:
+                    raise SessionOperationInProgress(conflict_type="already_extracted", retryable=False)
+                self.messages.insert(position, msg)
             self._invalidate_compaction_prepare()
             if role == "user":
                 self.turn_count += 1
@@ -287,6 +313,7 @@ class SessionBuffer:
                                                 if message.id == last_id)
             if extraction_started:
                 self.begin_extraction()
+                self._claimed_extraction_end = self.extraction_watermark
 
             return {
                 "incremental": incremental,
@@ -429,6 +456,7 @@ class SessionBuffer:
                 event = threading.Event()
                 self.extraction_done_event = event
             self.extraction_active_count += 1
+            self._claimed_extraction_end = None
             self.extraction_in_progress = True
             return event
 
@@ -440,6 +468,7 @@ class SessionBuffer:
             if self.extraction_active_count <= 0:
                 self.extraction_active_count = 0
                 self.extraction_in_progress = False
+                self._claimed_extraction_end = None
                 event = self.extraction_done_event
                 if event is not None:
                     event.set()
@@ -1545,6 +1574,8 @@ class SessionManager:
         ctx: RequestContext,
         created_at: str | None = None,
         message_id: str | None = None,
+        *,
+        message_order: dict[str, int] | None = None,
     ) -> dict:
         """Add a message to the session buffer."""
         while True:
@@ -1563,6 +1594,7 @@ class SessionManager:
                     content,
                     created_at=created_at,
                     message_id=message_id,
+                    message_order=message_order,
                 )
                 pending_tokens = buf.pending_tokens
                 result = {

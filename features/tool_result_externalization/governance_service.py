@@ -396,11 +396,20 @@ class ToolResultGovernanceService:
             fallback_applied = bool(
                 getattr(governed, "fallback_original", False)
             )
+            # Registration order need not match persistence order after artifact I/O.
+            # Use the server ledger even for the first registration.
+            registration = state.ledger_registration
+            message_order = None
+            if registration is not None:
+                message_order = {
+                    source_id: i for i, source_id in enumerate(registration.entry["message_source_ids"])
+                }
             self._upsert_governed_messages(
                 session_id,
                 governed,
                 ctx,
                 tail_fallback=True,
+                message_order=message_order,
             )
             if fallback_applied:
                 self._record_tool_result_governance_fallback(
@@ -408,7 +417,6 @@ class ToolResultGovernanceService:
                     governed.source_message_ids,
                 )
             failed = failed_count > 0
-            registration = state.ledger_registration
             if registration is not None and not failed_count:
                 if self._mark_user_message_turn_governed(
                     registration,
@@ -1612,6 +1620,7 @@ class ToolResultGovernanceService:
         ctx: RequestContext,
         *,
         tail_fallback: bool,
+        message_order: dict[str, int] | None = None,
     ) -> int:
         """Write governed flat projections using stable ids or one-to-one tail matching."""
         from features.tool_result_externalization.externalizer import (
@@ -1759,6 +1768,7 @@ class ToolResultGovernanceService:
                 ctx,
                 created_at=created_at,
                 message_id=source_message_id,
+                message_order=message_order,
             )
             count += 1
         return count
