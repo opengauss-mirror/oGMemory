@@ -154,10 +154,11 @@ def test_forget_memory_allows_admin_for_agent_scoped_memory():
 
 
 @pytest.mark.parametrize("dreaming", [False, True])
-def test_agfs_forget_rollback_preserves_bound_memory(dreaming):
+def test_agfs_forget_rollback_preserves_bound_memory(dreaming, monkeypatch):
     import json
     from concurrent.futures import ThreadPoolExecutor
 
+    from fs.agfs_adapter import agfs_context_fs
     from tests.unit.commit.test_request_outbox_events import make_runtime, memory_node, request_context
 
     client, fs, store = make_runtime()
@@ -184,11 +185,21 @@ def test_agfs_forget_rollback_preserves_bound_memory(dreaming):
                 pool.submit(try_claim).result(timeout=5)
         raise OSError("archive unavailable")
 
+    def check_delete_excluded(target, data):
+        if target == path and json.loads(data)["status"] == "ACTIVE":
+            # The archive was validated. Deletion must still wait for the swap.
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                with pytest.raises(TimeoutError, match="timed out acquiring"):
+                    pool.submit(fs.delete_node, node.uri, ctx).result(timeout=5)
+
+    monkeypatch.setattr(agfs_context_fs, "_MEMORY_IDENTITY_LOCK_TIMEOUT_SECONDS", 0)
+    client.before_write = check_delete_excluded
     register = store.register_archive
     store.register_archive = fail_archive
     service = _service(fs, store)
     with pytest.raises(OSError, match="archive unavailable"):
         service.forget_memory(node.uri, ctx)
+    client.before_write = None
     assert json.loads(client.read(path)) == meta
     assert fs.read_node(node.uri, ctx).content == node.content
     store.register_archive = register
@@ -196,3 +207,9 @@ def test_agfs_forget_rollback_preserves_bound_memory(dreaming):
     assert forgotten["deleted"]
     assert store.get_event_status(node.uri, forgotten["outbox_event_id"]) == "PENDING"
     assert not any(".outbox-processing-" in path for path in client.directories)
+    fs.delete_node(node.uri, ctx)
+    replacement = memory_node(ctx, text="Replacement.")
+    fs.write_node(replacement, ctx)
+    current = fs.read_node(node.uri, ctx)
+    assert current.content == replacement.content
+    assert "_projection_event_id" not in current.metadata

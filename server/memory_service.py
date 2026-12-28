@@ -4654,8 +4654,11 @@ class MemoryService:
         # Do not let recovery discard a preparation during a provisional archive.
         bound = (node.metadata.get("_projection_event_id") and _HAS_AGFS
                  and isinstance(fs, AGFSContextFS) and isinstance(outbox, OutboxStore))
-        lock = outbox.processing_lock(stored_uri, timeout_seconds=5) if bound else nullcontext()
-        with lock as lease:
+        with ExitStack() as locks:
+            if bound:
+                # Match ordinary writes: directory identity before URI projection.
+                locks.enter_context(fs.memory_identity_lock(stored_uri.rsplit("/", 1)[0], ctx))
+                lease = locks.enter_context(outbox.processing_lock(stored_uri, timeout_seconds=5))
             original_node = fs.read_node(stored_uri, ctx) if bound else deepcopy(node)
             if bound and original_node.metadata.get("_projection_event_id") != node.metadata["_projection_event_id"]:
                 from core.errors import ConcurrentModificationError
