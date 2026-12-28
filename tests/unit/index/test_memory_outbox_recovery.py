@@ -585,3 +585,58 @@ def test_count_tracks_preparation_promoted_during_listing(monkeypatch):
     monkeypatch.setattr(client, "ls", promote_after_listing)
     assert store.count_unfinished(ctx.account_id)["pending"] == 1
     assert successor.get_event_status(uri, event_id) == "PENDING"
+
+
+@pytest.mark.parametrize("late_commit", [False, True])
+def test_poll_recovers_abandoned_merge_after_update_lease_expires(monkeypatch, late_commit):
+    from fs.agfs_adapter import agfs_context_fs
+
+    client, fs, _ = make_runtime()
+    ctx = request_context()
+    store = OutboxStore(client, fs, invalidate_lexical_scopes=Mock())
+    api = MemoryWriteAPI(fs, NoModel(), store, directory_summary_enabled=False)
+    uri = api.write_memory(memory("receiver", content="Delivered."), ctx)["target_uri"]
+    worker = OutboxWorker(InMemoryVectorIndex(16), MockEmbedder(16), fs=fs)
+    assert worker.run_once(store, [ctx.account_id])["succeeded"] == 1
+
+    # Restart from the durable snapshot just before the metadata swap.
+    disk, restarted, _ = make_runtime()
+    restored = OutboxStore(disk, restarted, invalidate_lexical_scopes=Mock())
+    node_path = fs._uri_to_agfs_path(uri)
+
+    def snapshot(source, target):
+        if ".meta.update-" in source and target == node_path + ".meta.json":
+            disk.files = client.files.copy()
+            disk.directories = client.directories.copy()
+
+    client.before_mv = snapshot
+    api.write_memory(memory("receiver", content="Repaired."), ctx)
+    staged, = [path for path in disk.files if path.startswith(node_path + ".meta.update-")]
+    event_id = json.loads(disk.files[staged])["_projection_event_id"]
+    monkeypatch.setattr(agfs_context_fs, "_RESOURCE_MUTATION_LOCK_STALE_AFTER", timedelta(0))
+    assert restored.list_pending(ctx.account_id) == []
+    assert staged in disk.files
+    assert not restored.prepare_lexical_projection(account_id=ctx.account_id)
+
+    monkeypatch.setattr(agfs_context_fs, "_UPDATE_LOCK_STALE_AFTER", timedelta(0))
+    assert restored.count_unfinished(ctx.account_id)["pending"] == 1
+    assert staged in disk.files
+    if late_commit:
+        remove = disk.rm
+
+        def publish_before_retirement(path, **kwargs):
+            if path == staged:
+                disk.mv(staged, node_path + ".meta.json")
+            return remove(path, **kwargs)
+
+        monkeypatch.setattr(disk, "rm", publish_before_retirement)
+
+    worker = OutboxWorker(InMemoryVectorIndex(16), MockEmbedder(16), fs=restarted)
+    assert worker.run_once(restored, [ctx.account_id])["processed"] == int(late_commit)
+    assert restored.get_event_status(uri, event_id) == ("DONE" if late_commit else None)
+    assert worker.run_once(restored, [ctx.account_id])["processed"] == 0
+    assert restored.count_unfinished(ctx.account_id)["total"] == 0
+    assert staged not in disk.files
+    assert restarted.read_node(uri, ctx).metadata["version"] == 1 + int(late_commit)
+    assert restored.prepare_lexical_projection(account_id=ctx.account_id)
+    assert restored.projection_is_quiescent(account_id=ctx.account_id)

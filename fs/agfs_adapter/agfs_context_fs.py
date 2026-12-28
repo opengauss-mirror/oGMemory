@@ -2326,15 +2326,21 @@ class AGFSContextFS:
         path = PurePosixPath(node_path.rstrip("/"))
         return str(path.parent) + f"/.{path.name}.update-lock"
 
-    def memory_projection_committed(self, event: OutboxEvent) -> bool:
+    def memory_projection_committed(self, event: OutboxEvent, *, recover_stale: bool = False) -> bool:
         node_path = self._uri_to_agfs_path(event.uri)
         # A processing lease can change hands before the independent node
         # update publishes its metadata. The old version cannot settle it.
-        marker = self._read_update_marker(self._update_lock_path(node_path) + "/transaction.json")
+        lock_path = self._update_lock_path(node_path)
+        marker_path = lock_path + "/transaction.json"
+        marker = self._read_update_marker(marker_path)
         metadata = self._read_existing_meta(node_path)
         version = metadata.get("version", 0)
         if marker is not None and version <= marker["expected_version"]:
-            raise ConcurrentModificationError(event.uri, marker["expected_version"], version)
+            if not recover_stale or not self._recover_update_lock(node_path, lock_path, marker_path):
+                raise ConcurrentModificationError(event.uri, marker["expected_version"], version)
+            # The writer may have committed before its staging file was retired.
+            # Recheck once, read-only, against the surviving metadata.
+            return self.memory_projection_committed(event)
         return (metadata.get("uri") == event.uri and metadata.get("context_type") == "MEMORY"
                 and metadata.get("status") == NodeStatus.ACTIVE.value
                 and metadata.get("_projection_event_id") == event.event_id)

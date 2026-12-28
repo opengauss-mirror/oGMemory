@@ -458,7 +458,8 @@ class OutboxStore:
             if not self._has_preparation(event.uri, event.event_id):
                 return None
             published = False
-            if self._projection_storage().memory_projection_committed(event):
+            lease.ensure_owned()
+            if self._projection_storage().memory_projection_committed(event, recover_stale=True):
                 published = self._register_once_locked(event, preparation=name)
             elif self.get_event_status(event.uri, event.event_id) is None:
                 lease.ensure_owned()
