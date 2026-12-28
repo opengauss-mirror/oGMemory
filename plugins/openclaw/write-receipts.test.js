@@ -188,18 +188,419 @@ test("compaction reports local persistence failure after backend settlement", as
   assert.deepEqual(calls.map(({ path }) => path), ["/api/v1/prepare_compaction", "/api/v1/compact"]);
 });
 
-function receiptEngine(url, toolResultExternalizationEnabled = false) {
+function receiptEngine(url, toolResultExternalizationEnabled = false, autoCapture = true, runtime = {}, on = () => {}) {
   let factory;
   plugin.register({
-    pluginConfig: { mode: "remote", memoryApiBaseUrl: url, autoCapture: true,
+    runtime,
+    pluginConfig: { mode: "remote", memoryApiBaseUrl: url, autoCapture,
       prefetchEnabled: false, toolResultExternalizationEnabled },
     logger: { info() {}, warn() {}, error() {} },
-    on() {},
+    on,
     registerService() {},
     registerContextEngine(_id, create) { factory = create; },
   });
   return factory();
 }
+
+const acceptedTurn = {
+  sessionId: "notes", sessionKey: "agent:worker:notes", advancementKey: "first",
+  messages: [{ role: "user", content: "Remember blue." }, { role: "assistant", content: "OK" }],
+};
+
+test("commitTurn distinguishes identical turns and replays the same request after recreation", async (t) => {
+  const seen = new Set();
+  const { url, calls } = await receiptServer(t, false, "fixture", ({ clientRequestId }) => {
+    const status = seen.has(clientRequestId) ? "duplicate" : "accumulating";
+    seen.add(clientRequestId);
+    return [202, { accepted: true, source_status: "BUFFERED", request_id: clientRequestId, status }];
+  });
+  const engine = receiptEngine(url);
+  assert.equal(engine.info.transcriptSemantics.turnAdvancementIdempotency, "atomic-idempotent-v1");
+  assert.deepEqual(await engine.commitTurn(acceptedTurn), { status: "committed" });
+  assert.deepEqual(await receiptEngine(url).commitTurn(acceptedTurn), { status: "duplicate" });
+  assert.deepEqual(await engine.commitTurn({ ...acceptedTurn, advancementKey: "second" }), { status: "committed" });
+  const [first, replay, second] = calls.map(({ body }) => body);
+  assert.equal(first.clientRequestId, replay.clientRequestId);
+  assert.notEqual(first.clientRequestId, second.clientRequestId);
+  assert.equal(first.agentId, "worker");
+  assert.equal(first.prePromptMessageCount, 0);
+  assert.equal(first.wait, false);
+  assert.deepEqual(first.messages, acceptedTurn.messages);
+});
+
+test("afterTurn keeps a caller-supplied request ID in the plugin retry queue", async (t) => {
+  const { url, calls } = await receiptServer(t, false, "fixture", [
+    [503, { ok: false }], acceptedReceiptReply("legacy-id", {}),
+  ]);
+  const engine = receiptEngine(url);
+  await engine.afterTurn({
+    sessionId: "notes", messages: acceptedTurn.messages, clientRequestId: "legacy-id", wait: false,
+  });
+  assert.equal(calls.length, 1);
+  await engine.dispose();
+  assert.deepEqual(calls.map(call => call.body.clientRequestId), ["legacy-id", "legacy-id"]);
+});
+
+test("commitTurn retries the original snapshot before handing a failure back to the host", async (t) => {
+  const { url, calls } = await receiptServer(t, false, "fixture", [
+    [503, { ok: false }], acceptedReceiptReply((body) => body.clientRequestId, {}),
+  ]);
+  const engine = receiptEngine(url, false, true, {
+    state: { openKeyedStoreV2: () => ({ lookup: async () => undefined }) },
+  });
+  const turn = structuredClone(acceptedTurn);
+  turn.wait = true;
+  const pending = engine.commitTurn(turn);
+  turn.messages[0].content = "changed by host";
+  assert.deepEqual(await pending, { status: "committed" });
+  assert.equal(calls.length, 2);
+  assert.equal(calls[0].body.wait, false);
+  assert.deepEqual(calls[0].body.messages, acceptedTurn.messages);
+  assert.deepEqual(calls[1].body, calls[0].body);
+});
+
+test("commitTurn preserves submission order when the second receipt is ready first", async (t) => {
+  const accept = acceptedReceiptReply(body => body.clientRequestId, {});
+  const { url, calls } = await receiptServer(t, false, "fixture", accept);
+  let releaseFirst;
+  const firstLookup = new Promise(resolve => { releaseFirst = resolve; });
+  let lookups = 0;
+  const engine = receiptEngine(url, false, true, {
+    state: { openKeyedStoreV2: () => ({
+      lookup: async () => ++lookups === 1 ? firstLookup : undefined,
+    }) },
+  });
+  const first = engine.commitTurn(acceptedTurn);
+  const next = {
+    ...acceptedTurn, advancementKey: "next", messages: [{ role: "user", content: "second" }],
+    sessionTarget: { sessionId: "notes", agentId: "worker" },
+  };
+  const second = engine.commitTurn(next);
+  next.messages[0].content = "changed by host";
+  next.sessionTarget.agentId = "changed by host";
+  try {
+    // An unrelated session can finish while the first session waits for its receipt.
+    await engine.commitTurn({
+      ...acceptedTurn, sessionId: "other", sessionKey: "agent:worker:other", advancementKey: "other",
+    });
+  } finally {
+    releaseFirst();
+  }
+  assert.deepEqual(await Promise.all([first, second]), [{ status: "committed" }, { status: "committed" }]);
+  assert.deepEqual(calls.map(({ body }) => body.sessionId), ["other", "notes", "notes"]);
+  assert.deepEqual(calls.slice(1).map(({ body }) => body.messages[0].content), ["Remember blue.", "second"]);
+  assert.equal(calls[2].body.sessionTarget.agentId, "worker");
+});
+
+test("session_end waits for a queued commitTurn before disposing and deleting", async (t) => {
+  const { url, calls } = await receiptServer(t, false, "fixture", body =>
+    body.messages ? acceptedReceiptReply(body.clientRequestId, {}) : [200, { disposed: true }]);
+  let endSession, release, started;
+  const blocked = new Promise(resolve => { release = resolve; });
+  const ready = new Promise(resolve => { started = resolve; });
+  const engine = receiptEngine(url, false, true, {
+    state: { openKeyedStoreV2: () => ({
+      lookup: () => { started(); return blocked; },
+    }) },
+  }, (name, handler) => {
+    if (name === "session_end") endSession = handler;
+  });
+  const commit = engine.commitTurn(acceptedTurn);
+  await ready;
+  const ending = endSession({ sessionId: "notes", reason: "deleted" }, {});
+  release();
+  await Promise.all([commit, ending]);
+  assert.deepEqual(calls.map(call => call.path), [
+    "/api/v1/after_turn", "/api/v1/dispose", "/api/v1/sessions/notes",
+  ]);
+  assert.equal(calls[2].method, "DELETE");
+  assert.deepEqual(calls.map(call => call.body.agentId), ["worker", "worker", "worker"]);
+});
+
+test("commitTurn leaves exhausted writes to the host, never the legacy retry queue", async (t) => {
+  const failures = [[503, { ok: false }], acceptedReceiptReply("another-turn", {}), [200, { ok: true }]];
+  const { url, calls } = await receiptServer(t, false, "fixture", [
+    ...failures.flatMap((failure) => [failure, failure]),
+    acceptedReceiptReply((body) => body.clientRequestId, {}),
+  ]);
+  const engine = receiptEngine(url, true);
+  for (let i = 0; i < failures.length; i++) {
+    await assert.rejects(engine.commitTurn(acceptedTurn), /did not confirm/);
+    assert.equal(calls.length, 2 * (i + 1));
+  }
+  await engine.dispose();
+  assert.equal(calls.filter(({ path }) => path === "/api/v1/after_turn").length, 6);
+  assert.deepEqual(await receiptEngine(url, true).commitTurn(acceptedTurn), { status: "committed" });
+});
+
+test("commitTurn uses the authorized original snapshot only for the failed turn", async (t) => {
+  const token = "a".repeat(64);
+  const failure = { ok: false, retryable: true, status: "tool_result_governance_pending" };
+  const accept = acceptedReceiptReply((body) => body.clientRequestId, {});
+  const { url, calls } = await receiptServer(t, false, "fixture", [
+    [503, { ...failure, toolResultGovernanceFallbackToken: token }], [503, failure], accept, accept,
+  ]);
+  const engine = receiptEngine(url, true);
+  const turn = { ...acceptedTurn, messages: [{ role: "toolResult", content: "original payload" }] };
+  const results = await Promise.all([engine.commitTurn(turn), engine.commitTurn({ ...acceptedTurn, advancementKey: "next" })]);
+  assert.deepEqual(results, [{ status: "committed" }, { status: "committed" }]);
+  assert.deepEqual(calls.map(({ body }) => body.toolResultGovernanceFallbackToken),
+    [undefined, undefined, token, undefined]);
+  assert.deepEqual(calls[2].body, { ...calls[0].body, toolResultGovernanceFallbackToken: token });
+  assert.notEqual(calls[3].body.clientRequestId, calls[0].body.clientRequestId);
+});
+
+test("commitTurn rejects session keys without an ID before sending any writes", async (t) => {
+  const { url, calls } = await receiptServer(t);
+  const engine = receiptEngine(url);
+  for (const key of ["a", "b"]) {
+    await assert.rejects(engine.commitTurn({
+      ...acceptedTurn, advancementKey: key, sessionKey: "agent:worker:" + key, sessionId: undefined,
+    }), /Missing OpenClaw session ID/);
+  }
+  assert.equal(calls.length, 0);
+});
+
+test("commitTurn forwards the session ID from admission or sessionTarget", async (t) => {
+  const { url, calls } = await receiptServer(t, false, "fixture", acceptedReceiptReply(body => body.clientRequestId, {}));
+  const engine = receiptEngine(url);
+  for (const field of ["admission", "sessionTarget"]) {
+    await engine.commitTurn({
+      ...acceptedTurn, advancementKey: field, sessionId: " ", [field]: { sessionId: field },
+    });
+  }
+  assert.deepEqual(calls.map(call => call.body.sessionId), ["admission", "sessionTarget"]);
+});
+
+test("commitTurn uses the host agent for global sessions without a cached identity", async (t) => {
+  const { url, calls } = await receiptServer(t, false, "fixture", acceptedReceiptReply(body => body.clientRequestId, {}));
+  for (const field of ["admission", "sessionTarget"]) {
+    await receiptEngine(url).commitTurn({
+      ...acceptedTurn, sessionKey: "global", advancementKey: field, [field]: { agentId: "worker" },
+    });
+    assert.equal(calls.at(-1).headers["x-agent-id"], "worker");
+    assert.equal(calls.at(-1).body.agentId, "worker");
+  }
+});
+
+function readOnlyReceiptStore(receipts, beforeRegister) {
+  return {
+    openKeyedStoreV2: () => ({
+      lookup: async key => receipts.get(key),
+      async registerIfAbsent(key, value) {
+        beforeRegister?.();
+        if (receipts.has(key)) return false;
+        receipts.set(key, value);
+        return true;
+      },
+    }),
+  };
+}
+
+test("commitTurn keeps failed writes pending across read-only QA until capture resumes", async (t) => {
+  const { url, calls } = await receiptServer(t, false, "fixture", [
+    [503, {}], [503, {}], [200, { messages: [] }], acceptedReceiptReply(body => body.clientRequestId, {}),
+  ]);
+  const replay = {
+    ...acceptedTurn,
+    admission: { logicalTurnId: "first", sessionId: "notes" },
+    terminal: { sessionId: "notes", sessionKey: acceptedTurn.sessionKey, entryId: "answer-first" },
+  };
+  await assert.rejects(receiptEngine(url).commitTurn(replay), /did not confirm/);
+  let notify;
+  const receipts = new Map();
+  let failStore = true;
+  const runtime = {
+    events: {
+      onSessionTranscriptUpdate(listener) {
+        notify = listener;
+        return () => { notify = undefined; };
+      },
+    },
+    state: readOnlyReceiptStore(receipts, () => {
+      if (failStore) throw new Error("receipt storage failed");
+    }),
+  };
+  const reader = receiptEngine(url, false, false, runtime);
+  await assert.rejects(reader.commitTurn(replay), /capture is disabled/);
+  const qa = {
+    ...acceptedTurn,
+    advancementKey: "qa",
+    admission: { logicalTurnId: "qa", sessionId: "notes", entryId: "question-qa" },
+    terminal: { ...replay.terminal, entryId: "answer-qa" },
+  };
+  await reader.assemble({ sessionId: qa.sessionId, sessionKey: qa.sessionKey, messages: [] });
+  await assert.rejects(reader.commitTurn(replay), /capture is disabled/);
+  const update = {
+    target: { sessionId: qa.sessionId, sessionKey: qa.sessionKey },
+    messageId: qa.terminal.entryId,
+    message: { role: "assistant" },
+  };
+  notify({ ...update, target: { ...update.target, sessionId: "other" } });
+  await assert.rejects(reader.commitTurn(qa), /capture is disabled/);
+  notify(update);
+  await assert.rejects(reader.commitTurn({ ...replay, sessionId: "other" }), /capture is disabled/);
+  await assert.rejects(reader.commitTurn(replay), /capture is disabled/);
+  await assert.rejects(reader.commitTurn({ ...qa, advancementKey: "first" }), /capture is disabled/);
+  await assert.rejects(reader.commitTurn(qa), /receipt storage failed/);
+  assert.equal(receipts.size, 0);
+  failStore = false;
+  assert.deepEqual(await reader.commitTurn(qa), { status: "committed" });
+  assert.equal(notify, undefined);
+  assert.deepEqual(await reader.commitTurn(structuredClone(qa)), { status: "duplicate" });
+  await assert.rejects(reader.commitTurn(replay), /capture is disabled/);
+  await reader.dispose();
+  const restored = receiptEngine(url, false, false, runtime);
+  assert.deepEqual(await restored.commitTurn(qa), { status: "duplicate" });
+  await assert.rejects(restored.commitTurn(replay), /capture is disabled/);
+  for (const field of ["admission", "terminal"]) {
+    await assert.rejects(restored.commitTurn({
+      ...qa, [field]: { ...qa[field], entryId: "different" },
+    }), /conflicting/i);
+  }
+  const writer = receiptEngine(url, false, true, runtime);
+  assert.deepEqual(await writer.commitTurn(qa), { status: "duplicate" });
+  assert.equal(calls.filter(c => c.path === "/api/v1/after_turn").length, 2);
+  assert.deepEqual(await writer.commitTurn(replay), { status: "committed" });
+  assert.equal(calls.at(-1).body.clientRequestId, calls[0].body.clientRequestId);
+});
+
+test("read-only turns normalize session IDs across assembly, events, commit and replay", async (t) => {
+  const { url, calls } = await receiptServer(t, false, "fixture", () => [200, { messages: [] }]);
+  let notify;
+  const receipts = new Map();
+  const reader = receiptEngine(url, false, false, {
+    events: {
+      onSessionTranscriptUpdate(listener) {
+        notify = listener;
+        return () => { notify = undefined; };
+      },
+    },
+    state: readOnlyReceiptStore(receipts),
+  });
+  const { sessionKey, advancementKey } = acceptedTurn;
+  const turn = {
+    ...acceptedTurn, sessionId: " notes ",
+    admission: { logicalTurnId: advancementKey, sessionId: "notes ", entryId: "question" },
+    terminal: { sessionId: " notes", sessionKey, entryId: "answer" },
+  };
+  await reader.assemble({ sessionId: turn.sessionId, sessionKey, messages: [] });
+  notify({ target: { sessionId: "notes  ", sessionKey }, messageId: "answer", message: { role: "assistant" } });
+  await assert.rejects(reader.commitTurn({
+    ...turn, terminal: { ...turn.terminal, sessionId: "other" },
+  }), /capture is disabled/);
+  assert.deepEqual(await reader.commitTurn(turn), { status: "committed" });
+  assert.equal(notify, undefined);
+  assert.deepEqual(await reader.commitTurn({
+    ...turn, sessionId: "notes",
+    admission: { ...turn.admission, sessionId: "notes" },
+    terminal: { ...turn.terminal, sessionId: "notes" },
+  }), { status: "duplicate" });
+  assert.equal(calls.some(c => c.path === "/api/v1/after_turn"), false);
+  await reader.dispose();
+});
+
+for (const scenario of ["sessionTarget only", "reassembly while queued"]) {
+  test(`read-only commit and replay: ${scenario}`, { timeout: 5000 }, async (t) => {
+    const { url, calls } = await receiptServer(t, false, "fixture", () => [200, { messages: [] }]);
+    const store = readOnlyReceiptStore(new Map()).openKeyedStoreV2();
+    let notify;
+    const reader = receiptEngine(url, false, false, {
+      events: {
+        onSessionTranscriptUpdate(listener) {
+          notify = listener;
+          return () => { notify = undefined; };
+        },
+      },
+      state: { openKeyedStoreV2: () => store },
+    });
+    const { sessionId, sessionKey } = acceptedTurn;
+    const target = { sessionId, sessionKey };
+    const turn = key => ({
+      ...acceptedTurn, advancementKey: key,
+      admission: { sessionId, logicalTurnId: key, entryId: `question-${key}` },
+      terminal: { ...target, entryId: `answer-${key}` },
+    });
+    const answer = key => notify({ target, messageId: `answer-${key}`, message: { role: "assistant" } });
+    const queued = scenario === "reassembly while queued";
+    await reader.assemble({ ...(queued ? target : { sessionTarget: target }), messages: [] });
+    answer("current");
+    if (queued) {
+      let signalStarted, release;
+      const started = new Promise(resolve => { signalStarted = resolve; });
+      const blocked = new Promise(resolve => { release = resolve; });
+      const lookup = store.lookup;
+      store.lookup = async key => {
+        signalStarted();
+        await blocked;
+        return lookup(key);
+      };
+      const rejected = assert.rejects(reader.commitTurn(turn("old")), /capture is disabled/);
+      await started;
+      const pending = reader.commitTurn(turn("current"));
+      await reader.assemble({ ...target, messages: [] });
+      release();
+      await rejected;
+      assert.deepEqual(await pending, { status: "committed" });
+      answer("next");
+      assert.deepEqual(await reader.commitTurn(turn("next")), { status: "committed" });
+    } else {
+      assert.deepEqual(await reader.commitTurn(turn("current")), { status: "committed" });
+    }
+    assert.deepEqual(await reader.commitTurn(turn("current")), { status: "duplicate" });
+    await assert.rejects(reader.commitTurn(turn("old")), /capture is disabled/);
+    assert.equal(calls.some(call => call.path.endsWith("/after_turn")), false);
+    await reader.dispose();
+  });
+}
+
+test("read-only assembly releases unfinished transcript listeners on reassembly and disposal", async (t) => {
+  const { url } = await receiptServer(t);
+  const listeners = new Set();
+  const events = {
+    onSessionTranscriptUpdate(listener) {
+      listeners.add(listener);
+      return () => listeners.delete(listener);
+    },
+  };
+  const reader = receiptEngine(url, false, false, { events });
+  const params = { sessionId: "notes", sessionKey: acceptedTurn.sessionKey, messages: [] };
+  await reader.assemble(params);
+  await reader.assemble({ ...params, sessionId: " notes " });
+  assert.equal(listeners.size, 1);
+  await reader.assemble({ sessionKey: params.sessionKey, sessionTarget: { sessionId: " notes " }, messages: [] });
+  assert.equal(listeners.size, 1);
+  await reader.dispose();
+  assert.equal(listeners.size, 0);
+});
+
+test("session_end releases the read-only listener and disposes the normalized session", async (t) => {
+  const { url, calls } = await receiptServer(t, false, "fixture", [
+    [200, { messages: [], estimatedTokens: 0 }],
+    [200, { disposed: true }],
+  ]);
+  let endSession;
+  let released = false;
+  const events = { onSessionTranscriptUpdate: () => () => { released = true; } };
+  const reader = receiptEngine(url, false, false, { events }, (name, handler) => {
+    if (name === "session_end") endSession = handler;
+  });
+  await reader.assemble({ sessionId: " notes ", sessionKey: acceptedTurn.sessionKey, messages: [] });
+  assert.equal(released, false);
+  await endSession({ sessionId: " notes " }, {});
+  assert.equal(released, true);
+  assert.equal(calls.find(call => call.path === "/api/v1/dispose").body.sessionId, "notes");
+});
+
+test("commitTurn skips empty and heartbeat turns without retrying", async (t) => {
+  const { url, calls } = await receiptServer(t);
+  const engine = receiptEngine(url);
+  await assert.rejects(engine.commitTurn({ ...acceptedTurn, advancementKey: "" }), /advancement key/);
+  for (const messages of [[], [{ role: "user", content: "[OpenClaw heartbeat poll]" }]]) {
+    assert.deepEqual(await engine.commitTurn({ ...acceptedTurn, messages }), { status: "committed" });
+  }
+  assert.equal(calls.length, 0);
+});
 
 for (const method of ["prepare_compaction", "compact"]) {
   test(`native ${method} preserves structured failure codes without logging error details`, async (t) => {
