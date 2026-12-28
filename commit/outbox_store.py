@@ -339,7 +339,10 @@ class OutboxStore:
             self._client.write(temporary, data)
             ensure_owned()
         except Exception:
-            self._rm_if_present(temporary)
+            try:
+                self._rm_if_present(temporary)
+            except Exception:
+                logger.warning("Failed to clean up staged outbox file %s", temporary, exc_info=True)
             raise
         return temporary
 
