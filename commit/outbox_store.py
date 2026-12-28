@@ -10,7 +10,7 @@ import uuid
 from contextlib import ExitStack, contextmanager, nullcontext
 from contextvars import ContextVar
 from datetime import UTC, datetime
-from typing import TypeGuard
+from typing import NamedTuple, TypeGuard
 
 from pyagfs import AGFSClient
 from pyagfs.exceptions import AGFSClientError
@@ -32,6 +32,19 @@ logger = get_logger(__name__)
 _AGENT_PROCESSING_LEASE = ContextVar("agent_processing_lease", default=None)
 _PROCESSING_LEASES = ContextVar("outbox_processing_leases", default=None)
 _PREPARED_MEMORY = re.compile(r"\.prepare-[a-f0-9-]{36}\.json")
+
+
+class _LexicalPreparation(NamedTuple):
+    uri: str
+    event_id: str
+    event_type: str
+
+
+def _lexical_marker(data: dict) -> _LexicalPreparation | OutboxEvent:
+    """A write stores a reference. Interrupted cancellation retains the complete event."""
+    if data.keys() == set(_LexicalPreparation._fields):
+        return _LexicalPreparation(**data)
+    return OutboxEvent(**data)
 
 
 def supports_memory_projection(fs: object) -> TypeGuard[MemoryProjectionFS]:
@@ -179,7 +192,7 @@ class OutboxStore:
                         status = self.get_event_status(uri, event_id)
                         if status in {None, "DONE"} or self._file_present(f"{queue}/{event_id}.json"):
                             self._rm_if_present(path)
-                        elif "payload" in data and self._file_present(path):
+                        elif isinstance(_lexical_marker(data), OutboxEvent) and self._file_present(path):
                             # Cancellation stopped before deleting the live event.
                             # Restore its lexical tracking, including DLQ processing.
                             self._client.mv(path, f"{queue}/{event_id}.json")
@@ -360,10 +373,10 @@ class OutboxStore:
             if self._invalidate_lexical_scopes is not None:
                 # Account readiness must be fenced before the metadata commit,
                 # including when registration never reaches the lexical queue.
-                reference = {"uri": node.uri, "event_id": event.event_id, "event_type": event.event_type}
+                reference = _LexicalPreparation(node.uri, event.event_id, event.event_type)
                 self._publish_event_file(
                     self._lexical_queue(ctx.account_id), prepared_memory_name(event.event_id).removesuffix(".json"),
-                    json.dumps(reference).encode(),
+                    json.dumps(reference._asdict()).encode(),
                 )
             fs.write_memory_with_projection(node, ctx, event)
             try:
@@ -498,9 +511,7 @@ class OutboxStore:
             return False
         if preparation and self._invalidate_lexical_scopes is None:
             # Preserve the original writer's readiness tracking until acknowledgement.
-            queue = self._node_lexical_queue(event.uri)
-            if self._file_present(f"{queue}/{preparation}") and not self._file_present(f"{queue}/{event.event_id}.json"):
-                self._publish_event_file(queue, event.event_id, serialize_outbox_event(event))
+            self._publish_lexical_event(event.uri, event, preparation=preparation)
         self.persist_event(event)
         return True
 
@@ -839,8 +850,19 @@ class OutboxStore:
         lock = self.processing_lock(node_uri, timeout_seconds=5) if track else nullcontext()
         with lock:
             if track:
-                self._publish_event_file(self._lexical_queue(components["account"]), event.event_id, encoded)
+                self._publish_lexical_event(node_uri, event, encoded=encoded)
             self._publish_event_file(node_path + ".outbox", event.event_id, encoded)
+
+    def _publish_lexical_event(
+        self, node_uri: str, event: OutboxEvent, *, encoded: bytes | None = None, preparation: str | None = None,
+    ) -> None:
+        """Publish under the URI lease, preserving an existing lexical handoff during recovery."""
+        queue = self._node_lexical_queue(node_uri)
+        if preparation is not None and (
+            not self._file_present(f"{queue}/{preparation}") or self._file_present(f"{queue}/{event.event_id}.json")
+        ):
+            return
+        self._publish_event_file(queue, event.event_id, encoded if encoded is not None else serialize_outbox_event(event))
 
     def _ensure_outbox_directory(self, path: str) -> None:
         try:
