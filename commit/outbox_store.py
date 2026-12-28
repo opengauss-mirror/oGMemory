@@ -33,7 +33,7 @@ logger = get_logger(__name__)
 _AGENT_PROCESSING_LEASE = ContextVar("agent_processing_lease", default=None)
 _PROCESSING_LEASES = ContextVar("outbox_processing_leases", default=None)
 _CANCEL_PREFIX = ".cancel-"
-_PREPARED_MEMORY = re.compile(r"\.prepare-[a-f0-9-]{36}\.json")
+_PREPARED_MEMORY = re.compile(r"\.prepare-([a-f0-9-]{36})\.json")
 
 
 class _LexicalPreparation(NamedTuple):
@@ -339,12 +339,15 @@ class OutboxStore:
             self._client.write(temporary, data)
             ensure_owned()
         except Exception:
-            try:
-                self._rm_if_present(temporary)
-            except Exception:
-                logger.warning("Failed to clean up staged outbox file %s", temporary, exc_info=True)
+            self._cleanup_failed_staging(temporary)
             raise
         return temporary
+
+    def _cleanup_failed_staging(self, temporary: str) -> None:
+        try:
+            self._rm_if_present(temporary)
+        except Exception:
+            logger.warning("Failed to clean up staged outbox file %s", temporary, exc_info=True)
 
     def _write_processing_file(
         self, path: str, data: bytes, event: OutboxEvent, node_uri: str, *, replace_existing: bool = False,
@@ -365,8 +368,10 @@ class OutboxStore:
                 self.ensure_processing_owned(event, node_uri)
                 self._client.write(path, data)
             self.ensure_processing_owned(event, node_uri)
-        finally:
-            self._rm_if_present(temporary)
+        except Exception:
+            self._cleanup_failed_staging(temporary)
+            raise
+        self._rm_if_present(temporary)
 
     def _remove_processing_file(self, path: str, event: OutboxEvent, node_uri: str) -> bool:
         """Acknowledge by moving a file into the current owner's private directory."""
@@ -1524,27 +1529,34 @@ class OutboxStore:
         """Count pending and processing files, including locks and retries."""
 
         entries = self._client.ls(outbox_path + "/")
-        processing_ids = {
-            str(entry.get("name", "")).rsplit("/", 1)[-1][:-11]
-            for entry in entries
-            if not bool(entry.get("is_dir", entry.get("isDir", False)))
-            and str(entry.get("name", "")).rsplit("/", 1)[-1].endswith(".processing")
+        files = {
+            str(entry.get("name", "")).rsplit("/", 1)[-1]
+            for entry in entries if not entry.get("is_dir", entry.get("isDir", False))
         }
-        for entry in entries:
-            name = str(entry.get("name", "")).rsplit("/", 1)[-1]
-            is_dir = bool(entry.get("is_dir", entry.get("isDir", False)))
-            if not is_dir and _PREPARED_MEMORY.fullmatch(name):
-                try:
-                    event = self._prepared_memory(outbox_path, name)
-                    if (event_type in (None, event.event_type) and self._projection_storage().memory_projection_committed(event)
-                            and self.get_event_status(event.uri, event.event_id) is None):
+        processing_ids = {name[:-11] for name in files if name.endswith(".processing")}
+        live = {name for name in files if name.endswith(".json") and not name.startswith(".")}
+        for name in files:
+            prepared = _PREPARED_MEMORY.fullmatch(name)
+            if not prepared:
+                continue
+            live_name = prepared.group(1) + ".json"
+            try:
+                event = self._prepared_memory(outbox_path, name)
+                if live_name in live or event_type not in (None, event.event_type):
+                    continue
+                if self.get_event_status(event.uri, event.event_id) is None:
+                    if self._projection_storage().memory_projection_committed(event):
                         counts["pending"] += 1
-                except Exception as exc:
-                    if not self._is_not_found_error(exc):
-                        raise
+                    continue
+            except ConcurrentModificationError:
+                counts["pending"] += 1
                 continue
-            if is_dir or not name.endswith(".json") or name.startswith("."):
-                continue
+            except Exception as exc:
+                if not self._is_not_found_error(exc):
+                    raise
+            # Promotion may have replaced the preparation since ls().
+            live.add(live_name)
+        for name in live:
             event_id = name[:-5]
             try:
                 raw = self._client.read(outbox_path.rstrip("/") + "/" + name)

@@ -484,3 +484,104 @@ def test_recovery_publication_is_retired_with_its_lease(monkeypatch, lexical):
     assert not successor._lexical_queue_entries(ctx.account_id)
     assert successor.count_unfinished(ctx.account_id)["total"] == 0
     assert not any(".outbox-processing-" in path for path in client.directories)
+
+
+def test_recovery_defers_while_merge_metadata_is_staged(monkeypatch):
+    from commit.write_receipts import WriteOutcomeUnknownError
+    from fs.agfs_adapter import agfs_context_fs
+
+    client, fs, store = make_runtime()
+    ctx = request_context()
+    api = MemoryWriteAPI(fs, NoModel(), store, directory_summary_enabled=False)
+    uri = api.write_memory(memory("receiver", content="Delivered."), ctx)["target_uri"]
+    worker = OutboxWorker(InMemoryVectorIndex(16), MockEmbedder(16), fs=fs)
+    assert worker.run_once(store, [ctx.account_id])["succeeded"] == 1
+    successor = OutboxStore(client, AGFSContextFS(client))
+    staged, resume = Event(), Event()
+
+    def before_move(source, target):
+        if ".meta.update-" in source and target == fs._uri_to_agfs_path(uri) + ".meta.json":
+            staged.set()
+            assert resume.wait(10)
+
+    client.before_mv = before_move
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        write = pool.submit(api.write_memory, memory("receiver", content="Repaired."), ctx)
+        try:
+            assert staged.wait(5)
+            with monkeypatch.context() as clock:
+                clock.setattr(agfs_context_fs, "_RESOURCE_MUTATION_LOCK_STALE_AFTER", timedelta(0))
+                assert successor.list_pending(ctx.account_id) == []
+                assert successor.count_unfinished(ctx.account_id)["pending"] == 1
+        finally:
+            resume.set()
+        with pytest.raises(WriteOutcomeUnknownError):
+            write.result(timeout=5)
+
+    node = fs.read_node(uri, ctx)
+    assert node.metadata["version"] == 2
+    assert "Repaired." in node.content
+    assert worker.run_once(successor, [ctx.account_id])["succeeded"] == 1
+    assert successor.get_event_status(uri, node.metadata["_projection_event_id"]) == "DONE"
+    assert worker.run_once(successor, [ctx.account_id])["processed"] == 0
+
+
+@pytest.mark.parametrize("dreaming", [False, True])
+def test_forget_rollback_keeps_committed_preparation(dreaming):
+    from tests.unit.server.test_memory_service_forget import _service
+
+    client, fs, store = make_runtime()
+    fs.dreaming_enabled = dreaming
+    ctx = request_context()
+    api = MemoryWriteAPI(fs, NoModel(), store, directory_summary_enabled=False)
+    store.register_once = Mock(side_effect=OSError("registration unavailable"))
+    result = api.write_memory(memory("receiver"), ctx)
+    (uri, event_id), = result["merged_fields"]["outbox_events"]
+    original = fs.read_node(uri, ctx)
+
+    def fail_archive(*args):
+        observer = OutboxStore(client, AGFSContextFS(client))
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            assert pool.submit(observer.list_pending, ctx.account_id).result(timeout=5) == []
+        raise OSError("archive unavailable")
+
+    store.register_archive = fail_archive
+    with pytest.raises(OSError, match="archive unavailable"):
+        _service(fs, store).forget_memory(uri, ctx)
+
+    restored = AGFSContextFS(client, dreaming_enabled=dreaming)
+    node = restored.read_node(uri, ctx)
+    assert node.metadata["version"] == original.metadata["version"]
+    assert node.content == original.content
+    assert node.metadata["_projection_event_id"] == event_id
+    successor = OutboxStore(client, restored)
+    worker = OutboxWorker(InMemoryVectorIndex(16), MockEmbedder(16), fs=restored)
+    assert worker.run_once(successor, [ctx.account_id])["succeeded"] == 1
+    assert successor.get_event_status(uri, event_id) == "DONE"
+    assert worker.run_once(successor, [ctx.account_id])["processed"] == 0
+
+    forgotten = _service(restored, successor).forget_memory(uri, ctx)
+    assert forgotten["deleted"]
+    assert successor.get_event_status(uri, forgotten["outbox_event_id"]) == "PENDING"
+    assert not any(".outbox-processing-" in path for path in client.directories)
+
+
+def test_count_tracks_preparation_promoted_during_listing(monkeypatch):
+    client, fs, store = make_runtime()
+    ctx = request_context()
+    api = MemoryWriteAPI(fs, NoModel(), store, directory_summary_enabled=False)
+    store.register_once = Mock(side_effect=OSError("registration unavailable"))
+    result = api.write_memory(memory("receiver"), ctx)
+    (uri, event_id), = result["merged_fields"]["outbox_events"]
+    successor = OutboxStore(client, AGFSContextFS(client))
+    listing = client.ls
+
+    def promote_after_listing(path):
+        entries = listing(path)
+        if path == fs._uri_to_agfs_path(uri) + ".outbox/":
+            assert len(successor.list_pending_events([(uri, event_id)])) == 1
+        return entries
+
+    monkeypatch.setattr(client, "ls", promote_after_listing)
+    assert store.count_unfinished(ctx.account_id)["pending"] == 1
+    assert successor.get_event_status(uri, event_id) == "PENDING"

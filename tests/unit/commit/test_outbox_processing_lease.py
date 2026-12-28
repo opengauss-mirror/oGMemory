@@ -177,7 +177,7 @@ def test_durable_delete_reuses_claim_lease_for_upsert_cancellation():
     assert not any(".outbox-processing-" in path for path in client.directories)
 
 
-@pytest.mark.parametrize("operation", ["publish", "processing"])
+@pytest.mark.parametrize("operation", ["publish", "processing", "post_move"])
 def test_staging_cleanup_preserves_unconfirmed_ownership(monkeypatch, caplog, operation):
     client, fs, store = make_runtime()
     ctx = request_context()
@@ -186,12 +186,15 @@ def test_staging_cleanup_preserves_unconfirmed_ownership(monkeypatch, caplog, op
     event = store.build_write_event(node)
     original = AGFSWriteCompletionUnconfirmedError("ownership unconfirmed")
     with store.processing_lock(node.uri) as lease:
-        if operation == "processing":
+        if operation != "publish":
             event._outbox_processing_lease = lease
         owned = lease.ensure_owned
 
         def check_ownership():
-            if any(path.startswith(lease.outbox_directory + "/") for path in client.files):
+            if operation == "post_move":
+                if any(path.endswith("/" + event.event_id + ".json") for path in client.files):
+                    raise original
+            elif any(path.startswith(lease.outbox_directory + "/") for path in client.files):
                 raise original
             owned()
 

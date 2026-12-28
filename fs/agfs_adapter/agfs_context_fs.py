@@ -2321,8 +2321,20 @@ class AGFSContextFS:
             return raw.encode("utf-8")
         raise RuntimeError(f"invalid AGFS file payload: {path}")
 
+    @staticmethod
+    def _update_lock_path(node_path: str) -> str:
+        path = PurePosixPath(node_path.rstrip("/"))
+        return str(path.parent) + f"/.{path.name}.update-lock"
+
     def memory_projection_committed(self, event: OutboxEvent) -> bool:
-        metadata = self._read_existing_meta(self._uri_to_agfs_path(event.uri))
+        node_path = self._uri_to_agfs_path(event.uri)
+        # A processing lease can change hands before the independent node
+        # update publishes its metadata. The old version cannot settle it.
+        marker = self._read_update_marker(self._update_lock_path(node_path) + "/transaction.json")
+        metadata = self._read_existing_meta(node_path)
+        version = metadata.get("version", 0)
+        if marker is not None and version <= marker["expected_version"]:
+            raise ConcurrentModificationError(event.uri, marker["expected_version"], version)
         return (metadata.get("uri") == event.uri and metadata.get("context_type") == "MEMORY"
                 and metadata.get("status") == NodeStatus.ACTIVE.value
                 and metadata.get("_projection_event_id") == event.event_id)
@@ -2441,10 +2453,8 @@ class AGFSContextFS:
     ) -> None:
         """Publish a version-checked replacement through an atomic metadata swap."""
 
-        final_path = PurePosixPath(final_node_path.rstrip("/"))
-        parent_path = str(final_path.parent) + "/"
         token = uuid.uuid4().hex
-        lock_path = f"{parent_path}.{final_path.name}.update-lock"
+        lock_path = self._update_lock_path(final_node_path)
         candidate_lock_path = f"{lock_path}-{token}"
         marker_path = lock_path + "/transaction.json"
         temporary_meta_path = final_node_path + f".meta.update-{token}.json"
@@ -2894,8 +2904,7 @@ class AGFSContextFS:
         """Read payload fields from one completed node publication."""
         self._ensure_accessible(uri, ctx)
         node_path = self._uri_to_agfs_path(uri)
-        final_path = PurePosixPath(node_path.rstrip("/"))
-        lock_path = str(final_path.parent) + f"/.{final_path.name}.update-lock"
+        lock_path = self._update_lock_path(node_path)
         marker_path = lock_path + "/transaction.json"
         deadline = time.monotonic() + _RESOURCE_MUTATION_LOCK_TIMEOUT_SECONDS
         observed_version = 0
@@ -3469,6 +3478,25 @@ class AGFSContextFS:
         meta["archived_at"] = now
         meta["updated_at"] = now
         self._write_file(meta_path, json.dumps(meta, ensure_ascii=False, indent=2))
+
+    def rollback_memory_archive(self, node: ContextNode, ctx: RequestContext) -> None:
+        """Undo a soft archive under the URI lease without rewriting the bound payload."""
+        self._validate_write_access(node.uri, ctx)
+        path = self._uri_to_agfs_path(node.uri)
+        meta = self._read_existing_meta(path)
+        version = node.metadata["version"]
+        expected = version + int(self.dreaming_enabled)
+        if (meta.get("uri") != node.uri or meta.get("context_type") != "MEMORY"
+                or meta.get("status") != NodeStatus.ARCHIVED.value or meta.get("version") != expected
+                or not node.metadata.get("_projection_event_id")
+                or meta.get("_projection_event_id") != node.metadata["_projection_event_id"]
+                or self.is_tombstoned(node.uri, ctx)):
+            raise ConcurrentModificationError(node.uri, expected, meta.get("version", 0))
+        meta.update(status=NodeStatus.ACTIVE.value, version=version, updated_at=node.metadata["updated_at"])
+        meta.pop("archived_at", None)
+        self._write_file(path + self.FILE_META, json.dumps(meta, ensure_ascii=False, indent=2))
+        if self._on_node_change is not None:
+            self._on_node_change(node.uri)
 
     def archive_node_version(self, node: ContextNode, ctx: RequestContext, **receipt) -> None:
         """Archive the observed node version and publish its operation receipt together."""
