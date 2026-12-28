@@ -369,16 +369,21 @@ def sql_reader(monkeypatch, rows, *, dialect="opengauss", mode="A"):
                     for key, value in zip(columns, bound, strict=True)
                 }
             elif update := re.fullmatch(
-                r"UPDATE context_nodes SET relations\s*=\s*([^,=;]+) WHERE (\w+)\s*=\s*%s AND (\w+)\s*=\s*%s",
+                r"UPDATE context_nodes SET relations\s*=\s*"
+                r"(?:%s\s*::\s*(?i:jsonb)|(?i:cast)\s*\(\s*%s (?i:as jsonb)\s*\)) WHERE (.+)",
                 query,
             ):
-                assignment, *columns = update.groups()
-                assert assignment.count("%s") == 1 and re.search(r"\bjsonb\b", assignment, re.I)
+                where = update.group(1)
+                if where.startswith("(") and where.endswith(")"):
+                    where = where[1:-1].strip()
+                conditions = re.fullmatch(r"(\w+)\s*=\s*%s AND (\w+)\s*=\s*%s", where)
+                assert conditions
                 edges, *values = params
                 assert isinstance(edges, Json)
-                predicates = dict(zip(columns, values, strict=True))
+                predicates = dict(zip(conditions.groups(), values, strict=True))
                 assert predicates == {"uri": rows["context_nodes"]["uri"], "account_id": "acme"}
                 assert edges.adapted == [dict(source["relation_edges"], reason="")]
+                rows["context_nodes"]["relations"] = edges.adapted
             else:
                 pytest.fail(f"Unexpected migration SQL: {query}")
 
@@ -412,6 +417,7 @@ def test_a_mode_optional_text_roundtrip(tmp_path, monkeypatch):
     rows.clear()
     assert target.preflight(path)["data"] == expected
     assert target.restore(path)["data"] == expected
+    assert rows["context_nodes"]["relations"] == [dict(edge, reason="")]
     assert list(adapter.records("archives")) == [
         dict(archive(), owner_agent_id="", abstract="", overview="")
     ]
