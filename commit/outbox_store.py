@@ -280,6 +280,24 @@ class OutboxStore:
             finally:
                 _PROCESSING_LEASES.reset(token)
 
+    def _stage_leased_file(self, lease, data: bytes, ensure_owned: Callable[[], None]) -> str:
+        """Takeover removes this owner's rename source even after the final check."""
+        ensure_owned()
+        temporary = f"{lease.outbox_directory}/.outbox-{uuid.uuid4().hex}.json"
+        try:
+            self._client.write(temporary, data)
+            ensure_owned()
+        except Exception:
+            self._cleanup_failed_staging(temporary)
+            raise
+        return temporary
+
+    def _cleanup_failed_staging(self, temporary: str) -> None:
+        try:
+            self._rm_if_present(temporary)
+        except Exception:
+            logger.warning("Failed to clean up staged outbox file %s", temporary, exc_info=True)
+
     def ensure_processing_owned(self, event: OutboxEvent, node_uri: str) -> None:
         self._check_agent_lease(event)
         lease = getattr(event, "_outbox_processing_lease", None)
@@ -331,34 +349,18 @@ class OutboxStore:
                     )
                 yield self.try_acquire(event, node_uri, worker_id)
 
-    def _stage_leased_file(self, lease, data: bytes, ensure_owned: Callable[[], None]) -> str:
-        """Takeover removes this owner's rename source even after the final check."""
-        ensure_owned()
-        temporary = f"{lease.outbox_directory}/.outbox-{uuid.uuid4().hex}.json"
-        try:
-            self._client.write(temporary, data)
-            ensure_owned()
-        except Exception:
-            self._cleanup_failed_staging(temporary)
-            raise
-        return temporary
-
-    def _cleanup_failed_staging(self, temporary: str) -> None:
-        try:
-            self._rm_if_present(temporary)
-        except Exception:
-            logger.warning("Failed to clean up staged outbox file %s", temporary, exc_info=True)
-
     def _write_processing_file(
         self, path: str, data: bytes, event: OutboxEvent, node_uri: str, *, replace_existing: bool = False,
     ) -> None:
+        self.ensure_processing_owned(event, node_uri)
         lease = getattr(event, "_outbox_processing_lease", None)
         if lease is None:
-            self.ensure_processing_owned(event, node_uri)
             self._client.write(path, data)
             return
-        temporary = self._stage_leased_file(lease, data, lambda: self.ensure_processing_owned(event, node_uri))
+        temporary = f"{lease.outbox_directory}/.outbox-{uuid.uuid4().hex}.json"
         try:
+            self._client.write(temporary, data)
+            self.ensure_processing_owned(event, node_uri)
             try:
                 self._client.mv(temporary, path)
             except AGFSClientError as exc:
@@ -368,10 +370,8 @@ class OutboxStore:
                 self.ensure_processing_owned(event, node_uri)
                 self._client.write(path, data)
             self.ensure_processing_owned(event, node_uri)
-        except Exception:
-            self._cleanup_failed_staging(temporary)
-            raise
-        self._rm_if_present(temporary)
+        finally:
+            self._rm_if_present(temporary)
 
     def _remove_processing_file(self, path: str, event: OutboxEvent, node_uri: str) -> bool:
         """Acknowledge by moving a file into the current owner's private directory."""

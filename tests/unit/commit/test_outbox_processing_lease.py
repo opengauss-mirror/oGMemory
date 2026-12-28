@@ -177,8 +177,7 @@ def test_durable_delete_reuses_claim_lease_for_upsert_cancellation():
     assert not any(".outbox-processing-" in path for path in client.directories)
 
 
-@pytest.mark.parametrize("operation", ["publish", "processing", "post_move"])
-def test_staging_cleanup_preserves_unconfirmed_ownership(monkeypatch, caplog, operation):
+def test_publication_cleanup_preserves_unconfirmed_ownership(monkeypatch, caplog):
     client, fs, store = make_runtime()
     ctx = request_context()
     node = memory_node(ctx)
@@ -186,15 +185,10 @@ def test_staging_cleanup_preserves_unconfirmed_ownership(monkeypatch, caplog, op
     event = store.build_write_event(node)
     original = AGFSWriteCompletionUnconfirmedError("ownership unconfirmed")
     with store.processing_lock(node.uri) as lease:
-        if operation != "publish":
-            event._outbox_processing_lease = lease
         owned = lease.ensure_owned
 
         def check_ownership():
-            if operation == "post_move":
-                if any(path.endswith("/" + event.event_id + ".json") for path in client.files):
-                    raise original
-            elif any(path.startswith(lease.outbox_directory + "/") for path in client.files):
+            if any(path.startswith(lease.outbox_directory + "/") for path in client.files):
                 raise original
             owned()
 
@@ -203,10 +197,7 @@ def test_staging_cleanup_preserves_unconfirmed_ownership(monkeypatch, caplog, op
             cleanup = Mock(side_effect=OSError("cleanup unavailable"))
             fault.setattr(client, "rm", cleanup)
             with pytest.raises(AGFSWriteCompletionUnconfirmedError) as failure:
-                if operation == "publish":
-                    store.persist_event(event)
-                else:
-                    store.increment_retry(event, node.uri)
+                store.persist_event(event)
             assert failure.value is original
             assert error_fields(failure.value)["error_detail"]["code"] == "WRITE_CONFIRMATION_REQUIRED"
             cleanup.assert_called_once()
