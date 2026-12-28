@@ -33,6 +33,7 @@ RUN CGO_ENABLED=1 go build -trimpath -buildmode=c-shared -ldflags="-w -s" -o /ou
 FROM python-deps AS runtime
 
 # Copy oGMemory source
+COPY billing/    /opt/ogmem/billing/
 COPY core/       /opt/ogmem/core/
 COPY retrieval/  /opt/ogmem/retrieval/
 COPY extraction/ /opt/ogmem/extraction/
