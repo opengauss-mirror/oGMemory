@@ -486,17 +486,22 @@ def test_recovery_publication_is_retired_with_its_lease(monkeypatch, lexical):
     assert not any(".outbox-processing-" in path for path in client.directories)
 
 
-def test_recovery_defers_while_merge_metadata_is_staged(monkeypatch):
+@pytest.mark.parametrize("cancel", [False, True])
+def test_recovery_defers_while_merge_metadata_is_staged(monkeypatch, cancel):
     from commit.write_receipts import WriteOutcomeUnknownError
+    from core.errors import ConcurrentModificationError
     from fs.agfs_adapter import agfs_context_fs
 
-    client, fs, store = make_runtime()
+    client, fs, _ = make_runtime()
+    invalidate = Mock() if cancel else None
+    store = OutboxStore(client, fs, invalidate_lexical_scopes=invalidate)
     ctx = request_context()
     api = MemoryWriteAPI(fs, NoModel(), store, directory_summary_enabled=False)
     uri = api.write_memory(memory("receiver", content="Delivered."), ctx)["target_uri"]
     worker = OutboxWorker(InMemoryVectorIndex(16), MockEmbedder(16), fs=fs)
     assert worker.run_once(store, [ctx.account_id])["succeeded"] == 1
-    successor = OutboxStore(client, AGFSContextFS(client))
+    successor = OutboxStore(client, AGFSContextFS(client), invalidate_lexical_scopes=invalidate)
+    assert successor.prepare_lexical_projection(account_id=ctx.account_id)
     staged, resume = Event(), Event()
 
     def before_move(source, target):
@@ -511,6 +516,10 @@ def test_recovery_defers_while_merge_metadata_is_staged(monkeypatch):
             assert staged.wait(5)
             with monkeypatch.context() as clock:
                 clock.setattr(agfs_context_fs, "_RESOURCE_MUTATION_LOCK_STALE_AFTER", timedelta(0))
+                if cancel:
+                    with pytest.raises(ConcurrentModificationError):
+                        successor.cancel_pending_upserts(uri)
+                    assert successor.projection_is_quiescent(account_id=ctx.account_id) is False
                 assert successor.list_pending(ctx.account_id) == []
                 assert successor.count_unfinished(ctx.account_id)["pending"] == 1
         finally:
@@ -524,6 +533,8 @@ def test_recovery_defers_while_merge_metadata_is_staged(monkeypatch):
     assert worker.run_once(successor, [ctx.account_id])["succeeded"] == 1
     assert successor.get_event_status(uri, node.metadata["_projection_event_id"]) == "DONE"
     assert worker.run_once(successor, [ctx.account_id])["processed"] == 0
+    assert successor.projection_is_quiescent(account_id=ctx.account_id) is True
+    assert successor.cancel_pending_upserts(uri) == []
 
 
 def test_count_tracks_preparation_promoted_during_listing(monkeypatch):

@@ -1014,7 +1014,8 @@ class OutboxStore:
                 continue
             event_path = outbox_dir + "/" + name
             try:
-                data = (vars(self._prepared_memory(outbox_dir, name)) if prepared
+                preparation = self._prepared_memory(outbox_dir, name) if prepared else None
+                data = (vars(preparation) if preparation is not None
                         else self._load_event_json(self._client.read(event_path)))
             except Exception as exc:
                 if self._is_not_found_error(exc):
@@ -1030,9 +1031,12 @@ class OutboxStore:
             if data.get("status", "PENDING") not in {"PENDING", "PROCESSING"}:
                 continue
             event_id = str(data.get("event_id") or name[:-5])
-            if prepared:
+            if preparation is not None:
                 if self._file_present(f"{outbox_dir}/{event_id}.json"):
                     continue  # The live event owns cleanup of both files.
+                # Either settled outcome is cancellable. An active merge must
+                # keep its replay source until it commits or is fenced as stale.
+                self._projection_storage().memory_projection_committed(preparation, recover_stale=True)
                 self._discard_preparation(node_uri, event_id)
             else:
                 self._rm_if_present(outbox_dir + "/" + event_id + ".processing")
