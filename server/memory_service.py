@@ -73,7 +73,7 @@ from fs.sql_adapter.session_mutation import SessionMutationBusyError
 from providers.config import ProviderConfig
 from providers.llm import get_openai_llm
 from providers.token_tracker import UsagePersistenceError, request_usage_scope
-from providers.unified_config import OgMemConfig, get_config
+from providers.unified_config import OgMemConfig, get_config, validate_storage_backend
 from retrieval.bm25_index import Bm25Index
 from retrieval.code_intent_filter import classify_code_retrieval_intent
 from retrieval.code_retrieval import (
@@ -172,6 +172,10 @@ except ImportError:
 
 logger = logging.getLogger("ogmem.service")
 _COMPOSE_SEARCH_POOL = ThreadPoolExecutor(max_workers=8, thread_name_prefix="compose-search")
+
+
+class _StorageUnavailable(RuntimeError):
+    """The configured storage cannot be used by this service instance."""
 
 
 def _ambiguous_pending_replay(pending, messages, client_request_id):
@@ -353,8 +357,16 @@ def _code_memory_only_requested(params: Mapping[str, Any]) -> bool:
 # Helpers (stateless, reusable)
 # ---------------------------------------------------------------------------
 
+def _uses_shared_agfs(cfg: OgMemConfig) -> bool:
+    return cfg.storage_backend == "agfs" and cfg.shared_spaces_enabled
+
+
+def _storage_selection(cfg: OgMemConfig) -> tuple[str, bool]:
+    return validate_storage_backend(cfg.storage_backend), _uses_shared_agfs(cfg)
+
+
 def _check_shared_agfs_storage(cfg):
-    if not cfg.shared_spaces_enabled or cfg.storage_backend != "agfs":
+    if not _uses_shared_agfs(cfg):
         return
     from pyagfs.exceptions import AGFSClientError
 
@@ -389,20 +401,26 @@ def _check_shared_agfs_storage(cfg):
             require_migration()
 
 
-def _serialize_lazy_initialization(attribute: str):
-    """Protect only the first initialization of a process-wide resource."""
+def _serialize_lazy_initialization(attribute: str, *, check_cached_storage: bool = False):
+    """Serialize initialization and validate cached stores that skip backend dispatch."""
     def _decorate(method):
         @wraps(method)
         def _wrapped(self, *args, **kwargs):
-            if getattr(self, attribute, None) is not None:
-                return method(self, *args, **kwargs)
-            with self._init_lock:
-                admission = getattr(self, "_admission", None)
-                if (admission is not None and getattr(self, attribute, None) is None
-                        and attribute in {"_sql_pool", "_vector_index", "_trace_event_store", "_scene_manager"}):
-                    with admission.scope(write=True):
+            cached = getattr(self, attribute, None)
+            if cached is None:
+                with self._init_lock:
+                    cached = getattr(self, attribute, None)
+                    admission = getattr(self, "_admission", None)
+                    if (admission is not None and cached is None
+                            and attribute in {"_sql_pool", "_vector_index", "_trace_event_store", "_scene_manager"}):
+                        with admission.scope(write=True):
+                            return method(self, *args, **kwargs)
+                    if cached is None or not check_cached_storage:
                         return method(self, *args, **kwargs)
-                return method(self, *args, **kwargs)
+            if check_cached_storage:
+                self._require_configured_sql_ready()
+                return cached
+            return method(self, *args, **kwargs)
 
         return _wrapped
 
@@ -897,6 +915,7 @@ class MemoryService:
         defer_start=False,
     ):
         cfg = config or get_config()
+        self._startup_storage_selection = _storage_selection(cfg)
         if cfg.sql_worker_connection_string and (cfg.storage_backend == "sql" or cfg.shared_spaces_enabled):
             from fs.sql_adapter.resource_identity import validate_sql_role_targets
             validate_sql_role_targets(cfg)
@@ -1150,13 +1169,11 @@ class MemoryService:
 
     @property
     def _use_sql_metadata(self) -> bool:
-        return bool(self._use_sql or (
-            self._cfg.shared_spaces_enabled and _HAS_SQL and self._cfg.sql_connection_string
-        ))
+        return self._use_sql or _uses_shared_agfs(self._cfg)
 
-    @_serialize_lazy_initialization("_space_content_store")
+    @_serialize_lazy_initialization("_space_content_store", check_cached_storage=True)
     def _get_space_content_store(self):
-        if self._cfg.shared_spaces_enabled and self._cfg.storage_backend == "agfs":
+        if _uses_shared_agfs(self._cfg):
             if self._space_content_store is None:
                 from core.dreaming_evidence import enabled
                 from fs.agfs_adapter.space_bridge import AGFSSpaceBridge
@@ -1180,6 +1197,7 @@ class MemoryService:
             )
 
             return SQLToolResultArtifactStore(pool=self._get_shared_sql_pool())
+        self._require_configured_sql_ready()
         if _HAS_AGFS:
             from features.tool_result_externalization.store_agfs import (
                 AGFSToolResultArtifactStore,
@@ -1267,11 +1285,31 @@ class MemoryService:
 
     @property
     def _use_sql(self) -> bool:
-        return self._cfg.storage_backend == "sql" and _HAS_SQL and self._cfg.sql_connection_string
+        return self._cfg.storage_backend == "sql"
+
+    def _checked_storage_backend(self) -> str:
+        selection = _storage_selection(self._cfg)
+        if selection != self._startup_storage_selection:
+            raise _StorageUnavailable("Storage backend changed. Please restart the service to apply the new configuration.")
+        return selection[0]
+
+    def _select_agfs_backend(self) -> bool:
+        return self._checked_storage_backend() == "agfs" and _HAS_AGFS
+
+    def _require_configured_sql_ready(self) -> None:
+        """Check required SQL storage or shared metadata before dispatching a store."""
+        self._checked_storage_backend()
+        if not self._use_sql_metadata:
+            return
+        if not _HAS_SQL:
+            raise _StorageUnavailable("SQL backend configured but SQL adapter is unavailable")
+        if not (self._cfg.sql_connection_string or "").strip():
+            raise _StorageUnavailable("SQL backend configured but sql_connection_string is empty")
 
     def _get_shared_sql_pool(self, *, deadline=None):
         """Create the shared pool within the caller's optional acquisition budget."""
         if self._sql_pool is not None:
+            self._require_configured_sql_ready()
             return self._sql_pool
         from fs.sql_adapter.pool import SharedConnectionPool, remaining_seconds
         acquired = (self._init_lock.acquire() if deadline is None
@@ -1279,6 +1317,7 @@ class MemoryService:
         if not acquired:
             raise TimeoutError("SQL pool initialization deadline elapsed")
         try:
+            self._require_configured_sql_ready()
             if self._sql_pool is None and _HAS_SQL and self._cfg.sql_connection_string:
                 schema_dsn = self._cfg.sql_schema_connection_string
                 schema_options = {"schema_connection_string": schema_dsn} if schema_dsn else {}
@@ -1301,6 +1340,8 @@ class MemoryService:
         with self._init_lock:
             if self._migration_context_fs is None:
                 self._migration_context_fs = self._guard_storage(self._create_context_fs())
+            else:
+                self._require_configured_sql_ready()
             return self._migration_context_fs
 
     def _create_context_fs(self):
@@ -1312,11 +1353,12 @@ class MemoryService:
 
         dreaming_enabled = enabled()
         if self._use_sql:
+            pool = self._get_shared_sql_pool()
             return SQLContextFS(
-                pool=self._get_shared_sql_pool(),
+                pool=pool,
                 dreaming_enabled=dreaming_enabled,
             )
-        if _HAS_AGFS:
+        if self._select_agfs_backend():
             client = self._get_agfs_client()
             return AGFSContextFS(
                 client=client, mount_prefix=self._mount_prefix, dreaming_enabled=dreaming_enabled,
@@ -1483,17 +1525,20 @@ class MemoryService:
                     enforce_db_isolation=self._cfg.tenancy_enforce_db_isolation,
                     schema_pool=self._get_shared_sql_pool(),
                 )
+            else:
+                self._require_configured_sql_ready()
             return self._sql_worker_pool
 
     def _get_outbox_store(self, fs, *, worker=False):
         """Create the appropriate OutboxStore implementation based on config."""
         if self._use_sql_metadata:
+            pool = self._get_worker_sql_pool() if worker else self._get_shared_sql_pool()
             return SQLOutboxStore(
-                pool=self._get_worker_sql_pool() if worker else self._get_shared_sql_pool(),
+                pool=pool,
                 fs=fs,
                 per_tenant_cap=self._cfg.outbox_per_tenant_cap,
             )
-        if _HAS_AGFS:
+        if self._select_agfs_backend():
             client = self._get_agfs_client()
             invalidate = self._invalidate_lexical_scopes if self._cfg.retrieval_uses_lexical_projection else None
             return OutboxStore(
@@ -1513,12 +1558,13 @@ class MemoryService:
     def _get_relation_store(self):
         """Create the appropriate RelationStore implementation based on config."""
         if self._use_sql_metadata:
-            return SQLRelationStore(pool=self._get_shared_sql_pool(),
+            pool = self._get_shared_sql_pool()
+            return SQLRelationStore(pool=pool,
                 edge_projection_profile_id=(self._cfg.graph_edge_embedding_profile if self._graph_enabled() else None),
                 edge_projection_representation=getattr(
                     self._cfg, "graph_projection_representation", "relation-target-v2",
                 ))
-        if _HAS_AGFS:
+        if self._select_agfs_backend():
             client = self._get_agfs_client()
             return AGFSRelationStore(client=client, mount_prefix=self._mount_prefix, fs=self._get_context_fs())
         return None
@@ -1568,7 +1614,7 @@ class MemoryService:
         # Workers own their claim bookkeeping; canonical jobs are shared SQL rows.
         return self._guard_storage(SQLEdgeProjectionStore(pool=self._get_shared_sql_pool(), **options)),profile
 
-    @_serialize_lazy_initialization("_trace_event_store")
+    @_serialize_lazy_initialization("_trace_event_store", check_cached_storage=True)
     def _get_trace_event_store(self):
         """Return the lifecycle-trace store for the configured backend."""
         if self._trace_event_store is None and self._use_sql:
@@ -1580,6 +1626,8 @@ class MemoryService:
                     max_turn_events=self._cfg.trace_max_turn_events,
                 )
                 self._trace_store_unsupported_error = None
+            except _StorageUnavailable:
+                raise
             except ValueError as exc:
                 self._trace_store_unsupported_error = str(exc)
                 logger.warning("SQLTraceEventStore unsupported dialect: %s", exc)
@@ -1587,7 +1635,10 @@ class MemoryService:
             except Exception as exc:
                 logger.warning("SQLTraceEventStore initialization failed: %s", exc)
                 return None
-        elif self._trace_event_store is None and self._cfg.storage_backend == "agfs" and _HAS_AGFS:
+        elif self._trace_event_store is None:
+            self._require_configured_sql_ready()
+            if not _HAS_AGFS:
+                return None
             try:
                 self._trace_event_store = AGFSTraceEventStore(
                     client=self._get_agfs_client(),
@@ -2859,7 +2910,7 @@ class MemoryService:
             visible_owner_spaces=(),
         )
 
-    @_serialize_lazy_initialization("_control_store")
+    @_serialize_lazy_initialization("_control_store", check_cached_storage=True)
     def get_control_plane_store(self) -> ControlPlaneStore:
         if self._control_store is None:
             if self._use_sql_metadata:
@@ -2875,7 +2926,7 @@ class MemoryService:
                                  'mutate_code_workspace_sync_state', 'ensure_memorybot_agent'):
                         setattr(store, name, admission.wrap(getattr(store, name), write=True, backend=True, content=False))
                 self._control_store = store
-            elif _HAS_AGFS:
+            elif self._select_agfs_backend():
                 # Control reads remain available while business clients are drained.
                 client = create_agfs_client(self._cfg, http_client_class=AGFSClient, with_pathlock=False)
                 if getattr(self, '_admission', None) is not None:
@@ -5300,7 +5351,7 @@ class MemoryService:
         logger.info("SessionManager ready")
         return manager
 
-    @_serialize_lazy_initialization("_archive_store")
+    @_serialize_lazy_initialization("_archive_store", check_cached_storage=True)
     def _get_archive_store(self):
         """Cache only successful initialization so either backend can retry."""
         if self._archive_store is not None:
@@ -5312,10 +5363,12 @@ class MemoryService:
                     pool=self._get_shared_sql_pool(),
                 )
                 return self._archive_store
+            except _StorageUnavailable:
+                raise
             except Exception as exc:
                 logger.error("Failed to create SQL archive store: %s", exc)
                 return None
-        if _HAS_AGFS:
+        if self._select_agfs_backend():
             try:
                 from session import SessionArchiveStore
                 client = self._get_agfs_client()
@@ -10177,7 +10230,6 @@ class MemoryService:
             return {"backend": "og-memory", "storage_backend": self._cfg.storage_backend,
                     "status": "maintenance", "migration_phase": active['phase']}
         agfs_required = self._cfg.storage_backend == "agfs"
-        sql_required = self._cfg.storage_backend == "sql"
         info: dict = {
             "backend": "og-memory",
             "storage_backend": self._cfg.storage_backend,
@@ -10187,6 +10239,7 @@ class MemoryService:
         }
         try:
             if agfs_required:
+                self._require_configured_sql_ready()
                 if not _HAS_AGFS:
                     raise RuntimeError(
                         "AGFS backend configured but AGFS client is unavailable"
@@ -10195,12 +10248,7 @@ class MemoryService:
                 client.ls("/")
                 info["agfs_transport"] = self._cfg.agfs_transport
                 info["agfs_url"] = client.api_base if self._cfg.agfs_transport == "native" else self._agfs_base_url
-            elif sql_required:
-                dsn = self._cfg.sql_connection_string
-                if not dsn:
-                    raise RuntimeError(
-                        "SQL backend configured but sql_connection_string is empty"
-                    )
+            else:
                 pool = self._get_shared_sql_pool()
                 conn = pool.get_connection()
                 try:

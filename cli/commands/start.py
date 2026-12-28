@@ -23,8 +23,12 @@ def start_headless(args) -> int:
         except (RuntimeError, OSError, ValueError) as exc:
             print(fail(str(exc)))
             return 1
+    from providers.unified_config import MissingSQLConnectionError
     try:
         cfg = load_local_config(root, getattr(args, "config", None))
+    except MissingSQLConnectionError as exc:
+        print(fail(str(exc)))
+        return 1
     except Exception as exc:
         print(fail(f"Cannot load local configuration ({type(exc).__name__}); check --config / OGMEM_CONFIG"))
         return 1
@@ -63,9 +67,6 @@ def start_headless(args) -> int:
     elif cfg.storage_backend == "sql":
         from cli.lib.db_setup import check_sql_database
 
-        if not cfg.sql_connection_string:
-            print(fail("SQL storage requires storage.connection_string or SQL_CONNECTION_STRING"))
-            return 1
         if dry:
             print("Would check SQL database connectivity")
         elif not check_sql_database(cfg.sql_connection_string, cfg.sql_dialect):

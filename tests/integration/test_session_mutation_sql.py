@@ -59,9 +59,9 @@ def ctx():
     return RequestContext("session-fence-" + uuid4().hex, "reader", "agent", "session", "trace")
 
 
-def service_pair(make, ctx, extract=None):
+def service_pair(make, ctx, extract=None, *, config=None):
     fs, outbox, archive = make()
-    service, writer, manager = setup_service(fs, ctx, outbox=outbox, extract=extract)
+    service, writer, manager = setup_service(fs, ctx, outbox=outbox, extract=extract, config=config)
     del manager.commit_snapshot  # The real public archive path, with deterministic compression.
     manager._get_archive_store = lambda: archive
     manager._compress = Mock(return_value=("Receiver repair", "Receiver repair"))
@@ -1309,12 +1309,12 @@ def test_assistant_compaction_recovers_with_cold_writer(database, ctx, use_token
     prepared = service.prepare_compaction(request)
     archive_id = prepared["archive_id"]
 
-    resumed, writer, manager2, archive, _ = service_pair(make, ctx)
+    from providers.unified_config import OgMemConfig
+    config = OgMemConfig(storage_backend="sql", sql_connection_string=dsn, sql_dialect="postgresql",
+                         session_state_bridge_enabled=False)
+    resumed, writer, manager2, archive, _ = service_pair(make, ctx, config=config)
     manager2._get_context_fs = lambda: writer._fs
     resumed._write_api = None
-    resumed._cfg.storage_backend = "sql"
-    resumed._cfg.sql_connection_string = dsn
-    resumed._cfg.sql_dialect = "postgresql"
     if use_token:
         renewed = resumed.prepare_compaction(request)
         request.update(prepared=True, prepareToken=renewed["prepareToken"])

@@ -38,14 +38,14 @@ def ctx():
                           session_id="batch-session", trace_id="proof-trace")
 
 
-def setup_service(fs, ctx, *, entries=None, extract=None, outbox=None):
+def setup_service(fs, ctx, *, entries=None, extract=None, outbox=None, config=None):
     writer = MemoryWriteAPI(fs, NoModel(), outbox, directory_summary_enabled=False)
     if extract is None:
         def extract(**kwargs):
             return [replace(entry, provenance_ids=[f"prov:1:archive:{kwargs['archive_id']}:msg-one"])
                     for entry in (entries or [candidate()])]
     writer._pipeline.extract = Mock(side_effect=lambda *args, **kwargs: extract(**kwargs))
-    service = MemoryService(config=OgMemConfig(session_state_bridge_enabled=False))
+    service = MemoryService(config=config or OgMemConfig(session_state_bridge_enabled=False))
     service._cfg.after_turn_threshold = 1
     service._write_api = writer
     service._get_outbox_store = Mock(return_value=outbox)

@@ -53,6 +53,16 @@ DEFAULT_CONFIG_PATH = (
 )
 
 
+class MissingSQLConnectionError(ValueError):
+    """SQL storage has no connection string after legacy configuration resolution."""
+
+
+def validate_storage_backend(backend: str) -> str:
+    if backend not in ("agfs", "sql"):
+        raise ValueError("expected storage.backend=agfs or sql")
+    return backend
+
+
 def _load_yaml(path: str) -> dict:
     """Read a YAML file and return the top-level dict (empty on failure)."""
     try:
@@ -1039,6 +1049,19 @@ class OgMemConfig:
         from fs.sql_adapter.pool import sql_connections_match
 
         vector_type = str(self.vector_db_type).strip().casefold()
+        validate_storage_backend(self.storage_backend)
+        if self.sql_dialect is not None:
+            self.sql_dialect = normalize_sql_dialect(self.sql_dialect)
+        vector_dsn_dialect = infer_sql_dialect_from_dsn(self.opengauss_connection_string)
+        if not (self.sql_connection_string or "").strip():
+            self.sql_connection_string = None
+            # Only PostgreSQL/openGauss storage can reuse the legacy vector DSN.
+            if (
+                (self.opengauss_connection_string or "").strip()
+                and vector_dsn_dialect != "mysql"
+                and self.sql_dialect != "mysql"
+            ):
+                self.sql_connection_string = self.opengauss_connection_string
         vector_shares_storage = not self.sql_connection_string or sql_connections_match(
             self.sql_connection_string, self.opengauss_connection_string,
         )
@@ -1053,7 +1076,6 @@ class OgMemConfig:
                 self.sql_dialect = "mysql"
             else:
                 self.sql_dialect = "auto" if shared_opengauss else "postgresql"
-        self.sql_dialect = normalize_sql_dialect(self.sql_dialect)
         effective_sql_dialect = inferred_sql if self.sql_dialect == "auto" and inferred_sql else self.sql_dialect
         if self.vector_db_dialect is None:
             shared = vector_shares_storage and effective_sql_dialect != "mysql"
@@ -1061,7 +1083,7 @@ class OgMemConfig:
         self.vector_db_dialect = normalize_sql_dialect(self.vector_db_dialect)
         if vector_type == "opengauss" and (
             self.vector_db_dialect == "mysql"
-            or infer_sql_dialect_from_dsn(self.opengauss_connection_string) == "mysql"
+            or vector_dsn_dialect == "mysql"
         ):
             raise ValueError(
                 "vector_db.type=opengauss does not support MySQL (vector_db.dialect=mysql or mysql:// DSN); "
@@ -1069,6 +1091,11 @@ class OgMemConfig:
             )
         if self.graph_backend == "sql" and effective_sql_dialect == "mysql":
             raise ValueError("graph.backend=sql requires postgresql or opengauss (not mysql)")
+        if self.storage_backend == "sql" and not self.sql_connection_string:
+            raise MissingSQLConnectionError(
+                "SQL storage requires storage.connection_string or "
+                "STORAGE_DB_CONNECTION_STRING (legacy SQL_CONNECTION_STRING)"
+            )
         if not 2 <= self.trace_max_turn_events <= 1024:
             raise ValueError("trace_max_turn_events must be between 2 and 1024")
         filter_integer_settings = (
@@ -1343,19 +1370,11 @@ class OgMemConfig:
             )
         if self.skill_retry_cap_seconds < self.skill_retry_base_seconds:
             raise ValueError("skill_retry_cap_seconds cannot be below skill_retry_base_seconds")
-        if (self.skill_sedimentation_enabled
-                and self.storage_backend not in {"agfs", "sql"}):
-            raise ValueError(
-                "skill sedimentation requires storage.backend=agfs or sql"
-            )
         if self.shared_spaces_enabled:
-            if self.storage_backend not in {"sql", "agfs"} or not self.sql_connection_string:
+            if not self.sql_connection_string:
                 raise ValueError("shared spaces require SQL metadata connection and sql or agfs storage")
             if not self.role_control_enabled or not (self.root_api_key or self.admin_api_keys):
                 raise ValueError("shared spaces require role control and configured privileged keys")
-        if (self.skill_sedimentation_enabled and self.storage_backend == "sql"
-                and not self.sql_connection_string):
-            raise ValueError("skill sedimentation requires storage.sql.connection_string")
         if (self.skill_sedimentation_enabled and self.storage_backend == "agfs"
                 and self.workers != 1):
             raise ValueError(
@@ -1389,11 +1408,6 @@ class OgMemConfig:
         if (self.retrieval_hybrid_enabled and not self.agfs_retrieval_enabled
                 and self.retrieval_lexical_provider == "none"):
             raise ValueError("hybrid retrieval requires an inverted index provider")
-        if (self.retrieval_uses_lexical_projection and self.storage_backend == "sql"
-                and not (self.sql_connection_string or self.opengauss_connection_string)):
-            raise ValueError(
-                "inverted index requires storage.connection_string for canonical backfill"
-            )
         if not 1 <= self.retrieval_vector_top_k <= 1_000:
             raise ValueError("retrieval_vector_top_k must be between 1 and 1000")
         if not 1 <= self.retrieval_lexical_top_k <= 200:
@@ -2904,18 +2918,6 @@ class OgMemConfig:
                 "",
             ),
         )
-        # SQL is the only storage backend and shares the same PostgreSQL/openGauss
-        # instance as the vector index. An existing deployment that configured the
-        # vector DSN (vector_db.connection_string / VECTOR_DB_CONNECTION_STRING)
-        # but not the newer storage DSN would otherwise be left with an empty
-        # storage DSN and fail health checks / ContextFS init. Fall back to the
-        # resolved vector DSN so storage is usable.
-        if (
-            not cfg.sql_connection_string
-            and cfg.opengauss_connection_string
-            and cfg.sql_dialect != "mysql"
-        ):
-            cfg.sql_connection_string = cfg.opengauss_connection_string
         cfg._export_perf_env()
         return cfg
 

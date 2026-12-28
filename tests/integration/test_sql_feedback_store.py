@@ -577,6 +577,7 @@ def test_sql_worker_rebuilds_before_publishing_shared_unit(db):
     from unittest.mock import patch
 
     from commit.sql_outbox_store import SQLOutboxStore
+    from providers.unified_config import OgMemConfig
     from server.memory_service import MemoryService
     from server.sql_control_plane_store import SQLControlPlaneStore
     from server.tenant_admin import TenantAdminService
@@ -609,20 +610,20 @@ def test_sql_worker_rebuilds_before_publishing_shared_unit(db):
     with patch("fs.sql_adapter.feedback_store._watermark", side_effect=(current, current + 1)):
         assert store.utilities(ctx, as_of=AT, minimum=1) is None
 
-    service = MemoryService.__new__(MemoryService)
-    service._sql_pool = store._shared_pool
-    control = SQLControlPlaneStore(pool=service._sql_pool, initialize_schema=False)
-    service._tenant_admin = TenantAdminService(None, control, None)
-    service._cfg = SimpleNamespace(
+    config = OgMemConfig(
+        provider="mock",
+        vector_db_type="memory",
         storage_backend="sql",
         sql_connection_string=store._shared_pool.connection_string,
-        retrieval_mode="vector_free",
-        retrieval_uses_lexical_projection=False,
-        scene_enabled=False,
+        sql_dialect=store._shared_pool.sql_dialect.name,
         role_control_enabled=True,
         agent_shared_mode="user",
         agent_shared_list=[ctx.agent_id, "reader"],
     )
+    service = MemoryService(config, defer_start=True)
+    service._sql_pool = store._shared_pool
+    control = SQLControlPlaneStore(pool=service._sql_pool, initialize_schema=False)
+    service._tenant_admin = TenantAdminService(None, control, None)
     store = SQLFeedbackStore(service._sql_pool, ensure=False, cfg=service._cfg)
     assert store.utilities(ctx, as_of=AT, minimum=1) == []
     worker = service._create_outbox_worker(None)
