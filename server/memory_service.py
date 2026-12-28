@@ -3513,7 +3513,7 @@ class MemoryService:
 
     def _format_working_set(
         self, working_set: list[dict], budget: dict[str, int], *,
-        query: str = "", delivery_stats: dict | None = None, observation=None,
+        query: str = "", delivery_stats: dict | None = None, allowed_ranges=None, observation=None,
     ) -> str:
         """Build DYNAMIC working set as user message content.
 
@@ -3568,7 +3568,7 @@ class MemoryService:
             ordinary_budget = max(0, max_chars - reserved_chars)
             embedder_factory = None if getattr(self, "_agfs_retrieval_enabled", False) else self._get_shared_embedder
             evidence, selection_stats = select_evidence(
-                ordinary_items, query, ordinary_budget,
+                ordinary_items, query, ordinary_budget, allowed_ranges=allowed_ranges,
                 embedder_factory=embedder_factory, fragments=fragments,
                 replay=observation.replay if observation else None,
             )
@@ -3601,7 +3601,9 @@ class MemoryService:
             body_budget = sum(len(str(item.get(k) or "")) for k in
                               ("uri", "abstract", "overview", "content", "category")) + 4096
             additions = [] if fragments is not None else None
-            evidence, graph_stats = select_evidence([item], "", body_budget, fragments=additions)
+            evidence, graph_stats = select_evidence(
+                [item], "", body_budget, allowed_ranges=allowed_ranges, fragments=additions,
+            )
             addition = "\n\n" + evidence if evidence else ""
             if addition and len(ws_text) + len(addition) <= max_chars:
                 ws_text += addition
@@ -4009,7 +4011,7 @@ class MemoryService:
                 self._evaluate_billing_quota if getattr(self._cfg, "billing_enabled", False) else None
             ),
             agent_memory_handler=self._process_agent_memory,
-            feedback_handler=(self._process_feedback if self._feedback_observation_supported() else None),
+            feedback_handler=(self._process_feedback if self.supports_feedback_observation() else None),
             edge_projection_components=self._graph_projection_components(),
             memory_projection_handler=self._scene_projection_changed
                 if self._cfg.scene_enabled and self._cfg.scene_generation_enabled else None,
@@ -6234,6 +6236,7 @@ class MemoryService:
 
         query_vector_available = search_stats.pop("decision_query_vector_available", False)
         delivery_stats = {}
+        allowed_ranges = None
         if any(item.get("category") != "code" for item in working_set):
             graph_items = [item for item in working_set
                            if (item.get("metadata") or {}).get("retrieval_origin") == "graph_neighbor"]
@@ -6270,6 +6273,14 @@ class MemoryService:
                 observation.replay["decision"] = decision_stats or {"skipped": True}
             if decision_stats is not None:
                 search_stats["decision_rerank"] = decision_stats
+
+            if getattr(self._cfg, "retrieval_passage_selection_enabled", False):
+                from retrieval.passage_compaction import select_candidate_ranges
+
+                if self._cfg.decision and self._cfg.decision.supports_retrieval_capacity():
+                    allowed_ranges = select_candidate_ranges(
+                        working_set, query=query, client_factory=self.get_decision_client, stats=search_stats,
+                    )
 
         # Each step degrades independently — a failure in one doesn't kill the rest
 
@@ -6318,12 +6329,17 @@ class MemoryService:
 
         # Step 5c: Build dynamic working set → user message (preserves KV cache)
         if self._graph_enabled():
+            def _format_graph_probe(items, allocation):
+                copies, probe_ranges = [], ({} if allowed_ranges is not None else None)
+                for item in items:
+                    copy = {k: v for k, v in item.items() if k != "_evidence_diagnostic"}
+                    copies.append(copy)
+                    if probe_ranges is not None and id(item) in allowed_ranges:
+                        probe_ranges[id(copy)] = allowed_ranges[id(item)]
+                return self._format_working_set(copies, allocation, query=query, allowed_ranges=probe_ranges)
+
             working_set = self.get_read_api().append_graph_supplement(
-                working_set, query, search_stats, ctx, budget_allocation,
-                lambda items, allocation: self._format_working_set(
-                    [{k: v for k, v in item.items() if k != "_evidence_diagnostic"} for item in items],
-                    allocation, query=query,
-                ),
+                working_set, query, search_stats, ctx, budget_allocation, _format_graph_probe,
                 **({"observe": True} if observation else {}))
         if observation:
             observation.record_graph_supplement(search_stats)
@@ -6366,7 +6382,7 @@ class MemoryService:
                 logger.warning("assemble message evidence formatting failed (%s)", type(exc).__name__)
         try:
             working_set_msg = self._format_working_set(
-                working_set, working_budget, query=query, delivery_stats=delivery_stats,
+                working_set, working_budget, query=query, delivery_stats=delivery_stats, allowed_ranges=allowed_ranges,
                 **({"observation": observation} if observation else {}),
             )
             if observation:
@@ -6724,14 +6740,18 @@ class MemoryService:
             "budgetUsedBySlot": result.budget_used_by_slot,
         }
 
-    def _feedback_observation_supported(self) -> bool:
-        from server.feedback import feedback_observation_supported
-
-        return feedback_observation_supported(self._cfg, service=self)
+    def supports_feedback_observation(self) -> bool:
+        """Return whether this service can serve SQL-backed feedback without I/O."""
+        if getattr(self._cfg, "feedback_observation_enabled", False) is not True:
+            return False
+        try:
+            return self._checked_storage_backend() == "sql"
+        except (_StorageUnavailable, ValueError):
+            return False
 
     @_serialize_lazy_initialization("_feedback_store")
     def _get_feedback_store(self):
-        if not self._feedback_observation_supported():
+        if not self.supports_feedback_observation():
             return None
         from fs.sql_adapter.feedback_store import SQLFeedbackStore
 
@@ -6892,7 +6912,7 @@ class MemoryService:
 
         fs = self._get_context_fs()
         with request_usage_scope(RequestContext(**event.payload["context"])):
-            feedback = (self._get_feedback_store if self._feedback_observation_supported() else None)
+            feedback = (self._get_feedback_store if self.supports_feedback_observation() else None)
             process_trace_memory(
                 event, get_feedback_store=feedback, trace_store=self._get_trace_event_store(),
                 outbox=self._get_outbox_store(fs), fs=fs, llm=self.get_llm(),
@@ -6904,9 +6924,8 @@ class MemoryService:
 
     @staticmethod
     def _feedback_store_if_enabled(service, ctx: RequestContext):
-        from server.feedback import feedback_observation_supported
-
-        if feedback_observation_supported(getattr(service, "_cfg", None), service=service) and ctx.agent_id:
+        supports = getattr(service, "supports_feedback_observation", None)
+        if callable(supports) and supports() and ctx.agent_id:
             return service._get_feedback_store()
         return None
 

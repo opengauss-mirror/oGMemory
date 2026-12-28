@@ -585,7 +585,7 @@ result = write_api.commit_session(messages, ctx)
 | `OGMEM_EMBEDDING_API_KEY` | — | 嵌入 API 独立密钥（缺省回退 `OGMEM_API_KEY`） |
 | `VECTOR_DB_TYPE` | `memory` | 向量后端：`memory` / `opengauss`（pgvector） |
 | `STORAGE_BACKEND` | `sql` | 存储后端：`sql` |
-| `SQL_DIALECT` | `postgresql` | SQL 方言：`postgresql` / `opengauss` |
+| `SQL_DIALECT` | [方言选择规则](docs/OGMEMORY_ENV.md#sql-方言选择) | 手动新建 openGauss 库推荐 PG 模式，已有 A 库可继续使用。 |
 | `SQL_CONNECTION_STRING` | — | SQL 数据库 DSN（如 `host=127.0.0.1 port=5432 dbname=ogmemory`） |
 | `OGMEM_HTTP_PORT` | `8090` | HTTP 服务监听端口 |
 | `OGMEM_CONFIG` | `ogmem.yaml` | YAML 配置文件路径 |

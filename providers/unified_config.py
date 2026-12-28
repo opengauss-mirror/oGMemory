@@ -875,6 +875,7 @@ class OgMemConfig:
     retrieval_min_candidate_pool_size: int = 15
     retrieval_result_ranker_strategy: str = "semantic"
     retrieval_decision_rerank_enabled: bool = False
+    retrieval_passage_selection_enabled: bool = False
     retrieval_global_result_rerank_enabled: bool = False
     retrieval_owner_scope_filter_enabled: bool = False
     retrieval_hybrid_enabled: bool = False
@@ -1010,6 +1011,10 @@ class OgMemConfig:
             raise ValueError("retrieval.decision_rerank_enabled must be a boolean")
         if self.retrieval_decision_rerank_enabled and self.decision is None:
             raise ValueError("retrieval.decision_rerank_enabled requires decision configuration")
+        if type(self.retrieval_passage_selection_enabled) is not bool:
+            raise ValueError("retrieval.passage_selection_enabled must be a boolean")
+        if self.retrieval_passage_selection_enabled and self.decision is None:
+            raise ValueError("retrieval.passage_selection_enabled requires decision configuration")
         if type(self.decision_tool_selection_enabled) is not bool:
             raise ValueError("memory.extraction.decision_tool_selection_enabled must be a boolean")
         if self.decision_tool_selection_enabled and self.decision is None:
@@ -1074,8 +1079,12 @@ class OgMemConfig:
             )
             if inferred_sql == "mysql":
                 self.sql_dialect = "mysql"
+            elif shared_opengauss:
+                self.sql_dialect = "auto"
+            elif self.storage_backend == "sql":
+                self.sql_dialect = inferred_sql or "opengauss"
             else:
-                self.sql_dialect = "auto" if shared_opengauss else "postgresql"
+                self.sql_dialect = "postgresql"
         effective_sql_dialect = inferred_sql if self.sql_dialect == "auto" and inferred_sql else self.sql_dialect
         if self.vector_db_dialect is None:
             shared = vector_shares_storage and effective_sql_dialect != "mysql"
@@ -2781,6 +2790,10 @@ class OgMemConfig:
                 retrieval.get("decision_rerank_enabled"),
                 "OGMEM_RETRIEVAL_DECISION_RERANK_ENABLED", False,
             ),
+            retrieval_passage_selection_enabled=_resolve_optional_bool(
+                retrieval.get("passage_selection_enabled"),
+                "OGMEM_RETRIEVAL_PASSAGE_SELECTION_ENABLED", allow_empty=False,
+            ) or False,
             retrieval_global_result_rerank_enabled=_resolve_bool(
                 retrieval.get("global_result_rerank_enabled"),
                 "OGMEM_RETRIEVAL_GLOBAL_RESULT_RERANK_ENABLED",

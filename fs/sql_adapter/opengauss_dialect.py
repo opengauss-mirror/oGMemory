@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import re
-from collections.abc import Callable
+from collections.abc import Callable, Mapping, Set
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
@@ -254,6 +254,9 @@ class OpenGaussDialect(PostgreSQLDialect):
 
     def _uses_a_character_width(self, cursor: Any) -> bool:
         return self.validate_connection(cursor) == "A"
+
+    def migration_empty_text_columns(self, cursor: Any) -> Mapping[str, Set[str]]:
+        return _OPTIONAL_TEXT if self.validate_connection(cursor) == "A" else {}
 
     def bounded_text_ddl(
         self, cursor: Any, width: int, columns: tuple[tuple[str, str], ...],

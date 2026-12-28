@@ -6,6 +6,7 @@ import re
 import time
 from collections import OrderedDict
 
+from core.errors import ServiceStoppingError
 from core.models import RequestContext
 from core.write_contract import OUTCOMES_KEY, needs_projection_refresh
 from service.extraction_checkpoint import AGENT_TURN_PROJECTION_BARRIER
@@ -74,6 +75,14 @@ class ExtractionRecoveryDiscovery:
         self._projection_handler = projection_handler
 
     def __call__(self):
+        try:
+            return self._discover_page()
+        except ServiceStoppingError:
+            # Admission closes before the retry thread is joined. Leave the
+            # page and its durable pending hints for the next service start.
+            return []
+
+    def _discover_page(self):
         if not self._accounts:
             if time.monotonic() < self._next_cycle:
                 return []
@@ -92,6 +101,8 @@ class ExtractionRecoveryDiscovery:
         account_id = self._accounts[self._account_index]
         try:
             rows, cursor = scan(fs, account_id, cursor=self._cursor, limit=self._page_size)
+        except ServiceStoppingError:
+            raise
         except Exception:
             logger.exception("Cannot scan extraction recovery account %s", account_id)
             self._advance(None)
@@ -102,6 +113,8 @@ class ExtractionRecoveryDiscovery:
                 candidate = self._candidate(fs, account_id, row)
                 if candidate is not None:
                     found.append(candidate)
+            except ServiceStoppingError:
+                raise
             except Exception:
                 logger.exception("Cannot inspect extraction recovery source %s", row.get("uri"))
         self._advance(cursor)
@@ -148,6 +161,8 @@ class ExtractionRecoveryDiscovery:
         if isinstance(hint, dict) and hint.get("projection_pending") and self._projection_handler:
             try:
                 self._projection_handler(ctx)
+            except ServiceStoppingError:
+                raise
             except Exception:
                 logger.exception("Cannot refresh write projection receipts for %s", uri)
         if not isinstance(hint, dict):

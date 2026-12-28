@@ -23,16 +23,8 @@ def feedback_observation_supported(cfg, *, service=None) -> bool:
         and getattr(cfg, "storage_backend", None) == "sql"
     ):
         return False
-    if service is None:
-        return True
-    service_cfg = getattr(service, "_cfg", None)
-    if service_cfg is not None and not (
-        getattr(service_cfg, "feedback_observation_enabled", False) is True
-        and getattr(service_cfg, "storage_backend", None) == "sql"
-    ):
-        return False
-    startup = getattr(service, "_startup_storage_selection", None)
-    return startup is None or startup[0] == "sql"
+    supports = getattr(service, "supports_feedback_observation", None)
+    return supports() if callable(supports) else True
 
 
 _host = ContextVar("feedback_host", default=None)

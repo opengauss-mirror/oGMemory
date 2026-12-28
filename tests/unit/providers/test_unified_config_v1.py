@@ -791,6 +791,16 @@ def test_trace_turn_limit_reads_storage_yaml_and_env(monkeypatch):
     assert OgMemConfig.load("ignored.yaml").trace_max_turn_events == 64
 
 
+@pytest.mark.parametrize("dsn, expected", [
+    ("host=storage dbname=ogmemory", "opengauss"),
+    ("postgresql://localhost/ogmemory", "postgresql"),
+    ("mysql://localhost/ogmemory", "mysql"),
+])
+def test_standalone_sql_defaults_to_opengauss_unless_uri_selects_engine(dsn, expected):
+    config = OgMemConfig(storage_backend="sql", sql_connection_string=dsn)
+    assert config.sql_dialect == expected
+
+
 def test_sql_dialect_reads_storage_yaml_and_env(monkeypatch):
     from providers import unified_config as uc
 
@@ -1019,6 +1029,35 @@ def test_rolling_fallback_defaults_disabled_and_env_override(monkeypatch):
     cfg = OgMemConfig.load(config_path="missing.yaml")
 
     assert cfg.rolling_compress_fallback_enabled is True
+
+
+@pytest.mark.parametrize("value,reason", [(True, "requires decision"), ("false", "boolean")])
+def test_passage_config_requires_decision_and_boolean(value, reason):
+    with pytest.raises(ValueError, match=reason):
+        OgMemConfig(retrieval_passage_selection_enabled=value)
+
+
+def test_passage_selection_loads_independently(tmp_path, monkeypatch):
+    path = tmp_path / "ogmem.yaml"
+    decision = "decision: {base_url: 'https://example.invalid', model: jev-1.14.0}\n"
+    path.write_text(decision)
+    env = "OGMEM_RETRIEVAL_PASSAGE_SELECTION_ENABLED"
+    monkeypatch.delenv(env, raising=False)
+    assert not OgMemConfig.load(str(path)).retrieval_passage_selection_enabled
+    monkeypatch.setenv(env, "true")
+    assert OgMemConfig.load(str(path)).retrieval_passage_selection_enabled
+    path.write_text(decision + "retrieval: {passage_selection_enabled: false}\n")
+    assert not OgMemConfig.load(str(path)).retrieval_passage_selection_enabled
+
+
+@pytest.mark.parametrize("source", ["yaml", "env"])
+def test_passage_rejects_misspelled_switch(tmp_path, monkeypatch, source):
+    path = tmp_path / "ogmem.yaml"
+    path.write_text("retrieval: {passage_selection_enabled: treu}" if source == "yaml" else "{}")
+    if source == "env":
+        monkeypatch.setenv("OGMEM_RETRIEVAL_PASSAGE_SELECTION_ENABLED", "treu")
+    with pytest.raises(ValueError, match="boolean"):
+        OgMemConfig.load(str(path))
 
 
 def test_compact_gap_completion_defaults():
@@ -1386,7 +1425,7 @@ def test_legacy_vector_dsn_only_supplies_postgres_compatible_storage(dialect):
     dsn = "host=storage dbname=test"
     cfg = OgMemConfig(opengauss_connection_string=dsn, **options)
     assert cfg.sql_connection_string == dsn
-    assert cfg.sql_dialect == (dialect or "postgresql")
+    assert cfg.sql_dialect == (dialect or "opengauss")
     with pytest.raises(ValueError, match="storage.connection_string"):
         OgMemConfig(opengauss_connection_string="mysql://storage/test", **options)
 
@@ -1419,6 +1458,32 @@ def test_sql_storage_dsn_falls_back_to_vector_dsn(monkeypatch, vector_source):
     cfg = OgMemConfig.load("unused.yaml")
     assert cfg.opengauss_connection_string == dsn
     assert cfg.sql_connection_string == dsn
+
+
+@pytest.mark.parametrize("vector_type, expected", [
+    ("memory", "postgresql"),
+    ("chroma", "postgresql"),
+    ("opengauss", "auto"),
+])
+def test_sql_dialect_uses_resolved_vector_uri(tmp_path, monkeypatch, vector_type, expected):
+    _clear_db_env(monkeypatch)
+    monkeypatch.delenv("SQL_DIALECT", raising=False)
+    dsn = "postgresql://localhost/ogmemory"
+    config = tmp_path / "ogmem.yaml"
+    config.write_text(
+        "storage:\n  backend: sql\n"
+        f"vector_db:\n  type: {vector_type}\n  connection_string: {dsn}\n",
+        encoding="utf-8",
+    )
+    cfg = OgMemConfig.load(str(config))
+    assert cfg.sql_connection_string == dsn
+    assert cfg.sql_dialect == expected
+
+
+def test_agfs_with_separate_sql_metadata_keeps_postgresql_default():
+    cfg = OgMemConfig(storage_backend="agfs", vector_db_type="memory",
+                      sql_connection_string="host=storage dbname=metadata")
+    assert cfg.sql_dialect == "postgresql"
 
 
 def test_sql_storage_dsn_env_takes_precedence_over_vector_fallback(monkeypatch):

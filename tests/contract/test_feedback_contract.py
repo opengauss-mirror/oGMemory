@@ -96,11 +96,11 @@ def test_mcp_feedback_requires_write_tools_and_authenticated_context(tmp_path, m
     service.submit_feedback = Mock(return_value={"ok": True, "assessment_id": "a"})
     name = "ogm_submit_feedback"
     # Non-SQL (AGFS) services must not expose ogm_submit_feedback, even with an explicit SQL config override.
-    assert agfs_service._get_feedback_store() is None
+    assert agfs_service.supports_feedback_observation() is False and agfs_service._get_feedback_store() is None
     for cfg in (agfs_service._cfg, service._cfg):
         agfs_mcp = create_mcp_server(service=agfs_service, config=cfg)
         assert name not in {t.name for t in anyio.run(agfs_mcp.list_tools)}
-    assert service._feedback_observation_supported() is True
+    assert service.supports_feedback_observation() is True
     mcp = create_mcp_server(service=service, config=service._cfg)
     assert name in {t.name for t in anyio.run(mcp.list_tools)}
     for var in ("OGMEM_MCP_API_KEY", "OGMEM_MCP_ACCOUNT_ID", "OGMEM_MCP_USER_ID"):

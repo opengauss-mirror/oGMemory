@@ -172,6 +172,7 @@ class _Passage:
     start: int
     end: int
     heading: str
+    bounds: tuple[int, int] | None = None
 
 
 @dataclass(frozen=True)
@@ -272,6 +273,7 @@ class DeliveryStatus(Enum):
     SUMMARY_ONLY = ("summary_only", True)
     HEADING_ONLY = ("heading_only", True)
     HEADING_ONLY_REJECTED = ("heading_only_rejected", False)
+    REJECTED = ("rejected", False)
     HEADING_ONLY_BUDGET = ("heading_only_budget", False)
     OUTPUT_BUDGET = ("output_budget", False)
     CANDIDATE_LIMIT = ("candidate_limit", False)
@@ -344,11 +346,12 @@ def record_delivery(item, index, status, text=None, *, preserve_read_reason=True
     return EvidenceEntry(index, status, text)
 
 
-def select_evidence(items, query, max_chars, *, embedder_factory=None, limits=LIMITS, fragments=None, replay=None):
+def select_evidence(items, query, max_chars, *, embedder_factory=None, limits=LIMITS,
+                    allowed_ranges=None, fragments=None, replay=None):
     """Select complete source spans within Compose's character budget."""
     entries, stats = select_evidence_entries(
         enumerate(items), query, max_chars, embedder_factory=embedder_factory, limits=limits,
-        preserve_read_reason=False, fragments=fragments, replay=replay,
+        preserve_read_reason=False, allowed_ranges=allowed_ranges, fragments=fragments, replay=replay,
     )
     return assemble_evidence(items, entries, max_chars, stats)
 
@@ -371,7 +374,7 @@ def assemble_evidence(items, entries, max_chars, stats):
 
 
 def select_evidence_entries(indexed_items, query, max_chars, *, embedder_factory, limits,
-                             preserve_read_reason: bool = True, fragments=None, replay=None):
+                             preserve_read_reason: bool = True, allowed_ranges=None, fragments=None, replay=None):
     indexed_items = list(indexed_items)
     record = partial(record_delivery, preserve_read_reason=preserve_read_reason, reset=False)
     entries, stats = [], {"embedding_text_count": 0, "embedding_input_bytes": 0}
@@ -387,22 +390,37 @@ def select_evidence_entries(indexed_items, query, max_chars, *, embedder_factory
     remaining = max(0, max_chars)
     plans = []
     admitted = []
+    restricted: dict[int, tuple[str, list[tuple[int, int]]]] = {}
     def header_break(item):
         return len(HEADER_BREAK) if item.get("content") or item.get("overview") else 0
 
     def full_cost(item, header):
-        return len(header) + header_break(item) + len(item.get("content") or item.get("overview") or "")
+        body = restricted[id(item)][0] if id(item) in restricted else item.get("content") or item.get("overview") or ""
+        return len(header) + header_break(item) + len(body)
 
     def total_full_chars(pairs):
         return sum(full_cost(item, header) for item, header in pairs) + max(0, len(pairs) - 1) * len(EVIDENCE_BREAK)
 
     for input_index, item in indexed_items[:limits.max_candidates]:
+        spans = (allowed_ranges or {}).get(id(item))
+        if spans == []:
+            entries.append(record(item, input_index, DeliveryStatus.REJECTED, reason="rejected"))
+            continue
         if len(_heading(item)) + header_break(item) > max_chars:
             entries.append(record(item, input_index, DeliveryStatus.OUTPUT_BUDGET))
             continue
         if item.get("category") == "skill" and item.get("overview"):
             item = {**item, "content": item["overview"]}
             _write_delivery_diagnostic(item, _DeliveryDiagnostic(source_field="overview"))
+        if spans:
+            raw = item.get("content") or item["overview"]
+            if item.get("content"):
+                rendered = EVIDENCE_BREAK.join(_render_passage(raw, _Passage(a, b, ""), a, b) for a, b in spans)
+                restricted[id(item)] = rendered, spans
+            else:
+                # Preserve native prefix clipping for summaries, without embedding them.
+                item = {**item, "overview": EVIDENCE_BREAK.join(raw[a:b] for a, b in spans)}
+                _write_delivery_diagnostic(item, _DeliveryDiagnostic(source_field="overview"))
         admitted.append((input_index, item))
     full_chars = total_full_chars([(item, _heading(item)) for _, item in admitted])
     all_fit = full_chars <= max_chars
@@ -415,7 +433,14 @@ def select_evidence_entries(indexed_items, query, max_chars, *, embedder_factory
         block_limits = replace(
             limits, max_block_bytes=max(64, min(limits.max_block_bytes, allowance // 2)),
         )
-        blocks = _passages(content, block_limits) if not all_fit and content else []
+        blocks: list[_Passage] = []
+        if not all_fit and content:
+            if id(item) in restricted:
+                for a, b in restricted[id(item)][1]:
+                    blocks.extend(_Passage(a + p.start, a + p.end, p.heading, (a, b))
+                                  for p in _passages(content[a:b], block_limits))
+            else:
+                blocks = _passages(content, block_limits)
         body_cost = min(64, len(item.get("overview") or ""))
         if content:
             body_cost = min(len(content), min(
@@ -513,7 +538,10 @@ def select_evidence_entries(indexed_items, query, max_chars, *, embedder_factory
             continue
         ranges = []
         overview_truncated = False
-        if content and len(content) <= body_budget:
+        chosen = restricted.get(id(item))
+        if chosen and len(chosen[0]) <= body_budget:
+            body, ranges = chosen[0], [list(pair) for pair in chosen[1]]
+        elif not chosen and content and len(content) <= body_budget:
             body = content
             ranges = [[0, len(content)]]
         elif content:
@@ -522,6 +550,8 @@ def select_evidence_entries(indexed_items, query, max_chars, *, embedder_factory
             for block in sorted(eligible, key=lambda block: -scores[plan.input_index, block.start]):
                 start = max(0, block.start - 80)
                 end = min(len(content), block.end + 80)
+                if block.bounds:
+                    start, end = max(start, block.bounds[0]), min(end, block.bounds[1])
                 if any(start < old_end and end > old_start for old_start, old_end, _ in accepted):
                     continue
                 passage = _render_passage(content, block, start, end)

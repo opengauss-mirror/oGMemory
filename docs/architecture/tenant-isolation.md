@@ -20,7 +20,7 @@
 CREATE USER ogmem_owner PASSWORD '<owner-password>';
 CREATE USER ogmem_app PASSWORD '<app-password>';
 CREATE USER ogmem_worker PASSWORD '<worker-password>';
-CREATE DATABASE ogmemory OWNER ogmem_owner ENCODING 'UTF8';
+CREATE DATABASE ogmemory OWNER ogmem_owner ENCODING 'UTF8' DBCOMPATIBILITY 'PG';
 ```
 
 连接新建的 `ogmemory` 数据库，由建库管理员执行：

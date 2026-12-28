@@ -182,17 +182,28 @@ Active when `retrieval.mode: default`. May be omitted entirely in `retrieval.mod
 | YAML Path | Environment Variable | Default | Description |
 | --- | --- | --- | --- |
 | `storage.backend` | `STORAGE_BACKEND` | `sql` (reference YAML & wizard) / `agfs` (no-config fallback) | Canonical memory store: `sql` or `agfs` |
-| `storage.dialect` | `SQL_DIALECT` | `opengauss` (reference YAML & wizard) / `postgresql` or `auto` | See the [openGauss version matrix](OGMEMORY_ENV_en.md#opengauss-700-version-matrix--empty-db-acceptance) for openGauss. Set `postgresql` explicitly for PostgreSQL |
-| `storage.connection_string` | `STORAGE_DB_CONNECTION_STRING` (legacy `SQL_CONNECTION_STRING`) | None | Canonical SQL libpq DSN (falls back to `vector_db.connection_string` if omitted). Also used by memoryBot for Bot SQL state |
+| `storage.dialect` | `SQL_DIALECT` | [Depends on connection and backend](#sql-dialect-selection) | Set explicitly to `opengauss`, `postgresql`, `mysql` or `auto` |
+| `storage.connection_string` | `STORAGE_DB_CONNECTION_STRING` (legacy `SQL_CONNECTION_STRING`) | None | Canonical SQL libpq DSN (can reuse a compatible `vector_db.connection_string` if omitted). Also used by memoryBot for Bot SQL state |
 | `storage.pool_size` | `STORAGE_DB_POOL_SIZE` (legacy `SQL_POOL_SIZE`) | `5` | SQL storage connection pool size |
 | `storage.trace_max_turn_events` | `OGMEM_TRACE_MAX_TURN_EVENTS` | `128` | Retained trace events per finalized turn (`2..1024`; preserves first + newest) |
 
+#### SQL dialect selection
+
+When the dialect is omitted, the application resolves the connection string, including any fallback from the vector configuration, then applies the first matching rule.
+
+1. MySQL-family URIs select `mysql`.
+2. A connection shared with `vector_db.type: opengauss` uses `auto` to identify the engine at startup.
+3. With `storage.backend: sql`, `postgres://` and `postgresql://` select `postgresql`. Other connections default to `opengauss`. Set `storage.dialect: postgresql` explicitly for PostgreSQL connections using `host=... dbname=...`.
+4. With `storage.backend: agfs`, a separate SQL metadata connection such as the memoryBot state database defaults to `postgresql`.
+
 #### openGauss 7.0.0 Version Matrix & Empty-DB Acceptance
 
-Use UTF-8 and `storage.dialect: opengauss`. New databases use the default A mode. Existing PG databases are also supported. The following command creates a database in the default mode.
+The local wizard connects to an existing A or PG database without creating it or changing its mode. SWE-bench explicitly creates and verifies a temporary PG database. For automated deployments such as container images, run `SHOW sql_compatibility;` on the target database to check its actual mode.
+
+For manual openGauss setup, we recommend UTF8 encoding and PG mode. Set `storage.dialect: opengauss` in the application configuration.
 
 ```sql
-CREATE DATABASE ogmemory TEMPLATE template0 ENCODING 'UTF8';
+CREATE DATABASE ogmemory TEMPLATE template0 ENCODING 'UTF8' DBCOMPATIBILITY 'PG';
 ```
 
 | openGauss Version | First-Time Team Shared Spaces | Native BM25 Inverted Index (`opengauss_native`) |

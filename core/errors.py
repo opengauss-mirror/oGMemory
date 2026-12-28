@@ -35,6 +35,10 @@ class MaintenanceError(RuntimeError):
     """Business operation is blocked by migration maintenance."""
 
 
+class ServiceStoppingError(MaintenanceError):
+    """Shutdown refused admission to a new business operation."""
+
+
 class SourceContentPaused(MaintenanceError, WriteRejectedBeforePersistenceError):
     """An export snapshot denied a content write before it began."""
 

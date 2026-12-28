@@ -201,6 +201,7 @@ mcp:
 # ---- Storage Backend [all] ----
 storage:
   backend: sql                   # [all] canonical memory store: sql / agfs
+  # Create new openGauss databases with DBCOMPATIBILITY 'PG'. Existing A databases are supported.
   dialect: opengauss             # [all] opengauss / postgresql / mysql
   # Bot state uses this SQL connection with either canonical memory backend.
   connection_string: "host=127.0.0.1 port=15432 dbname=ogmemory user=gaussdb password=CHANGE_ME"  # [local]
@@ -363,6 +364,9 @@ retrieval:
   agfs_fts_ranker: literal
   # Opt-in Jev-compatible evidence reranking; requires decision configuration.
   decision_rerank_enabled: false
+  # Restrict native evidence selection to original spans scored after optional reranking.
+  # Requires decision with model jev-1.14.0 or typesafe-ai/jev-1.14.0.
+  passage_selection_enabled: false
   # Service-instance setting; restart every worker after changing it.
   # false searches only L2 without roots, hierarchical expansion, or child
   # searches, including empty-result fallbacks. Existing ranking and public
