@@ -1,6 +1,5 @@
 """SQL-specific migration constraints and relation mirror write cost."""
 
-import re
 from contextlib import contextmanager
 from unittest.mock import MagicMock
 
@@ -141,9 +140,11 @@ def test_relation_mirrors_once_per_source_across_commits():
             assert params[-1] == tenant
             inserts.append(params)
         else:
-            assert query == 'UPDATE context_nodes SET relations=%s::jsonb WHERE uri=%s AND account_id=%s'
-            payload, uri, account = params
-            assert tenant == account
+            # The database roundtrip checks the SQL. Here we track one mirror per source across commits.
+            assert query.startswith("UPDATE context_nodes ")
+            payload, *bindings = params
+            uri = payload.adapted[0]["from_uri"]
+            assert sorted(bindings) == sorted((uri, tenant))
             assert uri not in mirrors
             mirrors[uri] = payload.adapted
 
@@ -307,8 +308,6 @@ def test_lexical_rebuild_connection_failure_does_not_fence_recovery(tmp_path):
 
 
 def sql_reader(monkeypatch, rows, *, dialect="opengauss", mode="A"):
-    from psycopg2.extras import Json
-
     from service.migration.records import ARCHIVE_FIELDS, EDGE_FIELDS, NODE_FIELDS
 
     target = service(Files())
@@ -324,7 +323,6 @@ def sql_reader(monkeypatch, rows, *, dialect="opengauss", mode="A"):
     else:
         probes["SELECT rolsuper FROM pg_roles WHERE rolname = current_user"] = (True,)
 
-    source = rows.copy()
     selects = {}
     for table, fields in (("context_nodes", NODE_FIELDS), ("session_archives", ARCHIVE_FIELDS),
                           ("relation_edges", EDGE_FIELDS)):
@@ -350,41 +348,6 @@ def sql_reader(monkeypatch, rows, *, dialect="opengauss", mode="A"):
                 assert params is None
                 assert rows["relation_edges"]["from_uri"] == rows["context_nodes"]["uri"]
                 cur.__iter__.return_value = []
-            elif query == (
-                "SELECT set_config('app.account_id', %s, true), "
-                "set_config('app.scope_mode', 'system_worker', true), set_config('app.owner_spaces', '{}', true)"
-            ):
-                assert params == ("acme",)
-            elif insert := re.fullmatch(r"INSERT INTO (\w+)\s*\(([^)]+)\)\s*VALUES\s*\(([^)]+)\)", query):
-                table, fields, values = insert.groups()
-                assert table in source
-                columns = [field.strip() for field in fields.split(",")]
-                assert [value.strip() for value in values.split(",")] == ["%s"] * len(columns)
-                bound = [value.adapted if isinstance(value, Json) else value for value in params]
-                expected = {**source[table], "account_id": "acme"}
-                assert sorted(columns) == sorted(expected)
-                assert bound == ["" if expected[key] is None else expected[key] for key in columns]
-                rows[table] = {
-                    key: None if mode == "A" and value == "" else value
-                    for key, value in zip(columns, bound, strict=True)
-                }
-            elif update := re.fullmatch(
-                r"UPDATE context_nodes SET relations\s*=\s*"
-                r"(?:%s\s*::\s*(?i:jsonb)|(?i:cast)\s*\(\s*%s (?i:as jsonb)\s*\)) WHERE (.+)",
-                query,
-            ):
-                # Unwrap individual equalities before checking for a group around the whole WHERE.
-                where = re.sub(r"\(\s*(\w+\s*=\s*%s)\s*\)", r"\1", update.group(1))
-                if where.startswith("(") and where.endswith(")"):
-                    where = where[1:-1].strip()
-                conditions = re.fullmatch(r"(\w+)\s*=\s*%s AND (\w+)\s*=\s*%s", where)
-                assert conditions
-                edges, *values = params
-                assert isinstance(edges, Json)
-                predicates = dict(zip(conditions.groups(), values, strict=True))
-                assert predicates == {"uri": rows["context_nodes"]["uri"], "account_id": "acme"}
-                assert edges.adapted == [dict(source["relation_edges"], reason="")]
-                rows["context_nodes"]["relations"] = edges.adapted
             else:
                 pytest.fail(f"Unexpected migration SQL: {query}")
 
@@ -402,28 +365,25 @@ def sql_reader(monkeypatch, rows, *, dialect="opengauss", mode="A"):
         yield adapter
 
     target.adapter_factory = factory
-    return target, adapter
+    return target
 
 
-def test_a_mode_optional_text_roundtrip(tmp_path, monkeypatch):
-    monkeypatch.setattr("service.migration.bundle.check_sql_recovery", lambda *args: None)
+def test_a_mode_optional_text_export(tmp_path, monkeypatch):
+    from service.migration.package import open_package
+
     r = dict(node("ARCHIVED"), content=None, abstract=None, overview=None)
-    a = dict(archive(), owner_agent_id=None, abstract=None, overview=None)
+    a = dict(archive(), owner_user_id=None, owner_agent_id=None, abstract=None, overview=None)
     edge = dict(from_uri=r["uri"], to_uri=r["uri"], relation_type="related_to", weight=1.0, reason=None)
     rows = {"context_nodes": r, "session_archives": a, "relation_edges": edge}
-    target, adapter = sql_reader(monkeypatch, rows)
+    target = sql_reader(monkeypatch, rows)
     path = tmp_path / "a.tar.gz"
-    expected = target.export(path)["data"]
-    assert target.preview(path)["data"] == expected
-    rows.clear()
-    assert target.preflight(path)["data"] == expected
-    assert target.restore(path)["data"] == expected
-    assert rows["context_nodes"]["relations"] == [dict(edge, reason="")]
-    assert list(adapter.records("archives")) == [
-        dict(archive(), owner_agent_id="", abstract="", overview="")
-    ]
-    assert list(adapter.records("nodes")) == [dict(r, content="", abstract="", overview="")]
-    assert list(adapter.records("relations")) == [dict(edge, reason="")]
+    target.export(path)
+    with open_package(path) as exported:
+        assert list(exported.records("nodes")) == [dict(r, content="", abstract="", overview="")]
+        assert list(exported.records("archives")) == [
+            dict(a, owner_user_id="", owner_agent_id="", abstract="", overview="")
+        ]
+        assert list(exported.records("relations")) == [dict(edge, reason="")]
 
 
 @pytest.mark.parametrize("dialect, mode, field, value", [
@@ -433,13 +393,13 @@ def test_a_mode_optional_text_roundtrip(tmp_path, monkeypatch):
     ("opengauss", "A", "abstract", False),
 ])
 def test_sql_export_keeps_invalid_values_strict(tmp_path, monkeypatch, dialect, mode, field, value):
-    target, _ = sql_reader(monkeypatch, {"context_nodes": dict(node(), **{field: value})},
-                           dialect=dialect, mode=mode)
+    target = sql_reader(monkeypatch, {"context_nodes": dict(node(), **{field: value})},
+                        dialect=dialect, mode=mode)
     with pytest.raises(PackageError, match=f"nodes: invalid {field}"):
         target.export(tmp_path / "invalid.tar.gz")
 
 
 def test_a_mode_does_not_coerce_null_in_package(tmp_path, monkeypatch):
-    target, _ = sql_reader(monkeypatch, {})
+    target = sql_reader(monkeypatch, {})
     with pytest.raises(PackageError, match="nodes: invalid content"):
         target.preflight(package(tmp_path, "text", None))

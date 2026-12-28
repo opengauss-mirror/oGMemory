@@ -42,7 +42,7 @@ def clean_isolated_databases():
         conn.close()
 
 
-def new_config(backend, suffix):
+def new_config(backend, suffix, *, opengauss_mode="PG"):
     import psycopg2
     from psycopg2.extensions import make_dsn
 
@@ -51,11 +51,9 @@ def new_config(backend, suffix):
     conn = psycopg2.connect(admin)
     conn.autocommit = True
     with conn.cursor() as cur:
-        compatibility = (
-            " DBCOMPATIBILITY 'PG'"
-            if os.environ.get("MIGRATION_TEST_DIALECT") == "opengauss"
-            else ""
-        )
+        compatibility = ""
+        if os.environ.get("MIGRATION_TEST_DIALECT") == "opengauss":
+            compatibility = {"PG": " DBCOMPATIBILITY 'PG'", "A": " DBCOMPATIBILITY 'A'"}[opengauss_mode]
         cur.execute(f"CREATE DATABASE {db}{compatibility}")
     _created_databases.append(db)
     conn.close()
@@ -679,6 +677,75 @@ def test_sql_recovery_remains_fenced_when_executor_dies_before_commit_ack(tmp_pa
         if worker.is_alive():
             worker.kill()
             worker.join(5)
+
+
+@pytest.mark.parametrize(
+    "mode", ["PG", "A"] if os.environ.get("MIGRATION_TEST_DIALECT") == "opengauss" else [None],
+)
+@pytest.mark.parametrize("vector_backend", _enabled_vectors)
+def test_sql_optional_text_roundtrip(tmp_path, request, monkeypatch, mode, vector_backend):
+    from psycopg2.extensions import parse_dsn
+
+    # This SQL-only case does not require an AGFS service.
+    monkeypatch.setenv("MIGRATION_TEST_AGFS_URL", "")
+    source = new_config("sql", "source", opengauss_mode=mode)
+    target = new_config("sql", "target", opengauss_mode=mode)
+    configure_test_vector(target, vector_backend, tmp_path / "vectors", request)
+    data = fixtures()
+    empty, control = data["nodes"][:2]
+    empty.update(content="", abstract="", overview="")
+    history = data["archives"][0]
+    blank = dict(history, archive_id="archive2", session_id="session2",
+                 owner_user_id="", owner_agent_id="", abstract="", overview="")
+    edge = data["relations"][0]
+    relations = [dict(edge, relation_type="mentions", reason=""), edge]
+    records = {"nodes": [empty, control], "archives": [history, blank], "relations": relations}
+
+    def check_storage(adapter, cfg):
+        with adapter.conn.cursor() as cur:
+            cur.execute("SELECT current_database(), version()")
+            database, version = cur.fetchone()
+            assert database == parse_dsn(cfg.sql_connection_string)["dbname"]
+            if mode is not None:
+                assert "opengauss" in version.lower()
+                cur.execute("SHOW sql_compatibility")
+                assert cur.fetchone() == (mode,)
+            else:
+                assert "PostgreSQL" in version
+            physical = None if mode == "A" else ""
+            cur.execute("SELECT content, abstract, overview, relations FROM context_nodes WHERE uri=%s",
+                        (empty["uri"],))
+            content, abstract, overview, mirror = cur.fetchone()
+            assert (content, abstract, overview) == (physical,) * 3
+            assert mirror == relations
+            cur.execute("SELECT relations FROM context_nodes WHERE uri=%s", (control["uri"],))
+            assert cur.fetchone() == ([],)
+            cur.execute("SELECT owner_user_id, owner_agent_id, abstract, overview FROM session_archives "
+                        "WHERE archive_id=%s", (blank["archive_id"],))
+            assert cur.fetchone() == (physical,) * 4
+            cur.execute("SELECT reason FROM relation_edges WHERE from_uri=%s AND relation_type=%s",
+                        (empty["uri"], "mentions"))
+            assert cur.fetchone() == (physical,)
+        for kind, expected in records.items():
+            actual = list(adapter.records(kind))
+            assert len(actual) == len(expected)
+            assert all(row in actual for row in expected)
+
+    with storage(source) as adapter:
+        for kind, rows in records.items():
+            adapter.restore(kind, rows)
+        check_storage(adapter, source)
+
+    path = tmp_path / "optional-text.tar.gz"
+    expected = MigrationService(source).export(path)["data"]
+    migration = MigrationService(target)
+    assert migration.preflight(path)["data"] == expected
+    assert migration.restore(path)["data"] == expected
+    with storage(target) as adapter:
+        check_storage(adapter, target)
+    preview = migration.preview(path)
+    assert preview["data"] == expected
+    assert preview["counts"] == {"new": 0, "unchanged": 6, "conflicts": 0}
 
 
 def test_sql_relation_authority_and_embedded_fallback(tmp_path):
