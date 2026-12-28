@@ -9,13 +9,14 @@ from server.tenant_admin import TenantAdminService
 from server.memory_service import MemoryService
 
 
-def authenticated_service(tmp_path, account_id):
+def authenticated_service(tmp_path, account_id, **config_overrides):
     cfg = OgMemConfig(
         role_control_enabled=True,
         root_api_key="root-key",
         account_id="acct-default",
         user_id="user-default",
         agent_id="agent-default",
+        **config_overrides,
     )
     service = MemoryService(config=cfg)
     service._control_store = ControlPlaneStore(mount_prefix="", local_root=str(tmp_path))

@@ -6727,7 +6727,7 @@ class MemoryService:
     def _feedback_observation_supported(self) -> bool:
         from server.feedback import feedback_observation_supported
 
-        return feedback_observation_supported(self._cfg)
+        return feedback_observation_supported(self._cfg, service=self)
 
     @_serialize_lazy_initialization("_feedback_store")
     def _get_feedback_store(self):
@@ -6906,7 +6906,7 @@ class MemoryService:
     def _feedback_store_if_enabled(service, ctx: RequestContext):
         from server.feedback import feedback_observation_supported
 
-        if feedback_observation_supported(getattr(service, "_cfg", None)) and ctx.agent_id:
+        if feedback_observation_supported(getattr(service, "_cfg", None), service=service) and ctx.agent_id:
             return service._get_feedback_store()
         return None
 

@@ -1193,7 +1193,7 @@ def create_mcp_server(
 
         from server.feedback import feedback_observation_supported
 
-        if feedback_observation_supported(cfg):
+        if feedback_observation_supported(cfg, service=service):
             @mcp.tool(name="ogm_submit_feedback")
             def submit_feedback(session_id: str, assessment: dict[str, Any] | None = None,
                                 receipt: dict[str, Any] | None = None, body: str | None = None,

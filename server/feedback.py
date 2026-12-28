@@ -16,12 +16,23 @@ def _identity(*parts):
     return sha256(json.dumps(parts, separators=(",", ":")).encode()).hexdigest()[:32]
 
 
-def feedback_observation_supported(cfg) -> bool:
-    """Return whether SQL-backed feedback observation is enabled in config without I/O."""
-    return (
+def feedback_observation_supported(cfg, *, service=None) -> bool:
+    """Return whether SQL-backed feedback observation is enabled without I/O."""
+    if not (
         getattr(cfg, "feedback_observation_enabled", False) is True
         and getattr(cfg, "storage_backend", None) == "sql"
-    )
+    ):
+        return False
+    if service is None:
+        return True
+    service_cfg = getattr(service, "_cfg", None)
+    if service_cfg is not None and not (
+        getattr(service_cfg, "feedback_observation_enabled", False) is True
+        and getattr(service_cfg, "storage_backend", None) == "sql"
+    ):
+        return False
+    startup = getattr(service, "_startup_storage_selection", None)
+    return startup is None or startup[0] == "sql"
 
 
 _host = ContextVar("feedback_host", default=None)

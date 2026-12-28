@@ -32,7 +32,11 @@ def test_http_feedback_cannot_reference_foreign_manifest(monkeypatch):
     from core.models import RequestContext
     from tests.feedback_samples import fake_sql_feedback_store
 
-    service = MemoryService(config=OgMemConfig(feedback_observation_enabled=True))
+    service = MemoryService(config=OgMemConfig(
+        storage_backend="sql", sql_connection_string="postgresql://unused/test",
+        feedback_observation_enabled=True, index_workers=0,
+    ), defer_start=True)
+    service.get_auth_service = lambda: Mock(role_control_active=lambda: False)
     service._start_outbox_worker = Mock()
     owner_ctx = RequestContext("acct-a", "alice", "writer", "s1", "t1")
     owner_key = (owner_ctx.account_id, feedback_scope(owner_ctx), digest("manifest", "r1"))
@@ -77,19 +81,26 @@ def test_mcp_feedback_requires_write_tools_and_authenticated_context(tmp_path, m
     from core.models import RequestContext, Role
 
     account = "feedback-account"
-    service, key = authenticated_service(tmp_path, account)
+    sql_cfg = dict(
+        storage_backend="sql", sql_connection_string="postgresql://unused/test",
+        feedback_observation_enabled=True, mcp_enable_write_tools=True, index_workers=0,
+    )
+    agfs_service, _ = authenticated_service(
+        tmp_path / "agfs", account, feedback_observation_enabled=True, mcp_enable_write_tools=True, index_workers=0,
+    )
+    service, key = authenticated_service(tmp_path / "sql", account, **sql_cfg)
     service.get_tenant_admin_service().create_agent(
         RequestContext(account_id=account, user_id="alice", agent_id="", session_id="s", trace_id="t", role=Role.ADMIN),
         account, "a", owner_user_id="bob",
     )
-    service._cfg.feedback_observation_enabled = service._cfg.mcp_enable_write_tools = True
     service.submit_feedback = Mock(return_value={"ok": True, "assessment_id": "a"})
     name = "ogm_submit_feedback"
-    # Non-SQL (AGFS) deployments must not expose ogm_submit_feedback even when enabled.
-    agfs_mcp = create_mcp_server(service=service, config=service._cfg)
-    assert name not in {t.name for t in anyio.run(agfs_mcp.list_tools)}
-    service._cfg.storage_backend = "sql"
-    service._cfg.sql_connection_string = "postgresql://unused/test"
+    # Non-SQL (AGFS) services must not expose ogm_submit_feedback, even with an explicit SQL config override.
+    assert agfs_service._get_feedback_store() is None
+    for cfg in (agfs_service._cfg, service._cfg):
+        agfs_mcp = create_mcp_server(service=agfs_service, config=cfg)
+        assert name not in {t.name for t in anyio.run(agfs_mcp.list_tools)}
+    assert service._feedback_observation_supported() is True
     mcp = create_mcp_server(service=service, config=service._cfg)
     assert name in {t.name for t in anyio.run(mcp.list_tools)}
     for var in ("OGMEM_MCP_API_KEY", "OGMEM_MCP_ACCOUNT_ID", "OGMEM_MCP_USER_ID"):
@@ -111,5 +122,5 @@ def test_mcp_feedback_requires_write_tools_and_authenticated_context(tmp_path, m
     anyio.run(mcp.call_tool, name, {"session_id": "s", "agent_id": "a", "receipt": RECEIPT})
     receipt_call = service.submit_feedback.call_args.args[0]
     assert receipt_call["receipt"] == RECEIPT and (receipt_call["_ctx"].account_id, receipt_call["_ctx"].user_id) == (account, "bob")
-    service._cfg.mcp_enable_write_tools = False
-    assert not create_mcp_server(service=service, config=service._cfg)._tool_manager.get_tool(name)
+    no_write_service, _ = authenticated_service(tmp_path / "no-write", account, **{**sql_cfg, "mcp_enable_write_tools": False})
+    assert not create_mcp_server(service=no_write_service, config=no_write_service._cfg)._tool_manager.get_tool(name)
