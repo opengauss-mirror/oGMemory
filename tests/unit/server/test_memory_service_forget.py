@@ -151,3 +151,48 @@ def test_forget_memory_allows_admin_for_agent_scoped_memory():
 
     assert payload["deleted"] is True
     assert fs.archived == [uri]
+
+
+@pytest.mark.parametrize("dreaming", [False, True])
+def test_agfs_forget_rollback_preserves_bound_memory(dreaming):
+    import json
+    from concurrent.futures import ThreadPoolExecutor
+
+    from tests.unit.commit.test_request_outbox_events import make_runtime, memory_node, request_context
+
+    client, fs, store = make_runtime()
+    fs.dreaming_enabled = dreaming
+    ctx = request_context()
+    node = memory_node(ctx)
+    fs.write_node(node, ctx)
+    event = store.build_write_event(node)
+    # A stored projection binding is internal metadata, not a caller write field.
+    path = fs._uri_to_agfs_path(node.uri) + fs.FILE_META
+    meta = json.loads(client.read(path))
+    meta["_projection_event_id"] = event.event_id
+    client.write(path, json.dumps(meta).encode())
+
+    def try_claim():
+        with store.processing_lock(node.uri):
+            pytest.fail("the provisional archive must not be visible to recovery")
+
+    def fail_archive(*args):
+        from core.errors import ConcurrentModificationError
+
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            with pytest.raises((ConcurrentModificationError, TimeoutError)):
+                pool.submit(try_claim).result(timeout=5)
+        raise OSError("archive unavailable")
+
+    register = store.register_archive
+    store.register_archive = fail_archive
+    service = _service(fs, store)
+    with pytest.raises(OSError, match="archive unavailable"):
+        service.forget_memory(node.uri, ctx)
+    assert json.loads(client.read(path)) == meta
+    assert fs.read_node(node.uri, ctx).content == node.content
+    store.register_archive = register
+    forgotten = service.forget_memory(node.uri, ctx)
+    assert forgotten["deleted"]
+    assert store.get_event_status(node.uri, forgotten["outbox_event_id"]) == "PENDING"
+    assert not any(".outbox-processing-" in path for path in client.directories)

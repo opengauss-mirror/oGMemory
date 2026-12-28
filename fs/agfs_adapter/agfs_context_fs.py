@@ -3429,6 +3429,25 @@ class AGFSContextFS:
         meta["updated_at"] = now
         self._write_file(meta_path, json.dumps(meta, ensure_ascii=False, indent=2))
 
+    def rollback_memory_archive(self, node: ContextNode, ctx: RequestContext) -> None:
+        """Undo a soft archive under the URI lease without rewriting the bound payload."""
+        self._validate_write_access(node.uri, ctx)
+        path = self._uri_to_agfs_path(node.uri)
+        meta = self._read_existing_meta(path)
+        version = node.metadata["version"]
+        expected = version + int(self.dreaming_enabled)
+        if (meta.get("uri") != node.uri or meta.get("context_type") != "MEMORY"
+                or meta.get("status") != NodeStatus.ARCHIVED.value or meta.get("version") != expected
+                or not node.metadata.get("_projection_event_id")
+                or meta.get("_projection_event_id") != node.metadata["_projection_event_id"]
+                or self.is_tombstoned(node.uri, ctx)):
+            raise ConcurrentModificationError(node.uri, expected, meta.get("version", 0))
+        meta.update(status=NodeStatus.ACTIVE.value, version=version, updated_at=node.metadata["updated_at"])
+        meta.pop("archived_at", None)
+        self._write_file(path + self.FILE_META, json.dumps(meta, ensure_ascii=False, indent=2))
+        if self._on_node_change is not None:
+            self._on_node_change(node.uri)
+
     def archive_node_version(self, node: ContextNode, ctx: RequestContext, **receipt) -> None:
         """Archive the observed node version and publish its operation receipt together."""
         self._ensure_accessible(node.uri, ctx)
