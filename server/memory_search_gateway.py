@@ -161,9 +161,12 @@ def _finish_public_search(
     payload = _build_public_search_payload(
         service, result, hits, query_fallback=query, include_context_uri=include_context_uri,
     )
-    base_response = _truncate_query_payload(payload, response_limit, clipped=observation.clipped_hits)
-    candidate_response, emit_feedback_ids, reserved_overhead = apply_feedback_id_budget(
-        payload, base_response, response_limit, observation, shrink=_shrink_search_for_feedback_ids,
+    clipped_hits: set[int] = set()
+    base_response = _truncate_query_payload(payload, response_limit, clipped=clipped_hits)
+    candidate_response, emit_feedback_ids, reserved_overhead, shrunk_clipped = apply_feedback_id_budget(
+        payload, base_response, response_limit,
+        with_placeholder_ids=observation.with_placeholder_feedback_ids if observation.include_feedback_ids() else None,
+        shrink=_shrink_search_for_feedback_ids,
     )
     evidence = getattr(result, "message_evidence", None) if include_evidence else None
     if candidate_response is base_response and reserved_overhead and evidence:
@@ -171,7 +174,11 @@ def _finish_public_search(
     _attach_message_evidence(candidate_response, evidence, response_limit, reserved_overhead)
     record_memory_search(service, ctx, request_id=result.request_id, top_k=top_k, hit_count=len(hits))
     observation.search(result, "agfs" if _vector_free_memory_query(service) else "vector", search_top_k or top_k)
-    if observation.save(candidate_response, public_hits=public_hits or (), budget=response_limit, emit_ids=emit_feedback_ids) is not None:
+    if observation.save(
+        candidate_response, public_hits=public_hits or (),
+        clipped_hits=clipped_hits if shrunk_clipped is None else shrunk_clipped,
+        budget=response_limit, emit_ids=emit_feedback_ids,
+    ) is not None:
         return candidate_response
     return _attach_message_evidence(base_response, evidence, response_limit) if candidate_response is not base_response else candidate_response
 

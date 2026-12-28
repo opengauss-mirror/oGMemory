@@ -117,7 +117,7 @@ class RecallObservation:
         self.code_entries, self.decision_input, self.decision_output = [], [], []
         self.fragments: list[RenderedFragment] = []
         self.search_exclusions, self.prefetched = {}, {}
-        self.clipped_hits, self.score_gap = set(), set()
+        self.score_gap = set()
         self.message_input = self.message_text = None
         self.working_text, self.budget, self.budget_dropped = "", 0, False
         self._message: dict | None = None
@@ -379,7 +379,7 @@ class RecallObservation:
             manifest["truncated"] = True
         return delivered or (bool(transient) and returned)
 
-    def _search(self, manifest, response, public_hits, budget):
+    def _search(self, manifest, response, public_hits, budget, clipped_hits=()):
         manifest["budget_chars"] = budget
         manifest["truncated"] = response["truncated"]
         candidates = manifest["candidates"]
@@ -406,7 +406,7 @@ class RecallObservation:
                 continue
             row = response["hits"][rank - 1]
             if candidates:
-                candidates[index]["reason"] = "truncated" if rank - 1 in self.clipped_hits else "returned"
+                candidates[index]["reason"] = "truncated" if rank - 1 in clipped_hits else "returned"
             body = row.get("content_excerpt") or row.get("overview") or row.get("abstract") or ""
             kind = ("excerpt" if row.get("content_excerpt") else "overview" if row.get("overview")
                     else "abstract" if row.get("abstract") else "title")
@@ -491,7 +491,7 @@ class RecallObservation:
             manifest.update(completed_seq=next_sequence(), completed_at=datetime.now(UTC).isoformat(),
                             delivery_ref=manifest["retrieval_id"])
 
-    def save(self, response, *, budget=0, public_hits=(), node=None, emit_ids=True):
+    def save(self, response, *, budget=0, public_hits=(), clipped_hits=(), node=None, emit_ids=True):
         """Issue references only after durable save. Observation errors cannot affect recall."""
         try:
             manifest = self._manifest()
@@ -502,7 +502,7 @@ class RecallObservation:
             if self.channel == "compose":
                 other_returned = self._compose(manifest, response)
             elif self.channel == "mcp_search" and response is not None:
-                other_returned = self._search(manifest, response, public_hits, budget)
+                other_returned = self._search(manifest, response, public_hits, budget, clipped_hits)
             elif self.channel == "mcp_read" and response is not None:
                 self._read(manifest, response, node, budget)
             manifest["empty"] = not (other_returned or any(i["returned"] for i in manifest["items"]))

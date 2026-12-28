@@ -731,12 +731,11 @@ class SQLFeedbackStore(PoolAdapterMixin):
                 and not _call_matches(data["binding"], row)
             ):
                 raise AccessDeniedError("feedback", ctx.account_id, "no submitted call binding")
-        if kind == "receipt" or (kind == "assessment" and (row["retrieval_id"] or row["item_id"])):
-            m = self._manifest(cur, ctx, row["retrieval_id"]) if manifest is None else manifest
+        if manifest is not None:
             item = next(
-                (i for i in m["items"] if i["item_id"] == row["item_id"] and i["returned"]), None
+                (i for i in manifest["items"] if i["item_id"] == row["item_id"] and i["returned"]), None
             )
-            if m["run_id"] != row["run_id"] or ((row["item_id"] or kind == "receipt") and not item):
+            if manifest["run_id"] != row["run_id"] or ((row["item_id"] or kind == "receipt") and not item):
                 raise AccessDeniedError("feedback", ctx.account_id, "unrelated delivery")
             if kind == "receipt":
                 validate_fragment(item, row, body=body)

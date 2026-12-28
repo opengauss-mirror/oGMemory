@@ -307,7 +307,8 @@ def capture_write_trace_result(
                                    error_code="trace_persistence_unavailable" if retryable else "trace_capture_failed",
                                    retryable=retryable)
         if stored_stop_index is None:
-            observe = getattr(getattr(service, "_cfg", None), "feedback_observation_enabled", False) is True
+            supports_feedback = getattr(service, "supports_feedback_observation", None)
+            observe = supports_feedback() is True if callable(supports_feedback) else False
             events = message_events(messages, observe=observe)
             assistant = ""
             for event in events:

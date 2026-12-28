@@ -1485,8 +1485,13 @@ def read_memory(
         if unit_key is not None or node.metadata.get("grounding"):
             payload["grounding"] = node.metadata["grounding"]
         base_payload = _truncate_payload(payload, text_budget)
-        candidate_payload, emit_feedback_ids, _ = apply_feedback_id_budget(
-            payload, base_payload, response_limit, observation,
+        candidate_payload, emit_feedback_ids, _, _ = apply_feedback_id_budget(
+            payload, base_payload, response_limit,
+            with_placeholder_ids=(
+                observation.with_placeholder_feedback_ids
+                if observation and observation.include_feedback_ids()
+                else None
+            ),
             shrink=_shrink_read_for_feedback_ids,
         )
         record_retrieval_usage(service, ctx, base_payload,

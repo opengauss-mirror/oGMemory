@@ -297,3 +297,22 @@ def test_mcp_write_keeps_trace_retryable_when_initial_generation_lookup_fails():
     assert store.begin_observation.call_count == 1
     assert "feedback_session_generation" not in stored[-1]
     assert store.enqueue_trace_assessment.call_count == 0 and outbox.register_once.call_count == 0
+
+    # AGFS services do not support SQL feedback and must keep original trace event conversion.
+    agfs = MemoryService(config=OgMemConfig(storage_backend="agfs", feedback_observation_enabled=True, index_workers=0), defer_start=True)
+    agfs.after_turn = MagicMock(return_value={"ok": True, "status": "accumulating"})
+    agfs_events: list[dict] = []
+    agfs.add_session_trace = MagicMock(side_effect=lambda p: agfs_events.append(p["event"]) or {"ok": True, "event_index": len(agfs_events)})
+    agfs.finalize_session_trace = MagicMock(return_value={"ok": True, "uri": TRACE})
+    tool_error_msgs = [
+        {"role": "assistant", "tool_calls": [{"id": "c1", "function": {"name": "read"}}]},
+        {"role": "tool", "tool_call_id": "c1", "content": "err", "error_code": "E"},
+    ]
+    agfs_res = write_memory(agfs, session_id="sess", request_context=CTX, messages=tool_error_msgs)
+    assert agfs_res["trace_captured"] is True and agfs_events[1]["event_type"] == "tool_success"
+    sql_events: list[dict] = []
+    service.add_session_trace = MagicMock(side_effect=lambda p: sql_events.append(p["event"]) or {"ok": True, "event_index": len(sql_events)})
+    store.begin_observation.side_effect = None
+    store.begin_observation.return_value = "gen-sql"
+    assert write_memory(service, session_id="sess", request_context=CTX, messages=tool_error_msgs)["trace_captured"] is True
+    assert sql_events[1]["event_type"] == "tool_failure"

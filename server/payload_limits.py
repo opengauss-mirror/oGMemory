@@ -58,28 +58,25 @@ def apply_feedback_id_budget(
     payload: dict[str, Any],
     response: dict[str, Any],
     response_limit: int,
-    observation: Any | None,
     *,
+    with_placeholder_ids: Callable[[Mapping[str, Any]], Mapping[str, Any]] | None,
     shrink: Callable[
         [dict[str, Any], dict[str, Any], int, Callable[[Mapping[str, Any]], int]],
         tuple[dict[str, Any] | None, set[int] | None],
     ],
-) -> tuple[dict[str, Any], bool, int]:
+) -> tuple[dict[str, Any], bool, int, set[int] | None]:
     """Reserve serialized space for optional feedback IDs within response_limit; omit IDs if they cannot fit."""
-    if not (observation and observation.include_feedback_ids()):
-        return response, True, 0
+    if with_placeholder_ids is None:
+        return response, True, 0, None
 
     def _total(resp: Mapping[str, Any]) -> int:
-        return mcp_response_chars(observation.with_placeholder_feedback_ids(resp))
+        return mcp_response_chars(with_placeholder_ids(resp))
 
     base_len = mcp_response_chars(response)
     initial_total = _total(response)
     if initial_total <= response_limit:
-        return response, True, initial_total - base_len
+        return response, True, initial_total - base_len, None
     candidate, new_clipped = shrink(payload, response, response_limit, _total)
     if candidate is not None and (cand_total := _total(candidate)) <= response_limit:
-        if new_clipped is not None:
-            observation.clipped_hits.clear()
-            observation.clipped_hits.update(new_clipped)
-        return candidate, True, cand_total - mcp_response_chars(candidate)
-    return response, False, 0
+        return candidate, True, cand_total - mcp_response_chars(candidate), new_clipped
+    return response, False, 0, None

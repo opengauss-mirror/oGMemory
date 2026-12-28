@@ -62,19 +62,19 @@ class MySQLDialect(SQLDialect):
         if conn is not None and not self.driver.is_idle_transaction(conn):
             raise RuntimeError("Schema initialization for mysql requires an idle connection (DDL causes an implicit commit)")
     def _widen_owner_space_columns(self, cursor: Any) -> None:
+        cursor.execute("SELECT table_name FROM information_schema.columns WHERE table_schema = DATABASE() AND table_name IN ('context_nodes', 'trace_events', 'trace_sessions') AND column_name = 'owner_space' AND CHARACTER_MAXIMUM_LENGTH < 191")
+        for row in list(cursor.fetchall() or ()):
+            if row and (tbl := str(row[0])) in _OWNER_SPACE_TABLES:
+                cursor.execute(f"ALTER TABLE {tbl} MODIFY COLUMN owner_space VARCHAR(191) CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_bin NOT NULL")
+    def _migrate_feedback_nullable_columns(self, cursor: Any) -> None:
+        targets = ", ".join(f"('{tbl}', '{col}')" for tbl, col in _FEEDBACK_NULLABLE_COLUMNS)
         cursor.execute(
-            "SELECT table_name, column_name FROM information_schema.columns WHERE table_schema = DATABASE() AND ("
-            "(table_name IN ('context_nodes', 'trace_events', 'trace_sessions') AND column_name = 'owner_space' AND CHARACTER_MAXIMUM_LENGTH < 191) "
-            "OR ((table_name, column_name) IN (('feedback_log', 'session_id'), ('feedback_log', 'run_id'), ('feedback_revocations', 'session_id')) AND is_nullable = 'NO'))"
+            "SELECT table_name, column_name FROM information_schema.columns "
+            f"WHERE table_schema = DATABASE() AND (table_name, column_name) IN ({targets}) AND is_nullable = 'NO'"
         )
         for row in list(cursor.fetchall() or ()):
-            if not row:
-                continue
-            tbl, col = str(row[0]), str(row[1]) if len(row) > 1 else "owner_space"
-            if col == "owner_space" and tbl in _OWNER_SPACE_TABLES:
-                cursor.execute(f"ALTER TABLE {tbl} MODIFY COLUMN owner_space VARCHAR(191) CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_bin NOT NULL")
-            elif (spec := _FEEDBACK_NULLABLE_COLUMNS.get((tbl, col))) is not None:
-                cursor.execute(f"ALTER TABLE {tbl} MODIFY COLUMN {col} {spec}")
+            if row and len(row) >= 2 and (spec := _FEEDBACK_NULLABLE_COLUMNS.get((str(row[0]), str(row[1])))) is not None:
+                cursor.execute(f"ALTER TABLE {row[0]} MODIFY COLUMN {row[1]} {spec}")
     def _ensure_audit_index(self, cursor: Any, name="idx_cp_audit_account_action_result_ts", columns="account_id, action, result, timestamp") -> None:
         if self._fetch_one(cursor, """SELECT 1 FROM information_schema.statistics
                 WHERE table_schema=DATABASE() AND table_name='cp_audit_logs'
@@ -87,7 +87,10 @@ class MySQLDialect(SQLDialect):
             if _mysql_errno(exc) != 1061:
                 raise
 
-    def _run_locked_ddl(self, cursor: Any, lock_name: str, ddl: str, *, migrate_owner_space: bool = False) -> None:
+    def _run_locked_ddl(
+        self, cursor: Any, lock_name: str, ddl: str, *,
+        migrate_owner_space: bool = False, migrate_feedback_columns: bool = False,
+    ) -> None:
         from fs.sql_adapter.session_mutation import active_session_guard
         self._require_idle_for_ddl(conn := getattr(cursor, "connection", None))
         wait = max(1, int(ACTIVE_SESSION_SCHEMA_INIT_WAIT_SECONDS)) if active_session_guard() is not None else 30
@@ -107,6 +110,8 @@ class MySQLDialect(SQLDialect):
             apply_mysql_schema(cursor, ddl)
             if migrate_owner_space:
                 self._widen_owner_space_columns(cursor)
+            if migrate_feedback_columns:
+                self._migrate_feedback_nullable_columns(cursor)
             self._ensure_audit_index(cursor)
             self._ensure_audit_index(cursor, "idx_cp_audit_account_lifecycle_rev", "account_id, lifecycle_rev")
             cursor.execute(_SEED_XACT_LOCKS_SQL)
@@ -181,7 +186,10 @@ class MySQLDialect(SQLDialect):
     def bind_tenant(self, conn: Any, account_id: str) -> None: del conn, account_id
     def prepare_schema(self, schema_sql: str) -> str: return _MYSQL_SCHEMA_SQL
     def apply_schema(self, cursor: Any, schema_sql: str) -> None:
-        self._run_locked_ddl(cursor, "ogmem:schema_init", _MYSQL_SCHEMA_SQL, migrate_owner_space=True)
+        self._run_locked_ddl(
+            cursor, "ogmem:schema_init", _MYSQL_SCHEMA_SQL,
+            migrate_owner_space=True, migrate_feedback_columns=True,
+        )
     def set_statement_timeout(self, cursor: Any, timeout_ms: int) -> None:
         with suppress(Exception):
             cursor.execute("SET SESSION max_execution_time = %s", (max(1, int(timeout_ms)),))
