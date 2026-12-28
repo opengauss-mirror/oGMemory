@@ -548,12 +548,20 @@ def test_shared_agfs_trace_requires_sql_before_creation_and_reuse(monkeypatch, m
     assert service._get_trace_event_store() is store
 
 
-def test_health_skips_agfs_probe_in_sql_mode(monkeypatch):
+@pytest.mark.parametrize(
+    "dialect_options, expected_dialect",
+    [
+        pytest.param({}, "opengauss", id="default-opengauss"),
+        pytest.param({"sql_dialect": "postgresql"}, "postgresql", id="explicit-postgresql"),
+    ],
+)
+def test_health_skips_agfs_probe_in_sql_mode(monkeypatch, dialect_options, expected_dialect):
     cfg = OgMemConfig(
         provider="mock",
         vector_db_type="memory",
         storage_backend="sql",
         sql_connection_string="host=localhost dbname=test",
+        **dialect_options,
     )
     service = MemoryService(config=cfg)
 
@@ -580,7 +588,7 @@ def test_health_skips_agfs_probe_in_sql_mode(monkeypatch):
     assert health["storage_backend"] == "sql"
     assert health["agfs"] is False
     assert health["sql"] == "connected"
-    assert health["sql_dialect"] == "postgresql"
+    assert health["sql_dialect"] == expected_dialect
     agfs_client.assert_not_called()
 
 

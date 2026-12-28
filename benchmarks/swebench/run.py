@@ -286,7 +286,7 @@ def sql_database(cfg, attempt, private):
                 "omm",
                 "-c",
                 "gsql -d postgres -v ON_ERROR_STOP=1 -c "
-                "\"CREATE DATABASE swebench OWNER swebench;\"",
+                "\"CREATE DATABASE swebench OWNER swebench DBCOMPATIBILITY 'PG';\"",
             ]
         )
         with contextlib.closing(
@@ -308,6 +308,8 @@ def sql_database(cfg, attempt, private):
                     sys.path.insert(0, str(ROOT))
                 from fs.sql_adapter.opengauss_dialect import OpenGaussDialect
                 compatibility = OpenGaussDialect.validate_connection(cursor)
+                if compatibility != "PG":
+                    raise RuntimeError(f"SQL benchmark requires openGauss PG mode, got {compatibility}")
         save_json(
             attempt / "database.json",
             {

@@ -571,7 +571,7 @@ The table lists service fallback values. The [reference YAML](config/ogmem.refer
 | `OGMEM_EMBEDDING_API_KEY` | — | Separate key for embedding API (falls back to `OGMEM_API_KEY`) |
 | `VECTOR_DB_TYPE` | `chroma` | Vector backend: `memory`, `chroma`, `opengauss` (also for pgvector), or [`milvus`](docs/integrations/backends/milvus_en.md) |
 | `STORAGE_BACKEND` | `agfs` | Canonical storage: `agfs` or `sql`. The local wizard defaults to SQL. |
-| `SQL_DIALECT` | `postgresql` or auto-detected | Set `postgresql` or `opengauss` for the SQL storage connection. The local wizard defaults to openGauss. |
+| `SQL_DIALECT` | [Dialect selection rules](docs/OGMEMORY_ENV_en.md#sql-dialect-selection) | We recommend PG mode for manual openGauss setup. Existing A databases remain supported. |
 | `STORAGE_DB_CONNECTION_STRING` | — | Canonical SQL DSN. `SQL_CONNECTION_STRING` is a legacy alias. |
 | `OGMEM_HTTP_PORT` | `8090` | HTTP server listen port |
 | `OGMEM_CONFIG` | Project `config/ogmem.yaml` or `/etc/ogmem/config.yaml` | Path to the service YAML |

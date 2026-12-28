@@ -217,7 +217,7 @@ def test_environment_check_scopes_agfs(monkeypatch, capsys, mode, backend, expec
     (False, True, 1), (True, False, 1), (True, True, 0),
 ])
 def test_local_database_failure_stops_before_install_or_config(
-    monkeypatch, tmp_path, compatible, schema_ok, expected_exit,
+    monkeypatch, tmp_path, compatible, schema_ok, expected_exit, capsys,
 ):
     from cli.lib import db_setup
     calls = []
@@ -241,6 +241,7 @@ def test_local_database_failure_stops_before_install_or_config(
     else:
         assert calls == ["schema", "install", "config"]
     if not compatible:
+        assert "DBCOMPATIBILITY 'PG'" in capsys.readouterr().out
         assert "schema" not in calls
 
 

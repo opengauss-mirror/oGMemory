@@ -1074,8 +1074,12 @@ class OgMemConfig:
             )
             if inferred_sql == "mysql":
                 self.sql_dialect = "mysql"
+            elif shared_opengauss:
+                self.sql_dialect = "auto"
+            elif self.storage_backend == "sql":
+                self.sql_dialect = inferred_sql or "opengauss"
             else:
-                self.sql_dialect = "auto" if shared_opengauss else "postgresql"
+                self.sql_dialect = "postgresql"
         effective_sql_dialect = inferred_sql if self.sql_dialect == "auto" and inferred_sql else self.sql_dialect
         if self.vector_db_dialect is None:
             shared = vector_shares_storage and effective_sql_dialect != "mysql"
