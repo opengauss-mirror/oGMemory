@@ -219,10 +219,13 @@ ogmem mcp --transport sse --host 0.0.0.0 --port 8191 --path /mcp
 - **`assessment` 字段**：`event_id`、`subject_type`（`task`/`step`/`item`）、`subject_id`、`verdict`（`item` 为 `useful`/`irrelevant`/`incorrect`/`missing`/`retracted`，`task`/`step` 为 `success`/`failure`/`unknown`/`retracted`），按需提供 `run_id`、`phase`（`task` 必填 `first`/`final`）、`retrieval_id`、`item_id`（`item` 必填且须为已返回命中项）、`reason`、`source_ref`、`observed_at`、`supersedes_id`。服务端强制写入 `source_tier="user"`。
 - **受控宿主限制**：`receipt` 仅允许已在同一进程内通过 `MemoryService.feedback_run(...)` / `server.feedback.controlled_run(...)` 绑定任务运行的受控宿主提交；普通外部 MCP 客户端提交 `receipt` 会被拒绝（`AccessDeniedError`）。
 - **无标识回退**：召回响应中的 `retrieval_id` 与 `item_id` 均为可选字段（清单落盘失败或响应预算不足时会省略并回退基础结果），客户端应先检查二者存在再提交评价，缺少标识时跳过提交。
+- **幂等键约束**：每次新建评价须生成独立的 `event_id`；仅重试同一笔提交时保留原 `event_id` 与相同载荷（复用同一 `event_id` 提交不同内容会被拒绝）。
 
 最小召回 → 反馈示例：
 
 ```python
+from uuid import uuid4
+
 res = await session.call_tool("ogm_query_memory", {
     "query": "导出报表步骤", "session_id": "s-1", "include_feedback_ids": True,
 })
@@ -231,10 +234,11 @@ hits = data.get("hits") or []
 retrieval_id = data.get("retrieval_id")
 item_id = hits[0].get("item_id") if hits else None
 if retrieval_id and item_id:
+    event_id = f"fb-{uuid4().hex}"  # 仅在重试同一笔提交时复用原 event_id 与载荷
     await session.call_tool("ogm_submit_feedback", {
         "session_id": "s-1",
         "assessment": {
-            "event_id": "fb-1", "subject_type": "item", "subject_id": item_id,
+            "event_id": event_id, "subject_type": "item", "subject_id": item_id,
             "retrieval_id": retrieval_id, "item_id": item_id, "verdict": "useful",
         },
     })

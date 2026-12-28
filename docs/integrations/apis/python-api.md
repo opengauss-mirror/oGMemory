@@ -138,8 +138,11 @@ memory.shutdown()
 - `memory.submit_feedback({"_ctx": ctx, "assessment": ...})`：提交用户评估（服务端强制写入 `source_tier="user"`），返回 `{"ok": True, "assessment_id": "..."}`。
 - `memory.feedback_run(ctx, registration, next_sequence, snapshot=None)`（封装 `server.feedback.controlled_run`）：受控宿主上下文管理器，用于冻结任务运行注册并绑定进程内宿主作用域；`receipt`（注入回执）**仅允许在该上下文内提交**，普通调用提交 `receipt` 会抛出 `AccessDeniedError`。
 - `compose(..., include_feedback_ids=True)` 返回的 `retrieval_id` 与 `items[].item_id` 均为可选字段（仅在清单持久化成功且存在可评价条目时附加）；无标识或无可评价条目时应跳过提交，不要视作调用失败。
+- 每次新建评价须生成唯一的 `event_id`；仅重试同一笔提交时保留原 `event_id` 与载荷（同键异载荷会抛 `ValueError`）。
 
 ```python
+from uuid import uuid4
+
 composed = memory.compose({
     **params, "_ctx": ctx, "prompt": "导出报表步骤",
     "messages": [{"role": "user", "content": "导出报表步骤"}],
@@ -149,10 +152,11 @@ retrieval_id = composed.get("retrieval_id")
 items = composed.get("items") or []
 item_id = items[0].get("item_id") if items else None
 if retrieval_id and item_id:
+    event_id = f"fb-{uuid4().hex}"  # 仅在重试同一笔提交时复用原 event_id 与载荷
     memory.submit_feedback({
         "_ctx": ctx,
         "assessment": {
-            "event_id": "fb-1", "subject_type": "item", "subject_id": item_id,
+            "event_id": event_id, "subject_type": "item", "subject_id": item_id,
             "retrieval_id": retrieval_id, "item_id": item_id, "verdict": "useful",
         },
     })

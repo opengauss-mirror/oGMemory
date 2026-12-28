@@ -16,6 +16,14 @@ def _identity(*parts):
     return sha256(json.dumps(parts, separators=(",", ":")).encode()).hexdigest()[:32]
 
 
+def feedback_observation_supported(cfg) -> bool:
+    """Return whether SQL-backed feedback observation is enabled in config without I/O."""
+    return (
+        getattr(cfg, "feedback_observation_enabled", False) is True
+        and getattr(cfg, "storage_backend", None) == "sql"
+    )
+
+
 _host = ContextVar("feedback_host", default=None)
 
 

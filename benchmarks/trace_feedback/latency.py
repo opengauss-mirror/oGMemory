@@ -19,11 +19,19 @@ from uuid import uuid4
 
 from benchmarks.swebench.prepare import save_json
 from benchmarks.trace_feedback.scenario import recall_scenario
-from fs.sql_adapter.feedback_store import SQLFeedbackStore
+from fs.sql_adapter.feedback_store import SQLFeedbackStore, UNBOUND_RUN_SQL
 from fs.sql_adapter.pool import SharedConnectionPool
 from server.mcp_tools import query_memory, read_memory
 
 EXPECTED = {"compose": (4, 3), "mcp_search": (4, 4), "mcp_read": (0, 1)}
+
+
+def count_unbound_manifests(cur, account_id):
+    cur.execute(
+        f"SELECT COUNT(*) FROM feedback_log WHERE kind='manifest' AND {UNBOUND_RUN_SQL} AND account_id=%s",
+        (account_id,),
+    )
+    return cur.fetchone()[0]
 
 
 def verify_counts(operation, candidates, items):
@@ -118,8 +126,7 @@ def run(out, dsn, count, warmup):
         with store._cursor(ctx, write=False) as cur:
             cur.execute("SELECT version()")
             summary["database"] = cur.fetchone()[0]
-            cur.execute("SELECT COUNT(*) FROM feedback_log WHERE kind='manifest' AND run_id='' AND account_id=%s", (ctx.account_id,))
-            summary["stored"] = cur.fetchone()[0]
+            summary["stored"] = count_unbound_manifests(cur, ctx.account_id)
         if summary["stored"] != (count + warmup) * len(EXPECTED):
             raise ValueError("Manifest count does not match the observed requests")
         save_json(out / "summary.json", summary)

@@ -1191,7 +1191,9 @@ def create_mcp_server(
                                   structuredContent=result,
                                   isError=result.get("request_status") in {"FAILED", "DEGRADED", "NEEDS_CONFIRMATION"})
 
-        if getattr(cfg, "feedback_observation_enabled", False):
+        from server.feedback import feedback_observation_supported
+
+        if feedback_observation_supported(cfg):
             @mcp.tool(name="ogm_submit_feedback")
             def submit_feedback(session_id: str, assessment: dict[str, Any] | None = None,
                                 receipt: dict[str, Any] | None = None, body: str | None = None,

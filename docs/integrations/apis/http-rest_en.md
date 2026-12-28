@@ -226,8 +226,11 @@ Uses the same tenant/user/agent authentication rules as lifecycle routes (`X-API
 - **User `assessment`**: accepts `event_id`, `subject_type` (`task`/`step`/`item`), `subject_id`, `verdict` (`useful`/`irrelevant`/`incorrect`/`missing`/`retracted` for `item`; `success`/`failure`/`unknown`/`retracted` for `task`/`step`), plus `run_id`, `phase` (`first`/`final` for `task`), `retrieval_id`, `item_id`, `reason`, `source_ref`, `observed_at`, and `supersedes_id`. The server always enforces `source_tier="user"` and returns `200 {"ok": true, "assessment_id": "..."}`.
 - **Controlled-host restriction**: `receipt` is restricted to trusted in-process hosts bound via `MemoryService.feedback_run(...)` / `server.feedback.controlled_run(...)`; external HTTP callers submitting `receipt` receive `403`. Other status codes: `400` invalid fields or SQL feedback disabled, `403` unauthorized scope or unreturned item reference, `503 {"error": "feedback_unavailable", "retryable": true}` transient backend outage.
 - **Optional feedback IDs**: `retrieval_id` and `items[].item_id` on `POST /api/v1/compose` are optional and present only after manifest persistence succeeds with evaluable items; missing IDs or empty `items` are normal fail-open fallbacks—skip feedback submission rather than treating them as errors.
+- **Idempotency key**: generate a unique `event_id` for each new assessment, and reuse the same `event_id` and payload only when retrying that exact submission (reusing an `event_id` with a different payload returns `400`).
 
 ```python
+from uuid import uuid4
+
 # Uses the post() helper from Section 10 (adds auth headers and sessionId)
 composed = post("/api/v1/compose", {
     "prompt": "export report workflow",
@@ -238,9 +241,10 @@ retrieval_id = composed.get("retrieval_id")
 items = composed.get("items") or []
 item_id = items[0].get("item_id") if items else None
 if retrieval_id and item_id:
+    event_id = f"fb-{uuid4().hex}"  # reuse the same event_id + payload only when retrying
     post("/api/v1/feedback", {
         "assessment": {
-            "event_id": "fb-1", "subject_type": "item", "subject_id": item_id,
+            "event_id": event_id, "subject_type": "item", "subject_id": item_id,
             "retrieval_id": retrieval_id, "item_id": item_id, "verdict": "useful",
         }
     })

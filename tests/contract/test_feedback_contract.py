@@ -85,7 +85,13 @@ def test_mcp_feedback_requires_write_tools_and_authenticated_context(tmp_path, m
     service._cfg.feedback_observation_enabled = service._cfg.mcp_enable_write_tools = True
     service.submit_feedback = Mock(return_value={"ok": True, "assessment_id": "a"})
     name = "ogm_submit_feedback"
+    # Non-SQL (AGFS) deployments must not expose ogm_submit_feedback even when enabled.
+    agfs_mcp = create_mcp_server(service=service, config=service._cfg)
+    assert name not in {t.name for t in anyio.run(agfs_mcp.list_tools)}
+    service._cfg.storage_backend = "sql"
+    service._cfg.sql_connection_string = "postgresql://unused/test"
     mcp = create_mcp_server(service=service, config=service._cfg)
+    assert name in {t.name for t in anyio.run(mcp.list_tools)}
     for var in ("OGMEM_MCP_API_KEY", "OGMEM_MCP_ACCOUNT_ID", "OGMEM_MCP_USER_ID"):
         monkeypatch.delenv(var, raising=False)
     with pytest.raises(ToolError):

@@ -511,7 +511,8 @@ def test_compose_partial_passages_and_unknown_generation_never_learn(recall):
 
 
 def test_latency_report_uses_paired_deltas_and_checks_each_manifest():
-    from benchmarks.trace_feedback.latency import summarize, verify_counts
+    import sqlite3
+    from benchmarks.trace_feedback.latency import count_unbound_manifests, summarize, verify_counts
 
     rows = [
         {False: {"total_ms": 10}, True: {"total_ms": 11, "save_ms": 0.1}},
@@ -524,3 +525,14 @@ def test_latency_report_uses_paired_deltas_and_checks_each_manifest():
     for counts in ((3, 3), (4, 2)):
         with pytest.raises(ValueError):
             verify_counts("compose", *counts)
+
+    with sqlite3.connect(":memory:") as conn:
+        conn.execute("CREATE TABLE feedback_log (account_id TEXT, kind TEXT, run_id TEXT)")
+        conn.executemany(
+            "INSERT INTO feedback_log VALUES (?, ?, ?)",
+            [("a", "manifest", None), ("a", "manifest", ""), ("a", "manifest", "run-1"),
+             ("a", "assessment", None), ("other", "manifest", None)],
+        )
+        cur = conn.cursor()
+        adapter = SimpleNamespace(execute=lambda sql, args=(): cur.execute(sql.replace("%s", "?"), args), fetchone=cur.fetchone)
+        assert count_unbound_manifests(adapter, "a") == 2

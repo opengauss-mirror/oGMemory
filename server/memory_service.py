@@ -4009,8 +4009,7 @@ class MemoryService:
                 self._evaluate_billing_quota if getattr(self._cfg, "billing_enabled", False) else None
             ),
             agent_memory_handler=self._process_agent_memory,
-            feedback_handler=(self._process_feedback if getattr(self._cfg, "feedback_observation_enabled", False)
-                              and self._use_sql else None),
+            feedback_handler=(self._process_feedback if self._feedback_observation_supported() else None),
             edge_projection_components=self._graph_projection_components(),
             memory_projection_handler=self._scene_projection_changed
                 if self._cfg.scene_enabled and self._cfg.scene_generation_enabled else None,
@@ -6725,9 +6724,14 @@ class MemoryService:
             "budgetUsedBySlot": result.budget_used_by_slot,
         }
 
+    def _feedback_observation_supported(self) -> bool:
+        from server.feedback import feedback_observation_supported
+
+        return feedback_observation_supported(self._cfg)
+
     @_serialize_lazy_initialization("_feedback_store")
     def _get_feedback_store(self):
-        if not getattr(self._cfg, "feedback_observation_enabled", False) or not self._use_sql:
+        if not self._feedback_observation_supported():
             return None
         from fs.sql_adapter.feedback_store import SQLFeedbackStore
 
@@ -6888,8 +6892,7 @@ class MemoryService:
 
         fs = self._get_context_fs()
         with request_usage_scope(RequestContext(**event.payload["context"])):
-            feedback = (self._get_feedback_store if getattr(self._cfg, "feedback_observation_enabled", False)
-                        and self._use_sql else None)
+            feedback = (self._get_feedback_store if self._feedback_observation_supported() else None)
             process_trace_memory(
                 event, get_feedback_store=feedback, trace_store=self._get_trace_event_store(),
                 outbox=self._get_outbox_store(fs), fs=fs, llm=self.get_llm(),
@@ -6901,7 +6904,9 @@ class MemoryService:
 
     @staticmethod
     def _feedback_store_if_enabled(service, ctx: RequestContext):
-        if getattr(getattr(service, "_cfg", None), "feedback_observation_enabled", False) and getattr(service, "_use_sql", False) and ctx.agent_id:
+        from server.feedback import feedback_observation_supported
+
+        if feedback_observation_supported(getattr(service, "_cfg", None)) and ctx.agent_id:
             return service._get_feedback_store()
         return None
 

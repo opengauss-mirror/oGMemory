@@ -49,6 +49,7 @@ from fs.sql_adapter.schema import ensure_schema
 from retrieval.identity import canonical_uri
 
 logger = logging.getLogger(__name__)
+UNBOUND_RUN_SQL = "(run_id IS NULL OR length(run_id)=0)"
 
 
 def _scope(ctx):
@@ -530,7 +531,7 @@ class SQLFeedbackStore(PoolAdapterMixin):
             sql = "SELECT kind,payload FROM feedback_log WHERE account_id=%s AND scope_id=%s AND run_id=%s"
             args = [ctx.account_id, feedback_scope(ctx), run_id]
         else:
-            sql = "SELECT kind,payload FROM feedback_log WHERE account_id=%s AND scope_id=%s AND (run_id IS NULL OR length(run_id)=0)"
+            sql = f"SELECT kind,payload FROM feedback_log WHERE account_id=%s AND scope_id=%s AND {UNBOUND_RUN_SQL}"
             args = [ctx.account_id, feedback_scope(ctx)]
         if kinds:
             sql += " AND kind IN (" + ",".join(["%s"] * len(kinds)) + ")"
@@ -1219,7 +1220,7 @@ class SQLFeedbackStore(PoolAdapterMixin):
         # Empty run IDs do not form a task. Follow only delivery and revision edges.
         args = (ctx.account_id, scope)
         select = ("SELECT seq,kind,payload FROM feedback_log WHERE account_id=%s "
-                  "AND scope_id=%s AND (run_id IS NULL OR length(run_id)=0) AND ")
+                  f"AND scope_id=%s AND {UNBOUND_RUN_SQL} AND ")
         by_dep = select + "seq IN (SELECT seq FROM feedback_dependencies WHERE account_id=%s AND ref_key=%s)"
         if session is not None:
             cur.execute(select + "owner_space=%s AND session_id=%s", (*args, ctx.user_space_name(), session))

@@ -249,8 +249,11 @@ curl -fsS "$BASE/api/v1/admin/accounts/acct-1/roles" \
 - **用户评估（`assessment`）**：支持 `subject_type`（`task`/`step`/`item`）、`event_id`、`subject_id`、`verdict`（`item`：`useful`/`irrelevant`/`incorrect`/`missing`/`retracted`；`task`/`step`：`success`/`failure`/`unknown`/`retracted`），以及 `run_id`、`phase`（`task` 必填 `first`/`final`）、`retrieval_id`、`item_id`、`reason`、`source_ref`、`observed_at`、`supersedes_id`。服务端强制标注 `source_tier="user"`，成功返回 `200 {"ok": true, "assessment_id": "..."}`。
 - **受控宿主限制**：`receipt` 仅接受同一进程内经 `MemoryService.feedback_run(...)` / `server.feedback.controlled_run(...)` 绑定的受控宿主调用；外部 HTTP 客户端提交 `receipt` 统一返回 `403`。其他错误语义：`400` 参数不合法或未启用 SQL 反馈、`403` 越权或引用未返回命中项、`503 {"error": "feedback_unavailable", "retryable": true}` 后端暂不可用。
 - **可选标识处理**：`POST /api/v1/compose` 中的 `retrieval_id` 与 `items[].item_id` 均为可选返回字段（仅在开启观测、清单落盘成功且存在可评价条目时出现）；缺失标识或 `items` 为空属于正常的 fail-open 回退，客户端跳过反馈提交即可。
+- **幂等键约束**：每条新评价须生成独立的 `event_id`；仅重试同一笔提交时保留原 `event_id` 与载荷，使用同一 `event_id` 提交不同载荷会返回 `400` 冲突错误。
 
 ```python
+from uuid import uuid4
+
 # 复用第 10 节的 post() 辅助函数（自动携带鉴权头与 sessionId）
 composed = post("/api/v1/compose", {
     "prompt": "导出报表步骤",
@@ -261,9 +264,10 @@ retrieval_id = composed.get("retrieval_id")
 items = composed.get("items") or []
 item_id = items[0].get("item_id") if items else None
 if retrieval_id and item_id:
+    event_id = f"fb-{uuid4().hex}"  # 仅在重试同一笔提交时复用原 event_id 与载荷
     post("/api/v1/feedback", {
         "assessment": {
-            "event_id": "fb-1", "subject_type": "item", "subject_id": item_id,
+            "event_id": event_id, "subject_type": "item", "subject_id": item_id,
             "retrieval_id": retrieval_id, "item_id": item_id, "verdict": "useful",
         }
     })
