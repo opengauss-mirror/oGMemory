@@ -513,6 +513,36 @@ def test_shared_agfs_keeps_sql_metadata_selection_when_adapter_is_unavailable(mo
     assert service.health()["status"] == "error"
 
 
+@pytest.mark.parametrize("missing", ["adapter", "connection"])
+def test_shared_agfs_trace_requires_sql_before_creation_and_reuse(monkeypatch, missing):
+    cfg = OgMemConfig(
+        provider="mock", vector_db_type="memory", storage_backend="agfs",
+        shared_spaces_enabled=True, role_control_enabled=True, root_api_key="test-root",
+        sql_connection_string="host=metadata dbname=test",
+    )
+    client = Mock()
+    client.ls.return_value = []
+    monkeypatch.setattr("server.memory_service.create_agfs_client", Mock(return_value=client))
+    service = MemoryService(config=cfg, defer_start=True)
+
+    def check_unavailable():
+        with monkeypatch.context() as changed:
+            if missing == "adapter":
+                changed.setattr("server.memory_service._HAS_SQL", False)
+            else:
+                changed.setattr(cfg, "sql_connection_string", "")
+            with pytest.raises(RuntimeError, match="SQL backend"):
+                service._get_trace_event_store()
+            assert service.health()["status"] == "error"
+
+    check_unavailable()
+    client.mkdir.assert_not_called()
+    store = service._get_trace_event_store()
+    assert store is not None
+    check_unavailable()
+    assert service._get_trace_event_store() is store
+
+
 def test_health_skips_agfs_probe_in_sql_mode(monkeypatch):
     cfg = OgMemConfig(
         provider="mock",
