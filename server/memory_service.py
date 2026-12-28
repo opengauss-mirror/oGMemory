@@ -4702,6 +4702,7 @@ class MemoryService:
         except Exception as exc:
             if diagnostics is not None:
                 diagnostics["retrieval"] = "failed"
+                diagnostics["error"] = exc
             logger.warning("Message evidence retrieval failed (%s)", type(exc).__name__)
             return None
 
@@ -6284,7 +6285,9 @@ class MemoryService:
                 message_evidence = self._retrieve_message_evidence(
                     query, ctx, **({"diagnostics": retrieval_diag} if observation else {}))
                 if observation:
-                    observation.record_message_retrieval(message_evidence, status=retrieval_diag.get("retrieval"))
+                    observation.record_message_retrieval(
+                        message_evidence, status=retrieval_diag.get("retrieval"), error=retrieval_diag.get("error"),
+                    )
                 if message_evidence is not None and message_evidence.evidence:
                     from retrieval.evidence.context import render_evidence_context
 
@@ -6307,7 +6310,7 @@ class MemoryService:
                     observation.failure(exc)
             except Exception as exc:
                 if observation:
-                    observation.record_message_render_failed()
+                    observation.record_message_render_failed(exc)
                 logger.warning("assemble message evidence formatting failed (%s)", type(exc).__name__)
         try:
             working_set_msg = self._format_working_set(
@@ -6789,10 +6792,15 @@ class MemoryService:
                 raise
             if is_turn_end:
                 if (feedback_store := MemoryService._feedback_store_if_enabled(self, ctx)) is not None:
-                    bound_gen = str(params.get("feedbackSessionGeneration") or "").strip() or (
-                        feedback_store.begin_observation(replace(ctx, session_id=session_id), nowait=False)
+                    bound_gen = (
+                        str(params.get("feedbackSessionGeneration") or "").strip()
+                        if "feedbackSessionGeneration" in params
+                        else feedback_store.begin_observation(replace(ctx, session_id=session_id), nowait=False)
                     )
-                    event = {**event, "feedback_session_generation": bound_gen}
+                    if bound_gen:
+                        event = {**event, "feedback_session_generation": bound_gen}
+                    elif "feedback_session_generation" in event:
+                        event = {k: v for k, v in event.items() if k != "feedback_session_generation"}
                 elif "feedback_session_generation" in event:
                     event = {k: v for k, v in event.items() if k != "feedback_session_generation"}
             res = store.insert(**event_identity, content=event, event_time=event_time)

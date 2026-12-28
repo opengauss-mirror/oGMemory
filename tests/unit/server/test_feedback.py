@@ -269,11 +269,31 @@ def test_mcp_write_exposes_retryable_trace_status_when_feedback_enqueue_fails():
 
 
 def test_mcp_write_keeps_trace_retryable_when_initial_generation_lookup_fails():
-    service, store, _ = service_with_store()
+    service, store, outbox = service_with_store()
     service.after_turn = MagicMock(return_value={"ok": True, "status": "accumulating"})
-    service.add_session_trace = MagicMock()
-    store.begin_observation.side_effect = RuntimeError("db unavailable")
+    stored: list[dict] = []
+
+    def insert_event(**kw):
+        stored.append(kw["content"])
+        return {"ok": True, "event_index": len(stored)}
+
+    traces = service._get_trace_event_store()
+    traces.find_event = MagicMock(return_value=None)
+    traces.insert = MagicMock(side_effect=insert_event)
+    traces.finalize_session = MagicMock(side_effect=lambda **kw: {
+        "ok": True, "uri": TRACE,
+        "feedback_session_generation": stored[-1].get("feedback_session_generation", ""),
+    })
+    store.begin_observation.side_effect = [RuntimeError("db unavailable"), "gen-reused"]
     res = write_memory(service, text="Transient gen.", session_id="sess", request_context=CTX)
     assert res["ok"] is True and res["trace_status"] == "PENDING"
     assert res["trace_error"]["error_code"] == "trace_persistence_unavailable" and res["trace_error"]["retryable"] is True
-    assert res["trace_error"]["trace_request_id"] and service.add_session_trace.call_count == 0
+    retry_id = res["trace_error"]["trace_request_id"]
+    assert retry_id and not stored
+
+    # Session was deleted and reused before retry: empty-generation replay must not bind the new generation.
+    retried = write_memory(service, text="Transient gen.", session_id="sess", request_context=CTX, trace_request_id=retry_id)
+    assert retried["ok"] is True and retried["trace_captured"] is True and retried["trace_status"] == "CAPTURED"
+    assert store.begin_observation.call_count == 1
+    assert "feedback_session_generation" not in stored[-1]
+    assert store.enqueue_trace_assessment.call_count == 0 and outbox.register_once.call_count == 0

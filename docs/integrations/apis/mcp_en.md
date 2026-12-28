@@ -2,7 +2,7 @@
 
 [Integrations Hub](../README.md) · [Protocol Compatibility](mcp-protocol-compatibility.md) · English | [中文](mcp.md)
 
-Built on MCP Python SDK 2.x (`mcp[cli]>=2.0.0,<3`), oGMemory exposes **19 MCP tools** and **10 `ogmemory://` resource URI templates** over stdio, Streamable HTTP, and legacy SSE transports.
+Built on MCP Python SDK 2.x (`mcp[cli]>=2.0.0,<3`), oGMemory exposes **20 MCP tools** and **10 `ogmemory://` resource URI templates** over stdio, Streamable HTTP, and legacy SSE transports.
 
 ---
 
@@ -55,7 +55,7 @@ mcp:
 
 ---
 
-## 2. Toolset & Feature Gating Matrix (All 19 Tools)
+## 2. Toolset & Feature Gating Matrix (All 20 Tools)
 
 oGMemory supports 6 toolsets: `read-only`, `read-write`, `all`, `full`, `code`, and `search-edit`. Under `read-only`, write/delete capabilities can still be enabled individually; `code` exposes only code-task tools (with `ogm_edit_file` gated by `enable_code_edit_tools`) and ignores general memory write/delete flags.
 
@@ -85,6 +85,7 @@ oGMemory supports 6 toolsets: `read-only`, `read-write`, `all`, `full`, `code`, 
 | 17 | `list_tool_result_artifacts` | Gated | Gated | Gated | No | No | Requires `tool_result_externalization.enabled: true` |
 | 18 | `read_tool_result_artifact` | Gated | Gated | Gated | No | No | Same gate; byte-range paged artifact reads |
 | 19 | `search_tool_result_artifacts` | Gated | Gated | Gated | No | No | Same gate; structural fragment search across artifacts |
+| 20 | `ogm_submit_feedback` | If `enable_write_tools` | Yes | Yes | No | No | Also requires `feedback.observation_enabled: true` (SQL backend); submit user assessments or controlled-host receipts |
 
 ---
 
@@ -181,19 +182,34 @@ ogmem mcp --transport sse --host 0.0.0.0 --port 8191 --path /mcp
 
 ---
 
-## 4. Reference for All 19 MCP Tools
+## 4. Reference for All 20 MCP Tools
 
 ### 4.1 Memory Recall & Inventory (3 Tools)
 
-- **`ogm_query_memory(query, types=None, top_k=5, score_threshold=None, use_scene=None, session_id=None, agent_id=None)`**: Semantic search (`top_k` `1–20`). When `memory.extraction.engine: deterministic` is configured and `types` is omitted, responses can populate `message_evidence` with matching source messages, verified facts, and groups alongside standard `hits` (same contract as `POST /api/v1/memories/query`).
+- **`ogm_query_memory(query, types=None, top_k=5, score_threshold=None, use_scene=None, session_id=None, agent_id=None, run_id=None, attempt_id=None, include_feedback_ids=False)`**: Semantic search (`top_k` `1–20`). When `memory.extraction.engine: deterministic` is configured and `types` is omitted, responses can populate `message_evidence` with matching source messages, verified facts, and groups alongside standard `hits` (same contract as `POST /api/v1/memories/query`). Setting `include_feedback_ids=True` (with `feedback.observation_enabled: true` on SQL storage) returns `retrieval_id` and per-hit `item_id` within `max_response_chars`.
 - **`ogm_list_memories(limit=100, cursor=None, session_id=None, agent_id=None)`**: Paginated inventory of all visible memory nodes (`limit` `1–500`; Skills are managed separately). When `truncated` is `true`, pass `next_cursor` unchanged to `cursor` to avoid gaps even when truncated by `max_response_chars`.
-- **`ogm_read_memory(uri, level="all", max_chars=12000, recover_original=False, unit_key=None, owner_agent_id=None, owner_scope=None, session_id=None, agent_id=None)`**: Read one `ogmemory://` item or collection (`level`: `abstract`/`overview`/`content`/`all`; `max_chars` `1–50000`).
+- **`ogm_read_memory(uri, level="all", max_chars=12000, recover_original=False, unit_key=None, owner_agent_id=None, owner_scope=None, session_id=None, agent_id=None, run_id=None, attempt_id=None, include_feedback_ids=False, source_retrieval_id=None, source_item_id=None)`**: Read one `ogmemory://` item or collection (`level`: `abstract`/`overview`/`content`/`all`; `max_chars` `1–50000`). Pass `source_retrieval_id` and `source_item_id` from a prior `ogm_query_memory` hit to link detailed reads in the recall manifest.
   - **Case disambiguation**: Pass `owner_scope: "user"` or `owner_agent_id` verbatim from query hits when reading case memories; omitting ownership when both user and agent spaces match raises an ambiguity error. (`resources/read` takes only a URI—fall back to `ogm_read_memory` on ambiguity.)
   - Under the `code` toolset, only `recover_original=True` for filtered tool-output URIs is permitted.
 
-### 4.2 Memory Write, Status & Delete (3 Tools)
+### 4.2 Memory Write, Feedback, Status & Delete (4 Tools)
 
 - **`ogm_write_memory(session_id, text=None, messages=None, agent_id=None, client_request_id=None, trace_request_id=None, force_extract=False, wait=False)`**: Submit either `text` or `messages` (never both). Accepted writes automatically capture redacted Trace events (up to 10,000 chars each) finalized by `turn_end` across stdio, Streamable HTTP, and SSE; retrying a write with the same `client_request_id` reuses event IDs. On an accepted write, a retryable Trace failure (`trace_captured=false`, `trace_status="PENDING"`) preserves the write receipt and returns a batch-bound token in `trace_error.trace_request_id` (alongside `trace_batch_id` and optional `stop_event_index`), while a permanent Trace failure sets `trace_captured=false`, `trace_status="FAILED"`, and `trace_error.retryable=false`; pass `trace_request_id` while resending the exact original `session_id`, `agent_id`, and `text` or `messages` (and if `client_request_id` is passed, it must match the request ID in `trace_request_id`) to retry only the original Trace batch without repeating the memory write. `CallToolResult.isError` is set to `true` when `request_status` is `FAILED`, `DEGRADED`, or `NEEDS_CONFIRMATION` (including when a `trace_request_id` trace-only retry fails).
+- **`ogm_submit_feedback(session_id, assessment=None, receipt=None, body=None, agent_id=None)`**: Registered when write tools are enabled (non-`code`, non-`search-edit`) and `feedback.observation_enabled: true` (SQL backend). Submit either a user `assessment` (`event_id`, `subject_type` [`task`/`step`/`item`], `subject_id`, `verdict`, plus `run_id`/`phase` for `task`, `retrieval_id`/`item_id` for `item`, optional `reason`/`source_ref`/`observed_at`/`supersedes_id`; server enforces `source_tier="user"`) or a `receipt` (+ optional `body`). **Controlled-host restriction**: `receipt` is accepted only from an in-process controlled host bound via `MemoryService.feedback_run(...)` / `server.feedback.controlled_run(...)`; external MCP clients submitting `receipt` are rejected (`AccessDeniedError`).
+
+```python
+res = await session.call_tool("ogm_query_memory", {
+    "query": "export report workflow", "session_id": "s-1", "include_feedback_ids": True,
+})
+# Extract retrieval_id and hits[0]["item_id"] from res.structuredContent
+await session.call_tool("ogm_submit_feedback", {
+    "session_id": "s-1",
+    "assessment": {
+        "event_id": "fb-1", "subject_type": "item", "subject_id": item_id,
+        "retrieval_id": retrieval_id, "item_id": item_id, "verdict": "useful",
+    },
+})
+```
 - **`ogm_get_write_request_status(session_id, client_request_id, agent_id=None)`**: Inspect durable source, semantic extraction, and projection status for a submitted write.
 - **`ogm_delete_memory(uri, reason=None, session_id=None, agent_id=None, client_request_id=None)`**: Soft-archive one explicit memory URI. Rejects collection URIs, Skills (use `ogm_delete_skill`), and `profile`; deleting agent-scoped items requires `ADMIN` or `ROOT`.
 

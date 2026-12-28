@@ -866,8 +866,8 @@ CREATE TABLE IF NOT EXISTS feedback_log (
     owner_space VARCHAR(191) NOT NULL,
     agent_id VARCHAR(128) NOT NULL,
     scope_id VARCHAR(64) NOT NULL,
-    session_id VARCHAR(128) NOT NULL,
-    run_id VARCHAR(191) NOT NULL,
+    session_id VARCHAR(128),
+    run_id VARCHAR(191),
     kind VARCHAR(16) NOT NULL,
     entry_key VARCHAR(64) NOT NULL,
     event_key VARCHAR(64) NOT NULL,
@@ -911,7 +911,7 @@ CREATE TABLE IF NOT EXISTS feedback_revocations (
     owner_space VARCHAR(191) NOT NULL,
     agent_id VARCHAR(128) NOT NULL,
     scope_id VARCHAR(64) NOT NULL,
-    session_id VARCHAR(128) NOT NULL,
+    session_id VARCHAR(128),
     source_hash VARCHAR(64) NOT NULL,
     PRIMARY KEY (account_id, scope_id, source_hash)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_bin;

@@ -148,11 +148,13 @@ class RecallObservation:
             retrieval="skipped", render="skipped", used_tokens=0, joined=False, returned=False,
             renderer="message-context-v1", recomputable=False, missing_reason="no_message_snapshot")
 
-    def record_message_retrieval(self, message_evidence, *, status=None):
+    def record_message_retrieval(self, message_evidence, *, status=None, error=None):
         if self._message is None:
             return
         if status is not None:
             self._message["retrieval"] = status
+        if error is not None:
+            self.failure(error)
         if message_evidence is not None:
             self.message_input = message_evidence
             self._message["retrieval"] = "found" if message_evidence.evidence else "empty"
@@ -177,9 +179,11 @@ class RecallObservation:
             self._message["used_tokens"] = used_tokens
         self.message_text = context.text
 
-    def record_message_render_failed(self):
+    def record_message_render_failed(self, exc=None):
         if self._message is not None:
             self._message["render"] = "failed"
+        if exc is not None:
+            self.failure(exc)
 
     def record_message_join(self, *, joined: bool):
         if self._message is None:

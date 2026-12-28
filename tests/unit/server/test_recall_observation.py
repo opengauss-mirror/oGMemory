@@ -222,6 +222,14 @@ def test_message_only_delivery(recall, monkeypatch):
 def test_message_permission_denial_and_default_budget(recall, monkeypatch):
     service, params, store, *_ = recall
     service._cfg.extraction_engine = "deterministic"
+    monkeypatch.setattr("service.evidence_service.EvidenceService.search", Mock(side_effect=TimeoutError("private timeout")))
+    timed_out = service.compose(dict(params, sessionId="session-timeout"))
+    assert timed_out["items"]
+    timeout_manifest = store.manifest(timed_out)
+    assert timeout_manifest["partial"] is True and timeout_manifest["failures"] == ["timeout"]
+    assert timeout_manifest["replay"]["message"]["retrieval"] == "failed" and "private timeout" not in json.dumps(timeout_manifest)
+    store.records.clear()
+
     monkeypatch.setattr("service.evidence_service.EvidenceService.search", Mock(side_effect=PermissionError))
     service.compose(dict(params, tokenBudget=32))
     service.compose(params)
@@ -351,11 +359,28 @@ def test_mcp_contract_has_opt_in_arguments_and_preserves_old_payloads(recall):
         assert fields <= schema["properties"].keys()
         assert fields.isdisjoint(schema["required"])
     ctx = params["_ctx"]
-    kwargs = dict(query=params["query"], request_context=ctx)
-    result = query_memory(service, **kwargs)
-    assert len(store.records) == 1
+    service.get_auth_service = lambda: SimpleNamespace(role_control_active=lambda: False)
+    service.build_context = lambda arguments, identity=None: ctx
+
+    def call(tool_name, arguments):
+        out = anyio.run(server.call_tool, tool_name, arguments)
+        return out[1] if isinstance(out, tuple) else out.structured_content
+
+    result = call("ogm_query_memory", {"query": params["query"]})
+    assert len(store.records) == 1 and "retrieval_id" not in result and "item_id" not in result["hits"][0]
+    observed = call("ogm_query_memory", {"query": params["query"], "run_id": "run", "attempt_id": "attempt-1", "include_feedback_ids": True})
+    search_manifest = store.manifest(observed)
+    assert (search_manifest["run_id"], search_manifest["attempt_id"]) == ("run", "attempt-1")
+    hit = observed["hits"][0]
+    detail = call("ogm_read_memory", {
+        "uri": hit["uri"], "unit_key": hit["unit_key"], "level": "content",
+        "run_id": "run", "attempt_id": "attempt-1", "include_feedback_ids": True,
+        "source_retrieval_id": observed["retrieval_id"], "source_item_id": hit["item_id"],
+    })
+    read_item, = store.manifest(detail)["items"]
+    assert (read_item["source_retrieval_id"], read_item["source_item_id"]) == (observed["retrieval_id"], hit["item_id"])
     service._cfg.feedback_observation_enabled = False
-    assert result == query_memory(service, include_feedback_ids=True, **kwargs)
+    assert result == call("ogm_query_memory", {"query": params["query"], "include_feedback_ids": True})
 
 
 def test_mcp_candidate_filters_and_truncation_are_explained(recall, monkeypatch):

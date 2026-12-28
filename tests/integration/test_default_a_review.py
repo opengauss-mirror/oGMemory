@@ -818,3 +818,38 @@ def test_tool_artifacts_without_agent_are_isolated(schema_database):  # noqa: F8
     assert store.delete_session_artifacts("session", no_agent) == 2
     assert store.list("session", no_agent)["artifacts"] == []
     assert store.read_all(artifact_id, "session", with_agent) == (agent_owned, "agent output")
+
+
+def test_feedback_taskless_and_outcomes_in_default_a_mode(storage):
+    from core.errors import AccessDeniedError
+    from fs.sql_adapter.feedback_store import SQLFeedbackStore
+    from tests.feedback_samples import ASSESSMENT, CHAIN, MANIFEST, RESULT, RUN
+
+    pool, _, ctx = storage
+    store = SQLFeedbackStore(pool=pool)
+    trace_uri = f"ctx://{ctx.account_id}/traces/{ctx.session_id}/turns/turn-1"
+    item_uri = f"ctx://{ctx.account_id}/agents/{ctx.agent_id}/memories/tool_units/export"
+    unbound = dict(MANIFEST, account_id=ctx.account_id, owner_space=ctx.user_space_name(),
+                   agent_id=ctx.agent_id, session_id=ctx.session_id, run_id="", retrieval_id="r-unbound",
+                   items=[{**MANIFEST["items"][0], "account_id": ctx.account_id,
+                           "owner_space": f"agent:{ctx.agent_id}", "uri": item_uri}])
+    store.save_manifest(ctx, unbound)
+    store.save_assessment(ctx, dict(ASSESSMENT, account_id=ctx.account_id, owner_space=ctx.user_space_name(),
+                                    agent_id=ctx.agent_id, event_id="step-fail", assessment_id="a-step",
+                                    run_id="", phase="", subject_type="step", subject_id="step-1",
+                                    retrieval_id="", item_id="", source_tier="tool", verdict="failure",
+                                    reason="timeout", source_ref=trace_uri + "#event-1"))
+    store.register_run(ctx, dict(RUN, account_id=ctx.account_id, owner_space=ctx.user_space_name(), agent_id=ctx.agent_id))
+    store.save_binding(ctx, dict(CHAIN, account_id=ctx.account_id, owner_space=ctx.user_space_name(), agent_id=ctx.agent_id))
+    store.save_assessment(ctx, dict(RESULT, account_id=ctx.account_id, owner_space=ctx.user_space_name(),
+                                    agent_id=ctx.agent_id, source_ref=trace_uri))
+    assert store.outcomes(ctx, trace_uri) == {"first": "success"}
+
+    store.revoke_source(replace(ctx, session_id=""), item_uri)
+    with pytest.raises(AccessDeniedError):
+        store.get_manifest(ctx, "r-unbound")
+    store.delete_session(ctx, ctx.session_id)
+    with closing(psycopg2.connect(pool.connection_string)) as conn, conn.cursor() as cur:
+        SQLContextFS.bind_context(conn, ctx)
+        cur.execute("SELECT count(*) FROM feedback_log WHERE account_id=%s", (ctx.account_id,))
+        assert cur.fetchone() == (0,)

@@ -1313,8 +1313,8 @@ CREATE TABLE IF NOT EXISTS feedback_log (
     owner_space VARCHAR(191) NOT NULL,
     agent_id VARCHAR(128) NOT NULL,
     scope_id VARCHAR(64) NOT NULL,
-    session_id VARCHAR(128) NOT NULL,
-    run_id VARCHAR(191) NOT NULL,
+    session_id VARCHAR(128),
+    run_id VARCHAR(191),
     kind VARCHAR(16) NOT NULL,
     entry_key VARCHAR(64) NOT NULL,
     event_key VARCHAR(64) NOT NULL,
@@ -1326,8 +1326,39 @@ CREATE TABLE IF NOT EXISTS feedback_log (
 );
 CREATE INDEX IF NOT EXISTS idx_feedback_log ON feedback_log (account_id, scope_id, run_id, seq);
 CREATE INDEX IF NOT EXISTS idx_feedback_session ON feedback_log (account_id, owner_space, session_id, scope_id);
+DO $feedback_upgrade$
+DECLARE
+    col RECORD;
+BEGIN
+    FOR col IN
+        SELECT c.relname, a.attname
+          FROM pg_catalog.pg_attribute a
+          JOIN pg_catalog.pg_class c ON c.oid = a.attrelid
+          JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+         WHERE n.nspname = current_schema() AND c.relkind = 'r'
+           AND a.attnotnull AND NOT a.attisdropped
+           AND (c.relname, a.attname) IN (
+               ('feedback_log', 'run_id'),
+               ('feedback_log', 'session_id'),
+               ('feedback_revocations', 'session_id')
+           )
+    LOOP
+        EXECUTE 'ALTER TABLE ' || quote_ident(current_schema()) || '.' || quote_ident(col.relname)
+             || ' ALTER COLUMN ' || quote_ident(col.attname) || ' DROP NOT NULL';
+    END LOOP;
+    IF EXISTS (
+        SELECT 1 FROM pg_catalog.pg_index i
+          JOIN pg_catalog.pg_class idx ON idx.oid = i.indexrelid
+          JOIN pg_catalog.pg_namespace n ON n.oid = idx.relnamespace
+         WHERE n.nspname = current_schema() AND idx.relname = 'idx_feedback_retrieval'
+           AND i.indpred IS NOT NULL
+           AND pg_catalog.pg_get_expr(i.indpred, i.indrelid) LIKE '%run_id%'
+    ) THEN
+        EXECUTE 'DROP INDEX ' || quote_ident(current_schema()) || '.idx_feedback_retrieval';
+    END IF;
+END $feedback_upgrade$;
 CREATE INDEX IF NOT EXISTS idx_feedback_retrieval ON feedback_log (account_id, scope_id, (payload->>'retrieval_id'))
-    WHERE run_id='' AND kind='assessment';
+    WHERE kind='assessment';
 ALTER TABLE feedback_log ENABLE ROW LEVEL SECURITY;
 ALTER TABLE feedback_log FORCE ROW LEVEL SECURITY;
 DROP POLICY IF EXISTS tenant_isolation ON feedback_log;
@@ -1383,7 +1414,7 @@ CREATE TABLE IF NOT EXISTS feedback_revocations (
     owner_space VARCHAR(191) NOT NULL,
     agent_id VARCHAR(128) NOT NULL,
     scope_id VARCHAR(64) NOT NULL,
-    session_id VARCHAR(128) NOT NULL,
+    session_id VARCHAR(128),
     source_hash VARCHAR(64) NOT NULL,
     PRIMARY KEY (account_id, scope_id, source_hash)
 );

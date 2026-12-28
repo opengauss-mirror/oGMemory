@@ -236,7 +236,7 @@ def _record_revocation(cur, ctx, source_ref, *, session_id=None):
     cur.execute(
         "INSERT INTO feedback_revocations "
         "(account_id,owner_space,agent_id,scope_id,session_id,source_hash) VALUES (%s,%s,%s,%s,%s,%s)",
-        (*scope.values(), ctx.session_id if session_id is None else session_id, source_hash),
+        (*scope.values(), (ctx.session_id if session_id is None else session_id) or None, source_hash),
     )
     return source_hash, True
 
@@ -877,8 +877,8 @@ class SQLFeedbackStore(PoolAdapterMixin):
                 "VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)",
                 (
                     *_scope(ctx).values(),
-                    ctx.session_id,
-                    row["run_id"],
+                    ctx.session_id or None,
+                    row["run_id"] or None,
                     kind,
                     entry,
                     key,
@@ -894,7 +894,9 @@ class SQLFeedbackStore(PoolAdapterMixin):
     def _schedule(self, cur, ctx, row, kind, seq, key, event):
         run = row["run_id"]
         if kind == "manifest":
-            if not run and event is None:
+            if not run:
+                if event is not None:
+                    _enqueue(cur, self.sql_dialect, ctx.account_id, event, row["scope_id"], seq)
                 return
             cur.execute(
                 "SELECT 1 FROM feedback_log WHERE account_id=%s AND scope_id=%s "
@@ -940,7 +942,7 @@ class SQLFeedbackStore(PoolAdapterMixin):
                 "SELECT DISTINCT l.run_id FROM feedback_dependencies d "
                 "JOIN feedback_log l ON l.account_id=d.account_id AND l.seq=d.seq "
                 "WHERE d.account_id=%s AND d.ref_key=%s AND d.scope_id=%s "
-                f"AND l.scope_id=%s AND l.kind='assessment' AND l.run_id<>'' AND {source}=%s) ORDER BY seq",
+                f"AND l.scope_id=%s AND l.kind='assessment' AND l.run_id IS NOT NULL AND length(l.run_id)>0 AND {source}=%s) ORDER BY seq",
                 (*scope, ctx.account_id, source_hash, scope[1], scope[1], trace_uri),
             )
             runs = {}
@@ -1185,7 +1187,7 @@ class SQLFeedbackStore(PoolAdapterMixin):
     def _redact_runs(self, cur, ctx, affected, **reason):
         watermark = _watermark(cur, ctx.account_id, advance=True)
         pending = {}
-        for scope, run, agent in affected:
+        for scope, run, agent in dict.fromkeys((s, r or "", a) for s, r, a in affected):
             owner = replace(ctx, agent_id=agent)
             spaces = self._redact_run(cur, owner, scope, run, watermark, **reason)
             if spaces or (spaces is not None and scope not in pending):
@@ -1213,7 +1215,7 @@ class SQLFeedbackStore(PoolAdapterMixin):
         # Empty run IDs do not form a task. Follow only delivery and revision edges.
         args = (ctx.account_id, scope)
         select = ("SELECT seq,kind,payload FROM feedback_log WHERE account_id=%s "
-                  "AND scope_id=%s AND run_id='' AND ")
+                  "AND scope_id=%s AND (run_id IS NULL OR length(run_id)=0) AND ")
         by_dep = select + "seq IN (SELECT seq FROM feedback_dependencies WHERE account_id=%s AND ref_key=%s)"
         if session is not None:
             cur.execute(select + "owner_space=%s AND session_id=%s", (*args, ctx.user_space_name(), session))

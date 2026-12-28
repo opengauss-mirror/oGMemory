@@ -158,12 +158,8 @@ def _finish_public_search(
         record_memory_search(service, ctx, request_id=result.request_id, top_k=top_k, hit_count=len(hits))
         return response
     response_limit = configured_max_response_chars(service)
-    payload = _memory_query_payload(
-        service,
-        request_id=result.request_id,
-        query=result.query or query,
-        hits=[_hit_to_public(item.hit, locator=item.location, include_context_uri=include_context_uri) for item in hits],
-        partial=result.partial,
+    payload = _build_public_search_payload(
+        service, result, hits, query_fallback=query, include_context_uri=include_context_uri,
     )
     base_response = _truncate_query_payload(payload, response_limit, clipped=observation.clipped_hits)
     candidate_response, emit_feedback_ids, reserved_overhead = apply_feedback_id_budget(
@@ -220,20 +216,33 @@ def _shrink_search_for_feedback_ids(
     return (candidate, clipped) if (kept or not response["hits"]) else (None, set())
 
 
+def _build_public_search_payload(
+    service: Any,
+    result: SearchMemoryResult,
+    hits: list[SelectedPublicHit],
+    *,
+    query_fallback: str = "",
+    include_context_uri: bool = False,
+) -> dict[str, Any]:
+    return _memory_query_payload(
+        service,
+        request_id=result.request_id,
+        query=result.query or query_fallback,
+        hits=[_hit_to_public(item.hit, locator=item.location, include_context_uri=include_context_uri) for item in hits],
+        partial=result.partial,
+    )
+
+
 def render_memory_search_response(
     service: Any, result: SearchMemoryResult, hits: list[SelectedPublicHit], *,
     query_fallback: str = "", include_context_uri: bool = False, include_evidence: bool = False,
 ) -> dict[str, Any]:
     """Render the selected hits once, preserving transport-specific response options."""
     max_chars = configured_max_response_chars(service)
-    response = _memory_query_response(
-        service,
-        request_id=result.request_id,
-        query=result.query or query_fallback,
-        hits=[_hit_to_public(item.hit, locator=item.location, include_context_uri=include_context_uri) for item in hits],
-        max_chars=max_chars,
-        partial=result.partial,
+    payload = _build_public_search_payload(
+        service, result, hits, query_fallback=query_fallback, include_context_uri=include_context_uri,
     )
+    response = _truncate_query_payload(payload, max_chars)
     evidence = getattr(result, "message_evidence", None) if include_evidence else None
     return _attach_message_evidence(response, evidence, max_chars)
 
@@ -446,16 +455,6 @@ def _memory_query_payload(
             "status": "partial" if partial else "complete",
         }
     return payload
-
-
-def _memory_query_response(
-    service: Any, *, request_id: str, query: str, hits: list[dict[str, Any]],
-    max_chars: int, partial: bool = False,
-) -> dict[str, Any]:
-    return _truncate_query_payload(
-        _memory_query_payload(service, request_id=request_id, query=query, hits=hits, partial=partial),
-        max_chars,
-    )
 
 
 def _truncate_query_payload(payload: dict[str, Any], max_chars: int, *, clipped: set[int] | None = None) -> dict[str, Any]:

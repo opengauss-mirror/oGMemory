@@ -331,7 +331,7 @@ def capture_write_trace_result(
                     "eventId": hashlib.sha256(f"mcp-write:{batch}:{index}".encode()).hexdigest(),
                     "event": {**event, "write_batch_id": batch},
                 }
-                if bound_gen and event["event_type"] == "turn_end":
+                if event["event_type"] == "turn_end" and (bound_gen or target is not None):
                     append_params["feedbackSessionGeneration"] = bound_gen
                 stored = service.add_session_trace(append_params)
                 if not stored.get("ok"):

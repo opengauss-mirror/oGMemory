@@ -131,6 +131,29 @@ memory.shutdown()
 
 `_ctx` 仅在 Python 进程内使用，不序列化到 HTTP。`dispose()` 非阻塞；退出进程前应先调用 `wait_until_idle()` 等待待处理记忆落盘，再调用 `shutdown()` 释放线程池、连接池与后台 worker。
 
+### 3.3 反馈提交与受控宿主运行（`submit_feedback` / `feedback_run`）
+
+在 SQL 存储且开启 `feedback.observation_enabled: true` 时，`MemoryService` 提供两个反馈入口：
+
+- `memory.submit_feedback({"_ctx": ctx, "assessment": ...})`：提交用户评估（服务端强制写入 `source_tier="user"`），返回 `{"ok": True, "assessment_id": "..."}`。
+- `memory.feedback_run(ctx, registration, next_sequence, snapshot=None)`（封装 `server.feedback.controlled_run`）：受控宿主上下文管理器，用于冻结任务运行注册并绑定进程内宿主作用域；`receipt`（注入回执）**仅允许在该上下文内提交**，普通调用提交 `receipt` 会抛出 `AccessDeniedError`。
+
+```python
+composed = memory.compose({
+    **params, "_ctx": ctx, "prompt": "导出报表步骤",
+    "messages": [{"role": "user", "content": "导出报表步骤"}],
+    "include_feedback_ids": True,
+})
+item_id = composed["items"][0]["item_id"]
+memory.submit_feedback({
+    "_ctx": ctx,
+    "assessment": {
+        "event_id": "fb-1", "subject_type": "item", "subject_id": item_id,
+        "retrieval_id": composed["retrieval_id"], "item_id": item_id, "verdict": "useful",
+    },
+})
+```
+
 ---
 
 ## 4. `MemoryWriteAPI`

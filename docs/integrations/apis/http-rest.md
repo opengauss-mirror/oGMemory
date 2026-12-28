@@ -171,6 +171,7 @@ curl -fsS "$BASE/api/v1/admin/accounts/acct-1/roles" \
 | `prompt` / `query` | string | 二选一 | `""` | 当前用户问题（`query` 为 `prompt` 别名） |
 | `messages` | array | 二选一 | `[]` | 当前对话消息；未传 `prompt`/`query` 时自动提取查询 |
 | `tokenBudget` | integer | 否 | `128000` | 本轮上下文预算 |
+| `runId` / `attemptId` / `includeFeedbackIds` | string / boolean | 否 | 无 / `false` | 可选反馈观测参数（亦支持蛇形命名）；当 SQL 后端开启 `feedback.observation_enabled: true` 且 `includeFeedbackIds: true` 时返回 `retrieval_id` 与 `items[].item_id` |
 
 请求示例：
 
@@ -229,7 +230,7 @@ curl -fsS "$BASE/api/v1/admin/accounts/acct-1/roles" \
 
 ---
 
-## 4. 直接记忆 CRUD 与写入回执
+## 4. 直接记忆 CRUD、写入回执与反馈
 
 | 方法 | 路径 | 说明 |
 | --- | --- | --- |
@@ -237,8 +238,31 @@ curl -fsS "$BASE/api/v1/admin/accounts/acct-1/roles" \
 | `POST` | `/api/v1/memories/read` | 读取单条或集合 `ogmemory://` URI（参数：`uri`、`level`[`all`/`abstract`/`overview`/`content`]、`max_chars`[默认 12000]、`unit_key`、`owner_scope`、`owner_agent_id`） |
 | `POST` | `/api/v1/memories/write` | 提交原始 `text` 进入原生抽取流水线（须服务端开启 `mcp_write_tools_enabled`；支持 `client_request_id`/`clientRequestId`、`trace_request_id`/`traceRequestId`、`force_extract`、`wait`） |
 | `POST` | `/api/v1/memories/delete` | 软归档单条 `ogmemory://` 记忆 URI（须服务端开启 `mcp_delete_tools_enabled`；支持 `reason`、`client_request_id`/`clientRequestId`） |
+| `POST` | `/api/v1/feedback` | 提交用户反馈评估（`assessment`）或受控宿主注入回执（`receipt`）；需 SQL 存储且开启 `feedback.observation_enabled: true` |
 | `GET` | `/api/v1/sessions/<session_id>/write-requests` | 查询当前会话的写入回执列表 |
 | `GET` | `/api/v1/sessions/<session_id>/write-requests/<path:client_request_id>` | 查询指定 `client_request_id` 的源提交、语义抽取与投影落盘状态 |
+
+### 4.1 `POST /api/v1/feedback`
+
+与生命周期接口共用同一鉴权规则（开启角色控制时通过 `X-API-Key` / `Authorization: Bearer`、`X-Account-ID`、`X-User-ID`、`X-Agent-ID` 绑定身份）。请求体传入身份字段与 `assessment`（或 `receipt` + 可选 `body`）：
+
+- **用户评估（`assessment`）**：支持 `subject_type`（`task`/`step`/`item`）、`event_id`、`subject_id`、`verdict`（`item`：`useful`/`irrelevant`/`incorrect`/`missing`/`retracted`；`task`/`step`：`success`/`failure`/`unknown`/`retracted`），以及 `run_id`、`phase`（`task` 必填 `first`/`final`）、`retrieval_id`、`item_id`、`reason`、`source_ref`、`observed_at`、`supersedes_id`。服务端强制标注 `source_tier="user"`，成功返回 `200 {"ok": true, "assessment_id": "..."}`。
+- **受控宿主限制**：`receipt` 仅接受同一进程内经 `MemoryService.feedback_run(...)` / `server.feedback.controlled_run(...)` 绑定的受控宿主调用；外部 HTTP 客户端提交 `receipt` 统一返回 `403`。其他错误语义：`400` 参数不合法或未启用 SQL 反馈、`403` 越权或引用未返回命中项、`503 {"error": "feedback_unavailable", "retryable": true}` 后端暂不可用。
+
+```bash
+# 1. 带反馈标识调用 compose，获取 retrieval_id 与 items[0].item_id
+# 2. 提交条目级用户反馈
+curl -fsS -X POST "http://127.0.0.1:8090/api/v1/feedback" \
+  -H "X-API-Key: <tenant-key>" -H "X-Account-ID: acct-1" \
+  -H "X-User-ID: user-1" -H "X-Agent-ID: agent-1" -H "Content-Type: application/json" \
+  -d '{
+    "sessionId": "session-1",
+    "assessment": {
+      "event_id": "fb-1", "subject_type": "item", "subject_id": "<item_id>",
+      "retrieval_id": "<retrieval_id>", "item_id": "<item_id>", "verdict": "useful"
+    }
+  }'
+```
 
 > **关键契约说明**：
 > - **`deterministic` 抽取引擎的 `message_evidence`**：当服务端配置 `memory.extraction.engine: deterministic` 时，未指定 `types` 的 `POST /api/v1/memories/query` 响应可在 `message_evidence` 中返回命中原文、已核验事实及消息分组，常规记忆仍从 `hits` 返回（与 MCP `ogm_query_memory` 保持同一契约）。

@@ -362,11 +362,11 @@ def test_unverified_tool_failure_is_not_a_target_rejection():
 
 
 def test_opengauss_feedback_tables_keep_tenant_write_guards():
-    from fs.sql_adapter.opengauss_dialect import OpenGaussDialect
+    from fs.sql_adapter.opengauss_dialect import OpenGaussDialect, _default_a_schema
     from fs.sql_adapter.schema import _SCHEMA_SQL
     from service.migration.resources import SQL_BUSINESS_TABLES
 
-    ddl = OpenGaussDialect().prepare_schema(_SCHEMA_SQL)
+    ddl = OpenGaussDialect().prepare_schema(_default_a_schema(_SCHEMA_SQL))
     tables = {name for name in SQL_BUSINESS_TABLES if name.startswith("feedback_")}
     assert tables == {
         "feedback_sessions",
@@ -378,6 +378,8 @@ def test_opengauss_feedback_tables_keep_tenant_write_guards():
     }
     for name in tables:
         assert f"ADD CONSTRAINT {name}_tenant_write_guard" in ddl
+    assert "run_id NVARCHAR2(191)," in ddl and "run_id=''" not in ddl
+    assert "WHERE kind='assessment'" in ddl
 
 
 def test_outcomes_uses_feedback_dependencies_index():
@@ -395,7 +397,33 @@ def test_outcomes_uses_feedback_dependencies_index():
     sql, args = cur.execute.call_args.args
     scope_id = feedback_scope(CTX)
     assert "FROM feedback_dependencies d JOIN feedback_log l" in sql
+    assert "l.run_id IS NOT NULL AND length(l.run_id)>0" in sql and "''" not in sql
     assert args == (CTX.account_id, scope_id, CTX.account_id, digest(canonical_uri(trace_uri)), scope_id, scope_id, trace_uri)
+
+
+def test_taskless_feedback_writes_null_and_avoids_empty_string_sql_predicates():
+    from core.feedback import feedback_scope
+    from tests.feedback_samples import fake_sql_feedback_store
+
+    store, cur = fake_sql_feedback_store(fetchone=[None, (1,), None, None, (2,)])
+    store.save_manifest(CTX, dict(MANIFEST, run_id="", items=[]))
+    store.save_assessment(
+        replace(CTX, session_id=""),
+        dict(ASSESSMENT, event_id="tool-e", assessment_id="tool-a", run_id="", phase="",
+             subject_type="step", subject_id="step-1", retrieval_id="", item_id="",
+             source_tier="tool", verdict="failure", reason="timeout"),
+    )
+    inserts = [c.args[1] for c in cur.execute.call_args_list if "INSERT INTO feedback_log" in c.args[0]]
+    assert len(inserts) == 2 and inserts[0][5] is None and inserts[1][4] is None and inserts[1][5] is None
+
+    scope_id = feedback_scope(CTX)
+    cleanup_store, cleanup_cur = fake_sql_feedback_store(
+        fetchone=[("ok",), ("ok",), ("ok",), ("ok",), (2,)],
+    )
+    cleanup_cur.fetchall.side_effect = [[], [(scope_id, None, CTX.agent_id), (scope_id, "", CTX.agent_id)], []]
+    cleanup_store.delete_session(CTX, CTX.session_id)
+    unbound_sql = [c.args[0] for c in cleanup_cur.execute.call_args_list if "length(run_id)=0" in c.args[0]]
+    assert len(unbound_sql) == 1 and "run_id=''" not in unbound_sql[0]
 
 
 def test_enqueue_trace_assessment_and_user_erasure_guards():
