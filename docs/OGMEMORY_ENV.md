@@ -182,17 +182,28 @@ cache:
 | YAML 路径 | 环境变量 | 默认值 | 说明 |
 | --- | --- | --- | --- |
 | `storage.backend` | `STORAGE_BACKEND` | `sql`（参考配置与向导）/ `agfs`（无配置文件回退） | 权威记忆正文存储：`sql` 或 `agfs` |
-| `storage.dialect` | `SQL_DIALECT` | `opengauss`（参考配置与向导）/ `postgresql` 或 `auto` | 见[openGauss 版本矩阵](OGMEMORY_ENV.md#opengauss-700-版本兼容性与空库验收)。PostgreSQL 显式设为 `postgresql` |
-| `storage.connection_string` | `STORAGE_DB_CONNECTION_STRING`（旧别名 `SQL_CONNECTION_STRING`） | 无 | SQL 主存储 libpq DSN（省略时自动回退至 `vector_db.connection_string`）；memoryBot 状态库同样复用此连接 |
+| `storage.dialect` | `SQL_DIALECT` | [按连接和后端选择](#sql-方言选择) | 可显式指定 `opengauss`、`postgresql`、`mysql` 或 `auto` |
+| `storage.connection_string` | `STORAGE_DB_CONNECTION_STRING`（旧别名 `SQL_CONNECTION_STRING`） | 无 | SQL 主存储 libpq DSN（省略时可复用兼容的 `vector_db.connection_string`）；memoryBot 状态库同样复用此连接 |
 | `storage.pool_size` | `STORAGE_DB_POOL_SIZE`（旧别名 `SQL_POOL_SIZE`） | `5` | SQL 存储连接池大小 |
 | `storage.trace_max_turn_events` | `OGMEM_TRACE_MAX_TURN_EVENTS` | `128` | 每个已完成轮次保留的 Trace 事件上限（`2..1024`，保留首条与最新事件） |
 
+#### SQL 方言选择
+
+省略方言时，先解析实际连接串（包括从向量配置回退的连接串），再按以下顺序选择：
+
+1. MySQL 系列 URI 使用 `mysql`。
+2. 与 `vector_db.type: opengauss` 共用连接时使用 `auto`，启动时识别数据库引擎。
+3. `storage.backend: sql` 下，`postgres://` 和 `postgresql://` 使用 `postgresql`，其余连接默认使用 `opengauss`。使用 `host=... dbname=...` 连接 PostgreSQL 时，请显式配置 `storage.dialect: postgresql`。
+4. `storage.backend: agfs` 下，独立 SQL 元数据连接（如 memoryBot 状态库）默认使用 `postgresql`。
+
 #### openGauss 7.0.0 版本兼容性与空库验收
 
-openGauss 使用 `UTF8` 编码，并配置 `storage.dialect: opengauss`。新建库使用默认 A 模式，已有 PG 库也支持。以下命令按默认模式建库。
+本地向导连接已有库，支持 A 和 PG 模式，不会建库或切换兼容模式。SWE-bench 显式创建并验证 PG 模式的临时库。使用容器镜像等自动部署方式时，请连接目标库执行 `SHOW sql_compatibility;` 确认实际模式。
+
+手动新建 openGauss 库时，建议使用 UTF8 编码和 PG 模式，并配置 `storage.dialect: opengauss`。
 
 ```sql
-CREATE DATABASE ogmemory TEMPLATE template0 ENCODING 'UTF8';
+CREATE DATABASE ogmemory TEMPLATE template0 ENCODING 'UTF8' DBCOMPATIBILITY 'PG';
 ```
 
 | openGauss 版本 | 团队记忆首次部署 | 原生 BM25 倒排索引（`opengauss_native`） |
