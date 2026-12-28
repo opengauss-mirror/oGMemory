@@ -217,7 +217,9 @@ class OutboxStore:
                         # A cancellation or supersession may have retired the entry
                         # between the account listing and acquiring this lease.
                         if self._file_present(path):
-                            self._publish_event_file(self._uri_to_agfs_path(uri) + ".outbox", event_id, raw)
+                            self._publish_event_file(
+                                self._uri_to_agfs_path(uri) + ".outbox", event_id, raw, node_uri=uri,
+                            )
                 except (ConcurrentModificationError, TimeoutError):
                     continue
 
@@ -376,7 +378,7 @@ class OutboxStore:
                 reference = _LexicalPreparation(node.uri, event.event_id, event.event_type)
                 self._publish_event_file(
                     self._lexical_queue(ctx.account_id), prepared_memory_name(event.event_id).removesuffix(".json"),
-                    json.dumps(reference._asdict()).encode(),
+                    json.dumps(reference._asdict()).encode(), node_uri=node.uri,
                 )
             fs.write_memory_with_projection(node, ctx, event)
             try:
@@ -423,15 +425,17 @@ class OutboxStore:
     def _recover_memory(self, directory: str, name: str) -> str | None:
         """Recheck under the writer's lease so cancellation and DONE win."""
         event = self._prepared_memory(directory, name)
-        with self.processing_lock(event.uri):
+        with self.processing_lock(event.uri) as lease:
             if not self._has_preparation(event.uri, event.event_id):
                 return None
             published = False
             if self._projection_storage().memory_projection_committed(event):
                 published = self._register_once_locked(event, preparation=name)
             elif self.get_event_status(event.uri, event.event_id) is None:
+                lease.ensure_owned()
                 self._discard_preparation(event.uri, event.event_id)
                 return None
+            lease.ensure_owned()
             self._retire_preparation(event.uri, event.event_id)
             return event.event_id + ".json" if published else None
 
@@ -818,7 +822,7 @@ class OutboxStore:
         """Write OutboxEvent to .outbox/ directory using atomic write pattern.
 
         Uses write-to-temp + rename for atomicity:
-        1. Write to temporary file .tmp_{event_id}.json
+        1. Stage under the current URI lease, or locally for unleased writes
         2. Rename to {event_id}.json (atomic operation)
 
         Args:
@@ -851,7 +855,7 @@ class OutboxStore:
         with lock:
             if track:
                 self._publish_lexical_event(node_uri, event, encoded=encoded)
-            self._publish_event_file(node_path + ".outbox", event.event_id, encoded)
+            self._publish_event_file(node_path + ".outbox", event.event_id, encoded, node_uri=node_uri)
 
     def _publish_lexical_event(
         self, node_uri: str, event: OutboxEvent, *, encoded: bytes | None = None, preparation: str | None = None,
@@ -862,7 +866,9 @@ class OutboxStore:
             not self._file_present(f"{queue}/{preparation}") or self._file_present(f"{queue}/{event.event_id}.json")
         ):
             return
-        self._publish_event_file(queue, event.event_id, encoded if encoded is not None else serialize_outbox_event(event))
+        self._publish_event_file(
+            queue, event.event_id, encoded if encoded is not None else serialize_outbox_event(event), node_uri=node_uri,
+        )
 
     def _ensure_outbox_directory(self, path: str) -> None:
         try:
@@ -870,10 +876,18 @@ class OutboxStore:
         except Exception:
             pass  # The following write distinguishes an existing directory from a failure.
 
-    def _publish_event_file(self, outbox_dir: str, event_id: str, event_bytes: bytes) -> None:
+    def _publish_event_file(self, outbox_dir: str, event_id: str, event_bytes: bytes, *, node_uri: str) -> None:
+        leases = _PROCESSING_LEASES.get()
+        lease = leases.get(self._processing_key(node_uri)) if leases else None
         self._ensure_outbox_directory(outbox_dir)
         event_path = f"{outbox_dir}/{event_id}.json"
-        temp_path = f"{outbox_dir}/.tmp_{event_id}.json"
+        if lease is not None:
+            # Takeover removes this owner's directory, fencing the rename even
+            # if the lease expires between the last ownership check and mv.
+            lease.ensure_owned()
+            temp_path = f"{lease.outbox_directory}/.outbox-{uuid.uuid4().hex}.json"
+        else:
+            temp_path = f"{outbox_dir}/.tmp_{event_id}.json"
 
         # Write to temporary file first
         try:
@@ -882,6 +896,9 @@ class OutboxStore:
             # Temp write failed - no state change
             logger.error("Failed to write temp outbox event %s: %s", event_id, e)
             raise
+
+        if lease is not None:
+            lease.ensure_owned()
 
         # Move to the final path.  AGFS exposes same-backend atomic rename as
         # ``mv``; a direct final write would expose a partially written event.

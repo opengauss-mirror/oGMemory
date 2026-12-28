@@ -2,6 +2,7 @@
 
 import json
 from concurrent.futures import ThreadPoolExecutor
+from datetime import timedelta
 from threading import Event
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -198,10 +199,10 @@ def partial_lexical_publication(monkeypatch):
     api = MemoryWriteAPI(fs, NoModel(), store, directory_summary_enabled=False)
     publish = store._publish_event_file
 
-    def fail_node_event(directory, event_id, raw):
+    def fail_node_event(directory, event_id, raw, *, node_uri):
         if directory.endswith("/.outbox"):
             raise OSError("node event unavailable")
-        publish(directory, event_id, raw)
+        publish(directory, event_id, raw, node_uri=node_uri)
 
     with monkeypatch.context() as fault:
         fault.setattr(store, "_publish_event_file", fail_node_event)
@@ -428,3 +429,51 @@ def test_poll_retires_interrupted_cleanup_without_republishing(monkeypatch):
         assert restored.list_pending_events([(uri, event.event_id)]) == []
     assert store.projection_is_quiescent(account_id=ctx.account_id) is True
     assert restored.cancel_pending_upserts(uri) == []
+
+
+@pytest.mark.parametrize("lexical", [False, True])
+def test_recovery_publication_is_retired_with_its_lease(monkeypatch, lexical):
+    from fs.agfs_adapter import agfs_context_fs
+
+    client, fs, _ = make_runtime()
+    ctx = request_context()
+    invalidate = Mock() if lexical else None
+    store = OutboxStore(client, fs, invalidate_lexical_scopes=invalidate)
+    api = MemoryWriteAPI(fs, NoModel(), store, directory_summary_enabled=False)
+    store.register_once = Mock(side_effect=OSError("registration unavailable"))
+    result = api.write_memory(memory("receiver"), ctx)
+    (uri, event_id), = result["merged_fields"]["outbox_events"]
+    references = [(uri, event_id)]
+    successor = OutboxStore(client, AGFSContextFS(client), invalidate_lexical_scopes=invalidate)
+    directory = store._lexical_queue(ctx.account_id) if lexical else store._uri_to_agfs_path(uri) + ".outbox"
+    staged, resume = Event(), Event()
+    sources = []
+
+    def before_move(source, target):
+        if target == f"{directory}/{event_id}.json":
+            sources.append(source)
+            staged.set()
+            assert resume.wait(10)
+
+    client.before_mv = before_move
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        recovery = pool.submit(store.list_pending_events, references)
+        try:
+            assert staged.wait(5)
+            with monkeypatch.context() as clock:
+                clock.setattr(agfs_context_fs, "_RESOURCE_MUTATION_LOCK_STALE_AFTER", timedelta(0))
+                assert successor.cancel_pending_upserts(uri) == [event_id]
+            assert len(sources) == 1
+            assert sources[0] not in client.files
+        finally:
+            resume.set()
+        assert recovery.result(timeout=5) == []
+
+    assert successor.get_event_status(uri, event_id) is None
+    assert successor.cancel_pending_upserts(uri) == []
+    for _ in range(2):
+        assert successor.list_pending_events(references) == []
+        assert successor.list_pending(ctx.account_id) == []
+    assert not successor._lexical_queue_entries(ctx.account_id)
+    assert successor.count_unfinished(ctx.account_id)["total"] == 0
+    assert not any(".outbox-processing-" in path for path in client.directories)
