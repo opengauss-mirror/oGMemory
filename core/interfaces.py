@@ -6,7 +6,7 @@ All protocols use typing.Protocol for structural subtyping.
 
 from collections.abc import Iterator, Sequence
 from datetime import datetime
-from typing import Any, Protocol
+from typing import Any, Literal, Protocol
 
 from typing_extensions import runtime_checkable
 
@@ -116,6 +116,18 @@ class ContextFS(Protocol):
         ...
 
 
+class MemoryProjectionLease(Protocol):
+    """Lease for the target URI. Takeover revokes its private staging directory."""
+
+    @property
+    def outbox_directory(self) -> str: ...
+
+    def ensure_owned(self) -> None: ...
+
+
+MemoryProjectionState = Literal["committed", "uncommitted", "unsettled"]
+
+
 @runtime_checkable
 class MemoryProjectionFS(Protocol):
     """Optional storage support for preparing and confirming memory UPSERTs."""
@@ -123,10 +135,19 @@ class MemoryProjectionFS(Protocol):
     def validate_memory_projection(self, node: ContextNode, ctx: RequestContext, event: OutboxEvent) -> None: ...
 
     def write_memory_with_projection(
-        self, node: ContextNode, ctx: RequestContext, event: OutboxEvent, *, lease,
+        self, node: ContextNode, ctx: RequestContext, event: OutboxEvent, *, lease: MemoryProjectionLease,
     ) -> None: ...
 
-    def memory_projection_committed(self, event: OutboxEvent, *, recover_stale: bool = False) -> bool: ...
+    def memory_projection_state(self, event: OutboxEvent) -> MemoryProjectionState:
+        """Read the projection binding without retiring any transaction."""
+        ...
+
+    def settle_memory_projection(self, event: OutboxEvent, *, lease: MemoryProjectionLease) -> bool:
+        """Under the event URI lease, retire stale updates and return whether the event committed.
+
+        Raise ConcurrentModificationError if the update is still unsettled.
+        """
+        ...
 
 
 @runtime_checkable

@@ -43,6 +43,7 @@ from core.errors import (
     OperationDeadlineExceededError,
     WriteCompletionUnconfirmedError,
 )
+from core.interfaces import MemoryProjectionLease, MemoryProjectionState
 from core.memory_names import is_safe_memory_key
 from core.models import ContextNode, OutboxEvent, RelationEdge, RequestContext
 from core.operation_deadline import check_deadline, current_deadline, operation_deadline_expired
@@ -144,7 +145,7 @@ class _ResourceMutationLease:
 
 class _MemoryProjection(NamedTuple):
     event: OutboxEvent
-    lease: _ResourceMutationLease
+    lease: MemoryProjectionLease
 
 
 RESOURCE_LOCK_SUFFIX = ".resource-mutation-lock"
@@ -2331,7 +2332,26 @@ class AGFSContextFS:
         path = PurePosixPath(node_path.rstrip("/"))
         return str(path.parent) + f"/.{path.name}.update-lock"
 
-    def memory_projection_committed(self, event: OutboxEvent, *, recover_stale: bool = False) -> bool:
+    def memory_projection_state(self, event: OutboxEvent) -> MemoryProjectionState:
+        try:
+            return "committed" if self._memory_projection_committed(event) else "uncommitted"
+        except ConcurrentModificationError:
+            return "unsettled"
+
+    def settle_memory_projection(self, event: OutboxEvent, *, lease: MemoryProjectionLease) -> bool:
+        """Only the URI lease holder may invalidate an expired merge's publication source."""
+        lease.ensure_owned()
+        try:
+            return self._memory_projection_committed(event)
+        except ConcurrentModificationError:
+            node_path = self._uri_to_agfs_path(event.uri)
+            lock_path = self._update_lock_path(node_path)
+            if not self._recover_update_lock(node_path, lock_path, lock_path + "/transaction.json"):
+                raise
+        # A late commit may have won the race with staging cleanup.
+        return self._memory_projection_committed(event)
+
+    def _memory_projection_committed(self, event: OutboxEvent) -> bool:
         node_path = self._uri_to_agfs_path(event.uri)
         # A processing lease can change hands before the independent node
         # update publishes its metadata. The old version cannot settle it.
@@ -2341,11 +2361,7 @@ class AGFSContextFS:
         metadata = self._read_existing_meta(node_path)
         version = metadata.get("version", 0)
         if marker is not None and version <= marker["expected_version"]:
-            if not recover_stale or not self._recover_update_lock(node_path, lock_path, marker_path):
-                raise ConcurrentModificationError(event.uri, marker["expected_version"], version)
-            # The writer may have committed before its staging file was retired.
-            # Recheck once, read-only, against the surviving metadata.
-            return self.memory_projection_committed(event)
+            raise ConcurrentModificationError(event.uri, marker["expected_version"], version)
         return (metadata.get("uri") == event.uri and metadata.get("context_type") == "MEMORY"
                 and metadata.get("status") == NodeStatus.ACTIVE.value
                 and metadata.get("_projection_event_id") == event.event_id)
@@ -2358,7 +2374,7 @@ class AGFSContextFS:
             raise ValueError("expected a memory UPSERT for this node")
 
     def write_memory_with_projection(
-        self, node: ContextNode, ctx: RequestContext, event: OutboxEvent, *, lease,
+        self, node: ContextNode, ctx: RequestContext, event: OutboxEvent, *, lease: MemoryProjectionLease,
     ) -> None:
         """Bind a prepared UPSERT to the same commit point as the memory."""
         self.validate_memory_projection(node, ctx, event)
