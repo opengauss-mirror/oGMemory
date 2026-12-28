@@ -369,11 +369,14 @@ def sql_reader(monkeypatch, rows, *, dialect="opengauss", mode="A"):
                     for key, value in zip(columns, bound, strict=True)
                 }
             elif update := re.fullmatch(
-                r"UPDATE context_nodes SET relations\s*=\s*%s\s*::\s*jsonb WHERE (\w+)\s*=\s*%s AND (\w+)\s*=\s*%s",
+                r"UPDATE context_nodes SET relations\s*=\s*([^,=;]+) WHERE (\w+)\s*=\s*%s AND (\w+)\s*=\s*%s",
                 query,
             ):
+                assignment, *columns = update.groups()
+                assert assignment.count("%s") == 1 and re.search(r"\bjsonb\b", assignment, re.I)
                 edges, *values = params
-                predicates = dict(zip(update.groups(), values, strict=True))
+                assert isinstance(edges, Json)
+                predicates = dict(zip(columns, values, strict=True))
                 assert predicates == {"uri": rows["context_nodes"]["uri"], "account_id": "acme"}
                 assert edges.adapted == [dict(source["relation_edges"], reason="")]
             else:
