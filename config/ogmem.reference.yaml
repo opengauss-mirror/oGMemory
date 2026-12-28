@@ -364,6 +364,9 @@ retrieval:
   agfs_fts_ranker: literal
   # Opt-in Jev-compatible evidence reranking; requires decision configuration.
   decision_rerank_enabled: false
+  # Restrict native evidence selection to original spans scored after optional reranking.
+  # Requires decision with model jev-1.14.0 or typesafe-ai/jev-1.14.0.
+  passage_selection_enabled: false
   # Service-instance setting; restart every worker after changing it.
   # false searches only L2 without roots, hierarchical expansion, or child
   # searches, including empty-result fallbacks. Existing ranking and public

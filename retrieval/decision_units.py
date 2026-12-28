@@ -30,6 +30,8 @@ class EvidencePassage:
     line_end: int = field(kw_only=True)
     context_start: int = 0
     heading_ranges: tuple[tuple[int, int], ...] = ()
+    unit_count: int = field(default=1, kw_only=True, compare=False)
+    context_headings: tuple[tuple[int, int], ...] = field(default=(), kw_only=True, compare=False)
 
 
 @dataclass
@@ -128,6 +130,9 @@ def source_units(content: str, *, source_id: str, snapshot_id: str | None = None
             line_start=span.start_line_index + 1, line_end=span.end_line_index_exclusive,
             context_start=offsets[groups[i - 1].end_line_index_exclusive] if i else 0,
             heading_ranges=tuple(h.span.char_range(offsets) for h in span.ancestors),
+            unit_count=len(groups),
+            # Standalone ancestors have their own scores and cannot be restored as context.
+            context_headings=tuple(h.span.char_range(offsets) for h in span.ancestors if h.carried),
         )
         for i, span in enumerate(groups)
     ]

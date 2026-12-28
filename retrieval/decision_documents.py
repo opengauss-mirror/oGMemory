@@ -50,8 +50,8 @@ class PassageDocument:
         unit = self.units[index]
         entry = {"source": self.source, "id": unit.unit_id, **self.metadata,
                  "text": self.content[unit.start:unit.end]}
-        if unit.heading:
-            entry["heading"] = unit.heading
+        if unit.context_headings:
+            entry["heading"] = "\n".join(self.content[a:b].strip() for a, b in unit.context_headings)
         return entry
 
     def question(self, index):
