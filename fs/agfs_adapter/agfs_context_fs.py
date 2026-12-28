@@ -26,7 +26,7 @@ from dataclasses import replace
 from datetime import UTC, datetime, timedelta, timezone
 from pathlib import PurePosixPath
 from threading import Event, Thread
-from typing import cast
+from typing import NamedTuple, cast
 from urllib.parse import unquote
 
 from pyagfs import AGFSClient
@@ -140,6 +140,11 @@ class _ResourceMutationLease:
             raise AGFSWriteCompletionUnconfirmedError(
                 f"lost AGFS code-resource mutation lock for {self.uri}"
             )
+
+
+class _MemoryProjection(NamedTuple):
+    event: OutboxEvent
+    lease: _ResourceMutationLease
 
 
 RESOURCE_LOCK_SUFFIX = ".resource-mutation-lock"
@@ -2357,14 +2362,14 @@ class AGFSContextFS:
     ) -> None:
         """Bind a prepared UPSERT to the same commit point as the memory."""
         self.validate_memory_projection(node, ctx, event)
-        self._write_node(node, ctx, projection=event, projection_lease=lease)
+        self._write_node(node, ctx, projection=_MemoryProjection(event, lease))
 
     def write_node(self, node: ContextNode, ctx: RequestContext) -> None:
         self._validate_write_access(node.uri, ctx)
         self._write_node(node, ctx)
 
     def _write_node(
-        self, node: ContextNode, ctx: RequestContext, *, projection: OutboxEvent | None = None, projection_lease=None,
+        self, node: ContextNode, ctx: RequestContext, *, projection: _MemoryProjection | None = None,
     ) -> None:
         """Write a node to AGFS with atomic 4-step write order.
 
@@ -2410,11 +2415,11 @@ class AGFSContextFS:
             final_path = PurePosixPath(final_node_path.rstrip("/"))
             parent_path = str(final_path.parent) + "/"
             self._mkdir_p(parent_path)
-            if projection_lease is not None:
+            if projection is not None:
                 # Takeover must retire the unpublished directory before lexical
                 # reconciliation can drop the account's preparation marker.
-                projection_lease.ensure_owned()
-                parent_path = projection_lease.outbox_directory + "/"
+                projection.lease.ensure_owned()
+                parent_path = projection.lease.outbox_directory + "/"
             staging_path = (
                 f"{parent_path}.{final_path.name}.create-{uuid.uuid4().hex}/"
             )
@@ -2423,7 +2428,7 @@ class AGFSContextFS:
             node_path = final_node_path
 
         try:
-            if create_only and projection_lease is not None:
+            if create_only and projection is not None:
                 # Never recreate a retired lease directory via recursive mkdir.
                 self._client.mkdir(node_path.rstrip("/"))
             else:
@@ -2434,8 +2439,8 @@ class AGFSContextFS:
             else:
                 self._write_node_files(node_path, node, expected_version, projection=projection)
             if create_only:
-                if projection_lease is not None:
-                    projection_lease.ensure_owned()
+                if projection is not None:
+                    projection.lease.ensure_owned()
                 try:
                     self._client.mv(
                         node_path.rstrip("/"), final_node_path.rstrip("/")
@@ -2469,7 +2474,7 @@ class AGFSContextFS:
         node: ContextNode,
         expected_version: int,
         *,
-        projection: OutboxEvent | None = None,
+        projection: _MemoryProjection | None = None,
         update_metadata: Callable[[dict], None] | None = None,
     ) -> None:
         """Publish a version-checked replacement through an atomic metadata swap."""
@@ -2764,7 +2769,7 @@ class AGFSContextFS:
         node: ContextNode,
         expected_version: int | None,
         *,
-        projection: OutboxEvent | None = None,
+        projection: _MemoryProjection | None = None,
         meta_path: str | None = None,
         existing_meta: dict | None = None,
         mutation_lease: _ResourceMutationLease | None = None,
@@ -2823,14 +2828,18 @@ class AGFSContextFS:
                 self._client.mkdir(directory)
             else:
                 self._mkdir_p(directory)
-            prepared = directory + "/" + prepared_memory_name(projection.event_id)
+            prepared = directory + "/" + prepared_memory_name(projection.event.event_id)
             temporary = prepared + ".tmp"
             try:
-                self._client.write(temporary, serialize_outbox_event(projection))
+                self._client.write(temporary, serialize_outbox_event(projection.event))
                 self._client.mv(temporary, prepared)
             except Exception:
                 self._remove_file_if_present(temporary)
                 raise
+
+            # Once visible, the node preparation blocks lexical cleanup.
+            # Confirm ownership after publishing it and before changing payload.
+            projection.lease.ensure_owned()
 
         # Step ①: Write content.md (largest file, do first)
         # If this fails, no .meta.json exists, node doesn't exist → skip in repair
@@ -2852,7 +2861,7 @@ class AGFSContextFS:
             node, expected_version, existing_meta=stored_meta if isinstance(stored_meta, dict) else None,
         )
         if projection is not None:
-            meta["_projection_event_id"] = projection.event_id
+            meta["_projection_event_id"] = projection.event.event_id
         if layout is not None:
             meta["session_state_layout"] = layout
         meta_json = json.dumps(meta, ensure_ascii=False, indent=2)

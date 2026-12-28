@@ -602,7 +602,8 @@ def test_poll_recovers_abandoned_merge_after_update_lease_expires(monkeypatch, l
     assert restored.projection_is_quiescent(account_id=ctx.account_id)
 
 
-def test_creation_cannot_commit_after_lexical_preparation_is_retired(monkeypatch):
+@pytest.mark.parametrize("merge", [False, True])
+def test_write_cannot_commit_after_lexical_preparation_is_retired(monkeypatch, merge):
     from commit.write_receipts import WriteOutcomeUnknownError
     from fs.agfs_adapter import agfs_context_fs
 
@@ -612,18 +613,23 @@ def test_creation_cannot_commit_after_lexical_preparation_is_retired(monkeypatch
     observer = OutboxStore(client, AGFSContextFS(client), invalidate_lexical_scopes=Mock())
     assert observer.prepare_lexical_projection(account_id=ctx.account_id)
     api = MemoryWriteAPI(fs, NoModel(), writer, directory_summary_enabled=False)
+    if merge:
+        uri = api.write_memory(memory("receiver", content="Original."), ctx)["target_uri"]
+        worker = OutboxWorker(InMemoryVectorIndex(16), MockEmbedder(16), fs=fs)
+        assert worker.run_once(writer, [ctx.account_id])["succeeded"] == 1
     staged, resume = Event(), Event()
     targets = []
 
     def before_move(source, target):
-        if ".create-" in source.rsplit("/", 1)[-1]:
+        at_commit = "/.outbox/.prepare-" in target if merge else ".create-" in source.rsplit("/", 1)[-1]
+        if at_commit:
             targets.append(target)
             staged.set()
             assert resume.wait(10)
 
     client.before_mv = before_move
     with ThreadPoolExecutor(max_workers=1) as pool:
-        create = pool.submit(api.write_memory, memory("receiver"), ctx)
+        write = pool.submit(api.write_memory, memory("receiver", content="Replacement."), ctx)
         try:
             assert staged.wait(5)
             assert observer.projection_is_quiescent(account_id=ctx.account_id) is False
@@ -634,8 +640,13 @@ def test_creation_cannot_commit_after_lexical_preparation_is_retired(monkeypatch
         finally:
             resume.set()
         with pytest.raises(WriteOutcomeUnknownError):
-            create.result(timeout=5)
+            write.result(timeout=5)
     assert len(targets) == 1
-    assert targets[0] not in client.directories
+    if merge:
+        original = fs.read_node(uri, ctx)
+        assert original.content == "Original."
+        assert original.metadata["version"] == 1
+    else:
+        assert targets[0] not in client.directories
     assert observer.count_unfinished(ctx.account_id)["total"] == 0
     assert observer.list_pending(ctx.account_id) == []
