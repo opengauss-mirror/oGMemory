@@ -1,6 +1,9 @@
 """Incremental edit checkpoint replay."""
 
 import json
+import os
+import subprocess
+import sys
 from itertools import chain
 from pathlib import Path
 from time import process_time
@@ -9,6 +12,7 @@ from types import SimpleNamespace
 import pytest
 
 from extraction import incremental_edit as inc
+from tests.unit.extraction import legacy_checkpoint_swap
 
 SEPARATORS = "\u2028\u2029\x85\v\f"
 SHARED = "## Work\n- Paris\u2028## Places\u2028- Rome\n- Kept\n- Milan"
@@ -47,17 +51,20 @@ def test_conflicting_lcs_pairs():
 
 class TestLegacyCheckpoint:
     def test_duplicate_parent_chain_after_swap(self):
-        tail = "".join(("  " * i + "- P\n") * 2 for i in range(48)) + "  " * 48 + "- Rome"
-        a, b = "- A\n" * 11_874, "- B\n" * 11_874
-        card, current = (prefix + "- Keep\n" + tail for prefix in (a + b, b + a))
-        assert len(card) == 99_997
-        anchor = inc.compute_edit_anchor(card, "- Rome")
-        assert len(anchor.pop("edit_parents")) == 48
-        anchor.pop("line_split")
-        anchor.update(headings=[], heading_occurrence=0, heading_count=0)
-        begin = process_time()
-        assert inc._edit_anchor_matches(current, (len(current) - 6, len(current)), anchor)
-        assert process_time() - begin < 0.2
+        # Keep the full replay under pytest coverage. Time only the matcher in a fresh interpreter.
+        assert inc._edit_anchor_matches(*legacy_checkpoint_swap.replay_inputs())
+        env = os.environ.copy()
+        env.pop("COVERAGE_PROCESS_START", None)
+        result = subprocess.run(
+            [sys.executable, "-m", legacy_checkpoint_swap.__name__],
+            cwd=Path(__file__).resolve().parents[3],
+            env=env,
+            check=True,
+            stdout=subprocess.PIPE,
+            text=True,
+            timeout=30,
+        )
+        assert float(result.stdout) < 0.2
 
     @pytest.mark.parametrize("bases,current,search,replay,anchor", [*_historical_cases(), *_repeated_cases()])
     def test_replay(self, bases, current, search, replay, anchor):
