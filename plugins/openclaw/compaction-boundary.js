@@ -208,12 +208,26 @@ function chooseTakeoverCompactionBoundary({
   };
 }
 
-function appendTakeoverBoundaryMarker(sessionManager, data) {
-  if (typeof sessionManager?.appendCustomEntry !== "function") {
+// Select once by capability. A failed async write may already have persisted.
+function sdkMethod(owner, name) {
+  const asyncMethod = owner?.[`${name}Async`];
+  const method = typeof asyncMethod === "function" ? asyncMethod : owner?.[name];
+  return typeof method === "function" ? method.bind(owner) : undefined;
+}
+
+function openHostSession(manager, target, file) {
+  if (typeof manager?.openAsync === "function") return manager.openAsync(target ?? file);
+  if (typeof manager?.open === "function") return manager.open(file || target);
+  throw new Error("Host SessionManager.open unavailable");
+}
+
+async function appendTakeoverBoundaryMarker(sessionManager, data) {
+  const append = sdkMethod(sessionManager, "appendCustomEntry");
+  if (!append) {
     return "";
   }
   const returnedId = normalizeString(
-    sessionManager.appendCustomEntry(TAKEOVER_COMPACTION_BOUNDARY_CUSTOM_TYPE, data),
+    await append(TAKEOVER_COMPACTION_BOUNDARY_CUSTOM_TYPE, data),
   );
   if (returnedId) {
     return returnedId;
@@ -245,8 +259,9 @@ function buildTakeoverBoundaryMarkerData({
   };
 }
 
-function appendHardCheckpoint({
+async function appendHardCheckpoint({
   sessionManager,
+  appendCompaction,
   summary,
   tokensBefore,
   details,
@@ -254,7 +269,7 @@ function appendHardCheckpoint({
   currentLeafId,
   upstreamFirstKeptEntryId,
 }) {
-  const markerEntryId = appendTakeoverBoundaryMarker(
+  const markerEntryId = await appendTakeoverBoundaryMarker(
     sessionManager,
     buildTakeoverBoundaryMarkerData({
       reason: boundary.reason,
@@ -264,7 +279,7 @@ function appendHardCheckpoint({
     }),
   );
   if (markerEntryId) {
-    const compactionEntryId = sessionManager.appendCompaction(
+    const compactionEntryId = await appendCompaction(
       summary,
       markerEntryId,
       tokensBefore,
@@ -277,13 +292,13 @@ function appendHardCheckpoint({
     };
   }
 
-  const anchorCompactionEntryId = sessionManager.appendCompaction(
+  const anchorCompactionEntryId = await appendCompaction(
     summary,
     boundary.firstKeptEntryId,
     tokensBefore,
     details,
   );
-  const finalCompactionEntryId = sessionManager.appendCompaction(
+  const finalCompactionEntryId = await appendCompaction(
     summary,
     anchorCompactionEntryId,
     tokensBefore,
@@ -305,25 +320,21 @@ export async function appendTakeoverCompactionBoundary({
   upstreamFirstKeptEntryId,
   loadSessionManagerModule = loadHostSessionManager,
 } = {}) {
-  const normalizedSessionFile =
-    typeof sessionFile === "string" ? sessionFile.trim() : "";
+  const target = params?.sessionTarget ?? params?.runtimeContext?.sessionTarget;
+  const file = normalizeString(sessionFile);
   const normalizedSummary = typeof summary === "string" ? summary.trim() : "";
   const normalizedTokensBefore =
     Number.isFinite(tokensBefore) && tokensBefore >= 0 ? Math.floor(tokensBefore) : null;
 
-  if (!normalizedSessionFile || normalizedTokensBefore === null) {
-    throw new Error("Compaction boundary requires sessionFile and tokensBefore");
+  if ((!target && !file) || normalizedTokensBefore === null) {
+    throw new Error("Compaction boundary requires sessionTarget or sessionFile and tokensBefore");
   }
 
   try {
     const mod = await loadSessionManagerModule();
-    const SessionManager = mod?.SessionManager;
-    if (!SessionManager || typeof SessionManager.open !== "function") {
-      throw new Error("Host SessionManager.open unavailable");
-    }
-
-    const sessionManager = SessionManager.open(normalizedSessionFile);
-    if (typeof sessionManager.appendCompaction !== "function") {
+    const sessionManager = await openHostSession(mod?.SessionManager, target, file);
+    const appendCompaction = sdkMethod(sessionManager, "appendCompaction");
+    if (!appendCompaction) {
       throw new Error("Host SessionManager.appendCompaction unavailable");
     }
 
@@ -347,8 +358,9 @@ export async function appendTakeoverCompactionBoundary({
           ? leafEntry.firstKeptEntryId.trim()
           : currentLeafId;
       if (isManualCompaction(params) || !isSafeBoundaryId(branch, existingFirstKeptEntryId)) {
-        return appendHardCheckpoint({
+        return await appendHardCheckpoint({
           sessionManager,
+          appendCompaction,
           summary: normalizedSummary,
           tokensBefore: normalizedTokensBefore,
           details,
@@ -377,8 +389,9 @@ export async function appendTakeoverCompactionBoundary({
     });
 
     if (boundary.hardCheckpoint) {
-      return appendHardCheckpoint({
+      return await appendHardCheckpoint({
         sessionManager,
+        appendCompaction,
         summary: normalizedSummary,
         tokensBefore: normalizedTokensBefore,
         details,
@@ -388,7 +401,7 @@ export async function appendTakeoverCompactionBoundary({
       });
     }
 
-    const compactionEntryId = sessionManager.appendCompaction(
+    const compactionEntryId = await appendCompaction(
       normalizedSummary,
       boundary.firstKeptEntryId,
       normalizedTokensBefore,
