@@ -7,6 +7,7 @@ import hashlib
 import json
 import re
 import uuid
+from collections.abc import Callable
 from contextlib import ExitStack, contextmanager, nullcontext
 from contextvars import ContextVar
 from datetime import UTC, datetime
@@ -31,6 +32,7 @@ from core.models import ContextNode, IndexRecord, OutboxEvent, RequestContext
 logger = get_logger(__name__)
 _AGENT_PROCESSING_LEASE = ContextVar("agent_processing_lease", default=None)
 _PROCESSING_LEASES = ContextVar("outbox_processing_leases", default=None)
+_CANCEL_PREFIX = ".cancel-"
 _PREPARED_MEMORY = re.compile(r"\.prepare-[a-f0-9-]{36}\.json")
 
 
@@ -40,8 +42,8 @@ class _LexicalPreparation(NamedTuple):
     event_type: str
 
 
-def _lexical_marker(data: dict) -> _LexicalPreparation | OutboxEvent:
-    """A write stores a reference. Interrupted cancellation retains the complete event."""
+def _legacy_lexical_marker(data: dict) -> _LexicalPreparation | OutboxEvent:
+    """Only pre-.cancel writers stored both record types under .prepare."""
     if data.keys() == set(_LexicalPreparation._fields):
         return _LexicalPreparation(**data)
     return OutboxEvent(**data)
@@ -54,6 +56,10 @@ def supports_memory_projection(fs: object) -> TypeGuard[MemoryProjectionFS]:
 
 def prepared_memory_name(event_id: str) -> str:
     return f".prepare-{event_id}.json"
+
+
+def _cancel_marker_name(event_id: str) -> str:
+    return f"{_CANCEL_PREFIX}{event_id}.json"
 
 
 class OutboxPublishOutcomeUnknownError(RuntimeError):
@@ -145,7 +151,8 @@ class OutboxStore:
     def _lexical_queue_entries(self, account_id: str) -> set[str]:
         try:
             return {entry["name"] for entry in self._client.ls(self._lexical_queue(account_id))
-                    if re.fullmatch(r"[a-f0-9-]+\.json", entry["name"]) or _PREPARED_MEMORY.fullmatch(entry["name"])}
+                    if re.fullmatch(r"[a-f0-9-]+\.json", entry["name"].removeprefix(_CANCEL_PREFIX))
+                    or _PREPARED_MEMORY.fullmatch(entry["name"])}
         except Exception as exc:
             if self._is_not_found_error(exc):
                 return set()
@@ -178,13 +185,14 @@ class OutboxStore:
                 raise
             data = self._load_event_json(raw)
             uri, event_id = data["uri"], data["event_id"]
-            prepared = name == prepared_memory_name(event_id)
-            if ((not prepared and name != event_id + ".json") or not uri.startswith(f"ctx://{account_id}/")
+            cancelling = name == _cancel_marker_name(event_id)
+            marker = cancelling or name == prepared_memory_name(event_id)
+            if ((not marker and name != event_id + ".json") or not uri.startswith(f"ctx://{account_id}/")
                     or data.get("event_type") != EventType.UPSERT_CONTEXT.value):
                 raise ValueError("lexical pending event identity differs from its path")
-            # A preparation blocks readiness but is never a source of work.
-            # Only the node-local recovery path can confirm the commit.
-            if prepared:
+            # Markers block readiness. Only interrupted cancellation can restore
+            # tracking for work that remains live in the node Outbox.
+            if marker:
                 try:
                     with self.processing_lock(uri):
                         if self._has_preparation(uri, event_id):
@@ -192,7 +200,9 @@ class OutboxStore:
                         status = self.get_event_status(uri, event_id)
                         if status in {None, "DONE"} or self._file_present(f"{queue}/{event_id}.json"):
                             self._rm_if_present(path)
-                        elif isinstance(_lexical_marker(data), OutboxEvent) and self._file_present(path):
+                        elif self._file_present(path) and (
+                            cancelling or isinstance(_legacy_lexical_marker(data), OutboxEvent)
+                        ):
                             # Cancellation stopped before deleting the live event.
                             # Restore its lexical tracking, including DLQ processing.
                             self._client.mv(path, f"{queue}/{event_id}.json")
@@ -234,6 +244,7 @@ class OutboxStore:
         try:
             self._remove_lexical_entry(node_uri, event_id + ".json")
             self._remove_lexical_entry(node_uri, prepared_memory_name(event_id))
+            self._remove_lexical_entry(node_uri, _cancel_marker_name(event_id))
         except Exception:
             logger.warning("Could not remove lexical pending event %s", event_id, exc_info=True)
 
@@ -320,18 +331,28 @@ class OutboxStore:
                     )
                 yield self.try_acquire(event, node_uri, worker_id)
 
-    def _write_processing_file(
-        self, path: str, data: bytes, event: OutboxEvent, node_uri: str, *, replace_existing: bool = False,
-    ) -> None:
-        self.ensure_processing_owned(event, node_uri)
-        lease = getattr(event, "_outbox_processing_lease", None)
-        if lease is None:
-            self._client.write(path, data)
-            return
+    def _stage_leased_file(self, lease, data: bytes, ensure_owned: Callable[[], None]) -> str:
+        """Takeover removes this owner's rename source even after the final check."""
+        ensure_owned()
         temporary = f"{lease.outbox_directory}/.outbox-{uuid.uuid4().hex}.json"
         try:
             self._client.write(temporary, data)
+            ensure_owned()
+        except Exception:
+            self._rm_if_present(temporary)
+            raise
+        return temporary
+
+    def _write_processing_file(
+        self, path: str, data: bytes, event: OutboxEvent, node_uri: str, *, replace_existing: bool = False,
+    ) -> None:
+        lease = getattr(event, "_outbox_processing_lease", None)
+        if lease is None:
             self.ensure_processing_owned(event, node_uri)
+            self._client.write(path, data)
+            return
+        temporary = self._stage_leased_file(lease, data, lambda: self.ensure_processing_owned(event, node_uri))
+        try:
             try:
                 self._client.mv(temporary, path)
             except AGFSClientError as exc:
@@ -881,24 +902,15 @@ class OutboxStore:
         lease = leases.get(self._processing_key(node_uri)) if leases else None
         self._ensure_outbox_directory(outbox_dir)
         event_path = f"{outbox_dir}/{event_id}.json"
-        if lease is not None:
-            # Takeover removes this owner's directory, fencing the rename even
-            # if the lease expires between the last ownership check and mv.
-            lease.ensure_owned()
-            temp_path = f"{lease.outbox_directory}/.outbox-{uuid.uuid4().hex}.json"
-        else:
-            temp_path = f"{outbox_dir}/.tmp_{event_id}.json"
-
-        # Write to temporary file first
         try:
-            self._client.write(temp_path, event_bytes)
+            if lease is not None:
+                temp_path = self._stage_leased_file(lease, event_bytes, lease.ensure_owned)
+            else:
+                temp_path = f"{outbox_dir}/.tmp_{event_id}.json"
+                self._client.write(temp_path, event_bytes)
         except Exception as e:
-            # Temp write failed - no state change
-            logger.error("Failed to write temp outbox event %s: %s", event_id, e)
+            logger.error("Failed to stage outbox event %s: %s", event_id, e)
             raise
-
-        if lease is not None:
-            lease.ensure_owned()
 
         # Move to the final path.  AGFS exposes same-backend atomic rename as
         # ``mv``; a direct final write would expose a partially written event.
@@ -1029,13 +1041,15 @@ class OutboxStore:
         self._rm_if_present(self._uri_to_agfs_path(uri) + ".outbox/" + name)
         queue = self._node_lexical_queue(uri)
         source = f"{queue}/{event_id}.json"
+        cancellation = f"{queue}/{_cancel_marker_name(event_id)}"
         if self._file_present(source):
-            # The existing preparation name blocks readiness but cannot replay.
-            # Keep the full event so an interrupted cancellation can be reconciled.
+            # Keep the original event bytes and distinguish cancellation by name.
+            self._rm_if_present(cancellation)
             self._rm_if_present(f"{queue}/{name}")
-            self._client.mv(source, f"{queue}/{name}")
+            self._client.mv(source, cancellation)
         self._rm_if_present(event_path)
-        self._rm_if_present(f"{queue}/{name}")
+        if not self._rm_if_present(cancellation):
+            self._rm_if_present(f"{queue}/{name}")  # Legacy cancellation marker.
 
     def is_event_current(self, event_id: str, node_uri: str | None = None) -> bool:
         """Return whether an event remains live and is not suppressed by a tombstone."""

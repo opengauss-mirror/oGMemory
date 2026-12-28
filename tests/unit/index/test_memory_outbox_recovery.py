@@ -349,7 +349,8 @@ def test_lexical_configuration_change_preserves_committed_event(partial_lexical_
 
 @pytest.mark.parametrize("retry_cancel", [True, False])
 @pytest.mark.parametrize("lost_response", [False, True])
-def test_interrupted_cancellation_keeps_live_work_tracked(monkeypatch, retry_cancel, lost_response):
+@pytest.mark.parametrize("legacy", [False, True])
+def test_interrupted_cancellation_keeps_live_work_tracked(monkeypatch, retry_cancel, lost_response, legacy):
     client, fs, _ = make_runtime()
     ctx = request_context()
     observer = OutboxStore(client, fs, invalidate_lexical_scopes=Mock())
@@ -380,7 +381,13 @@ def test_interrupted_cancellation_keeps_live_work_tracked(monkeypatch, retry_can
         fault.setattr(client, "rm", unavailable)
         with pytest.raises(OSError, match="node cleanup unavailable"):
             OutboxStore(client, AGFSContextFS(client)).cancel_pending_upserts(uri)
-    assert client.read(f"{queue}/{prepared_memory_name(event.event_id)}") == published
+    marker = f"{queue}/.cancel-{event.event_id}.json"
+    assert client.read(marker) == published
+    assert observer._lexical_queue_entries(ctx.account_id) == {f".cancel-{event.event_id}.json"}
+    if legacy:
+        # Previous versions moved the same complete event to the preparation path.
+        client.mv(marker, f"{queue}/{prepared_memory_name(event.event_id)}")
+        assert client.read(f"{queue}/{prepared_memory_name(event.event_id)}") == published
     assert observer.projection_is_quiescent(account_id=ctx.account_id) is False
     restored = OutboxStore(client, AGFSContextFS(client), invalidate_lexical_scopes=Mock())
     assert restored.count_unfinished(ctx.account_id)["total"] == 1
@@ -409,7 +416,7 @@ def test_poll_retires_interrupted_cleanup_without_republishing(monkeypatch):
     api = MemoryWriteAPI(fs, NoModel(), store, directory_summary_enabled=False)
     uri = api.write_memory(memory("receiver"), ctx)["target_uri"]
     (_, event), = store.list_pending(ctx.account_id)
-    marker = f"{store._lexical_queue(ctx.account_id)}/{prepared_memory_name(event.event_id)}"
+    marker = f"{store._lexical_queue(ctx.account_id)}/.cancel-{event.event_id}.json"
     remove = client.rm
 
     def unavailable(path, **kwargs):
