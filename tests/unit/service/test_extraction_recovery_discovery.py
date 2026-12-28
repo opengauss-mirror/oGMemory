@@ -6,6 +6,7 @@ from unittest.mock import Mock
 
 import pytest
 
+from core.errors import MaintenanceError, ServiceStoppingError
 from core.models import ContextNode, RequestContext
 from core.write_contract import OUTCOMES_KEY
 from fs.agfs_adapter.agfs_context_fs import AGFSContextFS
@@ -189,3 +190,38 @@ def test_later_account_recovers_while_first_account_reconnects():
 
     assert recovered.account_id == "ready"
     assert task["id"] == "archive-source"
+
+
+def pending_row(session_id):
+    node = state(RequestContext("tenant", "reader", "agent", session_id, "trace"))
+    node.metadata[DISCOVERY_KEY]["projection_pending"] = True
+    return {"uri": node.uri, "owner_space": node.owner_space, "metadata": node.metadata}
+
+
+@pytest.mark.parametrize("error", [MaintenanceError("business process is stopping"), OSError("storage offline")])
+def test_projection_failures_still_log_and_preserve_retry_tasks(error, caplog):
+    class Storage:
+        def scan_session_recovery(self, account_id, **kwargs):
+            return [pending_row("source")], None
+
+    refresh = Mock(side_effect=error)
+    discover = ExtractionRecoveryDiscovery(Storage, lambda: ["tenant"], projection_handler=refresh)
+    assert discover()[0][1]["id"] == "archive-source"
+    assert "Cannot refresh write projection receipts" in caplog.text
+    assert any(record.exc_info and record.exc_info[1] is error for record in caplog.records)
+
+
+def test_shutdown_mid_page_does_not_advance_cursor_or_queue_partial_results(caplog):
+    cursors = []
+
+    class Storage:
+        def scan_session_recovery(self, account_id, *, cursor, limit):
+            cursors.append(cursor)
+            return [pending_row("first"), pending_row("second")], "next"
+
+    refresh = Mock(side_effect=[None, ServiceStoppingError(), None, None])
+    discover = ExtractionRecoveryDiscovery(Storage, lambda: ["tenant"], projection_handler=refresh)
+    assert discover() == []
+    assert [ctx.session_id for ctx, _ in discover()] == ["first", "second"]
+    assert cursors == [None, None]
+    assert not caplog.records
