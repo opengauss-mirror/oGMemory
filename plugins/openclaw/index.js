@@ -507,6 +507,10 @@ function writeSourceAccepted(result) {
     && ["BUFFERED", "CHECKPOINTED", "ARCHIVED", "RAW_ARCHIVED"].includes(result.source_status);
 }
 
+function writeRequestAccepted(result, expectedRequestId) {
+  return writeSourceAccepted(result) && result.request_id === expectedRequestId;
+}
+
 function writeRequestNeedsPoll(result) {
   return result.retry_action === "poll"
     || (degradedSourceArchived(result) && result.projection_status === "PENDING");
@@ -663,7 +667,7 @@ export async function callHttp(baseUrl, method, params, cfg = {}) {
       if (result.retry_action) result.retryable = result.retry_action === "retry_same_request";
     }
     if (acceptOnly) {
-      if (writeSourceAccepted(result) && result.request_id === params.clientRequestId) return result;
+      if (writeRequestAccepted(result, params.clientRequestId)) return result;
       return {
         ...result, ok: false, accepted: false, retryable: true,
         observation_status: "OBSERVATION_RECEIPT_UNCONFIRMED",
@@ -2193,7 +2197,7 @@ export default {
 
     const sessionFlushers = new Map();
     api.on("session_end", async (event, ctx) => {
-      const sessionId = event?.sessionId || ctx?.sessionId || "";
+      const sessionId = firstNonEmptyString(event?.sessionId, ctx?.sessionId);
       if (!sessionId) {
         sessionAgents.forget(event, ctx);
         return;
@@ -2201,18 +2205,10 @@ export default {
       const reason = event?.reason || "unknown";
       const deleteRequested = reason === "deleted";
 
-      const savedIdentity = sessionIdentities.get(sessionId);
-      const identity = {
-        accountId: cfg.accountId,
-        userId: cfg.userId,
-        ...savedIdentity,
-        agentId: sessionAgents.resolve(event, ctx),
-      };
-      sessionAgents.forget(event, ctx);
       console.log(
         `[og-memory] session_end dispose called, sessionId=${sessionId}, reason=${reason}`,
       );
-      let disposeResult;
+      let flushed = false;
       try {
         const flush = sessionFlushers.get(sessionId);
         if (flush) {
@@ -2223,18 +2219,28 @@ export default {
             );
           }
         }
-        disposeResult = await disposeWithRetry(call, { sessionId, ...identity });
+        flushed = true;
       } catch (err) {
-        console.error(
-          `[og-memory] session_end dispose failed, sessionId=${sessionId}: ${err.message}`,
-        );
+        console.error(`[og-memory] session_end flush failed, sessionId=${sessionId}: ${err.message}`);
+      }
+      // Capture the queued turn's identity before a reset can reuse the session key.
+      const sessionParams = {
+        sessionId,
+        accountId: cfg.accountId,
+        userId: cfg.userId,
+        ...sessionIdentities.get(sessionId),
+        agentId: sessionAgents.resolve(event, ctx),
+      };
+      sessionAgents.forget(event, ctx);
+      let disposeResult;
+      try {
+        if (flushed) disposeResult = await disposeWithRetry(call, sessionParams);
+      } catch (err) {
+        console.error(`[og-memory] session_end dispose failed, sessionId=${sessionId}: ${err.message}`);
       }
       try {
         if (deleteRequested) {
-          const deleteResult = await deleteSessionWithRetry(deleteSession, {
-            sessionId,
-            ...identity,
-          });
+          const deleteResult = await deleteSessionWithRetry(deleteSession, sessionParams);
           return { dispose: disposeResult, sessionDelete: deleteResult };
         }
         return disposeResult;
@@ -2250,6 +2256,12 @@ export default {
 
     api.registerContextEngine("og-memory-context-engine", () => {
       const instanceSessionIds = new Set();
+      const readOnlyTurns = new Map();
+      let readOnlyReceipts;
+      const clearReadOnlyTurn = (sessionId) => {
+        readOnlyTurns.get(sessionId)?.unsubscribe?.();
+        readOnlyTurns.delete(sessionId);
+      };
       const instanceSessionFlushers = new Map();
       const engineFirstViewLeaseId = randomUUID();
       const instanceFirstViewLeases = new Map();
@@ -2262,6 +2274,14 @@ export default {
       const maxAfterTurnGovernanceRetries = 1;
       const afterTurnFlushChains = new Map();
 
+      const resolveTurnSessionId = (params, admission = params.admission) => firstNonEmptyString(
+        params.sessionId,
+        admission?.sessionId,
+        params.sessionTarget?.sessionId,
+      );
+      const normalizeTurnAnchor = (anchor) => typeof anchor?.sessionId === "string"
+        ? { ...anchor, sessionId: anchor.sessionId.trim() }
+        : anchor;
       const afterTurnSessionKey = (params = {}) => firstNonEmptyString(
         params.sessionId,
         params.sessionKey,
@@ -2274,21 +2294,7 @@ export default {
         ? writeSourceAccepted(result)
         : degradedWriteSettled(result) || Boolean(result && result.ok !== false
           && !["DEGRADED", "FAILED", "NEEDS_CONFIRMATION"].includes(result.request_status));
-      const enqueuePendingAfterTurn = (params) => {
-        const sessionKey = afterTurnSessionKey(params);
-        if (!sessionKey) return false;
-        let snapshot;
-        try {
-          // Retry the exact JSON Turn snapshot that was append-only attested.
-          // OpenClaw can mutate nested content blocks in place after this hook.
-          snapshot = JSON.parse(JSON.stringify(params));
-        } catch (error) {
-          console.error(
-            `[og-memory] cannot queue non-JSON after_turn Turn snapshot for `
-              + `session=${sessionKey}: ${error.message}`,
-          );
-          return false;
-        }
+      const enqueuePendingAfterTurn = (sessionKey, snapshot) => {
         const queue = pendingAfterTurns.get(sessionKey) || [];
         const checkpointKey = afterTurnCheckpointKey(snapshot);
         const existing = checkpointKey
@@ -2315,10 +2321,8 @@ export default {
           );
         }
         pendingAfterTurns.set(sessionKey, queue);
-        return true;
       };
-      const flushPendingAfterTurns = async (sessionKey) => {
-        const queue = pendingAfterTurns.get(sessionKey) || [];
+      const drainAfterTurns = async (sessionKey, queue) => {
         let lastResult = null;
         while (queue.length) {
           const attempted = queue[0];
@@ -2424,9 +2428,16 @@ export default {
           }
           break;
         }
-        if (queue.length) pendingAfterTurns.set(sessionKey, queue);
-        else pendingAfterTurns.delete(sessionKey);
         return lastResult;
+      };
+      const flushPendingAfterTurns = async (sessionKey) => {
+        const queue = pendingAfterTurns.get(sessionKey);
+        if (!queue) return null;
+        const result = await drainAfterTurns(sessionKey, queue);
+        if (!queue.length && pendingAfterTurns.get(sessionKey) === queue) {
+          pendingAfterTurns.delete(sessionKey);
+        }
+        return result;
       };
       const serializeAfterTurnFlush = (sessionKey, operation) => {
         const previous = afterTurnFlushChains.get(sessionKey) || Promise.resolve();
@@ -2448,7 +2459,8 @@ export default {
         }
         instanceFirstViewLeases.delete(sessionKey);
       };
-      const flushAndClearSession = async (sessionKey) => {
+      // Host commits occupy the chain even when the legacy retry queue is empty.
+      const flushAndClearSession = (sessionKey) => serializeAfterTurnFlush(sessionKey, async () => {
         let pendingResult = null;
         if (sessionKey && pendingAfterTurns.has(sessionKey)) {
           // afterTurn already made the initial request. Cleanup consumes the
@@ -2460,10 +2472,7 @@ export default {
               && pendingAfterTurns.has(sessionKey);
             retry += 1
           ) {
-            pendingResult = await serializeAfterTurnFlush(
-              sessionKey,
-              () => flushPendingAfterTurns(sessionKey),
-            );
+            pendingResult = await flushPendingAfterTurns(sessionKey);
             if (
               pendingAfterTurns.has(sessionKey)
               && pendingResult?.retryable !== true
@@ -2494,9 +2503,10 @@ export default {
           sessionFlushers.delete(sessionKey);
         }
         instanceSessionFlushers.delete(sessionKey);
+        clearReadOnlyTurn(sessionKey);
         instanceSessionIds.delete(sessionKey);
         return { ok: true };
-      };
+      });
       const registerInstanceSession = (sessionKey) => {
         if (!sessionKey) return;
         instanceSessionIds.add(sessionKey);
@@ -2522,12 +2532,124 @@ export default {
         instanceSessionIds.clear();
       };
 
+      async function handleAfterTurn(params, { hostManaged }) {
+        const method = hostManaged ? "commitTurn" : "afterTurn";
+        params = withSessionAgent(params);
+        if (isHeartbeatContextRun(params)) return;
+        const messages = params?.messages || [];
+        const filtered = withoutHeartbeatTurns(
+          messages,
+          params?.prePromptMessageCount,
+        );
+        if (
+          filtered.messages.length < messages.length
+          && filtered.messages.length <= filtered.prefixCount
+        ) return;
+        const lifecycleParams = filtered.messages.length === messages.length
+          ? params
+          : {
+              ...params,
+              messages: filtered.messages,
+              prePromptMessageCount: filtered.prefixCount,
+            };
+        if (
+          cfg.toolResultExternalizationEnabled
+          && cfg.toolResultFirstViewExternalizationEnabled
+        ) {
+          const completedSessionKey = afterTurnSessionKey(lifecycleParams);
+          if (completedSessionKey) {
+            const leases = instanceFirstViewLeases.get(completedSessionKey);
+            if (leases) {
+              for (const leaseKey of leases.values()) {
+                clearFirstViewSessionContext(completedSessionKey, leaseKey);
+              }
+              instanceFirstViewLeases.delete(completedSessionKey);
+            }
+          }
+        }
+        // Session cleanup still needs the host identity when capture is disabled.
+        const identity = {
+          accountId: lifecycleParams?.accountId || cfg.accountId,
+          userId: lifecycleParams?.userId || cfg.userId,
+          agentId: lifecycleParams?.agentId || cfg.agentId,
+        };
+        if (lifecycleParams?.sessionId) {
+          sessionAgents.retain(lifecycleParams.sessionId);
+          sessionIdentities.set(lifecycleParams.sessionId, identity);
+        }
+        // Only capture work is skipped; local lifecycle bookkeeping remains active.
+        if (!cfg.autoCapture || !filtered.messages.length) return;
+        const semanticTurn = semanticTrackingEnabled
+          ? semanticTurnTracker.update(lifecycleParams)
+          : null;
+        const semanticParams = withSemanticTurnParams(
+          lifecycleParams,
+          semanticTurn,
+          semanticTrackingEnabled,
+        );
+        const externalizationParams = withExternalizationSemanticTurnModeParams(
+          semanticParams,
+          cfg.toolResultExternalizationEnabled,
+        );
+
+        const currentSessionKey = (
+          cfg.toolResultExternalizationEnabled
+        )
+          ? afterTurnSessionKey(lifecycleParams)
+          : firstNonEmptyString(lifecycleParams?.sessionId);
+        if (currentSessionKey) {
+          registerInstanceSession(currentSessionKey);
+        }
+
+        console.log(`[og-memory] ${method} called, sessionId=${lifecycleParams?.sessionId || "unknown"}, messages=${filtered.messages.length}, userId=${lifecycleParams?.userId || cfg.userId || "(none)"}`);
+
+        // Always route through server's after_turn endpoint
+        // It handles: session buffer → memory extraction → write AGFS → index → archive
+        const enhancedParams = {
+          ...withOgmemSourceParams(externalizationParams, cfg.toolResultExternalizationEnabled),
+          ...identity,
+          commitTokenThreshold: cfg.commitTokenThreshold,
+          wait: hostManaged ? false : !isAfterTurnAcceptOnly(lifecycleParams),
+        };
+
+        if (cfg.toolResultExternalizationEnabled) {
+          semanticTurnTracker.enqueue(lifecycleParams, semanticTurn);
+        }
+        const sessionKey = afterTurnSessionKey(enhancedParams);
+        if (!hostManaged && (!sessionKey || (!cfg.toolResultExternalizationEnabled && enhancedParams.wait))) {
+          return call("after_turn", enhancedParams);
+        }
+        // Snapshot before waiting for earlier writes. OpenClaw may mutate nested blocks.
+        let snapshot;
+        try {
+          snapshot = JSON.parse(JSON.stringify(enhancedParams));
+        } catch (error) {
+          console.error(`[og-memory] cannot queue non-JSON after_turn Turn snapshot for session=${sessionKey}: ${error.message}`);
+          return { ok: false, retryable: false, status: "invalid_after_turn_payload" };
+        }
+        if (!hostManaged) {
+          enqueuePendingAfterTurn(sessionKey, snapshot);
+          return serializeAfterTurnFlush(sessionKey, () => flushPendingAfterTurns(sessionKey));
+        }
+        // commitTurn already owns the session queue. Keep its retries local to this snapshot.
+        const queue = [{ params: snapshot, attempts: 0, checkpointKey: snapshot.clientRequestId }];
+        let result;
+        for (let attempt = 0; queue.length && attempt <= maxAfterTurnGovernanceRetries; attempt++) {
+          result = await drainAfterTurns(sessionKey, queue);
+        }
+        return result;
+      }
+
       return ({
       info: {
         id: "og-memory-context-engine",
         name: "oG-Memory Context Engine",
         version: "1.0.0",
         ownsCompaction: cfg.compactTakeoverEnabled,
+        transcriptSemantics: {
+          currentTurnFence: "before-current-turn-entry-v1",
+          turnAdvancementIdempotency: "atomic-idempotent-v1",
+        },
       },
 
       async ingest(params) {
@@ -2541,11 +2663,23 @@ export default {
       },
 
       async assemble(params) {
-        params = withSessionAgent(params);
+        const sessionId = resolveTurnSessionId(params);
+        params = withSessionAgent(sessionId ? { ...params, sessionId } : params);
         const messages = params?.messages || [];
         const sessionKey = afterTurnSessionKey(params);
         if (sessionKey) {
           registerInstanceSession(sessionKey);
+        }
+        if (!cfg.autoCapture && sessionId && api.runtime?.events?.onSessionTranscriptUpdate) {
+          // assemble has no advancement key. Match the live assistant entry to
+          // the host's terminal anchor instead of acknowledging the whole session.
+          clearReadOnlyTurn(sessionId);
+          const turn = { sessionKey: params.sessionKey ?? params.sessionTarget?.sessionKey };
+          turn.unsubscribe = api.runtime.events.onSessionTranscriptUpdate(({ target, message, messageId }) => {
+            if (firstNonEmptyString(target?.sessionId) !== sessionId || target.sessionKey !== turn.sessionKey) return;
+            if (message?.role === "assistant") turn.entryId = messageId;
+          });
+          readOnlyTurns.set(sessionId, turn);
         }
         if (
           cfg.toolResultExternalizationEnabled
@@ -2670,105 +2804,63 @@ export default {
         });
       },
 
-      async afterTurn(params) {
-        params = withSessionAgent(params);
-        if (isHeartbeatContextRun(params)) return;
-        const messages = params?.messages || [];
-        const filtered = withoutHeartbeatTurns(
-          messages,
-          params?.prePromptMessageCount,
-        );
-        if (
-          filtered.messages.length < messages.length
-          && filtered.messages.length <= filtered.prefixCount
-        ) return;
-        const lifecycleParams = filtered.messages.length === messages.length
-          ? params
-          : {
-              ...params,
-              messages: filtered.messages,
-              prePromptMessageCount: filtered.prefixCount,
-            };
-        if (
-          cfg.toolResultExternalizationEnabled
-          && cfg.toolResultFirstViewExternalizationEnabled
-        ) {
-          const completedSessionKey = afterTurnSessionKey(lifecycleParams);
-          if (completedSessionKey) {
-            const leases = instanceFirstViewLeases.get(completedSessionKey);
-            if (leases) {
-              for (const leaseKey of leases.values()) {
-                clearFirstViewSessionContext(completedSessionKey, leaseKey);
+      async commitTurn({ advancementKey, admission, terminal, ...params }) {
+        if (typeof advancementKey !== "string" || !advancementKey.trim()) {
+          throw new Error("Missing OpenClaw turn advancement key");
+        }
+        const sessionId = resolveTurnSessionId(params, admission);
+        if (!sessionId) throw new Error("Missing OpenClaw session ID");
+        // Normalize each anchor independently for both matching and receipt fingerprints.
+        admission = normalizeTurnAnchor(admission);
+        terminal = normalizeTurnAnchor(terminal);
+        const clientRequestId = "oc-" + createHash("sha256").update(advancementKey).digest("hex");
+        // The host can replay a committed turn in a new engine, even after
+        // capture resumes, if completing its outbox entry failed.
+        readOnlyReceipts ??= api.runtime?.state?.openKeyedStoreV2?.({
+          namespace: "readonly-turn-receipts",
+          retention: "retained",
+        });
+        const turn = readOnlyTurns.get(sessionId);
+        const fingerprint = readOnlyReceipts && runtimeMessageFingerprint({ sessionId, admission, terminal });
+        const currentReadOnly = !cfg.autoCapture && turn?.entryId && terminal?.entryId === turn.entryId
+          && terminal.sessionId === sessionId && terminal.sessionKey === turn.sessionKey
+          && admission?.sessionId === sessionId && admission.logicalTurnId === advancementKey;
+        const input = {
+          ...structuredClone(params),
+          sessionId,
+          agentId: firstNonEmptyString(admission?.agentId, params.sessionTarget?.agentId, params.agentId),
+          prePromptMessageCount: 0,
+          clientRequestId,
+        };
+        // Reserve the session order before any asynchronous receipt lookup.
+        registerInstanceSession(sessionId);
+        return serializeAfterTurnFlush(sessionId, async () => {
+          if (readOnlyReceipts) {
+            // A later assemble can replace the listener, not the evidence verified at enqueue.
+            if (currentReadOnly && await readOnlyReceipts.registerIfAbsent(clientRequestId, fingerprint)) {
+              if (readOnlyTurns.get(sessionId) === turn) clearReadOnlyTurn(sessionId);
+            } else {
+              const previous = await readOnlyReceipts.lookup(clientRequestId);
+              if (previous === fingerprint) return { status: "duplicate" };
+              if (previous !== undefined) throw new Error("Conflicting OpenClaw read-only turn receipt");
+              if (!cfg.autoCapture) {
+                throw new Error("Cannot confirm a replayed OpenClaw turn while capture is disabled");
               }
-              instanceFirstViewLeases.delete(completedSessionKey);
             }
+          } else if (!cfg.autoCapture) {
+            throw new Error("OpenClaw read-only receipt store unavailable");
           }
-        }
-        // Session cleanup still needs the host identity when capture is disabled.
-        const identity = {
-          accountId: lifecycleParams?.accountId || cfg.accountId,
-          userId: lifecycleParams?.userId || cfg.userId,
-          agentId: lifecycleParams?.agentId || cfg.agentId,
-        };
-        if (lifecycleParams?.sessionId) {
-          sessionAgents.retain(lifecycleParams.sessionId);
-          sessionIdentities.set(lifecycleParams.sessionId, identity);
-        }
-        // Only capture work is skipped; local lifecycle bookkeeping remains active.
-        if (!cfg.autoCapture || !filtered.messages.length) return;
-        const semanticTurn = semanticTrackingEnabled
-          ? semanticTurnTracker.update(lifecycleParams)
-          : null;
-        const semanticParams = withSemanticTurnParams(
-          lifecycleParams,
-          semanticTurn,
-          semanticTrackingEnabled,
-        );
-        const externalizationParams = withExternalizationSemanticTurnModeParams(
-          semanticParams,
-          cfg.toolResultExternalizationEnabled,
-        );
-
-        const currentSessionKey = (
-          cfg.toolResultExternalizationEnabled
-        )
-          ? afterTurnSessionKey(lifecycleParams)
-          : firstNonEmptyString(lifecycleParams?.sessionId);
-        if (currentSessionKey) {
-          registerInstanceSession(currentSessionKey);
-        }
-
-        console.log(`[og-memory] afterTurn called, sessionId=${lifecycleParams?.sessionId || "unknown"}, messages=${filtered.messages.length}, userId=${lifecycleParams?.userId || cfg.userId || "(none)"}`);
-
-        // Always route through server's after_turn endpoint
-        // It handles: session buffer → memory extraction → write AGFS → index → archive
-        const enhancedParams = {
-          ...withOgmemSourceParams(externalizationParams, cfg.toolResultExternalizationEnabled),
-          ...identity,
-          commitTokenThreshold: cfg.commitTokenThreshold,
-          wait: !isAfterTurnAcceptOnly(lifecycleParams),
-        };
-
-        if (cfg.toolResultExternalizationEnabled) {
-          semanticTurnTracker.enqueue(lifecycleParams, semanticTurn);
-        }
-        if (cfg.toolResultExternalizationEnabled || isAfterTurnAcceptOnly(enhancedParams)) {
-          const sessionKey = afterTurnSessionKey(enhancedParams);
-          if (sessionKey && enqueuePendingAfterTurn(enhancedParams)) {
-            return serializeAfterTurnFlush(
-              sessionKey,
-              () => flushPendingAfterTurns(sessionKey),
-            );
+          const result = await handleAfterTurn(input, { hostManaged: true });
+          if (result === undefined) return { status: "committed" }; // Intentionally excluded from capture.
+          if (!writeRequestAccepted(result, clientRequestId)) {
+            throw new Error("oGMemory did not confirm the turn write");
           }
-          if (sessionKey) {
-            return {
-              ok: false,
-              retryable: false,
-              status: "invalid_after_turn_payload",
-            };
-          }
-        }
-        return call("after_turn", enhancedParams);
+          return { status: result.status === "duplicate" ? "duplicate" : "committed" };
+        });
+      },
+
+      afterTurn(params) {
+        return handleAfterTurn(params, { hostManaged: false });
       },
 
       async dispose() {
