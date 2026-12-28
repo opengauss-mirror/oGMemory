@@ -3430,7 +3430,12 @@ class AGFSContextFS:
         self._write_file(meta_path, json.dumps(meta, ensure_ascii=False, indent=2))
 
     def rollback_memory_archive(self, node: ContextNode, ctx: RequestContext) -> None:
-        """Undo a soft archive under the URI lease without rewriting the bound payload."""
+        """Restore metadata without rewriting the bound payload.
+
+        The caller must hold the directory identity lock, then the URI processing
+        lease, from before archive through rollback, and verify lease ownership
+        before calling. The identity lock excludes deletion and recreation.
+        """
         self._validate_write_access(node.uri, ctx)
         path = self._uri_to_agfs_path(node.uri)
         meta = self._read_existing_meta(path)

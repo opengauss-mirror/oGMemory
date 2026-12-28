@@ -29,6 +29,7 @@ from uuid import uuid4
 
 from billing.context import billing_scope, copy_billing_context
 from billing.models import MeterKey, QuotaDecision, QuotaExceededError
+from commit.memory_archive import archive_memory
 from commit.outbox_scope import capture_outbox_events, current_outbox_events
 from commit.write_receipts import WriteOutcomeUnknownError
 from core.errors import (
@@ -4650,48 +4651,7 @@ class MemoryService:
         if agent_scoped and role not in (Role.ADMIN, Role.ROOT):
             raise AuthorizationError("agent-scoped memory forget requires ADMIN or ROOT")
 
-        outbox = self._get_outbox_store(fs)
-        # Do not let recovery discard a preparation during a provisional archive.
-        bound = (node.metadata.get("_projection_event_id") and _HAS_AGFS
-                 and isinstance(fs, AGFSContextFS) and isinstance(outbox, OutboxStore))
-        with ExitStack() as locks:
-            if bound:
-                # Match ordinary writes: directory identity before URI projection.
-                locks.enter_context(fs.memory_identity_lock(stored_uri.rsplit("/", 1)[0], ctx))
-                lease = locks.enter_context(outbox.processing_lock(stored_uri, timeout_seconds=5))
-            original_node = fs.read_node(stored_uri, ctx) if bound else deepcopy(node)
-            if bound and original_node.metadata.get("_projection_event_id") != node.metadata["_projection_event_id"]:
-                from core.errors import ConcurrentModificationError
-
-                raise ConcurrentModificationError(stored_uri, node.metadata["version"], original_node.metadata["version"])
-            fs.archive_node(stored_uri, ctx)
-
-            outbox_event_id = None
-            if outbox is not None:
-                try:
-                    if original_node.metadata.get("agent_memory_version") == 1:
-                        from index.index_record_builder import agent_memory_index_ids
-                        event = outbox.register_archive(
-                            stored_uri, ctx, record_ids=agent_memory_index_ids(original_node),
-                        )
-                    else:
-                        event = outbox.register_archive(stored_uri, ctx)
-                    outbox_event_id = getattr(event, "event_id", None)
-                except Exception:
-                    try:
-                        if bound:
-                            lease.ensure_owned()
-                            fs.rollback_memory_archive(original_node, ctx)
-                        else:
-                            fs.write_node(original_node, ctx)
-                    except Exception as rollback_exc:
-                        logger.error(
-                            "forget_memory rollback failed after outbox registration error uri=%s: %s",
-                            stored_uri,
-                            rollback_exc,
-                            exc_info=True,
-                        )
-                    raise
+        outbox_event_id = archive_memory(fs, self._get_outbox_store(fs), node, ctx)
 
         self.get_audit_service().record(
             ctx.account_id,
