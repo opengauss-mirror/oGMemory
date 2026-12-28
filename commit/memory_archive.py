@@ -12,15 +12,12 @@ logger = get_logger(__name__)
 
 
 def _has_bound_projection(fs, outbox, node: ContextNode) -> bool:
-    if not node.metadata.get("_projection_event_id"):
-        return False
-
     try:
         from commit.outbox_store import OutboxStore
         from fs.agfs_adapter import AGFSContextFS
     except ImportError:  # AGFS is optional.
         return False
-    return isinstance(fs, AGFSContextFS) and isinstance(outbox, OutboxStore)
+    return isinstance(fs, AGFSContextFS) and isinstance(outbox, OutboxStore) and fs.has_bound_projection(node)
 
 
 def archive_memory(fs: ContextFS, outbox, node: ContextNode, ctx: RequestContext) -> str | None:
@@ -33,7 +30,7 @@ def archive_memory(fs: ContextFS, outbox, node: ContextNode, ctx: RequestContext
             locks.enter_context(fs.memory_identity_lock(uri.rsplit("/", 1)[0], ctx))
             lease = locks.enter_context(outbox.processing_lock(uri, timeout_seconds=5))
             original = fs.read_node(uri, ctx)
-            if original.metadata.get("_projection_event_id") != node.metadata["_projection_event_id"]:
+            if not fs.matches_projection_binding(node, original.metadata):
                 raise ConcurrentModificationError(uri, node.metadata["version"], original.metadata["version"])
         else:
             original = deepcopy(node)

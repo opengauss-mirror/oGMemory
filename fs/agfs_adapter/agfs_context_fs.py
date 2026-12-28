@@ -3429,6 +3429,14 @@ class AGFSContextFS:
         meta["updated_at"] = now
         self._write_file(meta_path, json.dumps(meta, ensure_ascii=False, indent=2))
 
+    @staticmethod
+    def has_bound_projection(node: ContextNode) -> bool:
+        return bool(node.metadata.get("_projection_event_id"))
+
+    def matches_projection_binding(self, node: ContextNode, metadata: Mapping) -> bool:
+        return (self.has_bound_projection(node)
+                and metadata.get("_projection_event_id") == node.metadata["_projection_event_id"])
+
     def rollback_memory_archive(self, node: ContextNode, ctx: RequestContext) -> None:
         """Restore metadata without rewriting the bound payload.
 
@@ -3443,8 +3451,7 @@ class AGFSContextFS:
         expected = version + int(self.dreaming_enabled)
         if (meta.get("uri") != node.uri or meta.get("context_type") != "MEMORY"
                 or meta.get("status") != NodeStatus.ARCHIVED.value or meta.get("version") != expected
-                or not node.metadata.get("_projection_event_id")
-                or meta.get("_projection_event_id") != node.metadata["_projection_event_id"]
+                or not self.matches_projection_binding(node, meta)
                 or self.is_tombstoned(node.uri, ctx)):
             raise ConcurrentModificationError(node.uri, expected, meta.get("version", 0))
         meta.update(status=NodeStatus.ACTIVE.value, version=version, updated_at=node.metadata["updated_at"])
