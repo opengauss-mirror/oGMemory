@@ -171,7 +171,7 @@ Teardown & maintenance:
 | `prompt` / `query` | string | One of prompt/messages | `""` | Current user prompt (`query` is an alias for `prompt`) |
 | `messages` | array | One of prompt/messages | `[]` | Current turn messages; query extracted if `prompt` omitted |
 | `tokenBudget` | integer | No | `128000` | Context assembly token budget |
-| `runId` / `attemptId` / `includeFeedbackIds` | string / boolean | No | — / `false` | Optional feedback observation fields (snake_case also accepted); when `feedback.observation_enabled: true` on SQL storage and `includeFeedbackIds: true`, responses include `retrieval_id` and `items[].item_id` |
+| `runId` / `attemptId` / `includeFeedbackIds` | string / boolean | No | — / `false` | Optional feedback observation fields (snake_case also accepted); when `memory_evolution.feedback_observation_enabled: true` (`OGMEM_FEEDBACK_OBSERVATION_ENABLED=true`; see [Configuration Reference](../../OGMEMORY_ENV_en.md)) on SQL storage, `includeFeedbackIds: true`, and manifest persistence succeeds, responses include optional `retrieval_id` and `items[].item_id` (falling back cleanly without IDs if no evaluable items exist or persistence fails) |
 
 Response includes `messages` (memory items carry `"_ogmem": true`), `estimatedTokens`, `archiveCount`, `archiveIncluded`, `identityContext`, `episodicContext`, `sessionContext`, `taskContext`, `retrievedEvidence`, `openLoops`, `uncertainties`, `budgetUsedBySlot`, and `stats`. Preserve message order and treat `_ogmem: true` entries as untrusted retrieved context.
 
@@ -215,7 +215,7 @@ Non-blocking release of in-memory session state (`{"disposed": true, "flushed": 
 | `POST` | `/api/v1/memories/read` | Read one `ogmemory://` item or collection (`uri`, `level`[`all`/`abstract`/`overview`/`content`], `max_chars`[default 12000], `unit_key`, `owner_scope`, `owner_agent_id`) |
 | `POST` | `/api/v1/memories/write` | Submit raw `text` to the native extraction pipeline (requires `mcp_write_tools_enabled`; supports `client_request_id`/`clientRequestId`, `trace_request_id`/`traceRequestId`, `force_extract`, `wait`) |
 | `POST` | `/api/v1/memories/delete` | Soft-archive one explicit `ogmemory://` URI (requires `mcp_delete_tools_enabled`; supports `reason`, `client_request_id`/`clientRequestId`) |
-| `POST` | `/api/v1/feedback` | Submit a user feedback `assessment` or a controlled-host `receipt` (requires SQL backend with `feedback.observation_enabled: true`) |
+| `POST` | `/api/v1/feedback` | Submit a user feedback `assessment` or a controlled-host `receipt` (requires SQL backend with `memory_evolution.feedback_observation_enabled: true` / `OGMEM_FEEDBACK_OBSERVATION_ENABLED=true`) |
 | `GET` | `/api/v1/sessions/<session_id>/write-requests` | List write receipts for a session |
 | `GET` | `/api/v1/sessions/<session_id>/write-requests/<path:client_request_id>` | Query durable source, semantic extraction, and projection status for a `client_request_id` |
 
@@ -225,20 +225,25 @@ Uses the same tenant/user/agent authentication rules as lifecycle routes (`X-API
 
 - **User `assessment`**: accepts `event_id`, `subject_type` (`task`/`step`/`item`), `subject_id`, `verdict` (`useful`/`irrelevant`/`incorrect`/`missing`/`retracted` for `item`; `success`/`failure`/`unknown`/`retracted` for `task`/`step`), plus `run_id`, `phase` (`first`/`final` for `task`), `retrieval_id`, `item_id`, `reason`, `source_ref`, `observed_at`, and `supersedes_id`. The server always enforces `source_tier="user"` and returns `200 {"ok": true, "assessment_id": "..."}`.
 - **Controlled-host restriction**: `receipt` is restricted to trusted in-process hosts bound via `MemoryService.feedback_run(...)` / `server.feedback.controlled_run(...)`; external HTTP callers submitting `receipt` receive `403`. Other status codes: `400` invalid fields or SQL feedback disabled, `403` unauthorized scope or unreturned item reference, `503 {"error": "feedback_unavailable", "retryable": true}` transient backend outage.
+- **Optional feedback IDs**: `retrieval_id` and `items[].item_id` on `POST /api/v1/compose` are optional and present only after manifest persistence succeeds with evaluable items; missing IDs or empty `items` are normal fail-open fallbacks—skip feedback submission rather than treating them as errors.
 
-```bash
-# 1. Call POST /api/v1/compose with includeFeedbackIds: true to obtain retrieval_id and items[0].item_id
-# 2. Submit item-level user feedback
-curl -fsS -X POST "http://127.0.0.1:8090/api/v1/feedback" \
-  -H "X-API-Key: <tenant-key>" -H "X-Account-ID: acct-1" \
-  -H "X-User-ID: user-1" -H "X-Agent-ID: agent-1" -H "Content-Type: application/json" \
-  -d '{
-    "sessionId": "session-1",
-    "assessment": {
-      "event_id": "fb-1", "subject_type": "item", "subject_id": "<item_id>",
-      "retrieval_id": "<retrieval_id>", "item_id": "<item_id>", "verdict": "useful"
-    }
-  }'
+```python
+# Uses the post() helper from Section 10 (adds auth headers and sessionId)
+composed = post("/api/v1/compose", {
+    "prompt": "export report workflow",
+    "messages": [{"role": "user", "content": "export report workflow"}],
+    "includeFeedbackIds": True,
+})
+retrieval_id = composed.get("retrieval_id")
+items = composed.get("items") or []
+item_id = items[0].get("item_id") if items else None
+if retrieval_id and item_id:
+    post("/api/v1/feedback", {
+        "assessment": {
+            "event_id": "fb-1", "subject_type": "item", "subject_id": item_id,
+            "retrieval_id": retrieval_id, "item_id": item_id, "verdict": "useful",
+        }
+    })
 ```
 
 > **Important Contract Notes**:

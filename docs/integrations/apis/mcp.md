@@ -85,7 +85,7 @@ oGMemory 提供 6 个工具集：`read-only`、`read-write`、`all`、`full`、`
 | 17 | `list_tool_result_artifacts` | 需开关 | 需开关 | 需开关 | 否 | 否 | 须开启 `tool_result_externalization.enabled: true` |
 | 18 | `read_tool_result_artifact` | 需开关 | 需开关 | 需开关 | 否 | 否 | 同上；按字节分页读取外置工具产物 |
 | 19 | `search_tool_result_artifacts` | 需开关 | 需开关 | 需开关 | 否 | 否 | 同上；检索外置工具产物的精确结构化片段 |
-| 20 | `ogm_submit_feedback` | 仅当 `enable_write_tools` | 是 | 是 | 否 | 否 | 需同时开启 `feedback.observation_enabled: true`（SQL 后端）；提交用户反馈或受控宿主回执 |
+| 20 | `ogm_submit_feedback` | 仅当 `enable_write_tools` | 是 | 是 | 否 | 否 | 需同时开启 `memory_evolution.feedback_observation_enabled: true`（等效环境变量 `OGMEM_FEEDBACK_OBSERVATION_ENABLED=true`，SQL 后端）；提交用户反馈或受控宿主回执 |
 
 ---
 
@@ -189,7 +189,7 @@ ogmem mcp --transport sse --host 0.0.0.0 --port 8191 --path /mcp
 
 #### `ogm_query_memory`
 
-语义召回跨会话记忆。参数：`query`（必填）、`types`（可选，须为 `ogmemory://types` 公布的类型）、`top_k`（默认 `5`，范围 `1–20`）、`score_threshold`（可选）、`use_scene`（可选布尔值，控制是否启用场景记忆）、`session_id`、`agent_id`，以及可选反馈观测参数 `run_id`、`attempt_id`、`include_feedback_ids`（默认 `false`；当服务端开启 `feedback.observation_enabled: true` 且为 SQL 存储时，设为 `true` 会在 `max_response_chars` 预算内返回 `retrieval_id` 与各命中项 `item_id`）。
+语义召回跨会话记忆。参数：`query`（必填）、`types`（可选，须为 `ogmemory://types` 公布的类型）、`top_k`（默认 `5`，范围 `1–20`）、`score_threshold`（可选）、`use_scene`（可选布尔值，控制是否启用场景记忆）、`session_id`、`agent_id`，以及可选反馈观测参数 `run_id`、`attempt_id`、`include_feedback_ids`（默认 `false`；当 SQL 后端开启 `memory_evolution.feedback_observation_enabled: true` / `OGMEM_FEEDBACK_OBSERVATION_ENABLED=true` 且召回清单持久化成功、响应未超出 `max_response_chars` 预算时，设为 `true` 才会附加可选字段 `retrieval_id` 与各命中项 `item_id`，详见[配置参考](../../OGMEMORY_ENV.md)）。
 
 > **`deterministic` 抽取模式**：当服务端启用 `memory.extraction.engine: deterministic` 且请求未指定 `types` 时，响应中的 `message_evidence` 会返回命中的原始消息、已核验事实及消息分组，常规记忆仍从 `hits` 返回（与 `POST /api/v1/memories/query` 共用同一契约）。
 
@@ -214,25 +214,30 @@ ogmem mcp --transport sse --host 0.0.0.0 --port 8191 --path /mcp
 
 #### `ogm_submit_feedback`
 
-在非 `code`/`search-edit` 工具集、开启写工具且服务端配置 `feedback.observation_enabled: true`（SQL 存储）时注册。参数：`session_id`（必填）、`assessment`（用户评估对象）或 `receipt`（注入回执对象，可选附带 `body`）、`agent_id`。
+在非 `code`/`search-edit` 工具集、开启写工具且服务端配置 `memory_evolution.feedback_observation_enabled: true`（等效环境变量 `OGMEM_FEEDBACK_OBSERVATION_ENABLED=true`，SQL 存储，见[配置参考](../../OGMEMORY_ENV.md)）时注册。参数：`session_id`（必填）、`assessment`（用户评估对象）或 `receipt`（注入回执对象，可选附带 `body`）、`agent_id`。
 
 - **`assessment` 字段**：`event_id`、`subject_type`（`task`/`step`/`item`）、`subject_id`、`verdict`（`item` 为 `useful`/`irrelevant`/`incorrect`/`missing`/`retracted`，`task`/`step` 为 `success`/`failure`/`unknown`/`retracted`），按需提供 `run_id`、`phase`（`task` 必填 `first`/`final`）、`retrieval_id`、`item_id`（`item` 必填且须为已返回命中项）、`reason`、`source_ref`、`observed_at`、`supersedes_id`。服务端强制写入 `source_tier="user"`。
 - **受控宿主限制**：`receipt` 仅允许已在同一进程内通过 `MemoryService.feedback_run(...)` / `server.feedback.controlled_run(...)` 绑定任务运行的受控宿主提交；普通外部 MCP 客户端提交 `receipt` 会被拒绝（`AccessDeniedError`）。
+- **无标识回退**：召回响应中的 `retrieval_id` 与 `item_id` 均为可选字段（清单落盘失败或响应预算不足时会省略并回退基础结果），客户端应先检查二者存在再提交评价，缺少标识时跳过提交。
 
 最小召回 → 反馈示例：
 
 ```python
-hits = await session.call_tool("ogm_query_memory", {
+res = await session.call_tool("ogm_query_memory", {
     "query": "导出报表步骤", "session_id": "s-1", "include_feedback_ids": True,
 })
-# 取出 structuredContent 中的 retrieval_id 与 hits[0]["item_id"]
-await session.call_tool("ogm_submit_feedback", {
-    "session_id": "s-1",
-    "assessment": {
-        "event_id": "fb-1", "subject_type": "item", "subject_id": item_id,
-        "retrieval_id": retrieval_id, "item_id": item_id, "verdict": "useful",
-    },
-})
+data = res.structured_content or {}
+hits = data.get("hits") or []
+retrieval_id = data.get("retrieval_id")
+item_id = hits[0].get("item_id") if hits else None
+if retrieval_id and item_id:
+    await session.call_tool("ogm_submit_feedback", {
+        "session_id": "s-1",
+        "assessment": {
+            "event_id": "fb-1", "subject_type": "item", "subject_id": item_id,
+            "retrieval_id": retrieval_id, "item_id": item_id, "verdict": "useful",
+        },
+    })
 ```
 
 #### `ogm_get_write_request_status`

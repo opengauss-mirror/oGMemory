@@ -133,10 +133,11 @@ memory.shutdown()
 
 ### 3.3 Feedback Submission & Controlled Host Runs (`submit_feedback` / `feedback_run`)
 
-When `feedback.observation_enabled: true` is enabled on a SQL backend, `MemoryService` exposes two feedback entrypoints:
+When `memory_evolution.feedback_observation_enabled: true` (`OGMEM_FEEDBACK_OBSERVATION_ENABLED=true`; see [Configuration Reference](../../OGMEMORY_ENV_en.md)) is enabled on a SQL backend, `MemoryService` exposes two feedback entrypoints:
 
 - `memory.submit_feedback({"_ctx": ctx, "assessment": ...})`: submits a user assessment (server enforces `source_tier="user"`) and returns `{"ok": True, "assessment_id": "..."}`.
 - `memory.feedback_run(ctx, registration, next_sequence, snapshot=None)` (wrapping `server.feedback.controlled_run`): trusted in-process host context manager that freezes the task run registration and binds the host scope. **Controlled-host restriction**: `receipt` payloads are accepted only inside an active `feedback_run` / `controlled_run` block; submitting `receipt` outside raises `AccessDeniedError`.
+- `retrieval_id` and `items[].item_id` returned by `compose(..., include_feedback_ids=True)` are optional (attached only when manifest persistence succeeds with evaluable items); skip submission cleanly when absent instead of treating it as an error.
 
 ```python
 composed = memory.compose({
@@ -144,14 +145,17 @@ composed = memory.compose({
     "messages": [{"role": "user", "content": "export report workflow"}],
     "include_feedback_ids": True,
 })
-item_id = composed["items"][0]["item_id"]
-memory.submit_feedback({
-    "_ctx": ctx,
-    "assessment": {
-        "event_id": "fb-1", "subject_type": "item", "subject_id": item_id,
-        "retrieval_id": composed["retrieval_id"], "item_id": item_id, "verdict": "useful",
-    },
-})
+retrieval_id = composed.get("retrieval_id")
+items = composed.get("items") or []
+item_id = items[0].get("item_id") if items else None
+if retrieval_id and item_id:
+    memory.submit_feedback({
+        "_ctx": ctx,
+        "assessment": {
+            "event_id": "fb-1", "subject_type": "item", "subject_id": item_id,
+            "retrieval_id": retrieval_id, "item_id": item_id, "verdict": "useful",
+        },
+    })
 ```
 
 ---

@@ -171,7 +171,7 @@ curl -fsS "$BASE/api/v1/admin/accounts/acct-1/roles" \
 | `prompt` / `query` | string | 二选一 | `""` | 当前用户问题（`query` 为 `prompt` 别名） |
 | `messages` | array | 二选一 | `[]` | 当前对话消息；未传 `prompt`/`query` 时自动提取查询 |
 | `tokenBudget` | integer | 否 | `128000` | 本轮上下文预算 |
-| `runId` / `attemptId` / `includeFeedbackIds` | string / boolean | 否 | 无 / `false` | 可选反馈观测参数（亦支持蛇形命名）；当 SQL 后端开启 `feedback.observation_enabled: true` 且 `includeFeedbackIds: true` 时返回 `retrieval_id` 与 `items[].item_id` |
+| `runId` / `attemptId` / `includeFeedbackIds` | string / boolean | 否 | 无 / `false` | 可选反馈观测参数（亦支持蛇形命名）；当 SQL 后端开启 `memory_evolution.feedback_observation_enabled: true`（等效环境变量 `OGMEM_FEEDBACK_OBSERVATION_ENABLED=true`，见[配置参考](../../OGMEMORY_ENV.md)）、`includeFeedbackIds: true` 且清单持久化成功时，响应才附加可选字段 `retrieval_id` 与 `items[].item_id`（无命中或落盘失败时回退为不含标识的基础响应） |
 
 请求示例：
 
@@ -238,7 +238,7 @@ curl -fsS "$BASE/api/v1/admin/accounts/acct-1/roles" \
 | `POST` | `/api/v1/memories/read` | 读取单条或集合 `ogmemory://` URI（参数：`uri`、`level`[`all`/`abstract`/`overview`/`content`]、`max_chars`[默认 12000]、`unit_key`、`owner_scope`、`owner_agent_id`） |
 | `POST` | `/api/v1/memories/write` | 提交原始 `text` 进入原生抽取流水线（须服务端开启 `mcp_write_tools_enabled`；支持 `client_request_id`/`clientRequestId`、`trace_request_id`/`traceRequestId`、`force_extract`、`wait`） |
 | `POST` | `/api/v1/memories/delete` | 软归档单条 `ogmemory://` 记忆 URI（须服务端开启 `mcp_delete_tools_enabled`；支持 `reason`、`client_request_id`/`clientRequestId`） |
-| `POST` | `/api/v1/feedback` | 提交用户反馈评估（`assessment`）或受控宿主注入回执（`receipt`）；需 SQL 存储且开启 `feedback.observation_enabled: true` |
+| `POST` | `/api/v1/feedback` | 提交用户反馈评估（`assessment`）或受控宿主注入回执（`receipt`）；需 SQL 存储且开启 `memory_evolution.feedback_observation_enabled: true`（`OGMEM_FEEDBACK_OBSERVATION_ENABLED=true`） |
 | `GET` | `/api/v1/sessions/<session_id>/write-requests` | 查询当前会话的写入回执列表 |
 | `GET` | `/api/v1/sessions/<session_id>/write-requests/<path:client_request_id>` | 查询指定 `client_request_id` 的源提交、语义抽取与投影落盘状态 |
 
@@ -248,20 +248,25 @@ curl -fsS "$BASE/api/v1/admin/accounts/acct-1/roles" \
 
 - **用户评估（`assessment`）**：支持 `subject_type`（`task`/`step`/`item`）、`event_id`、`subject_id`、`verdict`（`item`：`useful`/`irrelevant`/`incorrect`/`missing`/`retracted`；`task`/`step`：`success`/`failure`/`unknown`/`retracted`），以及 `run_id`、`phase`（`task` 必填 `first`/`final`）、`retrieval_id`、`item_id`、`reason`、`source_ref`、`observed_at`、`supersedes_id`。服务端强制标注 `source_tier="user"`，成功返回 `200 {"ok": true, "assessment_id": "..."}`。
 - **受控宿主限制**：`receipt` 仅接受同一进程内经 `MemoryService.feedback_run(...)` / `server.feedback.controlled_run(...)` 绑定的受控宿主调用；外部 HTTP 客户端提交 `receipt` 统一返回 `403`。其他错误语义：`400` 参数不合法或未启用 SQL 反馈、`403` 越权或引用未返回命中项、`503 {"error": "feedback_unavailable", "retryable": true}` 后端暂不可用。
+- **可选标识处理**：`POST /api/v1/compose` 中的 `retrieval_id` 与 `items[].item_id` 均为可选返回字段（仅在开启观测、清单落盘成功且存在可评价条目时出现）；缺失标识或 `items` 为空属于正常的 fail-open 回退，客户端跳过反馈提交即可。
 
-```bash
-# 1. 带反馈标识调用 compose，获取 retrieval_id 与 items[0].item_id
-# 2. 提交条目级用户反馈
-curl -fsS -X POST "http://127.0.0.1:8090/api/v1/feedback" \
-  -H "X-API-Key: <tenant-key>" -H "X-Account-ID: acct-1" \
-  -H "X-User-ID: user-1" -H "X-Agent-ID: agent-1" -H "Content-Type: application/json" \
-  -d '{
-    "sessionId": "session-1",
-    "assessment": {
-      "event_id": "fb-1", "subject_type": "item", "subject_id": "<item_id>",
-      "retrieval_id": "<retrieval_id>", "item_id": "<item_id>", "verdict": "useful"
-    }
-  }'
+```python
+# 复用第 10 节的 post() 辅助函数（自动携带鉴权头与 sessionId）
+composed = post("/api/v1/compose", {
+    "prompt": "导出报表步骤",
+    "messages": [{"role": "user", "content": "导出报表步骤"}],
+    "includeFeedbackIds": True,
+})
+retrieval_id = composed.get("retrieval_id")
+items = composed.get("items") or []
+item_id = items[0].get("item_id") if items else None
+if retrieval_id and item_id:
+    post("/api/v1/feedback", {
+        "assessment": {
+            "event_id": "fb-1", "subject_type": "item", "subject_id": item_id,
+            "retrieval_id": retrieval_id, "item_id": item_id, "verdict": "useful",
+        }
+    })
 ```
 
 > **关键契约说明**：

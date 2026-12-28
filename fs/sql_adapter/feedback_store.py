@@ -526,8 +526,12 @@ class SQLFeedbackStore(PoolAdapterMixin):
 
     @staticmethod
     def _records(cur, ctx, run_id, watermark=None, *, kinds=()):
-        sql = "SELECT kind,payload FROM feedback_log WHERE account_id=%s AND scope_id=%s AND run_id=%s"
-        args = [ctx.account_id, feedback_scope(ctx), run_id]
+        if run_id:
+            sql = "SELECT kind,payload FROM feedback_log WHERE account_id=%s AND scope_id=%s AND run_id=%s"
+            args = [ctx.account_id, feedback_scope(ctx), run_id]
+        else:
+            sql = "SELECT kind,payload FROM feedback_log WHERE account_id=%s AND scope_id=%s AND (run_id IS NULL OR length(run_id)=0)"
+            args = [ctx.account_id, feedback_scope(ctx)]
         if kinds:
             sql += " AND kind IN (" + ",".join(["%s"] * len(kinds)) + ")"
             args.extend(kinds)

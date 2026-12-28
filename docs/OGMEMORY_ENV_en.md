@@ -433,6 +433,11 @@ retrieval:
 | `skills.sedimentation.{turn_score,publish_score,semantic_update,semantic_hold}_threshold` | `OGMEM_SKILL_*_THRESHOLD` | `0.85` / `0.90` / `0.92` / `0.80` | Quality, publish, and semantic merge/hold thresholds |
 | `skills.sedimentation.{scan_interval,lease,retry_base,retry_cap}_seconds` / `max_attempts` / `batch_size` / `account_workers` | `OGMEM_SKILL_*` | `60` / `300` / `30` / `3600` / `5` / `20` / `2` | Worker scan interval, lease (`>= 180s` when enabled), retry backoff, and concurrency |
 | `skills.sedimentation.{reviewer_provider,reviewer_model,sync_target}` | `OGMEM_SKILL_*` | None | Optional reviewer model override and local Agent Skills sync directory (e.g. `~/.agents/skills`) |
+| `memory_evolution.feedback_observation_enabled` | `OGMEM_FEEDBACK_OBSERVATION_ENABLED` | `false` | SQL recall feedback observation and assessment ingestion |
+| `memory_evolution.utility_reranking_enabled` | `OGMEM_UTILITY_RERANKING_ENABLED` | `false` | Experience utility reranking (reserved) |
+| `memory_evolution.step_hints_enabled` | `OGMEM_STEP_HINTS_ENABLED` | `false` | Step hints (reserved) |
+| `memory_evolution.memory_confidence_enabled` | `OGMEM_MEMORY_CONFIDENCE_ENABLED` | `false` | Correctness confidence (reserved) |
+| `memory_evolution.content_revision_enabled` | `OGMEM_CONTENT_REVISION_ENABLED` | `false` | Content revision (reserved) |
 | `agent_memory.enabled` | `OGMEM_AGENT_MEMORY_ENABLED` | `false` | Learns agent-scoped Tools and Experiences from finalized traces |
 
 ### Scene Runtime & Semantic Context Graph (`scene` / `graph`)

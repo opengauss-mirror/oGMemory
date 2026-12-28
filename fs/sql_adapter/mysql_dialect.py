@@ -17,6 +17,11 @@ from fs.sql_adapter.schema import ACTIVE_SESSION_SCHEMA_INIT_WAIT_SECONDS, apply
 _MYSQL_SCHEMA_SQL, _MYSQL_PROBE_TIMEOUT_SECONDS, _MYSQL_DUP_ENTRY_ERRNO, _XACT_LOCK_SLOT_COUNT = (Path(__file__).parent / "db_schema_mysql.sql").read_text(encoding="utf-8"), 3.0, 1062, 4096
 _XACT_LOCKS_DDL = _MYSQL_SCHEMA_SQL.split("-- BEGIN TRANSACTION LOCKS", 1)[1].split("-- END TRANSACTION LOCKS", 1)[0]
 _OWNER_SPACE_TABLES = frozenset({"context_nodes", "trace_events", "trace_sessions"})
+_FEEDBACK_NULLABLE_COLUMNS = {
+    ("feedback_log", "session_id"): "VARCHAR(128) CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_bin NULL",
+    ("feedback_log", "run_id"): "VARCHAR(191) CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_bin NULL",
+    ("feedback_revocations", "session_id"): "VARCHAR(128) CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_bin NULL",
+}
 _HEX_DIGITS_SQL = " UNION ALL ".join(f"SELECT {i} AS n" for i in range(16))
 _SEED_XACT_LOCKS_SQL = f"INSERT IGNORE INTO ogmem_xact_locks (lock_key) SELECT a.n + b.n * 16 + c.n * 256 FROM ({_HEX_DIGITS_SQL}) a CROSS JOIN ({_HEX_DIGITS_SQL}) b CROSS JOIN ({_HEX_DIGITS_SQL}) c"
 _SAFE_MYSQL_JSON_KEY_RE, _MYSQL_VERSION_RE = re.compile(r"^[A-Za-z0-9_.:-]+$"), re.compile(r"^(\d+)\.(\d+)\.(\d+)")
@@ -57,10 +62,19 @@ class MySQLDialect(SQLDialect):
         if conn is not None and not self.driver.is_idle_transaction(conn):
             raise RuntimeError("Schema initialization for mysql requires an idle connection (DDL causes an implicit commit)")
     def _widen_owner_space_columns(self, cursor: Any) -> None:
-        cursor.execute("SELECT table_name FROM information_schema.columns WHERE table_schema = DATABASE() AND table_name IN ('context_nodes', 'trace_events', 'trace_sessions') AND column_name = 'owner_space' AND CHARACTER_MAXIMUM_LENGTH < 191")
+        cursor.execute(
+            "SELECT table_name, column_name FROM information_schema.columns WHERE table_schema = DATABASE() AND ("
+            "(table_name IN ('context_nodes', 'trace_events', 'trace_sessions') AND column_name = 'owner_space' AND CHARACTER_MAXIMUM_LENGTH < 191) "
+            "OR ((table_name, column_name) IN (('feedback_log', 'session_id'), ('feedback_log', 'run_id'), ('feedback_revocations', 'session_id')) AND is_nullable = 'NO'))"
+        )
         for row in list(cursor.fetchall() or ()):
-            if row and (tbl := str(row[0])) in _OWNER_SPACE_TABLES:
+            if not row:
+                continue
+            tbl, col = str(row[0]), str(row[1]) if len(row) > 1 else "owner_space"
+            if col == "owner_space" and tbl in _OWNER_SPACE_TABLES:
                 cursor.execute(f"ALTER TABLE {tbl} MODIFY COLUMN owner_space VARCHAR(191) CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_bin NOT NULL")
+            elif (spec := _FEEDBACK_NULLABLE_COLUMNS.get((tbl, col))) is not None:
+                cursor.execute(f"ALTER TABLE {tbl} MODIFY COLUMN {col} {spec}")
     def _ensure_audit_index(self, cursor: Any, name="idx_cp_audit_account_action_result_ts", columns="account_id, action, result, timestamp") -> None:
         if self._fetch_one(cursor, """SELECT 1 FROM information_schema.statistics
                 WHERE table_schema=DATABASE() AND table_name='cp_audit_logs'

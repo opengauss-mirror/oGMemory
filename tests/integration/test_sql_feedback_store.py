@@ -1069,3 +1069,28 @@ def test_sql_rejects_invalid_cutoffs_before_append(db):
     with pytest.raises(ValueError):
         store.save_manifest(ctx, data)
     assert store.watermark(ctx) == 1
+
+
+def test_mysql_schema_upgrade_allows_taskless_and_sessionless_writes(db):
+    from fs.sql_adapter import schema as schema_module
+
+    store, ctx = db
+    if store.sql_dialect.name != "mysql":
+        pytest.skip("MySQL legacy feedback column upgrade check")
+    with store._schema_connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute("UPDATE feedback_log SET session_id='' WHERE session_id IS NULL")
+            cur.execute("UPDATE feedback_log SET run_id='' WHERE run_id IS NULL")
+            cur.execute("UPDATE feedback_revocations SET session_id='' WHERE session_id IS NULL")
+            cur.execute("ALTER TABLE feedback_log MODIFY COLUMN session_id VARCHAR(128) CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_bin NOT NULL")
+            cur.execute("ALTER TABLE feedback_log MODIFY COLUMN run_id VARCHAR(191) CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_bin NOT NULL")
+            cur.execute("ALTER TABLE feedback_revocations MODIFY COLUMN session_id VARCHAR(128) CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_bin NOT NULL")
+        conn.commit()
+        schema_module._schema_ensured.clear()
+        schema_module.ensure_schema(conn, store.sql_dialect)
+
+    unbound = manifest(ctx, run_id="", retrieval_id="r-mysql-unbound")
+    store.save_manifest(ctx, unbound)
+    store.revoke_source(replace(ctx, session_id=""), unbound["items"][0]["uri"])
+    with pytest.raises(AccessDeniedError):
+        store.get_manifest(ctx, "r-mysql-unbound")

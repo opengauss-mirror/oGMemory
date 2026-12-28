@@ -133,10 +133,11 @@ memory.shutdown()
 
 ### 3.3 反馈提交与受控宿主运行（`submit_feedback` / `feedback_run`）
 
-在 SQL 存储且开启 `feedback.observation_enabled: true` 时，`MemoryService` 提供两个反馈入口：
+在 SQL 存储且开启 `memory_evolution.feedback_observation_enabled: true`（等效环境变量 `OGMEM_FEEDBACK_OBSERVATION_ENABLED=true`，见[配置参考](../../OGMEMORY_ENV.md)）时，`MemoryService` 提供两个反馈入口：
 
 - `memory.submit_feedback({"_ctx": ctx, "assessment": ...})`：提交用户评估（服务端强制写入 `source_tier="user"`），返回 `{"ok": True, "assessment_id": "..."}`。
 - `memory.feedback_run(ctx, registration, next_sequence, snapshot=None)`（封装 `server.feedback.controlled_run`）：受控宿主上下文管理器，用于冻结任务运行注册并绑定进程内宿主作用域；`receipt`（注入回执）**仅允许在该上下文内提交**，普通调用提交 `receipt` 会抛出 `AccessDeniedError`。
+- `compose(..., include_feedback_ids=True)` 返回的 `retrieval_id` 与 `items[].item_id` 均为可选字段（仅在清单持久化成功且存在可评价条目时附加）；无标识或无可评价条目时应跳过提交，不要视作调用失败。
 
 ```python
 composed = memory.compose({
@@ -144,14 +145,17 @@ composed = memory.compose({
     "messages": [{"role": "user", "content": "导出报表步骤"}],
     "include_feedback_ids": True,
 })
-item_id = composed["items"][0]["item_id"]
-memory.submit_feedback({
-    "_ctx": ctx,
-    "assessment": {
-        "event_id": "fb-1", "subject_type": "item", "subject_id": item_id,
-        "retrieval_id": composed["retrieval_id"], "item_id": item_id, "verdict": "useful",
-    },
-})
+retrieval_id = composed.get("retrieval_id")
+items = composed.get("items") or []
+item_id = items[0].get("item_id") if items else None
+if retrieval_id and item_id:
+    memory.submit_feedback({
+        "_ctx": ctx,
+        "assessment": {
+            "event_id": "fb-1", "subject_type": "item", "subject_id": item_id,
+            "retrieval_id": retrieval_id, "item_id": item_id, "verdict": "useful",
+        },
+    })
 ```
 
 ---
