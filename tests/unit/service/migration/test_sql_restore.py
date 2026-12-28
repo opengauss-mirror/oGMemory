@@ -140,9 +140,11 @@ def test_relation_mirrors_once_per_source_across_commits():
             assert params[-1] == tenant
             inserts.append(params)
         else:
-            assert query == 'UPDATE context_nodes SET relations=%s::jsonb WHERE uri=%s AND account_id=%s'
-            payload, uri, account = params
-            assert tenant == account
+            # The database roundtrip checks the SQL. Here we track one mirror per source across commits.
+            assert query.startswith("UPDATE context_nodes ")
+            payload, *bindings = params
+            uri = payload.adapted[0]["from_uri"]
+            assert sorted(bindings) == sorted((uri, tenant))
             assert uri not in mirrors
             mirrors[uri] = payload.adapted
 
@@ -303,3 +305,101 @@ def test_lexical_rebuild_connection_failure_does_not_fence_recovery(tmp_path):
     with pytest.raises(ConnectionError, match="unavailable"):
         lexical.begin_rebuild()
     gate.wait_drained("import", 0)
+
+
+def sql_reader(monkeypatch, rows, *, dialect="opengauss", mode="A"):
+    from service.migration.records import ARCHIVE_FIELDS, EDGE_FIELDS, NODE_FIELDS
+
+    target = service(Files())
+    target.cfg.storage_backend = "sql"
+    target.cfg.sql_dialect = dialect
+    target.cfg.sql_connection_string = "synthetic"
+    conn = MagicMock()
+
+    probes = {"SELECT version()": (f"{dialect} 6.0",)}
+    if dialect == "opengauss":
+        probes["SELECT rolsuper OR rolsystemadmin FROM pg_roles WHERE rolname = current_user"] = (True,)
+        probes["SHOW sql_compatibility"] = (mode,)
+    else:
+        probes["SELECT rolsuper FROM pg_roles WHERE rolname = current_user"] = (True,)
+
+    selects = {}
+    for table, fields in (("context_nodes", NODE_FIELDS), ("session_archives", ARCHIVE_FIELDS),
+                          ("relation_edges", EDGE_FIELDS)):
+        selects[f"SELECT {','.join(fields)} FROM {table}"] = table, fields
+
+    @contextmanager
+    def cursor(name=None):
+        cur = MagicMock()
+
+        def execute(query, params=None):
+            query = " ".join(query.split())
+            if query in probes:
+                assert params is None
+                cur.fetchone.side_effect = [probes[query]]
+            elif query in selects:
+                assert params is None
+                table, fields = selects[query]
+                cur.__iter__.return_value = [tuple(rows[table][key] for key in fields)] if table in rows else []
+            elif query == (
+                "SELECT uri,relations FROM context_nodes WHERE NOT EXISTS (SELECT 1 FROM relation_edges re "
+                "WHERE re.from_uri=context_nodes.uri AND re.account_id=context_nodes.account_id)"
+            ):
+                assert params is None
+                assert rows["relation_edges"]["from_uri"] == rows["context_nodes"]["uri"]
+                cur.__iter__.return_value = []
+            else:
+                pytest.fail(f"Unexpected migration SQL: {query}")
+
+        cur.execute.side_effect = execute
+        yield cur
+
+    conn.cursor.side_effect = cursor
+    monkeypatch.setattr("psycopg2.connect", lambda dsn: conn)
+    monkeypatch.setattr("fs.sql_adapter.schema.ensure_schema", lambda *args: None)
+    adapter = SQLStorage(target.cfg)
+    adapter.check = lambda **kwargs: None
+
+    @contextmanager
+    def factory(cfg):
+        yield adapter
+
+    target.adapter_factory = factory
+    return target
+
+
+def test_a_mode_optional_text_export(tmp_path, monkeypatch):
+    from service.migration.package import open_package
+
+    r = dict(node("ARCHIVED"), content=None, abstract=None, overview=None)
+    a = dict(archive(), owner_user_id=None, owner_agent_id=None, abstract=None, overview=None)
+    edge = dict(from_uri=r["uri"], to_uri=r["uri"], relation_type="related_to", weight=1.0, reason=None)
+    rows = {"context_nodes": r, "session_archives": a, "relation_edges": edge}
+    target = sql_reader(monkeypatch, rows)
+    path = tmp_path / "a.tar.gz"
+    target.export(path)
+    with open_package(path) as exported:
+        assert list(exported.records("nodes")) == [dict(r, content="", abstract="", overview="")]
+        assert list(exported.records("archives")) == [
+            dict(a, owner_user_id="", owner_agent_id="", abstract="", overview="")
+        ]
+        assert list(exported.records("relations")) == [dict(edge, reason="")]
+
+
+@pytest.mark.parametrize("dialect, mode, field, value", [
+    ("postgresql", None, "content", None),
+    ("opengauss", "PG", "content", None),
+    ("opengauss", "A", "owner_space", None),
+    ("opengauss", "A", "abstract", False),
+])
+def test_sql_export_keeps_invalid_values_strict(tmp_path, monkeypatch, dialect, mode, field, value):
+    target = sql_reader(monkeypatch, {"context_nodes": dict(node(), **{field: value})},
+                        dialect=dialect, mode=mode)
+    with pytest.raises(PackageError, match=f"nodes: invalid {field}"):
+        target.export(tmp_path / "invalid.tar.gz")
+
+
+def test_a_mode_does_not_coerce_null_in_package(tmp_path, monkeypatch):
+    target = sql_reader(monkeypatch, {})
+    with pytest.raises(PackageError, match="nodes: invalid content"):
+        target.preflight(package(tmp_path, "text", None))
