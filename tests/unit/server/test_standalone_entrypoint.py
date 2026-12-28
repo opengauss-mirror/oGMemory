@@ -101,6 +101,8 @@ def test_storage_compatibility_decision_uses_resolved_config(tmp_path, storage, 
     config = {'provider': 'mock'}
     if storage:
         config['storage'] = {'backend': storage}
+        if storage == 'sql':
+            config['storage']['connection_string'] = 'host=storage dbname=test'
     if url:
         config['agfs'] = {'base_url': url}
     source = tmp_path / 'config.yaml'

@@ -94,20 +94,16 @@ def test_session_owned_vector_read_preserves_pending_write_until_commit(vector_p
 
 @pytest.mark.parametrize("configured_dialect", ["auto", "explicit"])
 def test_cold_service_guard_bootstraps_storage(vector_pool, configured_dialect):
-    from threading import RLock
     from fs.sql_adapter import SQLContextFS
     from providers.unified_config import OgMemConfig
     from server.memory_service import MemoryService
 
     pool, _, _, _, _ = vector_pool
-    service = MemoryService.__new__(MemoryService)
-    service._cfg = OgMemConfig(
+    config = OgMemConfig(
         storage_backend="sql", sql_connection_string=pool.connection_string,
         sql_dialect="auto" if configured_dialect == "auto" else pool.sql_dialect.name,
     )
-    service._sql_pool = None
-    service._init_lock = RLock()
-    service._write_api = None
+    service = MemoryService(config, defer_start=True)
     ctx = RequestContext(account_id="acct", user_id="alice", agent_id="agent",
                          session_id="cold-" + uuid4().hex, trace_id="cold-guard")
     try:

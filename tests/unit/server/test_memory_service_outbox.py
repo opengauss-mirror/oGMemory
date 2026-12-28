@@ -434,6 +434,120 @@ def test_successful_hybrid_shutdown_stops_backfill_before_projection():
     assert service._vector_index is None
 
 
+@pytest.mark.parametrize("shared", [False, True])
+def test_unknown_backend_after_config_update_rejects_store_dispatch(monkeypatch, shared):
+    cfg = OgMemConfig(
+        provider="mock", vector_db_type="memory", storage_backend="sql",
+        sql_connection_string="host=storage dbname=test", shared_spaces_enabled=shared,
+        role_control_enabled=True, root_api_key="test-root",
+    )
+    service = MemoryService(config=cfg, defer_start=True)
+    cfg.storage_backend = "unknown"
+    pool_class = Mock(side_effect=AssertionError("unexpected SQL pool construction"))
+    monkeypatch.setattr("fs.sql_adapter.pool.SharedConnectionPool", pool_class)
+    client = Mock(side_effect=AssertionError("unexpected AGFS access"))
+    monkeypatch.setattr("server.memory_service._HAS_AGFS", True)
+    monkeypatch.setattr("server.memory_service.create_agfs_client", client)
+    for factory in (
+        service._get_context_fs, service._get_relation_store, lambda: service._get_outbox_store(Mock()),
+        service._create_tool_result_store, service._get_trace_event_store,
+        service.get_control_plane_store, service._get_archive_store,
+    ):
+        with pytest.raises(ValueError, match="storage.backend"):
+            factory()
+    health = service.health()
+    assert health["status"] == "error"
+    assert "storage.backend" in health["error"]
+    pool_class.assert_not_called()
+    client.assert_not_called()
+
+
+@pytest.mark.parametrize("missing", ["adapter", "connection"])
+def test_unavailable_sql_never_selects_agfs(monkeypatch, missing):
+    cfg = OgMemConfig(provider="mock", vector_db_type="memory", storage_backend="sql",
+                      sql_connection_string="host=storage dbname=test")
+    service = MemoryService(config=cfg)
+    if missing == "adapter":
+        monkeypatch.setattr("server.memory_service._HAS_SQL", False)
+    else:
+        cfg.sql_connection_string = "  "
+    assert service._use_sql is True
+    assert service._use_sql_metadata is True
+    cfg.sql_worker_connection_string = "host=storage dbname=test user=worker"
+    service._sql_worker_pool = Mock()
+    pool_class = Mock(side_effect=AssertionError("unexpected SQL pool construction"))
+    monkeypatch.setattr("fs.sql_adapter.pool.SharedConnectionPool", pool_class)
+    with pytest.raises(RuntimeError, match="SQL backend"):
+        service._get_shared_sql_pool()
+    client = Mock(side_effect=AssertionError("unexpected AGFS access"))
+    monkeypatch.setattr(service, "_get_agfs_client", client)
+    for factory in (service._get_context_fs, service._get_relation_store,
+                    lambda: service._get_outbox_store(Mock()), lambda: service._get_worker_outbox_store(Mock()),
+                    service._create_tool_result_store,
+                    service._get_trace_event_store, service.get_control_plane_store, service._get_archive_store):
+        with pytest.raises(RuntimeError, match="SQL backend"):
+            factory()
+    health = service.health()
+    assert health["status"] == "error"
+    assert health["storage_backend"] == "sql"
+    assert "SQL backend" in health["error"]
+    pool_class.assert_not_called()
+    client.assert_not_called()
+
+
+def test_shared_agfs_keeps_sql_metadata_selection_when_adapter_is_unavailable(monkeypatch):
+    cfg = OgMemConfig(
+        provider="mock", vector_db_type="memory", storage_backend="agfs",
+        shared_spaces_enabled=True, role_control_enabled=True, root_api_key="test-root",
+        sql_connection_string="host=metadata dbname=test",
+    )
+    monkeypatch.setattr("server.memory_service._check_shared_agfs_storage", Mock())
+    service = MemoryService(config=cfg, defer_start=True)
+    monkeypatch.setattr("server.memory_service._HAS_SQL", False)
+    assert service._use_sql is False
+    assert service._use_sql_metadata is True
+    service._space_content_store = Mock()
+    for factory in (service._get_relation_store, service._get_context_fs, service._create_tool_result_store):
+        with pytest.raises(RuntimeError, match="SQL adapter"):
+            factory()
+    assert service.health()["status"] == "error"
+
+
+@pytest.mark.parametrize("missing", ["adapter", "connection"])
+def test_shared_agfs_trace_requires_sql_before_creation_and_reuse(monkeypatch, missing):
+    cfg = OgMemConfig(
+        provider="mock", vector_db_type="memory", storage_backend="agfs",
+        shared_spaces_enabled=True, role_control_enabled=True, root_api_key="test-root",
+        sql_connection_string="host=metadata dbname=test",
+    )
+    client = Mock()
+    client.ls.return_value = []
+    monkeypatch.setattr("server.memory_service.create_agfs_client", Mock(return_value=client))
+    service = MemoryService(config=cfg, defer_start=True)
+
+    def check_unavailable():
+        with monkeypatch.context() as changed:
+            if missing == "adapter":
+                changed.setattr("server.memory_service._HAS_SQL", False)
+            else:
+                changed.setattr(cfg, "sql_connection_string", "")
+            with pytest.raises(RuntimeError, match="SQL backend"):
+                service._get_trace_event_store()
+            health = service.health()
+            assert health["status"] == "error" and "SQL backend" in health["error"]
+
+    with monkeypatch.context() as no_agfs:
+        no_agfs.setattr("server.memory_service._HAS_AGFS", False)
+        assert service._get_trace_event_store() is None
+        check_unavailable()
+    check_unavailable()
+    client.mkdir.assert_not_called()
+    store = service._get_trace_event_store()
+    assert store is not None
+    check_unavailable()
+    assert service._get_trace_event_store() is store
+
+
 def test_health_skips_agfs_probe_in_sql_mode(monkeypatch):
     cfg = OgMemConfig(
         provider="mock",
@@ -456,6 +570,10 @@ def test_health_skips_agfs_probe_in_sql_mode(monkeypatch):
     mock_conn.rollback = Mock()
     monkeypatch.setattr(service, "_get_shared_sql_pool", Mock(return_value=mock_pool))
 
+    sql_fs = Mock()
+    monkeypatch.setattr("server.memory_service.SQLContextFS", sql_fs)
+    assert service._get_context_fs() is sql_fs.return_value
+    assert sql_fs.call_args.kwargs["pool"] is mock_pool
     health = service.health()
 
     assert health["status"] == "ok"
@@ -520,7 +638,7 @@ def test_health_probes_agfs_in_agfs_mode(monkeypatch):
     cfg = OgMemConfig(
         provider="mock",
         vector_db_type="memory",
-        storage_backend="agfs",
+        sql_connection_string="host=metadata dbname=test",
         agfs_base_url="http://localhost:1833",
     )
     service = MemoryService(config=cfg)
@@ -537,6 +655,8 @@ def test_health_probes_agfs_in_agfs_mode(monkeypatch):
     assert health["agfs"] is True
     agfs_client.assert_called_once_with(api_base_url="http://localhost:1833")
     client.ls.assert_called_once_with("/")
+    from fs.agfs_adapter import AGFSContextFS
+    assert isinstance(service._get_context_fs(), AGFSContextFS)
 
 
 @pytest.mark.parametrize('counts,visible', [

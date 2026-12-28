@@ -78,6 +78,7 @@ def test_directory_summary_write_path(monkeypatch, enabled, backend, atomic, act
         config=OgMemConfig(
             provider="mock",
             storage_backend=backend,
+            sql_connection_string="host=storage dbname=test" if backend == "sql" else None,
             vector_db_type="memory",
             directory_summary_enabled=enabled,
         )
