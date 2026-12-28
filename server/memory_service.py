@@ -29,6 +29,7 @@ from uuid import uuid4
 
 from billing.context import billing_scope, copy_billing_context
 from billing.models import MeterKey, QuotaDecision, QuotaExceededError
+from commit.memory_archive import archive_memory
 from commit.outbox_scope import capture_outbox_events, current_outbox_events
 from commit.write_receipts import WriteOutcomeUnknownError
 from core.errors import (
@@ -4650,32 +4651,7 @@ class MemoryService:
         if agent_scoped and role not in (Role.ADMIN, Role.ROOT):
             raise AuthorizationError("agent-scoped memory forget requires ADMIN or ROOT")
 
-        original_node = deepcopy(node)
-        fs.archive_node(stored_uri, ctx)
-
-        outbox_event_id = None
-        outbox = self._get_outbox_store(fs)
-        if outbox is not None:
-            try:
-                if original_node.metadata.get("agent_memory_version") == 1:
-                    from index.index_record_builder import agent_memory_index_ids
-                    event = outbox.register_archive(
-                        stored_uri, ctx, record_ids=agent_memory_index_ids(original_node),
-                    )
-                else:
-                    event = outbox.register_archive(stored_uri, ctx)
-                outbox_event_id = getattr(event, "event_id", None)
-            except Exception:
-                try:
-                    fs.write_node(original_node, ctx)
-                except Exception as rollback_exc:
-                    logger.error(
-                        "forget_memory rollback failed after outbox registration error uri=%s: %s",
-                        stored_uri,
-                        rollback_exc,
-                        exc_info=True,
-                    )
-                raise
+        outbox_event_id = archive_memory(fs, self._get_outbox_store(fs), node, ctx)
 
         self.get_audit_service().record(
             ctx.account_id,
