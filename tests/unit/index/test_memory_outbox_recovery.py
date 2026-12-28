@@ -143,9 +143,6 @@ def test_newer_committed_version_supersedes_unregistered_projection():
     first = api.write_memory(memory("receiver", content="Original."), ctx)
     second = api.write_memory(memory("receiver", content="Replacement."), ctx)
     assert first["target_uri"] == second["target_uri"]
-    old, current = (call.args[0] for call in store.register_once.call_args_list)
-    assert fs.memory_projection_state(old) == "uncommitted"
-    assert fs.memory_projection_state(current) == "committed"
     restored = OutboxStore(client, fs)
     assert restored.count_unfinished(ctx.account_id)["pending"] == 1
     assert [[uri, event.event_id] for uri, event in restored.list_pending(ctx.account_id)] == (
@@ -277,12 +274,6 @@ def test_cancellation_waits_for_recovery_before_listing_and_releases_lease():
 
     with ThreadPoolExecutor(max_workers=1) as pool:
         with writer.processing_lock(uri) as lease:
-            with other.processing_lock(uri) as nested:
-                assert nested is lease
-                assert nested.outbox_directory in client.directories
-                with pytest.raises(AttributeError):
-                    nested.outbox_directory = "other"
-
             def observe_lock(source, target):
                 if target == lease.lock_path:
                     waiting.set()
@@ -599,11 +590,7 @@ def test_poll_recovers_abandoned_merge_after_update_lease_expires(monkeypatch, l
     assert not restored.prepare_lexical_projection(account_id=ctx.account_id)
 
     monkeypatch.setattr(agfs_context_fs, "_UPDATE_LOCK_STALE_AFTER", timedelta(0))
-    event = restored._prepared_memory(node_path + ".outbox", prepared_memory_name(event_id))
-    snapshot_files = disk.files.copy()
-    assert restarted.memory_projection_state(event) == "unsettled"
     assert restored.count_unfinished(ctx.account_id)["pending"] == 1
-    assert disk.files == snapshot_files
     assert staged in disk.files
     if late_commit:
         remove = disk.rm

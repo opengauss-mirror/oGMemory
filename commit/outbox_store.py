@@ -7,7 +7,7 @@ import hashlib
 import json
 import re
 import uuid
-from collections.abc import Iterator
+from collections.abc import Callable
 from contextlib import ExitStack, contextmanager, nullcontext
 from contextvars import ContextVar
 from datetime import UTC, datetime
@@ -24,7 +24,7 @@ from commit.code_resource_events import (
 from commit.outbox_scope import record_persisted_event, remember_persisted_event
 from core.enums import EventType
 from core.errors import ConcurrentModificationError
-from core.interfaces import ContextFS, MemoryProjectionFS, MemoryProjectionLease
+from core.interfaces import ContextFS, MemoryProjectionFS
 from core.lexical import lexical_scopes_from_index_records
 from core.logging_config import get_logger
 from core.models import ContextNode, IndexRecord, OutboxEvent, RequestContext
@@ -34,24 +34,6 @@ _AGENT_PROCESSING_LEASE = ContextVar("agent_processing_lease", default=None)
 _PROCESSING_LEASES = ContextVar("outbox_processing_leases", default=None)
 _CANCEL_PREFIX = ".cancel-"
 _PREPARED_MEMORY = re.compile(r"\.prepare-([a-f0-9-]{36})\.json")
-
-
-class _ProcessingLease:
-    """Expose only the processing owner's staging area and ownership check."""
-
-    def __init__(self, resource):
-        self._resource = resource
-
-    @property
-    def lock_path(self) -> str:
-        return self._resource.lock_path
-
-    @property
-    def outbox_directory(self) -> str:
-        return f"{self.lock_path}/outbox-{self._resource.owner_token}"
-
-    def ensure_owned(self) -> None:
-        self._resource.ensure_owned()
 
 
 class _LexicalPreparation(NamedTuple):
@@ -270,7 +252,7 @@ class OutboxStore:
         return (self._client.api_base, self._uri_to_agfs_path(node_uri).rstrip("/"))
 
     @contextmanager
-    def processing_lock(self, node_uri: str, *, timeout_seconds: float = 0) -> Iterator[_ProcessingLease]:
+    def processing_lock(self, node_uri: str, *, timeout_seconds: float = 0):
         """Hold a renewable cross-process lease for one URI's projection."""
         from fs.agfs_adapter.agfs_context_fs import AGFSContextFS, parse_uri
 
@@ -288,8 +270,8 @@ class OutboxStore:
         ctx = RequestContext(account_id=account_id, user_id="outbox-worker",
                              agent_id="outbox-worker", session_id=lock_id, trace_id=lock_id)
         fs = AGFSContextFS(self._client, mount_prefix=self._mount_prefix)
-        with fs.resource_mutation_lock(lock_uri, ctx, timeout_seconds=timeout_seconds) as resource:
-            lease = _ProcessingLease(resource)
+        with fs.resource_mutation_lock(lock_uri, ctx, timeout_seconds=timeout_seconds) as lease:
+            lease.outbox_directory = f"{lease.lock_path}/outbox-{lease.owner_token}"
             self._client.mkdir(lease.outbox_directory)
             lease.ensure_owned()
             token = _PROCESSING_LEASES.set({**leases, key: lease})
@@ -298,13 +280,13 @@ class OutboxStore:
             finally:
                 _PROCESSING_LEASES.reset(token)
 
-    def _stage_leased_file(self, lease: MemoryProjectionLease, data: bytes) -> str:
+    def _stage_leased_file(self, lease, data: bytes, ensure_owned: Callable[[], None]) -> str:
         """Takeover removes this owner's rename source even after the final check."""
-        lease.ensure_owned()
+        ensure_owned()
         temporary = f"{lease.outbox_directory}/.outbox-{uuid.uuid4().hex}.json"
         try:
             self._client.write(temporary, data)
-            lease.ensure_owned()
+            ensure_owned()
         except Exception:
             self._cleanup_failed_staging(temporary)
             raise
@@ -476,7 +458,8 @@ class OutboxStore:
             if not self._has_preparation(event.uri, event.event_id):
                 return None
             published = False
-            if self._projection_storage().settle_memory_projection(event, lease=lease):
+            lease.ensure_owned()
+            if self._projection_storage().memory_projection_committed(event, recover_stale=True):
                 published = self._register_once_locked(event, preparation=name)
             elif self.get_event_status(event.uri, event.event_id) is None:
                 lease.ensure_owned()
@@ -930,7 +913,7 @@ class OutboxStore:
         event_path = f"{outbox_dir}/{event_id}.json"
         try:
             if lease is not None:
-                temp_path = self._stage_leased_file(lease, event_bytes)
+                temp_path = self._stage_leased_file(lease, event_bytes, lease.ensure_owned)
             else:
                 temp_path = f"{outbox_dir}/.tmp_{event_id}.json"
                 self._client.write(temp_path, event_bytes)
@@ -1008,10 +991,10 @@ class OutboxStore:
 
     def cancel_pending_upserts(self, node_uri: str) -> list[str]:
         """Serialize cancellation with registration, recovery and worker claims."""
-        with self.processing_lock(node_uri, timeout_seconds=5) as lease:
-            return self._cancel_pending_upserts_locked(node_uri, lease)
+        with self.processing_lock(node_uri, timeout_seconds=5):
+            return self._cancel_pending_upserts_locked(node_uri)
 
-    def _cancel_pending_upserts_locked(self, node_uri: str, lease: MemoryProjectionLease) -> list[str]:
+    def _cancel_pending_upserts_locked(self, node_uri: str) -> list[str]:
         """Cancel exact-URI UPSERT events, including claimed lock files."""
         node_path = self._uri_to_agfs_path(node_uri)
         outbox_dir = node_path + ".outbox"
@@ -1053,7 +1036,7 @@ class OutboxStore:
                     continue  # The live event owns cleanup of both files.
                 # Either settled outcome is cancellable. An active merge must
                 # keep its replay source until it commits or is fenced as stale.
-                self._projection_storage().settle_memory_projection(preparation, lease=lease)
+                self._projection_storage().memory_projection_committed(preparation, recover_stale=True)
                 self._discard_preparation(node_uri, event_id)
             else:
                 self._rm_if_present(outbox_dir + "/" + event_id + ".processing")
@@ -1567,10 +1550,12 @@ class OutboxStore:
                 if live_name in live or event_type not in (None, event.event_type):
                     continue
                 if self.get_event_status(event.uri, event.event_id) is None:
-                    state = self._projection_storage().memory_projection_state(event)
-                    if state in ("committed", "unsettled"):
+                    if self._projection_storage().memory_projection_committed(event):
                         counts["pending"] += 1
                     continue
+            except ConcurrentModificationError:
+                counts["pending"] += 1
+                continue
             except Exception as exc:
                 if not self._is_not_found_error(exc):
                     raise
