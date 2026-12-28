@@ -57,7 +57,7 @@ from server.mcp_security import (
     identity_from_mcp_context,
     request_bytes_from_mcp_context,
 )
-from server.mcp_tools import _validate_request_size
+from server.payload_limits import validate_request_size
 from server.mcp_tools import delete_memory as delete_memory_tool
 from server.mcp_tools import delete_skill as delete_skill_tool
 from server.mcp_tools import edit_file as edit_file_tool
@@ -1198,7 +1198,7 @@ def create_mcp_server(
                                 agent_id: str | None = None, ctx: Context | None = None) -> dict[str, Any]:
                 """Submit a user assessment or a regular injection receipt from a bound host."""
                 params = dict(session_id=session_id, agent_id=agent_id, assessment=assessment, receipt=receipt, body=body)
-                _validate_request_size(service, params)
+                validate_request_size(service, params)
                 params["_ctx"] = build_mcp_context(
                     service, {"session_id": session_id, "agent_id": agent_id}, **_auth_kwargs_from_context(ctx),
                 )

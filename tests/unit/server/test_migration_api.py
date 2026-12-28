@@ -45,6 +45,39 @@ def submit(client, kind, **params):
     return wait(client, response.json['job_id'])
 
 
+@pytest.mark.parametrize('kind', ['import', 'recover'])
+def test_terminal_job_readiness_uses_global_gate(tmp_path, kind):
+    from types import SimpleNamespace
+    from service.migration.executor import ExecutorStore
+
+    gate = ExecutorStore(tmp_path / 'gate.sqlite', 'instance')
+    service = SimpleNamespace(
+        _cfg=SimpleNamespace(root_api_key='test-root-key', role_control_enabled=True),
+        _migration_participant=SimpleNamespace(store=gate),
+    )
+    app = Flask(__name__)
+    app.register_blueprint(create_migration_blueprint(lambda: service))
+    client = app.test_client()
+    identity, other = str(uuid.uuid4()), str(uuid.uuid4())
+    job = dict(id=identity, kind=kind, status='succeeded', phase='complete', created_at=time.time())
+    if kind == 'recover':
+        job['recover_task'] = str(uuid.uuid4())
+    gate.save_job(job)
+    gate.enter(other, mode='import')
+    url = '/api/v1/migration/jobs/' + identity
+    with gate.job_execution_lock(), gate.execution_lock():
+        response = client.get(url, headers=HEADERS)
+        assert response.status_code == 200, response.json
+        assert response.json['maintenance'] is None
+        assert response.json['target_ready'] is False
+    gate.request_refresh(other)
+    gate.reopen(other)
+    response = client.get(url, headers=HEADERS)
+    assert response.status_code == 200, response.json
+    assert response.json['maintenance'] is None
+    assert response.json['target_ready'] is True
+
+
 def test_root_api_upload_preflight_import_and_snapshot_download(client, instance, tmp_path):
     service, migration, files = instance
     assert client.get('/api/v1/migration/status').status_code == 401
@@ -260,13 +293,44 @@ def test_invalid_export_directory_is_a_configuration_error(client, instance, tmp
     assert client.get('/api/v1/migration/status', headers=HEADERS).status_code == 200
 
 
-def test_invalid_upload_is_actionable_without_losing_diagnostics(client):
+def test_invalid_upload_is_actionable_without_losing_diagnostics(client, instance):
     uploaded = client.post('/api/v1/migration/uploads', headers=HEADERS,
                            content_type='application/octet-stream', data=b'not a migration archive')
     job = submit(client, 'preflight', artifact_id=uploaded.json['artifact_id'], archive_name='broken.tar.gz')
     assert job['status'] == 'failed' and job['error_action'] == 'replace_archive'
     assert '重新选择文件' in job['error_hint']
     assert 'invalid or truncated archive' in job['error']
+
+    artifact = uploaded.json['artifact_id']
+    path = instance[1].gate.jobs_path / f'upload-{artifact}.tar.gz'
+    # Receipt publication precedes cleanup in the worker thread.
+    deadline = time.monotonic() + 2
+    while path.exists() and time.monotonic() < deadline:
+        time.sleep(.01)
+    assert not path.exists()
+    replay = client.post('/api/v1/migration/jobs', headers=HEADERS, json={
+        'kind': 'preflight', 'request_id': job['id'], 'artifact_id': artifact,
+    })
+    assert replay.status_code == 202
+    assert replay.json['job_id'] == job['id']
+    assert wait(client, job['id'])['error_action'] == 'replace_archive'
+
+
+def test_target_preflight_failure_retains_upload(client, instance, monkeypatch):
+    from service.migration.instance import InstanceMigration
+    from service.migration.rebuild import TargetVectorProjectionMismatch
+
+    def unavailable(self, source):
+        raise TargetVectorProjectionMismatch('target index unavailable')
+
+    monkeypatch.setattr(InstanceMigration, 'preview', unavailable)
+    uploaded = client.post('/api/v1/migration/uploads', headers=HEADERS,
+                           content_type='application/octet-stream', data=b'reusable')
+    artifact = uploaded.json['artifact_id']
+    job = submit(client, 'preflight', artifact_id=artifact)
+    assert job['status'] == 'failed'
+    assert job['error_hint'] == TargetVectorProjectionMismatch.hint
+    assert (instance[1].gate.jobs_path / f'upload-{artifact}.tar.gz').read_bytes() == b'reusable'
 
 
 def test_root_drain_diagnostics_reports_current_blockers(client, instance, monkeypatch):

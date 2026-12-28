@@ -133,17 +133,118 @@ window.sharedSpaces = (() => {
     else model.drafts.set(model.space.space_id, { members: model.members, revision: previous?.revision ?? model.space.authz_rev });
   }
 
+  let migrationStale = false;
+  let migrationGeneration = 0;
+  let migrationLoad = null;
+  const setMigrationInert = (value) => {
+    for (const section of root.querySelectorAll('.space-heading, .space-layout')) section.inert = value;
+  };
+
+  function clearDraftCopy() {
+    $('#space-draft-copy')?.remove();
+  }
+
+  function showDraftCopy(edits) {
+    clearDraftCopy();
+    if (!migrationTargetReady || (!edits.forms.length && !edits.otherDrafts)) return;
+    const lines = [];
+    for (const form of edits.forms) {
+      if (form.dataset.spaceForm === 'members') continue;
+      if (form.dataset.spaceForm === 'acl') {
+        lines.push('团队空间：' + model.space?.space_id + '（' + (model.space?.name || '') + '）');
+        lines.push('团队记忆：' + model.item?.item_id + '（' + (model.item?.title || model.item?.abstract || '团队记忆') + '）');
+      }
+      const values = savingSnapshots.has(form) ? JSON.parse(savingSnapshots.get(form)) : [...new FormData(form)];
+      for (const [name, value] of values) {
+        const field = form.elements.namedItem(name);
+        lines.push((field?.dataset?.fieldLabel || name) + '：' + value);
+      }
+    }
+    for (const [id, draft] of model.drafts) {
+      lines.push('团队空间：' + id);
+      for (const member of draft.members) lines.push(member.principal + '：' + member.role);
+    }
+    const label = document.createElement('label');
+    label.id = 'space-draft-copy';
+    label.className = 'space-form';
+    label.textContent = '未保存草稿（仅供查看、复制；刷新后请重新录入）';
+    const copy = document.createElement('textarea');
+    copy.readOnly = true;
+    copy.rows = 4;
+    copy.value = lines.join('\n');
+    label.append(copy);
+    $('#space-message').after(label);
+  }
+
+  function staleNotice(reason = '') {
+    const edits = changedEdits();
+    const draft = edits.forms.length || edits.otherDrafts;
+    const notice = draft
+      ? '迁移后团队空间数据已失效。未保存的更改已保留；点击刷新可重试。目标开放后可复制草稿，确认放弃后可重新加载。'
+      : '迁移后团队空间数据待刷新，点击刷新可重试。';
+    message(reason ? reason + ' ' + notice : notice, true);
+    showDraftCopy(edits);
+  }
+
+  function invalidateRequests() {
+    migrationGeneration += 1;
+    migrationLoad = null;
+    spaceSession.abort();
+    spaceSession = new AbortController();
+    model.epoch += 1;
+    model.listSequence += 1;
+    model.principalSequence += 1;
+  }
+
+  function suspendMigration() {
+    migrationStale = true;
+    invalidateRequests();
+    setMigrationInert(true);
+    const edits = changedEdits();
+    if (!edits.forms.length && !edits.otherDrafts) clearMigrationReadState();
+    staleNotice();
+  }
+
+  function clearMigrationReadState() {
+    const id = model.space?.space_id;
+    clearReadState(id ? { space_id: id, name: id } : null, '等待团队空间刷新…');
+  }
+
+  function clearReadState(space, placeholder) {
+    clearDraftCopy();
+    Object.assign(model, { spaces: [], space, scope: {}, page: {}, pagers: {}, members: [],
+      rule: null, source: null, item: null, originalDescription: '', initialTextareaValue: '',
+      principalItems: [], principalQuery: { q: '', kind: '' }, principalSearched: false,
+      principalError: false, searchActive: false });
+    model.registry.clear();
+    $('#space-list').replaceChildren();
+    $('#space-list-pagination').replaceChildren();
+    $('#space-tabs').replaceChildren();
+    $('#space-header').innerHTML = '<h2>团队空间</h2>';
+    body.innerHTML = '<p class="space-empty"></p>';
+    body.firstChild.textContent = placeholder;
+  }
+
   let messageTimer;
-  function message(text, error = false) {
-    clearTimeout(messageTimer);
+  let showingReadinessPending = false;
+
+  function showReadinessPending() {
+    message('正在检查目标状态…', false, { readinessPending: true });
+  }
+
+  function message(text, error = false, { readinessPending = false } = {}) {
     const target = $('#space-message');
+    if (readinessPending && showingReadinessPending && !target.hidden) return;
+    showingReadinessPending = readinessPending;
+    clearTimeout(messageTimer);
     target.textContent = text;
     target.hidden = !text;
     target.classList.toggle('error', error);
-    if (text && !error) messageTimer = setTimeout(() => { target.hidden = true; }, 6000);
+    if (text && !error && !readinessPending) messageTimer = setTimeout(() => { target.hidden = true; }, 6000);
   }
 
   function failure(error) {
+    if (migrationStale) { staleNotice(); return; }
     const text = {
       SPACE_NAME_EXISTS: '当前租户已有同名团队空间，请使用其他名称。',
       INVALID_CURSOR: '列表或权限已更新，请刷新列表或重新检索。',
@@ -157,12 +258,14 @@ window.sharedSpaces = (() => {
   }
 
   async function read(path, values = {}) {
+    if (migrationStale) throw new Error('团队空间数据待刷新');
     return fetchJson(apiUrl(path, values), { signal: AbortSignal.timeout(10000) });
   }
 
   let spaceSession = new AbortController();
 
   async function mutate(path, method, payload, revision, create = false) {
+    if (migrationStale || migrationLoad) throw new Error('团队空间数据待刷新');
     const session = spaceSession.signal;
     const headers = { ...requestHeaders(), 'Content-Type': 'application/json', 'Idempotency-Key': newUuid() };
     if (revision !== undefined) headers['If-Match'] = `"${revision}"`;
@@ -231,17 +334,43 @@ window.sharedSpaces = (() => {
     }
   }
 
-  async function guardNavigation(action, trigger, options = {}) {
-    const { forms, otherDrafts } = changedEdits(options);
-    const { preserveMembers = false, currentOnly = false } = options;
-    if (!forms.length && !otherDrafts) { await action(); return true; }
-    const names = { create: '团队空间', members: '成员', source: '来源贡献', settings: '团队配置', rule: '规则', acl: '读取权限' };
-    const changed = [...new Set([...forms.map((form) => names[form.dataset.spaceForm]), ...(otherDrafts ? ['成员'] : [])])];
-    return confirmAction({ title: '放弃未保存的更改？', name: changed.join('、'),
-      impact: '这些更改尚未保存。放弃后将恢复已保存内容。', cancelText: '继续编辑', confirmText: '放弃更改' }, trigger, async () => {
-      if (options.shouldApply?.() === false) return;
-      discardEdits(forms, { preserveMembers, currentOnly });
-      await action();
+  let draftConfirmation = Promise.resolve();
+
+  function guardNavigation(action, trigger, options = {}) {
+    const requestedSession = spaceSession.signal;
+    const next = draftConfirmation.then(async () => {
+      while (true) {
+        // Browser navigation survives an identity reset, unlike edits tied to the old session.
+        const session = options.followSession ? spaceSession.signal : requestedSession;
+        const shouldApply = () => !session.aborted && options.shouldApply?.() !== false;
+        if (!shouldApply()) return { accepted: false };
+        const { forms, otherDrafts } = changedEdits(options);
+        const { preserveMembers = false, currentOnly = false } = options;
+        if (!forms.length && !otherDrafts) return { accepted: true, completion: action() };
+        const names = { create: '团队空间', members: '成员', source: '来源贡献', settings: '团队配置', rule: '规则', acl: '读取权限' };
+        const changed = [...new Set([...forms.map((form) => names[form.dataset.spaceForm]), ...(otherDrafts ? ['成员'] : [])])];
+        const staleKeep = migrationTargetReady ? '保留后可查看、复制草稿' : '保留后，待目标业务开放方可查看、复制草稿';
+        const staleDiscard = {
+          refresh: '放弃后读取最新团队空间',
+          leave: '放弃后离开团队空间',
+          identity: '放弃后切换身份',
+        }[options.draftAction] || '放弃后继续当前操作';
+        const accepted = await confirmAction({ title: '放弃未保存的更改？', name: changed.join('、'),
+          impact: migrationStale ? '这些更改尚未保存。' + staleKeep + '；' + staleDiscard + '。' : '这些更改尚未保存。放弃后将恢复已保存内容。',
+          cancelText: migrationStale ? '保留草稿' : '继续编辑', confirmText: '放弃更改' }, trigger, async () => {
+          if (!shouldApply()) return;
+          discardEdits(forms, { preserveMembers, currentOnly });
+          if (migrationStale) showDraftCopy(changedEdits());
+          await action();
+        });
+        if (accepted || !options.followSession || !session.aborted) return { accepted };
+      }
+    });
+    // Only wait for a draft decision. A clean action can finish in the background.
+    draftConfirmation = next.catch(() => {});
+    return next.then(async ({ accepted, completion }) => {
+      await completion;
+      return accepted;
     });
   }
 
@@ -331,28 +460,51 @@ window.sharedSpaces = (() => {
   }
 
   function reset() {
-    spaceSession.abort();
-    spaceSession = new AbortController();
-    model.epoch += 1;
-    model.listSequence += 1;
-    Object.assign(model, { spaces: [], space: null, scope: {}, page: {}, pagers: {}, members: [], rule: null, search: { query: '', mode: 'hybrid' }, searchActive: false });
-    model.registry.clear();
+    migrationStale = !migrationTargetReady;
+    invalidateRequests();
+    setMigrationInert(migrationStale);
+    model.search = { query: '', mode: 'hybrid' };
     model.drafts.clear();
-    $('#space-list').replaceChildren();
-    $('#space-list-pagination').replaceChildren();
-    $('#space-tabs').replaceChildren();
-    $('#space-header').innerHTML = '<h2>团队空间</h2>';
-    body.innerHTML = '<p class="space-empty">暂无团队空间</p>';
+    clearReadState(null, migrationStale ? '等待团队空间刷新…' : '暂无团队空间');
     message('');
   }
 
   async function load() {
+    if (migrationLoad) return migrationLoad;
+    if (migrationStale) {
+      const edits = changedEdits();
+      if (!migrationTargetReady || edits.forms.length || edits.otherDrafts) {
+        staleNotice();
+        return false;
+      }
+      const generation = migrationGeneration;
+      clearMigrationReadState();
+      migrationStale = false;
+      migrationLoad = (async () => {
+        let listReady = false;
+        try {
+          model.epoch += 1;
+          pager('space', true);
+          const result = await loadSpaces(0, true, () => { listReady = true; });
+          if (generation !== migrationGeneration) return false;
+          // A fresh list is safe even if the selected detail or tab failed.
+          // Keep the specific read error and permit switching/retry instead
+          // of clearing fresh navigation and presenting a stale-gate notice.
+          if (listReady) setMigrationInert(false);
+          else { migrationStale = true; clearMigrationReadState(); }
+          return result;
+        } finally {
+          if (generation === migrationGeneration) migrationLoad = null;
+        }
+      })();
+      return migrationLoad;
+    }
     model.epoch += 1;
     pager('space', true);
     return loadSpaces(0, true);
   }
 
-  async function loadSpaces(index, selectSpace = false) {
+  async function loadSpaces(index, selectSpace = false, onListReady) {
     const sequence = ++model.listSequence;
     const epoch = model.epoch;
     const state = pager('space');
@@ -363,6 +515,7 @@ window.sharedSpaces = (() => {
       if (sequence !== model.listSequence) return;
       model.spaces = page.items || [];
       receivePage('space', index, page);
+      onListReady?.();
       setConnection(true);
       renderSpaces();
       if (selectSpace && epoch === model.epoch) {
@@ -650,6 +803,7 @@ window.sharedSpaces = (() => {
     model.epoch += 1;
     model.rule = rule;
     const spec = rule?.spec || {};
+    const originalDescription = spec.description ?? spec.instructions ?? '';
     const editable = rule ? cap('manage_rules') : cap('create_rule');
     const title = rule ? editable ? '编辑规则' : '查看规则' : '新增规则';
     const memoryTypes = spec.memory_types || [...new Set((model.space.sources || []).filter((source) => source.state === 'ACTIVE').flatMap((source) => source.memory_types || []))];
@@ -663,13 +817,15 @@ window.sharedSpaces = (() => {
             ${input('memory_types', '记忆类别（逗号分隔）', memoryTypes.join(', '), 'required placeholder="例如 experience, case"')}
           </section>
           <section class="space-editor-section space-rule-content">
-            ${textArea('description', '规则内容', spec.description ?? spec.instructions ?? '', 'required maxlength="16384" rows="8" aria-describedby="space-rule-description-count" placeholder="描述需要沉淀的经验、适用范围和整理要求"')}
-            <span id="space-rule-description-count" class="space-rule-description-count">${(spec.description ?? spec.instructions ?? '').length.toLocaleString('zh-CN')} / 16,384</span>
+            ${textArea('description', '规则内容', originalDescription, 'required maxlength="16384" rows="8" aria-describedby="space-rule-description-count" placeholder="描述需要沉淀的经验、适用范围和整理要求"')}
+            <span id="space-rule-description-count" class="space-rule-description-count">${originalDescription.length.toLocaleString('zh-CN')} / 16,384</span>
           </section>
           ${editable ? `<div class="space-form-actions">${submit('保存规则')}</div>` : ''}
         </fieldset>
       </form>
       ${rule && cap('manage_rules') ? `<section class="space-danger-zone"><h4>删除规则</h4>${deleteButton('rule', '删除规则', rule.rule_id)}</section>` : ''}`;
+    model.originalDescription = originalDescription;
+    model.initialTextareaValue = body.querySelector('textarea[name="description"]').value;
     captureEdits();
   }
 
@@ -880,7 +1036,7 @@ window.sharedSpaces = (() => {
         $('#space-permissions').textContent = `${permissions.user_id || currentUser()}：${readable ? '可以读取此记忆' : '当前读取受限'}`;
         $('#space-permissions').hidden = false;
       }
-    } catch (error) { if (target.isConnected) failure(error); }
+    } catch (error) { if (target.isConnected && !migrationStale) failure(error); }
     finally { target.disabled = false; }
   });
 
@@ -933,7 +1089,8 @@ window.sharedSpaces = (() => {
         if (kind === 'source') result = await mutate(endpoint(`/sources/${encodeURIComponent(values.binding_id)}`), 'PUT', { principal: values.principal, memory_types: split(values.memory_types), state: values.state }, model.source?.grant_rev, !model.source);
         if (kind === 'acl') result = await mutate(endpoint('/acl'), 'PUT', { item_id: model.item.item_id, acl_mode: values.acl_mode, readers: values.acl_mode === 'restricted' ? data.getAll('readers') : [] }, model.space.authz_rev);
         if (kind === 'rule') {
-          const spec = { ...model.rule?.spec, description: values.description.trim(),
+          const description = values.description === model.initialTextareaValue ? model.originalDescription : values.description.trim();
+          const spec = { ...model.rule?.spec, description,
             output_kind: 'experience', memory_types: split(values.memory_types) };
           for (const key of ['instructions', 'output_schema', 'fields']) delete spec[key];
           result = await mutate(endpoint(`/rules/${encodeURIComponent(form.dataset.ruleId)}`), 'PUT', { name: values.name, state: values.state, spec }, model.rule?.rule_rev, !model.rule);
@@ -963,8 +1120,8 @@ window.sharedSpaces = (() => {
   });
 
   function initialize() {
-    if (!model.pagers.space && !body.querySelector('[data-space-form]')) return load();
+    if (migrationStale || (!model.pagers.space && !body.querySelector('[data-space-form]'))) return load();
   }
 
-  return { initialize, load, reset, guardNavigation, notify: message };
+  return { initialize, load, reset, guardNavigation, suspendMigration, staleNotice, showReadinessPending, notify: message };
 })();

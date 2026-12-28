@@ -10,6 +10,8 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
 
+from core import operation_deadline as deadlines
+from core.errors import OperationDeadlineExceededError
 from core.models import (
     LeafHit,
     RelationEdge,
@@ -53,6 +55,28 @@ class TestAssemblyWithRelations:
         assert len(blocks[0].relations) == 2
         assert blocks[0].relations[0].to_uri == "rel-a"
         mock_store.get_one_hop.assert_called_once_with("u1", ctx, limit=3)
+
+    @pytest.mark.parametrize("outcome", ["success", "error", "deadline"])
+    def test_relation_fill_stops_at_shared_deadline(self, monkeypatch, outcome):
+        clock = [100.0]
+        monkeypatch.setattr(deadlines, "monotonic", lambda: clock[0])
+
+        def read_relations(uri, ctx, limit):
+            if outcome == "deadline":
+                raise OperationDeadlineExceededError("relation deadline")
+            clock[0] += 5
+            if outcome == "error":
+                raise OSError("relation read failed")
+            return []
+
+        store = MagicMock()
+        store.get_one_hop.side_effect = read_relations
+        ranker = ResultRanker(RetrievalConfig(), relation_store=store)
+        query = TypedQuery(text="test", context_type="MEMORY", categories=[], top_k=2)
+        ctx = make_ctx()
+        with deadlines.operation_deadline(5), pytest.raises(OperationDeadlineExceededError):
+            ranker.assemble(query, [_leaf("u1", 0.9), _leaf("u2", 0.8)], None, ctx=ctx)
+        store.get_one_hop.assert_called_once_with("u1", ctx, limit=3)
 
     def test_no_relation_store_graceful(self):
         """Without relation_store, relations list stays empty."""

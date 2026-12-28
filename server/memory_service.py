@@ -135,10 +135,11 @@ from service.extraction_checkpoint import (
     request_message_id,
 )
 from service.extraction_receipts import read as read_extraction_receipt
+from service.extraction_receipts import request_belongs_to_batch
 from service.extraction_recovery_discovery import (
     AGENT_TURN_PENDING,
     AGENT_TURN_READY_AT,
-    AGENT_TURN_TASK,
+    has_schedulable_retry_status,
 )
 from service.extraction_retry import (
     MAX_ATTEMPTS,
@@ -214,7 +215,7 @@ def _after_turn_deadline(function):
 
 
 def _normalize_session_params(params: dict | None) -> dict:
-    normalized = params or {}
+    normalized = dict(params) if params else {}
     if not normalized.get("sessionId") and normalized.get("session_id"):
         return {**normalized, "sessionId": normalized["session_id"]}
     return normalized
@@ -236,70 +237,76 @@ def _missing_turn_messages(_svc: Any, params: dict[str, Any]) -> bool:
     return not params.get("messages") and not params.get("message")
 
 
+def _run_session_mutation_guard(
+    service: Any, invoke: Callable[[dict[str, Any]], dict[str, Any]], params: dict[str, Any] | None,
+    *, policy: _SessionGuardPolicy = _DEFAULT_SESSION_GUARD_POLICY) -> dict[str, Any]:
+    params = _normalize_session_params(params)
+    if policy.skip_when is not None and policy.skip_when(service, params):
+        return invoke(params)
+    from service.api import MemoryWriteAPI
+    fs = service._write_api._fs if isinstance(service._write_api, MemoryWriteAPI) else None
+    if not service._use_sql and service._write_api is None:
+        manager = service.get_session_manager()
+        fs = manager._get_context_fs() if callable(manager._get_context_fs) else service._get_context_fs()
+        if fs is None:
+            return invoke(params)
+        manager._get_context_fs = lambda: fs
+    if (not service._use_sql and not callable(getattr(type(fs), "session_mutation_lock", None))
+            and not callable(getattr(type(fs), "session_recovery_lock", None))):
+        return invoke(params)
+    from fs.sql_adapter.session_mutation import SessionMutationLostError
+    ctx = params.get("_ctx") or service.build_context(params)
+    acknowledged = None
+    try:
+        with service._session_mutation_scope(ctx, refresh=policy.refresh) as guard:
+            if (guard is not None and policy.allow_identity_lock_wait_for_sync_requests
+                    and callable(getattr(guard, "identity_lock", None))):
+                from service.extraction_retry import background_retry_running
+                if (not background_retry_running() and (
+                        extract_client_request_id(params)
+                        or service._param_bool(params, "wait", "wait", default=False))):
+                    guard.wait_for_identity_lock = True
+            if guard is not None and policy.force_request_wait_when_guarded:
+                params = {**params, "wait": True}
+            result = invoke({**params, "_ctx": ctx})
+            # A durable receipt may already acknowledge the request.
+            if result.get("accepted") is True:
+                acknowledged = result
+            if guard is not None:
+                guard.ensure_owned()
+                if (policy.save_state
+                        and result.get("ok", True)
+                        and not service.get_session_manager().save_session_state(ctx.session_id, ctx)):
+                    raise RecoveryNeedsConfirmationError("session source checkpoint was not acknowledged")
+            acknowledged = result
+        if guard is not None and guard.post_commit_drain:
+            drain = service.drain_outbox_sync(account_id=ctx.account_id)
+            if "drain" in result:
+                result["drain"] = drain
+        return result
+    except SessionMutationBusyError as exc:
+        return {"ok": False, "status": "processing", "retryable": True,
+                "accepted": False, **error_fields(exc)}
+    except WriteCompletionUnconfirmedError as exc:
+        proof = normalize_write_result(acknowledged or {}, safe_client_request_id(params))
+        return {
+            "ok": False, "status": "needs_confirmation", "request_status": "NEEDS_CONFIRMATION",
+            "retryable": False, "error": str(exc), "accepted": proof["accepted"],
+            "source_status": proof["source_status"], "semantic_status": proof["semantic_status"],
+            "projection_status": proof["projection_status"], **error_fields(exc, proof["request_id"]),
+        }
+    except (SessionMutationLostError, RecoveryNeedsConfirmationError) as exc:
+        return {"ok": False, "status": "needs_confirmation", "retryable": False, "error": str(exc)}
+
+
 def _guard_session_mutation(function=None, *, policy: _SessionGuardPolicy = _DEFAULT_SESSION_GUARD_POLICY):
     """Acquire ownership before reading or changing the cached session source."""
     if function is None:
         return partial(_guard_session_mutation, policy=policy)
 
     @wraps(function)
-    def guarded(self, params, *args):
-        params = _normalize_session_params(params)
-        if policy.skip_when is not None and policy.skip_when(self, params):
-            return function(self, params, *args)
-        from service.api import MemoryWriteAPI
-        fs = self._write_api._fs if isinstance(self._write_api, MemoryWriteAPI) else None
-        if not self._use_sql and self._write_api is None:
-            manager = self.get_session_manager()
-            fs = manager._get_context_fs() if callable(manager._get_context_fs) else self._get_context_fs()
-            if fs is None:
-                return function(self, params, *args)
-            manager._get_context_fs = lambda: fs
-        if (not self._use_sql and not callable(getattr(type(fs), "session_mutation_lock", None))
-                and not callable(getattr(type(fs), "session_recovery_lock", None))):
-            return function(self, params, *args)
-        from fs.sql_adapter.session_mutation import SessionMutationLostError
-        ctx = params.get("_ctx") or self.build_context(params)
-        acknowledged = None
-        try:
-            with self._session_mutation_scope(ctx, refresh=policy.refresh) as guard:
-                if (guard is not None and policy.allow_identity_lock_wait_for_sync_requests
-                        and callable(getattr(guard, "identity_lock", None))):
-                    from service.extraction_retry import background_retry_running
-                    if (not background_retry_running() and (
-                            extract_client_request_id(params)
-                            or self._param_bool(params, "wait", "wait", default=False))):
-                        guard.wait_for_identity_lock = True
-                if guard is not None and policy.force_request_wait_when_guarded:
-                    params = {**params, "wait": True}
-                result = function(self, {**params, "_ctx": ctx}, *args)
-                # A durable receipt may already acknowledge the request.
-                if result.get("accepted") is True:
-                    acknowledged = result
-                if guard is not None:
-                    guard.ensure_owned()
-                    if (policy.save_state
-                            and result.get("ok", True)
-                            and not self.get_session_manager().save_session_state(ctx.session_id, ctx)):
-                        raise RecoveryNeedsConfirmationError("session source checkpoint was not acknowledged")
-                acknowledged = result
-            if guard is not None and guard.post_commit_drain:
-                drain = self.drain_outbox_sync(account_id=ctx.account_id)
-                if "drain" in result:
-                    result["drain"] = drain
-            return result
-        except SessionMutationBusyError as exc:
-            return {"ok": False, "status": "processing", "retryable": True,
-                    "accepted": False, **error_fields(exc)}
-        except WriteCompletionUnconfirmedError as exc:
-            proof = normalize_write_result(acknowledged or {}, safe_client_request_id(params))
-            return {
-                "ok": False, "status": "needs_confirmation", "request_status": "NEEDS_CONFIRMATION",
-                "retryable": False, "error": str(exc), "accepted": proof["accepted"],
-                "source_status": proof["source_status"], "semantic_status": proof["semantic_status"],
-                "projection_status": proof["projection_status"], **error_fields(exc, proof["request_id"]),
-            }
-        except (SessionMutationLostError, RecoveryNeedsConfirmationError) as exc:
-            return {"ok": False, "status": "needs_confirmation", "retryable": False, "error": str(exc)}
+    def guarded(self, params):
+        return _run_session_mutation_guard(self, partial(function, self), params, policy=policy)
     return guarded
 
 # Fallback archive-trim safety margin used only when incoming messages cannot
@@ -990,7 +997,6 @@ class MemoryService:
         self._code_retrieval_service: CodeRetrievalService | None = None
         self._code_file_edit_service: CodeFileEditService | None = None
         self._tool_output_filter_service: ToolOutputFilterService | None = None
-        self._archive_store_failed = False
         self._skill_sedimentation_service = None
         self._skill_sedimentation_worker = None
         self._skill_sedimentation_thread: threading.Thread | None = None
@@ -4393,7 +4399,7 @@ class MemoryService:
                 adapter = CanonicalSceneAdapter(
                     repository, self._get_context_fs(), self._get_shared_vector_index(),
                     self._get_shared_embedder(), config=config, config_provider=provider,
-                    archive_store=self._get_archive_store(), candidate_index=candidate_index,
+                    get_archive_store=self._get_archive_store, candidate_index=candidate_index,
                 )
                 manager = SceneMemoryManager(
                     self._guard_storage(SQLSceneJobStore(pool)), adapter,
@@ -4723,13 +4729,14 @@ class MemoryService:
                 access_tracker=(self._dreaming_access if getattr(fs, "dreaming_enabled", False)
                                 is True else None),
             )
-            self._agfs_fts = pipeline.fts
-            self._read_api = ReadAPI(
+            read_api = ReadAPI(
                 pipeline=pipeline,
                 read_service=ContextReader(fs=fs, storage_backend="agfs"),
                 config=cfg,
                 message_evidence_provider=self._retrieve_message_evidence,
             )
+            self._agfs_fts = pipeline.fts
+            self._read_api = read_api
             logger.info("ReadAPI ready: AGFS file retrieval")
         if self._read_api is None:
             embedder = self._get_shared_embedder()
@@ -4776,19 +4783,15 @@ class MemoryService:
             except Exception:
                 pass
 
-            # Create context_reader for content filling (shared by pipeline and read_service)
-            context_reader = None
-            fs = None
-            try:
-                fs = self._get_context_fs()
-                if fs is not None:
-                    context_reader = ContextReader(fs=fs, storage_backend=self._cfg.storage_backend)
-            except Exception as exc:
-                logger.warning("ContextFS unavailable for read_memory: %s", exc)
+            # Both URI reads and search hydration need the same canonical reader.
+            fs = self._get_context_fs()
+            if fs is None:
+                raise RuntimeError("ContextFS unavailable for read_memory")
+            context_reader = ContextReader(fs=fs, storage_backend=self._cfg.storage_backend)
 
             lexical_backfill = None
             if cfg.hybrid_enabled:
-                if fs is None or self._lexical_index is None:
+                if self._lexical_index is None:
                     raise RuntimeError(
                         "hybrid retrieval requires canonical storage and lexical index"
                     )
@@ -4796,7 +4799,7 @@ class MemoryService:
 
             graph_kwargs = {}
             if cfg.enable_graph_expansion:
-                if relation_store is None or context_reader is None:
+                if relation_store is None:
                     raise RuntimeError("Graph retrieval requires canonical relation storage and reader")
                 from retrieval.graph_retriever import OneHopRetriever
                 from retrieval.graph_supplement import GraphSupplement
@@ -5330,16 +5333,10 @@ class MemoryService:
 
     @_serialize_lazy_initialization("_archive_store")
     def _get_archive_store(self):
-        """Return an archive store instance.
-
-        SQL mode: cached for service lifetime (shared connection pool).
-        AGFS mode: cache successful initialization; retry transient failures.
-        """
+        """Cache only successful initialization so either backend can retry."""
         if self._archive_store is not None:
             return self._archive_store
         if self._use_sql_metadata:
-            if self._archive_store_failed:
-                return None
             try:
                 from session.sql_archive_store import SQLSessionArchiveStore
                 self._archive_store = SQLSessionArchiveStore(
@@ -5348,7 +5345,6 @@ class MemoryService:
                 return self._archive_store
             except Exception as exc:
                 logger.error("Failed to create SQL archive store: %s", exc)
-                self._archive_store_failed = True
                 return None
         if _HAS_AGFS:
             try:
@@ -5711,7 +5707,7 @@ class MemoryService:
         pending_batch = buf.runtime_extensions.get(EXTENSION_KEY, {}).get("batch", {})
         if (buf.runtime_extensions.get(AGENT_TURN_PENDING) or pending_batch.get("agent_async")
                 or self._agent_turn_projection_blocks(buf)):
-            self._extraction_retry.wake(ctx, {"id": AGENT_TURN_TASK, "status": "queued"})
+            self._extraction_retry.wake_pending_agent_turn(ctx)
             return {"ok": False, "status": "processing", "retryable": True,
                     "reason": "agent_extraction_pending"}
         options = _archive_billing_options(self, ctx, "session_commit")
@@ -5890,20 +5886,21 @@ class MemoryService:
             )
 
     @_attribute_request_usage
-    def compose(self, params: dict) -> dict:
+    def compose(self, params: dict | None) -> dict:
         """Keep optional feedback I/O outside the connection owning the session checkpoint."""
-        params = _normalize_session_params(params)
+        params = params or {}
         if _code_memory_only_requested(params):
             return self._compose_impl(params)
         ctx = params.get("_ctx") or self.build_context(params)
         observation = RecallObservation.start(self, ctx, "compose", "", params)
-        result = self._guarded_compose({**params, "_ctx": ctx}, observation)
+        result = _run_session_mutation_guard(
+            self, partial(self._compose_guarded_body, observation=observation), {**params, "_ctx": ctx},
+        )
         if observation and result.get("ok") is not False:
             observation.save(result)
         return result
 
-    @_guard_session_mutation
-    def _guarded_compose(self, params, observation):
+    def _compose_guarded_body(self, params: dict, *, observation=None) -> dict:
         ctx = params["_ctx"]
         quota = _service_billing_check_quota(self, ctx, MeterKey.OP_MEMORY_SEARCH)
         compose_impl = self._compose_impl if quota is None else partial(self._compose_impl, quota=quota)
@@ -7160,7 +7157,7 @@ class MemoryService:
                     buf.runtime_extensions.pop(AGENT_TURN_PENDING, None)
                     buf.runtime_extensions.pop(AGENT_TURN_READY_AT, None)
                 raise RecoveryPersistenceError("agent turn flush could not be saved")
-        self._extraction_retry.wake(ctx, {"id": AGENT_TURN_TASK, "status": "queued", "ready_at_ms": ready_at_ms})
+        self._extraction_retry.wake_pending_agent_turn(ctx, ready_at_ms)
         return {"disposed": True, "flushed": False, "status": "background_flush_dispatched"}
 
     @staticmethod
@@ -7460,11 +7457,7 @@ class MemoryService:
         extensions = (payload or {}).get("runtime_extensions", {})
         receipt = extensions.get(OUTCOMES_KEY, {}).get("entries", {}).get(request_id)
         batch = extensions.get("memory_extraction_recovery", {}).get("batch", {})
-        owns_batch = batch.get("client_request_id") == request_id
-        buffered_batch = (receipt is not None and receipt.get("source_status") == "BUFFERED"
-                          and (owns_batch or set(receipt.get("source_message_ids", [])).difference(
-                              receipt.get("archived_source_ids", [])).intersection(batch.get("message_ids", []))))
-        if (receipt is None and owns_batch) or buffered_batch:
+        if request_belongs_to_batch(batch, request_id, receipt):
             task = batch.get("retry_task", {})
             lifecycle = batch.get("lifecycle", {})
             failure = lifecycle.get("last_error", {})
@@ -7872,8 +7865,7 @@ class MemoryService:
                 if previous_ready_at_ms is None:
                     buf.runtime_extensions.pop(AGENT_TURN_READY_AT, None)
             elif ready:
-                self._extraction_retry.wake(ctx, {"id": AGENT_TURN_TASK, "status": "queued",
-                                                 "ready_at_ms": ready_at_ms})
+                self._extraction_retry.wake_pending_agent_turn(ctx, ready_at_ms)
             return receipt
 
         if (pending.get("agent_async") or buf.runtime_extensions.get(AGENT_TURN_PENDING)
@@ -8734,7 +8726,7 @@ class MemoryService:
         pending_batch = buf.runtime_extensions.get(EXTENSION_KEY, {}).get("batch", {})
         if (buf.runtime_extensions.get(AGENT_TURN_PENDING) or pending_batch.get("agent_async")
                 or self._agent_turn_projection_blocks(buf)):
-            self._extraction_retry.wake(ctx, {"id": AGENT_TURN_TASK, "status": "queued"})
+            self._extraction_retry.wake_pending_agent_turn(ctx)
             return {"ok": False, "status": "processing", "retryable": True,
                     "session_id": session_id, "reason": "agent_extraction_pending"}
         if buf.pending_extraction_ids() and kind != "compaction":
@@ -9707,7 +9699,7 @@ class MemoryService:
                 self._extraction_retry.wake(ctx, task)
                 return {"idle": False, "reason": "extraction_retry_task",
                         "status": task["status"], "recovery_task": deepcopy(task),
-                        "retryable": task["status"] in {"queued", "running", "failed"},
+                        "retryable": has_schedulable_retry_status(task),
                         "extraction_in_progress": False, "dispose_in_progress": False}
             return {"idle": False, "reason": "lifecycle_recovery_pending" if lifecycle
                     else "extraction_recovery_pending",
@@ -9716,7 +9708,7 @@ class MemoryService:
                     "extraction_in_progress": False, "dispose_in_progress": False}
 
         if agent_turn_pending:
-            self._extraction_retry.wake(ctx, {"id": AGENT_TURN_TASK, "status": "queued"})
+            self._extraction_retry.wake_pending_agent_turn(ctx)
             return {"idle": False, "reason": "agent_extraction_pending", "status": "queued",
                     "retryable": True, "extraction_in_progress": False, "dispose_in_progress": False}
 

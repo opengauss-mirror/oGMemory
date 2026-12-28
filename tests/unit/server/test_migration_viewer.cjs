@@ -493,6 +493,41 @@ for (const rejected of [true, false]) {
   });
 }
 
+for (const stage of ['headers', 'body']) test('submission timeout preserves the request through ' + stage, async () => {
+  const storage = new Map();
+  const v = await viewer(storage);
+  const controller = new AbortController();
+  v.ctx.AbortSignal = { timeout(ms) {
+    assert.equal(ms, 30000);
+    return controller.signal;
+  }};
+  let submitted;
+  v.ctx.fetch = async (url, options) => {
+    assert.equal(url, '/api/v1/migration/jobs');
+    assert.equal(options.signal, controller.signal);
+    submitted = JSON.parse(options.body);
+    const timeout = async () => {
+      controller.abort(new DOMException('timeout', 'TimeoutError'));
+      throw controller.signal.reason;
+    };
+    return stage === 'headers' ? timeout() : {ok:true,status:202,json:timeout};
+  };
+  await v.el('export').onclick();
+  assert.match(v.el('error').textContent, /提交超时/);
+  assert.equal(v.el('retry-status').disabled, false);
+  assert.equal(v.el('export').disabled, true);
+  assert.equal(JSON.parse(storage.get('ogmemory-migration-pending')).request_id, submitted.request_id);
+  v.ctx.AbortSignal = AbortSignal;
+  v.ctx.fetch = async url => {
+    assert.equal(url, '/api/v1/migration/status');
+    return responseData(statusData([{id:submitted.request_id,kind:'export',status:'succeeded',result:{}}]));
+  };
+  await v.el('retry-status').onclick();
+  assert.equal(storage.has('ogmemory-migration-pending'), false);
+  assert.equal(v.el('export').disabled, false);
+  assert.equal(v.el('download').hidden, false);
+});
+
 test('connection failure exposes a timed retry before authenticating', async () => {
   const v = await viewer();
   v.status(503); await v.el('reconnect').onclick();
@@ -530,6 +565,46 @@ test('maintenance blocks new work and refreshing a missing recovery receipt neve
   assert.equal(v.el('recover').disabled, false);
   v.ctx.applyPlan({id:'plan',result:{artifact_id:'artifact'}});
   for (const name of ['export','import','file','inspect']) assert.equal(v.el(name).disabled,true);
+});
+
+test('an upload from a previous identity cannot start preflight', async () => {
+  const storage = new Map([['ogmemory-viewer-api-key', 'first']]);
+  const v = await viewer(storage);
+  let upload;
+  v.ctx.XMLHttpRequest = class {
+    upload = {};
+    open() {} setRequestHeader() {}
+    send() { upload = this; }
+  };
+  const requests = [];
+  v.ctx.fetch = async url => { requests.push(url); return responseData({}); };
+  v.el('file').files = [{name:'package.gz',size:8}];
+  const pending = v.el('inspect').onclick();
+  // The parent has switched, but the frame's storage event is still queued.
+  storage.set('ogmemory-viewer-api-key', 'second');
+  upload.status = 201;
+  upload.responseText = JSON.stringify({artifact_id:'old-archive',size:8});
+  upload.onload();
+  await pending;
+  assert.equal(vm.runInContext('artifactId', v.ctx), null);
+  assert.deepEqual(requests, []);
+});
+
+test('a late submission acknowledgement cannot start polling under a changed identity', async () => {
+  const storage = new Map([['ogmemory-viewer-api-key', 'first']]);
+  const v = await viewer(storage);
+  const requests = [];
+  v.ctx.fetch = async url => {
+    requests.push(url);
+    storage.set('ogmemory-viewer-api-key', 'second');
+    return responseData({job_id:'previous-job'});
+  };
+  await v.el('export').onclick();
+  assert.deepEqual(requests, ['/api/v1/migration/jobs']);
+  assert.equal(vm.runInContext('activeJob', v.ctx), null);
+  const pending = JSON.parse(storage.get('ogmemory-migration-pending'));
+  assert.ok(pending.request_id);
+  assert.equal(pending.job_id, undefined);
 });
 
 test('a failed upload stops progress and preserves the chosen file', async () => {

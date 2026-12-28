@@ -25,6 +25,7 @@ from core.models import (
     TypedQuery,
     VectorSearchBranch,
 )
+from core.operation_deadline import check_deadline
 from retrieval.hotness import hotness_score
 from retrieval.identity import memory_identity
 from retrieval.owner_scope import allowed_owner_space_filter
@@ -212,6 +213,7 @@ class HierarchicalSearcher:
                 continue
             visited.add(current_uri)
 
+            check_deadline()
             if batch and current_uri not in pending and dir_queue:
                 parents = [current_uri]
                 for _, uri in heapq.nsmallest(3, dir_queue):
@@ -232,6 +234,7 @@ class HierarchicalSearcher:
             if children is None:
                 branch = _child_branch(current_uri, limit, base_filters)
                 with search_phase("vector"):
+                    check_deadline()
                     children = self.vector_index.search_children(
                         parent_uri=current_uri,
                         query_vector=query_vector,

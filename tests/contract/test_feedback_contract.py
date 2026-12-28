@@ -28,17 +28,47 @@ def test_http_feedback_cross_account_denied_before_write(tmp_path, monkeypatch):
 
 
 def test_http_feedback_cannot_reference_foreign_manifest(monkeypatch):
+    from core.feedback import digest, feedback_scope
+    from core.models import RequestContext
     from tests.feedback_samples import fake_sql_feedback_store
 
     service = MemoryService(config=OgMemConfig(feedback_observation_enabled=True))
-    store, cur = fake_sql_feedback_store(fetchone=[None])
+    service._start_outbox_worker = Mock()
+    owner_ctx = RequestContext("acct-a", "alice", "writer", "s1", "t1")
+    owner_key = (owner_ctx.account_id, feedback_scope(owner_ctx), digest("manifest", "r1"))
+    manifest_row = {"retrieval_id": "r1", "run_id": "run1", "items": [{"item_id": "i1", "returned": True}]}
+    store, cur = fake_sql_feedback_store()
+    manifest_lookups, inserts = [], []
+    last_row = [None]
+
+    def execute(sql, params=()):
+        if "SELECT payload FROM feedback_log WHERE account_id=%s AND scope_id=%s AND entry_key=%s" in sql:
+            key = (params[0], params[1], params[2])
+            manifest_lookups.append(key)
+            last_row[0] = (manifest_row,) if key == owner_key else None
+        elif "SELECT watermark FROM feedback_clock" in sql:
+            last_row[0] = (1,)
+        else:
+            if "INSERT INTO feedback_log" in sql:
+                inserts.append(params)
+            last_row[0] = None
+
+    cur.execute.side_effect = execute
+    cur.fetchone.side_effect = lambda: last_row[0]
     service._get_feedback_store = lambda: store
     monkeypatch.setattr(http, "_get_service", lambda: service)
-    payload = {"sessionId": "s", "agentId": "a", "assessment": {
-        "subject_type": "item", "subject_id": "i", "item_id": "i", "retrieval_id": "foreign",
-        "event_id": "e1", "verdict": "useful"}}
-    assert http.app.test_client().post("/api/v1/feedback", json=payload).status_code == 403
-    assert not any("INSERT INTO feedback_log" in call.args[0] for call in cur.execute.call_args_list)
+    assessment = {"subject_type": "item", "subject_id": "i1", "item_id": "i1",
+                  "retrieval_id": "r1", "event_id": "e1", "verdict": "useful"}
+    client = http.app.test_client()
+    for foreign in (
+        {"accountId": "acct-b", "userId": "alice", "agentId": "writer"},
+        {"accountId": "acct-a", "userId": "bob", "agentId": "writer"},
+    ):
+        assert client.post("/api/v1/feedback", json={**foreign, "sessionId": "s1", "assessment": assessment}).status_code == 403
+    assert len(manifest_lookups) == 2 and owner_key not in manifest_lookups and not inserts
+    ok = client.post("/api/v1/feedback", json={"accountId": "acct-a", "userId": "alice", "agentId": "writer",
+                                               "sessionId": "s1", "assessment": assessment})
+    assert ok.status_code == 200 and manifest_lookups[-1] == owner_key and len(inserts) == 1
 
 
 def test_mcp_feedback_requires_write_tools_and_authenticated_context(tmp_path, monkeypatch):

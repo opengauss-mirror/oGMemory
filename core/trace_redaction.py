@@ -5,7 +5,7 @@ from __future__ import annotations
 import ipaddress
 import json
 import re
-from pathlib import Path
+from importlib.resources import files
 
 _REDACTED = "[REDACTED_SECRET]"
 _URI_USERINFO = re.compile(r"(?i)\b([a-z][a-z0-9+.-]*://)([^/@\s]+)@")
@@ -66,7 +66,7 @@ _TRACE_RULES = tuple(
         rule.get("validator"),
         rule.get("preserve_group"),
     )
-    for rule in json.loads(Path(__file__).with_name("trace_redaction_rules.json").read_text(encoding="utf-8"))
+    for rule in json.loads(files(__package__).joinpath("trace_redaction_rules.json").read_text(encoding="utf-8"))
 )
 _ABSOLUTE_PATHS = (
     re.compile(r"(?<![\w])(?:[A-Za-z]:\\|[A-Za-z]:/)(?:[^\s<>:'\"|?*]+[\\/])*[^\s<>:'\"|?*]*"),

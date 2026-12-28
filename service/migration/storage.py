@@ -56,16 +56,33 @@ def _stored_edge(edge):
     return record
 
 
-def _check_session_state(content):
+def _check_session_state(content, uri):
     from service.extraction_recovery_discovery import recovery_discovery_hint
 
     try:
         hint = recovery_discovery_hint(json.loads(content))
     except (ValueError, TypeError, AttributeError) as exc:
         raise PackageError('cannot inspect session state for unfinished extraction') from exc
+    status = (hint.get('task') or {}).get('status')
     unfinished = {'queued', 'running', 'failed', 'needs_confirmation'}
-    if hint.get('agent_turn_pending') or (hint.get('task') or {}).get('status') in unfinished:
-        raise PackageError('unfinished session extraction; finish or resolve it before migration')
+    if not isinstance(status, str) or status not in unfinished:
+        if hint.get('agent_turn_pending'):
+            status = 'agent_turn_pending'
+        elif isinstance(status, (list, dict)):
+            raise PackageError('cannot inspect session state for unfinished extraction')
+        else:
+            return
+    actions = {
+        'agent_turn_pending': '等待 Agent 记忆提取完成',
+        'failed': '检查提取任务的失败原因并重试',
+        'needs_confirmation': '确认并处理待确认的提取任务',
+    }
+    account, parts = identity(uri)
+    action = actions.get(status, '等待后台提取完成')
+    raise PackageError(
+        f'会话提取未完成（unfinished session extraction）。账户 {json.dumps(account, ensure_ascii=False)}，'
+        f'会话 {json.dumps(parts[1] if len(parts) > 1 else uri, ensure_ascii=False)}，状态 {status}。请{action}后重新导出。'
+    )
 
 
 class SQLStorage:
@@ -211,7 +228,7 @@ class SQLStorage:
                     parts = identity(r['uri'])[1]
                     if (getattr(self, 'content_snapshot', False) and len(parts) == 3
                             and parts[0] == 'sessions' and parts[2] in {'state', 'state.json'}):
-                        _check_session_state(r['content'])
+                        _check_session_state(r['content'], r['uri'])
                     continue
                 if identity(r["uri"])[1][0] == "sessions":
                     raise PackageError(
@@ -442,7 +459,7 @@ class AGFSStorage:
             raw = json.loads(self._read(path + "/.meta.json"))
             if raw.get("category") == "state" and identity(raw.get("uri", ""))[1][0] == "sessions":
                 if getattr(self, 'content_snapshot', False):
-                    _check_session_state(self._read(path + '/content.md'))
+                    _check_session_state(self._read(path + '/content.md'), raw['uri'])
                 if include_runtime:
                     yield path, raw
                 return  # Runtime session windows are intentionally excluded from exports.

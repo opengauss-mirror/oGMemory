@@ -20,6 +20,27 @@ def compact_plans(plans):
     return result
 
 
+def _is_buffered_receipt(receipt) -> bool:
+    return isinstance(receipt, dict) and receipt.get("source_status") == "BUFFERED"
+
+
+def unarchived_buffered_source_ids(receipt) -> set[str]:
+    if not _is_buffered_receipt(receipt):
+        return set()
+    source_ids = set(receipt.get("source_message_ids") or ())
+    return source_ids - set(receipt.get("archived_source_ids") or ())
+
+
+def request_belongs_to_batch(batch, request_id, receipt) -> bool:
+    if not isinstance(batch, dict) or not batch:
+        return False
+    if receipt is not None and not _is_buffered_receipt(receipt):
+        return False
+    if request_id and batch.get("client_request_id") == request_id:
+        return True
+    return bool(unarchived_buffered_source_ids(receipt) & set(batch.get("message_ids") or ()))
+
+
 def read(buffer, ctx, request_id, *, include_accepted=False):
     """Read an owner-scoped completed receipt or its buffered source continuation."""
     owner = {name: getattr(ctx, name) for name in ("account_id", "user_id", "agent_id")}
@@ -34,8 +55,8 @@ def read(buffer, ctx, request_id, *, include_accepted=False):
         if result.get("source_status") == "ARCHIVED" and result.get("semantic_status") in {"COMPLETE", "PARTIAL"}:
             result["status"] = "completed"
             return result
-        message_ids = set(result.get("source_message_ids", [])) - set(result.get("archived_source_ids", []))
-        if (include_accepted and result.get("source_status") == "BUFFERED" and message_ids
+        message_ids = unarchived_buffered_source_ids(result)
+        if (include_accepted and message_ids
                 and message_ids <= {message.id for message in buffer.messages}):
             result.update(status="accepted", message_ids=sorted(message_ids))
             return result

@@ -7,22 +7,17 @@ import json
 import logging
 import re
 import threading
-import time
 from collections import OrderedDict
 from collections.abc import Callable, Mapping
 from typing import Any, Protocol
 from urllib.parse import quote, unquote
 
-from billing.context import billing_scope, current_billing_context
+from billing.context import billing_scope, billing_transport, current_billing_context
 from billing.models import MeterKey, QuotaExceededError
 from core.errors import NodeNotFoundError
-from core.models import RetrievedBlock
 from core.resource_identity import ResourceIdentityError, normalize_posix_relative_path
 from core.validation import validate_identity_segment
 from core.write_contract import CLIENT_REQUEST_ID_MAX_LENGTH, normalize_client_request_id
-from providers.token_tracker import request_usage_scope
-from retrieval.identity import memory_unit_key
-from retrieval.result_ranker import is_temporal_query
 from server.mcp_resources import (
     MEMORY_TYPES,
     case_owner_fields,
@@ -55,6 +50,15 @@ from server.mcp_trace import (
     trace_capture_fields,
     trace_retry_outcome_fields,
 )
+from server.memory_search_gateway import query_memory as query_memory
+from server.payload_limits import (
+    READ_TEXT_FIELDS,
+    apply_feedback_id_budget,
+    bounded_grounding,
+    configured_max_response_chars,
+    payload_text_chars,
+    validate_request_size,
+)
 from server.recall_observation import RecallObservation
 from service.evidence_lifecycle import ensure_sources_active
 from skills.artifact import canonical_skill_uri
@@ -65,11 +69,6 @@ logger = logging.getLogger(__name__)
 def _mcp_billing_service(service: Any):
     getter = getattr(service, "get_billing_service", None)
     return getter() if callable(getter) else None
-
-
-def _billing_transport() -> str:
-    active = current_billing_context()
-    return active.transport if active is not None else "mcp"
 
 
 def _mcp_billing_record(
@@ -86,7 +85,7 @@ def _mcp_billing_record(
     try:
         billing = _mcp_billing_service(service)
         if billing is not None:
-            with billing_scope(ctx, transport=_billing_transport(), stage=stage):
+            with billing_scope(ctx, transport=billing_transport(default="mcp"), stage=stage):
                 billing.record_operation(
                     meter_key=meter_key,
                     stage=stage,
@@ -235,7 +234,7 @@ def list_memories(
         if parsed_cursor.kind != "item" or parsed_cursor.memory_type == "skill":
             raise ValueError("cursor must reference an ogmemory:// memory item")
 
-    _validate_request_size(
+    validate_request_size(
         service,
         {
             "limit": limit,
@@ -273,7 +272,7 @@ def list_memories(
     if has_more and memories:
         payload["next_cursor"] = _memory_list_cursor(entries[-1])
     payload = _truncate_memory_list_payload(
-        payload, _configured_max_response_chars(service), entries
+        payload, configured_max_response_chars(service), entries
     )
     return record_retrieval_usage(service, ctx, payload, stage="mcp.list_memories")
 
@@ -577,7 +576,7 @@ def install_skill(
 ) -> dict[str, Any]:
     """Install an imported Agent Skill package."""
 
-    _validate_request_size(
+    validate_request_size(
         service,
         {
             "data": data,
@@ -618,7 +617,7 @@ def update_skill(
 ) -> dict[str, Any]:
     """Replace an imported Agent Skill package."""
 
-    _validate_request_size(
+    validate_request_size(
         service,
         {
             "name": name,
@@ -659,7 +658,7 @@ def delete_skill(
 ) -> dict[str, Any]:
     """Delete one published Agent Skill from the selected source."""
 
-    _validate_request_size(
+    validate_request_size(
         service,
         {"name": name, "source": source, "agent_id": agent_id},
     )
@@ -671,7 +670,7 @@ def delete_skill(
         resolved_identity=resolved_identity,
         use_stdio_agent_default=True,
     )
-    with billing_scope(ctx, transport=_billing_transport(), stage="mcp.delete_skill"):
+    with billing_scope(ctx, transport=billing_transport(default="mcp"), stage="mcp.delete_skill"):
         return service.delete_published_skill(ctx, name, source=source)
 
 
@@ -729,7 +728,7 @@ def search_code(
         raise ValueError("scope must be a mapping")
     if budget is not None and not isinstance(budget, Mapping):
         raise ValueError("budget must be a mapping")
-    _validate_request_size(
+    validate_request_size(
         service,
         {
             "query": query,
@@ -762,7 +761,7 @@ def search_code(
     return _render_code_search_result(
         result,
         query=normalized_query,
-        max_chars=_configured_max_response_chars(service),
+        max_chars=configured_max_response_chars(service),
         compact=compact,
         include_seen=include_seen,
         seen_hits=(
@@ -1029,7 +1028,7 @@ def list_tool_result_artifacts(
         "next_cursor": None,
         **payload,
     }
-    max_chars = _configured_max_response_chars(service)
+    max_chars = configured_max_response_chars(service)
     effective_limit = max_chars
     while effective_limit > 0:
         bounded = bound_tool_result_collection_response(
@@ -1066,7 +1065,7 @@ def read_tool_result_artifact(
     """
     if not session_id:
         raise ValueError("session_id is required")
-    max_chars = _configured_max_response_chars(service)
+    max_chars = configured_max_response_chars(service)
     resolved_length = (
         int(service._cfg.tool_result_read_default_bytes)
         if length_bytes is None
@@ -1119,7 +1118,7 @@ def search_tool_result_artifacts(
         raise ValueError("query must not be empty")
     if top_k < 1 or top_k > 20:
         raise ValueError("top_k must be between 1 and 20")
-    response_limit = _configured_max_response_chars(service)
+    response_limit = configured_max_response_chars(service)
     ctx = build_mcp_context(
         service,
         {"session_id": session_id, "agent_id": agent_id or service.default_agent_id},
@@ -1142,204 +1141,6 @@ def search_tool_result_artifacts(
     return bounded
 
 
-def query_memory(
-    service: Any,
-    *,
-    query: str,
-    types: list[str] | None = None,
-    top_k: int = 5,
-    score_threshold: float | None = None,
-    use_scene: bool | None = None,
-    session_id: str | None = None,
-    agent_id: str | None = None,
-    transport_headers: dict[str, Any] | None = None,
-    allow_stdio_env_auth: bool = True,
-    resolved_identity: Any | None = None,
-    run_id: str | None = None,
-    attempt_id: str | None = None,
-    include_feedback_ids: bool = False,
-    request_context: Any | None = None,
-) -> dict[str, Any]:
-    started = time.perf_counter()
-    if not (query or "").strip():
-        raise ValueError("query must not be empty")
-    if top_k < 1 or top_k > 20:
-        raise ValueError("top_k must be between 1 and 20")
-
-    if use_scene is not None and not isinstance(use_scene, bool):
-        raise ValueError("use_scene must be boolean")
-    requested_types = list(dict.fromkeys(types or MEMORY_TYPES))
-    unknown = sorted(t for t in requested_types if t not in MEMORY_TYPES)
-    if unknown:
-        raise ValueError(f"Unknown memory types: {', '.join(unknown)}")
-    feedback_params = dict(run_id=run_id, attempt_id=attempt_id,
-                           include_feedback_ids=include_feedback_ids)
-    _validate_request_size(
-        service,
-        {
-            **{k: v for k, v in feedback_params.items() if v},
-            "query": query,
-            "types": requested_types,
-            "top_k": top_k,
-            "score_threshold": score_threshold,
-            "session_id": session_id,
-            "agent_id": agent_id,
-        },
-    )
-
-    arguments = {"session_id": session_id, "agent_id": agent_id}
-    ctx = request_context or build_mcp_context(
-        service,
-        arguments,
-        transport_headers=transport_headers,
-        allow_stdio_env_auth=allow_stdio_env_auth,
-        resolved_identity=resolved_identity,
-    )
-    check_quota = getattr(service, "_billing_check_quota", None)
-    if callable(check_quota):
-        check_quota(ctx, MeterKey.OP_MEMORY_SEARCH)
-    active_billing = current_billing_context()
-    transport = active_billing.transport if active_billing else "mcp"
-    stage = "memory_query"
-    categories = list(dict.fromkeys(MEMORY_TYPES[t].internal_category for t in requested_types))
-    search_top_k = _internal_search_top_k(service, query, top_k)
-    use_agfs = getattr(getattr(service, "_cfg", None), "retrieval_mode", "default") == "vector_free"
-    type_filters = {}
-    if (use_agfs and types) or any(
-        spec.internal_category in categories and name not in requested_types
-        for name, spec in MEMORY_TYPES.items()
-    ):
-        type_filters["memory_directories"] = sorted({MEMORY_TYPES[t].directory for t in requested_types})
-
-    observation = RecallObservation.start(service, ctx, "mcp_search", query, feedback_params)
-    try:
-        from fs.sql_adapter.pool import psycopg2
-        from fs.sql_adapter.session_mutation import active_session_guard
-        for attempt in range(2):
-            try:
-                with request_usage_scope(ctx), billing_scope(ctx, transport=transport, stage=stage):
-                    result = service.get_read_api().search_memory(
-                        query.strip(),
-                        ctx,
-                        top_k=search_top_k,
-                        final_top_k=top_k,
-                        categories=categories,
-                        score_threshold=score_threshold,
-                        include_debug=False,
-                        fill_content_for_top_k=min(top_k, 3),
-                        **type_filters,
-                        **({"use_scene": use_scene} if use_scene is not None else {}),
-                        **({"_include_message_evidence": not types}
-                           if getattr(getattr(service, "_cfg", None), "evidence_enabled", False) is True else {}),
-                    )
-                break
-            except Exception as exc:
-                connection_error = psycopg2 is not None and isinstance(
-                    exc, (psycopg2.InterfaceError, psycopg2.OperationalError)
-                ) and (not getattr(exc, "pgcode", None) or exc.pgcode.startswith("08")
-                       or exc.pgcode in {"57P01", "57P02", "57P03"})
-                if not connection_error or active_session_guard() is not None:
-                    raise
-                if attempt:
-                    raise RuntimeError(
-                        "Memory query failed: database connection unavailable after one retry; "
-                        "this does not mean the memory is absent."
-                    ) from exc
-                logger.warning("MCP memory query lost its database connection; retrying once")
-
-    except Exception as exc:
-        recorder = getattr(service, "record_retrieval_metric", None)
-        if callable(recorder):
-            try:
-                recorder(
-                    ctx,
-                    request_id="",
-                    duration_ms=(time.perf_counter() - started) * 1000,
-                    scores=[],
-                    categories=requested_types,
-                    rerank_used=bool(getattr(getattr(service, "_cfg", None), "retrieval_global_result_rerank_enabled", False)),
-                    failed=True,
-                )
-            except Exception:
-                logger.debug("retrieval monitoring record failed", exc_info=True)
-        if observation:
-            observation.failure(exc)
-            observation.save(None)
-        raise_not_found_or_not_visible(exc)
-        raise
-
-    public_hits = []
-    hits = []
-    for index, hit in enumerate(result.hits):
-        try:
-            row = _hit_to_public(hit)
-        except ValueError:
-            if observation:
-                observation.search_exclusions[index] = "mapping_failed"
-            continue
-        if requested_types and row["type"] not in requested_types:
-            if observation:
-                observation.search_exclusions[index] = "type_filter"
-            continue
-        hits.append(row)
-        if observation:
-            public_hits.append((index, hit))
-        if len(hits) == top_k:
-            if observation:
-                observation.search_exclusions.update(dict.fromkeys(range(index + 1, len(result.hits)), "top_k"))
-            break
-
-    payload = {
-        "request_id": result.request_id,
-        "query": result.query or query,
-        "hits": hits,
-        "untrusted_data_notice": UNTRUSTED_DATA_NOTICE,
-    }
-    if use_agfs or result.partial:
-        payload["retrieval"] = {"mode": "vector_free" if use_agfs else "default",
-                                "status": "partial" if result.partial else "complete"}
-    response_limit = _configured_max_response_chars(service)
-    base_response = _truncate_query_payload(payload, response_limit, clipped=observation.clipped_hits if observation else None)
-    candidate_response, emit_feedback_ids, reserved_overhead = _apply_feedback_id_budget(
-        payload, base_response, response_limit, observation, shrink=_shrink_search_for_feedback_ids,
-    )
-    evidence = getattr(result, "message_evidence", None)
-    if candidate_response is base_response and reserved_overhead and evidence:
-        candidate_response = dict(base_response)
-    _attach_message_evidence(candidate_response, evidence, response_limit, reserved_overhead)
-    recorder = getattr(service, "record_retrieval_metric", None)
-    if callable(recorder):
-        try:
-            recorder(
-                ctx,
-                request_id=result.request_id,
-                duration_ms=(time.perf_counter() - started) * 1000,
-                scores=[float(hit.get("score") or 0) for hit in hits],
-                categories=[str(hit.get("type") or "unknown") for hit in hits],
-                rerank_used=bool(getattr(getattr(service, "_cfg", None), "retrieval_global_result_rerank_enabled", False)),
-                trace=result.trace.to_dict() if hasattr(result.trace, "to_dict") else None,
-            )
-        except Exception:
-            logger.debug("retrieval monitoring record failed", exc_info=True)
-    record_operation = getattr(service, "_billing_record", None)
-    if callable(record_operation):
-        with billing_scope(ctx, transport=transport, stage=stage):
-            record_operation(
-                meter_key=MeterKey.OP_MEMORY_SEARCH,
-                stage=stage,
-                ctx=ctx,
-                input_units=1,
-                unit_name="query",
-                idempotency_key=f"search:{result.request_id}" if result.request_id else None,
-                metadata={"top_k": top_k, "hits": len(hits)},
-            )
-    if observation:
-        observation.search(result, "agfs" if use_agfs else "vector", search_top_k)
-        if observation.save(candidate_response, public_hits=public_hits, budget=response_limit, emit_ids=emit_feedback_ids) is not None:
-            return candidate_response
-    return _attach_message_evidence(base_response, evidence, response_limit) if candidate_response is not base_response else candidate_response
-
-
 def edit_file(
     service: Any,
     *,
@@ -1358,7 +1159,7 @@ def edit_file(
     if not isinstance(replace_all, bool):
         raise ValueError("replace_all must be a boolean")
     root_slug, file_path = _parse_code_edit_locator(locator)
-    _validate_request_size(
+    validate_request_size(
         service,
         {
             "locator": locator,
@@ -1432,7 +1233,7 @@ def edit_workspace_file(
         raise ValueError("path must be a workspace-relative file path")
     if not workspace_edit_root_is_safe(root):
         raise ValueError("root must be a workspace root slug")
-    _validate_request_size(
+    validate_request_size(
         service,
         {
             "path": path,
@@ -1538,7 +1339,7 @@ def read_memory(
             raise ValueError("uri must be a filtered-output memory URI")
         if isinstance(max_chars, bool) or not isinstance(max_chars, int):
             raise ValueError("max_chars must be an integer with recover_original")
-        _validate_request_size(
+        validate_request_size(
             service,
             {
                 "uri": uri,
@@ -1548,7 +1349,7 @@ def read_memory(
                 "agent_id": agent_id,
             },
         )
-        max_chars = min(max_chars, _configured_max_response_chars(service))
+        max_chars = min(max_chars, configured_max_response_chars(service))
         # Preserve a context supplied by the authenticated HTTP adapter.  When
         # the wrapper builds the context itself, use that same trusted context
         # for the recovery facade; do not reintroduce the optional raw
@@ -1583,7 +1384,7 @@ def read_memory(
     feedback_params = dict(run_id=run_id, attempt_id=attempt_id,
                            include_feedback_ids=include_feedback_ids,
                            source_retrieval_id=source_retrieval_id, source_item_id=source_item_id)
-    _validate_request_size(
+    validate_request_size(
         service,
         {
             **{k: v for k, v in feedback_params.items() if v},
@@ -1597,7 +1398,7 @@ def read_memory(
             "agent_id": agent_id,
         },
     )
-    response_limit = _configured_max_response_chars(service)
+    response_limit = configured_max_response_chars(service)
     text_budget = min(max_chars, response_limit)
 
     arguments = {"session_id": session_id, "agent_id": agent_id}
@@ -1684,7 +1485,7 @@ def read_memory(
         if unit_key is not None or node.metadata.get("grounding"):
             payload["grounding"] = node.metadata["grounding"]
         base_payload = _truncate_payload(payload, text_budget)
-        candidate_payload, emit_feedback_ids, _ = _apply_feedback_id_budget(
+        candidate_payload, emit_feedback_ids, _ = apply_feedback_id_budget(
             payload, base_payload, response_limit, observation,
             shrink=_shrink_read_for_feedback_ids,
         )
@@ -1720,7 +1521,7 @@ def delete_memory(
     if parsed.memory_type == "skill":
         raise ValueError("generated skills cannot be deleted through ogm_delete_memory")
     client_request_id = normalize_client_request_id(client_request_id, max_length=CLIENT_REQUEST_ID_MAX_LENGTH) or None
-    _validate_request_size(
+    validate_request_size(
         service,
         {
             "uri": uri,
@@ -1812,147 +1613,15 @@ def _read_memory_node(uri, ctx, context_fs, memory_type, level, unit_key):
     return None, last_exc
 
 
-def _hit_to_public(hit: RetrievedBlock) -> dict[str, Any]:
-    external_uri = internal_to_external_uri(hit.uri, category=hit.category)
-    parsed = parse_ogmemory_uri(external_uri)
-    row = {
-        "uri": external_uri,
-        "type": parsed.memory_type or public_type_from_internal(hit.category, hit.uri),
-        "id": external_id_from_uri(external_uri),
-        "score": hit.score,
-        "abstract": hit.abstract,
-        "has_content": hit.has_content or bool(hit.content_excerpt),
-        **case_owner_fields(hit.uri),
-    }
-    if hit.overview:
-        row["overview"] = hit.overview
-    if hit.content_excerpt:
-        row["content_excerpt"] = hit.content_excerpt
-    if unit_key := memory_unit_key(hit.metadata):
-        row["unit_key"] = unit_key
-        for field in ("unit_revision", "grounding"):
-            if field in hit.metadata:
-                row[field] = hit.metadata[field]
-    for field in ("when", "who", "where"):
-        value = (hit.metadata or {}).get(field)
-        if value:
-            row[field] = value
-    return row
-
-
-def _internal_search_top_k(service: Any, query: str, requested_top_k: int) -> int:
-    if not is_temporal_query(query):
-        return requested_top_k
-    max_top_k = getattr(getattr(service.get_read_api(), "_cfg", None), "max_top_k", 50)
-    return min(max_top_k, 50, max(requested_top_k * 3, 15))
-
-
-def _bounded_grounding(sources: list, max_chars: int) -> tuple[list, int]:
-    selected, used = [], 0
-    for source in sources:
-        cost = len(json.dumps(source, ensure_ascii=False))
-        if used + cost > max_chars:
-            break
-        selected.append(source)
-        used += cost
-    return selected, used
-
-
-def _mcp_response_chars(payload: Mapping[str, Any]) -> int:
-    return len(json.dumps(payload, ensure_ascii=False, default=str))
-
-
-def _attach_message_evidence(
-    response: dict[str, Any], evidence: Any, response_limit: int, reserved_overhead: int = 0,
-) -> dict[str, Any]:
-    if not evidence:
-        return response
-    from retrieval.evidence.context import evidence_is_incomplete, fit_evidence_payload
-
-    if evidence["evidence"] or evidence_is_incomplete(evidence["diagnostics"]):
-        fitted = fit_evidence_payload(evidence, response_limit - _mcp_response_chars(response) - reserved_overhead)
-        if fitted is not None:
-            response["message_evidence"] = fitted
-        if fitted is None or len(fitted["evidence"]) < len(evidence["evidence"]):
-            response["truncated"] = True
-    return response
-
-
-def _shrink_search_for_feedback_ids(
-    payload: dict[str, Any],
-    response: dict[str, Any],
-    response_limit: int,
-    total_chars_for: Callable[[Mapping[str, Any]], int],
-) -> tuple[dict[str, Any] | None, set[int]]:
-    kept: list[dict[str, Any]] = []
-    candidate = {**response, "hits": kept, "truncated": True}
-    clipped: set[int] = set()
-    for orig_hit in payload["hits"]:
-        kept.append(orig_hit)
-        if (excess := total_chars_for(candidate) - response_limit) <= 0:
-            continue
-        hit_text = _payload_text_chars(orig_hit)
-        if hit_text > excess:
-            kept[-1] = _truncate_query_payload({"hits": [orig_hit]}, hit_text - excess)["hits"][0]
-            if total_chars_for(candidate) <= response_limit:
-                clipped.add(len(kept) - 1)
-                break
-        kept.pop()
-        break
-    return (candidate, clipped) if (kept or not response["hits"]) else (None, set())
-
-
 def _shrink_read_for_feedback_ids(
     payload: dict[str, Any],
     response: dict[str, Any],
     response_limit: int,
     total_chars_for: Callable[[Mapping[str, Any]], int],
 ) -> tuple[dict[str, Any] | None, set[int] | None]:
-    used = _payload_text_chars(response)
+    used = payload_text_chars(response, READ_TEXT_FIELDS)
     overflow = total_chars_for(response) - response_limit
     return (_truncate_payload(payload, used - overflow), None) if used > overflow else (None, None)
-
-
-def _apply_feedback_id_budget(
-    payload: dict[str, Any],
-    response: dict[str, Any],
-    response_limit: int,
-    observation: RecallObservation | None,
-    *,
-    shrink: Callable[
-        [dict[str, Any], dict[str, Any], int, Callable[[Mapping[str, Any]], int]],
-        tuple[dict[str, Any] | None, set[int] | None],
-    ],
-) -> tuple[dict[str, Any], bool, int]:
-    """Reserve serialized space for optional feedback IDs within response_limit; omit IDs if they cannot fit."""
-    if not (observation and observation.include_feedback_ids()):
-        return response, True, 0
-
-    def _total(resp: Mapping[str, Any]) -> int:
-        return _mcp_response_chars(observation.with_placeholder_feedback_ids(resp))
-
-    base_len = _mcp_response_chars(response)
-    initial_total = _total(response)
-    if initial_total <= response_limit:
-        return response, True, initial_total - base_len
-    candidate, new_clipped = shrink(payload, response, response_limit, _total)
-    if candidate is not None and (cand_total := _total(candidate)) <= response_limit:
-        if new_clipped is not None:
-            observation.clipped_hits.clear()
-            observation.clipped_hits.update(new_clipped)
-        return candidate, True, cand_total - _mcp_response_chars(candidate)
-    return response, False, 0
-
-
-def _payload_text_chars(payload: Mapping[str, Any]) -> int:
-    total = sum(
-        len(payload[k])
-        for k in ("abstract", "overview", "content", "content_excerpt")
-        if isinstance(payload.get(k), str)
-    )
-    if isinstance(payload.get("grounding"), list):
-        total += sum(len(json.dumps(item, ensure_ascii=False, default=str)) for item in payload["grounding"])
-    return total
 
 
 def _truncate_payload(payload: dict[str, Any], max_chars: int) -> dict[str, Any]:
@@ -1960,7 +1629,7 @@ def _truncate_payload(payload: dict[str, Any], max_chars: int) -> dict[str, Any]
     truncated = bool(payload.get("truncated", False))
     result: dict[str, Any] = {}
     for key, value in payload.items():
-        if isinstance(value, str) and key in {"abstract", "overview", "content"}:
+        if isinstance(value, str) and key in READ_TEXT_FIELDS:
             if len(value) > remaining:
                 result[key] = value[: max(0, remaining)]
                 truncated = True
@@ -1969,47 +1638,11 @@ def _truncate_payload(payload: dict[str, Any], max_chars: int) -> dict[str, Any]
                 result[key] = value
                 remaining -= len(value)
         elif key == "grounding" and isinstance(value, list):
-            result[key], used = _bounded_grounding(value, remaining)
+            result[key], used = bounded_grounding(value, remaining)
             remaining -= used
             truncated = truncated or len(result[key]) < len(value)
         else:
             result[key] = value
-    result["truncated"] = truncated
-    return result
-
-
-def _truncate_query_payload(payload: dict[str, Any], max_chars: int, *, clipped: set[int] | None = None) -> dict[str, Any]:
-    remaining = max_chars
-    truncated = False
-    result = dict(payload)
-    truncated_hits: list[dict[str, Any]] = []
-    for hit in payload.get("hits", []):
-        if remaining <= 0:
-            truncated = True
-            break
-        row = dict(hit)
-        cut = False
-        for field in ("abstract", "overview", "content_excerpt"):
-            value = row.get(field)
-            if not isinstance(value, str):
-                continue
-            if len(value) > remaining:
-                row[field] = value[: max(0, remaining)]
-                cut = True
-                remaining = 0
-            else:
-                remaining -= len(value)
-        if isinstance(row.get("grounding"), list):
-            sources = row["grounding"]
-            row["grounding"], used = _bounded_grounding(sources, remaining)
-            remaining -= used
-            cut = cut or len(row["grounding"]) < len(sources)
-        if cut:
-            truncated = True
-            if clipped is not None:
-                clipped.add(len(truncated_hits))
-        truncated_hits.append(row)
-    result["hits"] = truncated_hits
     result["truncated"] = truncated
     return result
 
@@ -2044,16 +1677,6 @@ def _truncate_memory_list_payload(
             "mcp_max_response_chars is too small for one ogm_list_memories item"
         )
     return result
-
-
-def _configured_max_request_bytes(service: Any) -> int:
-    value = int(getattr(service._cfg, "mcp_max_request_bytes", 1048576) or 1048576)
-    return max(1, value)
-
-
-def _configured_max_response_chars(service: Any) -> int:
-    value = int(getattr(service._cfg, "mcp_max_response_chars", 50000) or 50000)
-    return max(1, min(value, 50000))
 
 
 def _canonical_code_query(query: str) -> str:
@@ -2476,7 +2099,7 @@ def _code_search_budget_for_response(
 ) -> dict[str, Any]:
     """Apply the MCP response cap through the canonical code-search budget."""
 
-    response_cap = _configured_max_response_chars(service)
+    response_cap = configured_max_response_chars(service)
     effective = dict(budget or {})
     deadline = getattr(service._cfg, "mcp_candidate_search_default_deadline_ms", None)
     if deadline is not None and getattr(service._cfg, "code_retrieval_mode", None) == "candidate_local":
@@ -2506,13 +2129,6 @@ def _code_search_budget_for_response(
     return effective
 
 
-def _validate_request_size(service: Any, payload: dict[str, Any]) -> None:
-    max_bytes = _configured_max_request_bytes(service)
-    encoded = json.dumps(payload, ensure_ascii=False, default=str, sort_keys=True).encode("utf-8")
-    if len(encoded) > max_bytes:
-        raise ValueError(f"MCP request exceeds mcp_max_request_bytes ({max_bytes})")
-
-
 def _prepare_write_memory(
     service: Any, *, text: str | None = None, messages: list[dict[str, Any]] | None = None,
     session_id: str | None = None, agent_id: str | None = None, client_request_id: str | None = None,
@@ -2530,7 +2146,7 @@ def _prepare_write_memory(
     normalized_messages = _normalize_write_messages(text=text, messages=messages)
     reserved_trace_id = retry_target.token if retry_target is not None else max_trace_retry_id(client_request_id)
     for candidate_messages in (messages or normalized_messages, normalized_messages):
-        _validate_request_size(service, {
+        validate_request_size(service, {
             "messages": candidate_messages, "session_id": session_id, "agent_id": agent_id,
             "client_request_id": client_request_id, "trace_request_id": reserved_trace_id,
             "force_extract": force_extract, "wait": wait,
@@ -2619,7 +2235,7 @@ def write_memory(
     try:
         with billing_scope(
             ctx,
-            transport=_billing_transport(),
+            transport=billing_transport(default="mcp"),
             stage="mcp.write_memory",
             client_request_id=client_request_id or "",
         ):
@@ -2824,7 +2440,7 @@ def search_shared_memory(
         service, {"agent_id": agent_id}, transport_headers=transport_headers,
         allow_stdio_env_auth=allow_stdio_env_auth, resolved_identity=resolved_identity,
     )
-    with billing_scope(ctx, transport=_billing_transport()):
+    with billing_scope(ctx, transport=billing_transport(default="mcp")):
         return service.search_shared_memory(
             ctx, query=query, space_ids=space_ids, kind=kind, top_k=top_k,
             max_context_tokens=max_context_tokens,

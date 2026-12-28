@@ -4,11 +4,12 @@ from __future__ import annotations
 
 import pytest
 
-from core.models import IndexRecord, RequestContext
+from core.models import ContextNode, IndexRecord, RequestContext
 from providers.embedder.mock_embedder import MockEmbedder
 from providers.unified_config import OgMemConfig
 from providers.vector_index.in_memory_index import InMemoryVectorIndex
 from server.memory_service import MemoryService
+from tests.unit.scene.test_adapters import CanonicalFS
 
 QUERY = "remember preferences"
 DIRECTORY_URI = "ctx://acct/users/user/memories/preferences/"
@@ -24,7 +25,7 @@ class TrackingIndex(InMemoryVectorIndex):
         return super().search_children(*args, **kwargs)
 
 
-def create_read_api(config, monkeypatch):
+def create_read_api(config, monkeypatch, *, nodes=()):
     service = MemoryService(config=config)
     service._embedder = MockEmbedder(dimension=8)
     index = TrackingIndex()
@@ -43,8 +44,10 @@ def create_read_api(config, monkeypatch):
         ),
     ])
     service._vector_index = index
-    # These providers need external storage. The retrieval components remain real.
-    monkeypatch.setattr(service, "_get_context_fs", lambda: None)
+    fs = CanonicalFS([ContextNode(
+        DIRECTORY_URI.rstrip("/"), "MEMORY", "preference", 1, "user:user", "", QUERY, "",
+    ), *nodes])
+    monkeypatch.setattr(service, "_get_context_fs", lambda: fs)
     monkeypatch.setattr(service, "_get_relation_store", lambda: None)
     return service.get_read_api(start_outbox_worker=False), index
 
@@ -58,6 +61,7 @@ def search(read_api):
             visible_owner_spaces=("user:user", "agent:agent"),
         ),
         context_type="MEMORY",
+        fill_content_for_top_k=1,
     )
 
 
@@ -94,12 +98,22 @@ def test_service_instances_keep_independent_hierarchy_settings(tmp_path, monkeyp
     assert expanded_index.child_search_count > 0
 
 
-def test_false_service_returns_existing_l2_without_child_search(monkeypatch):
-    read_api, index = create_read_api(OgMemConfig(retrieval_expand_hierarchy=False), monkeypatch)
+@pytest.mark.parametrize("stored", [True, False])
+def test_false_service_returns_only_existing_l2_without_child_search(monkeypatch, stored):
+    uri = DIRECTORY_URI + "coding"
+    node = ContextNode(uri, "MEMORY", "preference", 2, "user:user", "", "", "Use Python")
+    read_api, index = create_read_api(
+        OgMemConfig(retrieval_expand_hierarchy=False), monkeypatch, nodes=[node] if stored else [],
+    )
     index.upsert([IndexRecord(
-        id="content", uri=DIRECTORY_URI + "coding/content.md", level=2, text=QUERY,
+        id="content", uri=uri + "/content.md", level=2, text=QUERY,
         filters={"account_id": "acct", "owner_space": "user:user"},
         metadata={"context_type": "MEMORY", "category": "preference", "_embedding": MockEmbedder(dimension=8).embed_texts([QUERY])[0]},
     )])
-    assert [block.uri for block in search(read_api).hits] == [DIRECTORY_URI + "coding/content.md"]
+    hits = search(read_api).hits
     assert index.child_search_count == 0
+    if stored:
+        assert [block.uri for block in hits] == [uri + "/content.md"]
+        assert hits[0].content_excerpt == node.content
+    else:
+        assert hits == []

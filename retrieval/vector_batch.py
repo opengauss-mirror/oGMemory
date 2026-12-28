@@ -6,8 +6,10 @@ from typing import Any
 
 from typing_extensions import TypeIs
 
+from core.errors import OperationDeadlineExceededError
 from core.interfaces import BatchVectorIndex, VectorIndex
 from core.models import SeedHit, VectorSearchBranch
+from core.operation_deadline import check_deadline
 from retrieval.trace import search_phase
 
 logger = logging.getLogger(__name__)
@@ -43,10 +45,12 @@ def try_vector_batch(
     """Return one complete group per branch or signal scalar fallback."""
     if not supports_vector_batch(index):
         return None
+    check_deadline()
     expected = len(requests)
     try:
         with search_phase("vector"):
             groups = index.search_vector_batch(vector, requests)
+        check_deadline()
         if groups is None:
             return None
         if not isinstance(groups, (list, tuple)) or len(groups) != expected:
@@ -57,6 +61,9 @@ def try_vector_batch(
                 raise TypeError("Vector batch groups must contain SeedHit items")
             validated.append(list(group))
         return validated
+    except OperationDeadlineExceededError:
+        raise
     except Exception as exc:
+        check_deadline()
         logger.warning("Retrying vector branches individually (%s)", type(exc).__name__)
         return None

@@ -21,8 +21,15 @@ from contextvars import copy_context
 from dataclasses import dataclass, replace
 from threading import Event
 
-from core.errors import AccessDeniedError, EmbeddingError, NodeBrokenError, NodeNotFoundError
-from core.errors import RetrievalError, RetrievalSearchError
+from core.errors import (
+    AccessDeniedError,
+    EmbeddingError,
+    NodeBrokenError,
+    NodeNotFoundError,
+    OperationDeadlineExceededError,
+    RetrievalError,
+    RetrievalSearchError,
+)
 from core.models import (
     LeafHit,
     RequestContext,
@@ -34,6 +41,7 @@ from core.models import (
     SeedResult,
     TypedQuery,
 )
+from core.operation_deadline import check_deadline
 from core.uri_parser import strip_l2_suffix
 from core.vector_math import cosine_similarity
 from retrieval.candidate_pool import candidate_top_k
@@ -45,16 +53,18 @@ from retrieval.edge_retrieval_contract import (
     graph_snapshot_matches,
     matches_context_type,
 )
+from retrieval.embedding import embed_texts_with_deadline
 from retrieval.graph_retriever import GraphRetrievalReport, OneHopRetriever
 from retrieval.hierarchical_searcher import ExpandWorkItem, HierarchicalSearcher
 from retrieval.hotness import blend_hotness
 from retrieval.identity import memory_identity, memory_unit_key
-from retrieval.query_planner import QueryPlanner, sanitize_query
-from retrieval.result_ranker import ResultRanker, _vec_to_leaf
-from retrieval.scene_stage import SceneRetrievalStage
 from retrieval.owner_scope import is_inaccessible_owner_space
+from retrieval.query_planner import QueryPlanner, sanitize_query
+from retrieval.result_ranker import ResultRanker, _vec_to_leaf, merge_memory_hits
+from retrieval.scene_stage import SceneRetrievalStage
 from retrieval.seed_retriever import RetrievalConfigError, SeedRetriever, PreparedSeedSearch
 from retrieval.trace import RetrievalTrace, TraceTimer, search_phase
+from retrieval.visibility import visible_before_deadline
 from scene.retrieval import SceneRanker, SceneSearchSource, select_scene_evidence
 
 logger = logging.getLogger(__name__)
@@ -138,6 +148,7 @@ class RetrievalPipeline:
         target_uri: str | None = None,
         session_archive: dict | None = None,
         hints: dict | None = None,
+        rank_by_score: bool = False,
         score_threshold: float | None = None,
         mode: str = RetrieverMode.QUICK,
         fill_content_for_top_k: int = 0,
@@ -157,6 +168,7 @@ class RetrievalPipeline:
         trace = RetrievalTrace(feedback={} if observe else None)
 
         # Stage 1
+        check_deadline()
         typed_queries = self._run_planner(
             query, ctx, trace,
             top_k=top_k, categories=categories,
@@ -200,13 +212,16 @@ class RetrievalPipeline:
                 with search_phase("hierarchical"):
                     searcher.prefetch(items, ctx)
         for item in items:
+            check_deadline()
             tq, sr = item.typed_query, item.seed_result
             reserve = None
             leaves = self._run_expand(item, ctx, trace, use_batch_expand)
             if scene_stage is not None:
+                check_deadline()
                 is_visible = getattr(self._context_reader, "is_visible", None)
                 if callable(is_visible):
-                    leaves = [hit for hit in leaves if is_visible(hit.uri, ctx)]
+                    leaves = [hit for hit in leaves if visible_before_deadline(is_visible, hit.uri, ctx)]
+                    check_deadline()
                 candidates = scene_stage.apply(leaves, tq, sr.query_vector, ctx, trace)
                 leaves, reserve = candidates.hits, candidates.direct_evidence_reserve
             seed = sr if self.cfg.expand_hierarchy and not dreaming else None
@@ -214,6 +229,7 @@ class RetrievalPipeline:
             all_leaf_hits.extend(leaves)
 
         if self.cfg.enable_graph_expansion and categories != ["session_summary"]:
+            check_deadline()
             memory_queries = [(tq, leaves, seed)
                               for (tq, leaves, _, _), seed in zip(query_results, all_seed_results)
                               if str(tq.context_type).upper() == "MEMORY"]
@@ -247,11 +263,13 @@ class RetrievalPipeline:
         # Stage 4
         # Direct mode must not reintroduce candidates rejected by its threshold.
         merged_seed = self._merge_seeds(all_seed_results) if self.cfg.expand_hierarchy and not dreaming else None
+        check_deadline()
         blocks = self._run_assembly(
             typed_queries, all_leaf_hits, merged_seed, trace, ctx,
             fill_content_for_top_k=fill_content_for_top_k,
             query_results=query_results if scene_stage is not None else None,
             final_top_k=final_top_k,
+            **({"rank_by_score": True} if rank_by_score else {}),
         )
 
         # Deterministic hits can contain stale index abstracts during source cleanup.
@@ -263,6 +281,7 @@ class RetrievalPipeline:
                     or "/memories/" in block.uri and (block.metadata.get("node_type") == "directory" or block.uri.endswith("/"))):
                 if self._context_reader is None:
                     continue
+                check_deadline()
                 try:
                     current = self._context_reader.read_authorized(block.uri, ctx)
                 except (NodeNotFoundError, AccessDeniedError):
@@ -656,7 +675,7 @@ class RetrievalPipeline:
                     result = search_prepared(self.seed_retriever, prepared_filters, tq, ctx, mode=mode, **options)
                 else:
                     result = self.seed_retriever.search(tq, ctx, mode=mode, **options)
-            except (RetrievalConfigError, RetrievalSearchError):
+            except (OperationDeadlineExceededError, RetrievalConfigError, RetrievalSearchError):
                 # Explicitly surfaced retrieval failures are distinct from
                 # a successful search with no matching memories.
                 raise
@@ -758,6 +777,7 @@ class RetrievalPipeline:
         projected, unavailable, bodies = [], set(), {}
         ordered = sorted(hits, key=lambda hit: bool(memory_unit_key(hit.metadata))) if hybrid else hits
         for hit in ordered:
+            check_deadline()
             unit_key = memory_unit_key(hit.metadata)
             if (str(hit.metadata.get("context_type", "MEMORY")).upper() != "MEMORY"
                     or (unit_key and (not hybrid or not projected))):
@@ -780,13 +800,15 @@ class RetrievalPipeline:
             bodies[id(hit)] = current
             if changed:
                 projected.append((hit, current))
+        check_deadline()
         visible = [hit for hit in hits if id(hit) not in unavailable]
         if projected:
             pool = [hit for hit in visible if id(hit) in bodies] if hybrid else [hit for hit, _ in projected]
             try:
                 scored = []
                 if query_vector and (not hybrid or self.cfg.semantic_weight > 0):
-                    vectors = self.seed_retriever.embedder.embed_texts([bodies[id(hit)].content_excerpt for hit in pool])
+                    texts = [bodies[id(hit)].content_excerpt for hit in pool]
+                    vectors = embed_texts_with_deadline(self.seed_retriever.embedder, texts)
                     scored = [(hit, cosine_similarity(query_vector, vector, strict_dimensions=True))
                               for hit, vector in zip(pool, vectors, strict=True)]
                 if hybrid:
@@ -807,7 +829,10 @@ class RetrievalPipeline:
                             visible.remove(hit)
                         else:
                             hit.score = blend_hotness(score, hit.active_count, hit.updated_at, self.cfg) if blend else score
+            except OperationDeadlineExceededError:
+                raise
             except (EmbeddingError, TimeoutError, ConnectionError, sqlite3.Error) as exc:
+                check_deadline()
                 logger.warning("Current-content ranking unavailable (%s)", type(exc).__name__)
                 pending = {id(hit) for hit, _ in projected}
                 visible = [hit for hit in visible if id(hit) not in pending]
@@ -817,7 +842,7 @@ class RetrievalPipeline:
     def _run_assembly(
         self, typed_queries, leaf_hits, merged_seed, trace, ctx=None,
         fill_content_for_top_k=0, query_results=None,
-        final_top_k=None,
+        final_top_k=None, rank_by_score=False,
     ) -> list[RetrievedBlock]:
         with TraceTimer("assembly") as st:
             st.input_count = len(leaf_hits)
@@ -833,7 +858,7 @@ class RetrievalPipeline:
             def rank_key(block):
                 ranking_score = getattr(block, "ranking_score", None)
                 score = getattr(block, "score", 0.0)
-                return (ranking_score if ranking_score is not None else score, score)
+                return (ranking_score if not rank_by_score and ranking_score is not None else score, score)
 
             # Run assembly for each typed query (e.g., memory/skill/resource)
             # and deduplicate results by URI
@@ -845,6 +870,7 @@ class RetrievalPipeline:
                 inputs = list({(tq.text, tq.top_k): (tq, hits, seed, reserve)
                                for tq, hits, seed, reserve in inputs}.values())
             for tq, query_hits, query_seed, reserve in inputs:
+                check_deadline()
                 if query_results is not None and str(tq.context_type).upper() == "MEMORY":
                     # Scene candidates keep their per-query reserve. Graph
                     # additions still reach assembly without replacing them.
@@ -859,6 +885,7 @@ class RetrievalPipeline:
                         fill_content_for_top_k=fill_content_for_top_k,
                         context_reader=self._context_reader,
                         **({"direct_evidence_reserve": reserve} if reserve is not None else {}),
+                        **({"rank_by_score": True} if rank_by_score else {}),
                     )
                 except Exception as exc:
                     logger.error("[assembly] assemble failed: %s", exc, exc_info=True)
@@ -879,7 +906,7 @@ class RetrievalPipeline:
             final_limit = final_top_k if final_top_k is not None else max(
                 (getattr(tq, "top_k", 0) for tq in typed_queries), default=0,
             )
-            if final_limit > 0:
+            if final_limit > 0 and not rank_by_score:
                 graph_blocks = [b for b in all_blocks if b.metadata.get("retrieval_origin") == "graph_neighbor"]
                 all_blocks = [b for b in all_blocks if b.metadata.get("retrieval_origin") != "graph_neighbor"]
                 all_blocks.sort(key=rank_key, reverse=True)
@@ -896,6 +923,7 @@ class RetrievalPipeline:
             for block in all_blocks:
                 receipt = graph_receipts.get(strip_l2_suffix(block.uri))
                 if receipt is not None:
+                    check_deadline()
                     reader = getattr(self._context_reader, "read_authorized", None)
                     if not graph_snapshot_matches(block, receipt, ctx, reader, recheck_target=True,
                                                   diagnostics=trace.feedback):
@@ -904,7 +932,7 @@ class RetrievalPipeline:
                         continue
                     block.metadata.update(receipt)
                 verified.append(block)
-            all_blocks = verified
+            all_blocks = merge_memory_hits(verified, final_limit) if rank_by_score and final_limit > 0 else verified
             st.output_count = len(all_blocks)
         trace.add_stage(st)
         return all_blocks

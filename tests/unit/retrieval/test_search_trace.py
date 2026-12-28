@@ -355,3 +355,53 @@ def test_read_api_times_agfs_dreaming_projection():
     assert metrics["projection_ms"] > 0
     assert metrics["search_phase_calls"]["assembly"] == 1
     assert metrics["assembly_ms"] > 0
+
+
+def test_projection_scoring_checks_deadline_before_embed(monkeypatch):
+    from unittest.mock import Mock
+
+    from core.errors import OperationDeadlineExceededError
+    from core.operation_deadline import operation_deadline_at
+    from retrieval.pipeline import RetrievalPipeline
+
+    now = [1.0]
+    monkeypatch.setattr("core.operation_deadline.monotonic", lambda: now[0])
+    hit = SimpleNamespace(uri="ctx://acct/item", metadata={}, score=0.5)
+    def read(*args):
+        now[0] = 3.0
+        return SimpleNamespace(abstract="", overview="", metadata={}, content_excerpt="current"), True
+
+    embedder = Mock()
+    pipeline = SimpleNamespace(
+        _context_reader=SimpleNamespace(ranking_projection=read),
+        cfg=SimpleNamespace(hybrid_enabled=False),
+        seed_retriever=SimpleNamespace(embedder=embedder),
+    )
+    with operation_deadline_at(2.0), pytest.raises(OperationDeadlineExceededError):
+        RetrievalPipeline._score_projections(pipeline, [hit], [1.0], object(), 0.0, "q", False)
+    embedder.embed_texts.assert_not_called()
+    embedder.embed_texts_with_timeout.assert_not_called()
+
+
+def test_projection_scoring_passes_remaining_budget_to_embedder(monkeypatch):
+    from unittest.mock import Mock
+
+    from core.operation_deadline import operation_deadline_at
+    from retrieval.pipeline import RetrievalPipeline
+
+    monkeypatch.setattr("core.operation_deadline.monotonic", lambda: 2.0)
+    hit = SimpleNamespace(uri="ctx://acct/item", metadata={}, score=0.5)
+    body = SimpleNamespace(abstract="", overview="", metadata={}, content_excerpt="current")
+    embedder = Mock()
+    embedder.embed_texts_with_timeout.return_value = [[1.0]]
+    pipeline = SimpleNamespace(
+        _context_reader=SimpleNamespace(ranking_projection=lambda *args: (body, True)),
+        cfg=SimpleNamespace(hybrid_enabled=False),
+        seed_retriever=SimpleNamespace(embedder=embedder),
+    )
+    with operation_deadline_at(5.0):
+        assert RetrievalPipeline._score_projections(
+            pipeline, [hit], [1.0], object(), 0.0, "q", False
+        ) == [hit]
+    embedder.embed_texts_with_timeout.assert_called_once_with(["current"], timeout_seconds=3.0)
+    embedder.embed_texts.assert_not_called()

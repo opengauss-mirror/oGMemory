@@ -8,13 +8,13 @@ ROOT = Path(__file__).resolve().parents[3]
 
 
 def test_scene_imports_from_built_wheel(tmp_path):
-    subprocess.run(
+    build = subprocess.run(
         [sys.executable, "-m", "hatchling", "build", "-t", "wheel", "-d", str(tmp_path)],
         cwd=ROOT,
-        check=True,
         capture_output=True,
         text=True,
     )
+    assert build.returncode == 0, build.stderr
     wheel = next(tmp_path.glob("*.whl"))
     result = subprocess.run(
         [
@@ -41,8 +41,8 @@ def test_scene_imports_from_built_wheel(tmp_path):
             "assert QUALITY_PROMPT.endswith('PROPOSAL:\\n'); print(scene.__name__)",
         ],
         cwd=tmp_path,
-        check=True,
         capture_output=True,
         text=True,
     )
+    assert result.returncode == 0, result.stderr
     assert result.stdout.strip() == "scene"

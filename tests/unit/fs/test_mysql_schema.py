@@ -213,6 +213,7 @@ def test_apply_mysql_schema_recovers_from_partial_initialization():
         def __init__(self, *, fail_on_stmt_idx: int | None = None):
             self.tables: set[str] = set()
             self.triggers: set[str] = set()
+            self.indexes: set[tuple[str, str]] = set()
             self.executed: list[str] = []
             self.fail_on_stmt_idx = fail_on_stmt_idx
 
@@ -224,6 +225,13 @@ def test_apply_mysql_schema_recovers_from_partial_initialization():
             m_tbl = _CREATE_TABLE_RE.search(stmt)
             if m_tbl:
                 self.tables.add(m_tbl.group(1))
+                return
+            m_idx = re.match(r"CREATE\s+(?:UNIQUE\s+)?INDEX\s+`?(\w+)`?\s+ON\s+`?(\w+)`?", stmt, re.IGNORECASE)
+            if m_idx:
+                key = (m_idx.group(2), m_idx.group(1))
+                if key in self.indexes:
+                    raise _MySQLError(1061, f"Duplicate key name '{m_idx.group(1)}'")
+                self.indexes.add(key)
                 return
             m_trg = re.match(r"CREATE\s+TRIGGER\s+`?(\w+)`?", stmt, re.IGNORECASE)
             if m_trg:
@@ -251,8 +259,10 @@ def test_apply_mysql_schema_recovers_from_partial_initialization():
     assert "billing_credit_events" in cur.tables
     assert "billing_known_accounts" in cur.tables
     assert cur.tables == set(_CREATE_TABLE_RE.findall(_strip_sql_comments(_MYSQL_SCHEMA)))
+    assert {("feedback_log", "idx_feedback_session"), ("feedback_log", "idx_feedback_retrieval"),
+            ("feedback_revocations", "idx_feedback_revocations_owner")} <= cur.indexes
 
-    # Run 3 re-runs on a fully initialized database cleanly.
+    # Run 3 re-runs on a fully initialized database cleanly (including duplicate CREATE INDEX errno 1061).
     assert apply_mysql_schema(cur) == len(stmts)
 
 
@@ -281,3 +291,9 @@ def test_apply_mysql_schema_only_ignores_1359_on_create_trigger():
         apply_mysql_schema(_RaisingCursor(_MySQLError(1419, "SUPER privilege required")), trig_sql)
     with pytest.raises(_MySQLError):
         apply_mysql_schema(_RaisingCursor(_MySQLError(1050, "Table already exists")), trig_sql)
+
+    # Non-index DDL raising errno 1061 MUST propagate, and CREATE INDEX raising non-1061 MUST propagate.
+    with pytest.raises(_MySQLError):
+        apply_mysql_schema(_RaisingCursor(_MySQLError(1061, "Duplicate key name")), "CREATE TABLE IF NOT EXISTS t1 (id INT);")
+    with pytest.raises(_MySQLError):
+        apply_mysql_schema(_RaisingCursor(_MySQLError(1072, "Key column does not exist")), "CREATE INDEX idx_t1 ON t1 (missing_col);")
