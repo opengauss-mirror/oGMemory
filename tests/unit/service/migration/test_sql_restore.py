@@ -373,7 +373,8 @@ def sql_reader(monkeypatch, rows, *, dialect="opengauss", mode="A"):
                 r"(?:%s\s*::\s*(?i:jsonb)|(?i:cast)\s*\(\s*%s (?i:as jsonb)\s*\)) WHERE (.+)",
                 query,
             ):
-                where = update.group(1)
+                # Unwrap individual equalities before checking for a group around the whole WHERE.
+                where = re.sub(r"\(\s*(\w+\s*=\s*%s)\s*\)", r"\1", update.group(1))
                 if where.startswith("(") and where.endswith(")"):
                     where = where[1:-1].strip()
                 conditions = re.fullmatch(r"(\w+)\s*=\s*%s AND (\w+)\s*=\s*%s", where)
