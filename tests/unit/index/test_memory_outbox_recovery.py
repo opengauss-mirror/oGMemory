@@ -600,3 +600,42 @@ def test_poll_recovers_abandoned_merge_after_update_lease_expires(monkeypatch, l
     assert restarted.read_node(uri, ctx).metadata["version"] == 1 + int(late_commit)
     assert restored.prepare_lexical_projection(account_id=ctx.account_id)
     assert restored.projection_is_quiescent(account_id=ctx.account_id)
+
+
+def test_creation_cannot_commit_after_lexical_preparation_is_retired(monkeypatch):
+    from commit.write_receipts import WriteOutcomeUnknownError
+    from fs.agfs_adapter import agfs_context_fs
+
+    client, fs, _ = make_runtime()
+    ctx = request_context()
+    writer = OutboxStore(client, fs, invalidate_lexical_scopes=Mock())
+    observer = OutboxStore(client, AGFSContextFS(client), invalidate_lexical_scopes=Mock())
+    assert observer.prepare_lexical_projection(account_id=ctx.account_id)
+    api = MemoryWriteAPI(fs, NoModel(), writer, directory_summary_enabled=False)
+    staged, resume = Event(), Event()
+    targets = []
+
+    def before_move(source, target):
+        if ".create-" in source.rsplit("/", 1)[-1]:
+            targets.append(target)
+            staged.set()
+            assert resume.wait(10)
+
+    client.before_mv = before_move
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        create = pool.submit(api.write_memory, memory("receiver"), ctx)
+        try:
+            assert staged.wait(5)
+            assert observer.projection_is_quiescent(account_id=ctx.account_id) is False
+            with monkeypatch.context() as clock:
+                clock.setattr(agfs_context_fs, "_RESOURCE_MUTATION_LOCK_STALE_AFTER", timedelta(0))
+                assert observer.list_pending(ctx.account_id) == []
+            assert observer.projection_is_quiescent(account_id=ctx.account_id) is True
+        finally:
+            resume.set()
+        with pytest.raises(WriteOutcomeUnknownError):
+            create.result(timeout=5)
+    assert len(targets) == 1
+    assert targets[0] not in client.directories
+    assert observer.count_unfinished(ctx.account_id)["total"] == 0
+    assert observer.list_pending(ctx.account_id) == []

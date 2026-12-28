@@ -400,7 +400,7 @@ class OutboxStore:
         fs = self._projection_storage()
         fs.validate_memory_projection(node, ctx, event)
         self._check_agent_lease()
-        with self.processing_lock(node.uri, timeout_seconds=5):
+        with self.processing_lock(node.uri, timeout_seconds=5) as lease:
             if self._invalidate_lexical_scopes is not None:
                 # Account readiness must be fenced before the metadata commit,
                 # including when registration never reaches the lexical queue.
@@ -409,7 +409,7 @@ class OutboxStore:
                     self._lexical_queue(ctx.account_id), prepared_memory_name(event.event_id).removesuffix(".json"),
                     json.dumps(reference._asdict()).encode(), node_uri=node.uri,
                 )
-            fs.write_memory_with_projection(node, ctx, event)
+            fs.write_memory_with_projection(node, ctx, event, lease=lease)
             try:
                 self.register_once(event, ctx)
             except Exception:

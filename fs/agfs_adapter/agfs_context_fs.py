@@ -2352,16 +2352,20 @@ class AGFSContextFS:
                 or event.event_type != "UPSERT_CONTEXT" or str(uuid.UUID(event.event_id)) != event.event_id):
             raise ValueError("expected a memory UPSERT for this node")
 
-    def write_memory_with_projection(self, node: ContextNode, ctx: RequestContext, event: OutboxEvent) -> None:
+    def write_memory_with_projection(
+        self, node: ContextNode, ctx: RequestContext, event: OutboxEvent, *, lease,
+    ) -> None:
         """Bind a prepared UPSERT to the same commit point as the memory."""
         self.validate_memory_projection(node, ctx, event)
-        self._write_node(node, ctx, projection=event)
+        self._write_node(node, ctx, projection=event, projection_lease=lease)
 
     def write_node(self, node: ContextNode, ctx: RequestContext) -> None:
         self._validate_write_access(node.uri, ctx)
         self._write_node(node, ctx)
 
-    def _write_node(self, node: ContextNode, ctx: RequestContext, *, projection: OutboxEvent | None = None) -> None:
+    def _write_node(
+        self, node: ContextNode, ctx: RequestContext, *, projection: OutboxEvent | None = None, projection_lease=None,
+    ) -> None:
         """Write a node to AGFS with atomic 4-step write order.
 
         Write order (strictly enforced, Repair Job depends on this):
@@ -2406,6 +2410,11 @@ class AGFSContextFS:
             final_path = PurePosixPath(final_node_path.rstrip("/"))
             parent_path = str(final_path.parent) + "/"
             self._mkdir_p(parent_path)
+            if projection_lease is not None:
+                # Takeover must retire the unpublished directory before lexical
+                # reconciliation can drop the account's preparation marker.
+                projection_lease.ensure_owned()
+                parent_path = projection_lease.outbox_directory + "/"
             staging_path = (
                 f"{parent_path}.{final_path.name}.create-{uuid.uuid4().hex}/"
             )
@@ -2414,13 +2423,19 @@ class AGFSContextFS:
             node_path = final_node_path
 
         try:
-            self._mkdir_p(node_path)
+            if create_only and projection_lease is not None:
+                # Never recreate a retired lease directory via recursive mkdir.
+                self._client.mkdir(node_path.rstrip("/"))
+            else:
+                self._mkdir_p(node_path)
             if recovery is not None and node.uri == recovery[0].uri and expected_version is None:
                 with self.session_recovery_lock(node.uri, ctx) as lease:
                     self._write_node_files(node_path, node, expected_version, mutation_lease=lease)
             else:
                 self._write_node_files(node_path, node, expected_version, projection=projection)
             if create_only:
+                if projection_lease is not None:
+                    projection_lease.ensure_owned()
                 try:
                     self._client.mv(
                         node_path.rstrip("/"), final_node_path.rstrip("/")
@@ -2804,7 +2819,10 @@ class AGFSContextFS:
             # Stage before changing any payload. Only the committed metadata
             # authorizes promotion, including after a lost write response.
             directory = node_path + self.DIR_OUTBOX
-            self._mkdir_p(directory)
+            if expected_version == 0:
+                self._client.mkdir(directory)
+            else:
+                self._mkdir_p(directory)
             prepared = directory + "/" + prepared_memory_name(projection.event_id)
             temporary = prepared + ".tmp"
             try:
