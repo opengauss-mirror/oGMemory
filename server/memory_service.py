@@ -3492,7 +3492,7 @@ class MemoryService:
 
     def _format_working_set(
         self, working_set: list[dict], budget: dict[str, int], *,
-        query: str = "", delivery_stats: dict | None = None,
+        query: str = "", delivery_stats: dict | None = None, allowed_ranges=None,
     ) -> str:
         """Build DYNAMIC working set as user message content.
 
@@ -3544,7 +3544,7 @@ class MemoryService:
             ordinary_budget = max(0, max_chars - reserved_chars)
             embedder_factory = None if getattr(self, "_agfs_retrieval_enabled", False) else self._get_shared_embedder
             evidence, selection_stats = select_evidence(
-                ordinary_items, query, ordinary_budget,
+                ordinary_items, query, ordinary_budget, allowed_ranges=allowed_ranges,
                 embedder_factory=embedder_factory,
             )
             if delivery_stats is not None:
@@ -3575,7 +3575,7 @@ class MemoryService:
         for item in graph_items:
             body_budget = sum(len(str(item.get(k) or "")) for k in
                               ("uri", "abstract", "overview", "content", "category")) + 4096
-            evidence, graph_stats = select_evidence([item], "", body_budget)
+            evidence, graph_stats = select_evidence([item], "", body_budget, allowed_ranges=allowed_ranges)
             addition = "\n\n" + evidence if evidence else ""
             if addition and len(ws_text) + len(addition) <= max_chars:
                 ws_text += addition
@@ -6142,6 +6142,7 @@ class MemoryService:
 
         query_vector_available = search_stats.pop("decision_query_vector_available", False)
         delivery_stats = {}
+        allowed_ranges = None
         if any(item.get("category") != "code" for item in working_set):
             graph_items = [item for item in working_set
                            if (item.get("metadata") or {}).get("retrieval_origin") == "graph_neighbor"]
@@ -6167,6 +6168,14 @@ class MemoryService:
             )
             if decision_stats is not None:
                 search_stats["decision_rerank"] = decision_stats
+
+            if getattr(self._cfg, "retrieval_passage_selection_enabled", False):
+                from retrieval.passage_compaction import select_candidate_ranges
+
+                if self._cfg.decision and self._cfg.decision.supports_retrieval_capacity():
+                    allowed_ranges = select_candidate_ranges(
+                        working_set, query=query, client_factory=self.get_decision_client, stats=search_stats,
+                    )
 
         # Each step degrades independently — a failure in one doesn't kill the rest
 
@@ -6217,7 +6226,8 @@ class MemoryService:
         if self._graph_enabled():
             working_set = self.get_read_api().append_graph_supplement(
                 working_set,query,search_stats,ctx,budget_allocation,
-                lambda items, allocation: self._format_working_set(items, allocation, query=query))
+                lambda items, allocation: self._format_working_set(
+                    items, allocation, query=query, allowed_ranges=allowed_ranges))
         working_set_msg = ""
         working_budget, message_context = budget_allocation, ""
         available_tokens = budget_allocation.get("working_set", 0)
@@ -6240,7 +6250,7 @@ class MemoryService:
                 logger.warning("assemble message evidence formatting failed (%s)", type(exc).__name__)
         try:
             working_set_msg = self._format_working_set(
-                working_set, working_budget, query=query, delivery_stats=delivery_stats,
+                working_set, working_budget, query=query, delivery_stats=delivery_stats, allowed_ranges=allowed_ranges,
             )
         except (OperationDeadlineExceededError, UsagePersistenceError):
             raise

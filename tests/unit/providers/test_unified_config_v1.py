@@ -1031,6 +1031,35 @@ def test_rolling_fallback_defaults_disabled_and_env_override(monkeypatch):
     assert cfg.rolling_compress_fallback_enabled is True
 
 
+@pytest.mark.parametrize("value,reason", [(True, "requires decision"), ("false", "boolean")])
+def test_passage_config_requires_decision_and_boolean(value, reason):
+    with pytest.raises(ValueError, match=reason):
+        OgMemConfig(retrieval_passage_selection_enabled=value)
+
+
+def test_passage_selection_loads_independently(tmp_path, monkeypatch):
+    path = tmp_path / "ogmem.yaml"
+    decision = "decision: {base_url: 'https://example.invalid', model: jev-1.14.0}\n"
+    path.write_text(decision)
+    env = "OGMEM_RETRIEVAL_PASSAGE_SELECTION_ENABLED"
+    monkeypatch.delenv(env, raising=False)
+    assert not OgMemConfig.load(str(path)).retrieval_passage_selection_enabled
+    monkeypatch.setenv(env, "true")
+    assert OgMemConfig.load(str(path)).retrieval_passage_selection_enabled
+    path.write_text(decision + "retrieval: {passage_selection_enabled: false}\n")
+    assert not OgMemConfig.load(str(path)).retrieval_passage_selection_enabled
+
+
+@pytest.mark.parametrize("source", ["yaml", "env"])
+def test_passage_rejects_misspelled_switch(tmp_path, monkeypatch, source):
+    path = tmp_path / "ogmem.yaml"
+    path.write_text("retrieval: {passage_selection_enabled: treu}" if source == "yaml" else "{}")
+    if source == "env":
+        monkeypatch.setenv("OGMEM_RETRIEVAL_PASSAGE_SELECTION_ENABLED", "treu")
+    with pytest.raises(ValueError, match="boolean"):
+        OgMemConfig.load(str(path))
+
+
 def test_compact_gap_completion_defaults():
     cfg = OgMemConfig()
 
