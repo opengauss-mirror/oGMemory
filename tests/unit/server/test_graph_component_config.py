@@ -27,7 +27,8 @@ def test_factorized_representation_loads_from_supported_settings(monkeypatch, so
 
 def test_request_and_background_stores_share_service_component_cache(monkeypatch):
     config = OgMemConfig(
-        provider="mock", vector_db_type="memory", storage_backend="sql", graph_backend="sql",
+        provider="mock", vector_db_type="memory", storage_backend="sql",
+        sql_connection_string="host=storage dbname=test", graph_backend="sql",
         graph_projection_representation=FACTORIZED_REPRESENTATION_VERSION,
         graph_edge_embedding_profile="component-test-profile",
     )

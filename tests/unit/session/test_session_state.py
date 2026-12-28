@@ -541,7 +541,7 @@ def test_session_state_save_writes_context_node():
     assert node.uri == "ctx://acct-test/sessions/session-1/state.json"
     assert node.context_type == "RESOURCE"
     assert node.category == "state"
-    assert node.owner_space == "session:session-1"
+    assert node.owner_space == "user:user-test"
     assert node.metadata["session_id"] == "session-1"
     assert node.metadata["updated_at"]
     payload = json.loads(node.content)
@@ -573,7 +573,7 @@ def test_session_state_load_reads_context_node():
         context_type="RESOURCE",
         category="state",
         level=0,
-        owner_space="session:session-1",
+        owner_space="user:user-test",
         abstract="Session state",
         overview="Session state",
         content=json.dumps(payload),
@@ -602,7 +602,7 @@ def test_session_state_load_falls_back_to_legacy_state_uri():
         context_type="RESOURCE",
         category="state",
         level=0,
-        owner_space="session:session-1",
+        owner_space="user:user-test",
         abstract="Session state",
         overview="Session state",
         content=json.dumps(payload),
@@ -634,7 +634,7 @@ def test_session_state_load_failure_keeps_memory_state():
         context_type="RESOURCE",
         category="state",
         level=0,
-        owner_space="session:session-1",
+        owner_space="user:user-test",
         abstract="Session state",
         overview="Session state",
         content=json.dumps(payload),

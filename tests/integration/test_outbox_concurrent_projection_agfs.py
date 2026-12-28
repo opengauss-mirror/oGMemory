@@ -63,11 +63,12 @@ class _SharedIndex:
         self.rows, self.operations, self.lock = rows, operations, lock
 
     def upsert(self, records):
+        from core.transcript_lexical import indexed_metadata
 
         with self.lock:
             for record in records:
                 value = asdict(record)
-                value["metadata"] = dict(value["metadata"])
+                value["metadata"] = indexed_metadata(value["metadata"])
                 self.rows[record.id] = value
             self.operations.append({"pid": os.getpid(), "operation": "upsert",
                                     "ids": [record.id for record in records], "at_ns": time.monotonic_ns()})

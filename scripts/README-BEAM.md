@@ -253,7 +253,7 @@ Use a fresh SQL-backed memory fixture and a dedicated OpenClaw fixture, with:
   **without starting it** until the `prepare-agent` stage below has completed.
   The agent must **not** mount the checkout, evaluator, dataset, snapshots,
   answers or results. Existing setup guidance:
-  [OpenClaw integration](../docs/integrations/openclaw.md).
+  [OpenClaw integration](../docs/integrations/agents/openclaw.md).
 
 For example, when creating the dedicated memory fixture, add these options:
 

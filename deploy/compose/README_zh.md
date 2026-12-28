@@ -210,6 +210,10 @@ mcp:
 
 `read-write` 提供记忆读取和写入能力，不开放删除工具。需要调整时修改 `deploy/compose/ogmemory.yaml`；`all` 和 `full` 工具集会开放删除工具。HTTP 生命周期写入接口仍可使用。
 
+`OGMEM_IMAGE` 指向包含 Fast 抽取的服务镜像时，默认使用 `fast`。每批一次 LLM 调用，可生成新卡、已读取卡片的更新和会话摘要。需沿用 Eager 或 Lazy 时，在 `deploy/compose/ogmemory.yaml` 中设置 `memory.extraction.mode` 为 `eager` 或 `lazy`，再重新执行 `start`。已有的显式模式配置继续生效。
+
+单次模型输出上限默认为 `4096`。若长批次出现输出截断，可在模型支持时将同一文件中的 `llm.max_tokens` 调至 `8192`。
+
 ### 3.3 模型访问代理
 
 需要代理访问云端 LLM 或 Embedding 时，在本实例 `.env` 中填写：
@@ -269,11 +273,11 @@ Account、User、Agent 是不同字段。根密钥用于初始化与管理，普
 
 HTTP 接入使用 `compose`、`prefetch`、`after_turn` 等生命周期接口；逐条查询和读取通过 `memories/query`、`memories/read` 接口或 MCP 工具完成。所用接口应与服务镜像的支持范围一致。
 
-HTTP 接入使用上述 Base URL，参考 [HTTP REST 接入说明](../../docs/integrations/http-rest.md)。服务已经由 Compose 启动，不重复执行接入文档中的服务安装或启动步骤。
+HTTP 接入使用上述 Base URL，参考 [HTTP REST 接入说明](../../docs/integrations/apis/http-rest.md)。服务已经由 Compose 启动，不重复执行接入文档中的服务安装或启动步骤。
 
 ### 6.1 OpenClaw Context Engine
 
-用户自行安装兼容的 OpenClaw 和 `og-memory-context-engine` 插件，参考 [OpenClaw 接入说明](../../docs/integrations/openclaw.md)，使用 **remote 模式**连接已部署服务。
+用户自行安装兼容的 OpenClaw 和 `og-memory-context-engine` 插件，参考 [OpenClaw 接入说明](../../docs/integrations/agents/openclaw.md)，使用 **remote 模式**连接已部署服务。
 
 填写 `memoryApiBaseUrl`、认证密钥、Account、User 和 Agent。Base URL 不带 `/api/v1`。如果使用独立 Agent，先通过管理接口登记并确认属于对应用户；部署自动初始化的是默认 Agent。
 
@@ -288,7 +292,7 @@ X-User-ID: User ID
 X-Agent-ID: Agent ID
 ```
 
-参考 [MCP 接入说明](../../docs/integrations/mcp.md) 的鉴权与 Streamable HTTP 部分。客户端不需要安装 oGMemory Python 服务；本指南不要求下载集成 OpenClaw 镜像。确认客户端能完成 MCP 初始化、发现工具，再验证实际写入和检索。
+参考 [MCP 接入说明](../../docs/integrations/apis/mcp.md) 的鉴权与 Streamable HTTP 部分。客户端不需要安装 oGMemory Python 服务；本指南不要求下载集成 OpenClaw 镜像。确认客户端能完成 MCP 初始化、发现工具，再验证实际写入和检索。
 
 用户可以选择 Context Engine、MCP 或按客户端能力分别配置两种方式；同一轮对话不要无意中重复提交记忆。
 
@@ -331,9 +335,9 @@ bash deploy/compose/deploy.sh down
 
 ## 8. 相关文档
 
-- [HTTP REST 接入](../../docs/integrations/http-rest.md)
-- [OpenClaw 接入](../../docs/integrations/openclaw.md)
-- [MCP 接入](../../docs/integrations/mcp.md)
+- [HTTP REST 接入](../../docs/integrations/apis/http-rest.md)
+- [OpenClaw 接入](../../docs/integrations/agents/openclaw.md)
+- [MCP 接入](../../docs/integrations/apis/mcp.md)
 - [客户端接入目录](../../docs/integrations/README.md)
 
 客户端版本、插件版本与服务镜像版本应匹配；使用接入文档中的其他功能时，确认当前镜像支持相应接口。

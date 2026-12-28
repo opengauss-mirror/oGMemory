@@ -194,7 +194,7 @@ MCP 服务连接已配置当前账户的 Admin Key，并启用可写工具集。
 
 ### 4.2 核对数据与运行状态
 
-在 **连接设置** 中填写 oGMemory API Key，选择对应账户。账户连接和页面操作见 [管理界面使用指南](../../docs/memory_viewer_guide.md)。
+在 **身份与 API Key** 中填写 oGMemory API Key，选择对应账户。账户连接和页面操作见 [特性使用与体验指南](../../docs/features.md)。
 
 | 功能 | 操作 | 通过条件 |
 | --- | --- | --- |

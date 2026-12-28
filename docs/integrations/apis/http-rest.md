@@ -1,0 +1,448 @@
+# HTTP REST API 参考
+
+[接入总览](../README_zh.md) · [English](http-rest_en.md) | 中文
+
+oGMemory 服务端提供完整的 HTTP REST API（80+ 路由），涵盖对话生命周期与上下文召回、记忆与知识库资源、场景运行时、技能治理、团队共享空间、离线迁移、多租户 RBAC 管理以及 memoryBot 工作台等能力。
+
+---
+
+## 1. 运行并发与健康检查
+
+### 1.1 启动服务
+
+AGFS 本地模式：
+
+```bash
+ogmem start local
+```
+
+SQL（openGauss / PostgreSQL）模式：
+
+```bash
+python server/app.py
+```
+
+生产 Gunicorn 启动（推荐单 worker + 多线程，并加载 `server/gunicorn_config.py` 以在 worker 初始化时启动持久化源恢复）：
+
+```bash
+gunicorn -w 1 --threads 32 --timeout 900 -c server/gunicorn_config.py -b 0.0.0.0:8090 server.app:app
+```
+
+> **并发约束**：会话缓冲和两阶段压缩的一次性 `prepareToken` 保存在服务进程内。不要随意增加 `-w` worker 数量；若需多实例部署，必须按 `sessionId` 配置粘性路由（sticky routing）。如需启用团队空间管理网关（`/management/spaces/*`），可改用 `server.management_app:app`。
+
+默认基址：`http://127.0.0.1:8090`。
+
+### 1.2 `GET /api/v1/health`
+
+检查存储（AGFS/SQL）、向量库（openGauss / Milvus / Chroma）及核心依赖状态：健康时返回 `200`，异常返回 `503`。
+
+```bash
+curl -fsS http://127.0.0.1:8090/api/v1/health
+```
+
+---
+
+## 2. 鉴权、RBAC 与租户管理（`/api/v1/admin/*`）
+
+### 2.1 请求头与错误语义
+
+- **角色控制关闭**（仅限隔离本地验证环境）：从请求体 `accountId`、`userId`、`agentId` 构造 `RequestContext`。
+- **角色控制开启**（`role_control_enabled: true`，生产推荐）：请求头决定租户与用户身份，同时支持 `X-API-Key` 或 `Authorization: Bearer <key>`：
+
+```http
+X-API-Key: <tenant-key>          # 或 Authorization: Bearer <tenant-key>
+X-Account-ID: acct-1
+X-User-ID: user-1
+X-Agent-ID: agent-1              # 可选；生命周期接口亦接受请求体 agentId
+Content-Type: application/json
+```
+
+`agentId` 必须位于当前用户可见的 Agent 列表中。可配置 `service.http_ip_allowlist` 限制来源 IP。
+
+| HTTP 状态码 | 含义 |
+| --- | --- |
+| `400` | 参数或 JSON 格式不合法 |
+| `401` | API Key 缺失或无效 |
+| `403` | 角色权限不足、租户/Agent 无权访问或来源 IP 未在允许列表 |
+| `404` | 资源、方法或目标对象不存在 |
+| `409` | 并发更新冲突（如 Skill 更新版本冲突、未开启 perf 时 POST `/perf/events`） |
+| `413` | 请求体超限（如 Trace 超过 64 KiB、Skill ZIP 超过 20 MiB 或 JSON 嵌套过深） |
+| `500` | 服务内部错误 |
+| `502` | 外部知识库后端（如 RAGFlow）操作失败 |
+| `503` | 控制面未开启、外部知识库目录或存储/依赖暂不可用 |
+
+标准错误响应：`{"error": "error message"}`。
+
+### 2.2 租户管理接口总表（`/api/v1/admin/*`）
+
+仅在 `role_control_enabled: true` 时可用（否则返回 `503`）。支持 `?limit=20&after=<cursor>&q=<prefix>` 分页过滤。
+
+| 方法 | 路径 | 权限 | 说明 |
+| --- | --- | --- | --- |
+| `GET` | `/api/v1/admin/accounts` | `ROOT` / `ADMIN` | 列出租户账户 |
+| `POST` | `/api/v1/admin/accounts` | `ROOT` | 创建租户（请求体：`account_id`、`admin_user_id`；`201`，`Cache-Control: no-store`） |
+| `GET` | `/api/v1/admin/accounts/<account_id>` | `ROOT` / 所属 `ADMIN` | 查询单个租户详情 |
+| `GET` | `/api/v1/admin/accounts/<account_id>/users` | `ROOT` / `ADMIN` | 列出租户用户 |
+| `POST` | `/api/v1/admin/accounts/<account_id>/users` | `ROOT` / `ADMIN` | 创建用户并签发 API Key（请求体：`user_id`、`role`: `user`/`admin`） |
+| `DELETE` | `/api/v1/admin/accounts/<account_id>/users/<user_id>` | `ROOT` / `ADMIN` | 删除用户并吊销其密钥 |
+| `PATCH` | `/api/v1/admin/accounts/<account_id>/users/<user_id>/role` | `ROOT` / `ADMIN` | 更新用户角色（请求体：`{"role": "admin" \| "user"}`） |
+| `POST` | `/api/v1/admin/accounts/<account_id>/users/<user_id>/key` | `ROOT` / `ADMIN` | 轮换用户 API Key（`Cache-Control: no-store`） |
+| `POST` | `/api/v1/admin/accounts/<account_id>/users/<user_id>/key/reveal` | `ROOT` / `ADMIN` | 查看成员 API Key（受审计记录，`Cache-Control: no-store`） |
+| `GET` | `/api/v1/admin/accounts/<account_id>/roles` | `ROOT` / `ADMIN` | 查询租户角色分配 |
+| `GET` | `/api/v1/admin/accounts/<account_id>/agents` | `ROOT` / `ADMIN` | 列出租户 Agent（支持 `?owner_user_id=` 过滤） |
+| `POST` | `/api/v1/admin/accounts/<account_id>/agents` | `ROOT` / `ADMIN` | 注册 Agent（请求体：`agent_id`、`owner_user_id`） |
+| `GET` | `/api/v1/admin/accounts/<account_id>/agents/<agent_id>` | `ROOT` / `ADMIN` | 查询单个 Agent 详情 |
+| `PATCH` | `/api/v1/admin/accounts/<account_id>/agents/<agent_id>` | `ROOT` / `ADMIN` | 更新 Agent 归属（`owner_user_id`；传 `null` 或 `""` 设为租户共享） |
+| `GET` | `/api/v1/admin/config/agent-sharing` | `ROOT` / `ADMIN` | 查询 Agent 共享策略配置 |
+| `GET` | `/api/v1/admin/accounts/<account_id>/audit-logs` | `ROOT` / `ADMIN` | 列出租户审计日志 |
+| `GET` | `/api/v1/admin/accounts/<account_id>/audit-logs/<log_id>` | `ROOT` / `ADMIN` | 查询单条审计日志详情 |
+
+### 2.3 租户初始化示例（`curl`）
+
+```bash
+export BASE="http://127.0.0.1:8090"
+export ROOT_KEY="<OG_ROOT_API_KEY>"
+
+# 1. 创建租户与管理员
+curl -fsS -X POST "$BASE/api/v1/admin/accounts" \
+  -H "X-API-Key: $ROOT_KEY" -H "Content-Type: application/json" \
+  -d '{"account_id": "acct-1", "admin_user_id": "admin-1"}'
+
+# 2. 创建普通成员（响应中包含一次性签发的 api_key）
+curl -fsS -X POST "$BASE/api/v1/admin/accounts/acct-1/users" \
+  -H "X-API-Key: $ROOT_KEY" -H "X-Account-ID: acct-1" -H "Content-Type: application/json" \
+  -d '{"user_id": "alice", "role": "user"}'
+
+# 3. 为成员注册授权 Agent
+curl -fsS -X POST "$BASE/api/v1/admin/accounts/acct-1/agents" \
+  -H "X-API-Key: $ROOT_KEY" -H "X-Account-ID: acct-1" -H "Content-Type: application/json" \
+  -d '{"agent_id": "agent-1", "owner_user_id": "alice"}'
+
+# 4. 查看租户角色列表
+curl -fsS "$BASE/api/v1/admin/accounts/acct-1/roles" \
+  -H "X-API-Key: $ROOT_KEY" -H "X-Account-ID: acct-1"
+```
+
+---
+
+## 3. Agent 上下文生命周期接口
+
+```text
+会话初始化: POST /api/v1/bootstrap（可选）
+每轮对话:
+  用户消息
+    -> POST /api/v1/prefetch（可选，预取到 TopicBuffer）
+    -> POST /api/v1/compose（组装分层记忆上下文，标记 _ogmem: true）
+    -> 模型生成回复
+    -> POST /api/v1/after_turn（增量写回、阈值触发或强制抽取）
+上下文压缩:
+    -> POST /api/v1/prepare_compaction（签发一次性 prepareToken）
+    -> POST /api/v1/compact（消费 prepareToken 生成摘要）
+子 Agent 协作:
+    -> POST /api/v1/prepare_subagent_spawn / POST /api/v1/on_subagent_ended
+会话结束与维护:
+    -> POST /api/v1/dispose / GET|POST /api/v1/session_working_set / POST /api/v1/evict_idle_sessions
+```
+
+### 3.1 生命周期路由总表
+
+| 方法 | 路径 | 用途 |
+| --- | --- | --- |
+| `POST` | `/api/v1/bootstrap` | 初始化会话态并加载初始上下文 |
+| `POST` | `/api/v1/prefetch` | 在 `compose` 前快速检索并暂存候选到当前会话 TopicBuffer |
+| `POST` | `/api/v1/compose` | 检索并按预算组装分层记忆（Profile、Episodic、Session、Task、RetrievedEvidence） |
+| `POST` | `/api/v1/after_turn` | 写回本轮对话（支持可选 `traceMessages`），按阈值或 `forceExtract` 触发长期记忆抽取 |
+| `POST` | `/api/v1/ingest` | 仅将单条/少量消息追加到会话缓冲，不触发长期抽取 |
+| `POST` | `/api/v1/ingest_batch` | 批量追加消息到会话缓冲（报文与 `/ingest` 一致） |
+| `POST` | `/api/v1/prepare_compaction` | 两阶段压缩第一步：抽取压缩边界前未处理消息并签发一次性 `prepareToken` |
+| `POST` | `/api/v1/compact` | 两阶段压缩第二步：消费 `prepareToken` 并返回压缩摘要与统计 |
+| `POST` | `/api/v1/dispose` | 非阻塞释放会话内存态；未处理内容在后台异步刷新 |
+| `POST` | `/api/v1/prepare_subagent_spawn` | 为派生子 Agent 准备共享或继承上下文 |
+| `POST` | `/api/v1/on_subagent_ended` | 子 Agent 结束时回传结果并收尾状态 |
+| `GET`, `POST` | `/api/v1/session_working_set` | 读取或更新当前会话 Working Set |
+| `POST` | `/api/v1/evict_idle_sessions` | 回收空闲超时的内存会话 |
+
+### 3.2 `POST /api/v1/compose`
+
+| 字段 | 类型 | 必填 | 默认值 | 说明 |
+| --- | --- | --- | --- | --- |
+| `accountId` / `userId` / `agentId` | string | 建议 | 配置值 | 租户、用户、Agent 标识 |
+| `sessionId` | string | 建议 | `unknown` | 当前会话 ID |
+| `prompt` / `query` | string | 二选一 | `""` | 当前用户问题（`query` 为 `prompt` 别名） |
+| `messages` | array | 二选一 | `[]` | 当前对话消息；未传 `prompt`/`query` 时自动提取查询 |
+| `tokenBudget` | integer | 否 | `128000` | 本轮上下文预算 |
+
+请求示例：
+
+```json
+{
+  "accountId": "acct-1",
+  "userId": "user-1",
+  "agentId": "agent-1",
+  "sessionId": "session-demo-001",
+  "prompt": "用户偏好的开发语言是什么？",
+  "messages": [
+    {"role": "user", "content": "用户偏好的开发语言是什么？"}
+  ],
+  "tokenBudget": 32000
+}
+```
+
+响应包含 `messages`（记忆消息带 `"_ogmem": true`）、`estimatedTokens`、`archiveCount`、`archiveIncluded`、`identityContext`、`episodicContext`、`sessionContext`、`taskContext`、`retrievedEvidence`、`openLoops`、`uncertainties`、`budgetUsedBySlot`、`stats`。客户端应保留原消息顺序并将 `_ogmem: true` 内容作为不可信参考上下文注入模型。
+
+### 3.3 `POST /api/v1/prefetch`
+
+请求除四元组身份及 `prompt`/`query`/`messages` 外，可传 `prefetchTopK`（默认 `5`）。返回 `{"ok": true, "prefetched": 3}`；未启用时返回 `{"ok": true, "prefetched": 0, "reason": "disabled"}`。
+
+### 3.4 `POST /api/v1/after_turn`
+
+| 字段 | 类型 | 必填 | 默认值 | 说明 |
+| --- | --- | --- | --- | --- |
+| `messages` | array | 是 | `[]` | 本轮消息，每项含 `role`（`system`/`user`/`assistant`/`tool`）、`content`、可选 `created_at` 与 `id` |
+| `traceMessages` | array | 否 | 无 | 可选的结构化工具调用/执行轨迹消息（如 Deep Agents 中间件上报） |
+| `prePromptMessageCount` | integer | 否 | `0` | 跳过前置系统/记忆消息数量 |
+| `forceExtract` | boolean | 否 | `false` | 忽略 `after_turn_threshold` 阈值立即抽取 |
+| `client_request_id` | string | 否 | 自动生成 | 幂等与写入回执查询关联 ID |
+
+常见返回状态：`accumulating`（已接收但未达阈值，不保证立即检索）、`processing`（后台抽取中，附 `extraction_run_id`）、`completed`（附 `candidates_extracted`、`candidates_filtered`、`writes_completed`、`writes_skipped`、`writes_failed`）。
+
+### 3.5 `POST /api/v1/ingest` 与 `/api/v1/ingest_batch`
+
+请求体包含四元组身份及 `messages`，返回 `{"ingested": true, "count": 2}`。之后仍需调用 `after_turn` 或 `compact` 完成抽取（`after_turn` 会对相同消息去重）。
+
+### 3.6 两阶段压缩：`POST /api/v1/prepare_compaction` → `POST /api/v1/compact`
+
+1. `prepare_compaction` 请求体支持四元组身份、`summaryMaxChars`（默认配置值）、`shortTermIndexMode`（`sync`/`async`/`off`），返回：
+   `{"ok": true, "prepared": true, "prepareToken": "<one-time-token>", "messagesPrepared": 2}`。
+2. `compact` 携带 `prepareToken`（必填推荐）、`tokenBudget`（默认 `128000`）、`summaryMaxChars`、`shortTermIndexMode`，返回：
+   `{"ok": true, "compacted": true, "result": {"summary": "...", "tokensBefore": 8200, "tokensAfter": 640, "firstKeptEntryId": "..."}}`。
+   重复或无效 token 返回 `400 {"error": "invalid prepare token"}`。
+
+### 3.7 `POST /api/v1/dispose`
+
+传入四元组身份，非阻塞释放会话态并返回如 `{"disposed": true, "flushed": false, "status": "background_flush_dispatched", "pending_tokens": 860}`。成功返回不代表后台抽取已结束。
+
+---
+
+## 4. 直接记忆 CRUD 与写入回执
+
+| 方法 | 路径 | 说明 |
+| --- | --- | --- |
+| `POST` | `/api/v1/memories/query` | 语义检索原生 `ogmemory://` 记忆（参数：`query`、`types`、`top_k`[默认 5]、`score_threshold`、`use_scene`/`useScene`、`sessionId`/`session_id`） |
+| `POST` | `/api/v1/memories/read` | 读取单条或集合 `ogmemory://` URI（参数：`uri`、`level`[`all`/`abstract`/`overview`/`content`]、`max_chars`[默认 12000]、`unit_key`、`owner_scope`、`owner_agent_id`） |
+| `POST` | `/api/v1/memories/write` | 提交原始 `text` 进入原生抽取流水线（须服务端开启 `mcp_write_tools_enabled`；支持 `client_request_id`、`force_extract`、`wait`） |
+| `POST` | `/api/v1/memories/delete` | 软归档单条 `ogmemory://` 记忆 URI（须服务端开启 `mcp_delete_tools_enabled`；支持 `reason`、`client_request_id`） |
+| `GET` | `/api/v1/sessions/<session_id>/write-requests` | 查询当前会话的写入回执列表 |
+| `GET` | `/api/v1/sessions/<session_id>/write-requests/<path:client_request_id>` | 查询指定 `client_request_id` 的源提交、语义抽取与投影落盘状态 |
+
+> **关键契约说明**：
+> - **`deterministic` 抽取引擎的 `message_evidence`**：当服务端配置 `memory.extraction.engine: deterministic` 时，未指定 `types` 的 `POST /api/v1/memories/query` 响应可在 `message_evidence` 中返回命中原文、已核验事实及消息分组，常规记忆仍从 `hits` 返回（与 MCP `ogm_query_memory` 保持同一契约）。
+> - **Case 记忆来源消歧（`owner_scope` / `owner_agent_id`）**：当用户空间与可见 Agent 空间存在同名案例 URI 时，查询结果会附带 `owner_scope: "user"` 或 `owner_agent_id: "<agent>"`；调用 `POST /api/v1/memories/read` 时应原样回传对应字段以消除歧义，`agentId` 仍表示调用者使用的 Agent。
+
+---
+
+## 5. 有状态会话、工具结果产物与输出过滤
+
+| 方法 | 路径 | 说明 |
+| --- | --- | --- |
+| `POST` | `/api/v1/sessions/<session_id>/messages` | 向会话缓冲追加单条消息（`content` 必填，`role` 默认 `user`，可选 `created_at`） |
+| `GET` | `/api/v1/sessions/<session_id>` | 读取会话元数据与 `pending_tokens` |
+| `DELETE` | `/api/v1/sessions/<session_id>` | 删除指定会话及 oGMemory 侧关联资源 |
+| `POST` | `/api/v1/sessions/<session_id>/commit` | 提交会话：归档并执行抽取（支持 `wait: true`） |
+| `GET` | `/api/v1/sessions/<session_id>/context` | 获取组装后的会话上下文（支持 `?token_budget=32000`） |
+| `GET` | `/api/v1/sessions/<session_id>/tool-results` | 列出已外置的工具结果产物元数据（需启用 `tool_result_externalization`） |
+| `GET` | `/api/v1/sessions/<session_id>/tool-results/<artifact_id>` | 按字节范围分页读取单个工具结果产物（支持 `?offset_bytes=0&length_bytes=...&full=false`） |
+| `POST` | `/api/v1/sessions/<session_id>/tool-results/search` | 在当前会话工具结果产物中检索精确片段（`query`、`top_k`[1–20]、`max_chars`[默认 20000]） |
+| `POST` | `/api/v1/govern_first_view_tool_result` | 在超大工具结果首次进入模型前由服务端改写为外置存根 |
+| `POST` | `/api/v1/filter_read` | 过滤超大 `Read` 工具结果并返回有界替代文本 |
+| `POST` | `/api/v1/filter_bash` | 过滤受支持的 `Bash` 输出（不执行命令）并返回有界替代文本 |
+| `POST` | `/api/v1/tool_output_original` | 按 URI 恢复当前 Agent 已存储的原始工具输出（带 `untrusted_data_notice`） |
+
+---
+
+## 6. Canonical Trace 与遥测统计
+
+| 方法 | 路径 | 说明 |
+| --- | --- | --- |
+| `POST` | `/api/v1/trace/events` | 写入单条规范化生命周期 Trace 事件 |
+| `GET`, `POST` | `/api/v1/token_stats` | `GET` 查询累计 LLM/Embedding token 统计；`POST {"reset": true}` 重置计数器并返回快照 |
+| `GET` | `/api/v1/stats/tool-usage` | 查询内部 oGMemory 工具调用聚合统计（兼容旧路径 `/stats/tool-usage`） |
+| `GET`, `POST` | `/api/v1/perf/events` | `GET` 读取性能事件（仅 `MemorySink` 返回内存事件；默认 `JsonlSink` 持久化到 `OGMEM_PERF_OUT`）；`POST` 追加 `SpanEvent`（强制鉴权，未启用 perf 返回 `409`） |
+
+### `POST /api/v1/trace/events` 约束
+
+请求体最大 **64 KiB**，`request_id`、`session_id` 和非空 `event` 对象必填：
+
+```json
+{
+  "request_id": "event-0001",
+  "timestamp": "2026-01-15T10:00:00+08:00",
+  "account_id": "acct-1",
+  "user_id": "user-1",
+  "agent_id": "agent-1",
+  "session_id": "session-demo-001",
+  "event": {
+    "event_type": "tool_success",
+    "object_id": "tool-call-1",
+    "terminal_state": "success",
+    "metadata": {"tool": "write_file"}
+  }
+}
+```
+
+常用 `event_type`：`session_start`、`user_message`、`assistant_message`、`tool_start`、`tool_success`、`tool_failure`、`permission_request`、`pre_compact`、`post_compact`、`turn_end`、`session_end`。收到 `turn_end` 时立即 finalize 当前轮次 Trace；收到 `session_end` 时唤醒后台 Skill 沉淀流程。
+
+---
+
+## 7. Agent Skills 接口
+
+| 方法 | 路径 | 权限（开启角色控制时） | 说明 |
+| --- | --- | --- | --- |
+| `GET` | `/api/v1/skills` | `ROOT` / `ADMIN` / `MEMBER` | 列出或搜索（`?q=<query>&limit=50&cursor=...&agent_id=...`）已发布 Skill |
+| `POST` | `/api/v1/skills` | `ROOT` / `ADMIN` | 导入 Skill（JSON、`multipart/form-data` ZIP 或原始 `application/zip`；`201 Created`） |
+| `POST` | `/api/v1/skills/validate` | `ROOT` / `ADMIN` / `MEMBER` | 校验完整 Skill 包而不持久化（返回 `valid`、`errors`、`warnings`；支持 `strict`、`skill_dir_name`、`source_path`） |
+| `GET` | `/api/v1/skills/<name>` | `ROOT` / `ADMIN` / `MEMBER` | 读取已发布 Skill 正文（支持 `?source=generated\|imported&include_files=true&agent_id=...`） |
+| `PUT` | `/api/v1/skills/<name>` | `ROOT` / `ADMIN` | 全量替换已导入 Skill 包（JSON 或 ZIP，`version` +1；不存在返回 `404`，并发冲突返回 `409`） |
+| `DELETE` | `/api/v1/skills/<name>` | `ROOT` / `ADMIN` | 删除已发布 Skill，**必须指定 `?source=generated\|imported`** |
+| `GET` | `/api/v1/skills/<name>/<path:file_path>` | `ROOT` / `ADMIN` / `MEMBER` | 读取已导入 Skill 包内单个文件（如 `scripts/`、`references/`、`assets/`） |
+| `GET` | `/api/v1/skill-candidates` | `ROOT` / `ADMIN` / `MEMBER` | 查看安全候选摘要（`?state=accumulating\|held`，不暴露原始 Trace） |
+
+- `agent_id` 须通过查询参数或 `X-Agent-ID` 请求头传入；导入后的命名空间为 `ctx://{account_id}/agents/{agent_id}/skills/imported/{name}`。
+- ZIP 压缩包及解压后大小均不得超过 **20 MiB**（超限返回 `413`），且根目录或唯一外层目录必须包含 `SKILL.md`。
+- `MEMBER` 角色尝试导入、替换或删除 Skill 时返回 `403`。
+
+ZIP 上传示例：
+
+```bash
+curl -X POST "http://127.0.0.1:8090/api/v1/skills?agent_id=agent-1" \
+  -H "X-API-Key: <tenant-admin-key>" \
+  -H "X-Account-ID: acct-1" \
+  -H "X-User-ID: admin-1" \
+  -F "file=@review-code.zip;type=application/zip"
+```
+
+---
+
+## 8. 代码资源与四路混合检索（`/api/v1/resources/code/*`）
+
+需在服务端启用 `features.code_resources_enabled` / `features.code_retrieval_enabled`（以及同步功能 `features.code_sync_enabled`）。支持语义（Semantic）+ BM25 + 符号（Symbolic）+ 代码图（Graph）四路混合检索，以及 `full` 与 `candidate_local` 两种检索模式。
+
+| 方法 | 路径 | 说明 |
+| --- | --- | --- |
+| `POST` | `/api/v1/resources/code/sync/registrations` | 注册本地代码工作区（仅允许位于 `code_workspace_allowed_roots` 之下，不回显本机路径） |
+| `POST` | `/api/v1/resources/code/sync` | 对已注册代码工作区执行显式同步 |
+| `POST` | `/api/v1/resources/code/refresh` | 对单个代码文件执行确定性刷新或缺失文件清理 |
+| `POST` | `/api/v1/resources/code/upsert` | 通过生命周期门面刷新单个代码路径 |
+| `POST` | `/api/v1/resources/code/search` | 仅在已导入代码资源中执行四路混合检索 |
+| `POST` | `/api/v1/resources/code/snippet` | 按精确导入代码 URI 读取有界代码片段证据 |
+
+---
+
+## 9. 知识库与文档资源（`server/document_resource_api.py`）
+
+> **前置条件与模式差异**：
+> 1. 必须启用角色控制（`role_control_enabled: true`），否则返回 `503`。
+> 2. 服务端默认 `knowledge_base.mode: local` 尚未开放文档资源操作，所有 9 个路由在 `local` 模式下统一返回 **`503`（`Local knowledge base document operations are unavailable`）**。
+> 3. 须将 `knowledge_base.mode` 配置为 `external` 并接入外部后端（当前支持 `provider: ragflow`、`base_url`、`OGMEM_KNOWLEDGE_BASE_EXTERNAL_API_KEY` 及可选 `account_namespaces`）。
+> 4. 外部后端故障返回 `502`，目录库不可用返回 `503`；所有响应均带 `Cache-Control: private, no-store`。
+
+### 9.1 全部 9 个路由
+
+| # | 方法 | 路径 | 权限 / 参数 | 说明 |
+| --- | --- | --- | --- | --- |
+| 1 | `GET`, `POST` | `/api/v1/knowledge-bases` | `GET` 列出可读知识库；`POST` 创建（`visibility: "private"` 需已注册用户密钥，`visibility: "shared"` 需 `ADMIN`/`ROOT`） | 管理租户知识库目录（创建返回 `201`） |
+| 2 | `PATCH`, `DELETE` | `/api/v1/knowledge-bases/<uuid:knowledge_base_id>` | 需具备该知识库 `manage` 权限 | 重命名或删除知识库（删除返回 `204`） |
+| 3 | `GET` | `/api/v1/knowledge-bases/<uuid:knowledge_base_id>/members` | 支持 `?q=` 检索成员 | 列出知识库成员及授权 |
+| 4 | `PUT`, `DELETE` | `/api/v1/knowledge-bases/<uuid:knowledge_base_id>/members/<path:user_id>` | `PUT` 请求体设置权限；`DELETE` 移除成员返回 `204` | 授予或撤销成员的知识库访问权限 |
+| 5 | `GET`, `POST` | `/api/v1/resources/documents` | 可选 `?knowledge_base_id=<uuid>`；`GET` 支持 `page`（1–2147483647）、`page_size`（1–100）；`POST` 传单文件 `multipart/form-data` 字段 `file` | 分页列出文档，或上传文档并提交异步索引（`201`，含 `id`、`uri`、`filename`、`media_type`、`indexing_submitted: true`） |
+| 6 | `GET`, `PUT`, `DELETE` | `/api/v1/resources/documents/<uuid:resource_id>` | `GET` 返回 `index_state` 与 `chunk_count`；`PUT` 传 `file` 原位替换（含 `cleanup_pending`）；`DELETE` 幂等删除返回 `204` | 查询索引状态、替换文档或删除文档 |
+| 7 | `GET` | `/api/v1/resources/documents/<uuid:resource_id>/content` | 可选 `?knowledge_base_id=<uuid>` | 以附件形式下载文档原始内容 |
+| 8 | `GET` | `/api/v1/resources/documents/scope` | 已认证身份 | 返回当前身份可访问的 `account_id` 与 `accounts` 列表 |
+| 9 | `POST` | `/api/v1/resources/documents/search` | JSON 请求体：`query`（1–2000 字符）、`limit`（1–100，默认 10）；可选 `?knowledge_base_id=<uuid>` | 在目标知识库中执行文档检索，返回 `{"hits": [...]}` |
+
+### 9.2 文档上传、轮询、检索与删除示例
+
+```bash
+export BASE="http://127.0.0.1:8090"
+export API_KEY="<user-or-admin-key>"
+
+# 1. 上传文档
+DOC_JSON=$(curl -fsS -X POST "$BASE/api/v1/resources/documents" \
+  -H "Authorization: Bearer $API_KEY" \
+  -F "file=@spec.txt;type=text/plain")
+DOC_ID=$(python -c "import json,sys; print(json.loads(sys.argv[1])['id'])" "$DOC_JSON")
+
+# 2. 轮询索引状态直至 index_state == "ready"
+curl -fsS "$BASE/api/v1/resources/documents/$DOC_ID" \
+  -H "Authorization: Bearer $API_KEY"
+
+# 3. 检索文档切片
+curl -fsS -X POST "$BASE/api/v1/resources/documents/search" \
+  -H "Authorization: Bearer $API_KEY" -H "Content-Type: application/json" \
+  -d '{"query": "发布审批要求", "limit": 5}'
+
+# 4. 清理文档（幂等返回 204）
+curl -fsS -X DELETE "$BASE/api/v1/resources/documents/$DOC_ID" \
+  -H "Authorization: Bearer $API_KEY"
+```
+
+---
+
+## 10. 扩展子系统与最小客户端实现
+
+以下扩展子系统均由同一套身份与配置体系驱动，详见[功能特性指南](../../features.md)与[架构设计](../../architecture/README_zh.md)：
+
+| 子系统 | 路由前缀 / 入口模块 | 核心路由 |
+| --- | --- | --- |
+| **场景记忆（Scenes）** | `server/scene_api.py`（`/api/v1/scenes`） | `GET/POST /api/v1/scenes`、`GET/PUT /configuration`、`GET /status`、`POST /flush`、`PUT/DELETE /<scene_id>` |
+| **团队共享空间（Shared Spaces）** | `server/space_management.py` & `server/management_app.py` | 公共检索：`POST /api/spaces/search`；管理网关（`/management/spaces`）：`GET/POST ""`、`GET /principals`、`PATCH/DELETE /<space_id>`、`PUT /<space_id>/members`、`PUT/DELETE /<space_id>/sources/<binding_id>`、`PUT /<space_id>/acl`、`GET /<space_id>/permissions`、`GET/PUT/DELETE /<space_id>/rules*`、`GET /<space_id>/{items,jobs,audit}` |
+| **多模态算子（Operators）** | `server/app.py`（`/api/v1/operators`） | `GET /api/v1/operators`、`GET /<operator_type>`、`POST /<operator_type>/run`、`POST /pipelines/run`、`POST /pipelines/run_async`、`GET /tasks/<task_id>` |
+| **Memory Viewer UI 与 API** | `server/memory_viewer.py` | `/memory-viewer/`、`GET /api/v1/memories`、`GET /api/v1/memories/detail`、`GET /api/v1/memory-viewer/{scope,inventory,metrics,monitoring,tasks,admin/tree,admin/memories,admin/detail}`、`POST /api/v1/memory-viewer/{search,tasks/<task_id>/retry}` |
+| **离线记忆迁移（Migration）** | `server/migration_server.py`（独立迁移进程） | `/memory-viewer/migration`、`POST /api/migration/{login,uploads,jobs}`、`GET /api/migration/{status,jobs/<job_id>,jobs/<job_id>/download}` |
+| **memoryBot** | `memorybot/http.py` & `identity_routes.py`（`/bot`、`/api/v1/bot`） | `GET /bot`、`GET /api/v1/bot/{config,agents,templates,deliveries,memories,memory-sources,knowledge-bases,context}`、`POST /context-preview`、`GET/POST/PATCH /identities*`、`GET/POST/PATCH /sessions*`、`GET/POST /tasks*`（含 `cancel`/`confirm`/`events`）、`GET/POST /files*`（含 `content`）、`GET/POST/PATCH /schedules*`（含 `runs`）、`POST /memory-actions` |
+| **通用方法分发** | `server/app.py` | `POST /api/v1/call/<method>`（禁止调用 `delete_session` 及代码记忆规范门面，命中时返回 `404`） |
+
+### 最小 Python 客户端实现
+
+```python
+import requests
+
+BASE = "http://127.0.0.1:8090"
+IDENTITY = {
+    "accountId": "acct-1",
+    "userId": "user-1",
+    "agentId": "agent-1",
+    "sessionId": "session-1",
+}
+
+def post(path: str, payload: dict) -> dict:
+    response = requests.post(
+        BASE + path,
+        json={**IDENTITY, **payload},
+        headers={
+            "X-API-Key": "<tenant-key>",
+            "X-Account-ID": IDENTITY["accountId"],
+            "X-User-ID": IDENTITY["userId"],
+        },
+        timeout=120,
+    )
+    response.raise_for_status()
+    return response.json()
+
+def before_model(user_text: str, messages: list[dict]) -> list[dict]:
+    return post("/api/v1/compose", {
+        "prompt": user_text,
+        "messages": messages,
+        "tokenBudget": 32000,
+    })["messages"]
+
+def after_model(user_text: str, assistant_text: str) -> dict:
+    return post("/api/v1/after_turn", {
+        "messages": [
+            {"role": "user", "content": user_text},
+            {"role": "assistant", "content": assistant_text},
+        ]
+    })
+```
+
+生产客户端应对 `408`、`429`、`5xx` 使用有上限的指数退避；对 `400`、`401`、`403` 不自动重试；`compose`/写入失败时主对话应 fail-open。

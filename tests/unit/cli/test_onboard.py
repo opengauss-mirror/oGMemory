@@ -217,7 +217,7 @@ def test_environment_check_scopes_agfs(monkeypatch, capsys, mode, backend, expec
     (False, True, 1), (True, False, 1), (True, True, 0),
 ])
 def test_local_database_failure_stops_before_install_or_config(
-    monkeypatch, tmp_path, compatible, schema_ok, expected_exit,
+    monkeypatch, tmp_path, compatible, schema_ok, expected_exit, capsys,
 ):
     from cli.lib import db_setup
     calls = []
@@ -241,6 +241,7 @@ def test_local_database_failure_stops_before_install_or_config(
     else:
         assert calls == ["schema", "install", "config"]
     if not compatible:
+        assert "DBCOMPATIBILITY 'PG'" in capsys.readouterr().out
         assert "schema" not in calls
 
 
@@ -352,6 +353,67 @@ def test_local_onboard_defaults_to_hybrid_on_bm25_opengauss(tmp_path, monkeypatc
     cfg = load_local_config(tmp_path, str(path))
     assert cfg.retrieval_hybrid_enabled is True
     assert cfg.llm_temperature == 0.7
+
+
+@pytest.mark.parametrize(("previous_dsn", "previous_dialect", "expected_dialect"), [
+    (None, None, "auto"),
+    ("postgresql://user:pass@old/vector", "opengauss", "auto"),
+    ("postgresql://user:pass@example/vector", "postgresql", "postgresql"),
+])
+def test_headless_onboard_saves_vector_dialect_for_independent_db(
+    tmp_path, monkeypatch, previous_dsn, previous_dialect, expected_dialect,
+):
+    import yaml
+
+    from cli.lib.local_config import load_local_config
+
+    path = tmp_path / "config.yaml"
+    mysql_dsn = "mysql://user:pass@example/memory"
+    vector_dsn = "postgresql://user:pass@example/vector"
+    if previous_dsn:
+        path.write_text(yaml.safe_dump({"vector_db": {
+            "type": "opengauss", "dialect": previous_dialect, "connection_string": previous_dsn,
+        }}), encoding="utf-8")
+    monkeypatch.setenv("OGMEM_CONFIG", str(path))
+    monkeypatch.setattr("cli.lib.process.find_project_root", lambda: tmp_path)
+    monkeypatch.setattr(onboard, "_step1_check", lambda args: True)
+    monkeypatch.setattr(
+        "cli.lib.db_setup.check_sql_database",
+        lambda dsn, dialect: (dsn, dialect) == (mysql_dsn, "mysql"),
+    )
+    monkeypatch.setattr("cli.lib.db_setup.check_postgresql", lambda dsn: dsn == vector_dsn)
+    monkeypatch.setattr(onboard, "_step_install_deps", lambda *args: True)
+    monkeypatch.setattr(onboard, "confirm", lambda *args, **kwargs: False)
+    args = build_parser().parse_args([
+        "onboard", "--mode", "headless", "--non-interactive", "--provider", "mock",
+        "--sql-dialect", "mysql", "--db-connection", mysql_dsn,
+        "--vector-db", "opengauss", "--vector-db-connection", vector_dsn,
+    ])
+
+    assert onboard.run(args) == 0
+    cfg = load_local_config(tmp_path, str(path))
+    assert (cfg.sql_dialect, cfg.sql_connection_string) == ("mysql", mysql_dsn)
+    assert (cfg.vector_db_dialect, cfg.opengauss_connection_string) == (expected_dialect, vector_dsn)
+
+
+def test_init_schema_auto_detects_opengauss_on_postgresql_uri(monkeypatch):
+    from unittest.mock import MagicMock
+
+    from cli.lib.db_setup import init_schema
+    from fs.sql_adapter.dialect import resolve_sql_dialect
+
+    conn = MagicMock()
+    cursor = conn.cursor.return_value.__enter__.return_value
+    cursor.fetchone.return_value = ("openGauss 7.0.0",)
+    driver = resolve_sql_dialect("postgresql").driver
+    monkeypatch.setattr(driver, "connect", lambda dsn: conn)
+    ensure = MagicMock()
+    monkeypatch.setattr("fs.sql_adapter.schema.ensure_schema", ensure)
+
+    assert init_schema("postgresql://user:pass@example/memory", "auto")
+    cursor.execute.assert_called_once_with("SELECT version()")
+    conn.rollback.assert_called_once()
+    ensure.assert_called_once_with(conn, "opengauss")
 
 
 @pytest.mark.parametrize("mode", ["local", "headless"])

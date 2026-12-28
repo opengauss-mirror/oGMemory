@@ -1,8 +1,28 @@
 """Extended tests for InMemoryVectorIndex delete operations."""
 
 
+from unittest.mock import patch
+
+from core.lexical import lexical_text_digest, vector_hit_metadata
 from core.models import IndexRecord
 from providers.vector_index.in_memory_index import InMemoryVectorIndex
+
+
+def test_digest_cached_on_write_and_recovered_for_top_hit():
+    index = InMemoryVectorIndex()
+    records = [IndexRecord(id=k, uri=f"ctx://a/{k}", level=2, text=k, filters={}, metadata={"_embedding": v})
+               for k, v in [("other", [0, 1]), ("best", [1, 0])]]
+    with patch("core.lexical.lexical_text_digest", wraps=lexical_text_digest) as digest:
+        index.upsert(records)
+        assert index.get_record("best").metadata["content_digest"] == lexical_text_digest("best")
+        index.search_by_vector([1, 0], {}, 1)
+        index.search_children("ctx://a", [1, 0], {}, 1)
+        assert digest.call_count == len(records)
+    index._records = {r.id: r for r in records}
+    with patch("providers.vector_index.in_memory_index.vector_hit_metadata", wraps=vector_hit_metadata) as recover:
+        hit, = index.search_by_vector([1, 0], {}, 1)
+        recover.assert_called_once_with(records[1].metadata, 2, "best")
+        assert hit.metadata["content_digest"] == lexical_text_digest("best")
 
 
 class TestInMemoryDeleteOperations:
@@ -196,6 +216,7 @@ class TestInMemorySearchByVector:
         )
 
         assert results[0].metadata["when"] == "2023-06-26"
+        assert results[0].metadata["content_digest"] == lexical_text_digest("Caroline attended pride.")
         assert results[0].metadata["who"] == ["Caroline"]
 
     def test_search_children_filters_by_parent_uri(self):

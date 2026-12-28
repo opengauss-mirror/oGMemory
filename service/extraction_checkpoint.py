@@ -1,13 +1,3 @@
-# Copyright (c) 2026 Huawei Technologies Co., Ltd.
-# oGMemory is licensed under Mulan PSL v2.
-# You can use this software according to the terms and conditions of the Mulan PSL v2.
-# You may obtain a copy of Mulan PSL v2 at:
-#          http://license.coscl.org.cn/MulanPSL2
-# THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND,
-# EITHER EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT,
-# MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
-# See the Mulan PSL v2 for more details.
-
 """Durable source batches and accepted candidates for extraction recovery."""
 
 from __future__ import annotations
@@ -15,7 +5,10 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import math
 import threading
+import time
+from contextlib import ExitStack, contextmanager, nullcontext
 from copy import deepcopy
 from dataclasses import asdict, replace
 
@@ -23,9 +16,12 @@ from commit.outbox_scope import current_outbox_events, restore_outbox_events
 from commit.write_receipts import operation_digest
 from core.models import CandidateMemory, ContextNode
 from core.model_stage import stage_digest
-from core.write_contract import OUTCOMES_KEY, store_outcome, merge_source_outcome
+from core.write_contract import OUTCOMES_KEY, merge_source_outcome, store_outcome
+from extraction.incremental_edit import INCREMENTAL_REPLAY_KEY
+from service.extraction_receipts import compact_plans
 
 EXTENSION_KEY = "memory_extraction_recovery"
+AGENT_TURN_PROJECTION_BARRIER = "agent_turn_projection_barrier"
 logger = logging.getLogger(__name__)
 
 
@@ -47,6 +43,19 @@ def request_message_id(ctx, request_id, index):
     return "msg_request_" + hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()
 
 
+def frozen_extraction_config(batch):
+    return batch.get("extraction_config", {"engine": "llm"})
+
+
+def checkpoint_extraction_config(checkpoint):
+    return frozen_extraction_config(checkpoint.journal.batch)
+
+
+def _replay_digest(candidate):
+    steps = (candidate.metadata or {}).get(INCREMENTAL_REPLAY_KEY)
+    return stage_digest(steps) if steps is not None else None
+
+
 class ExtractionBatchJournal:
     @classmethod
     def resume(cls, manager, buffer, ctx):
@@ -61,14 +70,19 @@ class ExtractionBatchJournal:
         restore_outbox_events(batch, ctx.account_id)
         journal._stage_owner = threading.get_ident()
         journal._verified_stage_results = set()
+        journal.publication_scope = nullcontext
+        journal._publication_local = threading.local()
         return journal
 
     def __init__(self, manager, buffer, ctx, snapshot, *, archive_id,
                  messages, session_time, session_summary, tool_stats_text, client_request_id="",
-                 request_messages=None, lifecycle=None, request_source_ids=None):
+                 request_messages=None, lifecycle=None, request_source_ids=None, extraction_config=None,
+                 agent_async=False, ready_at_ms=None):
         self.manager, self.buffer, self.ctx = manager, buffer, ctx
         self._stage_owner = threading.get_ident()
         self._verified_stage_results = set()
+        self.publication_scope = nullcontext
+        self._publication_local = threading.local()
         extension = buffer.runtime_extensions.get(EXTENSION_KEY, {})
         batch = extension.get("batch")
         if batch is not None:
@@ -96,11 +110,29 @@ class ExtractionBatchJournal:
                      "session_summary": session_summary, "tool_stats_text": tool_stats_text,
                      "chunks": None, "slots": {}, "outbox_tracking_version": 1,
                      "outbox_events": []}
+            if extraction_config is not None:
+                batch["extraction_config"] = deepcopy(extraction_config)
+                if extraction_config.get("engine") == "deterministic":
+                    from service.evidence_store import snapshot_messages
+                    batch["messages"] = snapshot_messages(snapshot, ctx, manager._get_context_fs())
             if lifecycle is not None:
                 batch["lifecycle"] = deepcopy(lifecycle)
+            if agent_async:
+                batch["agent_async"] = True
+                if ready_at_ms is not None:
+                    batch["ready_at_ms"] = ready_at_ms
             self._replace(batch)
         self._archive_id = batch["archive_id"]
         restore_outbox_events(batch, ctx.account_id)
+
+    @property
+    def extraction_engine(self):
+        return frozen_extraction_config(self.batch).get("engine", "llm")
+
+    @property
+    def fast_extraction(self):
+        config = frozen_extraction_config(self.batch)
+        return config.get("engine") == "llm" and config.get("mode") == "fast"
 
     @property
     def batch(self):
@@ -110,9 +142,9 @@ class ExtractionBatchJournal:
             raise RecoveryNeedsConfirmationError("pending extraction batch changed or completed")
         return batch
 
-    def _replace(self, batch):
+    def _replace(self, batch, *, capture_events=True):
         with self.buffer.session_state_save_lock:
-            if batch is not None:
+            if batch is not None and capture_events:
                 batch = dict(batch)
                 references = [tuple(item) for item in batch.get("outbox_events", [])]
                 current = current_outbox_events(self.ctx.account_id)
@@ -134,11 +166,99 @@ class ExtractionBatchJournal:
                         self.buffer.runtime_extensions[EXTENSION_KEY] = prior
                 raise RecoveryPersistenceError("extraction checkpoint could not be saved")
 
-    def mutate(self, update):
+    def _active_lease_remaining(self, *, lease_token=None):
         with self.buffer.session_state_save_lock:
-            batch = deepcopy(self.batch)
-            update(batch)
-            self._replace(batch)
+            try:
+                task = self.batch.get("retry_task")
+            except RecoveryNeedsConfirmationError:
+                return 0.0
+            if not isinstance(task, dict) or task.get("status") != "running":
+                return 0.0
+            current_token = task.get("lease_token")
+            if not isinstance(current_token, str) or not current_token:
+                return 0.0
+            if lease_token is not None and current_token != lease_token:
+                return 0.0
+            lease_until = task.get("lease_until")
+            if type(lease_until) not in (int, float) or not math.isfinite(lease_until):
+                return 0.0
+            return max(0.0, lease_until - time.time())
+
+    @contextmanager
+    def acquire_publication_scope(self, scope=None, *, lease_token=None, stop_event=None):
+        """Enter the publication lock, retrying settled AGFS conflicts while the lease holds."""
+        target = self.publication_scope if scope is None else scope
+        if scope is None and getattr(target, "_retries_settled_agfs_lock", False):
+            with target():
+                yield
+            return
+        from core.operation_deadline import current_deadline
+        from fs.sql_adapter.session_mutation import SessionMutationBusyError
+
+        if getattr(self._publication_local, "active", False):
+            with target():
+                yield
+            return
+
+        def stopped():
+            return stop_event is not None and stop_event.is_set()
+
+        def retry_budget():
+            if stopped():
+                return 0.0
+            remaining = self._active_lease_remaining(lease_token=lease_token)
+            if remaining <= 0:
+                return 0.0
+            deadline = current_deadline()
+            return remaining if deadline is None else min(remaining, max(0.0, deadline - time.monotonic()))
+
+        attempts = 0
+        while True:
+            if stopped():
+                raise SessionMutationBusyError("publication lock aborted because worker is stopping")
+            started = time.monotonic()
+            with ExitStack() as stack:
+                try:
+                    stack.enter_context(target())
+                except SessionMutationBusyError as exc:
+                    if getattr(exc, "agfs_rejection_settled", False) is not True:
+                        raise
+                    budget = retry_budget()
+                    if budget <= 0:
+                        raise
+                    attempts += 1
+                    logger.debug(
+                        "Retrying publication lock after settled AGFS conflict "
+                        "session=%s archive=%s attempt=%d budget_s=%.2f",
+                        self.ctx.session_id, self._archive_id, attempts, budget,
+                    )
+                    pause = min(max(0.0, 0.05 - (time.monotonic() - started)), budget)
+                    if pause > 0:
+                        if stop_event is not None:
+                            if stop_event.wait(pause):
+                                raise
+                        else:
+                            time.sleep(pause)
+                    if retry_budget() <= 0:
+                        raise
+                    continue
+                if stopped():
+                    raise SessionMutationBusyError("publication lock aborted because worker is stopping")
+                if attempts and retry_budget() <= 0:
+                    raise SessionMutationBusyError("publication lock retry expired before publication")
+                self._publication_local.active = True
+                try:
+                    yield
+                finally:
+                    self._publication_local.active = False
+                return
+
+    def mutate(self, update, *, capture_events=True):
+        with self.acquire_publication_scope():
+            with self.buffer.session_state_save_lock:
+                batch = deepcopy(self.batch)
+                update(batch)
+                self._replace(batch, capture_events=capture_events)
 
     def chunks(self, factory):
         chunks = self.batch.get("chunks")
@@ -164,19 +284,22 @@ class ExtractionBatchJournal:
 
     def load_stage(self, name, inputs):
         input_digest = stage_digest(inputs)
-        record = self.batch.get("stage_results", {}).get(name, {}).get(input_digest)
-        if record is None:
+        if input_digest not in self.batch.get("stage_results", {}).get(name, {}):
             return None
-        if (record.get("version") != 1 or record.get("status") != "complete"
-                or record.get("input_sha256") != input_digest
-                or record.get("uri") != self._stage_uri(name, input_digest, record.get("output_sha256"))):
-            raise RecoveryNeedsConfirmationError("model stage reference requires verification")
         from core.errors import NodeNotFoundError
-        try:
-            node = self._stage_fs().read_node(record["uri"], self.ctx)
-        except (NodeNotFoundError, FileNotFoundError):
-            self._verified_stage_results.discard((name, input_digest, record["output_sha256"]))
-            return None
+        with self.acquire_publication_scope():
+            record = self.batch.get("stage_results", {}).get(name, {}).get(input_digest)
+            if record is None:
+                return None
+            if (record.get("version") != 1 or record.get("status") != "complete"
+                    or record.get("input_sha256") != input_digest
+                    or record.get("uri") != self._stage_uri(name, input_digest, record.get("output_sha256"))):
+                raise RecoveryNeedsConfirmationError("model stage reference requires verification")
+            try:
+                node = self._stage_fs().read_node(record["uri"], self.ctx)
+            except (NodeNotFoundError, FileNotFoundError):
+                self._verified_stage_results.discard((name, input_digest, record["output_sha256"]))
+                return None
         try:
             saved = json.loads(node.content)
             if (saved["version"] != 1 or saved["owner"] != recovery_owner(self.ctx)
@@ -195,20 +318,20 @@ class ExtractionBatchJournal:
     def save_stage(self, name, inputs, result):
         """Persist one immutable result and keep a compact reference in the batch."""
         input_digest, output_digest = stage_digest(inputs), stage_digest(result)
-        fs = self._stage_fs()
         identity = (name, input_digest, output_digest)
+        if threading.get_ident() != self._stage_owner:
+            raise RecoveryPersistenceError("stage persistence requires its owning thread")
         if identity in self._verified_stage_results:
             return
         uri = self._stage_uri(name, input_digest, output_digest)
         saved = {"version": 1, "owner": recovery_owner(self.ctx), "archive_id": self._archive_id,
                  "stage": name, "input_sha256": input_digest, "result": result}
         node = ContextNode(uri=uri, context_type="RESOURCE", category="stage_result", level=0,
-                           owner_space=f"session:{self.ctx.session_id}", abstract="Prepared model stage",
+                           owner_space=f"user:{self.ctx.user_id}", abstract="Prepared model stage",
                            overview="Prepared model stage", content=json.dumps(saved, ensure_ascii=False,
                                                                               separators=(",", ":")),
                            metadata={"session_id": self.ctx.session_id, "owner_user_id": self.ctx.user_id,
                                      "owner_agent_id": self.ctx.agent_id, "archive_id": self._archive_id})
-        fs.write_node(node, self.ctx)
         def update(batch):
             batch.setdefault("stage_results", {}).setdefault(name, {})[input_digest] = {
                 "version": 1, "status": "complete", "input_sha256": input_digest,
@@ -216,7 +339,9 @@ class ExtractionBatchJournal:
             uris = batch.setdefault("stage_result_uris", [])
             if uri not in uris:
                 uris.append(uri)
-        self.mutate(update)
+        with self.acquire_publication_scope():
+            self._stage_fs().write_node(node, self.ctx)
+            self.mutate(update)
         self._verified_stage_results.add(identity)
 
     def _release_stage_results(self, uris):
@@ -246,6 +371,22 @@ class ExtractionBatchJournal:
             return ("rejected_before_write" in statuses
                     and statuses <= {"complete", "rejected_before_write"})
 
+    def unresolved_node_failures(self):
+        pending = {}
+        for record in self.batch["slots"].values():
+            parent = record.get("partial_parent")
+            if parent is not None and parent not in self.batch["slots"]:
+                pending[parent] = record["node_failures"]
+        result = []
+        for slot, failures in pending.items():
+            drafts = self.checkpoint(slot).load_drafts() or []
+            for failure in failures:
+                result.append({"slot": slot, **deepcopy(failure), "drafts": [
+                    {"id": index, "category": drafts[index].category,
+                     "routing_key": drafts[index].routing_key, "object_name": drafts[index].object_name}
+                    for index in failure["draft_ids"] if 0 <= index < len(drafts)]})
+        return result
+
     def finish(self, *, reset_window_state=False, outcome=None, resolve_outcome=None,
                current_request_id="", current_source_ids=()):
         """Clear source claim, pending drafts and request ID in one durable state."""
@@ -257,14 +398,26 @@ class ExtractionBatchJournal:
                 old_completed = list(self.buffer.completed_request_ids)
                 old_extension = self.buffer.runtime_extensions[EXTENSION_KEY]
                 old_outcomes = deepcopy(self.buffer.runtime_extensions.get(OUTCOMES_KEY))
+                old_barrier = self.buffer.runtime_extensions.get(AGENT_TURN_PROJECTION_BARRIER)
                 client_request_id = batch.get("client_request_id", "")
                 receipt = deepcopy(outcome or {})
+                receipt["plans"] = compact_plans(
+                    operation["plan"] for name, slot in batch["slots"].items()
+                    if not name.startswith("raw:")
+                    for operation in slot.get("operations", {}).values()
+                    if operation.get("status") == "complete" and operation.get("plan"))
                 references = [tuple(item) for item in batch.get("outbox_events", [])]
                 references.extend(current_outbox_events(self.ctx.account_id) or [])
                 receipt.update(request_id=client_request_id, archive_id=batch["archive_id"],
                                source_sha256=stage_digest(batch["messages"]),
                                outbox_events=[list(item) for item in dict.fromkeys(references)],
                                outbox_tracking_complete=batch.get("outbox_tracking_version") == 1)
+                if batch.get("agent_async") and (receipt["outbox_events"] or not receipt["outbox_tracking_complete"]):
+                    self.buffer.runtime_extensions[AGENT_TURN_PROJECTION_BARRIER] = {
+                        "archive_id": batch["archive_id"],
+                        "event_refs": receipt["outbox_events"],
+                        "outbox_tracking_complete": receipt["outbox_tracking_complete"],
+                    }
                 receipt.setdefault("source_status", "ARCHIVED")
                 if batch.get("lifecycle", {}).get("source_digest"):
                     receipt["source_snapshot_sha256"] = batch["lifecycle"]["source_digest"]
@@ -295,6 +448,7 @@ class ExtractionBatchJournal:
                     if (pending_receipt.get("source_status") == "BUFFERED" and source_ids
                             and not batch_ids.isdisjoint(source_ids)) or request_id == client_request_id:
                         merged = merge_source_outcome(pending_receipt, {**batch_receipt, "request_id": request_id}, batch["message_ids"])
+                        merged["plans"] = compact_plans(pending_receipt.get("plans", []) + batch_receipt["plans"])
                         if request_id == current_request_id and request_id != client_request_id:
                             self.buffer.mark_request_completed(request_id)
                         merged = store_outcome(self.buffer, request_id, merged,
@@ -311,6 +465,10 @@ class ExtractionBatchJournal:
                         self.buffer.runtime_extensions.pop(OUTCOMES_KEY, None)
                     else:
                         self.buffer.runtime_extensions[OUTCOMES_KEY] = old_outcomes
+                    if old_barrier is None:
+                        self.buffer.runtime_extensions.pop(AGENT_TURN_PROJECTION_BARRIER, None)
+                    else:
+                        self.buffer.runtime_extensions[AGENT_TURN_PROJECTION_BARRIER] = old_barrier
                 raise RecoveryPersistenceError("completed extraction checkpoint could not be saved")
             self._release_stage_results(stage_uris)
             return receipt
@@ -331,7 +489,8 @@ class CandidateCheckpoint:
 
     def invalidate_unaccepted_preparation(self):
         """Prepare this slot again after its generated identity needs correction."""
-        prefix = f"slot:{self.slot}/"
+        partial = bool(self.partial_checkpoints())
+        prefix = f"slot:{self.slot}/" + ("node_processing" if partial else "")
 
         def invalidate(batch):
             if self.slot in batch["slots"]:
@@ -340,7 +499,8 @@ class CandidateCheckpoint:
             for name in list(stages):
                 if name.startswith(prefix):
                     del stages[name]
-            batch.get("node_drafts", {}).pop(self.slot, None)
+            if not partial:
+                batch.get("node_drafts", {}).pop(self.slot, None)
 
         self.journal.mutate(invalidate)
         self.journal._verified_stage_results = {
@@ -357,6 +517,11 @@ class CandidateCheckpoint:
             return None
         try:
             candidates = [CandidateMemory(**value) for value in record["candidates"]]
+            replay_digests = record.get("replay_digests")
+            if "replay_digests" in record and (
+                not isinstance(replay_digests, list) or len(replay_digests) != len(candidates)
+            ):
+                raise ValueError("accepted replay checksums are invalid")
             for index, candidate in enumerate(candidates):
                 revision = record.get("revisions", {}).get(str(index), 0)
                 suffix = f":revision:{revision}" if revision else ""
@@ -372,11 +537,19 @@ class CandidateCheckpoint:
                     raise ValueError("operation identity changed")
                 if operation_digest(candidate, self.journal.ctx) != record["candidate_digests"][index]:
                     raise ValueError("accepted operation payload changed")
+                if replay_digests is None:
+                    if INCREMENTAL_REPLAY_KEY in (candidate.metadata or {}):
+                        metadata = dict(candidate.metadata)
+                        metadata.pop(INCREMENTAL_REPLAY_KEY)
+                        candidates[index] = replace(candidate, metadata=metadata)
+                elif _replay_digest(candidate) != replay_digests[index]:
+                    raise ValueError("accepted replay payload changed")
             return candidates, record["extracted"], record["filtered"]
-        except (KeyError, TypeError, ValueError) as exc:
+        except (IndexError, KeyError, TypeError, ValueError) as exc:
             raise RecoveryNeedsConfirmationError("accepted extraction checkpoint is invalid") from exc
 
-    def accept(self, candidates, extracted, filtered):
+    def accept(self, candidates, extracted, filtered, *, partial_parent=None,
+               node_failures=(), deferred_items=(), others_complete=False):
         if self.record is not None:
             raise RecoveryNeedsConfirmationError("accepted extraction candidates cannot be replaced")
         batch = self.journal.batch
@@ -385,10 +558,29 @@ class CandidateCheckpoint:
                     for index, candidate in enumerate(candidates)]
         record = {"candidates": [asdict(candidate) for candidate in accepted],
                   "candidate_digests": [operation_digest(candidate, self.journal.ctx) for candidate in accepted],
+                  "replay_digests": [_replay_digest(candidate) for candidate in accepted],
                   "extracted": extracted, "filtered": filtered, "operations": {},
                   "operation_id_version": 2, "relation_tracking": True}
+        if node_failures or partial_parent is not None:
+            record["node_failures"] = deepcopy(node_failures)
+        if deferred_items:
+            record["deferred_items"] = deepcopy(deferred_items)
+        if partial_parent is not None:
+            record.update(partial_parent=partial_parent, others_complete=others_complete)
         self.journal.mutate(lambda value: value["slots"].update({self.slot: record}))
         return accepted
+
+    def partial_checkpoints(self):
+        return [self.journal.checkpoint(slot) for slot, record in self.journal.batch["slots"].items()
+                if record.get("partial_parent") == self.slot]
+
+    def accept_partial(self, candidates, extracted, filtered, failures, *, others_complete):
+        previous = self.partial_checkpoints()
+        checkpoint = self.journal.checkpoint(f"{self.slot}/partial:{len(previous)}")
+        checkpoint.accept(candidates, 0 if previous else extracted, 0 if previous else filtered,
+                          partial_parent=self.slot, node_failures=failures,
+                          others_complete=others_complete)
+        return checkpoint
 
     def restore_relation_tracking(self):
         record = self.record
@@ -407,11 +599,13 @@ class CandidateCheckpoint:
         self.journal.mutate(lambda batch: batch.update(outbox_tracking_version=1))
 
     def load_drafts(self):
-        record = self.journal.batch.get("node_drafts", {}).get(self.slot)
+        slot = (self.record or {}).get("partial_parent", self.slot)
+        record = self.journal.batch.get("node_drafts", {}).get(slot)
         return [CandidateMemory(**c) for c in record["candidates"]] if record else None
 
     def draft_source(self):
-        return self.journal.batch.get("node_drafts", {}).get(self.slot, {}).get("messages", [])
+        slot = (self.record or {}).get("partial_parent", self.slot)
+        return self.journal.batch.get("node_drafts", {}).get(slot, {}).get("messages", [])
 
     def save_drafts(self, candidates, messages):
         record = {"candidates": [asdict(c) for c in candidates], "messages": messages}
@@ -445,6 +639,8 @@ class CandidateCheckpoint:
             record.setdefault("operation_id_versions", {})[str(index)] = 2
             record["candidates"][index] = asdict(candidate)
             record["candidate_digests"][index] = operation_digest(candidate, self.journal.ctx)
+            if "replay_digests" in record:
+                record["replay_digests"][index] = _replay_digest(candidate)
             record["operations"].pop(str(index))
         self.journal.mutate(revise)
         return candidate
@@ -474,7 +670,7 @@ class CandidateCheckpoint:
         # full memory bodies and accumulated identity metadata in session state.
         saved = {"action": plan.action, "target_uri": plan.target_uri,
                  "merged_fields": {key: deepcopy(plan.merged_fields[key])
-                                   for key in ("status", "outbox_events", "projection_evidence_known")
+                                   for key in ("status", "outbox_events", "projection_evidence_known", "fast_failure")
                                    if key in plan.merged_fields}, "relation_edges": []}
         if plan.merged_fields.get("projection_evidence_known") is False:
             self.journal.mutate(lambda batch: batch.update(outbox_tracking_version=0))

@@ -128,3 +128,93 @@ def test_lazy_projection_shares_provider_and_refreshes_each_scope_revision_once(
     assert index.events.count("publish") == 2
     assert projection.close(timeout=1)
     assert projection.close(timeout=1)
+
+
+def test_lazy_projection_does_not_hold_lock_across_publish_projection():
+    import threading
+
+    index = MemoryIndex()
+    index.delete_account_data = lambda account_id: 1
+    in_publish = threading.Event()
+    release_publish = threading.Event()
+
+    class BlockingQueue:
+        def publish_projection(self, current, publish):
+            if current.account_id == "acct-a":
+                in_publish.set()
+                release_publish.wait(5)
+                return False
+            publish(current)
+            return True
+
+    projection = LazySceneIndex(lambda: index, projection_queue=BlockingQueue())
+    snap_a = snapshot(account="acct-a")
+    snap_b = snapshot(account="acct-b")
+    projection.publish(snap_b)
+
+    t = threading.Thread(target=lambda: projection.publish(snap_a), daemon=True)
+    t.start()
+    assert in_publish.wait(2)
+    try:
+        assert projection.initialized is True
+        assert projection.delete_account_data("acct-a") == 1
+        assert projection.search("Deployment", snap_b, 3) == ["release"]
+    finally:
+        release_publish.set()
+        t.join(2)
+    assert not t.is_alive()
+    assert projection.close(timeout=1)
+
+
+def test_scene_index_refresh_skips_busy_or_inactive_accounts():
+    from fs.sql_adapter.tenant_fence import AccountFenceBusyError, InactiveAccountError
+
+    index = MemoryIndex()
+    snap_busy = snapshot(account="busy")
+    snap_inactive = snapshot(account="inactive")
+    snap_ok = snapshot(account="ok")
+
+    class Queue:
+        def pending_projections(self):
+            yield from (snap_busy, snap_inactive, snap_ok)
+
+        def publish_projection(self, current, publish):
+            if current.account_id == "busy":
+                raise AccountFenceBusyError("fence busy")
+            if current.account_id == "inactive":
+                raise InactiveAccountError("inactive")
+            publish(current)
+            return True
+
+    queue = Queue()
+    SceneIndexRefresh(queue, LazySceneIndex(lambda: index, projection_queue=queue))()
+    assert [record.account_id for record in index.records] == ["ok"]
+
+
+def test_lazy_projection_does_not_hold_state_lock_during_factory_initialization():
+    import threading
+
+    in_factory = threading.Event()
+    release_factory = threading.Event()
+    index = MemoryIndex()
+
+    def slow_factory():
+        in_factory.set()
+        release_factory.wait(5)
+        return index
+
+    projection = LazySceneIndex(slow_factory)
+    snap = snapshot(account="acct-a")
+    t = threading.Thread(target=lambda: projection.publish(snap), daemon=True)
+    t.start()
+    assert in_factory.wait(2)
+    try:
+        assert projection.initialized is False
+        projection.invalidate_account("acct-a")
+    finally:
+        release_factory.set()
+        t.join(2)
+    assert not t.is_alive()
+    assert projection.initialized is True
+    assert ("acct-a", "user:alice") in projection._revisions
+    assert projection.close(timeout=1)

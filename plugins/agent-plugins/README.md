@@ -78,7 +78,7 @@ memory before retrying. The proxy never automatically replays writes.
 ## Client guides and development
 
 See [Chinese guide](README_zh.md) and the repository's
-[four-client tutorial](../../docs/integrations/agent-plugins.md). Release ZIPs include
+[four-client tutorial](../../docs/integrations/agents/agent-plugins.md). Release ZIPs include
 that tutorial as `CLIENT-GUIDE.md`.
 
 ```bash

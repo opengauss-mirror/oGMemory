@@ -18,6 +18,41 @@ server:
   address: ":1833"               # [all] listen address (default :1833)
   log_level: info                 # [all] debug / info / warn / error
 
+# ---- Shared CacheRuntime / CacheFS [all, opt-in] ----
+# Requires one AGFS writer per storage backend; all mutations go through AGFS.
+# The selected S3FS/SQLFS mounts have their internal caches disabled automatically.
+cache:
+  provider: redis
+  command_timeout_ms: 50
+  max_inflight: 32
+  params:
+    mode: standalone
+    endpoints: ["redis://127.0.0.1:6379"]
+    pool_size: 32
+    connect_timeout_ms: 1000
+    # password_env: OGMEM_CACHE_REDIS_PASSWORD
+# Dynamic provider alternative (PR v1 C ABI, native SDK adapter only):
+# cache:
+#   provider: dynamic
+#   command_timeout_ms: 50
+#   max_inflight: 32
+#   params:
+#     library: /opt/ogmem/providers/libcache_adapter.so
+#     endpoint: 127.0.0.1:31501
+
+cachefs:
+  enabled: false
+  observe_timing: false         # opt-in cumulative lock/backend Ns; counters stay enabled
+  namespace: ogmemory-dev
+  mounts: [/local]              # localfs, s3fs, SQLite sqlfs
+  max_file_size_bytes: 1048576
+  max_dir_entries: 4096
+  max_dir_encoded_bytes: 4194304
+  file_ttl_seconds: 300
+  dir_ttl_seconds: 30
+  traversal_mode: backend       # cached_traversal disables local ripgrep fast path
+  bypass_prefixes: []           # additional absolute AGFS paths, including descendants
+
 # ---- Core Plugins [all] ----
 plugins:
   serverinfofs:
@@ -100,3 +135,10 @@ plugins:
   #     api_host: "https://openrouter.ai/api/v1/chat/completions"
   #     api_key: ""
   #     workers: 3
+
+# 可选业务路径锁；非 cache 值保留旧文件锁。cache 复用上面的 cache Runtime。
+# Redis 需 noeviction、appendonly=yes、appendfsync=always；所有写者统一切换。
+pathlock:
+  backend: filesystem
+  namespace: ogmemory
+  lease_ms: 60000

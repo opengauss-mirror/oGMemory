@@ -12,6 +12,7 @@ from core.models import SeedResult, TypedQuery
 from retrieval.graph_supplement import GraphSupplement
 from retrieval.pipeline import RetrievalPipeline
 from providers.unified_config import OgMemConfig
+from providers.vector_index.in_memory_index import InMemoryVectorIndex
 from server.memory_service import MemoryService
 from service.api import ReadAPI
 from service.graph_service import GraphService
@@ -120,6 +121,22 @@ def test_incoming_node_vector_only_adds_eligibility_not_score():
     assert select(lane)["selected"] == []
     lane.index.get_record.return_value.metadata.update(canonical_revision=1, model="wrong")
     assert select(lane)["selected"] == []
+
+
+def test_incoming_edge_uses_stored_vector_from_the_memory_index():
+    lane, _, edge = fixture()
+    edge("b", "a", vector=(0., 1.))
+    uri = ROOT + "b"
+    lane.index = InMemoryVectorIndex(dimension=2)
+    lane.index.upsert([IndexRecord(
+        id=IndexRecord.generate_id(uri, 0), uri=uri, level=0, text="b",
+        filters={"account_id": CTX.account_id, "owner_space": CTX.user_space_name()},
+        metadata={"record_kind": "node_abstract", "canonical_revision": 1,
+                  "_embedding": [1., 0.], "embedding_model": PROFILE["model"],
+                  "embedding_dimension": PROFILE["dimension"]},
+    )])
+    result = select(lane)
+    assert [(item["uri"], item["incoming"]) for item in result["selected"]] == [(uri, True)]
 
 
 def test_delivery_reuses_native_formatter_without_reordering_or_clipping():
@@ -263,3 +280,72 @@ def test_nonfinite_query_rejected_and_embedding_count_visible():
     audit = lane.select("memory", [SimpleNamespace(uri=ROOT+"a")], [], CTX)
     assert audit["additional_embedding_calls"] == 1
     lane.embedder.embed_texts.assert_called_once_with(["memory"])
+
+
+@pytest.mark.parametrize("wrapped", [True, False])
+def test_batch_dict_neighbors_share_endpoint_snapshot(wrapped):
+    from core.models import ContextNode, LeafHit, RelationNeighbor
+    from retrieval.context_reader import ContextReader
+    from retrieval.graph_retriever import OneHopRetriever
+
+    a, b, c, d = [ROOT + key for key in "abcd"]
+    calls = []
+
+    class Storage:
+        def read_nodes(self, keys, ctx):
+            calls.append(keys)
+            return {key: ContextNode(uri=key, context_type="MEMORY", category="entity", level=2,
+                                     owner_space="user:user", abstract=key, overview=key, content=key,
+                                     metadata={"version": 1}) for key in keys}
+
+    class Reader(ContextReader):
+        pass
+
+    class Relations:
+        def get_relation_neighbors_many(self, uris, ctx, **kwargs):
+            projection = dict(PROFILE, vector=[1., 0.], embedding_profile="test", source_revision=1, target_revision=1)
+            return {b: [], a + "/content.md": [
+                dict(uri=u, weight="1", category="entity", relation_type="related",
+                     source_revision=1, target_revision=1, edge_projection=projection) for u in (c, d)
+            ]}
+
+    reader = Reader(Storage(), storage_backend="sql")
+    service = GraphService(None, relation_reader=Relations())
+    groups = service.get_relation_neighbors_many([a, b + "/content.md"], CTX)
+    assert groups[b] == []
+    neighbors = groups[a]
+    assert all(isinstance(n, RelationNeighbor) for n in neighbors)
+    assert [(n.uri, n.weight) for n in neighbors] == [(c, 1.), (d, 1.)]
+    graph = OneHopRetriever(service if wrapped else Relations(), embedding_profile=PROFILE)
+    pipe = RetrievalPipeline(None, SimpleNamespace(embedder=None), None, None, context_reader=reader,
+                             graph_retriever=graph)
+    hits = pipe._expand_by_graph("fact", [LeafHit(a, 1.), LeafHit(b, .9)], CTX, Mock(), query_vector=[1., 0.])
+    assert {hit.uri for hit in hits[2:]} == {c, d}
+    seeds, endpoints = calls
+    assert seeds == [a, b]
+    assert sorted(endpoints) == [a, c, d]
+
+
+@pytest.mark.parametrize("wrapped", [True, False])
+def test_sparse_batch_retries_unavailable_groups(wrapped):
+    import asyncio
+
+    from core.models import SeedHit
+    from retrieval.graph_retriever import OneHopRetriever
+
+    reads = []
+
+    class SparseReader:
+        def get_relation_neighbors_many(self, uris, ctx, **kwargs):
+            return {uris[0]: [], uris[2]: [dict(uri=ROOT + "d", weight="invalid")]}
+
+        def get_relation_neighbors(self, uri, ctx, **kwargs):
+            reads.append(uri)
+            return []
+
+    reader = SparseReader()
+    graph = OneHopRetriever(GraphService(None, relation_reader=reader) if wrapped else reader, embedding_profile=PROFILE)
+    seeds = [SeedHit(uri=ROOT + key, score=1.) for key in "abc"]
+    _, report = asyncio.run(graph.search_with_report("fact", CTX, seeds, query_vector=[1., 0.]))
+    assert report.graph_lookup_failure_count == 0
+    assert reads == [ROOT + "b", ROOT + "c"]

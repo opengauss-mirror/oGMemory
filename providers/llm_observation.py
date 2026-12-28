@@ -1,13 +1,3 @@
-# Copyright (c) 2026 Huawei Technologies Co., Ltd.
-# oGMemory is licensed under Mulan PSL v2.
-# You can use this software according to the terms and conditions of the Mulan PSL v2.
-# You may obtain a copy of Mulan PSL v2 at:
-#          http://license.coscl.org.cn/MulanPSL2
-# THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND,
-# EITHER EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT,
-# MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
-# See the Mulan PSL v2 for more details.
-
 """Opt-in, call-local experiment evidence; never used as recovery authority.
 
 Collectors own retention and access to captured content. Default capture contains
@@ -120,3 +110,7 @@ def correlate_extraction_calls(invoke):
 def record_assembly_event(*, selection=None, decision=None, attempt=None):
     """Capture bounded assembly metadata, separate from physical model usage."""
     _emit('assembly', **_copy_content(selection=selection, decision=decision, attempt=attempt))
+
+
+def record_decision_result(*, scores, seconds):
+    _emit('decision', scores=dict(scores), seconds=seconds)

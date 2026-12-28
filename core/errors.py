@@ -1,13 +1,3 @@
-# Copyright (c) 2026 Huawei Technologies Co., Ltd.
-# oGMemory is licensed under Mulan PSL v2.
-# You can use this software according to the terms and conditions of the Mulan PSL v2.
-# You may obtain a copy of Mulan PSL v2 at:
-#          http://license.coscl.org.cn/MulanPSL2
-# THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND,
-# EITHER EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT,
-# MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
-# See the Mulan PSL v2 for more details.
-
 """Domain error types for ContextEngine.
 
 Phase 0 frozen — specific exceptions enable precise error handling.
@@ -15,9 +5,42 @@ All errors inherit from standard Exception for compatibility.
 """
 
 
+from contextlib import contextmanager
+
+
 class ContextEngineError(Exception):
     """Base exception for all ContextEngine errors."""
     pass
+
+
+class WriteCompletionUnconfirmedError(RuntimeError):
+    """A storage request or its cleanup has no confirmed outcome."""
+
+
+class WriteRejectedBeforePersistenceError(RuntimeError):
+    """A temporary rejection before submitting the candidate's durable write."""
+
+
+@contextmanager
+def before_persistent_write():
+    """Preserve exceptions from a region that cannot submit a persistent write."""
+    try:
+        yield
+    except Exception as exc:
+        exc.write_not_started = True
+        raise
+
+
+class MaintenanceError(RuntimeError):
+    """Business operation is blocked by migration maintenance."""
+
+
+class ServiceStoppingError(MaintenanceError):
+    """Shutdown refused admission to a new business operation."""
+
+
+class SourceContentPaused(MaintenanceError, WriteRejectedBeforePersistenceError):
+    """An export snapshot denied a content write before it began."""
 
 
 class AccessDeniedError(ContextEngineError):
@@ -216,6 +239,10 @@ class LLMCallError(ContextEngineError):
     but the former is a hard stop: the LLM server rejected the request
     outright, so continuing to burn the iteration budget is exactly the
     silent-garbage behaviour this exception exists to surface.
+
+    Drivers like :func:`m3.qa.run_react_qa` should catch this and set
+    ``error="..."`` on the per-question JSONL record instead of letting
+    the loop fall back to "no tools, continue, emit garbage".
 
     Attributes:
         status_code: HTTP status code if the failure came from the

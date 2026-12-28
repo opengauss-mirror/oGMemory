@@ -1,13 +1,3 @@
-# Copyright (c) 2026 Huawei Technologies Co., Ltd.
-# oGMemory is licensed under Mulan PSL v2.
-# You can use this software according to the terms and conditions of the Mulan PSL v2.
-# You may obtain a copy of Mulan PSL v2 at:
-#          http://license.coscl.org.cn/MulanPSL2
-# THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND,
-# EITHER EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT,
-# MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
-# See the Mulan PSL v2 for more details.
-
 """Core domain models for ContextEngine.
 
 Phase 0 frozen — these dataclasses define the shape of all domain objects.
@@ -149,6 +139,7 @@ class RelationEdge:
     relation_type: str  # e.g. "related_to" | "derived_from" | "contradicts" | "SEQUENCE"
     weight: float  # 0.0-1.0
     reason: str
+    target_created_at: str | None = field(default=None, compare=False, repr=False)
 
 
 @dataclass(frozen=True)
@@ -231,6 +222,9 @@ class WritePlan:
     relation_edges: list[RelationEdge] = field(default_factory=list)
 
 
+SHARED_VECTOR_FILTER_FIELDS = ("space_key", "authorization_resource_id", "content_rev", "state")
+
+
 @dataclass
 class IndexRecord:
     """A record in the vector index.
@@ -297,6 +291,7 @@ class TypedQuery:
     account_id: str = ""  # Injected by service layer
     owner_space: str | list[str] | None = None  # Further limit to user or agent scope
     intent: str | None = None  # RetrievalIntent value, for Layer 3 intent-aware retrieval
+    resource_type: str | None = None  # RESOURCE subtype pre-filter (for example, "code")
     memory_directories: list[str] | None = None  # URI type directories applied before candidate limits
 
 
@@ -308,6 +303,13 @@ class RetrieverMode(str, Enum):  # noqa: UP042 - public enum compatibility
     """Controls depth of scoring: QUICK skips reranker, THINKING uses it."""
     THINKING = "thinking"
     QUICK = "quick"
+
+
+@dataclass(frozen=True)
+class VectorSearchBranch:
+    filters: dict[str, Any]
+    top_k: int
+    parent_uri: str | None = None
 
 
 @dataclass
@@ -338,6 +340,7 @@ class SeedResult:
     initial_candidates: list[SeedHit] = field(default_factory=list)
     query_vector: list[float] = field(default_factory=list)
     root_uris: list[str] = field(default_factory=list)
+    lexical_warming: bool = False
 
 
 @dataclass
@@ -390,6 +393,8 @@ class SearchMemoryResult:
     typed_queries: list[TypedQuery] = field(default_factory=list)
     hits: list[RetrievedBlock] = field(default_factory=list)
     trace: Any = None
+    partial: bool = False
+    message_evidence: dict | None = None
 
 
 @dataclass

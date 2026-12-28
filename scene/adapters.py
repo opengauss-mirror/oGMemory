@@ -1,13 +1,3 @@
-# Copyright (c) 2026 Huawei Technologies Co., Ltd.
-# oGMemory is licensed under Mulan PSL v2.
-# You can use this software according to the terms and conditions of the Mulan PSL v2.
-# You may obtain a copy of Mulan PSL v2 at:
-#          http://license.coscl.org.cn/MulanPSL2
-# THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND,
-# EITHER EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT,
-# MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
-# See the Mulan PSL v2 for more details.
-
 """Canonical memory and indexed-vector adapters for scene analysis and search."""
 
 from __future__ import annotations
@@ -18,7 +8,9 @@ import math
 from collections.abc import Callable, Sequence
 from copy import copy, deepcopy
 from dataclasses import dataclass, field, replace
+from functools import cache
 from itertools import chain, islice
+from typing import Any
 from urllib.parse import urlsplit
 
 from core.errors import AccessDeniedError, NodeBrokenError, NodeNotFoundError
@@ -91,6 +83,7 @@ class CanonicalSceneAdapter:
         context_factory: Callable[[str, str], RequestContext] | None = None,
         max_input_nodes: int = 128,
         archive_store=None,
+        get_archive_store: Callable[[], Any] | None = None,
         candidate_index: SceneCandidateIndex | None = None,
     ) -> None:
         if max_input_nodes <= 0:
@@ -104,7 +97,8 @@ class CanonicalSceneAdapter:
         self.config.validate()
         self.context_factory = context_factory or _scope_context
         self.max_input_nodes = max_input_nodes
-        self.archive_store = archive_store
+        # The service owns the cache and can retry a temporarily unavailable store.
+        self._get_archive_store = get_archive_store or (lambda: archive_store)
         self.candidate_index = candidate_index
         self._request_configs: dict[tuple[str, str], SceneConfig] | None = None
 
@@ -422,6 +416,8 @@ class CanonicalSceneAdapter:
         config = self._config(account_id, owner_space)
         references = list(dict.fromkeys(source_refs))[:max(0, min(limit, config.neighbor_k))]
         budget = config.candidate_card_budget_tokens * 4
+        # Share even an unavailable result only within this batch. The next read can retry.
+        get_archive_store = cache(self._get_archive_store)
         cards = []
         for reference in references:
             source_id, message_ids, source_type = reference, [], "memory"
@@ -436,7 +432,9 @@ class CanonicalSceneAdapter:
             path = parts.path.strip("/").split("/")
             archive_path = parts.scheme == "ctx" and len(path) == 4 and path[0] == "sessions" and path[2] == "history"
             if source_type == "archive" or archive_path:
-                card = self._archive_card(source_id, message_ids, reference, ctx, owner_space, budget)
+                card = self._archive_card(
+                    source_id, message_ids, reference, ctx, owner_space, budget, get_archive_store,
+                )
             elif source_type == "memory":
                 node = self._read(source_id, ctx, [owner_space])
                 card = self._source_node_card(node, reference, budget) if node is not None else None
@@ -462,7 +460,7 @@ class CanonicalSceneAdapter:
         card["text"] = text
         return card if text else None
 
-    def _archive_card(self, source_id, message_ids, reference, ctx, owner_space, budget):
+    def _archive_card(self, source_id, message_ids, reference, ctx, owner_space, budget, get_archive_store):
         if budget <= 0:
             return None
         parts = urlsplit(source_id)
@@ -474,7 +472,8 @@ class CanonicalSceneAdapter:
             if parts.scheme != "ctx" or parts.netloc != ctx.account_id or len(path) != 4 or path[0] != "sessions" or path[2] != "history":
                 return None
             session_id, archive_id = path[1], path[3]
-            archive = self.archive_store.read_archive(session_id, archive_id, ctx) if self.archive_store else None
+            store = get_archive_store()
+            archive = store.read_archive(session_id, archive_id, ctx) if store is not None else None
             if archive is None:
                 from session.archive_store import SessionArchiveStore
 
@@ -485,7 +484,7 @@ class CanonicalSceneAdapter:
             archive_id = source_id
             from session.archive_store import SessionArchiveStore
 
-            lookup = getattr(self.archive_store or SessionArchiveStore(self.fs), "read_archive_by_id", None)
+            lookup = getattr(get_archive_store() or SessionArchiveStore(self.fs), "read_archive_by_id", None)
             archive = lookup(archive_id, ctx) if lookup else None
         if archive is None or archive.archive_id != archive_id:
             return None

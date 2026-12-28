@@ -1,6 +1,6 @@
 import pytest
 
-from cli.main import build_parser
+from cli.main import build_parser, main
 
 
 def test_mcp_help_describes_sse_routes_and_scaling_constraint(capsys):
@@ -46,3 +46,17 @@ def test_onboard_parser_exposes_docker_quickstart_options():
     assert args.opengauss_port == 26432
     assert args.port == 18090
     assert args.mcp_port == 18091
+
+
+def test_migration_routes_offline_and_online_invocations(monkeypatch):
+    calls = []
+    monkeypatch.setattr('server.migration_server.run', lambda args: calls.append(('offline', args)))
+    monkeypatch.setattr('cli.commands.migration.run', lambda args: calls.append(('online', args)))
+
+    main(['migration', '--config', 'source.yaml', '--workspace', './private', '--maintenance-confirmed'])
+    main(['migration', '--base-url', 'http://localhost:8090', 'export', '--output', 'snapshot.tar.gz'])
+
+    (offline, offline_args), (online, online_args) = calls
+    assert (offline, offline_args.config, offline_args.workspace, offline_args.maintenance_confirmed) == (
+        'offline', 'source.yaml', './private', True)
+    assert (online, online_args.migration_action, online_args.output) == ('online', 'export', 'snapshot.tar.gz')

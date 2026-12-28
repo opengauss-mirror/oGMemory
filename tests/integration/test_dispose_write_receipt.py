@@ -112,6 +112,7 @@ def test_fast_dispose_projects_nondefault_agfs_account(native_agfs, monkeypatch)
     http = app_module.app.test_client()
     scans = []
     scanned = threading.Event()
+    nondefault_scanned = threading.Event()
     list_pending = store.list_pending
 
     def observe_scan(account_id):
@@ -119,6 +120,8 @@ def test_fast_dispose_projects_nondefault_agfs_account(native_agfs, monkeypatch)
         if threading.current_thread().name == "outbox-worker":
             scans.append(account_id)
             scanned.set()
+            if account_id == ctx.account_id:
+                nondefault_scanned.set()
         return result
 
     monkeypatch.setattr(store, "list_pending", observe_scan)
@@ -141,7 +144,7 @@ def test_fast_dispose_projects_nondefault_agfs_account(native_agfs, monkeypatch)
         scanned.clear()
         disposed = request("POST", "/api/v1/dispose", json=lifecycle)
         assert disposed["reason"] == "below_token_threshold"
-        assert scanned.wait(10)
+        assert nondefault_scanned.wait(10)
         receipt = request("GET", f"/api/v1/sessions/{ctx.session_id}/write-requests/dispose-short",
                           query_string=identity)
         refs = receipt["outbox_events"]
@@ -150,7 +153,7 @@ def test_fast_dispose_projects_nondefault_agfs_account(native_agfs, monkeypatch)
         hits = [hit.uri for hit in index.search_by_vector(query, {"account_id": ctx.account_id}, 10)]
         print("PROJECTION " + json.dumps({"background_accounts": scans, "events": refs,
               "states": states, "vector_hits": hits}))
-        assert set(scans) == {"dispose-default"}
+        assert set(scans) == {"dispose-default", ctx.account_id}
         assert receipt["source_status"] == "RAW_ARCHIVED"
         assert states == ["DONE"]
         assert receipt["projection_status"] == "DONE"

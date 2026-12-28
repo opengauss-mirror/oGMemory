@@ -1,16 +1,26 @@
 """Integration tests for session lifecycle.
 
 Tests the full flow: add messages → threshold → commit → get context.
-Uses mocked AGFS/LLM to avoid external dependencies.
+Uses mocked LLMs and an isolated AGFS server for persistence tests.
 """
 
+import os
+import socket
+import subprocess
+import time
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from unittest.mock import Mock, patch
+from uuid import uuid4
 
 import pytest
+import requests
+import yaml
 
 from core.models import RequestContext
 from server.memory_service import MemoryService, extract_content_text
 from session.session_manager import SessionManager
+from tests.fast_summary_llm import FastSummaryLLM
 
 
 @pytest.fixture
@@ -134,18 +144,104 @@ class TestFullLifecycle:
 # ---------------------------------------------------------------------------
 
 
+@pytest.fixture(scope="module")
+def session_agfs():
+    """Run AGFS against disposable storage for the lifetime of this module."""
+    binary = os.environ.get("OGMEM_TEST_AGFS_BINARY")
+    if not binary:
+        candidate = Path(__file__).resolve().parents[2] / "agfs/build/agfs-server"
+        if not candidate.is_file():
+            pytest.skip("Set OGMEM_TEST_AGFS_BINARY to a compiled AGFS server")
+        binary = str(candidate)
+
+    with TemporaryDirectory(prefix="ogmem-session-agfs-") as directory:
+        root = Path(directory)
+        data = root / "data"
+        data.mkdir()
+        mount = f"/session-test-{uuid4().hex}"
+        with socket.socket() as listener:
+            listener.bind(("127.0.0.1", 0))
+            port = listener.getsockname()[1]
+        address = f"127.0.0.1:{port}"
+        url = f"http://{address}"
+        config = root / "agfs.yaml"
+        config.write_text(yaml.safe_dump({
+            "server": {"address": address},
+            "plugins": {
+                "localfs": {
+                    "enabled": True,
+                    "path": mount,
+                    "config": {"local_dir": str(data)},
+                },
+                "queuefs": {"enabled": True, "path": "/queuefs"},
+            },
+        }), encoding="utf-8")
+        log_path = root / "agfs.log"
+        with log_path.open("w", encoding="utf-8") as log:
+            process = subprocess.Popen(
+                [binary, "-c", str(config)], stdout=log, stderr=subprocess.STDOUT,
+            )
+            try:
+                with requests.Session() as client:
+                    client.trust_env = False
+                    deadline = time.monotonic() + 15
+                    while process.poll() is None and time.monotonic() < deadline:
+                        try:
+                            response = client.get(
+                                url + "/api/v1/stat", params={"path": mount}, timeout=0.25,
+                            )
+                            if response.ok:
+                                break
+                        except requests.RequestException:
+                            pass
+                        time.sleep(0.05)
+                    else:
+                        pytest.fail(f"Temporary AGFS failed to start:\n{log_path.read_text(encoding='utf-8')}")
+                yield url, mount, root
+            finally:
+                if process.poll() is None:
+                    process.terminate()
+                try:
+                    process.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    process.wait()
+
+
+def test_extract_content_text_variants():
+    """extract_content_text handles various content formats."""
+    assert extract_content_text("plain text") == "plain text"
+    assert extract_content_text([{"text": "hello"}]) == "hello"
+    assert extract_content_text([{"text": "a"}, {"text": "b"}]) == "a b"
+    assert extract_content_text(["a", "b"]) == "a b"
+    assert extract_content_text(123) == "123"
+
+
+@pytest.mark.integration
 class TestMemoryServiceSessionIntegration:
     @pytest.fixture
-    def service(self):
-        import uuid
-
+    def service(self, session_agfs):
         from providers.unified_config import OgMemConfig
+
+        url, mount, root = session_agfs
+        account = f"session-test-{uuid4().hex}"
         cfg = OgMemConfig(
-            account_id=f"session-test-{uuid.uuid4().hex}",
-            agfs_base_url="http://localhost:1833",
-            agfs_mount_prefix="/local/plugin",
+            account_id=account,
+            provider="mock", embedding_provider="mock", vector_db_type="memory",
+            agfs_base_url=url,
+            agfs_mount_prefix=mount,
+            migration_workspace=str(root / "migration" / account),
         )
-        return MemoryService(config=cfg)
+        service = MemoryService(config=cfg)
+        try:
+            service._llm = FastSummaryLLM()
+            yield service
+        finally:
+            for _ in range(2):
+                if service.shutdown(join_timeout=5):
+                    break
+            else:
+                pytest.fail(f"MemoryService for {account} did not shut down after two 5-second attempts")
 
     def test_after_turn_accumulates(self, service):
         """after_turn adds messages to buffer without committing under threshold."""
@@ -173,6 +269,7 @@ class TestMemoryServiceSessionIntegration:
                 "sessionId": "sess-force",
                 "messages": [{"role": "user", "content": "Short memory"}],
                 "forceExtract": True,
+                "wait": True,
             })
 
         assert result["status"] == "processing"
@@ -190,6 +287,7 @@ class TestMemoryServiceSessionIntegration:
             ],
             "prePromptMessageCount": 0,
             "commitTokenThreshold": 100,  # Low threshold
+            "wait": True,
         }
         result = service.after_turn(params)
         # Should have triggered commit (400 tokens > 100 threshold)
@@ -233,14 +331,6 @@ class TestMemoryServiceSessionIntegration:
         })
         assert result["ok"] is True
         assert result["compacted"] is False
-
-    def test_extract_content_text_variants(self):
-        """extract_content_text handles various content formats."""
-        assert extract_content_text("plain text") == "plain text"
-        assert extract_content_text([{"text": "hello"}]) == "hello"
-        assert extract_content_text([{"text": "a"}, {"text": "b"}]) == "a b"
-        assert extract_content_text(["a", "b"]) == "a b"
-        assert extract_content_text(123) == "123"
 
     def test_after_turn_skips_pre_prompt(self, service):
         """after_turn skips messages before prePromptMessageCount."""
@@ -288,6 +378,7 @@ class TestMemoryServiceSessionIntegration:
                 ],
                 "prePromptMessageCount": 0,
                 "commitTokenThreshold": 100,
+                "wait": True,
             })
 
         assert result["ok"] is False

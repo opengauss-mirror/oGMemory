@@ -1,13 +1,3 @@
-# Copyright (c) 2026 Huawei Technologies Co., Ltd.
-# oGMemory is licensed under Mulan PSL v2.
-# You can use this software according to the terms and conditions of the Mulan PSL v2.
-# You may obtain a copy of Mulan PSL v2 at:
-#          http://license.coscl.org.cn/MulanPSL2
-# THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND,
-# EITHER EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT,
-# MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
-# See the Mulan PSL v2 for more details.
-
 """Authorized vector search and strict canonical hydration."""
 
 from __future__ import annotations
@@ -17,7 +7,9 @@ from dataclasses import dataclass
 
 from core.models import RequestContext, RetrievedBlock, SeedHit
 from retrieval.context_reader import ContextReader
+from retrieval.identity import canonical_uri
 from retrieval.owner_scope import validate_owner_filter
+from providers.tenant_index import index_scope
 
 
 @dataclass(frozen=True)
@@ -54,6 +46,8 @@ class AuthorizedVectorSearch:
         minimum_similarity: float,
         excluded_uris: set[str] | None = None,
     ) -> AuthorizedVectorSearchResult:
+        owners = validate_owner_filter(owner_space, ctx)
+        index_scope({"account_id": ctx.account_id, "owner_space": owners}, require_owner=True)
         vectors = self._embedder.embed_texts([query])
         if len(vectors) != 1:
             raise ValueError("authorized query embedding count mismatch")
@@ -77,6 +71,9 @@ class AuthorizedVectorSearch:
         """Embed a recommendation batch once, then authorize every hit."""
         if len(queries) != len(owner_spaces):
             raise ValueError("query and owner-space counts differ")
+        for owner in owner_spaces:
+            owners = validate_owner_filter(owner, ctx)
+            index_scope({"account_id": ctx.account_id, "owner_space": owners}, require_owner=True)
         vectors = self._embedder.embed_texts(queries) if queries else []
         if len(vectors) != len(queries):
             raise ValueError("authorized query embedding count mismatch")
@@ -127,7 +124,7 @@ class AuthorizedVectorSearch:
             except Exception:
                 rejected.append("unavailable_or_unauthorized")
                 continue
-            if block.owner_space not in owner_values:
+            if block.owner_space not in owner_values or canonical_uri(block.uri) != canonical_uri(hit.uri):
                 rejected.append("unavailable_or_unauthorized")
                 continue
             if (

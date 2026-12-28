@@ -7,6 +7,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 from core.models import OutboxEvent
+from core.tenant_selection import TenantSelection
 
 
 @pytest.fixture
@@ -33,6 +34,9 @@ def mock_sql_outbox_store():
         store._pool = []
         store._get_connection = lambda: mock_conn
         store._return_connection = lambda c: None
+        store._bind_queue = MagicMock()
+        store._tenant_selection = TenantSelection()
+        store._per_tenant_cap = 4
 
         yield store, mock_pg, mock_conn, mock_cursor
 
@@ -79,10 +83,36 @@ def test_agent_memory_checkpoint_and_completion_receipt(mock_sql_outbox_store):
     assert conn.commit.call_count == 2
 
 
+def test_shared_projection_completion_publishes_matching_revision(mock_sql_outbox_store):
+    store, _, conn, cursor = mock_sql_outbox_store
+    event = OutboxEvent(
+        "shared-projection", "UPSERT_CONTEXT", "ctx://acme/spaces/ops/memories/pool",
+        {"content_rev": 3}, "PROCESSING",
+    )
+    claimed_at = datetime(2026, 11, 6, 10, 0, tzinfo=UTC)
+    event._outbox_claim = ("worker", claimed_at)
+    cursor.rowcount = 1
+    cursor.fetchone.return_value = ("acme",)
+
+    store.mark_done(event, event.uri)
+
+    receipt_sql, receipt_params = cursor.execute.call_args_list[0].args
+    assert "status = 'DONE'" in receipt_sql
+    assert receipt_params == (event.event_id, event.uri, "worker", claimed_at)
+    ready_sql, ready_params = cursor.execute.call_args.args
+    assert "version = %s" in ready_sql
+    assert "metadata->>'shared_projection_event_id'" in ready_sql
+    assert "'{shared_projection_ready}', 'true'::jsonb, true" in ready_sql
+    assert "'{indexed_content_rev}', %s::jsonb, true" in ready_sql
+    assert ready_params == (3, "acme", event.uri, event.event_id, 3)
+    store._bind_queue.assert_called_once_with(conn, uri=event.uri)
+    conn.commit.assert_called_once()
+
+
 def test_claim_batch_returns_claimed_events(mock_sql_outbox_store):
     store, _, conn, cursor = mock_sql_outbox_store
     created_at = datetime(2026, 4, 17, 10, 0, tzinfo=UTC)
-    cursor.fetchone.side_effect = [(True,),
+    cursor.fetchone.side_effect = [(True,), (1,),
         (
             "evt-2",
             "UPSERT_CONTEXT",
@@ -96,7 +126,7 @@ def test_claim_batch_returns_claimed_events(mock_sql_outbox_store):
         )
     ]
 
-    cursor.fetchall.return_value = [("evt-2", "ctx://acme/users/alice/memories/profile")]
+    cursor.fetchall.return_value = [("evt-2", "ctx://acme/users/alice/memories/profile", "acme")]
 
     claimed = store.claim_batch(worker_id="worker-1", limit=50, timeout_seconds=42)
 
@@ -110,9 +140,11 @@ def test_claim_batch_returns_claimed_events(mock_sql_outbox_store):
     assert "earlier.uri = candidate.uri" in sql
     assert "earlier.seq < candidate.seq" in sql
     assert "earlier.status IN ('PENDING', 'PROCESSING')" in sql
-    assert "FOR UPDATE OF candidate SKIP LOCKED" in sql
     assert "LIMIT %s" in sql
-    assert params == (42, [], [], [], 50)
+    assert params == (42, [], [], [], [], 50)
+    lock_sql, lock_params = cursor.execute.call_args_list[2].args
+    assert "FOR UPDATE OF candidate SKIP LOCKED" in lock_sql
+    assert lock_params == ("evt-2", 42, [])
     conn.commit.assert_called_once()
 
 
@@ -289,7 +321,7 @@ def test_processing_lock_uses_dedicated_session_advisory_lock(
     mock_pg.connect.return_value = lock_conn
 
     with store.processing_lock("ctx://acme/users/alice/memories/profile"):
-        assert lock_cursor.execute.call_count == 1
+        assert lock_cursor.execute.call_count == 4
 
     assert lock_conn is not pooled_conn
     mock_pg.connect.assert_called_once_with(
@@ -297,9 +329,11 @@ def test_processing_lock_uses_dedicated_session_advisory_lock(
         connect_timeout=5,
     )
     lock_conn.set_session.assert_called_once_with(autocommit=True)
-    assert lock_cursor.execute.call_count == 2
-    lock_sql, lock_params = lock_cursor.execute.call_args_list[0].args
-    unlock_sql, unlock_params = lock_cursor.execute.call_args_list[1].args
+    assert lock_cursor.execute.call_count == 5
+    assert lock_cursor.execute.call_args_list[2].args[0] == "SELECT pg_try_advisory_lock_shared(%s)"
+    assert "SELECT status = ''active''" in lock_cursor.execute.call_args_list[3].args[0]
+    lock_sql, lock_params = lock_cursor.execute.call_args_list[1].args
+    unlock_sql, unlock_params = lock_cursor.execute.call_args_list[4].args
     assert lock_sql == "SELECT pg_try_advisory_lock(%s)"
     assert unlock_sql == "SELECT pg_advisory_unlock(%s)"
     assert lock_params == unlock_params
@@ -323,14 +357,69 @@ def test_processing_lock_times_out_without_unlocking_unowned_lock(
         side_effect=[0.0, 6.0],
     ):
         with pytest.raises(TimeoutError, match="URI processing lock"):
-            with store.processing_lock("ctx://acme/users/alice/memories/profile"):
+            with store.processing_lock(
+                "ctx://acme/users/alice/memories/profile",
+                timeout_seconds=1.0,
+            ):
                 raise AssertionError("lock body must not run")
 
-    assert lock_cursor.execute.call_count == 1
+    assert lock_cursor.execute.call_count == 2
     assert lock_cursor.execute.call_args.args[0] == (
         "SELECT pg_try_advisory_lock(%s)"
     )
     lock_conn.close.assert_called_once()
+
+
+@pytest.mark.parametrize('lost_response', [False, True])
+def test_processing_lock_retains_only_unconfirmed_permits(
+    mock_sql_outbox_store, make_admission, tmp_path, lost_response,
+):
+    from service.migration.executor import ExecutorStore
+
+    store, _, conn, cursor = mock_sql_outbox_store
+    conn.closed = 0
+    if lost_response:
+        cursor.execute.side_effect = TimeoutError('lock response lost')
+    else:
+        cursor.fetchone.return_value = (False,)
+    gate = ExecutorStore.for_workspace(tmp_path)
+    admission = make_admission(gate)
+    admission.guard(store)
+    event = OutboxEvent('job-1', 'EXTRACT_AGENT_MEMORY', 'ctx://acme/agents/a/memories/job-1', {}, 'PENDING')
+
+    with store.claim_agent_event(event, 'worker') as claimed:
+        assert claimed is False
+
+    assert gate.has_other_operations(admission.participant_id, '', timeout=5) is lost_response
+
+
+@pytest.mark.parametrize('failure', ['statement', 'commit', 'rollback'])
+def test_guarded_outbox_write_retires_only_unsettled_permits(
+    mock_sql_outbox_store, make_admission, tmp_path, failure,
+):
+    from service.migration.executor import ExecutorStore
+
+    store, _, conn, cursor = mock_sql_outbox_store
+    store._discard_connection = MagicMock()
+    gate = ExecutorStore.for_workspace(tmp_path)
+    admission = make_admission(gate)
+    admission.guard(store)
+    event = OutboxEvent('job-1', 'UPSERT_CONTEXT', 'ctx://acme/users/alice/memories/profile', {}, 'PENDING')
+    if failure == 'commit':
+        conn.commit.side_effect = TimeoutError('commit response lost')
+    else:
+        cursor.execute.side_effect = RuntimeError('statement failed')
+        if failure == 'rollback':
+            conn.rollback.side_effect = TimeoutError('rollback response lost')
+    with pytest.raises((RuntimeError, TimeoutError)):
+        store.mark_done(event, event.uri)
+
+    conn.rollback.assert_called_once_with()
+    assert store._discard_connection.called is (failure == 'rollback')
+    assert gate.has_other_operations(admission.participant_id, '', timeout=5) is (failure != 'statement')
+    conn.commit.side_effect = conn.rollback.side_effect = cursor.execute.side_effect = None
+    store.mark_done(event, event.uri)
+    assert gate.has_other_operations(admission.participant_id, '', timeout=5) is (failure != 'statement')
 
 
 def test_is_event_current_commits_read_transaction(mock_sql_outbox_store):
@@ -341,6 +430,28 @@ def test_is_event_current_commits_read_transaction(mock_sql_outbox_store):
 
     conn.commit.assert_called_once()
     conn.rollback.assert_not_called()
+
+
+def test_build_delete_event_contains_complete_record_ids(mock_sql_outbox_store):
+    store, _, _, _ = mock_sql_outbox_store
+    uri = "ctx://acme/resources/chunk-a"
+
+    event = store.build_delete_event(uri)
+
+    assert event.event_type == "DELETE_CONTEXT"
+    assert len(event.payload["ids_to_delete"]) == 3
+
+
+def test_is_event_current_can_match_event_and_node_uri(mock_sql_outbox_store):
+    store, _, conn, cursor = mock_sql_outbox_store
+    cursor.fetchone.return_value = (1,)
+
+    assert store.is_event_current("evt-1", "ctx://acme/resources/chunk-a") is True
+
+    sql, params = cursor.execute.call_args.args
+    assert "event_id = %s AND uri = %s" in sql
+    assert params == ("evt-1", "ctx://acme/resources/chunk-a")
+    conn.commit.assert_called_once()
 
 
 def test_only_dead_letters_are_reported_even_with_zero_active_total(mock_sql_outbox_store):

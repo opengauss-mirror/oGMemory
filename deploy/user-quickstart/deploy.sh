@@ -1,14 +1,4 @@
 #!/usr/bin/env bash
-# Copyright (c) 2026 Huawei Technologies Co., Ltd.
-# oGMemory is licensed under Mulan PSL v2.
-# You can use this software according to the terms and conditions of the Mulan PSL v2.
-# You may obtain a copy of Mulan PSL v2 at:
-#          http://license.coscl.org.cn/MulanPSL2
-# THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND,
-# EITHER EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT,
-# MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
-# See the Mulan PSL v2 for more details.
-
 set -Eeuo pipefail
 
 readonly ENV_FILE="${OGMEMORY_ENV_FILE:-$HOME/ogmemory.env}"
@@ -361,7 +351,7 @@ done
 [[ "$INSTANCE_NAME" =~ ^[a-z][a-z0-9-]{0,30}$ ]] || \
   fail "INSTANCE_NAME 只能使用小写字母、数字和短横线，并以字母开头"
 [[ "$EMBEDDING_PROVIDER" == "openai" || "$EMBEDDING_PROVIDER" == "volcengine" ]] || \
-  fail "EMBEDDING_PROVIDER 请设为 openai 或 volcengine，使用对应的文本 Embedding 适配器"
+  fail "EMBEDDING_PROVIDER 只支持 openai 或 volcengine"
 [[ "$EMBEDDING_DIMENSION" =~ ^[0-9]+$ ]] || fail "EMBEDDING_DIMENSION 必须是数字"
 [[ "$LLM_BASE_URL" != *"127.0.0.1"* && "$LLM_BASE_URL" != *"localhost"* ]] || \
   fail "LLM_BASE_URL 必须是容器可访问的地址，不能使用 127.0.0.1 或 localhost"
@@ -671,7 +661,6 @@ mcp:
   allowed_hosts: ["ogmemory", "localhost", "127.0.0.1"]
 
 agfs:
-  base_url: "http://127.0.0.1:1833"
   mount_prefix: "/local/plugin"
 
 index:

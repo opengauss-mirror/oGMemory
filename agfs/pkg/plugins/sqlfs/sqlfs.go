@@ -204,10 +204,11 @@ func (p *SQLFSPlugin) Shutdown() error {
 
 // SQLFS implements FileSystem interface using a database backend
 type SQLFS struct {
-	db         *sql.DB
+	db         sqlExecutor
 	backend    DBBackend
-	mu         sync.RWMutex
+	mu         *sync.RWMutex
 	pluginName string
+	storageID  string
 	listCache  *ListDirCache // cache for directory listings
 }
 
@@ -251,8 +252,15 @@ func NewSQLFS(backend DBBackend, config map[string]interface{}) (*SQLFS, error) 
 		cacheTTLSeconds = val
 	}
 
+	storageID, err := cacheStorageID(backend, config, db)
+	if err != nil {
+		db.Close()
+		return nil, err
+	}
 	fs := &SQLFS{
+		mu:         new(sync.RWMutex),
 		db:         db,
+		storageID:  storageID,
 		backend:    backend,
 		pluginName: PluginName,
 		listCache:  NewListDirCache(cacheMaxSize, time.Duration(cacheTTLSeconds)*time.Second, cacheEnabled),
@@ -303,6 +311,21 @@ func (fs *SQLFS) ensureRootExists() error {
 	}
 
 	return nil
+}
+
+func (fs *SQLFS) RegistrationLockFile(_ string) (string, error) {
+	if fs.backend.GetDriverName() != "sqlite3" {
+		return "", nil
+	}
+	var seq int
+	var name, file string
+	if err := fs.db.QueryRow("PRAGMA database_list").Scan(&seq, &name, &file); err != nil {
+		return "", err
+	}
+	if file == "" {
+		return "", nil
+	}
+	return file + ".registration.sqlite", nil
 }
 
 // Close closes the database connection
@@ -473,34 +496,19 @@ func (fs *SQLFS) RemoveAll(path string) error {
 	// Use batched deletion to avoid long-running transactions and locks
 	const batchSize = 1000
 
-	// If path is root, remove all children but not the root itself
+	predicate := "path = ? OR path LIKE ?"
+	args := []interface{}{path, path + "/%", batchSize}
 	if path == "/" {
-		for {
-			result, err := fs.db.Exec("DELETE FROM files WHERE path != '/' LIMIT ?", batchSize)
-			if err != nil {
-				return err
-			}
-			affected, err := result.RowsAffected()
-			if err != nil {
-				return err
-			}
-			// If no rows were affected, we're done
-			if affected == 0 {
-				break
-			}
-			// If fewer rows than batch size were deleted, we're done
-			if affected < int64(batchSize) {
-				break
-			}
-		}
-		// Invalidate entire cache
-		fs.listCache.InvalidatePrefix("/")
-		return nil
+		predicate = "path != '/'"
+		args = []interface{}{batchSize}
 	}
 
-	// Delete file and all children in batches
+	query := "DELETE FROM files WHERE (" + predicate + ") LIMIT ?"
+	if fs.backend.GetDriverName() == "sqlite3" {
+		query = "DELETE FROM files WHERE path IN (SELECT path FROM files WHERE " + predicate + " LIMIT ?)"
+	}
 	for {
-		result, err := fs.db.Exec("DELETE FROM files WHERE (path = ? OR path LIKE ?) LIMIT ?", path, path+"/%", batchSize)
+		result, err := fs.db.Exec(query, args...)
 		if err != nil {
 			return err
 		}
@@ -508,18 +516,14 @@ func (fs *SQLFS) RemoveAll(path string) error {
 		if err != nil {
 			return err
 		}
-		// If no rows were affected, we're done
-		if affected == 0 {
-			break
-		}
-		// If fewer rows than batch size were deleted, we're done
 		if affected < int64(batchSize) {
 			break
 		}
 	}
 
-	// Invalidate cache for the path and all descendants
-	fs.listCache.InvalidateParent(path)
+	if path != "/" {
+		fs.listCache.InvalidateParent(path)
+	}
 	fs.listCache.InvalidatePrefix(path)
 
 	return nil
@@ -638,13 +642,21 @@ func (fs *SQLFS) Write(path string, data []byte, offset int64, flags filesystem.
 }
 
 func (fs *SQLFS) ReadDir(path string) ([]filesystem.FileInfo, error) {
+	return fs.readDir(path, true)
+}
+
+// ReadDirFresh reads the committed directory entries across SQLFS instances.
+func (fs *SQLFS) ReadDirFresh(path string) ([]filesystem.FileInfo, error) {
+	return fs.readDir(path, false)
+}
+
+func (fs *SQLFS) readDir(path string, cached bool) ([]filesystem.FileInfo, error) {
 	path = filesystem.NormalizePath(path)
-
-	// Try to get from cache first
-	if files, found := fs.listCache.Get(path); found {
-		return files, nil
+	if cached {
+		if files, found := fs.listCache.Get(path); found {
+			return files, nil
+		}
 	}
-
 	fs.mu.RLock()
 	defer fs.mu.RUnlock()
 
@@ -705,9 +717,9 @@ func (fs *SQLFS) ReadDir(path string) ([]filesystem.FileInfo, error) {
 		return nil, err
 	}
 
-	// Cache the result
-	fs.listCache.Put(path, files)
-
+	if cached {
+		fs.listCache.Put(path, files)
+	}
 	return files, nil
 }
 
@@ -978,3 +990,14 @@ LIMITATIONS:
 // Ensure SQLFSPlugin implements ServicePlugin
 var _ plugin.ServicePlugin = (*SQLFSPlugin)(nil)
 var _ filesystem.FileSystem = (*SQLFS)(nil)
+
+// DisableInternalCache is called before a mount starts serving through CacheFS.
+func (fs *SQLFS) DisableInternalCache() {
+	fs.listCache.mu.Lock()
+	defer fs.listCache.mu.Unlock()
+	fs.listCache.enabled = false
+}
+
+func (fs *SQLFS) CacheStorageIdentity() filesystem.StorageIdentity {
+	return filesystem.StorageIdentity{BackendID: fs.storageID, Root: "/"}
+}

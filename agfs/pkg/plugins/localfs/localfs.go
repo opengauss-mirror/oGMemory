@@ -1,12 +1,14 @@
 package localfs
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/c4pt0r/agfs/agfs-server/pkg/filesystem"
@@ -75,16 +77,16 @@ func (fs *LocalFS) ResolvePath(path string) string {
 	return fs.resolvePath(path)
 }
 
+func (fs *LocalFS) RegistrationLockFile(path string) (string, error) {
+	filename := fs.resolvePath(path) + ".sqlite"
+	return filename, os.MkdirAll(filepath.Dir(filename), 0755)
+}
+
 func (fs *LocalFS) Create(path string) error {
 	localPath := fs.resolvePath(path)
 
 	fs.mu.Lock()
 	defer fs.mu.Unlock()
-
-	// Check if file already exists
-	if _, err := os.Stat(localPath); err == nil {
-		return fmt.Errorf("file already exists: %s", path)
-	}
 
 	// Check if parent directory exists
 	parentDir := filepath.Dir(localPath)
@@ -92,14 +94,14 @@ func (fs *LocalFS) Create(path string) error {
 		return fmt.Errorf("parent directory does not exist: %s", filepath.Dir(path))
 	}
 
-	// Create empty file
-	f, err := os.Create(localPath)
+	f, err := os.OpenFile(localPath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0666)
+	if os.IsExist(err) {
+		return filesystem.NewAlreadyExistsError("file", path)
+	}
 	if err != nil {
 		return fmt.Errorf("failed to create file: %w", err)
 	}
-	f.Close()
-
-	return nil
+	return f.Close()
 }
 
 func (fs *LocalFS) Mkdir(path string, perm uint32) error {
@@ -189,25 +191,23 @@ func (fs *LocalFS) Read(path string, offset int64, size int64) ([]byte, error) {
 	fs.mu.RLock()
 	defer fs.mu.RUnlock()
 
-	// Check if exists and is not a directory
-	info, err := os.Stat(localPath)
+	f, err := os.Open(localPath)
 	if err != nil {
 		if os.IsNotExist(err) {
 			return nil, filesystem.NewNotFoundError("read", path)
 		}
+		return nil, fmt.Errorf("failed to open file: %w", err)
+	}
+	defer f.Close()
+
+	info, err := f.Stat()
+	if err != nil {
 		return nil, fmt.Errorf("failed to stat: %w", err)
 	}
 
 	if info.IsDir() {
 		return nil, fmt.Errorf("is a directory: %s", path)
 	}
-
-	// Open file
-	f, err := os.Open(localPath)
-	if err != nil {
-		return nil, fmt.Errorf("failed to open file: %w", err)
-	}
-	defer f.Close()
 
 	// Get file size
 	fileSize := info.Size()
@@ -220,22 +220,16 @@ func (fs *LocalFS) Read(path string, offset int64, size int64) ([]byte, error) {
 		return []byte{}, io.EOF
 	}
 
-	// Seek to offset
-	_, err = f.Seek(offset, 0)
-	if err != nil {
-		return nil, fmt.Errorf("failed to seek: %w", err)
-	}
-
 	// Determine read size
 	readSize := size
-	if size < 0 || offset+size > fileSize {
+	if size < 0 || size > fileSize-offset {
 		readSize = fileSize - offset
 	}
 
 	// Read data
 	data := make([]byte, readSize)
-	n, err := io.ReadFull(f, data)
-	if err != nil && err != io.EOF && err != io.ErrUnexpectedEOF {
+	n, err := f.ReadAt(data, offset)
+	if err != nil && err != io.EOF {
 		return nil, fmt.Errorf("failed to read: %w", err)
 	}
 
@@ -383,7 +377,8 @@ func (fs *LocalFS) Stat(path string) (*filesystem.FileInfo, error) {
 			Name: PluginName,
 			Type: "local",
 			Content: map[string]string{
-				"local_path": localPath,
+				"local_path":    localPath,
+				"file_identity": fileIdentity(info),
 			},
 		},
 	}, nil
@@ -410,6 +405,9 @@ func (fs *LocalFS) Rename(oldPath, newPath string) error {
 	// Rename/move
 	err := os.Rename(oldLocalPath, newLocalPath)
 	if err != nil {
+		if os.IsExist(err) || errors.Is(err, syscall.ENOTEMPTY) {
+			return filesystem.NewAlreadyExistsError("rename", newPath)
+		}
 		return fmt.Errorf("failed to rename: %w", err)
 	}
 
@@ -784,3 +782,12 @@ func (p *LocalFSPlugin) Shutdown() error {
 // Ensure LocalFSPlugin implements ServicePlugin
 var _ plugin.ServicePlugin = (*LocalFSPlugin)(nil)
 var _ filesystem.FileSystem = (*LocalFS)(nil)
+
+// CacheStorageIdentity rejects overlapping mounts of the same local backend.
+func (fs *LocalFS) CacheStorageIdentity() filesystem.StorageIdentity {
+	root, err := filepath.EvalSymlinks(fs.basePath)
+	if err != nil {
+		root = fs.basePath
+	}
+	return filesystem.StorageIdentity{BackendID: "local", Root: filepath.ToSlash(root)}
+}

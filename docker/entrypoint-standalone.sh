@@ -1,14 +1,4 @@
 #!/bin/sh
-# Copyright (c) 2026 Huawei Technologies Co., Ltd.
-# oGMemory is licensed under Mulan PSL v2.
-# You can use this software according to the terms and conditions of the Mulan PSL v2.
-# You may obtain a copy of Mulan PSL v2 at:
-#          http://license.coscl.org.cn/MulanPSL2
-# THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND,
-# EITHER EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT,
-# MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
-# See the Mulan PSL v2 for more details.
-
 set -e
 
 # --- 0. Resolve ${ENV_VAR} references in config and patch connection_string ---
@@ -187,7 +177,7 @@ if [ "${OGMEM_MCP_ENABLED:-true}" = "true" ] || [ "${OGMEM_MCP_ENABLED:-true}" =
   OGMEM_MCP_BIND_PORT="${OGMEM_MCP_PORT:-8091}"
   OGMEM_MCP_BIND_PATH="${OGMEM_MCP_PATH:-/mcp}"
   echo "[entrypoint] Starting oGMemory MCP server on ${OGMEM_MCP_BIND_HOST}:${OGMEM_MCP_BIND_PORT}${OGMEM_MCP_BIND_PATH}..."
-  python3 -m cli.main mcp \
+  OGMEM_AGENT_TURN_SCHEDULER_OWNER=false python3 -m cli.main mcp \
     --transport streamable-http \
     --host "${OGMEM_MCP_BIND_HOST}" \
     --port "${OGMEM_MCP_BIND_PORT}" \

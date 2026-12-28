@@ -18,8 +18,11 @@ def test_standalone_bootstrap_uses_selected_dialect(monkeypatch, dialect):
     statements = connection.cursor.return_value.__enter__.return_value.execute.call_args_list
     first = statements[0].args[0].strip()
     assert index.sql_dialect.name == dialect
-    expected = "CREATE TABLE" if dialect == "opengauss" else "CREATE EXTENSION"
-    assert first.startswith(expected)
+    if dialect == "opengauss":
+        assert "CREATE SCHEMA AUTHORIZATION" in first
+    else:
+        assert first.startswith("CREATE EXTENSION")
+    assert statements[1].args[0].strip().startswith("CREATE TABLE")
 
 
 def test_provider_factory_defaults_to_opengauss(monkeypatch):
@@ -38,10 +41,22 @@ def test_provider_uses_explicit_shared_pool_dialect(monkeypatch, dialect):
     assert index._shared_pool is pool
 
 
-@pytest.mark.parametrize("source", ["constructor", "yaml", "env", "vector_dsn_fallback"])
+@pytest.mark.parametrize("backend,dialect", [("opengauss", "opengauss"), ("pgvector", "postgresql")])
+def test_m3_backend_selects_sql_dialect(monkeypatch, backend, dialect):
+    from types import SimpleNamespace
+    from m3.vector_index import build_m3_vector_index
+
+    monkeypatch.setattr(OpenGaussVectorIndex, "_ensure_table", lambda self: None)
+    runtime = SimpleNamespace(vector_index_backend=backend,
+                              vector_index_connection_string="host=storage dbname=memory",
+                              vector_index_table_name="vectors", vector_index_pool_size=2,
+                              embedding_dimension=3)
+    assert build_m3_vector_index(runtime).sql_dialect.name == dialect
+
+
+@pytest.mark.parametrize("source", ["constructor", "yaml", "env", "vector_dsn_fallback", "equivalent_dsn"])
 @pytest.mark.parametrize("engine", ["opengauss", "postgresql"])
 def test_omitted_storage_dialect_reaches_shared_engine(monkeypatch, source, engine):
-    from threading import RLock
     from providers import unified_config as uc
     from server.memory_service import MemoryService
 
@@ -63,10 +78,11 @@ def test_omitted_storage_dialect_reaches_shared_engine(monkeypatch, source, engi
             monkeypatch.setenv("STORAGE_DB_CONNECTION_STRING", dsn)
         elif source == "vector_dsn_fallback":
             data["storage"].pop("connection_string")
+        elif source == "equivalent_dsn":
+            data["vector_db"]["connection_string"] += " application_name=retrieval"
         monkeypatch.setattr(uc, "_load_yaml", lambda path: data)
         config = uc.OgMemConfig.load("unused.yaml")
-    service = MemoryService.__new__(MemoryService)
-    service._cfg, service._sql_pool, service._init_lock = config, None, RLock()
+    service = MemoryService(config, defer_start=True)
     connection = MagicMock()
     connection.poll.return_value = 0
     connection.cursor.return_value.__enter__.return_value.fetchone.return_value = (engine + " 16.0",)
@@ -75,6 +91,7 @@ def test_omitted_storage_dialect_reaches_shared_engine(monkeypatch, source, engi
     monkeypatch.setattr(OpenGaussVectorIndex, "_ensure_table", lambda self: None)
     index = ProviderConfig.from_ogmem_config(config).create_vector_index(pool=pool)
     assert config.sql_dialect == "auto"
+    assert config.vector_db_dialect == "auto"
     assert pool.sql_dialect.name == index.sql_dialect.name == engine
     connection.close.assert_called_once()
     assert index._shared_pool is pool

@@ -1,13 +1,3 @@
-# Copyright (c) 2026 Huawei Technologies Co., Ltd.
-# oGMemory is licensed under Mulan PSL v2.
-# You can use this software according to the terms and conditions of the Mulan PSL v2.
-# You may obtain a copy of Mulan PSL v2 at:
-#          http://license.coscl.org.cn/MulanPSL2
-# THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND,
-# EITHER EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT,
-# MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
-# See the Mulan PSL v2 for more details.
-
 """Outbox scheduler for periodic polling.
 
 This module provides the OutboxScheduler class that wraps APScheduler
@@ -90,6 +80,7 @@ class OutboxScheduler:
         self._misfire_grace_time = misfire_grace_time
         self._scheduler = BackgroundScheduler()
         self._running = False
+        self._stop_requested = threading.Event()
         self._lock = threading.Lock()
         self._metrics = SchedulerMetrics(worker_id=self._worker_id)
     
@@ -114,6 +105,8 @@ class OutboxScheduler:
             if self._running:
                 logger.warning(f"Scheduler already running, worker_id={self._worker_id}")
                 return
+            if self._stop_requested.is_set():
+                return
             
             self._scheduler.add_job(
                 func=self._run_once_wrapped,
@@ -136,6 +129,9 @@ class OutboxScheduler:
             self._metrics.is_running = True
             logger.info(f"Scheduler started, worker_id={self._worker_id}, interval={self._interval}s")
     
+    def request_stop(self):
+        self._stop_requested.set()
+
     def stop(self, wait: bool = True) -> None:
         """Stop the scheduler.
         
@@ -153,6 +149,8 @@ class OutboxScheduler:
     
     def _run_once_wrapped(self) -> dict:
         """Wrap run_once with logging and metrics tracking."""
+        if self._stop_requested.is_set():
+            return {}
         self._metrics.last_run_time = datetime.now()
         
         try:

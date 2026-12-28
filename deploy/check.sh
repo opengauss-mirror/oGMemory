@@ -1,14 +1,4 @@
 #!/usr/bin/env bash
-# Copyright (c) 2026 Huawei Technologies Co., Ltd.
-# oGMemory is licensed under Mulan PSL v2.
-# You can use this software according to the terms and conditions of the Mulan PSL v2.
-# You may obtain a copy of Mulan PSL v2 at:
-#          http://license.coscl.org.cn/MulanPSL2
-# THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND,
-# EITHER EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT,
-# MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
-# See the Mulan PSL v2 for more details.
-
 ################################################################################
 # ogmem stack health check — for daily checks + before running LoCoMo
 #
@@ -35,7 +25,10 @@ if [[ -f .env ]]; then
     set +a
 fi
 
-PROFILES=(--profile with-db --profile with-openclaw)
+# Cover all opt-in profiles so `ps`/`logs` see services from any profile a
+# deployment may have started (extra profiles that aren't running are just
+# absent from the output — they don't fail).
+PROFILES=(--profile with-db --profile with-openclaw --profile with-cv --profile with-m3runner)
 # Defaults below MUST match `deploy/docker-compose.yml` defaults so that a
 # fresh `./check.sh` works against a default `docker compose up -d` with
 # no .env present. Values from .env override these.

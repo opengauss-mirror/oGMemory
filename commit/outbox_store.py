@@ -1,13 +1,3 @@
-# Copyright (c) 2026 Huawei Technologies Co., Ltd.
-# oGMemory is licensed under Mulan PSL v2.
-# You can use this software according to the terms and conditions of the Mulan PSL v2.
-# You may obtain a copy of Mulan PSL v2 at:
-#          http://license.coscl.org.cn/MulanPSL2
-# THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND,
-# EITHER EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT,
-# MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
-# See the Mulan PSL v2 for more details.
-
 """Outbox event storage for async index synchronization.
 
 Persists OutboxEvents to AGFS for processing by OutboxWorker.
@@ -17,21 +7,33 @@ import hashlib
 import json
 import re
 import uuid
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, nullcontext
 from contextvars import ContextVar
 from datetime import UTC, datetime
 
 from pyagfs import AGFSClient
+from pyagfs.exceptions import AGFSClientError
 
+from core.agfs_layout import LEXICAL_OUTBOX_DIR
+from commit.code_resource_events import (
+    build_code_resource_delete_event,
+    build_code_resource_write_event,
+)
 from commit.outbox_scope import record_persisted_event, remember_persisted_event
 from core.enums import EventType
+from core.errors import ConcurrentModificationError
 from core.interfaces import ContextFS
+from core.lexical import lexical_scopes_from_index_records
 from core.logging_config import get_logger
-from core.models import ContextNode, OutboxEvent, RequestContext
+from core.models import ContextNode, IndexRecord, OutboxEvent, RequestContext
 
 logger = get_logger(__name__)
 _AGENT_PROCESSING_LEASE = ContextVar("agent_processing_lease", default=None)
 _PROCESSING_LEASES = ContextVar("outbox_processing_leases", default=None)
+
+
+class OutboxPublishOutcomeUnknownError(RuntimeError):
+    """Raised when an atomic event publish cannot be classified safely."""
 
 
 def serialize_outbox_event(event: OutboxEvent) -> bytes:
@@ -53,11 +55,6 @@ def serialize_outbox_event(event: OutboxEvent) -> bytes:
     ).encode("utf-8")
 
 
-
-class OutboxPublishOutcomeUnknownError(RuntimeError):
-    """Raised when atomic event publication cannot be classified safely."""
-
-
 class OutboxStore:
     """Persists OutboxEvents to AGFS .outbox/ directories.
 
@@ -68,7 +65,33 @@ class OutboxStore:
     changes to the vector index.
     """
 
-    def __init__(self, client: AGFSClient, fs: ContextFS, mount_prefix: str = "/local"):
+    migration_runtime_writes = frozenset({
+        'build_write_event', 'cancel_pending_upserts', 'claim_agent_event',
+        'claim_processing_event', 'defer', 'ensure_processing_owned', 'increment_retry',
+        'mark_done', 'mark_processing', 'move_to_dlq', 'persist_event',
+        'prepare_lexical_projection', 'processing_lock', 'projection_is_quiescent',
+        'register_archive', 'register_delete', 'register_directory', 'register_once',
+        'register_relation', 'register_write', 'release', 'save_payload', 'try_acquire'
+    })
+
+    migration_read_methods = frozenset({
+        'count_unfinished', 'get_event_status', 'is_event_current', 'list_pending',
+        'list_pending_events'
+    })
+
+    _DELETE_TOMBSTONE_NAME = ".delete_tombstone.json"
+    _DELETE_TOMBSTONE_PENDING = "PENDING"
+    _DELETE_TOMBSTONE_ACKNOWLEDGING = "ACKNOWLEDGING"
+    _NODE_PAYLOAD_NAMES = (
+        "content.md",
+        ".relations.json",
+        ".abstract.md",
+        ".overview.md",
+        ".meta.json",
+    )
+
+    def __init__(self, client: AGFSClient, fs: ContextFS, mount_prefix: str = "/local", *,
+                 invalidate_lexical_scopes=None):
         """Initialize OutboxStore.
 
         Args:
@@ -76,6 +99,7 @@ class OutboxStore:
             fs: ContextFS for URI to path conversion (must be AGFSContextFS)
             mount_prefix: AGFS mount point prefix (default: "/local")
                          Must match the mount_prefix used by AGFSContextFS
+            invalidate_lexical_scopes: Enable durable lexical tracking and invalidate failed scopes before queue cleanup.
 
         Raises:
             ValueError: If mount_prefix contains path traversal patterns
@@ -87,6 +111,77 @@ class OutboxStore:
         self._client = client
         self._fs = fs
         self._mount_prefix = mount_prefix.rstrip("/")
+        self._invalidate_lexical_scopes = invalidate_lexical_scopes
+        self._prepared_lexical_accounts: set[str] = set()
+
+    def _lexical_queue(self, account_id: str) -> str:
+        self._validate_account_id(account_id)
+        return f"{self._mount_prefix}/accounts/{account_id}/{LEXICAL_OUTBOX_DIR}"
+
+    def _lexical_queue_entries(self, account_id: str) -> set[str]:
+        try:
+            return {entry["name"] for entry in self._client.ls(self._lexical_queue(account_id))
+                    if re.fullmatch(r"[a-f0-9-]+\.json", entry["name"])}
+        except Exception as exc:
+            if self._is_not_found_error(exc):
+                return set()
+            raise
+
+    def projection_is_quiescent(self, *, account_id: str) -> bool | None:
+        if account_id not in self._prepared_lexical_accounts:
+            return None
+        return not self._lexical_queue_entries(account_id)
+
+    def prepare_lexical_projection(self, *, account_id: str) -> bool:
+        # Certify legacy node-local events once, outside the retrieval request.
+        if account_id in self._prepared_lexical_accounts:
+            return True
+        if self.count_unfinished(account_id, event_type=EventType.UPSERT_CONTEXT.value)["total"]:
+            return False
+        self._prepared_lexical_accounts.add(account_id)
+        return True
+
+    def _reconcile_lexical_queue(self, account_id: str, listed_events: set[str]) -> None:
+        entries = self._lexical_queue_entries(account_id)
+        queue = self._lexical_queue(account_id)
+        for name in entries - listed_events:
+            path = f"{queue}/{name}"
+            try:
+                raw = self._client.read(path)
+            except Exception as exc:
+                if self._is_not_found_error(exc):
+                    continue
+                raise
+            data = self._load_event_json(raw)
+            uri, event_id = data["uri"], data["event_id"]
+            if (name != event_id + ".json" or not uri.startswith(f"ctx://{account_id}/")
+                    or data.get("event_type") != EventType.UPSERT_CONTEXT.value):
+                raise ValueError("lexical pending event identity differs from its path")
+            status = self.get_event_status(uri, event_id)
+            if status == "FAILED":
+                records = [IndexRecord(**record) for record in data["payload"]["records"]]
+                scopes = lexical_scopes_from_index_records(records)
+                if records and (not scopes or any(account != account_id for account, _ in scopes)):
+                    raise ValueError("failed lexical event must identify its account and owner scopes")
+                if scopes:
+                    self._invalidate_lexical_scopes(scopes)
+            if status in {"DONE", "FAILED"}:
+                self._rm_if_present(path)
+            elif status is None:
+                try:
+                    with self.processing_lock(uri):
+                        if self.get_event_status(uri, event_id) is None:
+                            self._publish_event_file(self._uri_to_agfs_path(uri) + ".outbox", event_id, raw)
+                except (ConcurrentModificationError, TimeoutError):
+                    continue
+
+    def _finish_lexical_pending(self, node_uri: str, event_id: str) -> None:
+        if self._invalidate_lexical_scopes is not None:
+            account_id = node_uri.removeprefix("ctx://").split("/", 1)[0]
+            try:
+                self._rm_if_present(f"{self._lexical_queue(account_id)}/{event_id}.json")
+            except Exception:
+                logger.warning("Could not remove lexical pending event %s", event_id, exc_info=True)
 
     def _processing_key(self, node_uri: str):
         return (self._client.api_base, self._uri_to_agfs_path(node_uri).rstrip("/"))
@@ -106,7 +201,7 @@ class OutboxStore:
             return
         account_id = parse_uri(node_uri)["account"]
         lock_id = hashlib.sha256(key[1].encode("utf-8")).hexdigest()
-        lock_uri = f"ctx://{account_id}/agents/outbox-worker/memories/outbox_processing/outbox-processing-{lock_id}"
+        lock_uri = f"ctx://{account_id}/resources/outbox-processing-{lock_id}"
         ctx = RequestContext(account_id=account_id, user_id="outbox-worker",
                              agent_id="outbox-worker", session_id=lock_id, trace_id=lock_id)
         fs = AGFSContextFS(self._client, mount_prefix=self._mount_prefix)
@@ -127,6 +222,9 @@ class OutboxStore:
             lease.ensure_owned()
             if (_PROCESSING_LEASES.get() or {}).get(self._processing_key(node_uri)) is not lease:
                 raise RuntimeError("Outbox processing lease scope changed")
+        source_lease = getattr(event, "_outbox_archive_source_lease", None)
+        if source_lease is not None:
+            source_lease.ensure_owned()
 
     @contextmanager
     def claim_processing_event(self, event: OutboxEvent, node_uri: str, worker_id: str):
@@ -153,9 +251,24 @@ class OutboxStore:
             event.payload, event.retry_count = data.get("payload", {}), data.get("retry_count", 0)
             event.status, event.next_retry_at = data.get("status", "PENDING"), next_retry_at
             event._outbox_processing_lease = lease
-            yield self.try_acquire(event, node_uri, worker_id)
+            with ExitStack() as locks:
+                if event.event_type == EventType.ARCHIVE_CONTEXT.value and "dreaming_archive_source" in event.payload:
+                    from fs.agfs_adapter.dreaming import archive_source_uri
 
-    def _write_processing_file(self, path: str, data: bytes, event: OutboxEvent, node_uri: str) -> None:
+                    event._outbox_archive_source_lease = locks.enter_context(
+                        self.processing_lock(archive_source_uri(event))
+                    )
+                elif event.event_type == EventType.ARCHIVE_CONTEXT.value and "canonical_archive_source" in event.payload:
+                    from fs.agfs_adapter.archive_receipts import archive_source_uri
+
+                    event._outbox_archive_source_lease = locks.enter_context(
+                        self.processing_lock(archive_source_uri(event))
+                    )
+                yield self.try_acquire(event, node_uri, worker_id)
+
+    def _write_processing_file(
+        self, path: str, data: bytes, event: OutboxEvent, node_uri: str, *, replace_existing: bool = False,
+    ) -> None:
         self.ensure_processing_owned(event, node_uri)
         lease = getattr(event, "_outbox_processing_lease", None)
         if lease is None:
@@ -165,7 +278,14 @@ class OutboxStore:
         try:
             self._client.write(temporary, data)
             self.ensure_processing_owned(event, node_uri)
-            self._client.mv(temporary, path)
+            try:
+                self._client.mv(temporary, path)
+            except AGFSClientError as exc:
+                if not replace_existing or not str(exc).lower().startswith("file already exists:"):
+                    raise
+                # SQLFS atomically replaces file data on write, but rejects rename over an existing path.
+                self.ensure_processing_owned(event, node_uri)
+                self._client.write(path, data)
             self.ensure_processing_owned(event, node_uri)
         finally:
             self._rm_if_present(temporary)
@@ -205,28 +325,12 @@ class OutboxStore:
         """
         self._check_agent_lease()
         event = self.build_write_event(node)
-
-        self._write_event(event, node.uri)
+        self.persist_event(event, node.uri)
         return event
 
-    @staticmethod
-    def build_write_event(node: ContextNode) -> OutboxEvent:
-        """Build a memory write event before publication."""
-        from commit.write_events import build_write_event
-        return build_write_event(node)
-
-    def is_event_current(self, event_id: str, node_uri: str | None = None) -> bool:
-        """Return whether the stored event remains available for processing."""
-        if not node_uri:
-            raise ValueError("node_uri is required for AGFS event liveness checks")
-        path = self._uri_to_agfs_path(node_uri) + ".outbox/" + event_id + ".json"
-        try:
-            self._client.read(path)
-            return True
-        except Exception as exc:
-            if self._is_not_found_error(exc):
-                return False
-            raise
+    def build_write_event(self, node: ContextNode) -> OutboxEvent:
+        """Build a self-contained UPSERT event without persisting it."""
+        return build_code_resource_write_event(node)
 
     def register_delete(
         self,
@@ -242,17 +346,14 @@ class OutboxStore:
         Returns:
             OutboxEvent that was registered
         """
-        event_id = str(uuid.uuid4())
-        event = OutboxEvent(
-            event_id=event_id,
-            event_type=EventType.DELETE_CONTEXT.value,
-            uri=uri,
-            payload={},
-            status="PENDING",
-        )
-
-        self._write_event(event, uri)
+        event = self.build_delete_event(uri)
+        self.persist_event(event, uri)
         return event
+
+    @staticmethod
+    def build_delete_event(uri: str) -> OutboxEvent:
+        """Build a DELETE event containing every canonical record id."""
+        return build_code_resource_delete_event(uri)
 
     def persist_event(
         self,
@@ -263,7 +364,6 @@ class OutboxStore:
 
         self._write_event(event, node_uri or event.uri)
         return event
-
 
     def register_once(self, event: OutboxEvent, ctx: RequestContext) -> None:
         if event.event_type != EventType.EXTRACT_AGENT_MEMORY.value:
@@ -284,13 +384,21 @@ class OutboxStore:
                     except Exception as exc:
                         if "exists" not in str(exc).lower():
                             raise
-                self._write_event(event, event.uri)
+                self.persist_event(event)
 
     def save_payload(self, event: OutboxEvent) -> None:
+        if event.event_type == EventType.DREAM_MEMORY.value and getattr(event, "_outbox_processing_lease", None):
+            path = self._uri_to_agfs_path(event.uri) + ".outbox/" + event.event_id + ".json"
+            self._write_processing_file(path, serialize_outbox_event(event), event, event.uri, replace_existing=True)
+            return
+        if event.event_type != EventType.EXTRACT_AGENT_MEMORY.value:
+            self.ensure_processing_owned(event, event.uri)
+            self.persist_event(event)
+            return
         with self._agent_event_lock(event):
             self._check_agent_lease(event)
             if not self._cleanup_completed_agent_event(event):
-                self._write_event(event, event.uri)
+                self.persist_event(event)
 
     def _agent_event_done(self, event: OutboxEvent) -> bool:
         try:
@@ -307,8 +415,6 @@ class OutboxStore:
         ctx = RequestContext(**event.payload["context"])
         fs = AGFSContextFS(self._client, mount_prefix=self._mount_prefix)
         return fs.resource_mutation_lock(event.uri, ctx)
-
-
 
     def _remove_agent_event_files(self, event: OutboxEvent) -> None:
         prefix = self._uri_to_agfs_path(event.uri) + ".outbox/" + event.event_id
@@ -590,24 +696,31 @@ class OutboxStore:
 
         # Get node path and construct outbox path (with mount_prefix)
         node_path = self._uri_to_agfs_path(node_uri)
-        outbox_dir = node_path + ".outbox"
-        event_path = outbox_dir + "/" + event.event_id + ".json"
-        temp_path = outbox_dir + "/.tmp_" + event.event_id + ".json"
+        encoded = serialize_outbox_event(event)
+        track = self._invalidate_lexical_scopes is not None and event.event_type == EventType.UPSERT_CONTEXT.value
+        lock = self.processing_lock(node_uri, timeout_seconds=5) if track else nullcontext()
+        with lock:
+            if track:
+                self._publish_event_file(self._lexical_queue(components["account"]), event.event_id, encoded)
+            self._publish_event_file(node_path + ".outbox", event.event_id, encoded)
 
-        # Ensure .outbox directory exists
+    def _ensure_outbox_directory(self, path: str) -> None:
         try:
-            self._client.mkdir(outbox_dir)
+            self._client.mkdir(path)
         except Exception:
-            pass  # Directory may already exist
+            pass  # The following write distinguishes an existing directory from a failure.
 
-        event_bytes = serialize_outbox_event(event)
+    def _publish_event_file(self, outbox_dir: str, event_id: str, event_bytes: bytes) -> None:
+        self._ensure_outbox_directory(outbox_dir)
+        event_path = f"{outbox_dir}/{event_id}.json"
+        temp_path = f"{outbox_dir}/.tmp_{event_id}.json"
 
         # Write to temporary file first
         try:
             self._client.write(temp_path, event_bytes)
         except Exception as e:
             # Temp write failed - no state change
-            logger.error("Failed to write temp outbox event %s: %s", event.event_id, e)
+            logger.error("Failed to write temp outbox event %s: %s", event_id, e)
             raise
 
         # Move to the final path.  AGFS exposes same-backend atomic rename as
@@ -667,6 +780,91 @@ class OutboxStore:
                 return False
             raise
 
+    @staticmethod
+    def _load_event_json(raw) -> dict:
+        if isinstance(raw, (bytes, bytearray)):
+            raw = raw.decode("utf-8")
+        if not isinstance(raw, str):
+            raise TypeError("Outbox event content must be bytes or text")
+        data = json.loads(raw)
+        if not isinstance(data, dict):
+            raise ValueError("Outbox event content must be a JSON object")
+        return data
+
+    def cancel_pending_upserts(self, node_uri: str) -> list[str]:
+        """Cancel exact-URI UPSERT events, including claimed lock files."""
+
+        node_path = self._uri_to_agfs_path(node_uri)
+        outbox_dir = node_path + ".outbox"
+        try:
+            entries = self._client.ls(outbox_dir + "/")
+        except Exception as exc:
+            if self._is_not_found_error(exc):
+                return []
+            raise
+
+        cancelled: list[str] = []
+        for entry in entries:
+            name = str(entry.get("name", "")).rsplit("/", 1)[-1]
+            is_dir = entry.get("is_dir", entry.get("isDir", False))
+            if is_dir or not name.endswith(".json") or name.startswith("."):
+                continue
+            event_path = outbox_dir + "/" + name
+            try:
+                raw = self._client.read(event_path)
+                data = self._load_event_json(raw)
+            except Exception as exc:
+                if self._is_not_found_error(exc):
+                    continue
+                raise
+            if data.get("uri") != node_uri:
+                continue
+            if data.get("event_type") not in {
+                EventType.UPSERT_CONTEXT.value,
+                EventType.UPSERT_DIRECTORY.value,
+            }:
+                continue
+            if data.get("status", "PENDING") not in {"PENDING", "PROCESSING"}:
+                continue
+            event_id = str(data.get("event_id") or name[:-5])
+            self._rm_if_present(event_path)
+            self._rm_if_present(outbox_dir + "/" + event_id + ".processing")
+            self._finish_lexical_pending(node_uri, event_id)
+            cancelled.append(event_id)
+        return cancelled
+
+    def is_event_current(self, event_id: str, node_uri: str | None = None) -> bool:
+        """Return whether an event remains live and is not suppressed by a tombstone."""
+
+        if not node_uri:
+            raise ValueError("node_uri is required for AGFS event liveness checks")
+        node_path = self._uri_to_agfs_path(node_uri)
+        event_path = node_path + ".outbox/" + event_id + ".json"
+        try:
+            raw = self._client.read(event_path)
+            data = self._load_event_json(raw)
+        except Exception as exc:
+            if self._is_not_found_error(exc):
+                return False
+            raise
+
+        if data.get("event_type") not in {
+            EventType.UPSERT_CONTEXT.value,
+            EventType.UPSERT_DIRECTORY.value,
+        }:
+            return True
+        tombstone_path = node_path + ".delete_tombstone.json"
+        try:
+            raw = self._client.read(tombstone_path)
+            marker = self._load_event_json(raw)
+            return not (
+                marker.get("kind") == "DELETE_TOMBSTONE"
+                and marker.get("uri") == node_uri
+            )
+        except Exception as exc:
+            if self._is_not_found_error(exc):
+                return True
+            raise
 
     def mark_processing(self, event: OutboxEvent, node_uri: str) -> None:
         """Mark an event as being processed.
@@ -761,17 +959,203 @@ class OutboxStore:
                 self._remove_agent_event_files(event)
             return
 
+        if event.event_type != EventType.DELETE_CONTEXT.value:
+            self._persist_done(event, node_uri)
+            if event.event_type == EventType.UPSERT_CONTEXT.value:
+                self._finish_lexical_pending(node_uri, event.event_id)
+            if getattr(event, "_outbox_processing_lease", None) is not None:
+                self._remove_processing_file(event_path, event, node_uri)
+                self._remove_processing_file(processing_path, event, node_uri)
+                return
+            for path in (event_path, processing_path):
+                self.ensure_processing_owned(event, node_uri)
+                try:
+                    self._rm_if_present(path)
+                except Exception:
+                    pass
+            return
+
+        # Keep the live event available until payload cleanup is verified and
+        # the tombstone records that acknowledgement has started.  A crash
+        # after the event removal is then recoverable from ACKNOWLEDGING.
+        self._verify_delete_payload_absent(node_uri)
+        has_tombstone = self._transition_delete_tombstone_to_acknowledging(
+            event,
+            node_uri,
+        )
         self._persist_done(event, node_uri)
-        if getattr(event, "_outbox_processing_lease", None) is not None:
+
+        if not has_tombstone:
+            # Generic DELETE events predate the durable resource tombstone
+            # protocol.  Preserve their existing strict lock cleanup.
             self._remove_processing_file(event_path, event, node_uri)
             self._remove_processing_file(processing_path, event, node_uri)
-            return
-        for path in (event_path, processing_path):
             self.ensure_processing_owned(event, node_uri)
+            self._cleanup_empty_outbox_directory(node_uri)
+            return
+
+        if not self._remove_acknowledged_delete_event(event_path, node_uri, event):
+            return
+
+        # Once event removal succeeds, do not raise back into the worker: its
+        # generic error path would recreate the DELETE event and race with
+        # ACKNOWLEDGING recovery.  The marker remains a durable recovery token
+        # if any best-effort cleanup below is interrupted or fails.
+        try:
+            self._remove_processing_file(processing_path, event, node_uri)
+        except Exception as exc:
+            logger.warning(
+                "Failed to remove DELETE processing lock for %s: %s",
+                node_uri,
+                exc,
+            )
+            return
+        try:
+            self.ensure_processing_owned(event, node_uri)
+            self._cleanup_empty_outbox_directory(node_uri)
+        except Exception as exc:
+            logger.warning(
+                "Failed to clean empty DELETE Outbox for %s: %s",
+                node_uri,
+                exc,
+            )
+            return
+        try:
+            self._remove_processing_file(node_path + self._DELETE_TOMBSTONE_NAME, event, node_uri)
+        except Exception as exc:
+            logger.warning(
+                "Failed to remove acknowledged DELETE tombstone for %s: %s",
+                node_uri,
+                exc,
+            )
+
+    def _remove_acknowledged_delete_event(
+        self,
+        event_path: str,
+        node_uri: str,
+        event: OutboxEvent,
+    ) -> bool:
+        """Remove the live DELETE event without replaying an ambiguous delete."""
+
+        try:
+            self._remove_processing_file(event_path, event, node_uri)
+            return True
+        except Exception as exc:
+            if self._is_not_found_error(exc):
+                return True
+
+            # A lost response may mean the durable remove succeeded.  Re-read
+            # before propagating: recreating an event that is already absent
+            # would let an old DELETE replay after lazy ACK recovery releases
+            # the URI for a new write.
             try:
-                self._rm_if_present(path)
+                self._client.read(event_path)
+            except Exception as verify_exc:
+                if self._is_not_found_error(verify_exc):
+                    logger.warning(
+                        "DELETE event removal returned an error but %s is absent",
+                        node_uri,
+                    )
+                    return True
+                logger.warning(
+                    "DELETE event removal outcome is unknown for %s; "
+                    "retaining ACKNOWLEDGING state",
+                    node_uri,
+                )
+                return False
+
+            # The event is confirmed live, so the worker may safely use its
+            # normal retry path while ACKNOWLEDGING continues to block writes.
+            raise
+
+    def _verify_delete_payload_absent(self, node_uri: str) -> None:
+        """Fail before acknowledgement while any node payload may remain."""
+
+        node_path = self._uri_to_agfs_path(node_uri)
+        for name in self._NODE_PAYLOAD_NAMES:
+            try:
+                self._client.read(node_path + name)
+            except Exception as exc:
+                if self._is_not_found_error(exc):
+                    continue
+                raise
+            raise RuntimeError(
+                f"cannot acknowledge DELETE_CONTEXT while payload exists: {name}"
+            )
+
+    def _transition_delete_tombstone_to_acknowledging(
+        self,
+        event: OutboxEvent,
+        node_uri: str,
+    ) -> bool:
+        """Atomically publish the recoverable DELETE acknowledgement state."""
+
+        node_path = self._uri_to_agfs_path(node_uri)
+        tombstone_path = node_path + self._DELETE_TOMBSTONE_NAME
+        try:
+            raw = self._client.read(tombstone_path)
+        except Exception as exc:
+            if self._is_not_found_error(exc):
+                return False
+            raise
+
+        try:
+            marker = self._load_event_json(raw)
+        except (TypeError, ValueError) as exc:
+            raise RuntimeError("invalid durable delete tombstone") from exc
+        if (
+            marker.get("kind") != "DELETE_TOMBSTONE"
+            or marker.get("uri") != node_uri
+            or marker.get("delete_event_id") != event.event_id
+        ):
+            raise RuntimeError("durable delete tombstone does not match event")
+
+        status = marker.get("status", self._DELETE_TOMBSTONE_PENDING)
+        if status == self._DELETE_TOMBSTONE_ACKNOWLEDGING:
+            return True
+        if status != self._DELETE_TOMBSTONE_PENDING:
+            raise RuntimeError("durable delete tombstone has invalid status")
+
+        acknowledging = dict(marker)
+        acknowledging["status"] = self._DELETE_TOMBSTONE_ACKNOWLEDGING
+        temp_path = tombstone_path + f".tmp-{uuid.uuid4().hex}"
+        encoded = json.dumps(
+            acknowledging,
+            ensure_ascii=False,
+            indent=2,
+        ).encode("utf-8")
+        if getattr(event, "_outbox_processing_lease", None) is not None:
+            self._write_processing_file(tombstone_path, encoded, event, node_uri)
+            return True
+        self._client.write(temp_path, encoded)
+        try:
+            self._client.mv(temp_path, tombstone_path)
+        except Exception:
+            try:
+                self._client.rm(temp_path)
             except Exception:
                 pass
+            raise
+        return True
+
+    def _cleanup_empty_outbox_directory(self, node_uri: str) -> None:
+        """Remove an empty Outbox without recursively deleting the node."""
+
+        node_path = self._uri_to_agfs_path(node_uri)
+        outbox_dir = node_path + ".outbox"
+        try:
+            entries = self._client.ls(outbox_dir + "/")
+            remaining = [
+                entry
+                for entry in entries
+                if entry.get("name") not in {"", ".", ".."}
+            ]
+            if not remaining:
+                self._rm_if_present(outbox_dir, recursive=True)
+        except Exception as exc:
+            if self._is_not_found_error(exc):
+                return
+            raise
 
     def list_pending(self, account_id: str) -> list[tuple[str, "OutboxEvent"]]:
         """Scan AGFS for all pending OutboxEvents under an account.
@@ -779,12 +1163,17 @@ class OutboxStore:
         Scans /accounts/{account_id}/**/.outbox/*.json (excluding dlq/).
         Returns list of (node_uri, OutboxEvent) tuples.
         """
-        results = []
+        results: list[tuple[str, OutboxEvent]] = []
         prefix = self._mount_prefix + f"/accounts/{account_id}/"
         try:
             self._scan_outbox_recursive(prefix, results)
         except Exception:
             pass
+        if self._invalidate_lexical_scopes is not None:
+            try:
+                self._reconcile_lexical_queue(account_id, {event.event_id + ".json" for _, event in results})
+            except Exception:
+                logger.warning("Unable to reconcile lexical pending events for %s", account_id, exc_info=True)
         return sorted(results, key=lambda item: (item[1].created_at, item[1].event_id))
 
     def list_pending_events(self, references) -> list[tuple[str, "OutboxEvent"]]:
@@ -797,18 +1186,7 @@ class OutboxStore:
             self._collect_outbox_events(path, [{"name": event_id + ".json"}], results)
         return results
 
-    @staticmethod
-    def _load_event_json(raw) -> dict:
-        if isinstance(raw, (bytes, bytearray)):
-            raw = raw.decode("utf-8")
-        if not isinstance(raw, str):
-            raise TypeError("Outbox event content must be bytes or text")
-        data = json.loads(raw)
-        if not isinstance(data, dict):
-            raise ValueError("Outbox event content must be a JSON object")
-        return data
-
-    def count_unfinished(self, account_id: str | None = None) -> dict[str, int]:
+    def count_unfinished(self, account_id: str | None = None, *, event_type: str | None = None) -> dict[str, int]:
         """Count every live account Outbox event without claiming it.
 
         This deliberately differs from :meth:`list_pending`: active processing
@@ -818,14 +1196,7 @@ class OutboxStore:
         reporting a false idle state.
         """
 
-        if (
-            not isinstance(account_id, str)
-            or not account_id.strip()
-            or ".." in account_id
-            or "/" in account_id
-            or "\\" in account_id
-        ):
-            raise ValueError("account_id is invalid")
+        self._validate_account_id(account_id)
         counts = {"pending": 0, "processing": 0}
         prefix = self._mount_prefix + f"/accounts/{account_id}/"
         try:
@@ -834,11 +1205,22 @@ class OutboxStore:
             if self._is_not_found_error(exc):
                 return {"pending": 0, "processing": 0, "total": 0}
             raise
-        self._count_unfinished_entries(prefix, entries, counts)
+        self._count_unfinished_entries(prefix, entries, counts, event_type)
         counts["total"] = counts["pending"] + counts["processing"]
         return counts
 
-    def _count_unfinished_recursive(self, path: str, counts: dict[str, int]) -> None:
+    @staticmethod
+    def _validate_account_id(account_id: str | None) -> None:
+        if (
+            not isinstance(account_id, str)
+            or not account_id.strip()
+            or ".." in account_id
+            or "/" in account_id
+            or "\\" in account_id
+        ):
+            raise ValueError("account_id is invalid")
+
+    def _count_unfinished_recursive(self, path: str, counts: dict[str, int], event_type: str | None) -> None:
         try:
             entries = self._client.ls(path)
         except Exception as exc:
@@ -848,7 +1230,7 @@ class OutboxStore:
             ):
                 return
             raise
-        self._count_unfinished_entries(path, entries, counts)
+        self._count_unfinished_entries(path, entries, counts, event_type)
 
     @staticmethod
     def _is_resource_lock_directory(name: str) -> bool:
@@ -872,7 +1254,7 @@ class OutboxStore:
 
     @staticmethod
     def _is_atomic_resource_staging_directory(name: str) -> bool:
-        """Return whether ``name`` is a hidden atomic mutation tree."""
+        """Return whether ``name`` is a hidden atomic code publish tree."""
 
         if re.fullmatch(r"\.outbox-processing-[0-9a-f]{64}\.resource-mutation-lock(?:-[0-9a-f]{32})?", name):
             return True
@@ -890,6 +1272,7 @@ class OutboxStore:
         path: str,
         entries: list[dict],
         counts: dict[str, int],
+        event_type: str | None,
     ) -> None:
         """Walk an account tree and count live Outbox records exactly once."""
 
@@ -902,15 +1285,15 @@ class OutboxStore:
             is_dir = bool(entry.get("is_dir", entry.get("isDir", False)))
             child_path = path.rstrip("/") + "/" + name
             if is_dir and name == ".outbox":
-                self._count_unfinished_outbox(child_path, counts)
+                self._count_unfinished_outbox(child_path, counts, event_type)
             elif (
                 is_dir
-                and name not in {".outbox", ".outbox-done", ".write_operations"}
+                and name not in {".outbox", ".outbox-done", ".write_operations", LEXICAL_OUTBOX_DIR}
                 and not self._is_atomic_resource_staging_directory(name)
             ):
-                self._count_unfinished_recursive(child_path + "/", counts)
+                self._count_unfinished_recursive(child_path + "/", counts, event_type)
 
-    def _count_unfinished_outbox(self, outbox_path: str, counts: dict[str, int]) -> None:
+    def _count_unfinished_outbox(self, outbox_path: str, counts: dict[str, int], event_type: str | None) -> None:
         """Count pending and processing files, including locks and retries."""
 
         entries = self._client.ls(outbox_path + "/")
@@ -935,6 +1318,8 @@ class OutboxStore:
             data = self._load_event_json(raw)
             if data.get("event_id") != event_id:
                 raise ValueError("Outbox event id does not match its file name")
+            if event_type is not None and data.get("event_type") != event_type:
+                continue
             status = data.get("status", "PENDING")
             if status == "PROCESSING" or event_id in processing_ids:
                 counts["processing"] += 1
@@ -970,7 +1355,7 @@ class OutboxStore:
                 self._collect_outbox_events(child_path, ev_entries, results)
             elif (
                 is_dir
-                and name not in (".outbox", ".outbox-done", "dlq", ".write_operations")
+                and name not in (".outbox", ".outbox-done", "dlq", ".write_operations", LEXICAL_OUTBOX_DIR)
                 and not self._is_atomic_resource_staging_directory(str(name))
             ):
                 self._scan_outbox_recursive(child_path + "/", results)
@@ -1077,24 +1462,21 @@ class OutboxStore:
             node_uri: URI of the associated node
             next_retry_at: Optional datetime for scheduled retry (exponential backoff)
         """
+        self._reschedule(event, node_uri, next_retry_at, retry_increment=1)
+
+    def defer(self, event: OutboxEvent, node_uri: str, next_retry_at: datetime) -> None:
+        self._reschedule(event, node_uri, next_retry_at, retry_increment=0)
+        self.release(event, node_uri)
+
+    def _reschedule(self, event, node_uri, next_retry_at, *, retry_increment):
         self.ensure_processing_owned(event, node_uri)
         node_path = self._uri_to_agfs_path(node_uri)
         event_path = node_path + ".outbox/" + event.event_id + ".json"
-        event.retry_count += 1
+        event.retry_count += retry_increment
         event.status = "PENDING"
         if next_retry_at:
             event.next_retry_at = next_retry_at.isoformat()
-        data = json.dumps({
-            "event_id": event.event_id,
-            "event_type": event.event_type,
-            "uri": event.uri,
-            "payload": event.payload,
-            "status": event.status,
-            "retry_count": event.retry_count,
-            "created_at": event.created_at,
-            "next_retry_at": event.next_retry_at,
-        }, ensure_ascii=False, indent=2)
-        self._write_processing_file(event_path, data.encode("utf-8"), event, node_uri)
+        self._write_processing_file(event_path, serialize_outbox_event(event), event, node_uri, replace_existing=True)
 
     def try_acquire(
         self,
@@ -1132,6 +1514,16 @@ class OutboxStore:
         Returns:
             True if lock was acquired, False if already locked
         """
+        if (
+            event.event_type == EventType.DELETE_CONTEXT.value
+            and event.payload.get("durable_delete") is True
+        ):
+            # Durable DELETE acknowledgement may remove the tombstone.  Cancel
+            # every older UPSERT before the DELETE can be claimed so an
+            # in-flight stale write will fail its event-liveness check even
+            # after acknowledgement releases the URI.
+            self.cancel_pending_upserts(node_uri)
+
         node_path = self._uri_to_agfs_path(node_uri)
         processing_path = node_path + ".outbox/" + event.event_id + ".processing"
 

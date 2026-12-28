@@ -1,14 +1,4 @@
 #!/usr/bin/env python3
-# Copyright (c) 2026 Huawei Technologies Co., Ltd.
-# oGMemory is licensed under Mulan PSL v2.
-# You can use this software according to the terms and conditions of the Mulan PSL v2.
-# You may obtain a copy of Mulan PSL v2 at:
-#          http://license.coscl.org.cn/MulanPSL2
-# THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND,
-# EITHER EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT,
-# MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
-# See the Mulan PSL v2 for more details.
-
 """Storage backend benchmark: direct PostgreSQL (SQLContextFS etc.)
 
 Measures the same operations as bench_storage.py but connects directly
@@ -16,15 +6,13 @@ to PostgreSQL via SQLContextFS / SQLOutboxStore / SQLRelationStore,
 bypassing the AGFS server entirely.
 
 Usage:
-    OGMEM_BENCH_DSN="postgres://user:password@localhost:5432/ogmemory?sslmode=disable" \
-        PYTHONPATH=. python3 scripts/bench_sql_direct.py -o /tmp/bench_sql_direct.json
+    PYTHONPATH=. python3 scripts/bench_sql_direct.py -o /tmp/bench_sql_direct.json
 """
 
 from __future__ import annotations
 
 import argparse
 import json
-import os
 import sys
 import time
 import uuid
@@ -401,13 +389,11 @@ def main():
     parser = argparse.ArgumentParser(description="oG-Memory SQL direct benchmark")
     parser.add_argument(
         "--dsn",
-        default=os.getenv("OGMEM_BENCH_DSN"),
-        help="PostgreSQL connection string, or set OGMEM_BENCH_DSN",
+        default="postgres://dawnbreaker:!Ws20010207ws@localhost:5432/ogmemory?sslmode=disable",
+        help="PostgreSQL connection string",
     )
     parser.add_argument("-o", "--output", default="", help="Save results to JSON")
     args = parser.parse_args()
-    if not args.dsn:
-        parser.error("--dsn or OGMEM_BENCH_DSN is required")
 
     bench = SQLBenchmark(dsn=args.dsn)
     results = bench.run_all()

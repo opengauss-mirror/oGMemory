@@ -1,13 +1,5 @@
-# Copyright (c) 2026 Huawei Technologies Co., Ltd.
-# oGMemory is licensed under Mulan PSL v2.
-# You can use this software according to the terms and conditions of the Mulan PSL v2.
-# You may obtain a copy of Mulan PSL v2 at:
-#          http://license.coscl.org.cn/MulanPSL2
-# THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND,
-# EITHER EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT,
-# MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
-# See the Mulan PSL v2 for more details.
-
+# Copyright (c) 2026 Beijing Volcano Engine Technology Co., Ltd.
+# SPDX-License-Identifier: AGPL-3.0
 """Dynamic tool definition builder from SchemaRegistry.
 
 Generates OpenAI function calling tool definitions from schema metadata.
@@ -16,6 +8,8 @@ SchemaRegistry is the single source of truth for extraction tools.
 
 from logging import getLogger
 
+from core.dreaming_evidence import EVIDENCE_INPUT
+from core.dreaming_evidence import enabled as dreaming_enabled
 from core.errors import ToolCallProtocolError
 from core.models import CandidateMemory, ContextNode, RequestContext
 from core.validation import (
@@ -52,7 +46,7 @@ _FIELD_TYPE_JSON_SCHEMA = {
 _EXCLUDED_TOOL_FIELDS = {"provenance_ids"}
 
 # Schemas used by storage/internal flows, not by LLM extraction.
-_INTERNAL_MEMORY_TYPES = {"session_archive", "session_summary"}
+_INTERNAL_MEMORY_TYPES = {"session_archive", "session_summary", "fact"}
 _UPDATE_MEMORY_TYPES = {"profile", "entity", "preference", "pattern"}
 _TEXT_LIMITS = {"abstract": MAX_ABSTRACT_LEN, "overview": MAX_OVERVIEW_LEN,
                 "content": MAX_CONTENT_LEN}
@@ -122,6 +116,37 @@ def build_update_instruction(registry: SchemaRegistry, categories=None, *, inclu
     if any(schema.memory_type == "profile" and schema.is_single_file for schema in schemas):
         parts.append(_profile_snapshot_instruction(include_updates))
     return "\n\n".join(parts)
+
+
+_EVIDENCE_SCHEMA = {
+    "type": "array",
+    "description": (
+        "Record assertions grounded in verbatim user messages. Use the exact fact text in content "
+        "(without Markdown bullet syntax), or the full content for an indivisible memory. "
+        "Identify the actual subject and the source's relation to the claim. "
+        "Quote one user message verbatim. Omit assertions when a source or subject cannot be established."
+    ),
+    "items": {
+        "type": "object",
+        "properties": {
+            "claim": {"type": "string"},
+            "subject": {"type": "string"},
+            "quote": {"type": "string"},
+            "relation": {"type": "string", "enum": ["supports", "refutes", "unknown"]},
+            "slot": {"type": "string", "description": "Stable attribute identifier when supplied with a value."},
+            "value": {"type": "string", "description": "Value of the identified attribute."},
+            "valid_from": {"type": "string", "description": "Explicit ISO-8601 inclusive start, if stated."},
+            "valid_to": {"type": "string", "description": "Explicit ISO-8601 exclusive end, if stated."},
+            "effect": {"type": "string", "enum": ["correction", "revocation"],
+                       "description": "Use only for an explicit dated replacement or withdrawal."},
+            "retain": {"type": "boolean", "description": "The source explicitly asks to retain this fact."},
+            "durability": {"type": "string", "enum": ["long_term", "transient"],
+                           "description": "An explicitly ongoing constraint or explicitly short-lived fact."},
+        },
+        "required": ["claim", "subject", "quote", "relation"],
+        "additionalProperties": False,
+    },
+}
 
 
 def build_extraction_tools(registry: SchemaRegistry, *, include_updates: bool = True,
@@ -273,6 +298,10 @@ def build_extraction_tools(registry: SchemaRegistry, *, include_updates: bool = 
                 tool["input_schema"]["properties"]["update_activation"] = dict(descriptor)
                 tool["input_schema"]["required"].append("update_activation")
         tools.extend(incremental_tools)
+    if dreaming_enabled():
+        for tool in tools:
+            if tool["name"] != "extract_relation":
+                tool["input_schema"]["properties"][EVIDENCE_INPUT] = _EVIDENCE_SCHEMA
     return tools
 
 
@@ -292,6 +321,68 @@ def build_tool_to_category(registry: SchemaRegistry) -> dict[str, tuple[str, str
     }
 
 
+def _parse_incremental_snapshot(
+    tool_name: str,
+    tool_input: dict,
+    registry: SchemaRegistry,
+    *,
+    read_nodes: dict[str, ContextNode] | None,
+    ctx: RequestContext | None,
+    current_content: str | None,
+    activation_enabled: bool,
+    allow_whitespace_normalization: bool,
+    derive_missing_views: bool,
+    strict_append_dedup: bool,
+    validate_snapshot: bool,
+) -> tuple[str, str, CandidateMemory]:
+    incremental_input = dict(tool_input)
+    activation = incremental_input.pop("update_activation", None) if activation_enabled else None
+    assertions = incremental_input.pop(EVIDENCE_INPUT, None) if dreaming_enabled() else None
+    name, full_input = materialize_incremental_input(
+        tool_name, incremental_input, registry, read_nodes, ctx, current_content,
+        allow_whitespace_normalization=allow_whitespace_normalization,
+        derive_missing_views=derive_missing_views,
+        strict_append_dedup=strict_append_dedup,
+    )
+    if activation_enabled:
+        full_input["update_activation"] = activation
+    if assertions is not None:
+        full_input[EVIDENCE_INPUT] = assertions
+    parsed = parse_tool_call(name, full_input, registry, activation_enabled=activation_enabled)
+    if parsed is None:
+        raise ToolCallProtocolError("incremental update did not produce a schema-valid complete snapshot")
+    category, owner, candidate = parsed
+    if validate_snapshot:
+        try:
+            candidate = validate_candidate(candidate)
+        except Exception as exc:
+            raise ToolCallProtocolError("incremental update failed complete snapshot validation") from exc
+    attributed = validate_attribution(candidate, user_id=ctx.user_id if ctx else None)
+    if attributed.category != category or attributed.owner_scope != owner:
+        raise ToolCallProtocolError("incremental update cannot change the read target's attribution")
+    return category, owner, candidate
+
+
+def parse_fast_incremental_draft(
+    tool_name: str,
+    tool_input: dict,
+    registry: SchemaRegistry,
+    *,
+    read_nodes: dict[str, ContextNode] | None,
+    ctx: RequestContext,
+    current_content: str | None,
+    activation_enabled: bool,
+) -> CandidateMemory:
+    """Materialize a read-bound draft for Fast snapshot repair and validation."""
+    _, _, candidate = _parse_incremental_snapshot(
+        tool_name, tool_input, registry, read_nodes=read_nodes, ctx=ctx,
+        current_content=current_content, activation_enabled=activation_enabled,
+        allow_whitespace_normalization=True, derive_missing_views=True,
+        strict_append_dedup=True, validate_snapshot=False,
+    )
+    return candidate
+
+
 def parse_tool_call(
     tool_name: str,
     tool_input: dict,
@@ -301,6 +392,9 @@ def parse_tool_call(
     ctx: RequestContext | None = None,
     current_content: str | None = None,
     activation_enabled: bool = False,
+    allow_whitespace_normalization: bool = False,
+    derive_missing_views: bool = False,
+    strict_append_dedup: bool = False,
 ) -> tuple[str, str, CandidateMemory] | None:
     """Validate and parse a tool call using schema definitions.
 
@@ -314,28 +408,13 @@ def parse_tool_call(
         None if tool_name is unknown or validation fails
     """
     if tool_name in INCREMENTAL_TOOLS:
-        # Keep dev's strict edit validation unchanged: the graph-only descriptor
-        # is validated by the complete snapshot parser, not as an edit command.
-        incremental_input = dict(tool_input)
-        activation = incremental_input.pop("update_activation", None) if activation_enabled else None
-        name, full_input = materialize_incremental_input(
-            tool_name, incremental_input, registry, read_nodes, ctx, current_content,
+        return _parse_incremental_snapshot(
+            tool_name, tool_input, registry, read_nodes=read_nodes, ctx=ctx,
+            current_content=current_content, activation_enabled=activation_enabled,
+            allow_whitespace_normalization=allow_whitespace_normalization,
+            derive_missing_views=derive_missing_views, strict_append_dedup=strict_append_dedup,
+            validate_snapshot=True,
         )
-        if activation_enabled:
-            full_input["update_activation"] = activation
-        parsed = (parse_tool_call(name, full_input, registry, activation_enabled=True)
-                  if activation_enabled else parse_tool_call(name, full_input, registry))
-        if parsed is None:
-            raise ToolCallProtocolError("incremental update did not produce a schema-valid complete snapshot")
-        category, owner, candidate = parsed
-        try:
-            candidate = validate_candidate(candidate)
-        except Exception as exc:
-            raise ToolCallProtocolError("incremental update failed complete snapshot validation") from exc
-        attributed = validate_attribution(candidate, user_id=ctx.user_id if ctx else None)
-        if attributed.category != category or attributed.owner_scope != owner:
-            raise ToolCallProtocolError("incremental update cannot change the read target's attribution")
-        return category, owner, candidate
 
     # Find a compatible schema by tool_name
     schema = None
@@ -465,12 +544,23 @@ def parse_tool_call(
     target_uri = tool_input.get("target_uri", "")
     expected_version = tool_input.get("expected_version")
     if target_uri or expected_version is not None:
-        if (not _supports_read_target(schema)
-                or not isinstance(target_uri, str) or not target_uri.strip()
-                or type(expected_version) is not int or expected_version < 1
-                or not all(isinstance(tool_input.get(name), str) and tool_input[name].strip()
-                           for name in ("abstract", "overview", "content"))):
-            logger.warning("Invalid read target for tool %s", tool_name)
+        invalid_fields = []
+        if not _supports_read_target(schema):
+            invalid_fields.append("unsupported_category")
+        if not isinstance(target_uri, str) or not target_uri.strip():
+            invalid_fields.append("target_uri")
+        if type(expected_version) is not int or expected_version < 1:
+            invalid_fields.append("expected_version")
+        invalid_fields.extend(
+            name for name in ("abstract", "overview", "content")
+            if not isinstance(tool_input.get(name), str) or not tool_input[name].strip()
+        )
+        if invalid_fields:
+            logger.warning(
+                "Invalid read target for tool %s: invalid_fields=%s uri_present=%s version_type=%s",
+                tool_name, ",".join(invalid_fields), "target_uri" in tool_input,
+                type(expected_version).__name__,
+            )
             return None
 
     # Extract common fields for CandidateMemory
@@ -509,6 +599,11 @@ def parse_tool_call(
         if tool_stats:
             logger.debug(f"Included tool_stats for {tool_name}: {list(tool_stats.keys())}")
 
+    metadata = {}
+    if activation is not None:
+        metadata.update(update_activation=activation, update_activation_version="c1-integrated-activation-v1")
+    if dreaming_enabled() and isinstance(assertions := tool_input.get(EVIDENCE_INPUT), list):
+        metadata[EVIDENCE_INPUT] = assertions
     return (
         schema.memory_type,
         schema.owner_scope,
@@ -531,9 +626,7 @@ def parse_tool_call(
             target_uri=target_uri,
             expected_version=expected_version,
             **identity_fields,
-            metadata={"update_activation": activation,
-                      "update_activation_version": "c1-integrated-activation-v1"}
-            if activation is not None else {},
+            metadata=metadata,
         ),
     )
 

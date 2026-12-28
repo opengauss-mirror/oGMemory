@@ -1,13 +1,3 @@
-# Copyright (c) 2026 Huawei Technologies Co., Ltd.
-# oGMemory is licensed under Mulan PSL v2.
-# You can use this software according to the terms and conditions of the Mulan PSL v2.
-# You may obtain a copy of Mulan PSL v2 at:
-#          http://license.coscl.org.cn/MulanPSL2
-# THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND,
-# EITHER EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT,
-# MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
-# See the Mulan PSL v2 for more details.
-
 """Connection pool owned only by SQL lexical projections."""
 
 from __future__ import annotations
@@ -60,11 +50,11 @@ class LexicalConnectionPool:
             self._close(conn)
             return False
 
-    def _new_connection(self):
+    def open_connection(self, connection_string: str | None = None):
         kwargs = {}
         if self.connect_timeout_seconds is not None:
             kwargs["connect_timeout"] = self.connect_timeout_seconds
-        conn = self._connect(self.connection_string, **kwargs)
+        conn = self._connect(connection_string or self.connection_string, **kwargs)
         if self.session_statement_timeout_ms is not None:
             try:
                 with conn.cursor() as cur:
@@ -95,7 +85,7 @@ class LexicalConnectionPool:
                 self._active += 1
                 active_incremented = True
             if conn is None or not self._alive(conn):
-                conn = self._new_connection()
+                conn = self.open_connection()
             with self._condition:
                 self._borrowed.add(id(conn))
             return conn
@@ -108,13 +98,19 @@ class LexicalConnectionPool:
             raise
 
     def return_connection(self, conn) -> None:
+        self._release_connection(conn, discard=False)
+
+    def discard_connection(self, conn) -> None:
+        self._release_connection(conn, discard=True)
+
+    def _release_connection(self, conn, *, discard: bool) -> None:
         with self._condition:
             if id(conn) not in self._borrowed:
                 self._close(conn)
                 return
             self._borrowed.remove(id(conn))
             self._active -= 1
-            if self._closing or getattr(conn, "closed", 1) != 0:
+            if discard or self._closing or getattr(conn, "closed", 1) != 0:
                 self._close(conn)
             else:
                 self._idle.append(conn)

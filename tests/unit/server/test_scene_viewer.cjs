@@ -6,6 +6,7 @@ const vm = require('node:vm');
 
 const script = readFileSync(path.join(__dirname, '../../../server/memory_viewer_static/app.js'), 'utf8');
 const constants = script.slice(0, script.indexOf('const MONITOR_ICONS'));
+const migrationStateCode = script.slice(script.indexOf('function migrationTreeInvalidated()'), script.indexOf('function viewNeedsDirectory('));
 const sceneCode = script.slice(script.indexOf('function resetScenes()'), script.indexOf('function openRootDirectories()'));
 
 class Element {
@@ -35,6 +36,7 @@ function viewer() {
   const requests = [];
   const state = {
     accountId: 'acme', accountRequestId: 1, adminMode: true, view: 'memory',
+    migrationRevision: 0, treeMigrationRevision: 0,
     sceneRequestId: 0, sceneScopes: new Map(), scenes: [], sceneOffset: 0,
     searchTargets: new Map([
       ['all', { accountId: 'acme' }],
@@ -51,7 +53,7 @@ function viewer() {
     apiUrl: (url, params) => ({ url, params }),
     fetchJson: request => new Promise((resolve, reject) => requests.push({ request, resolve, reject })),
   });
-  vm.runInContext(constants + sceneCode, context);
+  vm.runInContext(constants + migrationStateCode + sceneCode, context);
   context.renderSceneScopes();
   return { context, state, requests, $ };
 }
@@ -110,6 +112,19 @@ test('scene refresh recovers after a temporary service failure', async () => {
   requests[1].resolve({ items: [scene('recovered')], total: 1, next_offset: null });
   await recovered;
   assert.equal(state.selectedSceneId, 'recovered');
+  assert.equal($('#scene-detail').hidden, false);
+});
+
+test('scene loading waits until the migration directory becomes current', async () => {
+  const { context, requests, state, $ } = viewer();
+  state.migrationRevision += 1;
+  await context.loadScenes();
+  assert.equal(requests.length, 0);
+  state.treeMigrationRevision = state.migrationRevision;
+  const loading = context.loadScenes();
+  requests[0].resolve({ items: [scene('new')], total: 1, next_offset: null });
+  await loading;
+  assert.equal(state.selectedSceneId, 'new');
   assert.equal($('#scene-detail').hidden, false);
 });
 

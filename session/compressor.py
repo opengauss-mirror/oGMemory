@@ -1,13 +1,3 @@
-# Copyright (c) 2026 Huawei Technologies Co., Ltd.
-# oGMemory is licensed under Mulan PSL v2.
-# You can use this software according to the terms and conditions of the Mulan PSL v2.
-# You may obtain a copy of Mulan PSL v2 at:
-#          http://license.coscl.org.cn/MulanPSL2
-# THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND,
-# EITHER EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT,
-# MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
-# See the Mulan PSL v2 for more details.
-
 """Session compression using LLM.
 
 Compresses conversation history into overview and abstract summaries.
@@ -75,7 +65,12 @@ class SessionCompressor:
         conversation = "\n".join(
             f"{msg.get('role', 'user')}: {msg.get('content', '')}" for msg in messages
         )
+        return SessionCompressor.compression_text_request(conversation, prev_overview, prev_abstract)
 
+    @staticmethod
+    def compression_text_request(
+        conversation: str, prev_overview: str = "", prev_abstract: str = "",
+    ) -> tuple[str, dict]:
         prev_section = ""
         if prev_overview or prev_abstract:
             prev_section = (

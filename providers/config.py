@@ -1,13 +1,3 @@
-# Copyright (c) 2026 Huawei Technologies Co., Ltd.
-# oGMemory is licensed under Mulan PSL v2.
-# You can use this software according to the terms and conditions of the Mulan PSL v2.
-# You may obtain a copy of Mulan PSL v2 at:
-#          http://license.coscl.org.cn/MulanPSL2
-# THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND,
-# EITHER EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT,
-# MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
-# See the Mulan PSL v2 for more details.
-
 """Provider configuration for ContextEngine.
 
 Centralized configuration for LLM and Embedder providers.
@@ -72,6 +62,8 @@ class ProviderConfig:
     opengauss_dimension: int = 1024
     opengauss_table_name: str = "vector_index"
     opengauss_pool_size: int = 5
+    sql_schema_connection_string: str | None = field(default=None, repr=False)
+    tenancy_enforce_db_isolation: bool = False
 
     # ChromaDB configuration
     chroma_persist_directory: str = ".chroma_data"
@@ -92,6 +84,9 @@ class ProviderConfig:
     # Embedding output dimension. In the current design this must stay aligned
     # with the vector-index schema dimension configured for persistence.
     embedding_dimension: int = 1024
+
+    # Embedding multimodal flag
+    embedding_multimodal: bool = False
 
     # Maximum characters sent for each OpenAI-compatible embedding input.
     embedding_max_input_chars: int = 30_000
@@ -124,6 +119,15 @@ class ProviderConfig:
     @classmethod
     def from_ogmem_config(cls, cfg: OgMemConfig) -> ProviderConfig:
         """Create a provider-focused projection from an OgMemConfig instance."""
+        from fs.sql_adapter.pool import sql_connections_match
+
+        vector_schema_dsn = cfg.vector_db_schema_connection_string
+        if not vector_schema_dsn and (
+            not cfg.sql_connection_string
+            or sql_connections_match(cfg.sql_connection_string, cfg.opengauss_connection_string)
+        ):
+            vector_schema_dsn = cfg.sql_schema_connection_string
+
         return cls(
             provider=cfg.provider,  # type: ignore
             openai_api_key=cfg.openai_api_key,
@@ -148,6 +152,8 @@ class ProviderConfig:
             opengauss_dimension=cfg.opengauss_dimension,
             opengauss_table_name=cfg.opengauss_table_name,
             opengauss_pool_size=cfg.opengauss_pool_size,
+            sql_schema_connection_string=vector_schema_dsn,
+            tenancy_enforce_db_isolation=cfg.tenancy_enforce_db_isolation,
             chroma_persist_directory=cfg.chroma_persist_directory,
             chroma_collection_name=cfg.chroma_collection_name,
             milvus_uri=cfg.milvus_uri,
@@ -158,6 +164,7 @@ class ProviderConfig:
             openai_embedding_base_url=cfg.openai_embedding_base_url,
             openai_embedding_api_key=cfg.openai_embedding_api_key,
             openai_embedding_api_key_command=cfg.openai_embedding_api_key_command,
+            embedding_multimodal=cfg.embedding_multimodal,
             embedding_max_input_chars=cfg.embedding_max_input_chars,
             embedding_batch_size=cfg.embedding_batch_size,
             embedding_dimension=cfg.opengauss_dimension,
@@ -206,16 +213,14 @@ class ProviderConfig:
         if ep == "volcengine":
             from providers.embedder.volcengine_embedder import VolcengineEmbedder
             api_key = self.effective_embedding_api_key() or os.environ.get("VOLC_API_KEY", "")
-            base_url = (
-                self.openai_embedding_base_url
-                or os.environ.get("VOLC_BASE_URL", "https://ark.cn-beijing.volces.com/api/coding/v3")
-            )
-            model = os.environ.get(
-                "VOLC_EMBEDDING_MODEL",
-                self.openai_embedding_model or "doubao-embedding-vision-250615",
-            )
+            base_url = (self.openai_embedding_base_url
+                        or os.environ.get("VOLC_BASE_URL", "https://ark.cn-beijing.volces.com/api/coding/v3"))
+            model = os.environ.get("VOLC_EMBEDDING_MODEL",
+                                   self.openai_embedding_model or "doubao-embedding-vision-250615")
             return VolcengineEmbedder(
-                api_key=api_key, model=model, base_url=base_url,
+                api_key=api_key,
+                model=model,
+                base_url=base_url,
                 dimension=self.opengauss_dimension or 1024,
             )
 
@@ -230,6 +235,7 @@ class ProviderConfig:
                     model=self.openai_embedding_model,
                     dimension=self.opengauss_dimension,
                     cache_max_size=self.cache_max_size,
+                    multimodal=self.embedding_multimodal,
                     max_input_chars=self.embedding_max_input_chars,
                     batch_size=self.embedding_batch_size,
                 )
@@ -238,6 +244,7 @@ class ProviderConfig:
                 base_url=emb_url,
                 model=self.openai_embedding_model,
                 dimension=self.opengauss_dimension,
+                multimodal=self.embedding_multimodal,
                 max_input_chars=self.embedding_max_input_chars,
                 batch_size=self.embedding_batch_size,
             )
@@ -325,6 +332,7 @@ class ProviderConfig:
             openai_embedding_base_url=self.openai_embedding_base_url,
             openai_embedding_api_key=self.openai_embedding_api_key,
             openai_embedding_api_key_command=self.openai_embedding_api_key_command,
+            embedding_multimodal=self.embedding_multimodal,
             embedding_max_input_chars=self.embedding_max_input_chars,
             embedding_batch_size=self.embedding_batch_size,
             vector_db_type=self.vector_db_type,

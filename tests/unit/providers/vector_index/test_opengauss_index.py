@@ -8,7 +8,9 @@ from unittest.mock import patch
 
 import pytest
 
+from core.lexical import lexical_text_digest
 from core.models import IndexRecord, SeedHit, TypedQuery
+from core.transcript_lexical import SEARCH_FIELD
 
 
 # Mock Json to just pass through the input value
@@ -24,6 +26,13 @@ class MockJson:
 
 
 @pytest.fixture(autouse=True)
+def tenant_context():
+    from core.tenant_scope import DBTenantScope, tenant_scope
+    with tenant_scope(DBTenantScope("test", "tenant_admin")):
+        yield
+
+
+@pytest.fixture(autouse=True)
 def mock_json_adapter():
     with patch("providers.vector_index.opengauss_index.Json", MockJson):
         yield
@@ -35,10 +44,18 @@ class MockCursor:
     def __init__(self):
         self.executed_sql: list[str] = []
         self.executed_params: list[tuple] = []
+        self.scope_settings = {}
+        self.scope_statements = []
         self.results: list[tuple | dict] = []  # Can be tuples or dicts (for RealDictCursor)
         self.rowcount = 0
 
     def execute(self, sql: str, params: tuple = None):
+        if sql.startswith("SET LOCAL app."):
+            self.scope_settings[sql.split()[2]] = params[0]
+            return
+        if sql.startswith("SELECT pg_advisory_xact_lock_shared") or sql.startswith("DO $$ DECLARE permitted"):
+            self.scope_statements.append(sql)
+            return
         self.executed_sql.append(sql)
         if params:
             self.executed_params.append(params)
@@ -152,8 +169,8 @@ class TestUpsert:
             uri="ctx://test/users/u1/memories/profile",
             level=0,
             text="Test abstract",
-            filters={"account_id": "test", "owner_space": "users/u1"},
-            metadata={"_embedding": [0.1] * 1536},
+            filters={"account_id": "test", "owner_space": "user:u1"},
+            metadata={"_embedding": [0.1] * 1536, "abstract": "Test abstract", "when": "2023-05-07"},
         )
 
         index.upsert([record])
@@ -162,7 +179,13 @@ class TestUpsert:
         # Implementation changed to MERGE INTO (openGauss compatible)
         assert "MERGE INTO" in mock_cursor.executed_sql[0]
         assert "t.account_id = s.account_id" in mock_cursor.executed_sql[0]
-        assert mock_cursor.executed_params[0][:2] == (record.id, "test")
+        params = mock_cursor.executed_params[0]
+        assert params[:2] == (record.id, "test")
+        assert params[5] == "[" + ",".join(["0.10000000"] * 1536) + "]"
+        assert params[7] == {
+            "abstract": "Test abstract", "when": "2023-05-07", SEARCH_FIELD: "",
+        }
+        assert record.metadata["_embedding"] == [0.1] * 1536
         update_clause = mock_cursor.executed_sql[0].split("WHEN MATCHED")[1].split("WHEN NOT MATCHED")[0]
         assert "account_id =" not in update_clause
         assert mock_conn.committed
@@ -191,7 +214,7 @@ class TestUpsert:
                 uri="ctx://test/users/u1/memories/profile",
                 level=i,
                 text=f"Text {i}",
-                filters={"account_id": "test", "owner_space": "users/u1"},
+                filters={"account_id": "test", "owner_space": "user:u1"},
                 metadata={"_embedding": [0.1] * 1536},
             )
             for i in range(3)
@@ -245,7 +268,7 @@ class TestUpsert:
             uri="ctx://test/users/u1/memories/profile",
             level=0,
             text="Test abstract",
-            filters={"account_id": "test", "owner_space": "users/u1"},
+            filters={"account_id": "test", "owner_space": "user:u1"},
             metadata={},  # Missing _embedding
         )
 
@@ -345,7 +368,7 @@ class TestSearch:
                 "level": 0,
                 "text": "Test abstract",
                 "metadata": {"context_type": "MEMORY", "category": "profile"},
-                "filters": {"owner_space": "users/u1", "account_id": "test"},
+                "filters": {"owner_space": "user:u1", "account_id": "test"},
                 "parent_uri": None,
                 "has_overview": True,
                 "has_content": True,
@@ -358,7 +381,7 @@ class TestSearch:
                 "level": 0,
                 "text": "Pref abstract",
                 "metadata": {"context_type": "MEMORY", "category": "preference"},
-                "filters": {"owner_space": "users/u1", "account_id": "test"},
+                "filters": {"owner_space": "user:u1", "account_id": "test"},
                 "parent_uri": None,
                 "has_overview": False,
                 "has_content": True,
@@ -382,7 +405,7 @@ class TestSearch:
             context_type="MEMORY",
             categories=["profile"],
             account_id="test",
-            owner_space="users/u1",
+            owner_space="user:u1",
             top_k=10,
         )
 
@@ -393,6 +416,7 @@ class TestSearch:
         assert results[0].uri == "ctx://test/users/u1/memories/profile"
         assert results[0].score == 0.85
         assert results[0].metadata["category"] == "profile"
+        assert results[0].metadata["abstract_digest"] == lexical_text_digest("Test abstract")
 
     @patch('providers.vector_index.opengauss_index.psycopg2')
     def test_search_generates_mock_vector_when_no_embedder(self, mock_psycopg2):
@@ -481,14 +505,14 @@ class TestSearch:
             context_type="MEMORY",
             categories=[],
             account_id="test",
-            owner_space="users/alice",
+            owner_space="user:alice",
             top_k=10,
         )
 
         index.search(query)
 
         sql = mock_cursor.executed_sql[0]
-        assert "COALESCE(owner_space, filters->>'owner_space') = %(f_owner_space)s" in sql
+        assert "owner_space = %(f_owner_space)s" in sql
 
 
 class TestCount:
@@ -684,7 +708,7 @@ class TestContextManager:
 @pytest.mark.parametrize(
     ("dialect", "first_statement"),
     [
-        ("opengauss", "CREATE TABLE IF NOT EXISTS vector_index"),
+        ("opengauss", "DO $$ BEGIN"),
         ("postgresql", "CREATE EXTENSION IF NOT EXISTS vector"),
     ],
 )
@@ -704,6 +728,9 @@ def test_shared_pool_dialect_selects_vector_bootstrap(monkeypatch, dialect, firs
     assert index.sql_dialect.name == dialect
     assert index._shared_pool is pool
     assert cursor.executed_sql[0].strip().startswith(first_statement)
+    if dialect == "opengauss":
+        assert "CREATE SCHEMA AUTHORIZATION" in cursor.executed_sql[0]
+        assert "CREATE TABLE IF NOT EXISTS vector_index" in cursor.executed_sql[1]
     assert any("embedding     vector(3)" in sql for sql in cursor.executed_sql)
     assert any("USING hnsw (embedding vector_cosine_ops)" in sql for sql in cursor.executed_sql)
     assert connection.committed
@@ -817,8 +844,8 @@ class TestAutoInit:
         OpenGaussVectorIndex("postgres://test")
 
         sql_commands = " ".join(mock_cursor.executed_sql)
-        assert "filters->>'account_id'" in sql_commands
-        assert "filters->>'owner_space'" in sql_commands
+        assert "account_id = %(account_id)s" in sql_commands
+        assert "owner_space = %(owner_space)s" in sql_commands
 
     @patch('providers.vector_index.opengauss_index.psycopg2')
     def test_auto_init_custom_table_name(self, mock_psycopg2):
@@ -953,3 +980,48 @@ class TestSQLInjectionProtection:
         for name in valid_names:
             index = OpenGaussVectorIndex("postgres://test", table_name=name)
             assert index._table_name == name
+
+
+def test_vector_batch_requests_scalar_queries_under_session_guard(monkeypatch):
+    from core.models import VectorSearchBranch
+    from providers.vector_index.opengauss_index import OpenGaussVectorIndex
+    from retrieval.vector_batch import try_vector_batch
+
+    index = OpenGaussVectorIndex.__new__(OpenGaussVectorIndex)
+    monkeypatch.setattr("fs.sql_adapter.session_mutation.active_session_guard", lambda: object())
+    requests = [VectorSearchBranch({}, 1)]
+    assert index.search_vector_batch([1.0], requests) is None
+    assert try_vector_batch(index, [1.0], requests) is None
+
+
+def test_vector_batch_keeps_filtered_branch_limits_and_order():
+    from core.models import VectorSearchBranch
+    from providers.vector_index.opengauss_index import OpenGaussVectorIndex
+
+    cursor = MockCursor()
+    cursor.results = [
+        dict(branch_id=i, uri=uri, score=score, text="", metadata={}, filters={})
+        for i, uri, score in [(0, "a", .8), (0, "b", .7), (2, "c", .4)]
+    ]
+    index = OpenGaussVectorIndex.__new__(OpenGaussVectorIndex)
+    index._table_name = "vector_index"
+    index._get_connection = lambda: MockConnection(cursor)
+    index._return_connection = lambda conn: None
+    scope = {"account_id": "test", "owner_space": ["agent:one"]}
+    requests = [
+        VectorSearchBranch({**scope, "context_type": "MEMORY"}, 2),
+        VectorSearchBranch({**scope, "context_type": "SKILL"}, 1),
+        VectorSearchBranch({**scope, "category": ["pattern"]}, 3, "ctx://test/agents/one/skills/"),
+    ]
+    result = index.search_vector_batch([1.0, 0.0], requests)
+    assert [[hit.uri for hit in branch] for branch in result] == [["a", "b"], [], ["c"]]
+    sql, = cursor.executed_sql
+    params, = cursor.executed_params
+    for i, request in enumerate(requests):
+        assert params[f"b{i}_f_account_id"] == "test"
+        assert params[f"b{i}_f_owner_space"] == ["agent:one"]
+        assert params[f"b{i}_topk"] == request.top_k
+    assert params["b2_parent_uri"] == requests[2].parent_uri
+    assert sql.count("ORDER BY embedding <=> %(qvec)s::vector") == 3
+    assert sql.count("embedding <=> %(qvec)s::vector AS _dist") == 3
+    assert sql.endswith("ORDER BY branch_id, _dist ASC")

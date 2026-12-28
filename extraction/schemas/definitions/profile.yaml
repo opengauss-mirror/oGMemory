@@ -1,9 +1,9 @@
 memory_type: profile
 version: "1.0"
 description: |
-  Extract individual user profile attributes: name, location, occupation,
-  background, relationships. Call once per distinct attribute.
-  Each attribute gets its own node (e.g., profile/name, profile/location).
+  Extract one complete user profile containing supported attributes: name,
+  location, occupation, background, and relationships. Call once with all
+  supported attributes together; the profile is stored in one fixed file.
   Do NOT extract: transient states, temporary preferences,
   specific events, or session-specific information.
 directory: "ctx://{{ account_id }}/users/{{ user_id }}/memories/profile"
@@ -15,7 +15,7 @@ fields:
   - name: routing_key
     type: string
     required: true
-    description: "Attribute identifier (lowercase, underscored, e.g., 'name', 'location', 'occupation', 'background')"
+    description: "Use 'identity' for a new profile; retain the stored routing key when updating an existing profile."
   - name: abstract
     type: string
     required: true

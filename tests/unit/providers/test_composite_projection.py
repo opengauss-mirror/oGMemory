@@ -1,7 +1,13 @@
+from types import SimpleNamespace
+from unittest.mock import Mock
+
 import pytest
 
+from core.lexical import HybridLexicalIndex
 from core.models import IndexRecord
-from providers.composite_index import CompositeProjectionWriter
+from core.tenant_scope import current_tenant_scope
+from providers.composite_index import CompositeProjectionWriter, create_projection_writer
+from providers.lexical_index import factory, register_lexical_provider
 
 
 class _Vector:
@@ -16,7 +22,7 @@ class _Vector:
             raise RuntimeError("vector failed")
         self.upserts.append(records)
 
-    def delete(self, ids):
+    def delete(self, ids, *, account_id=""):
         self.deletes.append(ids)
 
     def delete_account_data(self, account_id):
@@ -43,7 +49,7 @@ class _Lexical:
             raise RuntimeError("lexical failed")
         self.upserts.append(records)
 
-    def delete(self, ids):
+    def delete(self, ids, *, account_id=""):
         if self.delete_fail:
             raise RuntimeError("lexical delete failed")
         self.deletes.append(ids)
@@ -123,11 +129,36 @@ def test_invalidation_failure_does_not_mask_vector_error_or_skip_compensation():
     assert lexical.deletes == [["id-1"]]
 
 
+@pytest.mark.parametrize("vector_failure", [False, True], ids=["delete", "compensation"])
+def test_registered_legacy_delete_uses_tenant_scope(monkeypatch, vector_failure):
+    deletes = []
+
+    def delete(ids):
+        deletes.append((ids, current_tenant_scope().account_id))
+
+    lexical = Mock(spec=HybridLexicalIndex)
+    lexical.delete = delete
+    monkeypatch.setattr(factory, "_PROVIDERS", {})
+    register_lexical_provider("legacy", lambda config: lexical)
+    config = SimpleNamespace(retrieval_uses_lexical_projection=True, retrieval_lexical_provider="legacy")
+    writer = create_projection_writer(config, _Vector(fail=vector_failure))
+
+    if vector_failure:
+        with pytest.raises(RuntimeError, match="vector failed"):
+            writer.upsert([_record()])
+        lexical.upsert_many.assert_called_once()
+    else:
+        writer.delete(["id-1"], account_id="acct")
+
+    assert deletes == [(["id-1"], "acct")]
+    lexical.mark_all_scopes_dirty.assert_not_called()
+
+
 def test_delete_updates_both_projections():
     vector, lexical = _Vector(), _Lexical()
     writer = CompositeProjectionWriter(vector, lexical)
 
-    writer.delete(["id-1"])
+    writer.delete(["id-1"], account_id="acct")
 
     assert vector.deletes == [["id-1"]]
     assert lexical.deletes == [["id-1"]]
@@ -175,7 +206,7 @@ def test_takeover_keeps_successor_lexical_projection():
         def upsert_many(self, records):
             self.text = records[0].text
 
-        def delete(self, ids):
+        def delete(self, ids, *, account_id=""):
             self.text = None
 
     lexical = Lexical()

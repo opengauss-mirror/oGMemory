@@ -3,6 +3,7 @@
 import json
 from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
+from dataclasses import replace
 from datetime import timedelta
 from threading import Barrier, Event
 
@@ -123,4 +124,28 @@ def test_projection_guard_renews_and_publishes_from_owned_directory(monkeypatch)
         assert all(source.startswith(event._outbox_processing_lease.outbox_directory + "/.outbox-")
                    for source, _ in publications)
         store.mark_done(event, event.uri)
+    assert store.count_unfinished(ctx.account_id)["total"] == 0
+
+
+def test_named_resource_is_scanned_and_projected():
+    from tests.unit.fs.test_agfs_context_fs import _atomic_code_stack, _atomic_code_context, _atomic_code_node
+
+    client, fs, store = _atomic_code_stack()
+    client.api_base = "memory://named-resource"
+    ctx = _atomic_code_context()
+    node = replace(_atomic_code_node(), uri=f"ctx://{ctx.account_id}/resources/.outbox-processing-report.resource-mutation-lock-notes")
+    event = store.build_write_event(node)
+    fs.write_node_with_outbox(node, ctx, event)
+    assert fs.read_node(node.uri, ctx).content == node.content
+    pending = store.list_pending(ctx.account_id)
+    assert [(uri, value.event_id) for uri, value in pending] == [(node.uri, event.event_id)]
+    assert store.count_unfinished(ctx.account_id) == {"pending": 1, "processing": 0, "total": 1}
+    index = InMemoryVectorIndex(dimension=16)
+    stats = OutboxWorker(index, MockEmbedder(16), fs=fs).run_once(store, [ctx.account_id])
+    assert stats["succeeded"] == 1
+    expected = {record["id"]: record for record in event.payload["records"]}
+    assert set(index._records) == set(expected)
+    for record_id, actual in index._records.items():
+        assert (actual.uri, actual.level, actual.text) == tuple(
+            expected[record_id][field] for field in ("uri", "level", "text"))
     assert store.count_unfinished(ctx.account_id)["total"] == 0

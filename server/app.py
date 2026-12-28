@@ -1,14 +1,4 @@
 #!/usr/bin/env python3
-# Copyright (c) 2026 Huawei Technologies Co., Ltd.
-# oGMemory is licensed under Mulan PSL v2.
-# You can use this software according to the terms and conditions of the Mulan PSL v2.
-# You may obtain a copy of Mulan PSL v2 at:
-#          http://license.coscl.org.cn/MulanPSL2
-# THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND,
-# EITHER EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT,
-# MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
-# See the Mulan PSL v2 for more details.
-
 """oG-Memory Standalone HTTP Server.
 
 Exposes oG-Memory lifecycle methods as RESTful endpoints so that
@@ -29,21 +19,48 @@ import os
 import sys
 import threading
 import time
+from functools import partial
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from flask import Flask, jsonify, request
+from flask import Flask, g, jsonify, request
 from werkzeug.exceptions import RequestEntityTooLarge
 
+from billing.context import billing_scope, clear_quota_warning, get_quota_warning
+from billing.models import MeterKey, QuotaExceededError
 from core.errors import AccessDeniedError, NodeNotFoundError, ValidationError
-from core.write_contract import error_fields, normalize_write_result, write_http_status
 from core.logging_config import configure_third_party_loggers
+from core.write_contract import (
+    error_fields,
+    normalize_write_result,
+    public_write_result,
+    write_http_status,
+)
+from features.tool_result_externalization.store_base import (
+    ArtifactNotVisibleError,
+    ArtifactStoreUnavailableError,
+    ToolResultExternalizationDisabledError,
+)
+from memorybot.http import create_blueprint as create_memorybot_blueprint
 from perf.recorder import SpanEvent, clocks, get_recorder
 from providers.unified_config import get_config
 from server.auth import AuthenticationError, AuthorizationError, ControlPlaneDisabledError
+from server.billing_api import create_billing_blueprint
+from server.document_resource_api import create_document_resource_blueprint
+from server.document_resource_runtime import create_document_resource_runtime
+from server.mcp_security import with_untrusted_data_notice
+from server.mcp_tools import (
+    bound_tool_result_collection_response,
+    bound_tool_result_read_response,
+    check_retrieval_quota,
+    record_retrieval_usage,
+)
 from server.memory_service import MemoryService
 from server.memory_viewer import create_memory_viewer_blueprint
+from server.migration_api import create_migration_blueprint
+from server.migration_http import business_wsgi
 from server.scene_api import create_scene_blueprint
+from server.space_management import create_shared_search_blueprint
 from session.session_manager import SessionOperationInProgress
 
 logging.basicConfig(
@@ -64,10 +81,75 @@ _SKILL_UPLOAD_MIMETYPES = _SKILL_ZIP_MIMETYPES | {"multipart/form-data"}
 app.config["MAX_CONTENT_LENGTH"] = _MAX_HTTP_BODY_BYTES
 _service: MemoryService | None = None
 _service_lock = threading.Lock()
+_bot_service = None
+_bot_service_lock = threading.Lock()
+_operator_service = None
+_operator_service_lock = threading.Lock()
 _perf_emit_warned = False  # log first perf failure as WARNING, subsequent as DEBUG
 _MAX_TRACE_EVENT_BODY_BYTES = 64 * 1024
 _MAX_TRACE_EVENT_DEPTH = 64
 _MAX_TRACE_EVENT_NODES = 5_000
+_CODE_MEMORY_CANONICAL_FACADES = frozenset(
+    {
+        "register_code_workspace",
+        "sync_code_workspace",
+        "refresh_code_resource",
+        "upsert_code_resource",
+        "search_code_resources",
+        "read_focused_code_snippet",
+        "edit_code_file",
+    }
+)
+
+
+def _get_bot_service():
+    global _bot_service
+    if _bot_service is None:
+        with _bot_service_lock:
+            if _bot_service is None:
+                from memorybot.config import BotConfig
+                from memorybot.models import BotError
+
+                cfg = BotConfig.load(ogmem=get_config())
+                if not cfg.enabled:
+                    raise BotError(
+                        "DEPENDENCY_UNAVAILABLE", "请配置机器人开启", 503,
+                        {"reason": "BOT_DISABLED"},
+                    )
+                from memorybot.worker import create_service
+
+                _bot_service = create_service(_get_service(), cfg)
+    return _bot_service
+
+
+def _shutdown_bot_service():
+    global _bot_service
+    bot, _bot_service = _bot_service, None
+    if bot is not None:
+        bot.store.close()
+
+
+app.register_blueprint(create_memorybot_blueprint(_get_bot_service, inherit_upload_limit=False))
+atexit.register(_shutdown_bot_service)
+
+
+def _query_bool(value, *, default: bool = False) -> bool:
+    if value is None:
+        return default
+    normalized = str(value).strip().lower()
+    if normalized in {"1", "true", "yes", "on"}:
+        return True
+    if normalized in {"0", "false", "no", "off", ""}:
+        return False
+    raise ValueError("boolean query parameter is invalid")
+
+
+def _jsonify_tool_result_read(payload: dict):
+    """Preserve pagination metadata before a potentially large content field."""
+    return app.response_class(
+        app.json.dumps(payload, sort_keys=False),
+        mimetype="application/json",
+    )
 
 
 def _trace_event_shape_ok(value: object) -> bool:
@@ -92,8 +174,8 @@ def _get_service() -> MemoryService:
         with _service_lock:
             if _service is None:
                 cfg = get_config()
-                _service = MemoryService(config=cfg)
-                _service.start_extraction_recovery()
+                from server.service_factory import create_service
+                _service = create_service(cfg)
                 logger.info("MemoryService initialized (config loaded)")
                 # Attach to perf recorder so token snapshots work
                 try:
@@ -104,6 +186,9 @@ def _get_service() -> MemoryService:
     return _service
 
 
+app.wsgi_app = business_wsgi(app.wsgi_app, _get_service)
+
+
 def _shutdown_service() -> None:
     """Close the process-wide service once, if it was initialized."""
     global _service
@@ -111,7 +196,8 @@ def _shutdown_service() -> None:
     if service is None:
         return
     try:
-        service.shutdown()
+        from server.service_factory import close_service
+        close_service(service)
     except Exception:
         logger.exception("MemoryService shutdown failed")
 
@@ -119,24 +205,131 @@ def _shutdown_service() -> None:
 atexit.register(_shutdown_service)
 
 
-def _build_authenticated_context(params: dict):
+def _get_operator_service():
+    """Lazily build an OperatorService for the multimodal operator API.
+
+    Mirrors the lazy-init pattern of ``_get_service``. Built once per
+    process; subsequent calls return the same instance.
+    """
+    global _operator_service
+    if _operator_service is not None:
+        return _operator_service
+    with _operator_service_lock:
+        if _operator_service is not None:
+            return _operator_service
+        from extraction.operators import default_registry
+        from service.graph_service import GraphService
+        from service.operator_service import OperatorService
+
+        cfg = get_config()
+        if cfg.storage_backend == "sql":
+            from providers.graph_store import SQLGraphStore
+            store = SQLGraphStore(pool=_get_service()._get_shared_sql_pool())
+        else:
+            from providers.graph_store import MemoryGraphStore
+            store = MemoryGraphStore()
+        graph_service = GraphService(store)
+
+        # Register built-in operators (uses MockBackend by default; deployments
+        # can override by populating ``operators:`` in config/operators.yaml).
+        registry = default_registry()
+        try:
+            from extraction.operators.builtin import register_all_defaults
+            register_all_defaults(registry)
+        except Exception as exc:
+            logger.warning("Failed to register default operators: %s", exc)
+
+        # Optionally load operators from YAML if configured.
+        yaml_path = getattr(cfg, "operators_config_path", None) or "config/operators.yaml"
+        if os.path.exists(yaml_path):
+            try:
+                registry.load_from_config(yaml_path, override=True)
+            except Exception as exc:
+                logger.warning("Failed to load operators from %s: %s", yaml_path, exc)
+
+        _operator_service = OperatorService(
+            graph_service=graph_service,
+            registry=registry,
+        )
+        logger.info("OperatorService initialized (graph_store=%s)", type(store).__name__)
+        return _operator_service
+
+
+def _build_authenticated_context(
+    params: dict, *, include_agent_visibility: bool = True, require_role_control: bool = False,
+):
     svc = _get_service()
     auth = svc.get_auth_service()
-    identity = auth.resolve_identity(dict(request.headers)) if auth.role_control_active() else None
+    role_control_active = auth.role_control_active()
+    if require_role_control and not role_control_active:
+        raise ControlPlaneDisabledError("Billing requires account role control")
+    identity = None
+    if role_control_active:
+        resolver = auth.resolve_identity
+        if request.path.startswith("/api/v1/admin/"):
+            resolver = auth.resolve_control_plane_identity
+        identity = resolver(dict(request.headers))
+    if not include_agent_visibility:
+        return svc.build_context(params, identity=identity, include_agent_visibility=False)
     return svc.build_context(params, identity=identity)
+
+
+def _json_object_body() -> dict:
+    """Decode an adapter request only when its JSON root is an object."""
+
+    params = request.get_json(force=True, silent=True)
+    if params is None:
+        raise ValueError("request body must be a JSON object")
+    if not isinstance(params, dict):
+        raise ValueError("request body must be a JSON object")
+    return params
 
 
 def _error_response(exc: Exception):
     from core.errors import ConcurrentModificationError
+    from fs.sql_adapter.tenant_fence import AccountFenceBusyError
     from scene.config import ConfigRevisionError
+    from server.control_plane_store import IdentityMutationBusyError
+    from service.migration.maintenance import MaintenanceError
+    from service.operator_service import OperatorServiceBusyError
+
+    if isinstance(exc, MaintenanceError):
+        response = jsonify({"error": "migration_maintenance", "message": str(exc), "retryable": True})
+        response.headers["Retry-After"] = "5"
+        return response, 503
+
+    if isinstance(exc, OperatorServiceBusyError):
+        return jsonify({"error": str(exc), "retryable": True}), 429
+
+    if isinstance(exc, QuotaExceededError):
+        return jsonify({
+            "error": str(exc),
+            "code": exc.error_code,
+            "quota": exc.decision.to_status_dict(),
+        }), exc.http_status
 
     if isinstance(exc, RequestEntityTooLarge):
         return jsonify({"error": exc.description}), 413
     if isinstance(exc, AuthenticationError):
         return jsonify({"error": str(exc)}), 401
+    if isinstance(exc, (IdentityMutationBusyError, AccountFenceBusyError)):
+        response = jsonify({"error": str(exc), "retryable": True})
+        response.headers["Retry-After"] = "1"
+        return response, 503
     if isinstance(exc, ControlPlaneDisabledError):
         return jsonify({"error": str(exc)}), 503
-    if isinstance(exc, (FileNotFoundError, NodeNotFoundError)):
+    if isinstance(exc, ArtifactStoreUnavailableError):
+        return jsonify({
+            "ok": False,
+            "error": "tool_result_artifact_store_unavailable",
+            "retryable": True,
+        }), 503
+    if isinstance(exc, (
+        FileNotFoundError,
+        NodeNotFoundError,
+        ArtifactNotVisibleError,
+        ToolResultExternalizationDisabledError,
+    )):
         return jsonify({"error": str(exc)}), 404
     if isinstance(exc, FileExistsError):
         return jsonify({"error": str(exc)}), 409
@@ -160,8 +353,17 @@ def _error_response(exc: Exception):
 app.register_blueprint(
     create_memory_viewer_blueprint(_get_service, _build_authenticated_context, _error_response)
 )
+app.register_blueprint(create_billing_blueprint(
+    _get_service, partial(_build_authenticated_context, require_role_control=True), _error_response,
+))
+app.register_blueprint(create_migration_blueprint(_get_service))
 app.register_blueprint(
     create_scene_blueprint(_get_service, _build_authenticated_context, _error_response)
+)
+app.register_blueprint(
+    create_document_resource_blueprint(
+        lambda: create_document_resource_runtime(get_config()), _error_response
+    )
 )
 
 
@@ -175,10 +377,15 @@ def _lifecycle_result_ok(result: dict) -> bool:
 
 
 def _lifecycle_result_response(result: dict):
-    return jsonify(result), _lifecycle_result_status(result)
+    response = jsonify(public_write_result(result))
+    if (result.get("error_detail") or {}).get("code") == "MIGRATION_MAINTENANCE":
+        response.headers["Retry-After"] = "5"
+    return response, _lifecycle_result_status(result)
 
 
 def _lifecycle_error_response(exc: Exception, params: dict):
+    if isinstance(exc, QuotaExceededError):
+        return _error_response(exc)
     response, status = _error_response(exc)
     fields = error_fields(exc, str(params.get("clientRequestId") or params.get("client_request_id") or ""))
     if fields["error_detail"]["code"] != "WRITE_INTERNAL_ERROR":
@@ -186,11 +393,19 @@ def _lifecycle_error_response(exc: Exception, params: dict):
     result = normalize_write_result({**response.get_json(), **fields, "ok": False,
                                      "accepted": False, "http_status": status},
                                     fields["error_detail"]["request_id"])
-    return jsonify(result), status
+    output = jsonify(public_write_result(result))
+    if "Retry-After" in response.headers:
+        output.headers["Retry-After"] = response.headers["Retry-After"]
+    return output, status
 
 
 @app.errorhandler(RequestEntityTooLarge)
 def _handle_request_entity_too_large(exc: RequestEntityTooLarge):
+    return _error_response(exc)
+
+
+@app.errorhandler(SessionOperationInProgress)
+def _handle_session_operation_in_progress(exc: SessionOperationInProgress):
     return _error_response(exc)
 
 
@@ -220,6 +435,29 @@ def _skill_request_data():
     if not data:
         raise ValueError("skill archive is empty")
     return data
+
+
+@app.before_request
+def _enter_http_billing_scope():
+    clear_quota_warning()
+    cm = billing_scope(transport="http")
+    cm.__enter__()
+    g._billing_scope_cm = cm
+
+
+@app.after_request
+def _attach_billing_quota_headers(response):
+    if get_quota_warning():
+        response.headers["X-OGMem-Quota-Warning"] = "credit_quota_warning"
+    return response
+
+
+@app.teardown_request
+def _exit_http_billing_scope(_exc):
+    clear_quota_warning()
+    cm = g.pop("_billing_scope_cm", None)
+    if cm is not None:
+        cm.__exit__(None, None, None)
 
 
 @app.before_request
@@ -373,6 +611,9 @@ def _emit_perf_stage(
 # Routes
 # ---------------------------------------------------------------------------
 
+app.register_blueprint(create_shared_search_blueprint(_get_service, _error_response))
+
+
 @app.route("/api/v1/compose", methods=["POST"])
 def handle_compose():
     """Search memory, return systemPromptAddition for the current turn."""
@@ -489,7 +730,7 @@ def handle_write_request_status(session_id, client_request_id=None):
         params[camel] = params.get(camel) or params.get(snake) or request.headers.get(header)
     try:
         params["_ctx"] = _build_authenticated_context(params)
-        return jsonify(_get_service().get_write_request_status(params))
+        return jsonify(public_write_result(_get_service().get_write_request_status(params)))
     except Exception as exc:
         return _error_response(exc)
 
@@ -512,7 +753,7 @@ def _memory_tool_integer(params: dict, name: str, default: int) -> int:
 def handle_query_memory():
     """Expose the native read-only oGMemory query contract over HTTP."""
 
-    from server.mcp_tools import query_memory
+    from server.memory_search_gateway import query_memory
 
     try:
         params, ctx = _memory_tool_request()
@@ -546,6 +787,8 @@ def handle_read_memory():
                 _get_service(),
                 uri=params.get("uri", ""),
                 unit_key=params.get("unit_key"),
+                owner_agent_id=params.get("owner_agent_id"),
+                owner_scope=params.get("owner_scope"),
                 level=params.get("level", "all"),
                 max_chars=_memory_tool_integer(params, "max_chars", 12000),
                 session_id=params.get("sessionId") or params.get("session_id"),
@@ -569,18 +812,19 @@ def handle_write_memory():
         service = _get_service()
         if not mcp_write_tools_enabled(service._cfg):
             raise PermissionError("memory write tools are disabled")
-        return jsonify(
-            write_memory(
-                service,
-                text=params.get("text"),
-                session_id=params.get("sessionId") or params.get("session_id"),
-                agent_id=ctx.agent_id,
-                client_request_id=params.get("client_request_id"),
-                force_extract=_parse_boolean(params.get("force_extract"), "force_extract"),
-                wait=_parse_boolean(params.get("wait"), "wait"),
-                request_context=ctx,
-            )
+        result = write_memory(
+            service,
+            text=params.get("text"),
+            session_id=params.get("sessionId") or params.get("session_id"),
+            agent_id=ctx.agent_id,
+            client_request_id=params.get("client_request_id"),
+            force_extract=_parse_boolean(params.get("force_extract"), "force_extract"),
+            wait=_parse_boolean(params.get("wait"), "wait"),
+            request_context=ctx,
         )
+        if (result.get("error_detail") or {}).get("code") == "MIGRATION_MAINTENANCE":
+            return _lifecycle_result_response(result)
+        return jsonify(result)
     except Exception as exc:
         return _error_response(exc)
 
@@ -660,6 +904,19 @@ def handle_ingest_batch():
             after = rec.snapshot_tokens()
             tokens, cost, source = rec.finalize_tokens(after, before)
             _emit_perf_stage("ingest_batch", params, before, started_at, wall_start, cpu_start, False, f"{type(exc).__name__}: {exc}", tokens, cost, source)
+        return _error_response(exc)
+
+
+@app.route("/api/v1/govern_first_view_tool_result", methods=["POST"])
+def handle_govern_first_view_tool_result():
+    """Rewrite a trusted adapter ToolResult before its first model request."""
+    params = request.get_json(force=True, silent=True) or {}
+    try:
+        ctx = _build_authenticated_context(params)
+        params["_ctx"] = ctx
+        return jsonify(_get_service().govern_first_view_tool_result(params))
+    except Exception as exc:
+        logger.error("first-view tool-result governance failed: %s", exc, exc_info=True)
         return _error_response(exc)
 
 
@@ -744,6 +1001,127 @@ def handle_bootstrap():
             after = rec.snapshot_tokens()
             tokens, cost, source = rec.finalize_tokens(after, before)
             _emit_perf_stage("bootstrap", params, before, started_at, wall_start, cpu_start, False, f"{type(exc).__name__}: {exc}", tokens, cost, source)
+        return _error_response(exc)
+
+
+@app.route("/api/v1/resources/code/refresh", methods=["POST"])
+def handle_code_resource_refresh():
+    """Accept deterministic refresh or missing-file cleanup for one code file."""
+    try:
+        params = _json_object_body()
+        ctx = _build_authenticated_context(params)
+        params["_ctx"] = ctx
+        return jsonify(_get_service().refresh_code_resource(params))
+    except Exception as exc:
+        logger.error(
+            "code resource refresh failed type=%s",
+            type(exc).__name__,
+        )
+        return _error_response(exc)
+
+
+@app.route("/api/v1/resources/code/sync/registrations", methods=["POST"])
+def handle_code_workspace_registration():
+    """Register a code workspace without returning its local path."""
+    try:
+        params = _json_object_body()
+        ctx = _build_authenticated_context(params)
+        params["_ctx"] = ctx
+        return jsonify(_get_service().register_code_workspace(params))
+    except Exception as exc:
+        logger.error("code workspace registration failed type=%s", type(exc).__name__)
+        return _error_response(exc)
+
+
+@app.route("/api/v1/resources/code/sync", methods=["POST"])
+def handle_code_workspace_sync():
+    """Run an explicit registered-workspace sync through its canonical service."""
+    try:
+        params = _json_object_body()
+        ctx = _build_authenticated_context(params)
+        params["_ctx"] = ctx
+        return jsonify(_get_service().sync_code_workspace(params))
+    except Exception as exc:
+        logger.error("code workspace sync failed type=%s", type(exc).__name__)
+        return _error_response(exc)
+
+
+@app.route("/api/v1/resources/code/upsert", methods=["POST"])
+def handle_code_resource_upsert():
+    """Refresh one code path through the existing lifecycle facade."""
+    try:
+        params = _json_object_body()
+        ctx = _build_authenticated_context(params)
+        params["_ctx"] = ctx
+        return jsonify(_get_service().upsert_code_resource(params))
+    except Exception as exc:
+        logger.error("code resource upsert failed type=%s", type(exc).__name__)
+        return _error_response(exc)
+
+
+@app.route("/api/v1/resources/code/search", methods=["POST"])
+def handle_code_resource_search():
+    """Search only imported code resources through active retrieval."""
+    try:
+        params = _json_object_body()
+        ctx = _build_authenticated_context(params)
+        params["_ctx"] = ctx
+        return jsonify(_get_service().search_code_resources(params))
+    except Exception as exc:
+        logger.error("code resource search failed type=%s", type(exc).__name__)
+        return _error_response(exc)
+
+
+@app.route("/api/v1/resources/code/snippet", methods=["POST"])
+def handle_code_resource_snippet():
+    """Return bounded evidence for one exact imported code URI."""
+    try:
+        params = _json_object_body()
+        ctx = _build_authenticated_context(params)
+        params["_ctx"] = ctx
+        return jsonify(_get_service().read_focused_code_snippet(params))
+    except Exception as exc:
+        logger.error("code resource snippet failed type=%s", type(exc).__name__)
+        return _error_response(exc)
+
+
+@app.route("/api/v1/tool_output_original", methods=["POST"])
+def handle_tool_output_original():
+    """Return the current agent's stored original tool output."""
+    params = request.get_json(force=True, silent=True) or {}
+    try:
+        ctx = _build_authenticated_context(params)
+        params["_ctx"] = ctx
+        result = _get_service().read_tool_output_original(params)
+        return jsonify(with_untrusted_data_notice(result))
+    except Exception as exc:
+        logger.error("tool_output_original failed: %s", exc, exc_info=True)
+        return _error_response(exc)
+
+
+@app.route("/api/v1/filter_read", methods=["POST"])
+def handle_filter_read():
+    """Filter a complete Read result and return a bounded replacement."""
+    params = request.get_json(force=True, silent=True) or {}
+    try:
+        ctx = _build_authenticated_context(params)
+        params["_ctx"] = ctx
+        return jsonify(_get_service().filter_read(params))
+    except Exception as exc:
+        logger.error("filter_read failed: %s", exc, exc_info=True)
+        return _error_response(exc)
+
+
+@app.route("/api/v1/filter_bash", methods=["POST"])
+def handle_filter_bash():
+    """Filter supported Bash output without executing the command."""
+    params = request.get_json(force=True, silent=True) or {}
+    try:
+        ctx = _build_authenticated_context(params)
+        params["_ctx"] = ctx
+        return jsonify(_get_service().filter_bash(params))
+    except Exception as exc:
+        logger.error("filter_bash failed: %s", exc, exc_info=True)
         return _error_response(exc)
 
 
@@ -958,7 +1336,10 @@ def handle_skill_file(name: str, file_path: str):
         ctx = _build_authenticated_context({
             "agentId": request.args.get("agent_id") or request.headers.get("X-Agent-ID")
         })
-        return jsonify(_get_service().read_managed_skill_file(ctx, name, file_path))
+        service = _get_service()
+        check_retrieval_quota(service, ctx)
+        payload = service.read_managed_skill_file(ctx, name, file_path)
+        return jsonify(record_retrieval_usage(service, ctx, payload, stage="http.read_skill_file"))
     except Exception as exc:
         return _error_response(exc)
 
@@ -1060,16 +1441,19 @@ def handle_trace_event():
     except (AuthenticationError, AuthorizationError, PermissionError, ValueError) as exc:
         return _error_response(exc)
 
-    trace_result = svc.add_session_trace(
-        {
-            "_ctx": ctx,
-            "eventId": event_id,
-            "sessionId": session_id,
-            "hookType": canonical_type,
-            "eventTime": event_data.get("timestamp"),
-            "event": event,
-        }
-    )
+    try:
+        trace_result = svc.add_session_trace(
+            {
+                "_ctx": ctx,
+                "eventId": event_id,
+                "sessionId": session_id,
+                "hookType": canonical_type,
+                "eventTime": event_data.get("timestamp"),
+                "event": event,
+            }
+        )
+    except QuotaExceededError as exc:
+        return _error_response(exc)
     if not trace_result.get("ok"):
         status = 503 if trace_result.get("retryable", True) else 400
         return jsonify(trace_result), status
@@ -1193,9 +1577,22 @@ def handle_get_session(session_id):
     params["sessionId"] = session_id
     svc = _get_service()
     ctx = _build_authenticated_context(params)
-    mgr = svc.get_session_manager()
+    mgr = svc.get_session_manager(ctx)
     result = mgr.get_session(session_id, ctx)
     return jsonify(result)
+
+
+@app.route("/api/v1/sessions/<session_id>", methods=["DELETE"])
+def handle_delete_session(session_id):
+    """Delete one Agent Session and all of its oGMemory-owned resources."""
+    try:
+        params = request.get_json(force=False, silent=True) or {}
+        params["sessionId"] = session_id
+        svc = _get_service()
+        params["_ctx"] = _build_authenticated_context(params)
+        return _lifecycle_result_response(svc.delete_session(params))
+    except Exception as exc:
+        return _error_response(exc)
 
 
 @app.route("/api/v1/sessions/<session_id>/commit", methods=["POST"])
@@ -1203,11 +1600,106 @@ def handle_commit_session(session_id):
     """Commit session: archive + extract memories."""
     params = request.get_json(force=True, silent=True) or {}
     params["sessionId"] = session_id
-    svc = _get_service()
-    ctx = _build_authenticated_context(params)
-    params["_ctx"] = ctx
-    result = svc.commit_session_buffer(params)
-    return _lifecycle_result_response(result)
+    try:
+        params["_ctx"] = _build_authenticated_context(params)
+        return _lifecycle_result_response(_get_service().commit_session_buffer(params))
+    except Exception as exc:
+        return _lifecycle_error_response(exc, params)
+
+
+@app.route("/api/v1/sessions/<session_id>/tool-results", methods=["GET"])
+def handle_list_tool_results(session_id):
+    """List verified tool-result artifacts without reading their bodies."""
+    try:
+        params = {key: value for key, value in request.args.items()}
+        params["sessionId"] = session_id
+        svc = _get_service()
+        if not getattr(svc._cfg, "tool_result_externalization_enabled", False):
+            raise ToolResultExternalizationDisabledError(
+                "tool-result externalization is disabled"
+            )
+        params["_ctx"] = _build_authenticated_context(params)
+        payload = svc.list_tool_result_artifacts(params)
+        payload = bound_tool_result_collection_response(
+            payload,
+            "artifacts",
+            svc._cfg.tool_result_http_max_response_chars,
+        )
+        return jsonify(payload)
+    except Exception as exc:
+        return _error_response(exc)
+
+
+@app.route(
+    "/api/v1/sessions/<session_id>/tool-results/<artifact_id>",
+    methods=["GET"],
+)
+def handle_read_tool_result(session_id, artifact_id):
+    """Read a bounded UTF-8 byte range from one artifact."""
+    try:
+        params = {key: value for key, value in request.args.items()}
+        params.update({"sessionId": session_id, "artifactId": artifact_id})
+        svc = _get_service()
+        if not getattr(svc._cfg, "tool_result_externalization_enabled", False):
+            raise ToolResultExternalizationDisabledError(
+                "tool-result externalization is disabled"
+            )
+        full = _query_bool(params.pop("full", None))
+        response_limit = svc._cfg.tool_result_http_max_response_chars
+        requested_length = response_limit if full else int(
+            params.get("length_bytes", svc._cfg.tool_result_read_default_bytes)
+        )
+        if requested_length < 1:
+            raise ValueError("length_bytes must be positive")
+        params["length_bytes"] = min(
+            response_limit if full else requested_length,
+            response_limit,
+        )
+        if full:
+            params["offset_bytes"] = 0
+        params["_ctx"] = _build_authenticated_context(params)
+        payload = svc.read_tool_result_artifact(params)
+        payload = bound_tool_result_read_response(payload, response_limit)
+        payload = svc.attest_tool_result_source(payload, params["_ctx"])
+        return _jsonify_tool_result_read(payload)
+    except Exception as exc:
+        return _error_response(exc)
+
+
+@app.route("/api/v1/sessions/<session_id>/tool-results/search", methods=["POST"])
+def handle_search_tool_results(session_id):
+    """Search bounded relevant chunks without injecting complete artifacts."""
+    try:
+        params = request.get_json(force=True, silent=True) or {}
+        params["sessionId"] = session_id
+        svc = _get_service()
+        if not getattr(svc._cfg, "tool_result_externalization_enabled", False):
+            raise ToolResultExternalizationDisabledError(
+                "tool-result externalization is disabled"
+            )
+        top_k = int(params.get("top_k", svc._cfg.tool_result_search_top_k))
+        if top_k < 1 or top_k > 20:
+            raise ValueError("top_k must be between 1 and 20")
+        response_limit = svc._cfg.tool_result_http_max_response_chars
+        max_chars = int(params.get("max_chars", 20_000))
+        if max_chars < 1:
+            raise ValueError("max_chars must be positive")
+        params["top_k"] = top_k
+        params["max_chars"] = min(max_chars, response_limit)
+        params["_ctx"] = _build_authenticated_context(params)
+        payload = svc.search_tool_result_artifacts(params)
+        payload = bound_tool_result_collection_response(
+            payload,
+            "results",
+            response_limit,
+        )
+        payload["results"] = [
+            svc.attest_tool_result_source(row, params["_ctx"])
+            for row in payload.get("results", [])
+        ]
+        return jsonify(payload)
+    except Exception as exc:
+        return _error_response(exc)
 
 
 @app.route("/api/v1/sessions/<session_id>/context", methods=["GET"])
@@ -1217,15 +1709,33 @@ def handle_get_session_context(session_id):
     params = {k: v for k, v in request.args.items()}
     params["sessionId"] = session_id
     svc = _get_service()
-    ctx = _build_authenticated_context(params)
-    mgr = svc.get_session_manager()
-    result = mgr.get_context(session_id, token_budget, ctx)
-    return jsonify(result)
+    try:
+        ctx = _build_authenticated_context(params)
+        svc._billing_check_quota(ctx, MeterKey.OP_MEMORY_READ)
+        mgr = svc.get_session_manager(ctx)
+        result = mgr.get_context(session_id, token_budget, ctx)
+        svc._billing_record(
+            meter_key=MeterKey.OP_MEMORY_READ,
+            stage="session_context",
+            ctx=ctx,
+            input_units=1,
+            unit_name="call",
+            metadata={"session_id": session_id, "token_budget": token_budget},
+        )
+        return jsonify(result)
+    except Exception as exc:
+        return _error_response(exc)
 
 
 # Generic dispatch endpoint (for forward-compat with new methods)
 @app.route("/api/v1/call/<method>", methods=["POST"])
 def handle_call(method: str):
+    if (
+        method in {"delete_session", "get_billing_service"}
+        or method.startswith("_")
+        or method in _CODE_MEMORY_CANONICAL_FACADES
+    ):
+        return jsonify({"error": f"unknown method: {method}"}), 404
     svc = _get_service()
     handler = getattr(svc, method, None)
     if handler is None or not callable(handler):
@@ -1241,14 +1751,30 @@ def handle_call(method: str):
         return _error_response(exc)
 
 
-@app.route("/api/v1/admin/accounts", methods=["GET"])
+def _identity_page_params():
+    if not any(name in request.args for name in ("limit", "after", "q")):
+        return {}
+    limit = int(request.args.get("limit", 20))
+    after = request.args.get("after", "")
+    query = request.args.get("q", "").strip()
+    if not 1 <= limit <= 100 or len(after) > 128 or len(query) > 128:
+        raise ValueError("Invalid identity page parameters")
+    return {"limit": limit, "after": after, "q": query}
+
+
+@app.route("/api/v1/admin/accounts", methods=["GET", "POST"])
 def handle_admin_accounts():
     svc = _get_service()
     try:
         if not svc.get_auth_service().role_control_active():
             raise ControlPlaneDisabledError("Admin API is unavailable when role control is disabled")
         ctx = _build_authenticated_context({})
-        return jsonify(svc.get_tenant_admin_service().list_accounts(ctx))
+        admin = svc.get_tenant_admin_service()
+        if request.method == "GET":
+            return jsonify(admin.list_accounts(ctx, **_identity_page_params()))
+        body = _json_object_body()
+        result = admin.create_account(ctx, body.get("account_id"), body.get("admin_user_id"))
+        return jsonify(result), 201, {"Cache-Control": "no-store"}
     except Exception as exc:
         return _error_response(exc)
 
@@ -1259,8 +1785,47 @@ def handle_admin_account(account_id):
     try:
         if not svc.get_auth_service().role_control_active():
             raise ControlPlaneDisabledError("Admin API is unavailable when role control is disabled")
-        ctx = _build_authenticated_context({})
+        ctx = _build_authenticated_context({}, include_agent_visibility=False)
         return jsonify(svc.get_tenant_admin_service().get_account(ctx, account_id))
+    except Exception as exc:
+        return _error_response(exc)
+
+
+@app.post("/api/v1/admin/accounts/<account_id>/suspend")
+def handle_suspend_account(account_id):
+    svc = _get_service()
+    try:
+        if not svc.get_auth_service().role_control_active():
+            raise ControlPlaneDisabledError("Admin API is unavailable when role control is disabled")
+        ctx = _build_authenticated_context({}, include_agent_visibility=False)
+        result = svc.get_tenant_admin_service().suspend_account(ctx, account_id)
+        if svc._code_retrieval_service is not None:
+            svc._code_retrieval_service.invalidate(account_id)
+        return jsonify(result)
+    except Exception as exc:
+        return _error_response(exc)
+
+
+@app.delete("/api/v1/admin/accounts/<account_id>")
+def handle_delete_account(account_id):
+    try:
+        svc = _get_service()
+        if not svc.get_auth_service().role_control_active():
+            raise ControlPlaneDisabledError("Admin API is unavailable when role control is disabled")
+        ctx = _build_authenticated_context({}, include_agent_visibility=False)
+        return jsonify(svc.get_tenant_purge_service().request(ctx, account_id)), 202
+    except Exception as exc:
+        return _error_response(exc)
+
+
+@app.get("/api/v1/admin/accounts/<account_id>/purge")
+def handle_account_purge_status(account_id):
+    try:
+        svc = _get_service()
+        if not svc.get_auth_service().role_control_active():
+            raise ControlPlaneDisabledError("Admin API is unavailable when role control is disabled")
+        ctx = _build_authenticated_context({}, include_agent_visibility=False)
+        return jsonify(svc.get_tenant_purge_service().status(ctx, account_id))
     except Exception as exc:
         return _error_response(exc)
 
@@ -1272,11 +1837,12 @@ def handle_admin_users(account_id):
         if not svc.get_auth_service().role_control_active():
             raise ControlPlaneDisabledError("Admin API is unavailable when role control is disabled")
         params = request.get_json(force=True, silent=True) or {}
-        ctx = _build_authenticated_context(params)
+        ctx = _build_authenticated_context(params, include_agent_visibility=request.method != "GET")
         admin = svc.get_tenant_admin_service()
         if request.method == "GET":
-            return jsonify(admin.list_users(ctx, account_id))
-        return jsonify(admin.create_user(ctx, account_id, params["user_id"], params.get("role", "user")))
+            return jsonify(admin.list_users(ctx, account_id, **_identity_page_params()))
+        result = admin.create_user(ctx, account_id, params.get("user_id"), params.get("role", "user"))
+        return jsonify(result), 200, {"Cache-Control": "no-store"}
     except Exception as exc:
         return _error_response(exc)
 
@@ -1306,6 +1872,32 @@ def handle_admin_set_role(account_id, user_id):
         return _error_response(exc)
 
 
+@app.post("/api/v1/admin/accounts/<account_id>/users/<user_id>/key")
+def handle_admin_rotate_user_key(account_id, user_id):
+    svc = _get_service()
+    try:
+        if not svc.get_auth_service().role_control_active():
+            raise ControlPlaneDisabledError("Admin API is unavailable when role control is disabled")
+        ctx = _build_authenticated_context({})
+        result = svc.get_tenant_admin_service().rotate_user_key(ctx, account_id, user_id)
+        return jsonify(result), 200, {"Cache-Control": "no-store"}
+    except Exception as exc:
+        return _error_response(exc)
+
+
+@app.post("/api/v1/admin/accounts/<account_id>/users/<user_id>/key/reveal")
+def handle_admin_reveal_member_key(account_id, user_id):
+    svc = _get_service()
+    try:
+        if not svc.get_auth_service().role_control_active():
+            raise ControlPlaneDisabledError("Admin API is unavailable when role control is disabled")
+        ctx = _build_authenticated_context({})
+        result = svc.get_tenant_admin_service().reveal_member_key(ctx, account_id, user_id)
+        return jsonify(result), 200, {"Cache-Control": "no-store"}
+    except Exception as exc:
+        return _error_response(exc)
+
+
 @app.route("/api/v1/admin/accounts/<account_id>/roles", methods=["GET"])
 def handle_admin_roles(account_id):
     svc = _get_service()
@@ -1325,11 +1917,18 @@ def handle_admin_agents(account_id):
         if not svc.get_auth_service().role_control_active():
             raise ControlPlaneDisabledError("Admin API is unavailable when role control is disabled")
         params = request.get_json(force=True, silent=True) or {}
-        ctx = _build_authenticated_context(params)
+        ctx = _build_authenticated_context(params, include_agent_visibility=request.method != "GET")
         admin = svc.get_tenant_admin_service()
         if request.method == "GET":
-            return jsonify(admin.list_agents(ctx, account_id))
-        return jsonify(admin.create_agent(ctx, account_id, params["agent_id"], params.get("owner_user_id")))
+            page = _identity_page_params()
+            owner = request.args.get("owner_user_id")
+            if owner is not None:
+                if not owner or len(owner) > 128:
+                    raise ValueError("Invalid owner_user_id")
+                page.setdefault("limit", 20)
+                page["owner_user_id"] = owner
+            return jsonify(admin.list_agents(ctx, account_id, **page))
+        return jsonify(admin.create_agent(ctx, account_id, params.get("agent_id"), params.get("owner_user_id")))
     except Exception as exc:
         return _error_response(exc)
 
@@ -1345,7 +1944,10 @@ def handle_admin_agent(account_id, agent_id):
         admin = svc.get_tenant_admin_service()
         if request.method == "GET":
             return jsonify(admin.get_agent(ctx, account_id, agent_id))
-        return jsonify(admin.update_agent(ctx, account_id, agent_id, params.get("owner_user_id")))
+        owner = params.get("owner_user_id")
+        if owner is None and "owner_user_id" in params:
+            owner = ""
+        return jsonify(admin.update_agent(ctx, account_id, agent_id, owner))
     except Exception as exc:
         return _error_response(exc)
 
@@ -1382,6 +1984,116 @@ def handle_admin_audit_log(account_id, log_id):
             raise ControlPlaneDisabledError("Admin API is unavailable when role control is disabled")
         ctx = _build_authenticated_context({})
         return jsonify(svc.get_tenant_admin_service().get_audit_log(ctx, account_id, log_id))
+    except Exception as exc:
+        return _error_response(exc)
+
+
+# ---------------------------------------------------------------------------
+# Operator API (multimodal extraction)
+# ---------------------------------------------------------------------------
+
+@app.route("/api/v1/operators", methods=["GET"])
+def handle_operators_list():
+    """List registered operators, optionally filtered by raw_type."""
+    raw_type = request.args.get("raw_type")
+    try:
+        svc = _get_operator_service()
+        ops = svc.list_operators(raw_type=raw_type) if raw_type else svc.list_operators()
+        return jsonify({"operators": ops, "count": len(ops)})
+    except Exception as exc:
+        logger.error("operators list failed: %s", exc, exc_info=True)
+        return _error_response(exc)
+
+
+@app.route("/api/v1/operators/<operator_type>", methods=["GET"])
+def handle_operators_describe(operator_type):
+    """Get details (description, config_schema) for one operator."""
+    try:
+        svc = _get_operator_service()
+        return jsonify(svc.describe_operator(operator_type))
+    except Exception as exc:
+        return _error_response(exc)
+
+
+@app.route("/api/v1/operators/<operator_type>/run", methods=["POST"])
+def handle_operators_run_single(operator_type):
+    """Run a single operator against a raw node."""
+    params = request.get_json(force=True, silent=True) or {}
+    raw_node_id = params.get("raw_node_id")
+    if not raw_node_id:
+        return jsonify({"error": "raw_node_id is required"}), 400
+    ctx = _build_authenticated_context(params)
+    try:
+        svc = _get_operator_service()
+        result = svc.run_operator(
+            raw_node_id=raw_node_id,
+            operator_type=operator_type,
+            ctx=ctx,
+            params=params.get("params"),
+            write_to_graph=params.get("write_to_graph", True),
+        )
+        return jsonify(result)
+    except Exception as exc:
+        logger.error("operator run failed: %s", exc, exc_info=True)
+        return _error_response(exc)
+
+
+@app.route("/api/v1/operators/pipelines/run", methods=["POST"])
+def handle_operators_run_pipeline():
+    """Run a multi-step pipeline against a raw node (sync)."""
+    params = request.get_json(force=True, silent=True) or {}
+    raw_node_id = params.get("raw_node_id")
+    pipeline = params.get("pipeline")
+    if not raw_node_id or not pipeline:
+        return jsonify({"error": "raw_node_id and pipeline are required"}), 400
+    ctx = _build_authenticated_context(params)
+    try:
+        svc = _get_operator_service()
+        result = svc.run_pipeline(
+            raw_node_id=raw_node_id,
+            pipeline_spec=pipeline,
+            ctx=ctx,
+            write_to_graph=params.get("write_to_graph", True),
+        )
+        return jsonify(result)
+    except Exception as exc:
+        logger.error("pipeline run failed: %s", exc, exc_info=True)
+        return _error_response(exc)
+
+
+@app.route("/api/v1/operators/pipelines/run_async", methods=["POST"])
+def handle_operators_run_pipeline_async():
+    """Run a pipeline on a background thread; return task_id."""
+    params = request.get_json(force=True, silent=True) or {}
+    raw_node_id = params.get("raw_node_id")
+    pipeline = params.get("pipeline")
+    if not raw_node_id or not pipeline:
+        return jsonify({"error": "raw_node_id and pipeline are required"}), 400
+    ctx = _build_authenticated_context(params)
+    try:
+        svc = _get_operator_service()
+        task_id = svc.run_pipeline_async(
+            raw_node_id=raw_node_id,
+            pipeline_spec=pipeline,
+            ctx=ctx,
+            write_to_graph=params.get("write_to_graph", True),
+        )
+        return jsonify({"task_id": task_id, "status": "processing"})
+    except Exception as exc:
+        logger.error("async pipeline run failed: %s", exc, exc_info=True)
+        return _error_response(exc)
+
+
+@app.route("/api/v1/operators/tasks/<task_id>", methods=["GET"])
+def handle_operators_task_status(task_id):
+    """Poll the status of an async pipeline task owned by this account."""
+    try:
+        ctx = _build_authenticated_context(request.args.to_dict())
+        svc = _get_operator_service()
+        rec = svc.get_task_status(task_id, ctx)
+        if rec is None:
+            return jsonify({"error": "task not found"}), 404
+        return jsonify(rec)
     except Exception as exc:
         return _error_response(exc)
 

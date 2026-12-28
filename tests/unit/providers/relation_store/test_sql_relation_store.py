@@ -180,7 +180,7 @@ class TestGetOneHop:
         sql = cursor.execute.call_args.args[0]
         params = cursor.execute.call_args.args[1]
         assert "account_id = %s" in sql
-        assert params == (
+        assert (*params[:2], params[-1]) == (
             "ctx://test-account/users/user-123/memories/profile",
             "test-account",
             2,
@@ -291,15 +291,12 @@ class TestFallbackToContextNodes:
         assert edges[0].reason == "from relation_edges"
         assert edges[0].weight == 0.95
 
-    def test_get_one_hop_fallback_and_sorts_by_weight(self, mock_store):
+    def test_get_one_hop_fallback_and_sorts_by_weight(self, relation_db):
         """get_one_hop should fallback to context_nodes and sort by weight."""
-        store, conn, cursor = mock_store
+        store, _, db, _ = relation_db
         ctx = _ctx()
+        from dataclasses import asdict
 
-        # relation_edges returns empty
-        cursor.fetchall.return_value = []
-
-        # Mock fallback with unsorted relations
         fallback_edges = [
             RelationEdge(
                 from_uri="ctx://test-account/users/user-123/memories/profile",
@@ -324,17 +321,32 @@ class TestFallbackToContextNodes:
             ),
         ]
 
-        with patch.object(store, '_fallback_from_context_nodes', return_value=fallback_edges):
-            edges = store.get_one_hop(
-                "ctx://test-account/users/user-123/memories/profile",
-                ctx,
-                limit=2,
-            )
+        source = fallback_edges[0].from_uri
+        db.execute("INSERT INTO context_nodes(account_id,uri,relations) VALUES (?,?,?)",
+                   (ctx.account_id, source, json.dumps([asdict(e) for e in fallback_edges])))
+        db.executemany("INSERT INTO context_nodes(account_id,uri,status) VALUES (?,?,'ACTIVE')",
+                       [(ctx.account_id, e.to_uri) for e in fallback_edges])
+        edges = store.get_one_hop(source, ctx, limit=2)
 
         # Should be sorted by weight DESC and limited to 2
         assert len(edges) == 2
         assert edges[0].weight == 0.95
         assert edges[1].weight == 0.75
+
+    def test_one_hop_orders_distinct_legacy_edges_before_limit(self, relation_db):
+        store, _, db, _ = relation_db
+        src, a, b = [f"ctx://test-account/users/user-123/memories/{name}" for name in ("src", "a", "b")]
+        raw = json.dumps([
+            dict(from_uri=src, to_uri=dst, relation_type=kind, weight=weight, reason="")
+            for dst, kind, weight in [(b, "z", .9), (b, "z", 1.), (b, "a", .8), (a, "z", .8), (a, "a", .8)]
+        ])
+        db.executemany("INSERT INTO context_nodes(account_id,uri,status,relations) VALUES (?,?, 'ACTIVE',?)",
+                       [(_ctx().account_id, u, raw if u == src else None) for u in (src, a, b)])
+
+        edges = store.get_one_hop(src, _ctx(), limit=3)
+        assert [(e.to_uri, e.relation_type, e.weight) for e in edges] == [
+            (b, "z", 1.), (a, "a", .8), (a, "z", .8),
+        ]
 
     def test_get_one_hop_prefers_relation_edges_when_has_data(self, mock_store):
         """get_one_hop should use relation_edges when available, not fallback."""
@@ -419,9 +431,6 @@ class TestRegressionRelationWriteRead:
         store, conn, cursor = mock_store
         ctx = _ctx()
 
-        # Simulate: relation_edges table is empty
-        cursor.fetchall.return_value = []
-
         # Simulate: context_nodes.relations has JSON data (from write_node)
         relations_json = json.dumps([
             {
@@ -440,8 +449,7 @@ class TestRegressionRelationWriteRead:
             },
         ])
 
-        # First fetchone call for _fallback_from_context_nodes
-        cursor.fetchone.return_value = (relations_json,)
+        cursor.fetchall.side_effect = [[], [tuple(r.values()) for r in json.loads(relations_json)]]
 
         # ResultRanker calls get_one_hop
         edges = store.get_one_hop(
@@ -462,9 +470,6 @@ class TestRegressionRelationWriteRead:
         store, conn, cursor = mock_store
         ctx = _ctx()
 
-        # relation_edges empty
-        cursor.fetchall.return_value = []
-
         # First node: profile with relations
         profile_relations = json.dumps([
             {
@@ -476,7 +481,7 @@ class TestRegressionRelationWriteRead:
             },
         ])
 
-        cursor.fetchone.return_value = (profile_relations,)
+        cursor.fetchall.side_effect = [[], [tuple(r.values()) for r in json.loads(profile_relations)]]
         edges = store.get_one_hop(
             "ctx://test-account/users/user-123/memories/profile",
             ctx,
@@ -662,9 +667,6 @@ class TestRegressionMoveNodeURIUpdate:
 
         new_uri = "ctx://test-account/users/user-123/memories/preferences/latte"
 
-        # relation_edges empty, fallback to context_nodes
-        cursor.fetchall.return_value = []
-
         # context_nodes has relation with updated URI
         relations_json = json.dumps([
             {
@@ -675,9 +677,141 @@ class TestRegressionMoveNodeURIUpdate:
                 "reason": "post-move relation",
             },
         ])
-        cursor.fetchone.return_value = (relations_json,)
+        cursor.fetchall.side_effect = [[], [tuple(r.values()) for r in json.loads(relations_json)]]
 
         edges = store.get_one_hop(new_uri, ctx)
         assert len(edges) == 1
         assert edges[0].from_uri == new_uri
         assert "coffee" not in edges[0].from_uri  # old URI should not appear
+
+
+def test_batch_neighbors_preserve_each_anchor_and_revision(mock_store):
+    store, _, cursor = mock_store
+    ctx = _ctx()
+    a, b, target = [f"ctx://test-account/users/user-123/memories/entities/{i}" for i in range(3)]
+    cursor.fetchall.return_value = [
+        (a, target, "A", "", "entity", "related_to", 0.8, "", None, 4, 9),
+        (b, target, "B", "", "entity", "related_to", 0.7, "", None, 5, 9),
+    ]
+    grouped = store.get_relation_neighbors_many([a, b, a], ctx, limit=1)
+    assert {key: [(v.uri, v.source_revision, v.target_revision) for v in values]
+            for key, values in grouped.items()} == {a: [(target, 4, 9)], b: [(target, 5, 9)]}
+    sql, params = cursor.execute.call_args.args
+    assert "PARTITION BY re.from_uri ORDER BY re.weight DESC" in sql
+    assert (*params[:3], params[-1]) == (ctx.account_id, [a, b], 0.0, 1)
+
+
+@pytest.fixture
+def relation_db(mock_store):
+    import sqlite3
+    from contextlib import closing
+
+    store, _, cursor = mock_store
+    store._sql_dialect = "mysql"
+    store.bind_context = MagicMock()
+    database = f"file:relations-{id(store)}?mode=memory&cache=shared"
+    with closing(sqlite3.connect(database, uri=True)) as db, closing(sqlite3.connect(database, uri=True)) as writer:
+        db.execute("CREATE TABLE context_nodes(account_id, uri, status, relations, version DEFAULT 1, "
+                   "abstract, overview, category)")
+        db.execute("CREATE TABLE relation_edges(account_id, from_uri, to_uri, relation_type, weight, "
+                   "reason, edge_projection)")
+        import re
+        db.create_function("regexp_like", 3, lambda uri, pattern, flags: bool(re.search(pattern, uri)))
+        rows = db.cursor()
+
+        def execute(sql, args):
+            fields = ", ".join(f"json_extract(j.value, '$.{k}') AS {k}" for k in
+                               ("from_uri", "to_uri", "relation_type", "weight", "reason"))
+            sql = re.sub(r"JSON_TABLE.*?\)\) j", "json_each(n.relations) j", sql.replace("j.*", fields))
+            return rows.execute(sql.replace("%s", "?"), args)
+
+        cursor.execute.side_effect = execute
+        cursor.fetchall.side_effect = rows.fetchall
+        cursor.fetchone.side_effect = rows.fetchone
+        yield store, cursor, db, writer
+
+
+@pytest.mark.parametrize("batch", [True, False])
+@pytest.mark.parametrize("promote", [True, False])
+def test_neighbor_snapshot_during_reweight(relation_db, batch, promote):
+    store, cursor, db, writer = relation_db
+    ctx = _ctx()
+    source, live, hidden = [f"ctx://test-account/users/user-123/memories/entities/{i}" for i in range(3)]
+    hidden = hidden.replace("user-123", "user-456")
+    db.executemany("INSERT INTO context_nodes(account_id,uri,status) VALUES (?,?,'ACTIVE')",
+                   [(ctx.account_id, uri) for uri in (source, live, hidden)])
+    db.executemany("INSERT INTO relation_edges VALUES (?, ?, ?, 'related', ?, '', NULL)",
+                   [(ctx.account_id, source, hidden, .9), (ctx.account_id, source, live, .8)])
+    db.commit()
+    fetch = cursor.fetchall.side_effect
+
+    def fetch_then_reweight():
+        rows = fetch()
+        with writer:
+            writer.execute("UPDATE relation_edges SET weight = ? WHERE to_uri = ?",
+                           (1., live) if promote else (.7, hidden))
+        return rows
+
+    cursor.fetchall.side_effect = fetch_then_reweight
+    if batch:
+        groups = store.get_relation_neighbors_many([source, live], ctx, limit=1)
+        assert [(edge.uri, edge.weight) for edge in groups[source]] == [(live, .8)]
+    else:
+        assert [(e.to_uri, e.weight) for e in store.get_one_hop(source, ctx, limit=1)] == [(live, .8)]
+    cursor.fetchall.assert_called_once()
+
+
+@pytest.mark.parametrize("owner, status", [("user-123", "ARCHIVED"), ("user-456", "ACTIVE")])
+def test_readable_active_targets_before_limit_including_legacy_relations(relation_db, owner, status):
+    store, _, db, _ = relation_db
+    ctx = _ctx()
+    a, old, live = [f"ctx://test-account/users/user-123/memories/entities/{i}" for i in range(3)]
+    old = old.replace("user-123", owner)
+    edges = [dict(from_uri=a, to_uri=u, relation_type="related", weight=w, reason="")
+             for u, w in [(old, 1.), (live, .5)]]
+    db.executemany("INSERT INTO context_nodes(account_id,uri,status,relations) VALUES (?,?,?,?)", [
+        (ctx.account_id, a, "ACTIVE", json.dumps(edges)), (ctx.account_id, live, "ACTIVE", None),
+        (ctx.account_id, old, status, None), ("other", old, "ACTIVE", None)])
+    db.executemany("INSERT INTO relation_edges VALUES (?, ?, ?, 'related', ?, '', NULL)",
+                   [(ctx.account_id, a, e["to_uri"], e["weight"]) for e in edges])
+    assert {edge.to_uri for edge in store.get_edges(a, ctx)} == {old, live}
+    assert store.get_relation_neighbors(a, ctx, limit=1)[0].uri == live
+    assert store.get_relation_neighbors_many([a, live], ctx, limit=1)[a][0].uri == live
+    assert store.get_one_hop(a, ctx, limit=1)[0].to_uri == live
+    db.execute("DELETE FROM relation_edges")
+    assert store.get_one_hop(a, ctx, limit=1)[0].to_uri == live
+
+
+def _assert_read_committed_binding(cursor, ctx):
+    from core.tenant_scope import DBTenantScope, account_fence_key
+
+    expected = [(f"SET LOCAL {name} = %s", (value,))
+                for name, value in DBTenantScope.from_context(ctx).settings()]
+    expected.append(("SELECT pg_advisory_xact_lock_shared(%s)", (account_fence_key(ctx.account_id),)))
+    assert [call.args for call in cursor.execute.call_args_list[:len(expected)]] == expected
+
+
+@pytest.mark.parametrize("batch", [True, False])
+def test_neighbor_snapshot_after_tenant_lock(mock_store, batch):
+    store, conn, cursor = mock_store
+    conn.get_transaction_status.return_value = 0
+    source, target = [f"ctx://test-account/users/user-123/memories/entities/{i}" for i in range(2)]
+    ctx = _ctx()
+    if batch:
+        cursor.fetchall.return_value = [(source, target, "", "", "entity", "related", 1., "", None, 1, 1)]
+        assert store.get_relation_neighbors_many([source], ctx)[source][0].uri == target
+    else:
+        cursor.fetchall.return_value = [(source, target, "related", 1., "")]
+        assert store.get_one_hop(source, ctx)[0].to_uri == target
+    _assert_read_committed_binding(cursor, ctx)
+
+
+def test_neighbor_acl_checks_seeds_and_targets(mock_store):
+    store, _, cursor = mock_store
+    a, b = [f"ctx://test-account/users/user-123/memories/entities/{i}" for i in range(2)]
+    cursor.fetchall.return_value = [(a, b, "", "", "entity", "related", 1., "", None, 1, 1)]
+    from fs.access_control import check_uri_access
+
+    with patch("providers.relation_store.sql_relation_store.check_uri_access", wraps=check_uri_access) as check:
+        assert store.get_relation_neighbors(a, _ctx())[0].uri == b
+        assert [call.args[1]["slug"] for call in check.call_args_list] == ["0", "1"]

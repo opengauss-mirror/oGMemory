@@ -1,13 +1,3 @@
-# Copyright (c) 2026 Huawei Technologies Co., Ltd.
-# oGMemory is licensed under Mulan PSL v2.
-# You can use this software according to the terms and conditions of the Mulan PSL v2.
-# You may obtain a copy of Mulan PSL v2 at:
-#          http://license.coscl.org.cn/MulanPSL2
-# THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND,
-# EITHER EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT,
-# MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
-# See the Mulan PSL v2 for more details.
-
 """Merge policies for determining write actions.
 
 Each policy implements the MergePolicy Protocol and decides whether
@@ -15,14 +5,30 @@ to create, merge, append, or skip a candidate memory.
 """
 
 import uuid as uuid_lib
+from collections.abc import Mapping
 from datetime import UTC, datetime
 
 from commit.routing_key import normalize_routing_key
+from core.dreaming_evidence import EVIDENCE_KEY, has_new_evidence
 from core.errors import ConcurrentModificationError
 from core.interfaces import ContextFS, MergePolicy
 from core.models import CandidateMemory, RequestContext, WritePlan
 from core.uri_resolver import URIResolver
 from core.validation import validate_candidate
+
+
+def existing_creation_fields(metadata: Mapping | None) -> dict:
+    if metadata is None:
+        return {}
+    return {key: value for key in ("created_at", "_storage_created_at") if (value := metadata.get(key))}
+
+
+def apply_creation_fields(metadata: dict, source: Mapping | None, *, default_created_at: str) -> dict:
+    preserved = existing_creation_fields(source)
+    metadata["created_at"] = preserved.get("created_at") or default_created_at
+    if "_storage_created_at" in preserved:
+        metadata["_storage_created_at"] = preserved["_storage_created_at"]
+    return metadata
 
 
 def _merge_provenance_ids(
@@ -93,6 +99,7 @@ class ProfilePolicy(MergePolicy):
                 if (all(getattr(candidate, name) == getattr(existing_node, name)
                         for name in ("abstract", "overview", "content"))
                         and set(candidate.provenance_ids) <= set(existing_node.metadata.get("provenance_ids", []))
+                        and not has_new_evidence(candidate, existing_node)
                         and all(not getattr(candidate, name)
                                 or getattr(candidate, name) == existing_node.metadata.get(name)
                                 for name in ("when", "who", "where"))):
@@ -171,27 +178,7 @@ class AggregateTopicPolicy(MergePolicy):
             if legacy_uri != target_uri and self._fs.exists(legacy_uri, ctx):
                 target_uri, exists = legacy_uri, True
         if exists:
-            # Read existing node to get version for optimistic locking
-            existing_node = self._fs.read_node(target_uri, ctx)
-            current_version = existing_node.metadata.get("version", 0)
-
-            return WritePlan(
-                action="merge",
-                target_uri=target_uri,
-                merged_fields={
-                    "abstract": candidate.abstract,
-                    "existing_overview": existing_node.overview,
-                    "overview_append": candidate.overview,
-                    "existing_content": existing_node.content,
-                    "content_append": candidate.content,
-                    "expected_version": current_version,
-                    "provenance_ids": _merge_provenance_ids(
-                        existing_node.metadata.get("provenance_ids"),
-                        candidate.provenance_ids,
-                    ),
-                },
-                relation_edges=[],
-            )
+            return self.plan_existing(candidate, target_uri, self._fs.read_node(target_uri, ctx))
 
         # Check for similar slugs via normalization (see routing_key.py)
         # If not found with normalized key, create new node
@@ -200,6 +187,31 @@ class AggregateTopicPolicy(MergePolicy):
             action="create",
             target_uri=target_uri,
             merged_fields={},
+            relation_edges=[],
+        )
+
+    @staticmethod
+    def plan_existing(candidate, target_uri, existing_node):
+        """Merge a topic at its already assigned identity."""
+        current_version = existing_node.metadata.get("version", 0)
+
+        return WritePlan(
+            action="merge",
+            target_uri=target_uri,
+            merged_fields={
+                **existing_creation_fields(existing_node.metadata),
+                "abstract": candidate.abstract,
+                "existing_overview": existing_node.overview,
+                "overview_append": candidate.overview,
+                "existing_content": existing_node.content,
+                "content_append": candidate.content,
+                "expected_version": current_version,
+                **({EVIDENCE_KEY: existing_node.metadata[EVIDENCE_KEY]} if EVIDENCE_KEY in existing_node.metadata else {}),
+                "provenance_ids": _merge_provenance_ids(
+                    existing_node.metadata.get("provenance_ids"),
+                    candidate.provenance_ids,
+                ),
+            },
             relation_edges=[],
         )
 
@@ -237,7 +249,7 @@ class AppendOnlyPolicy(MergePolicy):
         Returns:
             WritePlan with action="create" and unique event ID
         """
-        from commit.write_receipts import LOCATED_OPERATION_PREFIX, located_target
+        from commit.write_receipts import located_target
 
         target_uri = located_target(self._fs, self._uri_resolver, candidate, ctx)
         if target_uri is None:
@@ -250,8 +262,7 @@ class AppendOnlyPolicy(MergePolicy):
         return WritePlan(
             action="create",
             target_uri=target_uri,
-            merged_fields=({"expected_version": 0}
-                           if candidate.write_operation_id.startswith(LOCATED_OPERATION_PREFIX) else {}),
+            merged_fields={"expected_version": 0},
             relation_edges=[],
         )
 
@@ -306,6 +317,7 @@ class SkillToolPolicy(MergePolicy):
                 action="merge",
                 target_uri=target_uri,
                 merged_fields={
+                    **existing_creation_fields(existing_node.metadata),
                     "skill_merge": True,
                     "existing_content": existing_node.content,
                     "existing_overview": existing_node.overview,
@@ -315,6 +327,7 @@ class SkillToolPolicy(MergePolicy):
                     "new_abstract": candidate.abstract,
                     "usage_count": existing_node.metadata.get("usage_count", 0) + 1,
                     "expected_version": current_version,
+                    **({EVIDENCE_KEY: existing_node.metadata[EVIDENCE_KEY]} if EVIDENCE_KEY in existing_node.metadata else {}),
                     "provenance_ids": _merge_provenance_ids(
                         existing_node.metadata.get("provenance_ids"),
                         candidate.provenance_ids,

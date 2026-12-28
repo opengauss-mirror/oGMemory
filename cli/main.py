@@ -1,13 +1,3 @@
-# Copyright (c) 2026 Huawei Technologies Co., Ltd.
-# oGMemory is licensed under Mulan PSL v2.
-# You can use this software according to the terms and conditions of the Mulan PSL v2.
-# You may obtain a copy of Mulan PSL v2 at:
-#          http://license.coscl.org.cn/MulanPSL2
-# THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND,
-# EITHER EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT,
-# MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
-# See the Mulan PSL v2 for more details.
-
 """Unified CLI for oG-Memory — main entry point."""
 
 from __future__ import annotations
@@ -60,7 +50,7 @@ def build_parser() -> argparse.ArgumentParser:
     plugin = p_onboard.add_argument_group("Existing Agent connection (plugin mode)")
     plugin.add_argument(
         "--agent",
-        help="openclaw, claude-code, codex, opencode, deepseek-harness, hermes, deepagents, agent-plugins; other names use MCP",
+        help="openclaw, claude-code, codex, zcode, opencode, deepseek-harness, hermes, deepagents, agent-plugins; other names use MCP",
     )
     plugin.add_argument("--ogmem-url", help="oGMemory HTTP API base URL as seen by the Agent")
     plugin.add_argument("--mcp-url", help="Full Streamable HTTP MCP URL, including its port and path")
@@ -101,7 +91,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_onboard.add_argument("--vector-db-connection", help="Vector database connection string (defaults to SQL connection on first setup)")
     p_onboard.add_argument(
         "--sql-dialect",
-        choices=["postgresql", "opengauss"],
+        choices=["postgresql", "opengauss", "mysql"],
         default="opengauss", action=ExplicitStore,
         help="SQL storage dialect (default: opengauss)",
     )
@@ -219,6 +209,26 @@ def build_parser() -> argparse.ArgumentParser:
     p_sync.add_argument("--dry-run", action="store_true")
     p_sync.add_argument("--prune", action="store_true")
 
+    from cli.commands.migration import add_arguments
+    p_migration = sub.add_parser("migration", help="Run migration commands or start the standalone offline migration service")
+    p_migration.add_argument("--config")
+    p_migration.add_argument("--workspace")
+    p_migration.add_argument("--maintenance-confirmed", action="store_true")
+    p_migration.add_argument("--asset-root", default=None)
+    p_migration.add_argument("--max-upload-mib", type=int, default=10240)
+    p_migration.add_argument("--host", default="127.0.0.1")
+    p_migration.add_argument("--port", type=int, default=8091)
+    add_arguments(p_migration)
+
+    from cli.bot import register_parser
+
+    register_parser(sub)
+
+    from cli.commands.billing import add_arguments as add_billing_arguments
+
+    p_billing = sub.add_parser("billing", help="Inspect Memory Credits usage, exports, and margins")
+    add_billing_arguments(p_billing)
+
     return parser
 
 
@@ -238,7 +248,16 @@ def main(argv: list[str] | None = None) -> int:
     # Dispatch
     cmd = args.command
 
-    if cmd == "check":
+    if cmd == "migration":
+        if args.migration_action is None:
+            if not args.config or not args.workspace:
+                parser.error("select a migration action, or provide --config and --workspace for offline migration")
+            from server.migration_server import run
+            return run(args)
+        logging.getLogger("httpx").setLevel(logging.DEBUG if args.verbose else logging.WARNING)
+        from cli.commands.migration import run
+        return run(args)
+    elif cmd == "check":
         from cli.commands.check import run
 
         return run(args)
@@ -276,6 +295,14 @@ def main(argv: list[str] | None = None) -> int:
         return run(args)
     elif cmd == "skill":
         from cli.commands.skill import run
+        return run(args)
+    elif cmd == "bot":
+        from cli.bot import run
+
+        return run(args)
+    elif cmd == "billing":
+        from cli.commands.billing import run
+
         return run(args)
     else:
         parser.print_help()

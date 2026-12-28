@@ -2,6 +2,7 @@
 
 import json
 from copy import deepcopy
+from datetime import UTC, datetime
 from unittest.mock import MagicMock
 
 import pytest
@@ -353,13 +354,11 @@ def test_enabled_service_constructs_the_shared_write_api():
     assert {schema.owner_scope for schema in api._schema_registry.list_enabled()} == {"user"}
 
 
-def test_tool_units_keep_typed_history_and_rebuild_all_retrieval_layers():
-    from dataclasses import replace
-
+@pytest.fixture
+def tool_write():
     from commit.agent_memory import AgentMemoryArchiveBuilder, AgentMemoryPolicy
     from core.uri_resolver import URIResolver
-    from extraction.agent_memory import AgentMemoryExtractor, render_agent_memory
-    from index.index_record_builder import build_index_records
+    from extraction.agent_memory import AgentMemoryExtractor
 
     client, llm = _MemoryAGFS(), ExtractionLLM()
     fs = NodeFS(client)
@@ -372,7 +371,34 @@ def test_tool_units_keep_typed_history_and_rebuild_all_retrieval_layers():
                      if c.category == "tool")
     policy = AgentMemoryPolicy(fs, URIResolver(agent_memory_registry()))
     builder = AgentMemoryArchiveBuilder(llm)
+    return fs, candidate, policy, builder, page
+
+
+@pytest.mark.parametrize("archived_version", [None, 4])
+def test_tool_create_sets_creation_time(tool_write, monkeypatch, archived_version):
+    fs, candidate, policy, builder, _ = tool_write
+    if archived_version is not None:
+        monkeypatch.setattr(NodeFS, "archived_node_version", lambda self, uri, ctx: archived_version, raising=False)
+    plan = policy.plan(candidate, CTX)
+    assert plan.merged_fields["expected_version"] == (archived_version or 0)
+    before = datetime.now(UTC)
+    node = builder.build(candidate, plan, CTX)
+    assert before <= datetime.fromisoformat(node.metadata["created_at"]) <= datetime.now(UTC)
+    assert node.metadata["created_at"] == node.metadata["updated_at"]
+
+
+def test_tool_units_keep_typed_history_and_rebuild_all_retrieval_layers(tool_write):
+    from dataclasses import replace
+
+    from commit.dreaming_facts import assess_facts
+    from extraction.agent_memory import render_agent_memory
+    from index.index_record_builder import build_index_records
+
+    fs, candidate, policy, builder, page = tool_write
     original = builder.build(candidate, policy.plan(candidate, CTX), CTX)
+    original.metadata.update(
+        created_at="2025-01-01T00:00:00Z", _storage_created_at="2025-02-01T00:00:00Z",
+    )
     fs.write_node(original, CTX)
 
     second = deepcopy(candidate)
@@ -385,11 +411,20 @@ def test_tool_units_keep_typed_history_and_rebuild_all_retrieval_layers():
              "title": "Inspect batch responses", "content": "Inspect the response for each API batch.",
              "grounding": [{"source_id": source_id}]}
     second.structured_fields["units"] = [added]
+    second.value_review = {"routing_keys": [second.routing_key], "decisions": [{
+        "id": "0:response_check", "keep": True,
+        "fields": {"title": added["title"], "content": added["content"]},
+    }]}
     second.memory_context.update(
         operation_id="second", base_units={"batch_limit": 1},
         grounding={"response_check": [{**source, "source_id": source_id}]},
     )
-    updated = builder.build(second, policy.plan(second, CTX), CTX)
+    plan = policy.plan(second, CTX)
+    assert plan.merged_fields["created_at"] == original.metadata["created_at"]
+    assert plan.merged_fields["_storage_created_at"] == original.metadata["_storage_created_at"]
+    updated = builder.build(second, plan, CTX)
+    assert updated.metadata["created_at"] == "2025-01-01T00:00:00Z"
+    assert updated.metadata["_storage_created_at"] == "2025-02-01T00:00:00Z"
     fs.write_node(updated, CTX)
     assert [item["key"] for item in updated.metadata["structured_fields"]["units"]] == [
         "batch_limit", "response_check",
@@ -404,7 +439,7 @@ def test_tool_units_keep_typed_history_and_rebuild_all_retrieval_layers():
     assert updated.abstract == "API batches: 100 items maximum."
     assert "Response check" in updated.overview
     index = InMemoryVectorIndex()
-    outbox = OutboxStore(client, fs, mount_prefix="/local")
+    outbox = OutboxStore(fs.client, fs, mount_prefix="/local")
     worker = OutboxWorker(index, SameEmbedding(), fs=fs)
     first_event = outbox.build_write_event(updated)
     assert worker.process_event(first_event).success
@@ -418,10 +453,17 @@ def test_tool_units_keep_typed_history_and_rebuild_all_retrieval_layers():
     )
     revision = builder.build(corrected, policy.plan(corrected, CTX), CTX)
     fs.write_node(revision, CTX)
+    for merged in (updated, revision):
+        assert merged.metadata["created_at"] == original.metadata["created_at"]
+        layers = build_index_records(merged)
+        assert [r.level for r in layers] == [0, 1, 2, 2]
+        assert merged.metadata["_storage_created_at"] == original.metadata["_storage_created_at"]
+        assert {r.metadata["node_created_at"] for r in layers} == {"2025-02-01T00:00:00+00:00"}
     assert revision.metadata["agent_memory"]["revisions"][-1]["action"] == "correction"
     assert revision.metadata["agent_memory"]["units"]["response_check"]["revision"] == 2
 
     withdrawn = replace(corrected, structured_fields={**corrected.structured_fields, "units": []},
+                        value_review={"routing_keys": [corrected.routing_key], "decisions": []},
                         memory_context={**corrected.memory_context, "operation_id": "fourth",
                             "base_units": {"batch_limit": 1, "response_check": 2}, "corrections": [],
                             "removals": [{"key": "response_check", "reason": "The updated contract replaces this check.",
@@ -434,6 +476,9 @@ def test_tool_units_keep_typed_history_and_rebuild_all_retrieval_layers():
     assert final.metadata["derived_from"] == sorted({g["uri"] for g in retained["grounding"]})
     assert final.content == render_agent_memory("tool", final.metadata["structured_fields"], grounding=retained["grounding"])
     assert final.metadata["agent_memory"]["units"]["response_check"]["grounding"][0]["locator"] == source["locator"]
+    review = assess_facts(final, read_source=lambda _: page["events"])
+    assert review["units"]["batch_limit"]["confidence"] == .8
+    assert (review["value_band"], review["value_reason"]) == ("high", "reusable_agent_unit")
     assert worker.process_event(first_event).success
     assert worker.process_event(outbox.build_write_event(final)).success
     hits = index.search_by_vector([1.0, 0.0], {"account_id": "acct", "owner_space": "agent:codex"}, 10)

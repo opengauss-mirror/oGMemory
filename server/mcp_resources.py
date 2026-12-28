@@ -1,13 +1,3 @@
-# Copyright (c) 2026 Huawei Technologies Co., Ltd.
-# oGMemory is licensed under Mulan PSL v2.
-# You can use this software according to the terms and conditions of the Mulan PSL v2.
-# You may obtain a copy of Mulan PSL v2 at:
-#          http://license.coscl.org.cn/MulanPSL2
-# THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND,
-# EITHER EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT,
-# MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
-# See the Mulan PSL v2 for more details.
-
 """oGMemory MCP resource URI parsing and rendering."""
 
 from __future__ import annotations
@@ -18,13 +8,16 @@ from dataclasses import dataclass
 from typing import Any
 from urllib.parse import quote, unquote, urlparse
 
+from core.errors import NodeNotFoundError
 from core.memory_names import is_safe_memory_key
 from core.models import ContextNode, RequestContext
+from retrieval.context_reader import project_active_memory
 from server.mcp_security import (
     UNTRUSTED_DATA_NOTICE,
     is_not_found_or_not_visible_error,
     raise_not_found_or_not_visible,
 )
+from server.payload_limits import configured_max_response_chars
 
 
 @dataclass(frozen=True)
@@ -36,6 +29,7 @@ class MemoryTypeSpec:
 
 
 MEMORY_TYPES: dict[str, MemoryTypeSpec] = {
+    "fact": MemoryTypeSpec("fact", "fact", "facts", "user"),
     "profile": MemoryTypeSpec("profile", "profile", "profile", "user"),
     "preference": MemoryTypeSpec("preference", "preference", "preferences", "user"),
     "entity": MemoryTypeSpec("entity", "entity", "entities", "user"),
@@ -65,6 +59,7 @@ _HIDDEN_RESOURCE_TYPES = {"session_summary", "session_archive"}
 _WRITE_TOOLSETS = {"read-write", "read_write", "readwrite", "all", "full"}
 _DELETE_TOOLSETS = {"all", "full"}
 _READ_ONLY_TOOLSETS = {"read-only", "read_only", "readonly"}
+_CODE_TOOLSETS = {"code", "search-edit"}
 
 
 @dataclass(frozen=True)
@@ -219,22 +214,84 @@ def iter_internal_uri_candidates(
     for candidate in candidates:
         by_owner.setdefault(candidate.rsplit("/", 1)[0], []).append(candidate)
     for base_uri, owner_candidates in by_owner.items():
-        yield from owner_candidates
-        try:
-            children = context_fs.list_children(base_uri, ctx)
-        except Exception as exc:
-            if is_not_found_or_not_visible_error(exc):
+        yield from _owner_candidates(base_uri, owner_candidates, parsed.memory_id, ctx, context_fs)
+
+
+def _owner_candidates(base_uri, owner_candidates, memory_id, ctx, context_fs, *, list_physical=None):
+    yield from owner_candidates
+    if not hasattr(context_fs, "list_children"):
+        return
+    try:
+        children = (list_physical or context_fs.list_children)(base_uri, ctx)
+    except Exception as exc:
+        if is_not_found_or_not_visible_error(exc):
+            return
+        raise
+    matches = {
+        child for child in children
+        if child.rsplit("/", 1)[0] == base_uri
+        and child not in owner_candidates
+        and unquote(child.rsplit("/", 1)[1]) == memory_id
+        # A physical listing includes inactive entries. Check only matching names.
+        and (list_physical is None or context_fs.exists(child, ctx))
+    }
+    if len(matches) > 1:
+        raise ValueError("Ambiguous historical memory id")
+    yield from matches
+
+
+def read_projected_node(context_fs, read_node, uri, ctx, *, unit_key=None):
+    resolve_alias = (getattr(type(context_fs), "read_dreaming_alias", None)
+                     if getattr(context_fs, "dreaming_enabled", False) is True else None)
+    node = resolve_alias(context_fs, uri, ctx) if resolve_alias else read_node(uri, ctx)
+    return project_active_memory(node, context_fs, ctx, unit_key=unit_key)
+
+
+def read_case_node(uri, ctx, context_fs, read_node, *, owner_agent_id=None, owner_scope=None, unit_key=None):
+    """Use the existing name lookup in each authorized case directory."""
+    from retrieval.owner_scope import visible_agent_ids
+
+    user_uris = external_to_internal_uri_candidates(uri, ctx)
+    user_dir, memory_id = user_uris[0].rsplit("/", 1)
+    names = [candidate.rsplit("/", 1)[1] for candidate in user_uris]
+    owner_dirs = [user_dir]
+    if owner_scope != "user":
+        agents = visible_agent_ids(ctx) if ctx.visible_owner_spaces else [ctx.agent_id]
+        if owner_agent_id is not None:
+            if owner_agent_id not in agents:
+                raise PermissionError("not_found_or_not_visible")
+            agents = [owner_agent_id]
+            owner_dirs = []
+        owner_dirs.extend(f"ctx://{ctx.account_id}/agents/{agent}/memories/cases" for agent in agents if agent)
+
+    found = None
+    list_physical = getattr(context_fs, "list_children_including_inactive", None)
+    for directory in owner_dirs:
+        exact = [f"{directory}/{name}" for name in names]
+        for candidate in _owner_candidates(directory, exact, memory_id, ctx, context_fs, list_physical=list_physical):
+            try:
+                node = read_projected_node(context_fs, read_node, candidate, ctx, unit_key=unit_key)
+            except Exception as exc:
+                if not is_not_found_or_not_visible_error(exc):
+                    raise
                 continue
-            raise
-        matches = {
-            child for child in children
-            if child.rsplit("/", 1)[0] == base_uri
-            and child not in owner_candidates
-            and unquote(child.rsplit("/", 1)[1]) == parsed.memory_id
-        }
-        if len(matches) > 1:
-            raise ValueError("Ambiguous historical memory id")
-        yield from matches
+            if found is not None:
+                raise ValueError("Ambiguous case URI: multiple visible owners match")
+            found = node
+            break
+    if found is None:
+        raise NodeNotFoundError(uri)
+    return found
+
+
+def case_owner_fields(node_uri: str) -> dict[str, str]:
+    parts = node_uri.removeprefix("ctx://").split("/")
+    if len(parts) >= 6 and parts[3:5] == ["memories", "cases"]:
+        if parts[1] == "users":
+            return {"owner_scope": "user"}
+        if parts[1] == "agents":
+            return {"owner_agent_id": parts[2]}
+    return {}
 
 
 def internal_to_external_uri(uri: str, *, category: str = "") -> str:
@@ -295,6 +352,7 @@ def render_status_resource(service: Any) -> dict[str, Any]:
     cfg = service._cfg
     write_enabled = mcp_write_tools_enabled(cfg)
     delete_enabled = mcp_delete_tools_enabled(cfg)
+    code_edit_enabled = mcp_code_edit_tools_enabled(cfg)
     return {
         "status": "ok",
         "transport": "mcp",
@@ -302,6 +360,7 @@ def render_status_resource(service: Any) -> dict[str, Any]:
             "read_only": True,
             "write": write_enabled,
             "delete": delete_enabled,
+            "code_edit": code_edit_enabled,
             "runtime": False,
             "diagnostic": False,
         },
@@ -343,7 +402,7 @@ def render_resource(service: Any, uri: str, ctx: RequestContext) -> dict[str, An
             )
             payload["untrusted_data_notice"] = UNTRUSTED_DATA_NOTICE
             return _truncate_payload(
-                payload, _configured_max_response_chars(service)
+                payload, configured_max_response_chars(service)
             )
         except Exception as exc:
             raise_not_found_or_not_visible(exc)
@@ -386,41 +445,33 @@ def render_collection_resource(
         else:
             collection_truncated = False
             next_cursor = None
+            fetch_limit = limit + 1
             context_fs = service._get_context_fs()
             if memory_type == "profile":
                 internal_uri = f"ctx://{ctx.account_id}/users/{ctx.user_id}/memories/profile"
                 if context_fs.exists(internal_uri, ctx):
-                    memories.append(_node_summary(context_fs.read_node(internal_uri, ctx)))
+                    try:
+                        node = project_active_memory(context_fs.read_node(internal_uri, ctx), context_fs, ctx)
+                    except NodeNotFoundError:
+                        pass
+                    else:
+                        memories.append(_node_summary(node))
             elif memory_type == "pattern":
                 user_base = f"ctx://{ctx.account_id}/users/{ctx.user_id}/memories/patterns"
-                user_rows, collection_truncated = _list_node_summaries(
-                    context_fs, user_base, ctx, limit
-                )
-                memories.extend(user_rows)
-                if not collection_truncated and ctx.agent_id:
+                memories.extend(_list_node_summaries(context_fs, user_base, ctx, fetch_limit))
+                if ctx.agent_id and len(memories) < fetch_limit:
                     agent_base = f"ctx://{ctx.account_id}/agents/{ctx.agent_id}/memories/patterns"
-                    remaining = limit - len(memories)
-                    if remaining > 0:
-                        agent_rows, agent_more = _list_node_summaries(
-                            context_fs, agent_base, ctx, remaining
-                        )
-                        memories.extend(agent_rows)
-                        collection_truncated = agent_more
-                    else:
-                        # The user page is full; probe whether the agent side has
-                        # any visible record so a merged collection never claims
-                        # it is complete when it is not.
-                        probe, _ = _list_node_summaries(context_fs, agent_base, ctx, 1)
-                        collection_truncated = bool(probe)
+                    memories.extend(
+                        _list_node_summaries(context_fs, agent_base, ctx, fetch_limit - len(memories))
+                    )
             else:
                 owner_path = "agents" if spec.owner == "agent" else "users"
                 owner_id = ctx.agent_id if spec.owner == "agent" else ctx.user_id
                 if owner_id:
                     base_uri = f"ctx://{ctx.account_id}/{owner_path}/{owner_id}/memories/{spec.directory}"
-                    rows, collection_truncated = _list_node_summaries(
-                        context_fs, base_uri, ctx, limit
-                    )
-                    memories.extend(rows)
+                    memories.extend(_list_node_summaries(context_fs, base_uri, ctx, fetch_limit))
+            collection_truncated = len(memories) > limit
+            memories = memories[:limit]
     except Exception as exc:
         raise_not_found_or_not_visible(exc)
 
@@ -433,7 +484,7 @@ def render_collection_resource(
     }
     if next_cursor:
         payload["next_cursor"] = next_cursor
-    return _truncate_collection_payload(payload, _configured_max_response_chars(service))
+    return _truncate_collection_payload(payload, configured_max_response_chars(service))
 
 
 def render_item_resource(service: Any, uri: str, ctx: RequestContext) -> dict[str, Any]:
@@ -444,7 +495,7 @@ def render_item_resource(service: Any, uri: str, ctx: RequestContext) -> dict[st
             node = service.read_published_skill(ctx, parsed.memory_id, source=source)
             return _truncate_payload(
                 _node_detail(node),
-                _configured_max_response_chars(service),
+                configured_max_response_chars(service),
             )
         except Exception as exc:
             raise_not_found_or_not_visible(exc)
@@ -453,12 +504,15 @@ def render_item_resource(service: Any, uri: str, ctx: RequestContext) -> dict[st
     last_exc: Exception | None = None
     try:
         context_fs = service._get_context_fs()
+        if parsed.memory_type == "case":
+            node = read_case_node(uri, ctx, context_fs, context_fs.read_node)
+            return _truncate_payload(_node_detail(node), configured_max_response_chars(service))
         for internal_uri in iter_internal_uri_candidates(uri, ctx, context_fs):
             try:
-                node = context_fs.read_node(internal_uri, ctx)
+                node = read_projected_node(context_fs, context_fs.read_node, internal_uri, ctx)
                 return _truncate_payload(
                     _node_detail(node),
-                    _configured_max_response_chars(service),
+                    configured_max_response_chars(service),
                 )
             except Exception as exc:
                 if not is_not_found_or_not_visible_error(exc):
@@ -479,31 +533,46 @@ def _node_summary(node: ContextNode) -> dict[str, Any]:
         "uri": external_uri,
         "type": public_type_from_internal(node.category, node.uri),
         "id": external_id_from_uri(external_uri),
+        **case_owner_fields(node.uri),
         "abstract": node.abstract,
         "updated_at": node.metadata.get("updated_at", ""),
         "has_content": bool(node.content) or bool(node.metadata.get("has_content")),
     }
 
 
-def _list_node_summaries(
-    context_fs: Any, base_uri: str, ctx: RequestContext, limit: int
-) -> tuple[list[dict[str, Any]], bool]:
-    """Return one page plus whether another child exists beyond ``limit``.
+def visible_memory_nodes(context_fs, base_uri, ctx, limit, *, after_uri=None):
+    """Fill a public page after excluding revoked deterministic memories."""
+    order_key = getattr(context_fs, "list_node_order_key", lambda uri: uri)
+    cursor = order_key(after_uri) if after_uri else None
+    visible = []
+    scanned = 0
+    while len(visible) < limit:
+        remaining = limit - len(visible)
+        if hasattr(context_fs, "list_node_summaries_page"):
+            nodes = context_fs.list_node_summaries_page(base_uri, ctx, limit=remaining, after_uri=cursor)
+        elif hasattr(context_fs, "list_node_summaries"):
+            nodes = context_fs.list_node_summaries(base_uri, ctx, scanned + remaining)
+            nodes = nodes[scanned:]
+        else:
+            uris = [uri for uri in sorted(context_fs.list_children(base_uri, ctx), key=order_key)
+                    if cursor is None or order_key(uri) > cursor][:remaining]
+            nodes = [context_fs.read_node(uri, ctx) for uri in uris]
+        for node in nodes:
+            if cursor is not None and order_key(node.uri) <= cursor:
+                continue
+            try:
+                visible.append(project_active_memory(node, context_fs, ctx))
+            except NodeNotFoundError:
+                pass
+        if len(nodes) < remaining:
+            break
+        scanned += len(nodes)
+        cursor = max(cursor or "", order_key(nodes[-1].uri))
+    return visible
 
-    The extra child is fetched so a capped collection can report
-    ``truncated`` instead of presenting a partial list as complete.
-    """
-    if limit < 1:
-        return [], False
-    if hasattr(context_fs, "list_node_summaries"):
-        nodes = context_fs.list_node_summaries(base_uri, ctx, limit + 1)
-    else:
-        nodes = [
-            context_fs.read_node(child_uri, ctx)
-            for child_uri in context_fs.list_children(base_uri, ctx)[: limit + 1]
-        ]
-    rows = [_node_summary(node) for node in nodes]
-    return rows[:limit], len(rows) > limit
+
+def _list_node_summaries(context_fs: Any, base_uri: str, ctx: RequestContext, limit: int) -> list[dict[str, Any]]:
+    return [_node_summary(node) for node in visible_memory_nodes(context_fs, base_uri, ctx, limit)]
 
 
 def _node_detail(node: ContextNode) -> dict[str, Any]:
@@ -550,27 +619,44 @@ def _validate_public_uri_text(uri: str) -> None:
 
 
 def mcp_write_tools_enabled(cfg: Any) -> bool:
-    return _normalized_toolset(cfg) in _WRITE_TOOLSETS or bool(
+    toolset = _normalized_toolset(cfg)
+    if toolset in _CODE_TOOLSETS:
+        return False
+    return toolset in _WRITE_TOOLSETS or bool(
         getattr(cfg, "mcp_enable_write_tools", False)
     )
 
 
 def mcp_delete_tools_enabled(cfg: Any) -> bool:
-    return _normalized_toolset(cfg) in _DELETE_TOOLSETS or bool(
+    toolset = _normalized_toolset(cfg)
+    if toolset in _CODE_TOOLSETS:
+        return False
+    return toolset in _DELETE_TOOLSETS or bool(
         getattr(cfg, "mcp_enable_delete_tools", False)
     )
 
 
+def mcp_code_edit_tools_enabled(cfg: Any) -> bool:
+    """Return the source-edit capability state; search-edit always includes it."""
+
+    return mcp_search_edit(cfg) or bool(getattr(cfg, "mcp_enable_code_edit_tools", False))
+
+
+def mcp_search_edit(cfg: Any) -> bool:
+    return _normalized_toolset(cfg) == "search-edit"
+
+
+def mcp_code_toolset_enabled(cfg: Any) -> bool:
+    """Return whether MCP exposes the isolated code-oriented tool surface."""
+
+    return _normalized_toolset(cfg) in _CODE_TOOLSETS
+
+
 def _normalized_toolset(cfg: Any) -> str:
     toolset = str(getattr(cfg, "mcp_default_toolset", "read-only") or "read-only").strip().lower()
-    if toolset in _READ_ONLY_TOOLSETS | _WRITE_TOOLSETS | _DELETE_TOOLSETS:
+    if toolset in _READ_ONLY_TOOLSETS | _WRITE_TOOLSETS | _DELETE_TOOLSETS | _CODE_TOOLSETS:
         return toolset
-    raise ValueError("mcp_default_toolset must be read-only, read-write, all, or full")
-
-
-def _configured_max_response_chars(service: Any) -> int:
-    value = int(getattr(service._cfg, "mcp_max_response_chars", 50000) or 50000)
-    return max(1, min(value, 50000))
+    raise ValueError("mcp_default_toolset must be read-only, read-write, all, full, code, or search-edit")
 
 
 def _truncate_payload(payload: dict[str, Any], max_chars: int) -> dict[str, Any]:

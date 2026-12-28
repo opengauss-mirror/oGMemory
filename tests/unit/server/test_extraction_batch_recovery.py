@@ -9,13 +9,14 @@ import pytest
 
 pytestmark = pytest.mark.usefixtures("service_threading")
 
+from commit.outbox_scope import capture_outbox_events
 from commit.write_receipts import RECEIPTS_KEY, WriteNotStartedError
 from core.models import CandidateMemory, RequestContext
 from providers.unified_config import OgMemConfig
 from server.memory_service import MemoryService
 from service.api import MemoryWriteAPI
-from service.extraction_checkpoint import EXTENSION_KEY
-from session.session_manager import SessionManager
+from service.extraction_checkpoint import EXTENSION_KEY, ExtractionBatchJournal
+from session.session_manager import SessionManager, generate_archive_id
 from tests.unit.commit.test_memory_identity import MemoryFS
 
 
@@ -37,14 +38,14 @@ def ctx():
                           session_id="batch-session", trace_id="proof-trace")
 
 
-def setup_service(fs, ctx, *, entries=None, extract=None, outbox=None):
+def setup_service(fs, ctx, *, entries=None, extract=None, outbox=None, config=None):
     writer = MemoryWriteAPI(fs, NoModel(), outbox, directory_summary_enabled=False)
     if extract is None:
         def extract(**kwargs):
             return [replace(entry, provenance_ids=[f"prov:1:archive:{kwargs['archive_id']}:msg-one"])
                     for entry in (entries or [candidate()])]
     writer._pipeline.extract = Mock(side_effect=lambda *args, **kwargs: extract(**kwargs))
-    service = MemoryService(config=OgMemConfig(session_state_bridge_enabled=False))
+    service = MemoryService(config=config or OgMemConfig(session_state_bridge_enabled=False))
     service._cfg.after_turn_threshold = 1
     service._write_api = writer
     service._get_outbox_store = Mock(return_value=outbox)
@@ -172,6 +173,48 @@ def test_early_recovery_uses_the_configured_session_backend(ctx):
     assert [message.content for message in service._session_mgr.get_or_create(ctx.session_id).messages] == [
         "I repaired the receiver."]
     service._get_context_fs.assert_not_called()
+
+
+@capture_outbox_events
+def test_fast_resumes_accepted_legacy_profile_merge(ctx):
+    from tests.unit.commit.test_profile_merge import ProfileLLM, profile, result
+
+    fs = MemoryFS()
+    old, writer, manager = setup_service(fs, ctx)
+    old._cfg.extraction_mode = "eager"
+    initial = "Alice lives in Utrecht."
+    updated = "Alice lives in Utrecht and plays chess."
+    uri = writer.write_memory(profile("identity", initial), ctx)["target_uri"]
+    request = {**params(ctx, content="I play chess."), "forceExtract": True}
+    request["messages"][0]["id"] = "source"
+    buffer = manager.get_or_create(ctx.session_id, ctx)
+    manager.enable_extraction_recovery(ctx.session_id, ctx, writer._fs)
+    manager.add_message(ctx.session_id, "user", "I play chess.", ctx, message_id="source")
+    journal = ExtractionBatchJournal(
+        manager, buffer, ctx, list(buffer.messages), archive_id=generate_archive_id(),
+        messages=request["messages"], session_time=None, session_summary="", tool_stats_text="",
+        client_request_id=request["clientRequestId"], request_messages=request["messages"],
+        request_source_ids=["source"], extraction_config={"engine": "llm"},
+    )
+    journal.chunks(lambda: [request["messages"]])
+    journal.checkpoint("chunk:0").accept([profile("hobby", "Alice plays chess.")], 1, 0)
+
+    restarted, _, _ = setup_service(fs, ctx)
+    restarted._cfg.extraction_mode = "fast"
+    model = ProfileLLM(result(updated))
+    restarted._write_api = MemoryWriteAPI(fs, model, extraction_mode=restarted._cfg.extraction_mode)
+    restarted._journal_write_apis[("eager", "llm")] = MemoryWriteAPI(fs, model, extraction_mode="eager")
+
+    response = restarted.after_turn(request)
+
+    assert restarted._write_api._extraction_mode == "fast"
+    assert response["status"] == "completed"
+    assert response["archive_id"] == journal._archive_id
+    assert response["writes_completed"] == 1
+    saved = fs.read_node(uri, ctx)
+    assert saved.content == updated
+    assert saved.metadata["version"] == 2
+    assert len(model.calls) == 1
 
 
 def test_public_partial_rejection_reuses_accepted_candidates_after_restart(ctx):
@@ -759,3 +802,30 @@ def test_empty_postprocessing_does_not_emit_a_fake_model_request(ctx):
     with capture_llm_events() as events:
         assert service.after_turn(params(ctx))['status'] == 'completed'
     assert not [e for e in events if e['event'] == 'request']
+
+
+def test_confirmed_prewrite_rejection_allows_checkpointed_request_to_resume(ctx):
+    from core.errors import WriteRejectedBeforePersistenceError
+
+    class RejectOnceFS(MemoryFS):
+        rejected = False
+
+        def write_node(self, node, request):
+            if node.category == "event" and not self.rejected:
+                self.rejected = True
+                raise WriteRejectedBeforePersistenceError("publication temporarily unavailable")
+            return super().write_node(node, request)
+
+    fs = RejectOnceFS()
+    service, _, _ = setup_service(fs, ctx)
+    first = service.after_turn(params(ctx))
+    assert first["request_status"] == "RECOVERING"
+    assert first["error_detail"]["code"] == "WRITE_NOT_STARTED"
+    assert first["retry_action"] == "poll"
+    assert not nodes(fs, "event")
+
+    restarted, writer, _ = setup_service(fs, ctx, extract=lambda **kwargs: pytest.fail("model resumed"))
+    result = restarted.after_turn(params(ctx))
+    assert result["status"] == "completed"
+    assert len(nodes(fs, "event")) == 1
+    writer._pipeline.extract.assert_not_called()

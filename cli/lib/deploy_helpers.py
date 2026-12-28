@@ -1,13 +1,3 @@
-# Copyright (c) 2026 Huawei Technologies Co., Ltd.
-# oGMemory is licensed under Mulan PSL v2.
-# You can use this software according to the terms and conditions of the Mulan PSL v2.
-# You may obtain a copy of Mulan PSL v2 at:
-#          http://license.coscl.org.cn/MulanPSL2
-# THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND,
-# EITHER EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT,
-# MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
-# See the Mulan PSL v2 for more details.
-
 """Docker deployment helpers for ogmem onboard."""
 
 from __future__ import annotations
@@ -23,7 +13,8 @@ from cli.lib.local_runtime import private_write
 
 logger = logging.getLogger(__name__)
 
-QUICKSTART_LLM_PROVIDERS = ("openai", "volcengine", "dashscope", "zhipu")
+# These services use the quickstart's OpenAI-compatible chat API. Embedding
+# needs a separate adapter name because Volcengine uses a different protocol.
 QUICKSTART_EMBEDDING_PROVIDERS = {
     "openai": "openai",
     "volcengine": "volcengine",
@@ -48,14 +39,11 @@ def generate_quickstart_env(
 
     llm_provider = llm_config.get("provider", "openai")
     embedding_provider = embedding_config.get("provider", "openai")
-    for kind, provider, supported in (
-        ("LLM", llm_provider, QUICKSTART_LLM_PROVIDERS),
-        ("Embedding", embedding_provider, QUICKSTART_EMBEDDING_PROVIDERS),
-    ):
-        if provider not in supported:
+    for kind, provider in (("LLM", llm_provider), ("Embedding", embedding_provider)):
+        if provider not in QUICKSTART_EMBEDDING_PROVIDERS:
             raise ValueError(
                 f"Docker quickstart does not support {kind} provider {provider!r}; "
-                f"choose {', '.join(supported)}. "
+                "choose openai, volcengine, dashscope, or zhipu. "
                 "Use local mode for mock providers."
             )
 

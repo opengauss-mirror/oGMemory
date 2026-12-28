@@ -20,9 +20,10 @@ def test_both_worker_paths_wire_graph_independently_of_scene_generation(
 ):
     cfg = OgMemConfig(
         provider="mock", vector_db_type="memory", storage_backend="sql",
+        sql_connection_string="host=storage dbname=test",
         graph_backend="sql" if graph else "none", scene_enabled=scene,
         scene_generation_enabled=generation, directory_summary_enabled=False,
-        index_workers=1,
+        code_retrieval_enabled=False, index_workers=1,
     )
     service = MemoryService(config=cfg)
     pool, fs, outbox, vector, embedder = (Mock() for _ in range(5))

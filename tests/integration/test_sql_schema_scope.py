@@ -66,11 +66,11 @@ def test_transaction_reinitializes_while_another_initializer_waits_for_its_ddl(t
     dsn = psycopg2.extensions.make_dsn(os.environ[f"OGMEM_SCOPE_{dialect.upper()}_TEST_DSN"], options=f"-c search_path={names[0]} -c statement_timeout=8000")
     first, second = psycopg2.connect(dsn), psycopg2.connect(dsn)
     held = threading.Event()
-    original_lock = schema._target_lock
+    original_lock = schema._acquire_target_lock
 
     @contextmanager
-    def observed_lock(target):
-        with original_lock(target):
+    def observed_lock(target, *, timeout=None):
+        with original_lock(target, timeout=timeout):
             held.set()
             yield
 
@@ -78,7 +78,7 @@ def test_transaction_reinitializes_while_another_initializer_waits_for_its_ddl(t
         with first.cursor() as cur:
             cur.execute("SELECT 1")
         schema.ensure_schema(first, dialect)
-        monkeypatch.setattr(schema, "_target_lock", observed_lock)
+        monkeypatch.setattr(schema, "_acquire_target_lock", observed_lock)
         with ThreadPoolExecutor(max_workers=2) as workers:
             waiting = workers.submit(schema.ensure_schema, second, dialect)
             assert held.wait(2)

@@ -66,7 +66,7 @@ class QualificationProvider:
 
 
 def flow(category="event", *, mode="eager", response=None, valid=True, fallback=False,
-         read=True, source=SOURCE, scope="Project A"):
+         read=True, source=SOURCE, scope="Project A", defer_semantic=False):
     ctx = RequestContext("qualification", "reader", "agent", "later-session", "trace")
     fs, registry = MemoryFS(), SchemaRegistry()
     original = replace(memory("inspection", category=category, content=OLD),
@@ -85,7 +85,8 @@ def flow(category="event", *, mode="eager", response=None, valid=True, fallback=
     index, embedder = FakeVectorIndex(), FakeEmbedder()
     index.hits = [SeedHit(uri, category, "Atlas inspection", .95, 4)]
     extractor = Extractor(llm, fs=fs, schema_registry=registry, vector_index=index,
-                          embedder=embedder, uri_resolver=URIResolver(registry), mode=mode)
+                          embedder=embedder, uri_resolver=URIResolver(registry), mode=mode,
+                          defer_semantic=defer_semantic)
     prepared = extractor._prepare_span(
         _Span(0, 0, categories=[category], message_ids=["new-message"]),
         [{"role": "user", "content": source}], "English", None, "", "", ctx,
@@ -95,8 +96,9 @@ def flow(category="event", *, mode="eager", response=None, valid=True, fallback=
 
 @pytest.mark.parametrize("category", ["event", "case"])
 @pytest.mark.parametrize("mode", ["eager", "lazy"])
-def test_cross_session_correction_updates_one_complete_occurrence(category, mode):
-    ctx, fs, llm, extractor, prepared, uri = flow(category, mode=mode)
+@pytest.mark.parametrize("defer_semantic", [False, True])
+def test_cross_session_correction_updates_one_complete_occurrence(category, mode, defer_semantic):
+    ctx, fs, llm, extractor, prepared, uri = flow(category, mode=mode, defer_semantic=defer_semantic)
     candidate, = extractor._structure_prepared_span_dual(prepared, ctx, "new-archive")
     assert (candidate.target_uri, candidate.expected_version) == (uri, 1)
     written = api(fs, llm).write_memory(candidate, ctx)

@@ -307,6 +307,7 @@ def test_custom_http_timeouts_preserve_tighter_components(clock, monkeypatch):
 def test_extraction_expiry_does_not_accept_or_write_candidates(clock):
     from service.api import MemoryWriteAPI
     api = object.__new__(MemoryWriteAPI)
+    api._fast_extraction = False
     api._node_processing_enabled = False
     api._fs = object()
     api._pipeline = Mock()
@@ -314,6 +315,7 @@ def test_extraction_expiry_does_not_accept_or_write_candidates(clock):
     checkpoint = Mock()
     checkpoint.journal.batch = {"archive_id": "archive"}
     checkpoint.load.return_value = None
+    checkpoint.partial_checkpoints.return_value = []
     def extract(*args, **kwargs):
         assert kwargs["parallel"] is False
         clock[0] += 2
@@ -329,6 +331,7 @@ def test_completed_write_receipt_preserved_and_next_write_not_started(clock):
     from core.models import WritePlan
     from service.api import MemoryWriteAPI
     api = object.__new__(MemoryWriteAPI)
+    api._fast_writer = None
     api._writer = Mock()
     api._writer.prewrite_skip.return_value = None
     checkpoint = Mock()
@@ -363,7 +366,7 @@ def test_after_turn_deadline_keeps_source_and_releases_claim(clock):
         deadline.check_deadline()
     service._chunk_and_extract = Mock(side_effect=extract)
     result = service.after_turn({"sessionId": "session", "clientRequestId": "request-1", "_ctx": ctx,
-                                 "timeoutSeconds": 1, "messages": [{"role": "user", "content": "fact " * 80}]})
+                                 "timeoutSeconds": 1, "wait": True, "messages": [{"role": "user", "content": "fact " * 80}]})
     assert result["ok"] is False and result["retryable"] is True
     assert result["error"] == "Operation deadline exceeded"
     buf = mgr.get_or_create("session", ctx=ctx)

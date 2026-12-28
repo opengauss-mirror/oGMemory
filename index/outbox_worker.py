@@ -1,13 +1,3 @@
-# Copyright (c) 2026 Huawei Technologies Co., Ltd.
-# oGMemory is licensed under Mulan PSL v2.
-# You can use this software according to the terms and conditions of the Mulan PSL v2.
-# You may obtain a copy of Mulan PSL v2 at:
-#          http://license.coscl.org.cn/MulanPSL2
-# THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND,
-# EITHER EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT,
-# MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
-# See the Mulan PSL v2 for more details.
-
 """OutboxWorker: Async index synchronization from OutboxEvents.
 
 Processes OutboxEvents to update the vector index:
@@ -28,15 +18,23 @@ import json
 import logging
 import re
 import uuid
-from contextlib import ExitStack, nullcontext
+from collections.abc import Callable
+from contextlib import ExitStack, contextmanager, nullcontext
 from contextvars import ContextVar
 from dataclasses import asdict, dataclass, replace
 from datetime import UTC, datetime, timedelta
+from typing import Protocol, cast
 
-from core.projection_ownership import projection_owner
-from core.errors import NodeNotFoundError
+from billing.context import BillingContext, billing_scope
+from billing.models import MeterKey, QuotaDecision, QuotaExceededError
+from core.dreaming_evidence import matches_node_version
+from core.errors import NodeNotFoundError, WriteRejectedBeforePersistenceError
 from core.interfaces import LLM, ContextFS, Embedder, VectorIndex
-from core.models import IndexRecord, OutboxEvent, RequestContext
+from core.models import ContextNode, IndexRecord, OutboxEvent, RequestContext
+from core.projection_ownership import projection_owner
+from fs.sql_adapter.tenant_fence import AccountFenceBusyError, InactiveAccountError
+from index.index_record_builder import _extract_account_id
+from index.vector_projection import VectorProjection
 from providers.token_tracker import (
     distributed_usage_scope,
     embedding_scope_weights,
@@ -45,16 +43,36 @@ from providers.token_tracker import (
     request_usage_scope,
     usage_scope,
 )
+from retrieval.bm25_index import Bm25Index, build_code_bm25_document
 
 logger = logging.getLogger(__name__)
 
 _MEMORY_OWNER_PATTERN = re.compile(
     r"^ctx://(?P<account>[^/]+)/(?P<owner_type>users|agents)/(?P<owner_id>[^/]+)/"
 )
+_RESOURCE_PATTERN = re.compile(r"^ctx://(?P<account>[^/]+)/resources(?:/|$)")
 
 DEFAULT_MAX_RETRY: int = 5
 DEFAULT_BASE_DELAY_MS: int = 1000
 DEFAULT_MAX_DELAY_MS: int = 60000
+
+
+@contextmanager
+def _worker_usage_scope(ctx: RequestContext | None, stage: str):
+    scope = request_usage_scope(ctx) if ctx is not None else usage_scope("", "")
+    billing_ctx = ctx if ctx is not None else BillingContext(account_id="")
+    with scope, billing_scope(billing_ctx, transport="worker", stage=stage):
+        yield
+
+
+class _AgentMemoryQuotaDeferredError(WriteRejectedBeforePersistenceError):
+    pass
+
+
+class _DurableDeletePayloadFS(Protocol):
+    def is_tombstoned(self, uri: str, ctx: RequestContext) -> bool: ...
+
+    def delete_node_payload(self, uri: str, ctx: RequestContext) -> None: ...
 
 
 @dataclass
@@ -94,35 +112,52 @@ class OutboxWorker:
 
     def __init__(
         self,
-        vector_index: VectorIndex,
-        embedder: Embedder,
+        vector_index: VectorIndex | None,
+        embedder: Embedder | None,
         config: WorkerConfig | None = None,
         fs: ContextFS | None = None,
         llm: LLM | None = None,
         directory_summary_enabled: bool = True,
+        bm25_index: Bm25Index | None = None,
         agent_memory_handler=None,
         memory_projection_handler=None,
         edge_projection_components=None,
+        dreaming=None,
+        evaluate_billing_quota: Callable[[str, str], QuotaDecision | None] | None = None,
     ) -> None:
         """Initialize the OutboxWorker.
 
         Args:
-            vector_index: Vector index for upsert
-            embedder: Embedder for generating embeddings
+            vector_index: Vector index for upsert when enabled
+            embedder: Embedder for generating embeddings when enabled
             config: Worker configuration (optional)
             fs: ContextFS for reading directory children (required for UPSERT_DIRECTORY)
             llm: LLM for generating directory summaries (required for UPSERT_DIRECTORY)
             directory_summary_enabled: If False, skip UPSERT_DIRECTORY events
+            bm25_index: Optional shared lexical index for code IndexRecords
         """
         self._vector_index = vector_index
         self._embedder = embedder
+        self._projection = (
+            VectorProjection(vector_index, embedder)
+            if vector_index is not None
+            else None
+        )
         self._config = config or WorkerConfig()
         self._fs = fs
         self._llm = llm
         self._directory_summary_enabled = directory_summary_enabled
+        self._evaluate_billing_quota = evaluate_billing_quota
+        self._bm25_index = bm25_index if embedder is not None else None
         self._agent_memory_handler = agent_memory_handler
-        self._memory_projection_handler = memory_projection_handler
-        self._edge_projection_store, self._edge_projection_profile = edge_projection_components or (None,None)
+        self._utility_rebuild_handler: Callable[[OutboxEvent], None] | None = None
+        self._dreaming = dreaming
+        self._memory_projection_handler = (
+            memory_projection_handler if embedder is not None else None
+        )
+        self._edge_projection_store, self._edge_projection_profile = (
+            (edge_projection_components or (None, None)) if embedder is not None else (None, None)
+        )
         self._graph_poll_accounts = ContextVar("graph_projection_poll_accounts", default=None)
 
     def _project_graph_account(self, account):
@@ -153,10 +188,26 @@ class OutboxWorker:
                 stats["edge_projection_failures"] = stats.get("edge_projection_failures",0) + 1
                 logger.exception("Graph projection drain failed for account %s",account)
 
-    @staticmethod
-    def _has_real_method(instance, name: str) -> bool:
-        """Return whether the instance class defines a callable method."""
-        return instance is not None and callable(getattr(type(instance), name, None))
+    def _upsert_code_bm25(self, records: list[IndexRecord]) -> None:
+        if self._bm25_index is None:
+            return
+        documents = [
+            document
+            for record in records
+            if (document := build_code_bm25_document(record)) is not None
+        ]
+        if documents:
+            self._bm25_index.bulk_upsert(documents)
+
+    def _delete_bm25(self, record_ids: list[str]) -> None:
+        if self._bm25_index is not None:
+            self._bm25_index.delete(record_ids)
+
+    def _rejects_memory_write(self, account_id: str) -> bool:
+        if self._evaluate_billing_quota is None or not account_id:
+            return False
+        decision = self._evaluate_billing_quota(account_id, MeterKey.OP_MEMORY_WRITE)
+        return decision is not None and decision.mode == "enforce" and decision.action == "reject"
 
     def process_event(
         self,
@@ -174,17 +225,61 @@ class OutboxWorker:
         Returns:
             WorkerResult with success status
         """
-        if event.retry_count >= self._config.max_retry:
+        if (
+            event.retry_count >= self._config.max_retry
+            and not self._is_durable_delete_event(event)
+        ):
             return self._handle_max_retry_exceeded(event)
 
         try:
             event_type = event.event_type
 
-            if event_type == "EXTRACT_AGENT_MEMORY":
+            if event_type == "DREAM_MEMORY":
+                from commit.dreaming_promotion import PromotionArchiveBlockedError
+
+                resolved_ctx = ctx or self._build_request_context(event)
+                if self._dreaming is None or resolved_ctx is None:
+                    raise ValueError("Dreaming event requires an enabled memory owner")
+
+                def allow_semantic() -> bool:
+                    return not self._rejects_memory_write(resolved_ctx.account_id)
+
+                try:
+                    with _worker_usage_scope(self._usage_context_for_event(event, resolved_ctx), "dream_memory"):
+                        if self._evaluate_billing_quota is None or not resolved_ctx.account_id:
+                            self._dreaming.process(event, resolved_ctx)
+                        else:
+                            self._dreaming.process(event, resolved_ctx, allow_semantic=allow_semantic)
+                except PromotionArchiveBlockedError as error:
+                    return WorkerResult(event_id=event.event_id, success=False, error_message=str(error),
+                                        deferred=not error.terminal, moved_to_dlq=error.terminal)
+                return WorkerResult(event_id=event.event_id, success=True, records_upserted=0)
+            elif event_type == "REBUILD_UTILITY":
+                from core.feedback import FeedbackAuthorizationPending
+
+                if self._utility_rebuild_handler is None:
+                    raise RuntimeError("utility rebuild handler is unavailable")
+                try:
+                    self._utility_rebuild_handler(event)
+                except FeedbackAuthorizationPending as error:
+                    return WorkerResult(event_id=event.event_id, success=False, error_message=str(error), deferred=True)
+                return WorkerResult(event_id=event.event_id, success=True)
+            elif event_type == "EXTRACT_AGENT_MEMORY":
                 if self._agent_memory_handler is None:
                     raise RuntimeError("agent memory handler is unavailable")
-                with request_usage_scope(RequestContext(**event.payload["context"])):
-                    self._agent_memory_handler(event)
+                agent_ctx = RequestContext(**event.payload["context"])
+                def require_model_quota() -> None:
+                    if self._rejects_memory_write(agent_ctx.account_id):
+                        raise _AgentMemoryQuotaDeferredError("Agent memory awaits account write quota")
+
+                try:
+                    with _worker_usage_scope(agent_ctx, "agent_memory"):
+                        if self._evaluate_billing_quota is None:
+                            self._agent_memory_handler(event)
+                        else:
+                            self._agent_memory_handler(event, require_model_quota=require_model_quota)
+                except (_AgentMemoryQuotaDeferredError, QuotaExceededError) as error:
+                    return WorkerResult(event_id=event.event_id, success=False, error_message=str(error), deferred=True)
                 return WorkerResult(event_id=event.event_id, success=True, records_upserted=0)
             elif event_type == "UPSERT_CONTEXT":
                 resolved_ctx = ctx or self._build_request_context(event)
@@ -193,12 +288,11 @@ class OutboxWorker:
                     if resolved_ctx
                     else None
                 )
-                scope = request_usage_scope(usage_ctx) if usage_ctx else nullcontext()
-                with scope, ExitStack() as stack:
+                with _worker_usage_scope(usage_ctx, "outbox_embed"), ExitStack() as stack:
                     if (event.payload.get("agent_memory_version") == 1
                             and self._has_real_method(self._fs, "resource_mutation_lock")):
                         stack.enter_context(self._fs.resource_mutation_lock(event.uri, resolved_ctx))
-                    return self._process_upsert_context(event)
+                    return self._process_upsert_context(event, resolved_ctx)
             elif event_type == "UPSERT_DIRECTORY":
                 resolved_ctx = ctx or self._build_request_context(event)
                 usage_ctx = (
@@ -206,13 +300,25 @@ class OutboxWorker:
                     if resolved_ctx
                     else None
                 )
-                scope = request_usage_scope(usage_ctx) if usage_ctx else nullcontext()
-                with scope:
+                with _worker_usage_scope(usage_ctx, "directory_summary"):
                     return self._process_upsert_directory(event, resolved_ctx)
             elif event_type == "DELETE_CONTEXT":
-                return self._process_delete_context(event)
+                return self._process_delete_context(event, ctx)
+            elif event_type == "ARCHIVE_CONTEXT" and event.payload.get("evidence_directory_cleanup"):
+                from service.evidence_directory import directory_lock
+                if self._fs is None:
+                    raise RuntimeError("evidence directory cleanup requires canonical storage")
+                resolved_ctx = ctx or self._build_request_context(event)
+                with directory_lock(self._fs, event.uri, resolved_ctx):
+                    try:
+                        node = self._fs.read_node(event.uri, resolved_ctx)
+                    except NodeNotFoundError:
+                        node = None
+                    if node is not None and not node.metadata.get("evidence_directory_invalidated"):
+                        return WorkerResult(event_id=event.event_id, success=True, records_upserted=0)
+                    return self._process_archive_context(event)
             elif event_type == "ARCHIVE_CONTEXT":
-                return self._process_archive_context(event)
+                return self._process_archive_context(event, ctx)
             elif event_type == "PROJECT_GRAPH":
                 if self._edge_projection_store is None:
                     raise ValueError("Graph projection worker is not enabled")
@@ -246,7 +352,9 @@ class OutboxWorker:
                 error_message=str(e),
             )
 
-    def _process_upsert_context(self, event: OutboxEvent) -> WorkerResult:
+    def _process_upsert_context(
+        self, event: OutboxEvent, ctx: RequestContext | None = None,
+    ) -> WorkerResult:
         """Process UPSERT_CONTEXT event for leaf node.
 
         Flow:
@@ -260,6 +368,21 @@ class OutboxWorker:
         Returns:
             WorkerResult with success status
         """
+        revision = event.payload.get("canonical_write_revision")
+        if revision is not None:
+            if self._fs is None or ctx is None:
+                raise ValueError("Versioned write projection requires canonical node storage")
+            try:
+                current = self._fs.read_node(event.uri, ctx)
+            except NodeNotFoundError:
+                return WorkerResult(event_id=event.event_id, success=True)
+            if not matches_node_version(current.metadata, revision["version"], revision["created_at"]):
+                return WorkerResult(event_id=event.event_id, success=True)
+
+        if self._projection is None:
+            self._confirm_node_publication(event, ctx)
+            return WorkerResult(event_id=event.event_id, success=True)
+
         records = self._extract_records(event)
         if event.payload.get("agent_memory_version") == 1:
             if self._fs is None:
@@ -273,7 +396,8 @@ class OutboxWorker:
             current_ids = {record.id for record in records}
             obsolete = [key for key in event.payload.get("ids_to_delete", []) if key not in current_ids]
             if obsolete:
-                self._vector_index.delete(obsolete)
+                self._projection.delete(obsolete, account_id=_extract_account_id(event.uri))
+                self._delete_bm25(obsolete)
         records = self._current_projection_records(event, records)
         if not records:
             logger.warning("Event %s has no records to index", event.event_id)
@@ -283,12 +407,14 @@ class OutboxWorker:
                 records_upserted=0,
             )
 
-        texts = [record.text for record in records]
-        inputs = self._embedding_scope_inputs(event, records)
-        with distributed_usage_scope(embedding_scope_weights(inputs), inputs=inputs):
-            embeddings = self._embedder.embed_texts(texts)
-        augmented_records = self._augment_with_embeddings(records, embeddings)
-        self._vector_index.upsert(augmented_records)
+        projected_records = records
+        if self._projection.has_embeddings:
+            inputs = self._embedding_scope_inputs(event, records)
+            with distributed_usage_scope(embedding_scope_weights(inputs), inputs=inputs):
+                embeddings = self._projection.embed(records)
+            projected_records = self._augment_with_embeddings(records, embeddings)
+        if not self._publish_context_records(event, records, projected_records):
+            return WorkerResult(event_id=event.event_id, success=True, records_upserted=0)
 
         logger.info(
             "Successfully processed UPSERT_CONTEXT %s, "
@@ -302,6 +428,36 @@ class OutboxWorker:
             records_upserted=len(records),
         )
 
+    def _publish_context_records(self, event, records, projected_records, *, confirm_ownership=None):
+        from index.evidence_projection import memory_projection_guard
+
+        with memory_projection_guard(self._fs, event, records) as can_publish:
+            if not can_publish:
+                return False
+            self._projection.upsert(projected_records)
+            if confirm_ownership is not None:
+                confirm_ownership()
+            self._upsert_code_bm25(records)
+            return True
+
+    def _confirm_node_publication(self, event: OutboxEvent, ctx: RequestContext | None) -> None:
+        if self._fs is None or ctx is None:
+            raise ValueError("Outbox publication confirmation requires storage and request context")
+        try:
+            if self._has_real_method(self._fs, "read_node_fields"):
+                self._fs.read_node_fields(event.uri, ctx, "abstract")
+            else:
+                self._fs.read_node(event.uri, ctx)
+        except NodeNotFoundError:
+            if self._has_real_method(self._fs, "is_tombstoned") and self._fs.is_tombstoned(event.uri, ctx):
+                return
+            if (
+                self._has_real_method(self._fs, "archived_node_version")
+                and self._fs.archived_node_version(event.uri, ctx) is not None
+            ):
+                return
+            raise
+
     @staticmethod
     def _projection_record_fingerprint(records: list[IndexRecord]) -> str:
         values = [(item.id, item.uri, item.level, item.text, item.filters, item.metadata)
@@ -310,35 +466,86 @@ class OutboxWorker:
 
     def _is_memory_projection_event(self, event: OutboxEvent) -> bool:
         return bool(self._memory_projection_handler is not None
+                    and event.payload.get("dreaming_visibility") is not True
                     and _MEMORY_OWNER_PATTERN.match(event.uri)
                     and "/memories/" in event.uri
                     and event.event_type in {"UPSERT_CONTEXT", "ARCHIVE_CONTEXT", "DELETE_CONTEXT"})
 
+    def _sync_creation_time(self, event, records, node=None):
+        if event.event_type != "UPSERT_CONTEXT":
+            return records
+        if node is None and not any(
+            r.filters.get("context_type") == "SKILL" or r.metadata.get("context_type") == "SKILL"
+            or r.metadata.get("node_type") == "directory"
+            for r in records
+        ):
+            return records
+        if node is None and self._fs is not None:
+            try:
+                node = self._fs.read_node(event.uri, self._build_request_context(event))
+            except NodeNotFoundError:
+                return records
+        if isinstance(node, ContextNode) and (
+            node.context_type == "SKILL" or node.metadata.get("node_type") == "directory"
+        ):
+            from index.index_record_builder import creation_metadata
+
+            if creation := creation_metadata(node):
+                for record in records:
+                    record.metadata.update(creation)
+                event.payload["records"] = [asdict(r) for r in records]
+        return records
+
     def _current_projection_records(self, event: OutboxEvent, records: list[IndexRecord]) -> list[IndexRecord]:
-        if not (self._is_memory_projection_event(event) or (
+        lexical_only = self._projection is not None and not self._projection.has_embeddings
+        visibility_event = event.payload.get("dreaming_visibility") is True
+        if not (visibility_event or lexical_only or self._is_memory_projection_event(event) or (
                 self._fs is not None and _MEMORY_OWNER_PATTERN.match(event.uri)
                 and "/memories/" in event.uri
                 and event.event_type in {"UPSERT_CONTEXT", "ARCHIVE_CONTEXT"})):
-            return records
+            return self._sync_creation_time(event, records)
         if self._fs is None:
             raise RuntimeError("memory projection requires canonical node storage")
-        from index.index_record_builder import build_index_records
+        from index.index_record_builder import build_agfs_lexical_records, build_index_records
 
+        ctx = self._build_request_context(event)
         try:
-            node = self._fs.read_node(event.uri, self._build_request_context(event))
+            node = self._fs.read_node(event.uri, ctx)
         except NodeNotFoundError:
+            if lexical_only and not visibility_event:
+                self._confirm_node_publication(event, ctx)
             return []
-        if node.context_type != "MEMORY" or node.metadata.get("node_type") == "directory":
-            return records
-        current = build_index_records(node)
+        if node.metadata.get("evidence_directory_invalidated"):
+            return []
+        if self._hides_dreaming_projection(node.metadata) or (
+            visibility_event and not matches_node_version(
+                node.metadata, event.payload.get("expected_version"), event.payload.get("expected_created_at"),
+            )
+        ):
+            return []
+        if lexical_only:
+            current = build_agfs_lexical_records(node)
+        elif (node.context_type != "MEMORY" or node.metadata.get("node_type") == "directory"
+                and not node.metadata.get("evidence_source_refs")):
+            return self._sync_creation_time(event, records, node)
+        else:
+            current = build_index_records(node)
         event.payload["records"] = [asdict(record) for record in current]
         event.payload["_memory_projection_version"] = node.metadata.get("version")
         event.payload["_memory_projection_fingerprint"] = self._projection_record_fingerprint(current)
         return current
 
+    def _hides_dreaming_projection(self, metadata: dict) -> bool:
+        if self._dreaming is None:
+            return False
+        from commit.dreaming import projection_hidden
+
+        return projection_hidden(metadata, datetime.now(UTC))
+
     def _notify_memory_projection(self, event: OutboxEvent, result: WorkerResult) -> None:
         if not self._is_memory_projection_event(event):
             return
+        event = self._archive_projection_event(event)
         if event.event_type == "UPSERT_CONTEXT" and result.records_upserted == 0:
             return
         if self._fs is None:
@@ -402,6 +609,13 @@ class OutboxWorker:
                 "Pass ctx parameter to process_event()."
             )
 
+        if self._evaluate_billing_quota is not None and ctx.account_id:
+            decision = self._evaluate_billing_quota(ctx.account_id, MeterKey.OP_MEMORY_WRITE)
+            if decision is not None and decision.mode == "enforce" and (
+                decision.action == "reject" or decision.degraded_flags.get("directory_summary") is False
+            ):
+                return WorkerResult(event_id=event.event_id, success=True)
+
         from index.directory_event_handler import DirectoryEventHandler
 
         handler = DirectoryEventHandler(
@@ -449,7 +663,33 @@ class OutboxWorker:
             records_upserted=result.stats.completed_dirs,
         )
 
-    def _process_delete_context(self, event: OutboxEvent) -> WorkerResult:
+    @staticmethod
+    def _has_real_method(instance, name: str) -> bool:
+        """Return whether ``name`` is defined by the instance's real class."""
+
+        return instance is not None and callable(getattr(type(instance), name, None))
+
+    def _cleanup_tombstoned_payload(
+        self,
+        event: OutboxEvent,
+        ctx: RequestContext | None,
+    ) -> None:
+        """Finish an AGFS durable delete before the event can be acknowledged."""
+
+        if ctx is None or self._fs is None or not all(
+            self._has_real_method(self._fs, method)
+            for method in ("is_tombstoned", "delete_node_payload")
+        ):
+            return
+        fs = cast(_DurableDeletePayloadFS, self._fs)
+        if fs.is_tombstoned(event.uri, ctx):
+            fs.delete_node_payload(event.uri, ctx)
+
+    def _process_delete_context(
+        self,
+        event: OutboxEvent,
+        ctx: RequestContext | None,
+    ) -> WorkerResult:
         """Process DELETE_CONTEXT event.
 
         If the payload contains ``ids_to_delete`` (emitted by move_node),
@@ -458,31 +698,18 @@ class OutboxWorker:
 
         Args:
             event: OutboxEvent with deleted URI
+            ctx: RequestContext for tombstoned AGFS payload cleanup
 
         Returns:
             WorkerResult with success status
         """
-        # Use pre-built ids when available (handles L2 /content.md suffix)
-        ids_to_delete = event.payload.get("ids_to_delete")
-        if not ids_to_delete:
-            from index.index_record_builder import build_record_id
-            l2_uri = event.uri.rstrip("/") + "/content.md"
-            ids_to_delete = [
-                build_record_id(event.uri, 0),
-                build_record_id(event.uri, 1),
-                build_record_id(l2_uri, 2),
-            ]
-
-        ids_to_delete = list(ids_to_delete)
-        activation_id = IndexRecord.generate_id(event.uri,3)
-        if activation_id not in ids_to_delete:
-            ids_to_delete.append(activation_id)
-        self._vector_index.delete(ids_to_delete)
+        deleted = self._delete_index_records(event)
+        self._cleanup_tombstoned_payload(event, ctx)
 
         logger.info(
             "Successfully processed DELETE_CONTEXT %s, "
             "deleted %d records for URI %s",
-            event.event_id, len(ids_to_delete), event.uri,
+            event.event_id, deleted, event.uri,
         )
 
         return WorkerResult(
@@ -491,7 +718,19 @@ class OutboxWorker:
             records_upserted=0,
         )
 
-    def _process_archive_context(self, event: OutboxEvent) -> WorkerResult:
+    @staticmethod
+    def _archive_projection_event(event: OutboxEvent) -> OutboxEvent:
+        if event.event_type == "ARCHIVE_CONTEXT" and "canonical_archive_source" in event.payload:
+            from fs.agfs_adapter.archive_receipts import archive_source_uri
+
+            return replace(event, uri=archive_source_uri(event))
+        if event.event_type == "ARCHIVE_CONTEXT" and "dreaming_archive_source" in event.payload:
+            from fs.agfs_adapter.dreaming import archive_source_uri
+
+            return replace(event, uri=archive_source_uri(event))
+        return event
+
+    def _process_archive_context(self, event: OutboxEvent, ctx: RequestContext | None = None) -> WorkerResult:
         """Process ARCHIVE_CONTEXT event.
 
         Removes vector index records for the archived node so it no
@@ -504,6 +743,74 @@ class OutboxWorker:
         Returns:
             WorkerResult with success status
         """
+        event = self._archive_projection_event(event)
+        if event.payload.get("canonical_archive_source"):
+            from fs.agfs_adapter.archive_receipts import read_receipt, retain_receipt
+
+            ctx = ctx or self._build_request_context(event)
+            revision = event.payload["canonical_archive_revision"]
+            receipt = read_receipt(self._fs, event.uri, ctx, event.payload["operation_id"],
+                                   created_at=revision["created_at"])
+            if receipt is None:
+                retain_receipt(self._fs, event.uri, ctx)
+                receipt = read_receipt(self._fs, event.uri, ctx, event.payload["operation_id"],
+                                       created_at=revision["created_at"])
+            if receipt is None or receipt["version"] != revision["version"]:
+                return WorkerResult(event_id=event.event_id, success=True)
+            try:
+                node = self._fs.read_node(event.uri, ctx)
+            except NodeNotFoundError:
+                node = None
+            if node is not None:
+                # Rebuild a replacement's projection instead of applying the old archive to it.
+                from commit.code_resource_events import build_code_resource_write_event
+
+                current = build_code_resource_write_event(node)
+                current.event_id = event.event_id
+                retired = set(event.payload["ids_to_delete"]) - {
+                    record["id"] for record in current.payload["records"]
+                }
+                if retired and self._projection is not None:
+                    self._projection.delete(sorted(retired), account_id=_extract_account_id(event.uri))
+                    self._delete_bm25(sorted(retired))
+                return self._process_upsert_context(current, ctx)
+            self._delete_index_records(event)
+            return WorkerResult(event_id=event.event_id, success=True, records_upserted=0)
+        if event.payload.get("dreaming_visibility") is True:
+            ctx = ctx or self._build_request_context(event)
+            if self._fs is None or ctx is None:
+                raise ValueError("Dreaming visibility projection requires canonical node storage")
+            try:
+                node = self._fs.read_node(event.uri, ctx)
+            except NodeNotFoundError:
+                return WorkerResult(event_id=event.event_id, success=True)
+            if (not matches_node_version(node.metadata, event.payload.get("expected_version"),
+                                         event.payload.get("expected_created_at"))
+                    or not self._hides_dreaming_projection(node.metadata)):
+                return WorkerResult(event_id=event.event_id, success=True)
+        archive_revision = event.payload.get("canonical_archive_revision") or event.payload.get(
+            "dreaming_archive_revision"
+        )
+        if archive_revision is not None:
+            ctx = ctx or self._build_request_context(event)
+            if self._fs is None or ctx is None:
+                raise ValueError("Versioned archive projection requires canonical node storage")
+            created_at = archive_revision["created_at"]
+            if not created_at or self._fs.archived_node_version(
+                event.uri, ctx, created_at=created_at,
+            ) != archive_revision["version"]:
+                return WorkerResult(event_id=event.event_id, success=True)
+        deleted = self._delete_index_records(event)
+        logger.info(
+            "Successfully processed ARCHIVE_CONTEXT %s, "
+            "deleted %d records for URI %s",
+            event.event_id, deleted, event.uri,
+        )
+        return WorkerResult(event_id=event.event_id, success=True)
+
+    def _delete_index_records(self, event: OutboxEvent) -> int:
+        if self._projection is None:
+            return 0
         ids_to_delete = event.payload.get("ids_to_delete")
         if not ids_to_delete:
             from index.index_record_builder import build_record_id
@@ -518,19 +825,9 @@ class OutboxWorker:
         activation_id = IndexRecord.generate_id(event.uri,3)
         if activation_id not in ids_to_delete:
             ids_to_delete.append(activation_id)
-        self._vector_index.delete(ids_to_delete)
-
-        logger.info(
-            "Successfully processed ARCHIVE_CONTEXT %s, "
-            "deleted %d records for URI %s",
-            event.event_id, len(ids_to_delete), event.uri,
-        )
-
-        return WorkerResult(
-            event_id=event.event_id,
-            success=True,
-            records_upserted=0,
-        )
+        self._projection.delete(ids_to_delete, account_id=_extract_account_id(event.uri))
+        self._delete_bm25(ids_to_delete)
+        return len(ids_to_delete)
 
     def calculate_backoff(self, retry_count: int) -> timedelta:
         """Calculate exponential backoff delay.
@@ -541,7 +838,8 @@ class OutboxWorker:
         Returns:
             Timedelta for delay before next retry
         """
-        delay_ms = self._config.base_delay_ms * (2 ** retry_count)
+        exponent = min(max(retry_count, 0), 30)
+        delay_ms = self._config.base_delay_ms * (2 ** exponent)
         delay_ms = min(delay_ms, self._config.max_delay_ms)
         return timedelta(milliseconds=delay_ms)
 
@@ -557,9 +855,20 @@ class OutboxWorker:
         """
         if result.success:
             return False
+        if self._is_durable_delete_event(event):
+            return True
         if event.retry_count >= self._config.max_retry:
             return False
         return True
+
+    @staticmethod
+    def _is_durable_delete_event(event: OutboxEvent) -> bool:
+        """Return whether DELETE must remain live until payload cleanup succeeds."""
+
+        return bool(
+            event.event_type == "DELETE_CONTEXT"
+            and event.payload.get("durable_delete") is True
+        )
 
     def _extract_records(self, event: OutboxEvent) -> list[IndexRecord]:
         """Extract IndexRecords from event payload.
@@ -653,32 +962,9 @@ class OutboxWorker:
         Returns:
             Augmented records with embeddings in metadata
         """
-        augmented: list[IndexRecord] = []
+        from index.embedding_metadata import augment_with_embeddings
 
-        for record, embedding in zip(records, embeddings):
-            # Create a copy with embedding in metadata
-            new_metadata = dict(record.metadata)
-            new_metadata["_embedding"] = embedding
-            # Persist identity for ordinary vectors too: equal dimensions do
-            # not make embeddings from different models comparable.
-            model = getattr(self._embedder, "model", None)
-            if isinstance(model, str) and model:
-                new_metadata["embedding_model"] = model
-            new_metadata["embedding_dimension"] = len(embedding)
-
-            # Create new IndexRecord with augmented metadata
-            # Note: IndexRecord is a dataclass, we can create a new instance
-            augmented_record = IndexRecord(
-                id=record.id,
-                uri=record.uri,
-                level=record.level,
-                text=record.text,
-                filters=record.filters,
-                metadata=new_metadata,
-            )
-            augmented.append(augmented_record)
-
-        return augmented
+        return augment_with_embeddings(records, embeddings, self._embedder)
 
     def _handle_max_retry_exceeded(self, event: OutboxEvent) -> WorkerResult:
         """Handle event that has exceeded max retry attempts.
@@ -726,6 +1012,11 @@ class OutboxWorker:
             return
         if result.success:
             self._notify_memory_projection(event, result)
+            if (self._dreaming is not None and event.event_type == "UPSERT_CONTEXT"
+                    and event.payload.get("dreaming_visibility") is not True):
+                ctx = self._build_request_context(event)
+                if ctx is not None:
+                    self._dreaming.projection_ready(event.uri, ctx, outbox_store)
             outbox_store.mark_done(event, node_uri)
             stats["succeeded"] += 1
             return
@@ -766,15 +1057,27 @@ class OutboxWorker:
         """Build a minimal RequestContext for event processing when possible."""
         match = _MEMORY_OWNER_PATTERN.match(event.uri)
         if not match:
-            return None
+            resource_match = _RESOURCE_PATTERN.match(event.uri)
+            if not resource_match:
+                return None
+            return RequestContext(
+                account_id=resource_match.group("account"),
+                user_id="outbox-worker",
+                agent_id="outbox-worker",
+                session_id=f"outbox:{event.event_id}",
+                trace_id=f"outbox:{event.event_id}",
+            )
 
         account_id = match.group("account")
         owner_type = match.group("owner_type")
         owner_id = match.group("owner_id")
+        user_id = owner_id if owner_type == "users" else "outbox-worker"
+        if owner_type == "agents" and event.event_type == "DREAM_MEMORY":
+            user_id = ""
 
         return RequestContext(
             account_id=account_id,
-            user_id=owner_id if owner_type == "users" else "outbox-worker",
+            user_id=user_id,
             agent_id=owner_id if owner_type == "agents" else "outbox-worker",
             session_id=f"outbox:{event.event_id}",
             trace_id=f"outbox:{event.event_id}",
@@ -821,6 +1124,13 @@ class OutboxWorker:
         return getattr(type(outbox_store), "supports_batch_claim", False) is True
 
     @staticmethod
+    def _enforces_predecessor_order(outbox_store) -> bool:
+        instance_values = getattr(outbox_store, "__dict__", {})
+        if "enforces_predecessor_order" in instance_values:
+            return instance_values["enforces_predecessor_order"] is True
+        return getattr(type(outbox_store), "enforces_predecessor_order", False) is True
+
+    @staticmethod
     def _supports_liveness_check(outbox_store) -> bool:
         """Safely detect is_event_current support.
 
@@ -849,12 +1159,27 @@ class OutboxWorker:
     def _is_upsert_event(event: OutboxEvent) -> bool:
         return event.event_type in {"UPSERT_CONTEXT", "UPSERT_DIRECTORY"}
 
+    @staticmethod
+    def _event_is_current(outbox_store, event: OutboxEvent, node_uri: str) -> bool:
+        """Call one- or two-argument liveness implementations safely."""
+
+        method = getattr(outbox_store, "is_event_current")
+        try:
+            signature = inspect.signature(method)
+        except (TypeError, ValueError):
+            # Some extension-backed callables do not expose a signature.
+            return bool(method(event.event_id))
+        try:
+            signature.bind(event.event_id, node_uri)
+        except TypeError:
+            return bool(method(event.event_id))
+        return bool(method(event.event_id, node_uri))
 
     def _rollback_stale_upsert(
         self,
         event: OutboxEvent,
         outbox_store,
-        ctx: RequestContext,
+        ctx: RequestContext | None,
     ) -> None:
         """Delete vector records and directory nodes for a tombstoned event.
 
@@ -874,10 +1199,11 @@ class OutboxWorker:
         ids = [r["id"] for r in records_data if "id" in r]
 
         self._ensure_processing_owned(outbox_store, event, event.uri)
-        if ids:
+        if ids and self._projection is not None:
             with self._projection_owner(outbox_store, event, event.uri):
-                self._vector_index.delete(ids)
+                self._projection.delete(ids, account_id=_extract_account_id(event.uri))
                 self._ensure_processing_owned(outbox_store, event, event.uri)
+                self._delete_bm25(ids)
             logger.info(
                 "Rolled back %d stale records for tombstoned event %s",
                 len(ids), event.event_id,
@@ -886,6 +1212,12 @@ class OutboxWorker:
         # Delete stale directory summary nodes written during processing.
         written_dir_uris = event.payload.get("written_dir_uris", [])
         if written_dir_uris and self._fs:
+            if ctx is None:
+                logger.error(
+                    "Cannot roll back stale directory nodes without request context: %s",
+                    event.event_id,
+                )
+                return
             failed_uris: list[str] = []
             for dir_uri in written_dir_uris:
                 try:
@@ -952,6 +1284,9 @@ class OutboxWorker:
                 lock_stack.enter_context(
                     self._processing_lock(outbox_store, node_uri)
                 )
+            except (AccountFenceBusyError, InactiveAccountError):
+                stats["skipped"] += 1
+                continue
             except Exception as exc:
                 logger.error(
                     "Failed to acquire processing lock for event %s: %s",
@@ -1001,7 +1336,10 @@ class OutboxWorker:
         # claim_batch and here, skip processing to avoid writing stale
         # vectors at the old URI.  DB errors propagate so we don't
         # accidentally skip legitimate events.
-        if self._supports_liveness_check(outbox_store):
+        if (
+            self._is_upsert_event(event)
+            and self._supports_liveness_check(outbox_store)
+        ):
             try:
                 current = self._event_is_current(outbox_store, event, node_uri)
             except Exception:
@@ -1031,7 +1369,11 @@ class OutboxWorker:
             # returned True but *before* the upsert finished.
             # On DB error, treat the event as failed so it retries
             # rather than silently acking potentially stale vectors.
-            if result.success and self._supports_liveness_check(outbox_store):
+            if (
+                result.success
+                and self._is_upsert_event(event)
+                and self._supports_liveness_check(outbox_store)
+            ):
                 try:
                     current = self._event_is_current(outbox_store, event, node_uri)
                 except Exception:
@@ -1073,6 +1415,8 @@ class OutboxWorker:
             )
 
     def _process_upsert_batch(self, batch, outbox_store, stats: dict) -> None:
+        projection = self._projection
+        assert projection is not None
         try:
             all_records = []
             boundaries = []
@@ -1085,10 +1429,11 @@ class OutboxWorker:
 
             bucket, bucket_token = push_bucket()
             try:
-                with usage_scope("", ""), distributed_usage_scope(scope_weights, inputs=inputs):
-                    all_embeddings = self._embedder.embed_texts(
-                        [record.text for record in all_records]
-                    )
+                with (
+                    _worker_usage_scope(None, "outbox_embed"),
+                    distributed_usage_scope(scope_weights, inputs=inputs),
+                ):
+                    all_embeddings = projection.embed(all_records)
             finally:
                 pop_bucket(bucket_token)
                 tracker = getattr(self._embedder, "token_tracker", None)
@@ -1106,12 +1451,14 @@ class OutboxWorker:
                 try:
                     self._ensure_processing_owned(outbox_store, event, node_uri)
                     with self._projection_owner(outbox_store, event, node_uri):
-                        self._vector_index.upsert(augmented)
-                        self._ensure_processing_owned(outbox_store, event, node_uri)
+                        can_publish = self._publish_context_records(
+                            event, records, augmented,
+                            confirm_ownership=lambda: self._ensure_processing_owned(outbox_store, event, node_uri),
+                        )
                     result = WorkerResult(
                         event_id=event.event_id,
                         success=True,
-                        records_upserted=len(records),
+                        records_upserted=len(records) if can_publish else 0,
                     )
                     if self._supports_liveness_check(outbox_store):
                         current = self._event_is_current(
@@ -1159,9 +1506,17 @@ class OutboxWorker:
     def excluded_event_types(self) -> list[str]:
         """Events this worker leaves for a handler that can process them."""
         excluded = ["EXTRACT_AGENT_MEMORY"] if self._agent_memory_handler is None else []
+        if self._dreaming is None:
+            excluded.append("DREAM_MEMORY")
         if self._edge_projection_store is None:
             excluded.append("PROJECT_GRAPH")
+        if self._utility_rebuild_handler is None:
+            excluded.append("REBUILD_UTILITY")
         return excluded
+
+    def sweep_dreaming(self, account_ids):
+        if self._dreaming is not None:
+            self._dreaming.sweep(account_ids)
 
     def run_once(
         self,
@@ -1199,11 +1554,16 @@ class OutboxWorker:
         """
         stats = {"processed": 0, "succeeded": 0, "failed": 0, "moved_to_dlq": 0, "skipped": 0}
         excluded_types = self.excluded_event_types()
+        if self._has_real_method(outbox_store, "worker_accepts_account"):
+            account_ids = [account for account in account_ids if outbox_store.worker_accepts_account(account)]
+        eligible_events = pending_events
+        if pending_events is not None and self._has_real_method(outbox_store, "filter_pending_for_worker"):
+            eligible_events = outbox_store.filter_pending_for_worker(pending_events)
 
         # Fast path: SQL outbox with batch-claim support
         if self._supports_batch_claim(outbox_store):
-            remaining = ({event.event_id for _, event in pending_events}
-                         if pending_events is not None else None)
+            remaining = ({event.event_id for _, event in eligible_events}
+                         if eligible_events is not None else None)
             accounts = set(account_ids)
             while remaining is None or remaining:
                 try:
@@ -1239,30 +1599,102 @@ class OutboxWorker:
             return stats
 
         # Collect all pending events across accounts, grouped by type.
-        self._drain_graph(account_ids,stats)
-        # UPSERT_CONTEXT events are batch-embedded for efficiency.
-        all_pending: list[tuple[str, OutboxEvent]] = list(pending_events or [])
-        for account_id in account_ids if pending_events is None else []:
-            try:
-                pending = outbox_store.list_pending(account_id)
-            except Exception as e:
-                logger.error("Failed to list pending events for %s: %s", account_id, e)
-                continue
-            all_pending.extend(pending)
-
+        self._drain_graph(account_ids, stats)
+        ordered_polling = self._enforces_predecessor_order(outbox_store)
         batch_size = max(1, self._config.processing_batch_size)
-        for start in range(0, len(all_pending), batch_size):
-            with ExitStack() as processing_stack:
-                self._process_pending_events(
-                    all_pending[start:start + batch_size], outbox_store, stats,
-                    worker_id, excluded_types, processing_stack,
-                )
+        remaining_pending = eligible_events
+        unique_accounts = list(dict.fromkeys(account_ids))
+        capped_polling = remaining_pending is None and self._has_real_method(outbox_store, "list_pending_for_worker")
+        cutoff_seq = outbox_store.current_max_seq(unique_accounts) if ordered_polling and remaining_pending is None and callable(getattr(type(outbox_store), "current_max_seq", None)) else None
+        completed_ids, pass_index = set(), 0
+        unsettled_by_account = {}
+        while True:
+            scanned = {}
+            if remaining_pending is not None:
+                all_pending = list(remaining_pending)
+            else:
+                all_pending, queues = [], []
+                for account_id in (unique_accounts if ordered_polling else account_ids):
+                    try:
+                        if capped_polling:
+                            pending = outbox_store.list_pending_for_worker(
+                                account_id, max_seq=cutoff_seq, exclude_event_types=excluded_types,
+                                exclude_event_ids=unsettled_by_account.get(account_id),
+                            )
+                            scanned[account_id] = pending
+                        else:
+                            pending = outbox_store.list_pending(account_id, max_seq=cutoff_seq) if cutoff_seq is not None else outbox_store.list_pending(account_id)
+                    except Exception as e:
+                        logger.error("Failed to list pending events for %s: %s", account_id, e)
+                        continue
+                    if not ordered_polling:
+                        all_pending.extend(pending)
+                        continue
+                    filtered = [item for item in pending if item[1].event_id not in completed_ids]
+                    if pass_index == 0:
+                        all_pending.extend(item for item in filtered if item[1].event_type in excluded_types)
+                    actionable = [item for item in filtered if item[1].event_type not in excluded_types]
+                    if actionable:
+                        queues.append(actionable)
+                if ordered_polling and queues:
+                    active, idx = queues, 0
+                    while len(active) > 1:
+                        all_pending.extend(q[idx] for q in active)
+                        idx += 1
+                        active = [q for q in active if idx < len(q)]
+                    if active:
+                        all_pending.extend(active[0][idx:])
+            if not all_pending:
+                break
+            prev_settled, prev_skipped = stats["succeeded"] + stats["moved_to_dlq"], stats["skipped"]
+            if remaining_pending is not None and self._has_real_method(outbox_store, "worker_batches"):
+                batches = outbox_store.worker_batches(all_pending, batch_size)
+            else:
+                batches = (all_pending[start:start + batch_size] for start in range(0, len(all_pending), batch_size))
+            for batch in batches:
+                with ExitStack() as processing_stack:
+                    self._process_pending_events(batch, outbox_store, stats, worker_id, excluded_types, processing_stack)
+            if capped_polling:
+                for account_id, pending in scanned.items():
+                    unsettled_by_account.setdefault(account_id, []).extend(
+                        event.event_id for _, event in pending if event.status not in ("DONE", "FAILED")
+                    )
+                continue
+            if not ordered_polling or (stats["succeeded"] + stats["moved_to_dlq"]) <= prev_settled:
+                break
+            completed_ids.update(ev.event_id for _, ev in all_pending if ev.status in ("DONE", "FAILED"))
+            if remaining_pending is not None:
+                actionable_refs = [(u, e.event_id) for u, e in remaining_pending if e.event_type not in excluded_types]
+                if actionable_refs and callable(getattr(type(outbox_store), "list_pending_events", None)):
+                    still_ids = {ev.event_id for _, ev in outbox_store.list_pending_events(actionable_refs)}
+                    next_pending = [(u, e) for u, e in remaining_pending if e.event_id in still_ids and e.event_id not in completed_ids]
+                else:
+                    next_pending = [(u, e) for u, e in remaining_pending if e.event_id not in completed_ids and e.event_type not in excluded_types]
+                if not next_pending:
+                    break
+                stats["skipped"] = max(prev_skipped, stats["skipped"] - len(next_pending))
+                remaining_pending = next_pending
+            pass_index += 1
+        if ordered_polling:
+            pending_count = 0
+            if pending_events is not None and callable(getattr(type(outbox_store), "list_pending_events", None)):
+                outstanding = outbox_store.list_pending_events([(uri, ev.event_id) for uri, ev in pending_events if ev.event_type not in excluded_types])
+                pending_count = sum(ev.event_type not in excluded_types for _, ev in outstanding)
+            elif pending_events is None and callable(getattr(type(outbox_store), "count_unfinished", None)):
+                for account_id in unique_accounts:
+                    try:
+                        counts = outbox_store.count_unfinished(account_id, exclude_event_types=excluded_types)
+                        pending_count += int(counts.get("pending", 0)) + int(counts.get("processing", 0))
+                    except Exception:
+                        pass
+            if pending_count:
+                stats["pending"], stats["deferred"] = pending_count, True
         return stats
 
     def _process_pending_events(self, all_pending, outbox_store, stats, worker_id, excluded_types, processing_stack):
         # Phase 1: Batch-embed all UPSERT_CONTEXT events
-        upsert_batch: list[tuple[object, str, list[IndexRecord]]] = []  # (event, node_uri, records)
-        other_events: list[tuple[object, str]] = []  # (event, node_uri)
+        upsert_batch: list[tuple[OutboxEvent, str, list[IndexRecord]]] = []
+        other_events: list[tuple[OutboxEvent, str]] = []
 
         for node_uri, event in all_pending:
             if event.event_type in excluded_types:
@@ -1278,7 +1710,7 @@ class OutboxWorker:
                     acquired = event_stack.enter_context(
                         outbox_store.claim_processing_event(event, node_uri, worker_id)
                     )
-                except TimeoutError:
+                except (TimeoutError, AccountFenceBusyError, InactiveAccountError):
                     event_stack.close()
                     stats["skipped"] += 1
                     continue
@@ -1297,10 +1729,56 @@ class OutboxWorker:
                 stats["skipped"] += 1
                 continue
 
-            if event.event_type == "UPSERT_CONTEXT" and event.payload.get("agent_memory_version") != 1:
+            if (
+                self._is_upsert_event(event)
+                and self._supports_liveness_check(outbox_store)
+            ):
+                try:
+                    current = self._event_is_current(outbox_store, event, node_uri)
+                except Exception as exc:
+                    logger.warning(
+                        "Pre-upsert liveness check failed for %s",
+                        event.event_id,
+                        exc_info=True,
+                    )
+                    failure_result = WorkerResult(
+                        event_id=event.event_id,
+                        success=False,
+                        error_message=str(exc),
+                    )
+                    stats["processed"] += 1
+                    self._handle_processing_result(
+                        event,
+                        node_uri,
+                        outbox_store,
+                        failure_result,
+                        stats,
+                    )
+                    continue
+                if not current:
+                    try:
+                        outbox_store.release(event, node_uri)
+                    except Exception:
+                        logger.debug(
+                            "Stale event lock was already removed for %s",
+                            event.event_id,
+                            exc_info=True,
+                        )
+                    stats["skipped"] += 1
+                    continue
+
+            if (
+                self._projection is not None
+                and self._projection.has_embeddings
+                and event.event_type == "UPSERT_CONTEXT"
+                and event.payload.get("agent_memory_version") != 1
+            ):
                 try:
                     records = self._current_projection_records(event, self._extract_records(event))
-                    if records:
+                    from index.evidence_projection import requires_source_guard
+                    if requires_source_guard(records):
+                        other_events.append((event, node_uri))
+                    elif records:
                         upsert_batch.append((event, node_uri, records))
                     else:
                         # Empty records — mark as succeeded immediately
@@ -1314,11 +1792,12 @@ class OutboxWorker:
             else:
                 other_events.append((event, node_uri))
 
-        # Preserve one provider batch while distributing its usage by owner.
+        # Preserve one provider batch while distributing both usage and billing dark-ledger
+        # embed tokens proportionally by owner via distributed_usage_scope.
         if upsert_batch:
             self._process_upsert_batch(upsert_batch, outbox_store, stats)
 
-        # Phase 2: Process non-UPSERT_CONTEXT events individually
+        # Phase 2: Process events that use the individual event path
         for event, node_uri in other_events:
             stats["processed"] += 1
             try:
@@ -1351,22 +1830,6 @@ class OutboxWorker:
                 self._handle_processing_result(event, node_uri, outbox_store, failure_result, stats)
 
         return stats
-
-    @staticmethod
-    def _event_is_current(outbox_store, event: OutboxEvent, node_uri: str) -> bool:
-        """Call one- or two-argument liveness implementations safely."""
-
-        method = getattr(outbox_store, "is_event_current")
-        try:
-            signature = inspect.signature(method)
-        except (TypeError, ValueError):
-            # Some extension-backed callables do not expose a signature.
-            return bool(method(event.event_id))
-        try:
-            signature.bind(event.event_id, node_uri)
-        except TypeError:
-            return bool(method(event.event_id))
-        return bool(method(event.event_id, node_uri))
 
 
 def create_upsert_event(

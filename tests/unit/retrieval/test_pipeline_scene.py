@@ -434,3 +434,65 @@ def test_request_selection_overrides_retrieval_default(setup):
     assert evidence_uris(search(setup)) == {setup.direct.uri}
     assert evidence_uris(search(setup, use_scene=True)) == {setup.direct.uri, setup.related.uri}
     assert evidence_uris(search(setup)) == {setup.direct.uri}
+
+
+def test_deterministic_refresh_preserves_scene_exclusion_identity(setup):
+    setup.source.fs.nodes[setup.related.uri].metadata["extraction_method"] = "deterministic"
+    result = search(setup)
+    related = next(hit for hit in result.hits if hit.uri == setup.related.uri)
+    assert related.metadata["scene_expanded"] is True
+    assert related.content_excerpt == setup.related.content
+
+
+@pytest.mark.parametrize("dreaming,fill_top_k", [(True, 0), (False, 10)])
+@pytest.mark.parametrize("stored_scene", [False, None])
+def test_authorized_scene_excludes_model_requests(setup, dreaming, fill_top_k, stored_scene):
+    from retrieval.evidence_selector import hydrate_evidence
+    from tests.unit.retrieval.test_decision_reranker import capacity_client, rerank_evidence
+
+    setup.source.fs.dreaming_enabled = dreaming
+    setup.source.fs.nodes[setup.related.uri].metadata["scene_expanded"] = stored_scene
+    query = "remember release"
+    result = setup.pipeline.run(query, setup.ctx, top_k=5, fill_content_for_top_k=fill_top_k)
+    items = [dict(vars(h), content=h.content_excerpt, metadata={**h.metadata}) for h in result.hits]
+    hydrated, _ = hydrate_evidence(items, ContextReader(setup.source.fs).read_authorized, setup.ctx)
+    client, calls = capacity_client([0.5, 0.5])
+    client = SimpleNamespace(config=client.config, evaluate=lambda *args: calls.append(args))
+    ranked, stats = rerank_evidence(query, hydrated, client)
+    assert (stats["candidate_count"], stats["request_count"], calls) == (1, 0, [])
+    expected = {setup.direct.uri, setup.related.uri}
+    assert evidence_uris(result) == {h["uri"] for h in ranked} == expected
+    related = next(h for h in result.hits if h.uri == setup.related.uri)
+    assert related.metadata["scene_expanded"] is True
+    assert len(hydrated) == len(ranked) == 2
+    assert {h["content"] for h in hydrated} == {setup.direct.content, setup.related.content}
+    related = next(h for h in hydrated if h["uri"] == setup.related.uri)
+    assert related["metadata"]["scene_expanded"] is True
+
+
+def test_scene_candidate_visibility_stops_at_shared_deadline(setup, monkeypatch):
+    from core.errors import OperationDeadlineExceededError
+    from core.operation_deadline import operation_deadline_at
+
+    now = [1.0]
+    monkeypatch.setattr("core.operation_deadline.monotonic", lambda: now[0])
+    leaves = [LeafHit(setup.direct.uri, 0.9, 2), LeafHit(setup.related.uri, 0.8, 2)]
+    monkeypatch.setattr(setup.pipeline, "_run_planner", lambda *args, **kwargs: [
+        TypedQuery("test", "MEMORY", [], top_k=2)
+    ])
+    monkeypatch.setattr(setup.pipeline, "_run_seeds", lambda *args, **kwargs: [SeedResult()])
+    monkeypatch.setattr(setup.pipeline, "_run_expand", lambda *args, **kwargs: leaves)
+    monkeypatch.setattr(setup.pipeline, "_scene_stage", SimpleNamespace(
+        bind=lambda *args: SimpleNamespace(apply=lambda *args: pytest.fail("expired scene stage ran"))
+    ))
+    checked = []
+
+    def is_visible(uri, ctx):
+        checked.append(uri)
+        now[0] = 3.0
+        return True
+
+    monkeypatch.setattr(setup.pipeline._context_reader, "is_visible", is_visible)
+    with operation_deadline_at(2.0), pytest.raises(OperationDeadlineExceededError):
+        search(setup, use_scene=True)
+    assert checked == [setup.direct.uri]

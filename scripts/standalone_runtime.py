@@ -1,14 +1,4 @@
 #!/usr/bin/env python3
-# Copyright (c) 2026 Huawei Technologies Co., Ltd.
-# oGMemory is licensed under Mulan PSL v2.
-# You can use this software according to the terms and conditions of the Mulan PSL v2.
-# You may obtain a copy of Mulan PSL v2 at:
-#          http://license.coscl.org.cn/MulanPSL2
-# THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND,
-# EITHER EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT,
-# MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
-# See the Mulan PSL v2 for more details.
-
 """Resolve standalone configuration and own every container child process."""
 from __future__ import annotations
 
@@ -22,7 +12,6 @@ import time
 import urllib.request
 
 import yaml
-from psycopg2.extensions import make_dsn
 
 
 def resolve_config(source: Path, target: Path) -> None:
@@ -43,6 +32,8 @@ def resolve_config(source: Path, target: Path) -> None:
     raw = expand(raw)
     keys = ('HOST', 'PORT', 'DBNAME', 'USER', 'PASSWORD')
     if any(os.environ.get('OPENGAUSS_' + key) for key in keys):
+        from psycopg2.extensions import make_dsn
+
         if not isinstance(raw.get('vector_db'), dict):
             raise ValueError('database overrides require vector_db configuration')
         raw['vector_db']['connection_string'] = make_dsn(
@@ -142,12 +133,13 @@ def main():
         from providers.unified_config import OgMemConfig
         cfg = OgMemConfig.load(str(resolved))
         # This entrypoint includes AGFS and its standalone index runner.
-        if cfg.storage_backend != 'agfs' or cfg.retrieval_hybrid_enabled:
-            raise ValueError('standalone runtime requires AGFS storage without SQL hybrid retrieval')
-        Path('/data/agfs').mkdir(parents=True, exist_ok=True)
+        if cfg.storage_backend != 'agfs':
+            raise ValueError('standalone runtime requires AGFS storage')
         os.chdir('/opt/ogmem')
-        supervisor.start('AGFS', ['/opt/agfs/agfs-server', '-c', '/opt/agfs/config.yaml'])
-        supervisor.wait_ready(cfg.agfs_base_url.rstrip('/') + '/api/v1/files?path=/serverinfo/version')
+        if cfg.uses_bundled_agfs_server:
+            Path('/data/agfs').mkdir(parents=True, exist_ok=True)
+            supervisor.start('AGFS', ['/opt/agfs/agfs-server', '-c', '/opt/agfs/config.yaml'])
+            supervisor.wait_ready(cfg.agfs_base_url.rstrip('/') + '/api/v1/files?path=/serverinfo/version')
         supervisor.start('IndexService', [sys.executable, '/opt/ogmem/scripts/run_index_service.py'])
         if cfg.mcp_enabled:
             supervisor.start('MCP', [sys.executable, '-m', 'cli.main', 'mcp',

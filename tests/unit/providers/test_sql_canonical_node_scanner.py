@@ -1,4 +1,10 @@
+from datetime import UTC, datetime
+from unittest.mock import Mock
+
+import pytest
+
 from fs.sql_adapter.node_scanner import SQLCanonicalNodeScanner
+from index.index_record_builder import build_index_records
 
 
 class _Cursor:
@@ -51,6 +57,48 @@ class _Pool:
         self.returns += 1
 
 
+def test_migration_rebuild_matches_sql_backfill_creation_time():
+    from service.migration.rebuild import records_for_node
+    from service.migration.records import normalize_node
+
+    created = datetime(2026, 1, 1, 12, tzinfo=UTC)
+    row = ("ctx://acme/users/alice/memories/events/trip", "MEMORY", "event", 2,
+           "user:alice", "Trip", "", "Alpine trip", {}, created, 2)
+    keys = ("uri", "context_type", "category", "level", "owner_space", "abstract",
+            "overview", "content", "metadata", "created_at", "version")
+    record = dict(zip(keys, row), account_id="acme", status="ACTIVE", updated_at=created)
+    scanner = SQLCanonicalNodeScanner(_Pool([row]))
+    node, = scanner.scan_active_nodes(account_id="acme", owner_spaces=["user:alice"], page_size=10)
+    rebuilt = records_for_node(normalize_node(record))
+    for records in (rebuilt, build_index_records(node)):
+        assert {(r.metadata["node_created_at"], r.metadata["canonical_revision"]) for r in records} == {
+            (created.isoformat(), 2)
+        }
+    record.update(created_at=datetime(2025, 6, 1, tzinfo=UTC), metadata={"_storage_created_at": created.isoformat()})
+    rebuilt = records_for_node(normalize_node(record))
+    assert {r.metadata["node_created_at"] for r in rebuilt} == {created.isoformat()}
+
+
+def test_directory_projection_matches_sql_backfill_creation_time():
+    from core.models import OutboxEvent, RequestContext
+    from index.directory_event_handler import DirectoryEventHandler
+    from tests.unit.index.test_directory_event_handler import _MockEmbedder, _MockFS, _MockLLM, _MockVectorIndex
+
+    uri = "ctx://acme/users/alice/memories/"
+    created = datetime(2026, 1, 1, 12, tzinfo=UTC)
+    pool = _Pool([(uri, "MEMORY", "memories", 0, "user:alice", "summary", "overview", "",
+                   {"node_type": "directory", "created_at": "2025-01-01"}, created, 2)])
+    node, = SQLCanonicalNodeScanner(pool).scan_active_nodes(account_id="acme", owner_spaces=["user:alice"], page_size=10)
+    fs, index = _MockFS(), _MockVectorIndex()
+    fs.read_node = Mock(return_value=node)
+    handler = DirectoryEventHandler(fs, _MockLLM(), _MockEmbedder(), index)
+    event = OutboxEvent("dir", "UPSERT_DIRECTORY", uri, {}, "PENDING", 0)
+    assert handler.process_directory_event(event, RequestContext("acme", "alice", "main", "s", "t")).success
+    live = {r.level: r.metadata["node_created_at"] for r in index.upserted_records}
+    backfill = {r.level: r.metadata["node_created_at"] for r in build_index_records(node)}
+    assert live == backfill == {0: created.isoformat(), 1: created.isoformat()}
+
+
 def test_scanner_pages_active_nodes_by_owner_space_without_uri_shape_assumptions():
     pool = _Pool(
         [
@@ -63,7 +111,9 @@ def test_scanner_pages_active_nodes_by_owner_space_without_uri_shape_assumptions
                 "guide",
                 "",
                 "BM25 setup",
-                '{"source":"docs"}',
+                '{"source":"docs","version":1,"expected_version":3,"_expected_version":4}',
+                datetime(2026, 1, 1, 12, tzinfo=UTC),
+                2,
             )
         ]
     )
@@ -78,12 +128,13 @@ def test_scanner_pages_active_nodes_by_owner_space_without_uri_shape_assumptions
     )
 
     assert [node.uri for node in nodes] == ["ctx://acct/resources/guide"]
-    assert nodes[0].metadata == {"source": "docs"}
+    assert nodes[0].metadata == {"source": "docs", "version": 2, "_storage_created_at": "2026-01-01 12:00:00+00:00"}
     select = next(
         (sql, params)
         for sql, params in pool.connection.cursor_value.executed
         if "FROM context_nodes" in sql
     )
+    assert "metadata, created_at, version" in select[0]
     assert "status='ACTIVE'" in select[0]
     assert select[1][1] == ["agent_main"]
     assert any(
@@ -176,6 +227,8 @@ def test_scanner_streams_scopes_larger_than_the_old_total_node_limit():
             "",
             "content",
             {},
+            None,
+            1,
         )
         for index in range(10_001)
     ]

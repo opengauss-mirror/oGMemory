@@ -14,6 +14,7 @@ import pytest
 from core.lexical import LexicalHit, lexical_record_from_index_record
 from core.models import ContextNode, RetrievalConfig, TypedQuery
 from commit.sql_outbox_store import SQLOutboxStore
+from fs.sql_adapter.dialect import resolve_sql_dialect
 from fs.sql_adapter.pool import SharedConnectionPool
 from fs.sql_adapter.sql_context_fs import SQLContextFS
 from index.index_record_builder import build_index_records
@@ -46,6 +47,10 @@ from tests.unit.server.test_mcp_tools_readonly import _FakeService
 
 class ProjectionStore(SQLNativeProjectionStore):
     _prepare_record = DatabaseNativeLexicalIndex._prepare_record
+
+    def __init__(self, *, dialect="postgresql", **kwargs):
+        self._schema_dialect = resolve_sql_dialect(dialect)
+        super().__init__(**kwargs)
 
 
 @pytest.fixture

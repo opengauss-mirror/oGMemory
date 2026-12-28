@@ -1,13 +1,3 @@
-# Copyright (c) 2026 Huawei Technologies Co., Ltd.
-# oGMemory is licensed under Mulan PSL v2.
-# You can use this software according to the terms and conditions of the Mulan PSL v2.
-# You may obtain a copy of Mulan PSL v2 at:
-#          http://license.coscl.org.cn/MulanPSL2
-# THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND,
-# EITHER EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT,
-# MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
-# See the Mulan PSL v2 for more details.
-
 """Bind source-supported occurrence revisions to complete, versioned read snapshots."""
 
 from __future__ import annotations
@@ -16,8 +6,15 @@ import json
 from dataclasses import replace
 
 from core.candidate_dedup import candidate_draft_fields
-from core.errors import ExtractionIncompleteError, ExtractionBudgetError, ExtractionSemanticError, ValidationError
+from core.dreaming_evidence import evidence_metadata
+from core.errors import (
+    ExtractionBudgetError,
+    ExtractionIncompleteError,
+    ExtractionSemanticError,
+    ValidationError,
+)
 from core.memory_names import canonical_scope
+from core.model_stage import model_signature, run_model_call
 from core.models import CandidateMemory
 from core.validation import (
     MAX_ABSTRACT_LEN,
@@ -26,9 +23,9 @@ from core.validation import (
     validate_candidate,
     validate_utf8,
 )
+from extraction.evidence_layout import evidence_layout
 from extraction.prefetch import _CONTEXT_CHARS, _OUTPUT_CHARS, _PREFETCH_NODES
 from providers.llm_observation import observe_call
-from core.model_stage import model_signature, run_model_call
 
 _LIMITS = {"abstract": MAX_ABSTRACT_LEN, "overview": MAX_OVERVIEW_LEN,
            "content": MAX_CONTENT_LEN, "title": MAX_ABSTRACT_LEN}
@@ -109,10 +106,14 @@ def _prompt(instruction, payload):
     return instruction + "\n\n" + json.dumps(payload, ensure_ascii=False)
 
 
+def remaining_prompt_chars(prompt, schema):
+    """Available space after the JSON-escaped request and output reservation."""
+    return (_CONTEXT_CHARS - _OUTPUT_CHARS - len(json.dumps(prompt, ensure_ascii=False))
+            - len(json.dumps(schema, ensure_ascii=False)))
+
+
 def prompt_fits(prompt, schema):
-    """Reserve output and count the actual JSON-escaped request, including its schema."""
-    return (len(json.dumps(prompt, ensure_ascii=False))
-            + len(json.dumps(schema, ensure_ascii=False)) <= _CONTEXT_CHARS - _OUTPUT_CHARS)
+    return remaining_prompt_chars(prompt, schema) >= 0
 
 
 def validate_snapshot(snapshot):
@@ -286,7 +287,7 @@ def reconcile_occurrence_updates(entries, existing, ctx, uris, llm, checkpoint=N
         "Use current source evidence to resolve contradictions and preserve all case steps "
         "and outcomes. Return faithful abstract, overview, content, title and complete "
         "when/who/where; carry context corrections across spans. Keep category, ownership "
-        "and scope fixed. " + _SOURCE_RULES
+        "and scope fixed. " + evidence_layout(candidate for _, candidate in entries) + _SOURCE_RULES
     )
     prompt = _prompt(instruction, payload)
     if not prompt_fits(prompt, SNAPSHOT_SCHEMA):
@@ -310,6 +311,7 @@ def reconcile_occurrence_updates(entries, existing, ctx, uris, llm, checkpoint=N
     try:
         result = validate_candidate(replace(
             latest, **snapshot, confidence=min(candidate.confidence for _, candidate in entries),
+            metadata=evidence_metadata(latest, *(candidate for _, candidate in entries[:-1])),
             provenance_ids=list(dict.fromkeys(source for _, candidate in entries
                                              for source in candidate.provenance_ids)),
         ))

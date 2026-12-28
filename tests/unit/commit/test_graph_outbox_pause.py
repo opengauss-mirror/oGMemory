@@ -19,7 +19,7 @@ def test_claim_filter_preserves_explicit_feature_pauses(mock_sql_outbox_store, e
     assert "earlier.account_id = candidate.account_id" in sql
     assert "earlier.uri = candidate.uri" in sql
     assert "earlier.seq < candidate.seq" in sql
-    assert params == (300, [], excluded or [], paused, 7)
+    assert params == (300, [], excluded or [], [], paused, 7)
 
 
 def test_counter_exclusion_is_explicit_and_does_not_change_default(mock_sql_outbox_store):

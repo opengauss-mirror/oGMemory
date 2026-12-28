@@ -7,7 +7,7 @@ name = "context-engine"
 version = "0.1.0"
 description = "Long-term memory infrastructure for AI Agents"
 readme = "README.md"
-license = { text = "MulanPSL-2.0" }
+license = { text = "Apache-2.0" }
 requires-python = ">=3.11"
 authors = [
     { name = "ContextEngine Team" }
@@ -16,7 +16,7 @@ keywords = ["ai", "agents", "memory", "llm", "rag"]
 classifiers = [
     "Development Status :: 3 - Alpha",
     "Intended Audience :: Developers",
-    "License :: OSI Approved :: Mulan Permissive Software License v2 (MulanPSL-2.0)",
+    "License :: OSI Approved :: Apache Software License",
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
     "Topic :: Scientific/Engineering :: Artificial Intelligence",
@@ -24,6 +24,7 @@ classifiers = [
 
 dependencies = [
     "psycopg2-binary>=2.9.0",
+    "pymysql>=1.1.0",
     "pyagfs>=1.4.0",
     "openai>=1.66.0",
     "apscheduler>=3.10.0",
@@ -38,6 +39,7 @@ dependencies = [
     "python-dotenv>=1.0.0",
     "json-repair>=0.7.0",
     "jsonschema>=4.20.0",
+    "markdown-it-py>=4.0.0,<5",
     "rank-bm25>=0.2.2",
     "nltk>=3.9.4",
     "mcp[cli]>=2.0.0,<3",
@@ -47,6 +49,7 @@ dependencies = [
 ogmem = "cli.main:main"
 
 [project.optional-dependencies]
+bot = ["tzdata>=2024.1"]
 dev = [
     "hatchling>=1.27",
     "pytest>=8.0",
@@ -54,12 +57,55 @@ dev = [
     "pytest-cov>=5.0",
     "ruff>=0.1.0",
     "mypy>=1.0.0",
+    # Used by tests/unit/extraction/operators/test_video_frame_extractor.py.
+    # headless build avoids the libgl dependency that opencv-python pulls in
+    # on systems without X / display servers.
+    "opencv-python-headless>=4.8,<5",
+    "numpy>=1.26",
+    # Standalone CV inference service (scripts/cv_service.py) and its
+    # in-process tests. FastAPI is the framework; uvicorn is only
+    # needed when running the service as a real process, but
+    # declaring it here keeps the test and dev environments aligned.
+    "fastapi>=0.110",
+    "uvicorn>=0.27",
 ]
+deterministic = ["spacy>=3.7,<4"]
 opengauss = []  # psycopg2-binary now in core dependencies
+mysql = []  # pymysql now in core dependencies
+m3-budget = ["tokenizers>=0.20,<1"]
 chroma = ["chromadb>=0.4.0"]
+chroma-migration = ["chromadb>=1.5.2"]
 milvus = ["pymilvus>=2.6.17,<2.7"]
 deepagents = ["deepagents>=0.7.23,<0.8"]
 sentence-transformers = ["sentence-transformers>=2.0.0"]
+
+# Optional CV backend extras. ``insightface`` is heavy (340MB+ ONNX weights
+# downloaded on first use via the configured proxy) and depends on
+# ``onnxruntime``. The standalone ``cv_service`` works without it (Haar
+# cascade fallback), so this extra is opt-in. When installed, prefer
+# ``opencv-python-headless`` over the upstream ``opencv-python`` that
+# ``insightface`` declares — headless avoids the ``libgl`` X-server dep
+# and keeps ``cv_service.py`` working on headless boxes.
+cv = [
+    "insightface>=0.7",
+    "onnxruntime>=1.17",
+]
+
+# Voice ASR stack: Whisper + pyannote diarization + ECAPA-TDNN
+# speaker embeddings. Heaviest install in the project — pulls in
+# torch (~800 MB), faster-whisper's CTranslate2 runtime, pyannote
+# (depends on torch + torchaudio + soundfile), and speechbrain
+# (also depends on torch). Keep separate from [cv] so users who
+# only need face detection don't pay the torch tax.
+#
+# Install with: uv pip install -e ".[cv,asr]"
+asr = [
+    "faster-whisper>=1.0.0",       # CTranslate2 Whisper
+    "pyannote.audio>=3.1.0",       # speaker diarization (needs HF token)
+    "speechbrain>=0.5.15",         # ECAPA-TDNN speaker embeddings
+    "torch>=2.0.0",                # shared by pyannote + speechbrain
+    "torchaudio>=2.0.0",
+]
 
 # E2E eval dependencies
 e2e = [
@@ -69,7 +115,21 @@ e2e = [
 
 # All extras
 all = [
-    "context-engine[opengauss,chroma,milvus,sentence-transformers]",
+    "context-engine[opengauss,mysql,chroma,milvus,sentence-transformers,cv,asr]",
+]
+
+[tool.uv]
+# ``insightface`` declares ``opencv-python`` (the libGL-requiring build)
+# as a hard dependency, which conflicts with ``opencv-python-headless``
+# already used by ``cv_service.py``. We can't easily substitute one for
+# the other via PyPI metadata (they're separate packages with the same
+# ``cv2`` import), so we suppress the non-headless build via a
+# never-true platform marker. The marker removes the requirement from
+# resolution entirely, so ``opencv-python`` is never installed when
+# resolving ``[cv]`` or ``[all]``. ``opencv-python-headless`` (already
+# in ``[dev]``) keeps providing ``cv2``.
+override-dependencies = [
+    "opencv-python>=999; sys_platform == 'linux'",
 ]
 
 [project.urls]
@@ -80,7 +140,9 @@ Repository = "https://gitcode.com/opengauss/oGMemory.git"
 Issues = "https://gitcode.com/opengauss/oGMemory/issues"
 
 [tool.hatch.build.targets.wheel]
-packages = [
+only-include = [
+    "billing",
+    "memorybot",
     "cli",
     "core",
     "fs",
@@ -93,36 +155,44 @@ packages = [
     "server",
     "session",
     "skills",
+    "features",
     "scene",
-    "integrations",
-    "perf",
+    "plugins/__init__.py",
+    "plugins/deepagents",
+    "m3",
+]
+exclude = [
+    "plugins/deepagents/_compat",
 ]
 
-# CLI 的 config init 与 deploy helpers 以仓库根目录为基准读取 config/ 模板；
-# wheel 里必须落到 site-packages/config，否则安装后的 ogmem 找不到模板。
 [tool.hatch.build.targets.wheel.force-include]
-"config" = "config"
+"plugins/deepagents/_compat/integrations_init.py" = "integrations/__init__.py"
+"plugins/deepagents/_compat/deepagents_init.py" = "integrations/deepagents/__init__.py"
+"plugins/deepagents/_compat/deepagents_middleware.py" = "integrations/deepagents/middleware.py"
 
 [tool.hatch.build.targets.sdist]
 include = [
+    "/billing",
+    "/memorybot",
+    "/cli",
     "/README.md",
     "/LICENSE",
-    "/cli",
-    "/config",
     "/core",
     "/fs",
     "/extraction",
     "/commit",
     "/index",
     "/retrieval",
-    "/perf",
     "/providers",
     "/service",
     "/server",
     "/session",
     "/skills",
+    "/features",
     "/scene",
-    "/integrations",
+    "/plugins/__init__.py",
+    "/plugins/deepagents",
+    "/m3",
 ]
 
 [tool.pytest.ini_options]
@@ -134,7 +204,7 @@ markers = [
 ]
 
 [tool.coverage.run]
-source = ["core", "fs", "extraction", "commit", "index", "retrieval", "providers", "service", "server"]
+source = ["billing", "core", "fs", "extraction", "commit", "index", "retrieval", "providers", "service", "server"]
 omit = ["tests/*"]
 
 # Ruff linting configuration
@@ -147,7 +217,7 @@ select = ["E", "F", "I", "N", "W", "UP"]
 ignore = ["E501"]  # line-length handled by formatter
 
 [tool.ruff.lint.isort]
-known-first-party = ["core", "fs", "extraction", "commit", "index", "retrieval", "providers", "service", "server", "integrations"]
+known-first-party = ["billing", "core", "fs", "extraction", "commit", "index", "retrieval", "providers", "service", "server", "plugins"]
 
 # MyPy configuration
 [tool.mypy]
