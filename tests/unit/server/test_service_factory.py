@@ -239,3 +239,57 @@ def test_storage_cache_filled_while_waiting_for_lock_is_validated(monkeypatch):
         with pytest.raises(ValueError, match="storage.backend"):
             caller.result(timeout=5)
     assert service.get_control_plane_store() is store
+
+
+def test_shutdown_defers_pending_projection_until_restart(tmp_path, monkeypatch, caplog):
+    from threading import Event
+
+    from service.extraction_recovery_discovery import DISCOVERY_KEY
+
+    scanned, closing, refreshed = Event(), Event(), Event()
+    pending = {"projection_pending": True}
+    row = {
+        "uri": "ctx://tenant/sessions/s1/state.json", "owner_space": "user:reader",
+        "metadata": {"session_id": "s1", "owner_user_id": "reader", "owner_agent_id": "agent",
+                     DISCOVERY_KEY: pending},
+    }
+
+    class Storage:
+        def scan_session_recovery(self, account_id, **kwargs):
+            scanned.set()
+            assert closing.wait(5)
+            return [row], None
+
+    def refresh(service, ctx):
+        pending["projection_pending"] = False
+        refreshed.set()
+
+    monkeypatch.setattr(MemoryService, "_get_context_fs", lambda self: Storage())
+    monkeypatch.setattr(MemoryService, "_extraction_recovery_account_ids", lambda self: ["tenant"])
+    monkeypatch.setattr(MemoryService, "_refresh_write_outcomes", refresh)
+    cfg = OgMemConfig(migration_workspace=str(tmp_path), skill_sedimentation_enabled=False)
+    service = create_service(cfg)
+    shutdown = service.shutdown
+
+    def release_scan(**kwargs):
+        # close_service has closed admission but has not yet joined discovery.
+        closing.set()
+        return shutdown(**kwargs)
+
+    monkeypatch.setattr(service, "shutdown", release_scan)
+    try:
+        assert scanned.wait(5)
+    finally:
+        close_service(service)
+    assert not refreshed.is_set()
+    assert pending["projection_pending"]
+    assert not service._extraction_retry._thread.is_alive()
+    assert "Cannot refresh write projection receipts" not in caplog.text
+    assert "business process is stopping" not in caplog.text
+
+    restarted = create_service(cfg)
+    try:
+        assert refreshed.wait(5)
+        assert not pending["projection_pending"]
+    finally:
+        close_service(restarted)

@@ -9,6 +9,7 @@ from functools import partial, wraps
 from pathlib import PurePosixPath
 
 from core.agfs_layout import LEXICAL_OUTBOX_DIR
+from core.errors import ServiceStoppingError
 from core.uri_parser import write_operation_path
 from service.migration.admission import Admission, Operation
 from service.migration.maintenance import MaintenanceError, OperationKind, SourceContentPaused
@@ -86,7 +87,7 @@ class ServiceAdmission(Admission):
             return
         with self._lock:
             if self._closing and not _shutdown and self._operation.get() is None:
-                raise MaintenanceError("business process is stopping")
+                raise ServiceStoppingError("business process is stopping")
             permit = super().scope(kind)
             permit.__enter__()
         try:
@@ -158,7 +159,7 @@ class ServiceAdmission(Admission):
         """Reserve the child's write permit before it can be delayed by scheduling."""
         with self._lock:
             if self._closing:
-                raise MaintenanceError('business process is stopping')
+                raise ServiceStoppingError("business process is stopping")
             token = self.store.admit(participant_id=self.participant_id, kind=OperationKind.RUNTIME_WRITE)
         operation = Operation(token, (), OperationKind.RUNTIME_WRITE)
 
